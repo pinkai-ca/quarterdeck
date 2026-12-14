@@ -115,8 +115,39 @@ look, with a two-hour outer bound for extended testing. The first look
 and verified identity survive a change of date. The durable reservation
 before transfer prevents a second attempt after a cut or failed proof.
 A later discovery still checks the recorded identity. Generated results
-cannot qualify a live release or authorize a move. Staged per-pool
-qualification and a measured native verifier remain outstanding.
+cannot qualify a live release or authorize a move.
+
+**Staged OpenCode route evidence.** With explicit `StagedRoutes` ports,
+the same dormant daily worker takes a separate path after comparing the
+archives. It ends at evidence collection. Both the generic fixed qualifier
+and the disposable launcher still refuse a discovered candidate combined
+with a named pool. A manual qualification cannot supply staged evidence.
+
+The worker binds the original first sight and authorized UTC look, exact
+npm package, wrapper and GitHub tag metadata hashes, verified publisher
+proofs, executable and bundle, prior pin and generation, installed instance,
+commit, tree, package hash and current contracts. It checks two declared
+keyless loopback pools with different listener ports and a single declared
+OpenCode model on each. It verifies the exact sources and local scope around
+each measurement and retained reading. The normal hour applies, including
+after a restart or a change of date. Verification is due by minute 10,
+both rehearsals with cleanup and reports by 30, both fixed results by 50,
+independent checking by 58 and the final exact comparison by 60.
+
+Under `runtime/program-releases/opencode/staged-<bundle>`, the worker
+saves the binding, then each claim before work and its outcome after
+independent confirmation. Each claim needs all ordinary cases, separate
+positive queue, limit and refusal observations, and confirmed cleanup.
+The daily journal retains the exact file hashes after checking all four
+claims. Readback requires the completed daily record, those files and the
+independent evidence. Interrupted or conflicting work stays spent, even
+under a new contract. Neither path publishes a default or authorizes a move.
+
+Only generated fixtures provide these ports. A real installation verifier,
+bounded native measurements, independent positive evidence and teardown
+verification, report delivery and the native move-and-return witness still
+need live proof. The ordinary tests for an empty queue and absence of a
+limit or refusal cannot prove those positive observations.
 
 **Temporary source outages before a pair is established.** An unspent
 candidate may use the next scheduled UTC day only when the previous daily

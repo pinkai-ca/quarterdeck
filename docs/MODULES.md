@@ -352,6 +352,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `opencode_program.py` | OpenCode 1 launch and version probes using a verified executable or bundle |
 | `opencode_release.py` | OpenCode publisher verification, candidate staging and local-route qualification |
 | `opencode_rollout.py` | OpenCode launch and record continuity checks and native witness requirements |
+| `opencode_staged.py` | dormant OpenCode batch binding, separate local route claims and independent readback of evidence |
 | `pi_editor.py` | pi's measured curly punctuation wraps in the whole composer, for the door |
 | `pi_release.py` | a disabled offline check of one standalone archive: both publisher digests must match the compressed bytes before a member is read, file bytes are hashed in chunks inside finite bounds taken from the measured layout, and a supplied label is not publisher signature verification; `offline_checked` does not admit a release, and the receipt says the TLS-only check does not include cooling or a digest recheck |
 | `codex_usage.py` | Codex usage windows, from one snapshot dated by its record event |

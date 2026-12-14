@@ -27,7 +27,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from .. import post_dir, program_bundle, release_discovery as discovery, write_bound
-from ..ship import loopback_endpoint
+from ..ship import ShipError, loopback_endpoint
 from . import opencode_cases, opencode_release as upstream, reader_stamp
 
 REGISTRY = 'https://registry.npmjs.org'
@@ -221,6 +221,17 @@ class HostProof:
 
 
 @dataclass(frozen=True)
+class Publisher:
+    """Proofs and exact metadata SHA-256s from the same successful three reads."""
+
+    native: NativeProof
+    github: HostProof
+    package_digest: str
+    wrapper_digest: str
+    tag_digest: str
+
+
+@dataclass(frozen=True)
 class Deferral:
     """Saved as the final daily outcome. A reservation without this outcome grants nothing."""
 
@@ -394,11 +405,11 @@ class Sources:
         self.ledger.success(*log)
         return v
 
-    def _github(self, v, expected, budget, require_attestation):
+    def _github(self, v, expected, budget, require_attestation, staged=False):
         data, complete, log = self._metadata(f'{upstream.RELEASE_API}/tags/v{v}', budget,
                                               confirm=expected is not None)
         require(data['tag_name'] == f'v{v}' and data['html_url'] == f'{upstream.REPOSITORY}/releases/tag/v{v}',
-                'changed' if self.discovering and expected else 'unproved')
+                'changed' if (self.discovering or staged) and expected else 'unproved')
         number = data['id']
         require(type(number) is int and number > 0)
         if expected:
@@ -416,9 +427,9 @@ class Sources:
         require(proof in ('absent', 'verified'))
         require(proof == 'verified' or not (require_attestation or expected and expected.attested
                                             or 'attestations' in data),
-                'changed' if self.discovering and expected and expected.attested else 'unproved')
+                'changed' if (self.discovering or staged) and expected and expected.attested else 'unproved')
         self.ledger.success(*log)
-        return asset, number, proof == 'verified'
+        return asset, number, proof == 'verified', log[3]
 
     def _native(self, v, expected, budget):
         data, _, log = self._metadata(f'{REGISTRY}/{PACKAGE}/{v}', budget, confirm=expected is not None)
@@ -468,9 +479,9 @@ class Sources:
         native = self._native_proof(sri, shasum, dist)
         self.ledger.success(*log)
         self.ledger.success(*root_log)
-        return native.npm_sha512, native.npm_shasum, native.unpacked
+        return native, log[3], root_log[3]
 
-    def discover(self, v, budget, *, look, prior, require_attestation):
+    def discover(self, v, budget, *, look, prior, require_attestation, retain=None):
         """Read all three exact endpoints once. Only a complete account of the outcomes can grant another look."""
         version(v)
         reader = replace(self, discovering=True)
@@ -488,10 +499,11 @@ class Sources:
                         require(native.signatures >= old.signatures, 'changed')
                     self.ledger.success(*log)
                 elif endpoint == 'wrapper':
-                    self.ledger.success(*reader._wrapper(v, prior, budget))
+                    wrapper = reader._wrapper(v, prior, budget)
+                    self.ledger.success(*wrapper)
                 else:
                     old = prior.github if prior else None
-                    asset, number, verified = reader._github(v, old, budget, require_attestation)
+                    asset, number, verified, tag = reader._github(v, old, budget, require_attestation)
                     github = HostProof(asset.digest, asset.size, number, verified)
             except Temporary as error:
                 fact = Failure(ORIGINS[endpoint], endpoint, v, look, error.cause)
@@ -518,15 +530,18 @@ class Sources:
                 github = github or prior.github
             return Deferral(v, prior.first_seen if prior else look, look, look + HOUR, tuple(outages),
                             native, github, require_attestation or bool(github and github.attested))
-        return Identity(v, NATIVE, github.github_sha256, github.github_size, github.release_id,
-                        native.npm_sha512, native.npm_shasum, native.unpacked, github.attested)
+        identity = Identity(v, NATIVE, github.github_sha256, github.github_size, github.release_id,
+                            native.npm_sha512, native.npm_shasum, native.unpacked, github.attested)
+        if retain is not None:
+            retain(Publisher(native, github, log[3], wrapper[3], tag))
+        return identity
 
-    def identify(self, v, budget, expected=None, *, require_attestation=False):
+    def identify(self, v, budget, expected=None, *, require_attestation=False, publisher=None):
         version(v)
         errors = []
         results = []
         for origin, read, extra in (('registry.npmjs.org', self._npm, ()),
-                                    ('api.github.com', self._github, (require_attestation,))):
+                                    ('api.github.com', self._github, (require_attestation, publisher is not None))):
             try:
                 results.append(read(v, expected, budget, *extra))
             except BAD as error:
@@ -541,12 +556,16 @@ class Sources:
         if errors:
             raise Hold('mismatch' if 'mismatch' in errors else 'unreachable')
         _left(budget)
-        (sri, shasum, unpacked), (asset, number, attested) = results
-        return Identity(v, NATIVE, asset.digest, asset.size, number, sri, shasum, unpacked, attested)
+        (native, package, wrapper), (asset, number, attested, tag) = results
+        if publisher is not None:
+            github = HostProof(asset.digest, asset.size, number, attested)
+            require(Publisher(native, github, package, wrapper, tag) == publisher, 'changed')
+        return Identity(v, NATIVE, asset.digest, asset.size, number,
+                        native.npm_sha512, native.npm_shasum, native.unpacked, attested)
 
-    def verify_exact(self, identity, *, remaining):
+    def verify_exact(self, identity, *, remaining, publisher=None):
         try:
-            current = self.identify(identity.version, _budget(remaining, self.clock), identity)
+            current = self.identify(identity.version, _budget(remaining, self.clock), identity, publisher=publisher)
             return 'unchanged' if current == identity else 'unproved'
         except Hold as error:
             outcomes = ('withdrawn', 'changed', 'unreachable', 'mismatch', 'confirming')
@@ -709,7 +728,8 @@ class Scope:
 
 
 def contract():
-    source = reader_stamp.files_stamp(('harness/opencode_digest.py', 'harness/opencode_release.py',
+    source = reader_stamp.files_stamp(('harness/opencode_digest.py', 'harness/opencode_staged.py',
+                                       'harness/opencode_release.py',
                                        'program_bundle.py', 'release_discovery.py'))
     require(source is not None)
     return hashlib.sha256(json.dumps([source, opencode_cases.contract(), POSITIVE]).encode()).hexdigest()
@@ -875,7 +895,7 @@ class RouteCheck:
             return prior
         return None
 
-    def _prepare(self, key, look, end, prior):
+    def _prepare(self, key, look, end, prior, staged=None):
         scope = self._scope()
         before = scope.prior.pin.source
         due = look + timedelta(minutes=10)
@@ -918,7 +938,9 @@ class RouteCheck:
                         and claim.attempt_look is None and (fresh or prior is not None))
         try:
             if eligible:
-                identity = self.sources.discover(v, budget, look=look, prior=prior, require_attestation=strongest)
+                proofs = []
+                identity = self.sources.discover(v, budget, look=look, prior=prior, require_attestation=strongest,
+                                                 retain=proofs.append if staged is not None else None)
             else:
                 identity = self.sources.identify(v, budget, claim.identity, require_attestation=strongest)
             if isinstance(identity, Deferral):
@@ -958,9 +980,19 @@ class RouteCheck:
             if not eligible:
                 return 'expired'
             require(not self._pending(), 'pending')
-            self.journal.save('candidate', name, replace(claim, spent=True, attempt_look=look))
+            spent = replace(claim, spent=True, attempt_look=look)
+            self.journal.save('candidate', name, spent)
         pin = stage(self.programs, identity, self.sources, budget, reserve=self.reserve, sync=self.sync)
         self._remaining(due)
+        if staged is not None:
+            from . import opencode_staged
+
+            require(type(staged) is opencode_staged.StagedRoutes and len(proofs) == 1)
+            try:
+                opencode_staged._collect(self, staged, key, look, scope, pin, proofs[0], spent)
+            except ShipError:
+                raise Hold('unproved') from None
+            return 'evidence'
         trials = self._qualify(scope, pin, look, end)
         checked = end - timedelta(minutes=2)
         for trial in trials:
@@ -993,8 +1025,9 @@ class RouteCheck:
         return (any(p.receipt is None for p in self.journal.values('publication'))
                 or any(a.rollback in ('due', 'pending') for a in self.journal.values('action')))
 
-    def daily(self, look, *, extended_testing=False):
+    def daily(self, look, *, extended_testing=False, staged=None):
         """Reserve this day before discovery. A daily worker excludes only other daily workers."""
+        require(staged is None or extended_testing is False)
         with self.journal.work('daily') as owned:
             if not owned:
                 return 'busy'
@@ -1006,14 +1039,15 @@ class RouteCheck:
                     return 'busy'
                 saved = self.journal.read('daily', key)
                 if saved is not None:
-                    return saved[1]
+                    # A prior collection is spent. Only a fresh, independent read can show its evidence.
+                    return 'spent' if saved[1] == 'evidence' else saved[1]
                 if self._pending():
                     return 'pending'
                 # This exclusive daily reservation also consumes yesterday's exception before any source read.
                 self.journal.save('daily', key, (look, 'interrupted'))
             try:
                 prior = self._previous(look)
-                result = self._prepare(key, look, look + (2 * HOUR if extended_testing is True else HOUR), prior)
+                result = self._prepare(key, look, look + (2 * HOUR if extended_testing is True else HOUR), prior, staged)
             except BAD as error:
                 result = error.reason if isinstance(error, Hold) else 'unproved'
                 if result in ('changed', 'withdrawn', 'mismatch'):
