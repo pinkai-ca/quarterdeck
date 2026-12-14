@@ -52,7 +52,8 @@ def test_unreachable_human_is_first_in_json_and_line(office, name):  # law: noth
     assert data['facts']['needs_human'][0] == name
     assert data['facts']['wake_holds'] == {name: 2}
     assert facts.waiting == 3 and facts.unarmed == [name]
-    assert facts.line().startswith(f'{name} cannot hear you. Type into it · 2 waiting')
+    assert facts.line().startswith(f'{name} cannot hear you since {facts.wake_since[name]} · Type into it · 2 waiting')
+    assert headlines.SINCE.fullmatch(facts.wake_since[name])
     assert 'Synthetic waiting message' not in facts.line()
 
 

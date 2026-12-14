@@ -869,6 +869,7 @@ class Facts:
     source_loss: bool | None = None  # committed new loss, independent of the detailed inventory
     unattended_orders: list[str] = field(default_factory=list)
     wake_holds: dict[str, int] = field(default_factory=dict)  # unarmed human watches, waiting count by seat
+    wake_since: dict[str, str] = field(default_factory=dict)  # local time of each held seat's oldest waiting message
 
     def line(self) -> str:  # law: nothing-waits-silently
         from .headlines import status_line
@@ -1672,6 +1673,11 @@ def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False, curr
     holds = {name: len(reading.contexts[name]['pending']) for name in lists['unarmed']
              if reading.contexts[name].get('wake_held')}  # law: nothing-waits-silently
     values['wake_holds'] = holds
+    # From the same waiting messages as the count, by their own posted times. Missing when any cannot say.
+    from .headlines import waiting_since
+    now = post.now()
+    values['wake_since'] = {name: since for name in holds
+                            if (since := waiting_since((m.at for m in reading.contexts[name]['pending']), now))}
     if holds:
         values['needs_human'] = list(dict.fromkeys((*holds, *values['needs_human'])))
     reading.pending_work = any(values.get(key) for key in (

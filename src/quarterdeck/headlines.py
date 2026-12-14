@@ -1,6 +1,7 @@
 """One display-column budget for the operational status line."""
 
 import re
+from datetime import datetime
 from typing import NamedTuple
 from unicodedata import east_asian_width
 
@@ -24,6 +25,30 @@ class Headline(NamedTuple):
     lower: tuple[Group, ...]
     trailing: tuple[Group, ...] = ()
     wake_holds: tuple[tuple[str, int], ...] = ()
+    wake_since: tuple[tuple[str, str], ...] = ()
+
+
+MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+SINCE = re.compile(r'(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [1-9]\d? )?(?:[01]\d|2[0-3]):[0-5]\d')
+
+
+def waiting_since(times, now):
+    """The local HH:MM of the oldest of these posted times, with its date when that is not now's local date.
+
+    None when there is no time, when any one of them is not a time with its zone, or when one cannot be
+    converted to local time: then the oldest cannot be established, and no file time or present time stands in."""
+    times = list(times)
+    if not times or any(not isinstance(at, datetime) or at.utcoffset() is None for at in times):
+        return None
+    try:
+        oldest = min(times).astimezone()
+        today = now.astimezone().date()
+    except (OverflowError, OSError, ValueError, TypeError, AttributeError):
+        return None
+    clock = f'{oldest.hour:02d}:{oldest.minute:02d}'
+    if oldest.date() == today:
+        return clock
+    return f'{MONTHS[oldest.month - 1]} {oldest.day} {clock}'
 
 
 def columns(text: str) -> int:
@@ -270,11 +295,19 @@ def sections(facts, *, detailed=False) -> Headline:
     unattended = _named(facts.unattended_orders, 'down with open orders', singular='down with an open order')
     return Headline(_plain(lead), tuple(group for group in immediate if group.count or group.summary == '0 waiting'),
                     tuple(group for group in lower if group.count), (unattended,) if unattended.count else (),
-                    tuple(holds.items()))
+                    tuple(holds.items()),
+                    tuple((name, since) for name, since in getattr(facts, 'wake_since', {}).items() if name in holds))
+
+
+def _since(headline):
+    since = dict(headline.wake_since)
+    return lambda name: f' since {since[name]}' if name in since else ''
 
 
 def wake_details(headline):
-    return [f'{name} cannot hear you. Type into it. {count} waiting' for name, count in headline.wake_holds]
+    when = _since(headline)
+    return [f'{name} cannot hear you{when(name)}. Type into it. {count} waiting'
+            for name, count in headline.wake_holds]
 
 
 def details(facts) -> list[str]:
@@ -302,20 +335,27 @@ def _short_lead(lead):
     return 'service unknown'
 
 
-def _wake_prefix(holds):
-    """Put every name and the action before the first count. Never summarize away a recipient."""
+def _wake_prefix(headline):
+    """Put every name and the action before the first count. Never summarize away a recipient.
+
+    A time the oldest message arrived gives way before a name, the action or a count does."""
+    holds = headline.wake_holds
     if not holds:
         return ()
+    when = _since(headline)
     names = ', '.join(name for name, _ in holds)
+    short = f'Type into {names}'
     if len(holds) == 1:
-        counts = (f'{holds[0][1]} waiting',)
-        action = f'{names} cannot hear you. Type into it'
+        name, count = holds[0]
+        untimed = (f'{names} cannot hear you. Type into it', f'{count} waiting')
+        timed = (f'{names} cannot hear you{when(name)}', 'Type into it', f'{count} waiting') if when(name) else untimed
+        stages = (timed, (short, f'{count} waiting{when(name)}'), (short, f'{count} waiting'))
     else:
-        counts = tuple(f'{name} {count} waiting' for name, count in holds)
-        action = f'{names} cannot hear you. Type into each'
-    if not _fits((action, *counts)):
-        action = f'Type into {names}'
-    return (action, *counts)
+        timed = tuple(f'{name} {count} waiting{when(name)}' for name, count in holds)
+        stages = ((f'{names} cannot hear you. Type into each', *timed),
+                  (short, *timed),
+                  (short, *(f'{name} {count} waiting' for name, count in holds)))
+    return next((stage for stage in stages if _fits(stage)), stages[-1])
 
 
 def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False, shown_alerts=None) -> str:
@@ -336,7 +376,7 @@ def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False, 
 
 def _render(headline, *, lead, notes, extra, compact, shown_alerts):
     """Reserve service state, provenance and the pointer. Optionally collect the local alert items shown."""
-    prefix = _wake_prefix(headline.wake_holds)
+    prefix = _wake_prefix(headline)
     shown_lead = _plain(lead or headline.lead)
     immediate = [*headline.immediate, *extra]
     later_groups = headline.lower
@@ -446,7 +486,7 @@ def cache_document(facts):
 
 def recover_document(raw):
     """Validate the optional rendering choices in a published status."""
-    if not isinstance(raw, (tuple, list)) or len(raw) not in (3, 4, 5) or not isinstance(raw[0], str):
+    if not isinstance(raw, (tuple, list)) or len(raw) not in (3, 4, 5, 6) or not isinstance(raw[0], str):
         raise ValueError('invalid status headline')
     lead, immediate, lower = raw[:3]
     def unpack(groups):
@@ -463,11 +503,16 @@ def recover_document(raw):
             result.append(Group(tuple(_plain(item) for item in items), _plain(summary), count,
                                 tuple(_plain(item) for item in short), _plain(fallback)))
         return tuple(result)
-    holds = tuple((name, count) for name, count in raw[4]) if len(raw) == 5 else ()
+    holds = tuple((name, count) for name, count in raw[4]) if len(raw) >= 5 else ()
     if any(not isinstance(name, str) or not name or _plain(name) != name or type(count) is not int or count <= 0
            for name, count in holds):
         raise ValueError('invalid wake hold')
-    return Headline(lead, unpack(immediate), unpack(lower), unpack(raw[3]) if len(raw) >= 4 else (), holds)
+    since = tuple((name, when) for name, when in raw[5]) if len(raw) == 6 else ()
+    held = {name for name, _ in holds}
+    if (len({name for name, _ in since}) != len(since)
+            or any(name not in held or not isinstance(when, str) or not SINCE.fullmatch(when) for name, when in since)):
+        raise ValueError('invalid wake time')
+    return Headline(lead, unpack(immediate), unpack(lower), unpack(raw[3]) if len(raw) >= 4 else (), holds, since)
 
 
 def unattended_item(text):
