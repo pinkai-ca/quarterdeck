@@ -143,6 +143,8 @@ def selection_label(selected: dict | None) -> str:
         return 'unrecorded selection'
     if selected['name'] == 'fast':
         return 'fast: ' + ', '.join(path.removeprefix('tests/') for path in selected['targets'])
+    if selected['name'] in ('map-baseline', 'map-measure'):
+        return selected['name'] + ' (tests, non-signing)'
     if selected['name'] == 'whole':
         return 'whole' + (f' ({selected["reason"]})' if selected.get('reason') else '')
     return 'targets: ' + ', '.join(selected['targets'])
@@ -175,6 +177,8 @@ def render(result: dict, console: str, failures: list[dict]) -> str:
            jail_line(result.get('jail')),
            f'- command: `{" ".join(result.get("argv", []))}`',
            f'- started {result.get("started")}, ended {result.get("ended")}, {result.get("seconds")} s', '']
+    if 'source_map' in result:
+        out.append(f"- source map candidate: `{json.dumps(result['source_map'], sort_keys=True)}`")
     guard = git_guard_line(result.get('git_guard'))
     if guard:
         out.insert(out.index(jail_line(result.get('jail'))) + 1, guard)

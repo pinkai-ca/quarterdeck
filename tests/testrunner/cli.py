@@ -49,6 +49,27 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--jail', action='store_true',
                    help='run the target\'s code inside bubblewrap, built by this copy of the tool: for a change '
                         'from outside the crew')
+    mapping = verbs.add_parser('map', help='compare separate non-signing runs and preview source usage')
+    actions = mapping.add_subparsers(dest='action', required=True)
+    for action in ('baseline', 'measure'):
+        p = actions.add_parser(action, help='explicit whole comparison run ' +
+                              ('without a probe' if action == 'baseline' else 'with a disposable source probe'))
+        p.add_argument('--whole', required=True, action='store_true', help='include the complete tests directory')
+        p.add_argument('-n', dest='workers', type=int, required=True, help='same worker count for both runs (0 to 8)')
+        p.set_defaults(lane='whole', targets=(), target=None, wait=0.0, timeout=3600.0,
+                       memory_mib=resources.DEFAULT_MEMORY_MIB, jail=False, ci_layout=False)
+    for action in ('compare', 'preview'):
+        p = actions.add_parser(action, help='verify a retained pair' if action == 'compare' else 'preview a change')
+        p.add_argument('baseline', help='uninstrumented map baseline run id')
+        p.add_argument('measured', help='instrumented map measure run id')
+        if action == 'preview':
+            p.add_argument('--base', required=True)
+            p.add_argument('--tip', required=True)
+            p.add_argument('--list', dest='lists', type=Path, action='append', default=[], metavar='FILE')
+            p.add_argument('--out', type=Path, required=True)
+        else:
+            p.add_argument('--signing', action='append', nargs=2, default=[], metavar=('RUN', 'WALL'),
+                           help='ordinary signing run and independently timed full seconds or unknown, repeatable')
     p = verbs.add_parser('select', help='preview affected tests missing from supplied file lists',
                          description='Advisory only. Parse imports at two local revisions and include changed tests '
                                      'and standing files. This does not collect tests or change a run.')
@@ -121,6 +142,10 @@ def main(argv: list[str] | None, runner_files: list[Path]) -> int:
             return schedule.write(args.run, args.output)
         if args.verb == 'install-order':
             return schedule.install_here()
+        if args.verb == 'map':
+            from . import source_map_review
+
+            return source_map_review.command(args, runner_files)
         if args.verb == 'select':
             from . import selection_preview
 

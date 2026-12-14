@@ -403,6 +403,9 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `testrunner/selection_check.py` | compares saved run selectors with reviewer-supplied test files |
 | `testrunner/selection_imports.py` | traces local import dependencies across both revisions without loading their code |
 | `testrunner/selection_preview.py` | compares supplied lists against likely affected tests and writes the advisory `select` outputs |
+| `testrunner/source_map_plugin.py` | disposable observer installed in a measurement environment only, recording source paths per test and phase |
+| `testrunner/source_map.py` | relates observations to ordinary collection and terminal reports and validates measurement pairs |
+| `testrunner/source_map_review.py` | times separate comparison runs and reports observed dependencies, additions and unknowns for review |
 | `testrunner/standing.py` | groups of standing tests and how fast and named runs include each file once; the Claude-only standing files and each run's record of them |
 | `testrunner/run.py` | one run of a clean committed target, in fresh scratch the run owns |
 | `testrunner/gitops.py` | Git as the authority on what is tested |

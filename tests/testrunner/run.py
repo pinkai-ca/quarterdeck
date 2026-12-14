@@ -104,6 +104,10 @@ def selection(args, top: Path) -> dict:
     absent = []
     if name != 'whole':
         targets, absent = standing.expand(top, targets, claude=claude)
+    if getattr(args, 'verb', None) == 'map':
+        if args.action not in ('baseline', 'measure') or targets != ['tests'] or lane != 'whole':
+            raise Refused('a source comparison needs an explicit whole run')
+        name = 'map-' + args.action
     selected = {'name': name, 'targets': targets, 'workers': workers, 'slots': 2 if name == 'fast' else 1}
     if absent:
         selected['standing_absent'] = absent
@@ -525,6 +529,10 @@ class Runner:
             result['working_storage']['peak'] = self.monitor.peak
         self.monitor = None
         result['evidence'] = {key: value for key, value in found.items() if key != 'failures'}
+        if (self.selection or {}).get('name') in ('map-baseline', 'map-measure'):
+            from . import source_map
+
+            result['source_map'] = source_map.retain(result, found, self.scratch_fd, results_fd, scratch)
         result['failures'] = report.write_failures(results_fd, found['failures'])
         if result['failures']:
             if retained_drills := report.write_drill_evidence(results_fd, self.scratch_fd):
@@ -774,6 +782,10 @@ class Runner:
         plugin = Path(__file__).with_name('evidence_plugin.py')
         shutil.copyfile(plugin, purelib / 'qd_testrun_evidence.py')
         result['tools']['evidence_plugin'] = {'source': str(plugin), 'blob': gitops.blob_sha(plugin.read_bytes())}
+        if (self.selection or {}).get('name') == 'map-measure':
+            observer = plugin.with_name('source_map_plugin.py')
+            shutil.copyfile(observer, purelib / 'qd_testrun_source_map.py')
+            result['tools']['source_map_plugin'] = gitops.blob_sha(observer.read_bytes())
         if self.args.workers:  # one shared queue, longest known groups first; ci.yml installs the same (install-order)
             result['tools']['schedule'] = schedule.install(purelib)
         if self.ci_layout:
@@ -797,6 +809,8 @@ class Runner:
         tracked, extra = self.read_checkout_manifest(checkout, target.head)
         self.checkout_before = {'tracked': tracked, 'extra': extra}
         argv = pytest_argv(vpython, scratch, self.args.workers, targets, ci_layout=self.ci_layout)
+        if (self.selection or {}).get('name') == 'map-measure':
+            argv[3:3] = ['-p', 'qd_testrun_source_map']
         result['argv'] = [str(part) for part in argv]
         if self.ci_layout:
             result['ci_layout'] = {'pytest_cwd': str(checkout), 'testruns_run_present': 'TESTRUNS_RUN' in env,

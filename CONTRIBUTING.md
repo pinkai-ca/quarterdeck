@@ -37,6 +37,7 @@ python3 -I tests/testrun.py clean --change <branch>   # after the branch is merg
 ```
 
 - Use [`select`](docs/design/working.md#running-tests) to review a proposed or completed run. Supply one whole test file or node per line in `files.txt`, relative to the repository root. Include the standing files actually selected. Read the complete sorted `omitted.txt` and the coverage warnings in `summary.json`. This comparison runs no tests and changes no selection.
+- For a separate [execution comparison](docs/design/working.md#compare-executed-source-modules), `map preview` shows measured dependencies and gaps from a previously checked pair. Ordinary runs never load the observer. Neither comparison lane can sign a change.
 - The tool downloads nothing: the ordinary `python3`, the first on the PATH, must already provide pytest and pytest-xdist, in its system site-packages or your user site, and pip and setuptools in its system site-packages. Without pytest the run is refused: `the ordinary python3 provides no pytest`.
 - The checkout's path may be of any length. The suite keeps its sockets outside the project, in a folder that only your user can open: `/tmp/qd-<user id>-<hash of the project's path>`. The folder stays between runs, and a run removes it, empty, once its project is gone.
 - The fast selection is the default for the person or agent who builds a change. A fast run signs nothing: the whole suite is the only run that signs a change. A project with neither folder runs every test instead, and says why.
