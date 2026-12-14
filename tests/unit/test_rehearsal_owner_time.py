@@ -55,6 +55,10 @@ class Day:
                            now=lambda: at(self.time), owner=owner, starts=starts or alive(owner), store=self.store,
                            bounded=True, settlement=self.settle)
 
+    def report(self, record, recipients=RECIPIENTS):
+        return daily.report_held(self.runtime, record, recipients=recipients, settlement=self.settle,
+                                 now=lambda: at(self.time), owner=OTHER, starts=alive(OTHER), store=self.store)
+
     def check(self, seconds, *, starts=alive(ME, OTHER)):
         return daily.check_owners(self.runtime, 'claude', recipients=RECIPIENTS, now=lambda: at(seconds),
                                   owner=OTHER, starts=starts, store=self.store)
@@ -286,3 +290,131 @@ def test_a_delivery_cannot_continue_into_the_next_recipient_after_expiry(day):
     assert reports(day.runtime) == ['eng-seat']
     assert day.enter().record.stage == chain.HELD
     assert len(day.store.all()) == 1
+
+
+@pytest.fixture
+def early_hold(day, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail('report recovery must not advance, claim or check owners')
+
+    monkeypatch.setattr(chain, 'advance', unexpected)
+    monkeypatch.setattr(chain, '_claim', unexpected)
+    monkeypatch.setattr(daily, 'check_owners', unexpected)
+    timing = dict(recipients=dict(RECIPIENTS), delivery_at=None, completed_at=None, alarms={})
+    record = chain.Record(ROUTE.program, CANDIDATE.version, A, LOOK.at.isoformat(), timing=timing)
+    with chain._locked(day.runtime, record.program) as place:
+        chain._hold(place, record, chain.FOUND, 'the rehearsal was interrupted before its claim')
+    return day.read()
+
+
+def test_report_only_before_identity_needs_no_adapter_or_spend(day, early_hold):
+    day.time = 1790
+    assert day.report(early_hold, reversed(RECIPIENTS)).action == 'reported'
+    saved = day.read()
+    assert saved.identity is None and saved.spend == {} and saved.stage == chain.HELD
+    assert saved.report == dict(state='delivered', attempts=1, key=chain.delivery_key(early_hold))
+    assert saved.timing['delivery_at'] == at(1790).isoformat()
+    assert day.report(early_hold).action == 'changed'
+    assert day.report(saved).record == saved
+    assert day.windows == [(True, at(1800))]
+    assert sorted(m.to for m in day.store.all()) == ['cap-seat', 'eng-seat']
+    assert all(early_hold.hold['reason'] in m.body for m in day.store.all())
+
+
+@pytest.mark.parametrize('resume', [59, 60])
+def test_report_only_lost_hold_acknowledgement_before_identity(day, early_hold, resume):
+    day.store = Cut(day.runtime)
+    with pytest.raises(SystemExit):
+        day.report(early_hold)
+    first, = day.store.all()
+    pending = day.read()
+    assert pending.report['state'] == 'dispatching'
+    day.store = post.Store(day.runtime)
+    day.time = resume
+    day.report(pending)
+    saved = day.read()
+    assert day.report(saved).record == saved
+    assert saved.spend == {} and saved.timing['delivery_at'] == LOOK.at.isoformat()
+    assert first in day.store.all()
+    if resume < 60:
+        assert saved.report['state'] == 'delivered' and len(day.store.all()) == 2
+        assert day.windows == [(True, at(60))] * 2
+    else:
+        assert saved == pending and day.store.all() == [first]
+        assert day.windows == [(True, at(60))]
+
+
+@pytest.mark.parametrize('partial', [False, True])
+@pytest.mark.parametrize('resume', [64, 65])
+def test_report_only_after_cut_uses_only_saved_body_and_original_minute(day, monkeypatch, partial, resume):
+    def before_intent(*args, **kwargs):
+        raise SystemExit('before first intent')
+
+    day.delivery = 5
+    with monkeypatch.context() as cut:
+        if partial:
+            day.store = Cut(day.runtime)
+        else:
+            cut.setattr(daily, 'deliver', before_intent)
+        with pytest.raises(SystemExit):
+            day.enter()
+        cut.setattr(chain, '_report', lambda *args, **kwargs: None)
+        day.store = post.Store(day.runtime)
+        assert day.enter().action == chain.HELD
+    held = day.read()
+    assert held.report is None and held.timing['delivery_at'] == at(5).isoformat()
+    original = day.store.all()
+    assert len(original) == int(partial)
+    day.time = resume
+    step = day.report(held)
+    saved = day.read()
+    assert saved.stage == chain.HELD and saved.spend == held.spend and saved.identity == held.identity
+    assert day.report(saved).record == saved
+    if resume == 65:
+        assert step.action == chain.HELD and saved == held and day.store.all() == original
+        assert day.windows == [(False, at(65))]
+    else:
+        assert step.action == 'reported' and saved.report['state'] == 'delivered'
+        assert day.windows == [(False, at(65)), (True, at(65))]
+        assert reports(day.runtime) == (['cap-seat', 'eng-seat'] if partial else [])
+        messages = day.store.all()
+        assert len(messages) == (4 if partial else 2)
+        assert sorted(m.to for m in messages if held.hold['reason'] in m.body) == ['cap-seat', 'eng-seat']
+        if partial:
+            assert original[0] in messages and sum(m.body == original[0].body for m in messages) == 2
+
+
+def test_report_only_rejects_other_mappings_and_invalid_snapshots(day, early_hold):
+    swapped = (('engineering', 'cap-seat'), ('captain', 'eng-seat'))
+    assert day.report(early_hold, swapped).action == 'mismatch'
+    with pytest.raises(daily.Refused):
+        day.report(early_hold, RECIPIENTS[:1])
+    for other in (replace(early_hold, program='bad name'), replace(early_hold, digest='short'),
+                  replace(early_hold, timing={}), replace(early_hold, hold=None)):
+        assert day.report(other).action == 'unreadable'
+    for other in (replace(early_hold, timing=None), replace(early_hold, stage=chain.FOUND, hold=None),
+                  replace(early_hold, hold=dict(early_hold.hold, stage=chain.COUNTING))):
+        assert day.report(other).action == 'mismatch'
+    assert day.read() == early_hold and not day.store.all() and not day.windows
+
+
+@pytest.mark.parametrize('change', ['gone', 'folder', 'stage', 'reason', 'recipients'])
+def test_report_only_requires_the_same_locked_record(day, early_hold, change):
+    folder = chain.folder(day.runtime, early_hold.program)
+    with chain._locked(day.runtime, early_hold.program) as place:
+        assert day.report(early_hold).action == 'busy'
+        if change == 'gone':
+            (place / f'{A}.json').unlink()
+        elif change == 'stage':
+            chain._write(place, replace(early_hold, stage=chain.FOUND, hold=None))
+        elif change == 'reason':
+            chain._write(place, replace(early_hold, hold=dict(early_hold.hold, reason='other hold')))
+        elif change == 'recipients':
+            pairs = dict(RECIPIENTS, captain='other-seat')
+            chain._write(place, replace(early_hold, timing=dict(early_hold.timing, recipients=pairs)))
+    if change == 'folder':
+        folder.rename(folder.with_name('moved'))
+    before = day.read()
+    assert day.report(early_hold).action == 'changed'
+    assert day.read() == before and folder.exists() == (change != 'folder')
+    assert not day.windows and not day.store.all()

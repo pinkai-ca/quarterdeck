@@ -305,6 +305,67 @@ def attempted(runtime: Path, program: str, digest: str) -> bool:
     return os.path.lexists(runtime / EVIDENCE / program / 'attempts' / f'{digest}.json')
 
 
+def _reporter(runtime, program, pairs, settlement, now, store, *, bounded):
+    """Finish the saved rehearsal intents and any distinct keyed hold in one settlement."""
+    def report(record, key):
+        if not bounded:
+            return finish(record, key)
+        deadline = chain.rehearsal_deadline(record)
+        with settlement(None, deadline=deadline):
+            return finish(record, key, timely=lambda: chain._on_time(record, now()))
+
+    def finish(record, key, timely=None):
+        # A rehearsal report whose intents were saved before a cut is finished first, from those intents alone. Its
+        # failure is never made good by a hold notice: the hold is delivered only when both are.
+        body = saved_body(runtime, program, record.digest, REPORT, pairs)
+        recovered = body is None or deliver(runtime, program, record.digest, REPORT, body, pairs, store=store, timely=timely)
+        if body is not None and recovered and conveyed(record, body):
+            return True  # the delivered rehearsal report states every reason of this hold: no second message
+        hold = record.hold or {}
+        notice = (f'The daily rehearsal of {program} {record.version} (digest {record.digest[:12]}) held at '
+                  f'{hold.get("stage")}: {hold.get("reason")}')
+        noticed = deliver(runtime, program, record.digest, f'hold-{key}', notice, pairs, store=store, timely=timely)
+        return recovered and noticed
+
+    return report
+
+
+def report_held(runtime: Path, record: chain.Record, *, recipients, settlement, now=None, owner=None,
+                starts=chain.process_start, store=None) -> chain.Step:
+    """Finish delivery for this exact bounded rehearsal hold without entering the chain again.
+
+    A hold can precede the rehearsal identity. Neither a current route nor a new claim is needed.
+    The caller checks owners separately. A changed journal needs a fresh reading by the caller.
+    """
+    pairs = _bounded_pairs(recipients)
+    if not callable(settlement):
+        raise Refused('bounded delivery needs its settlement timer')
+    if (not isinstance(record, chain.Record) or not isinstance(record.program, str)
+            or not chain.NAME.fullmatch(record.program) or not isinstance(record.digest, str)
+            or not chain.DIGEST.fullmatch(record.digest)):
+        return chain.Step('unreadable')
+    fields = chain._fields(record)
+    if not chain._exact_json(fields):
+        return chain.Step('unreadable')
+    try:
+        record = chain._validate(chain._snapshot(fields), record.program, record.digest)
+    except ValueError:
+        return chain.Step('unreadable')
+    if (record.stage != chain.HELD or record.timing is None or record.hold['stage'] not in chain.REHEARSAL_HOLDS
+            or 'counted' in record.spend or record.outcome is not None
+            or record.timing['recipients'] != dict(pairs)):
+        return chain.Step('mismatch', record)
+    now = now or (lambda: datetime.now(UTC))
+    report = _reporter(runtime, record.program, pairs, settlement, now, store, bounded=True)
+    try:
+        return chain._report(runtime, record.program, record, report, owner or chain.current_owner(), starts, now,
+                             existing_only=True) or chain.Step('changed')
+    except FileNotFoundError:
+        return chain.Step('changed')
+    except OSError:
+        return chain.Step('unreadable')
+
+
 def enter(runtime: Path, route: chain.Route, *, candidate: chain.Artifact, baseline: chain.Artifact, code: dict,
           look: chain.Look, run, contract, recipients, attempting: bool, pool: str | None = None,
           staged: chain.Staged | None = None, now=None, owner=None, starts=chain.process_start,
@@ -357,26 +418,7 @@ def enter(runtime: Path, route: chain.Route, *, candidate: chain.Artifact, basel
         return translate(route, saved[0] if saved else None, delivered, candidate=cand, baseline=base,
                          contract=before if before == after else None)
 
-    def report(record, key):
-        if not bounded:
-            return finish(record, key)
-        deadline = chain.rehearsal_deadline(record)
-        with settlement(None, deadline=deadline):
-            return finish(record, key, timely=lambda: chain._on_time(record, now()))
-
-    def finish(record, key, timely=None):
-        # A rehearsal report whose intents were saved before a cut is finished first, from those intents alone. Its
-        # failure is never made good by a hold notice: the hold is delivered only when both are.
-        body = saved_body(runtime, program, record.digest, REPORT, pairs)
-        recovered = body is None or deliver(runtime, program, record.digest, REPORT, body, pairs, store=store, timely=timely)
-        if body is not None and recovered and conveyed(record, body):
-            return True  # the delivered rehearsal report states every reason of this hold: no second message
-        hold = record.hold or {}
-        notice = (f'The daily rehearsal of {program} {record.version} (digest {record.digest[:12]}) held at '
-                  f'{hold.get("stage")}: {hold.get("reason")}')
-        noticed = deliver(runtime, program, record.digest, f'hold-{key}', notice, pairs, store=store, timely=timely)
-        return recovered and noticed
-
+    report = _reporter(runtime, program, pairs, settlement, now, store, bounded=bounded)
     return chain.advance(runtime, route, candidate=candidate, baseline=baseline, code=code, look=look,
                          rehearse=rehearse, report=report, pool=pool, staged=staged, entry='daily', now=now,
                          owner=owner, starts=starts, ceiling=chain.REHEARSED,

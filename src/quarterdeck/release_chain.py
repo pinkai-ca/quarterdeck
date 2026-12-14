@@ -295,6 +295,10 @@ def _private_directory(path: Path) -> None:
         pass
     else:
         _fsync_directory(path.parent)  # the new entry is durable before anything is claimed inside it
+    _check_directory(path)
+
+
+def _check_directory(path: Path) -> None:
     info = os.lstat(path)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise PermissionError('release chain folder ownership or mode is wrong')
@@ -319,7 +323,7 @@ class Place(type(Path())):
 
 
 @contextmanager
-def _locked(runtime: Path, program: str, *, wait: float = 0.0):
+def _locked(runtime: Path, program: str, *, wait: float = 0.0, create: bool = True):
     """The program's journal lock, tried until WAIT seconds pass: None when another entry holds it.
 
     The lock is the program's folder itself, held by a descriptor of it. The folder holds the journal, so it is not
@@ -328,13 +332,14 @@ def _locked(runtime: Path, program: str, *, wait: float = 0.0):
     never decide at once on two folders, as they could on a separate lock file that one removed and the other created
     again. What the holder writes goes into the locked folder alone (``Place``)."""
     base = Path(runtime) / FOLDER
-    _private_directory(base)
+    directory = _private_directory if create else _check_directory
+    directory(base)
     path = base / program
     deadline = time.monotonic() + wait
     fd, replaced = None, 0
     try:
         while True:
-            _private_directory(path)
+            directory(path)
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             info = os.fstat(fd)
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
@@ -1497,13 +1502,13 @@ def _delivered(place: Path, record: Record, key: str) -> bool:
             and _on_time(record, _moment(marker['completed_at'])))
 
 
-def _report(runtime, program, record, report, me, starts, now) -> Step | None:
+def _report(runtime, program, record, report, me, starts, now, *, existing_only=False) -> Step | None:
     """Deliver a hold once under a durable intent. Overlapping entries never dispatch together; a delivery known to
     have failed, or whose dispatcher ended without a marker, is sent again with the same key; one whose exact-key
     marker stands is never sent again."""
-    with _locked(runtime, program) as place:
+    with _locked(runtime, program, create=not existing_only) as place:
         if place is None:
-            return Step(HELD, record)
+            return Step('busy' if existing_only else HELD, record)
         try:
             saved = _read(place, program, record.digest)
         except (Unreadable, OSError):
@@ -1564,13 +1569,15 @@ def _report(runtime, program, record, report, me, starts, now) -> Step | None:
                     return Step('unreadable')
             except OSError:
                 return Step('pending', saved)  # delivered, unrecorded: the same key makes a resend harmless
-        with _locked(runtime, program, wait=FINISH_SECONDS) as held:
+        with _locked(runtime, program, wait=FINISH_SECONDS, create=not existing_only) as held:
             if held is None:
                 return Step('reported' if delivered else HELD, saved)  # the marker, or the ended token, settles it
             try:
                 current = _read(held, program, saved.digest)
             except (Unreadable, OSError):
                 return Step('unreadable')
+            if existing_only and current != saved:
+                return Step('changed', current)
             if (current is not None and current.report is not None and current.report['key'] == key
                     and current.report['state'] == 'dispatching' and current.report['owner']['token'] == owner['token']):
                 current.report = dict(key=key, state='delivered' if delivered else 'failed',
