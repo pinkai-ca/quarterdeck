@@ -17,6 +17,8 @@ from .claude_rehearsal_launch import CASES, PROGRAM, require
 CONTRACT = 'claude-ready-v1-q4'
 SIDES = ('candidate', 'baseline')
 EMPTY = dict.fromkeys(chain.TEARDOWN, 0)
+CLEANUP_SECONDS = 60
+REPORT_SECONDS = 60
 
 
 def case_contract():
@@ -53,45 +55,80 @@ class Expired(BaseException):
 class Budget:
     """Use the stored first look and actual claim, even after midnight. Never gain time from a clock step."""
 
-    def __init__(self, claim, look):
+    def __init__(self, claim=None, look=None, *, delivery_end=None):
+        tick = time.monotonic()
         at = now()
-        require(look <= claim <= at, 'the rehearsal clock is inconsistent')
-        self.end = min(claim + timedelta(minutes=10), look + timedelta(minutes=30))
-        self.limit = time.monotonic() + (self.end - at).total_seconds()
+        if delivery_end is None:
+            require(look is not None and claim is not None and look <= claim <= at,
+                    'the rehearsal clock is inconsistent')
+            self.end = min(claim + timedelta(minutes=10), look + timedelta(minutes=30))
+        else:
+            # A recovered delivery has only its original absolute deadline, never a new claim.
+            require(claim is None and look is None and isinstance(delivery_end, datetime)
+                    and delivery_end.utcoffset() == timedelta(0), 'the report needs a UTC deadline')
+            self.end = min(delivery_end, at + timedelta(seconds=REPORT_SECONDS))
+        self.limit = tick + (self.end - at).total_seconds()
+        self._cleanup = None
+
+    def _seconds(self, cleanup):
+        tick = time.monotonic()
+        # Keep any shortening observed on the wall clock, even across a later rollback.
+        self.limit = min(self.limit, tick + (self.end - now()).total_seconds())
+        return self.limit - tick - (0 if cleanup else CLEANUP_SECONDS)
 
     def remaining(self, *, cleanup=False):
-        seconds = min(self.limit - time.monotonic(), (self.end - now()).total_seconds()) - (0 if cleanup else 60)
+        seconds = self._seconds(cleanup)
         require(seconds > 0, 'the rehearsal deadline passed')
         return seconds
+
+    def _restore(self, *, cleanup):
+        # Do not mask a cut or interrupt mandatory unwinding with a failed time check.
+        left = self._seconds(cleanup)
+        if not cleanup and left <= 0:
+            left += CLEANUP_SECONDS  # the working timer fired, leave the teardown timer running
+        signal.setitimer(signal.ITIMER_REAL, max(0, left))
 
     @contextmanager
     def working(self, *, cleanup=False):
         def expired(*_):
+            if self._cleanup is False:
+                self._restore(cleanup=True)  # bound unwinding inside a launch or startup
             raise Expired()
 
-        require(threading.current_thread() is threading.main_thread() and not any(signal.getitimer(signal.ITIMER_REAL)),
-                'the rehearsal needs an available deadline timer')
-        previous = signal.signal(signal.SIGALRM, expired)
+        parent = self._cleanup
+        require(threading.current_thread() is threading.main_thread(), 'the rehearsal needs the main thread')
+        if parent is None:
+            require(not any(signal.getitimer(signal.ITIMER_REAL)), 'the rehearsal needs an available deadline timer')
+            previous = signal.signal(signal.SIGALRM, expired)
+        else:
+            require(parent and not cleanup, 'only the work phase may borrow the rehearsal timer')
         try:
+            self._cleanup = cleanup
             signal.setitimer(signal.ITIMER_REAL, self.remaining(cleanup=cleanup))
             yield
             self.remaining(cleanup=cleanup)
         except Expired:
             raise rr.Refused('the rehearsal deadline passed') from None
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
+            self._cleanup = parent
+            if parent is None:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous)
+            else:
+                self._restore(cleanup=parent)
 
     @contextmanager
     def readiness(self, deadline):
+        require(self._cleanup is False, 'readiness needs the active work timer')
         seconds = min(self.remaining(), deadline - time.monotonic())
         require(seconds > 0, 'the readiness deadline passed')
         signal.setitimer(signal.ITIMER_REAL, seconds)
         try:
             yield
             require(time.monotonic() < deadline, 'the readiness deadline passed')
+            self.remaining()
         finally:
-            signal.setitimer(signal.ITIMER_REAL, max(0, self.limit - 60 - time.monotonic()))
+            self._restore(cleanup=False)
 
 
 def recover():
@@ -130,10 +167,10 @@ class Adapter:
     observations = staticmethod(offline.observations)
     incomplete = staticmethod(offline.incomplete)
 
-    def __init__(self, origin, candidate, code, package, claim):
+    def __init__(self, origin, candidate, code, package, claim, budget):
         self.origin, self.candidate, self.code, self.package, self.claim = origin, candidate, code, package, claim
+        self.budget = budget
         self.pool = live.subscription(origin)
-        self.budget = Budget(datetime.fromisoformat(claim.spend['rehearsal']['at']), datetime.fromisoformat(claim.look_at))
         self.identities = {}
         self.started = []
 
@@ -264,6 +301,33 @@ class Adapter:
         self.budget.remaining(cleanup=True)
 
 
+@contextmanager
+def _settlement(adapter, result, *, deadline=None):
+    """One timer for both recipients, readback and final validation, even for a held run."""
+    try:
+        if result is None:
+            require(deadline is not None, 'report recovery needs the original deadline')
+        elif deadline is None:
+            require(getattr(adapter.claim, 'timing', None) is None, 'the delivery deadline is missing')
+        timer = Budget(delivery_end=adapter.budget.end if deadline is None else deadline)
+        if result is not None:
+            timer.end = min(timer.end, adapter.budget.end)
+            timer.limit = min(timer.limit, adapter.budget.limit)
+        with timer.working(cleanup=True):
+            if result is not None and deadline is not None:
+                current = chain.read(adapter.origin.runtime, PROGRAM, adapter.candidate.sha256)
+                check = getattr(chain, 'delivery_claim', None)
+                require(check and check(adapter.claim, current, deadline) is True, 'the delivery claim differs')
+                adapter.claim = current
+                timer.remaining(cleanup=True)
+            yield
+            if result is not None and result.held is None:
+                timer.remaining(cleanup=True)
+                adapter.validate(result)
+    except rr.Refused as error:
+        raise chain.Declined(f'rehearsal report settlement held: {error}') from None
+
+
 def enter(origin, *, candidate, look, engineering, attempting):
     """Future dispatcher seam. The original durable look belongs to discovery, never reconstructed from file times."""
     if attempting:
@@ -290,20 +354,21 @@ def enter(origin, *, candidate, look, engineering, attempting):
     def run(bound, baseline):
         nonlocal adapter
         claim = chain.read(origin.runtime, PROGRAM, bound.digest)
-        require(claim.stage == chain.REHEARSING and datetime.fromisoformat(claim.look_at) == look.at,
+        original = datetime.fromisoformat(claim.look_at)
+        require(claim.stage == chain.REHEARSING and original == look.at,
                 'the original daily look or claim differs')
-        adapter = Adapter(origin, candidate, code, package, claim)
-        return rr.rehearse(origin, PROGRAM, bound.digest, baseline.digest, live=True, rehearsal=adapter,
-                           invoke=adapter.invoke, code=code)
+        try:
+            budget = Budget(datetime.fromisoformat(claim.spend['rehearsal']['at']), original)
+            # Include both sweeps, teardown and the evidence writes outside Adapter.work.
+            with budget.working(cleanup=True):
+                adapter = Adapter(origin, candidate, code, package, claim, budget)
+                return rr.rehearse(origin, PROGRAM, bound.digest, baseline.digest, live=True, rehearsal=adapter,
+                                   invoke=adapter.invoke, code=code)
+        except rr.Refused as error:
+            raise chain.Declined(f'{error} (rehearsal completion or cleanup unproved)') from None
 
-    @contextmanager
-    def settlement(result):
-        if result.held is not None:
-            yield  # an expired run must still report its hold
-            return
-        with adapter.budget.working(cleanup=True):
-            yield
-            adapter.validate(result)
+    def settlement(result, *, deadline=None):
+        return _settlement(adapter, result, deadline=deadline)
 
     return daily.enter(origin.runtime, route, candidate=cand, baseline=base, code=dict(commit=code.commit, tree=code.tree),
                        look=look, run=run, contract=case_contract, recipients=recipients, attempting=False,
