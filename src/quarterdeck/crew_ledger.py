@@ -1,0 +1,264 @@
+"""``qd ledger --crews``: an office's read of what its project's crews have spent, and nothing beyond it.
+
+Read on the office's own ship, by its desk or the operator's own shell. Each crew's ``ledger.sqlite`` is opened
+read-only and never through a link; nothing else of a crew is opened but its declaration, read for its name. No
+crew's service, heartbeat, post, records, panes or pools are read, so whether a crew is running is not read.
+
+Rows and gaps are built from named fields alone: a column the ledger gains later stays out until it is named here.
+A row is labelled with a subject only for an order the desk itself sent, read from the office's own store. Outside a
+jail this narrows what is printed and is no wall: the full ``qd --ship <crew> ledger`` is unchanged.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import stat
+from datetime import datetime
+from pathlib import Path
+
+from . import fleet, ledger_reading, post, ship as shipmod
+from .ledger import Ledger, Row
+from .provenance import UNKNOWN
+from .ship import ShipError
+from .tended_access import inside_jail
+
+BOOK = 'ledger.sqlite'
+JOURNAL = BOOK + '-journal'
+READ_TIMEOUT = 2.0  # seconds a busy book is waited for before its crew is reported busy
+ROLLUPS = ('order', 'seat')
+# The rollup figures a row carries, by name. Every other part of the ledger stays out.
+ROW_FIELDS = ('key', 'turns', 'read_cached', 'read_uncached', 'cache_written', 'written', 'cost', 'tool_calls',
+              'tool_failures', 'minutes', 'cpu_seconds', 'cpu_measured_turns', 'write_bytes', 'unmeasured', 'untimed',
+              'unjudged', 'unpriced')
+ATTRIBUTION_COUNTED = ('shared', 'unresolved', 'pending', 'unassociated')
+NOT_RUNNING = "whether the crew is running is not read"
+NO_TIME = "Last accounting time unavailable (the ledger records none)"
+PENDING = "Accounting pending"
+NEWEST = "Newest turn ended at {at}: the end of a turn, not an accounting time"
+NO_NEWEST = "Newest turn end unavailable: {why}"
+
+NOT_OFFICE = "qd ledger --crews is read from a project's office; {ship} is not one"
+JAILED = ("a jailed desk is shown no crew's ledger until the office's ledger view lands; "
+          "the operator's shell can run qd ledger --crews")
+OTHER_SHIP = "qd ledger --crews is for the office's desk and the operator's own shell; {seat} is a seat of another ship"
+NOT_DESK = "qd ledger --crews is for the office's desk and the operator's own shell; {seat} is {what}"
+NO_CREW = "{name} names no crew of this project"
+NO_POOL = "qd ledger --crews rolls up by order or seat only: a rollup by pool names pools"
+ALONE = "qd ledger --crew is read with --crews, which takes only --by, --crew and --json"
+
+# Fixed words for a book that could not be read: never SQLite's message, which can carry a path.
+UNREADABLE_DECLARATION = "declaration unreadable"
+LINKED = "ledger is a link: not read"
+MISSING = "no ledger yet: the service writes it once the ship is up"
+BUSY = "ledger busy: not read now"
+MALFORMED = "ledger unreadable: malformed"
+UNREADABLE = "ledger unreadable"
+
+
+def _caller(office: shipmod.Ship) -> set[str]:
+    """The desk seats whose orders may be labelled; a seat other than the office's desk is refused by name."""
+    seat = os.environ.get('QD_SEAT')
+    desks = {spec.name for spec in office.seats.values() if spec.role == 'desk'}
+    if not seat:
+        return desks  # the operator's own shell
+    home = os.environ.get('QD_SHIP')
+    if not home or Path(home).expanduser().resolve() != office.folder.resolve():
+        raise ShipError(OTHER_SHIP.format(seat=seat))
+    spec = office.seats.get(seat)
+    if spec is None or spec.role != 'desk':
+        raise ShipError(NOT_DESK.format(seat=seat, what='no declared seat of the office' if spec is None
+                                        else f'a {spec.role} seat'))
+    return {seat}
+
+
+def _crews(office: shipmod.Ship, project: Path, named: str | None) -> list[Path]:
+    folders = [file.parent for file in fleet.declaration_files(office, include_office=False)]
+    if named is None:
+        return folders
+    if not shipmod.valid_name(named) or '@' in named or named == 'office':
+        raise ShipError(NO_CREW.format(name=named))
+    folder = fleet.address_folder(project, named)
+    if folder not in folders:
+        raise ShipError(NO_CREW.format(name=named))
+    return [folder]
+
+
+def _no_link(path: Path, *, directory: bool = False, allow_missing: bool = False) -> bool | None:
+    """True for a plain file or folder, False for a link (or a hard-linked file), None where nothing is there."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None if not allow_missing else True
+    if directory:
+        return stat.S_ISDIR(info.st_mode)
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _pending(book: Ledger) -> bool | None:
+    """The book's own pending flag: True or False where it says, None where it holds none. None is no currency."""
+    if not book.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounting_progress'").fetchone():
+        return None
+    row = book.db.execute('SELECT pending FROM accounting_progress WHERE singleton=1').fetchone()
+    return None if row is None else bool(row[0])
+
+
+def _newest(book: Ledger) -> tuple[str | None, str | None]:
+    """The latest end of a closed turn, compared as an instant across offsets; an open turn has no end and is left out.
+    Any end that is not a time with an offset leaves the latest unknown, so it is unavailable rather than guessed."""
+    latest = None
+    for (ended,) in book.db.execute("SELECT ended FROM turns WHERE ended IS NOT NULL"):
+        try:
+            at = datetime.fromisoformat(ended) if isinstance(ended, str) else None
+        except ValueError:
+            at = None
+        if at is None or at.utcoffset() is None:
+            return None, "a turn's end is not a time with an offset"
+        latest = at if latest is None or at > latest else latest
+    if latest is None:
+        return None, "no turn has ended"
+    return latest.isoformat(), None
+
+
+def _order_of(key: str) -> str | None:
+    key = key.removeprefix('pending: ')
+    return key if key.startswith('ord-') else None
+
+
+def _subjects(office: shipmod.Ship, desks: set[str], keys) -> dict[str, str]:
+    """Subjects of the orders among ``keys`` that one of ``desks`` sent, from the office's store alone."""
+    wanted = {key: order for key in keys if (order := _order_of(key))}
+    if not wanted or not desks:
+        return {}
+    store = post.Store(office.runtime)
+    found = {}
+    for key, order in wanted.items():
+        try:
+            message = store.get(order)
+        except (ShipError, OSError, ValueError):
+            continue
+        if message.id == order and message.kind == 'order' and message.sender in desks and message.subject:
+            found[key] = message.subject
+    return found
+
+
+def _row(row, subject: str | None) -> dict:
+    item = {name: getattr(row, name) for name in ROW_FIELDS}
+    if subject:
+        item['subject'] = subject
+    return item
+
+
+def _read(folder: Path, by: str, timeout: float) -> dict:
+    """One crew's book, by named fields; a failure gives its fixed words and no figures."""
+    runtime = folder / shipmod.RUNTIME
+    shown = _no_link(runtime, directory=True)
+    if shown is None:
+        return dict(available=False, reason=MISSING)
+    if not shown:
+        return dict(available=False, reason=LINKED)
+    path = runtime / BOOK
+    plain = _no_link(path)
+    if plain is None:
+        return dict(available=False, reason=MISSING)
+    if not plain or not _no_link(runtime / JOURNAL, allow_missing=True):
+        return dict(available=False, reason=LINKED)
+    try:
+        with Ledger.reading(path, timeout=timeout) as book:
+            rows = book.rollup(by)
+            gaps = dict(unknown_pool_turns=book.db.execute("SELECT COUNT(*) FROM turns WHERE pool = ?",
+                                                           (UNKNOWN,)).fetchone()[0],
+                        unreadable_records=len(book.incomplete_records()),
+                        unread_spans=len(book.unread_spans()),
+                        stream_row_limits=len(book.projection_refusals()))
+            attribution = None
+            if by == 'order':
+                statuses = [item['status'] for item in book.attributions.details()]
+                attribution = {status: statuses.count(status) for status in ATTRIBUTION_COUNTED}
+            pending = _pending(book)
+            newest = _newest(book)
+    except sqlite3.OperationalError as error:
+        words = str(error).lower()
+        return dict(available=False, reason=BUSY if 'locked' in words or 'busy' in words else UNREADABLE)
+    except sqlite3.DatabaseError as error:
+        words = str(error).lower()
+        return dict(available=False, reason=MALFORMED if 'malformed' in words or 'not a database' in words
+                    else UNREADABLE)
+    except (OSError, ValueError, TypeError, KeyError):
+        return dict(available=False, reason=UNREADABLE)
+    return dict(available=True, reason=None, rows=rows, gaps=gaps, attribution=attribution, pending=pending,
+                newest=newest)
+
+
+def collect(office: shipmod.Ship, *, by: str | None = None, crew: str | None = None,
+            timeout: float | None = None) -> dict:
+    by = by or 'order'
+    timeout = READ_TIMEOUT if timeout is None else timeout
+    project = fleet.project_of(office)
+    if office.kind != 'office' or project is None:
+        raise ShipError(NOT_OFFICE.format(ship=office.name))
+    if by not in ROLLUPS:
+        raise ShipError(NO_POOL)
+    desks = _caller(office)
+    if inside_jail():
+        raise ShipError(JAILED)
+    crews = []
+    for folder in _crews(office, project, crew):
+        try:
+            name = fleet._read_declaration(folder).name
+        except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
+            crews.append(dict(crew=folder.name, available=False, reason=UNREADABLE_DECLARATION,
+                              last_accounting=None, running_read=False))
+            continue
+        read = _read(folder, by, timeout)
+        item = dict(crew=name, available=read['available'], reason=read['reason'],
+                    last_accounting=None, running_read=False)
+        if read['available']:
+            subjects = _subjects(office, desks, [row.key for row in read['rows']])
+            item.update(accounting_pending=read['pending'], newest_turn_end=read['newest'][0],
+                        newest_turn_end_unavailable=read['newest'][1], gaps=read['gaps'],
+                        rows=[_row(row, subjects.get(row.key)) for row in read['rows']])
+            if read['attribution'] is not None:
+                item['attribution'] = read['attribution']
+        crews.append(item)
+    return dict(kind='crews', by=by, office=office.name, crews=crews)
+
+
+def _gap_line(gaps: dict) -> str | None:
+    parts = [f"{gaps['unknown_pool_turns']} turns with unknown pool" if gaps['unknown_pool_turns'] else None,
+             f"{gaps['unreadable_records']} unreadable records" if gaps['unreadable_records'] else None,
+             f"{gaps['unread_spans']} unread spans: their turns unknown" if gaps['unread_spans'] else None,
+             f"{gaps['stream_row_limits']} rows past a stream limit" if gaps['stream_row_limits'] else None]
+    shown = [part for part in parts if part]
+    return 'gaps: ' + ' · '.join(shown) if shown else None
+
+
+def render(data: dict) -> list[str]:
+    lines = []
+    if not data['crews']:
+        return ["no crew in this project"]
+    for item in data['crews']:
+        if lines:
+            lines.append('')
+        heading = f"crew {item['crew']}"
+        if not item['available']:
+            lines.append(f"{heading} · {item['reason']}")
+            continue
+        lines.append(f"{heading} · {NO_TIME} · {NOT_RUNNING}")
+        if item.get('accounting_pending') is True:
+            lines.append(PENDING)
+        lines.append(NEWEST.format(at=item['newest_turn_end']) if item['newest_turn_end']
+                     else NO_NEWEST.format(why=item['newest_turn_end_unavailable']))
+        rows = [_as_row(row) for row in item['rows']]
+        lines += ledger_reading.render_rollup(dict(by=data['by'], rows=rows))
+        lines += [f"{row['key']}: {row['subject']}" for row in item['rows'] if row.get('subject')]
+        if gap := _gap_line(item['gaps']):
+            lines.append(gap)
+        if attribution := item.get('attribution'):
+            if counted := [f"{count} {status}" for status, count in attribution.items() if count]:
+                lines.append('attribution: ' + ' · '.join(counted) + ' (turns)')
+    return lines
+
+
+def _as_row(item: dict) -> Row:
+    return Row(**{name: item[name] for name in ROW_FIELDS})

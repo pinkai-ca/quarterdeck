@@ -30,6 +30,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `install.py` | `qd sync`: the framework at one commit installed as the ship's own copy, which every `qd` then hands off to |
 | `launch_opening.py` | a deferred opening bound to one published launch, its startup proof and one ordinary Door delivery; the service advances it without polling and held openings are never resent |
 | `ledger_recovery.py` | preserves malformed accounting databases, starts fresh replay and keeps named recovery alarms until acknowledged |
+| `crew_ledger.py` | `qd ledger --crews`: an office desk's or the operator's read of each project crew's ledger alone, its rollups by order or seat, gap counts and newest turn's end, from named fields only, with subjects only for the desk's own orders |
 | `ledger_reading.py` | the Ledger's rows and usage windows as a reading takes them, and their tables, including measured CPU totals and turn coverage |
 | `lock_holders.py` | who holds a file's exclusive flock, read from the kernel's lock table and, where the table shows no row, confirmed from the holders' own descriptors; never takes the lock. The one reader for the service's lock and the installer's |
 | `machine.py` | a seat's process tree, sampled for the Ledger. CPU needs two distinct observations of the same root process. |

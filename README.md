@@ -95,7 +95,7 @@ You run Quarterdeck mainly through your desk, the agent in your office that rela
 The desk asks what you meant where it is unclear, gives the crew its orders, and tells you when the work is done. It runs the ship for you as well, so ask it for the rest the same way:
 
 - "What is everyone working on?"
-- "What did the dark theme cost?"
+- "What did the dark theme cost?" The desk answers from `qd ledger --crews`, which shows each crew's turns, tokens, time and cost for every order, with the subject beside each order the desk sent.
 - "Put the engineer on a stronger model."
 - "The captain looks stuck. Start it fresh."
 

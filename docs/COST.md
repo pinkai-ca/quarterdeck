@@ -12,6 +12,7 @@ Every turn is read from the program's own record and kept: which seat, which poo
 qd ledger              # each pool: reported allowance and measured key spend
 qd ledger --by order   # each order: its turns, tokens and time
 qd ledger --by seat    # each seat: its turns, tokens and time
+qd ledger --crews      # from the office: each crew's orders (or --by seat), and their gaps
 ```
 
 A cost in dollars is shown only where it is known, as on an API key with a price. A turn on a subscription has no dollar cost of its own, and the ledger never shows an unknown cost as zero. Where part of a turn could not be measured, the ledger marks the figure with a `+`: at least this much.

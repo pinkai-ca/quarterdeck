@@ -512,6 +512,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = verb("ledger", cmd_ledger, "what the crew spends: the pools, or turns rolled up --by seat, order or pool")
     p.add_argument("--by", choices=("seat", "order", "pool"), help="roll the turns up by this")
     p.add_argument("--tools", action="store_true", help="tool calls by name: count, seconds, failures")
+    p.add_argument("--crews", action="store_true",
+                   help="from a project's office: each crew's turns rolled up --by order (default) or seat, and its gaps")
+    p.add_argument("--crew", metavar="NAME", help="with --crews: this crew of the project alone")
     recovery = p.add_mutually_exclusive_group()
     recovery.add_argument('--recover', action='store_true', help='check the ledger and preserve/rebuild it if malformed; service must be stopped')
     recovery.add_argument('--clear-recovery', action='store_true', help='acknowledge ledger recovery alarms; keep all evidence')
@@ -2260,6 +2263,11 @@ def cmd_service(args: argparse.Namespace) -> str | None:
 
 def cmd_ledger(args: argparse.Namespace) -> Reading:
     ship = load_ship(args)
+    if getattr(args, 'crews', False) or getattr(args, 'crew', None):
+        from . import crew_ledger
+        if not args.crews or args.tools or getattr(args, 'recover', False) or getattr(args, 'clear_recovery', False):
+            raise ShipError(crew_ledger.ALONE)
+        return Reading(crew_ledger.collect(ship, by=args.by, crew=args.crew), crew_ledger.render)
     from . import ledger_recovery
     if getattr(args, 'clear_recovery', False):
         cleared = ledger_recovery.acknowledge(ship.runtime)
