@@ -53,13 +53,14 @@ def clock(monkeypatch):
 @pytest.fixture
 def lab(tmp_path, monkeypatch, clock):
     # Lab substitutes the leased launches and normally disables the timer.
+    enter = daily.enter
     with monkeypatch.context() as patch:
         patch.setattr(bounded, 'signal', NS(setitimer=None, getitimer=None))
         lab = Lab(tmp_path, patch)
         patch.setattr(bounded, 'signal', clock)
-        enter = daily.enter
         patch.setattr(daily, 'enter', lambda *a, **kw: enter(*a, now=clock.now, **kw))
         yield lab
+    assert daily.enter is enter
 
 
 def test_parent_timers_keep_the_shorter_clock_across_rollback(clock):
@@ -182,9 +183,12 @@ def test_recovered_delivery_alarm_declines_without_starting_a_run(lab, clock, mo
             clock.tick += 12
             clock.handler()
 
-    monkeypatch.setattr(daily, 'enter', recover)
-    with pytest.raises(chain.Declined, match='deadline'):
-        lab.enter()
+    lab_enter = daily.enter
+    with monkeypatch.context() as patch:
+        patch.setattr(daily, 'enter', recover)
+        with pytest.raises(chain.Declined, match='deadline'):
+            lab.enter()
+    assert daily.enter is lab_enter
     assert not lab.events and not lab.messages()
 
 
