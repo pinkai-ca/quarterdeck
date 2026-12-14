@@ -25,7 +25,7 @@ from copy import deepcopy
 from contextlib import ExitStack, contextmanager
 from typing import Iterator
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
@@ -117,6 +117,16 @@ def person_only(reason: str) -> bool:
     return reason.startswith((*PERSON_ONLY, AUTHENTICATION)) or pending_delivery.uncertain_delivery(reason)
 BLIND_INTERVAL = 60.0  # how often the blind attempts are read against the records
 OWN_TURN_RULE = object()  # handoff_fresh does not decide: the asking turn's own rule does
+# A person's seat's own fresh start, asked with no counted handoff, is decided at its first handling at or past this
+# many seconds after the request was filed (its created_at, written once): acted on before it, refused after it, and
+# never applied later. Each look reads the seat's record (10 to 20 s for a long one), and a request deferred without
+# end was weighed at every pause: drain_requests then took 40 to 60 s of each minute, and 0.06 s once it was cancelled.
+OWN_FRESH_SECONDS = 90.0
+QUEUE_REFUSAL = "refused: the seat's queue cannot be read; nothing was applied"  # unknown or positively queued input
+OWN_FRESH_WAITED = ('refused: {seat} did not come to rest within {bound:g} s of its own fresh start request: {reason}; '
+                    'nothing was applied')
+OWN_FRESH_LATE = ('refused: {seat} came to rest only after {bound:g} s of its own fresh start request; '
+                  'nothing was applied')
 TELL_HELD_AFTER = 60.0  # seconds one tool-state hold of a waiting relaunch stands before its seat is told; when to tell, never proof
 
 
@@ -2639,9 +2649,15 @@ class Service:
         if not seat.session.human:
             return self.relaunch(seat, bool(data['resume']), released=released,
                                  caller=data.get('caller'))
+        deadline = Service.own_fresh_deadline(data, own)
+        if deadline is not None and post.now() >= deadline:
+            # Its first handling at or past the bound decides it before any pane or record is read: nothing was
+            # applied, whatever its queue would read now.
+            self.request_wait = None
+            return QUEUE_REFUSAL
         pane = seat.pane()
         if pane is None or pane.dead:
-            return self.relaunch(seat, bool(data['resume']))
+            return Service.own_fresh_act(self, seat, deadline, bool(data['resume']))
         proved = idle.reading(seat, explicit=True, relaunch=True)
         state, hold = proved
         if data['resume'] and (state is None or state.conversation is None):
@@ -2654,9 +2670,9 @@ class Service:
             from .servicectl import ANSWER_SECONDS
             if asked.tzinfo is None or not 0 <= (post.now() - asked).total_seconds() <= ANSWER_SECONDS:
                 return f'refused: {seat.name} no-record request expired; no deferred restart'
-            return self.relaunch(seat, bool(data['resume']), reading=proved)
+            return Service.own_fresh_act(self, seat, deadline, bool(data['resume']), reading=proved)
         if own and not data['resume'] and asked.tzinfo is not None:
-            handed = self.handoff_fresh(seat, asked, proved, released=released)
+            handed = self.handoff_fresh(seat, asked, proved, released=released, deadline=deadline)
             if handed is not OWN_TURN_RULE:
                 return handed
         if own and asked.tzinfo is not None and asked <= post.now():
@@ -2667,8 +2683,9 @@ class Service:
                 action = 'own restart' if data['resume'] else 'own fresh start'
                 self.request_wait = self.handoff_quiet(seat, state, hold, action=action)
                 if self.request_wait is not None:
-                    return None
-                return self.relaunch(seat, bool(data['resume']), reading=proved, released=released)
+                    return Service.own_fresh_bound(self, seat, deadline)
+                return Service.own_fresh_act(self, seat, deadline, bool(data['resume']), reading=proved,
+                                             released=released)
         if (state is None or state.last_input_at is None or asked.tzinfo is None
                 or state.last_input_at.tzinfo is None or state.last_input_at > asked or asked > post.now()):
             return f'refused: {seat.name} asking turn unknown or superseded by later input; no deferred restart'
@@ -2694,14 +2711,14 @@ class Service:
                 return f'refused: {seat.name} asking turn already ended; no deferred restart'
             meta['asking_turn'] = scope
             self.request_wait = ('turn-open', 'own asking turn has not ended')
-            return None
+            return Service.own_fresh_bound(self, seat, deadline)  # None, waiting, before the bound of an own fresh
         if state.turn_open is not False:
             return f'refused: {seat.name} asking turn state unknown; no deferred restart'
         ending = state.completed_turns[-1] if state.completed_turns else None
         if (ending is None or not ending.timed or ending.started is None or ending.ended is None
                 or not ending.started <= asked <= ending.ended):
             return f'refused: {seat.name} exact asking-turn end not proved; no deferred restart'
-        answer = self.relaunch(seat, bool(data['resume']), reading=proved, released=released)
+        answer = Service.own_fresh_act(self, seat, deadline, bool(data['resume']), reading=proved, released=released)
         return answer if answer is not None else f'refused: {seat.name} asking turn ended with {(self.request_wait or (None, "idle proof unknown"))[1]}; request retired, never applied at a later turn'
 
     def relaunch_person_input(self, seat):
@@ -2791,7 +2808,7 @@ class Service:
             return None
         return asked if asked.tzinfo is not None else None
 
-    def handoff_fresh(self, seat: Seat, asked: datetime, reading, *, released=None):
+    def handoff_fresh(self, seat: Seat, asked: datetime, reading, *, released=None, deadline=None):
         """A human seat's own fresh start, asked once it has an open handoff to itself, applies at its next quiet
         moment. What reaches it later, a delivery or the program's own notice, is carried into the fresh start as
         an open message and never retires the request; the person's own input does. Where no such handoff was
@@ -2822,10 +2839,55 @@ class Service:
         state, hold = reading
         self.request_wait = self.handoff_quiet(seat, state, hold, unrecorded=True)
         if self.request_wait is not None:
-            return None  # a turn, a queued input, an unconfirmed delivery or the box: the next quiet moment
+            # A turn, a queued input, an unread queue, an unconfirmed delivery or the box: the next quiet moment, or
+            # at its bound the one refusal (own_fresh_bound).
+            return Service.own_fresh_bound(self, seat, deadline)
         if hold is not None and hold.dimension == 'queue-unrecorded':
             reading = (state, None)  # its own handoff: the orders start it whatever waits in its program
-        return self.relaunch(seat, False, reading=reading, released=released)  # its own hold, if any, also waits
+        # its own hold, if any, also waits
+        return Service.own_fresh_act(self, seat, deadline, False, reading=reading, released=released)
+
+    @staticmethod
+    def own_fresh_deadline(data, own):
+        """When a person's seat's own fresh start request, asked with no counted handoff, is decided at the latest:
+        OWN_FRESH_SECONDS after its created_at, the time written once when it was filed, so that no claim, pass or
+        restart moves it. None for any other request, and where that time cannot be read (its own refusal decides).
+        relaunch_request reads it first in the person's branch: a dispatch at or past it is refused at once, before
+        any pane or record is read, with QUEUE_REFUSAL."""
+        if not own or data.get('resume'):
+            return None
+        try:
+            asked = datetime.fromisoformat(data['created_at'])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return asked + timedelta(seconds=OWN_FRESH_SECONDS) if asked.tzinfo is not None else None
+
+    def own_fresh_bound(self, seat, deadline) -> str | None:
+        """A wait of the bounded request (request_wait set): None before its deadline, so that it waits for the next
+        quiet moment, and its one refusal at or past it, before anything was applied. An unread queue or queued input
+        is refused in QUEUE_REFUSAL's exact words; any other wait in OWN_FRESH_WAITED's, with its own reason. The wait
+        is cleared with it, so that nothing reports the refusal as a held turn's (tell_held)."""
+        if deadline is None or post.now() < deadline:
+            return None
+        wait, self.request_wait = self.request_wait, None
+        if wait is not None and wait[0] in ('queue-unknown', 'queued'):
+            return QUEUE_REFUSAL
+        if wait is None:
+            return OWN_FRESH_LATE.format(seat=seat.name, bound=OWN_FRESH_SECONDS)
+        return OWN_FRESH_WAITED.format(seat=seat.name, bound=OWN_FRESH_SECONDS, reason=wait[1])
+
+    def own_fresh_act(self, seat, deadline, resume, **reading) -> str | None:
+        """Every step to an act of the bounded request, its dead-pane, no-record, after-handoff and asking-turn
+        routes alike: refused unapplied where its deadline has passed by then, a pass that began before it included;
+        relaunch checks the deadline once more at its last point before the act (_relaunch), and a hold it finds on
+        the way is the bound's to decide. Without a deadline it is the plain relaunch it always was."""
+        if deadline is None:
+            return self.relaunch(seat, resume, **reading)  # any other request: exactly as before
+        if post.now() >= deadline:
+            return Service.own_fresh_bound(self, seat, deadline)
+        answer = self.relaunch(seat, resume, deadline=deadline, **reading)
+        # A wait found on the way (a recovery hold, a tool hold) is the bound's to decide.
+        return answer if answer is not None else Service.own_fresh_bound(self, seat, deadline)
 
     def handoff_quiet(self, seat: Seat, state, hold, *, action: str = 'own fresh start after its handoff',
                       unrecorded: bool = False) -> tuple[str, str] | None:
@@ -2842,7 +2904,9 @@ class Service:
                 or state.last_input_at > ending.ended):
             return ('turn-end', 'no proved turn end after the latest input')
         only_unrecorded = bool(state.queued) and getattr(state, 'unrecorded_queued', 0) == len(state.queued)
-        if state.queue_error or (state.queued and not (unrecorded and only_unrecorded)):
+        if state.queue_error:  # what it lists is candidate history, never proved membership: the queue is unknown
+            return ('queue-unknown', "the seat's queue cannot be read")
+        if state.queued and not (unrecorded and only_unrecorded):
             return ('queued', 'an input is queued in the seat')
         if any(result in (None, 'pending', 'blind', 'queued')
                for result in Attempts(self.runtime).latest(seat.name).values()):
@@ -2853,7 +2917,7 @@ class Service:
 
     @resting_failover.reading_pass()
     def relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, caller=None,
-                 strict=None, counted=None, counted_record=None) -> str | None:
+                 strict=None, counted=None, counted_record=None, deadline=None) -> str | None:
         from . import fresh_handoff
         from .harness import resume_target
         from .seat import StrictResumeHeld
@@ -2863,6 +2927,8 @@ class Service:
             if counted is not None:
                 return Service._relaunch(self, seat, resume, reading=reading, released=released, counted=counted,
                                          counted_record=counted_record)
+            if deadline is not None:
+                return Service._relaunch(self, seat, resume, reading=reading, released=released, deadline=deadline)
             return Service._relaunch(self, seat, resume, reading=reading, released=released)
         except StrictResumeHeld as error:
             if self is None or strict is None:
@@ -2881,7 +2947,7 @@ class Service:
                                                  service=self).proof
 
     def _relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, strict=None,
-                  counted=None, counted_record=None) -> str | None:
+                  counted=None, counted_record=None, deadline=None) -> str | None:
         """Explicit recovery alone may interrupt a proven question-only wait. ``released`` is when the seat
         itself released what it has running, by its own proved request: it lifts a hold of the tool state alone,
         at the end of the turn it was given in."""
@@ -2936,6 +3002,10 @@ class Service:
                     if self is not None:
                         self.request_wait = (hold.dimension, hold.reason)
                     return None  # deferred-request answers/lifetime are separate; the reason is shared
+        if deadline is not None and post.now() >= deadline:  # the last point before the act: nothing has begun
+            if self is not None:
+                self.request_wait = None
+            return OWN_FRESH_LATE.format(seat=seat.name, bound=OWN_FRESH_SECONDS)
         from . import relaunch_intent
         seat.defer_opening = True
         seat.acting_request = getattr(self, 'request_path', None)  # its own request, for a counting handoff's check
