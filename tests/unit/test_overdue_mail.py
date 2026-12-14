@@ -136,13 +136,13 @@ def test_an_interrupted_filing_files_one_per_recipient_later(yard, monkeypatch):
     with pytest.raises(OSError):
         yard.step('desk', at(61))
     assert yard.notices() == []
-    words = om.status(yard.seat('desk'), yard.svc.attempts.undelivered(yard.svc.store, 'desk'), now=at(61))
+    words = om.status(yard.seat('desk'), yard.svc.store, yard.svc.attempts, now=at(61))
     assert 'notice prepared, not yet filed, for' in words and 'told' not in words
     monkeypatch.setattr(alarms, 'publish', original)
     yard.step('desk', at(62))
     yard.step('desk', at(63))
     assert [to for to, _ in yard.notices()] == ['desk', 'sentry']
-    words = om.status(yard.seat('desk'), yard.svc.attempts.undelivered(yard.svc.store, 'desk'), now=at(63))
+    words = om.status(yard.seat('desk'), yard.svc.store, yard.svc.attempts, now=at(63))
     assert 'told desk, sentry' in words and 'prepared' not in words
 
 
@@ -159,7 +159,7 @@ def test_a_younger_message_is_never_called_an_hour_old(yard, monkeypatch):
     for _, body in yard.notices():
         assert 'had a message waiting over an hour; messages still wait, the oldest since 2026-12-14 09:50 UTC' in body
         assert 'has a message waiting over an hour' not in body
-    words = om.status(yard.seat('desk'), yard.svc.attempts.undelivered(yard.svc.store, 'desk'), now=at(70))
+    words = om.status(yard.seat('desk'), yard.svc.store, yard.svc.attempts, now=at(70))
     assert 'had a message waiting over an hour' in words
 
 
@@ -170,18 +170,18 @@ def test_a_younger_message_is_never_called_an_hour_old(yard, monkeypatch):
 def test_unreadable_or_unrepresentable_times_are_unknown_never_a_recovery(yard, monkeypatch, bad):
     message = yard.send('desk', at(0))
     yard.step('desk', at(61))
-    undelivered = yard.svc.attempts.undelivered
-    monkeypatch.setattr(yard.svc.attempts, 'undelivered', lambda store, name, **kw: [
-        replace(m, at=bad) if m.id == message.id else m for m in undelivered(store, name, **kw)])
+    for_seat = yard.svc.store.for_seat
+    monkeypatch.setattr(yard.svc.store, 'for_seat', lambda name: [
+        replace(m, at=bad) if m.id == message.id else m for m in for_seat(name)])
     yard.step('desk', at(62))
     assert alarms.load(yard.ship.runtime, 'desk', om.CHANNEL)['key'] == om.KEY  # not cleared
-    words = om.status(yard.seat('desk'), [replace(message, at=bad)], now=at(62))
+    words = om.status(yard.seat('desk'), yard.svc.store, yard.svc.attempts, now=at(62))
     assert 'overdue mail reading unknown' in words
 
 
 def test_unknown_before_the_hour_files_nothing(yard, monkeypatch):
     yard.send('desk', at(0))
-    monkeypatch.setattr(yard.svc.attempts, 'undelivered', lambda *a, **k: (_ for _ in ()).throw(OSError('x')))
+    monkeypatch.setattr(yard.svc.store, 'for_seat', lambda *a, **k: (_ for _ in ()).throw(OSError('x')))
     yard.step('desk', at(120))
     assert yard.notices() == []
 
@@ -217,11 +217,12 @@ def test_unknown_quiet_is_said(yard):
 def test_status_names_a_standing_alarm_and_an_unreadable_journal(yard):
     message = yard.send('desk', at(0))
     seat = yard.seat('desk')
-    assert om.status(seat, [message], now=at(30)) is None
+    store, attempts = yard.svc.store, yard.svc.attempts
+    assert om.status(seat, store, attempts, now=at(30)) is None
     yard.step('desk', at(61))
-    assert om.status(seat, [message], now=at(61)).startswith('desk has a message waiting over an hour')
+    assert om.status(seat, store, attempts, now=at(61)).startswith('desk has a message waiting over an hour')
     alarms.path(yard.ship.runtime, 'desk', om.CHANNEL).write_text('{')
-    assert om.status(seat, [message], now=at(62)) == 'desk: overdue mail alarm journal unreadable; reports held'
+    assert om.status(seat, store, attempts, now=at(62)) == 'desk: overdue mail alarm journal unreadable; reports held'
 
 
 def test_the_service_hook_logs_by_kind_and_keeps_going(yard, monkeypatch):
@@ -253,3 +254,62 @@ def test_a_malformed_or_unrepresentable_quiet_fact_is_unknown_and_files(yard, fa
     yard.step('desk', at(61))
     bodies = [body for _, body in yard.notices()]
     assert len(bodies) == 2 and all(body.endswith('desk quiet unknown') for body in bodies)
+
+
+
+@pytest.mark.parametrize('hidden', ['transition', 'hold'])
+def test_a_delivery_selection_that_hides_mail_never_proves_catch_up(yard, monkeypatch, hidden):
+    yard.send('desk', at(0))
+    yard.step('desk', at(61))
+    # A compaction transition returns nothing, and a delivery hold or an unsettled attempt filters ordinary mail.
+    monkeypatch.setattr(yard.svc.attempts, 'undelivered', lambda *a, **k: [])
+    yard.step('desk', at(62))
+    assert alarms.load(yard.ship.runtime, 'desk', om.CHANNEL)['key'] == om.KEY
+    assert len(yard.notices()) == 2
+
+
+def test_an_unsettled_attempt_still_counts(yard):
+    message = yard.send('desk', at(0))
+    yard.svc.attempts.open(message, 'desk', None, None, None)  # opened, never settled
+    yard.step('desk', at(61))
+    assert len(yard.notices()) == 2
+
+
+def test_an_incomplete_inventory_never_clears(yard, monkeypatch):
+    message = yard.send('desk', at(0))
+    yard.step('desk', at(61))
+    yard.deliver(message)
+    monkeypatch.setattr(yard.svc.store, 'inventory_complete', lambda: False)
+    yard.step('desk', at(62))
+    assert alarms.load(yard.ship.runtime, 'desk', om.CHANNEL)['key'] == om.KEY
+    words = om.status(yard.seat('desk'), yard.svc.store, yard.svc.attempts, now=at(62))
+    assert 'inventory is incomplete' in words
+    monkeypatch.undo()
+    yard.step('desk', at(63))
+    assert alarms.load(yard.ship.runtime, 'desk', om.CHANNEL)['key'] is None
+
+
+def test_a_read_whole_or_closed_message_is_settled(yard):
+    question = yard.send('desk', at(0))
+    yard.step('desk', at(61))
+    yard.clock[0] = at(62)
+    yard.svc.store.new('answer', 'desk', 'operator', 'Synthetic reply', re=question.id)  # its obligation is answered
+    yard.step('desk', at(62))
+    assert alarms.load(yard.ship.runtime, 'desk', om.CHANNEL)['key'] is None
+
+
+def test_the_alarm_runs_on_a_held_launch_and_before_other_journals():
+    import inspect
+    source = inspect.getsource(service.Service.deliveries)
+    held = source.index('if launch_held:')
+    human = source.index('if seat.session.human:\n                        from . import alarms, human_wake')
+    assert held < source.index('Service.overdue_mail(self, seat)', held) < source.index('continue  # an unproved', held)
+    assert (source.index('Service.overdue_mail(self, seat)', human)
+            < source.index('self.needs_human(seat)  # genuine alarms', human))
+
+
+def test_an_unavailable_desk_quiet_reading_says_unknown(yard, monkeypatch):
+    monkeypatch.setattr(person_quiet, 'fact', lambda seat: dict(at=None, reason='record unreadable'))
+    yard.send('writer', at(0))
+    yard.step('writer', at(61))
+    assert all(body.endswith('desk quiet unknown') for _, body in yard.notices())

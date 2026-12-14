@@ -1576,6 +1576,7 @@ class Service:
                         service_wait.defer(self)
                         if seat.session.human:
                             Service.desk_recovery_alarm(self, seat)  # an uncertain recovery is told on a held launch too
+                            Service.overdue_mail(self, seat)  # an hour-old message waits on a held launch too
                         if reason := program_rollout.launch_held(seat, alarm=True):
                             self.needs_human(seat, release_hold=reason)
                         continue  # an unproved launch cannot take delivery
@@ -1591,6 +1592,7 @@ class Service:
                                 human_wake.run(seat)
                         except Exception as error:
                             self.human_wake_error(seat, phase, error)
+                        Service.overdue_mail(self, seat)  # before needs_human: another journal's error never skips it
                         try:
                             self.needs_human(seat)  # genuine alarms survive a down seat or failed wake
                         except alarms.JournalError:
@@ -1601,7 +1603,6 @@ class Service:
                             self.human_wake_error(seat, 'alarm', error)
                         Service.desk_recovery_alarm(self, seat)  # first: a rearm ending the episode never hides it
                         Service.desk_watch_absence(self, seat)
-                        Service.overdue_mail(self, seat)
                         continue
                     if pending and seat.is_up:
                         service_wait.defer(self)

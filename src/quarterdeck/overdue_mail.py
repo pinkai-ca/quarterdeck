@@ -42,6 +42,28 @@ def backlog(runtime, messages) -> list:
     return [message for message in messages if not notice(runtime, message)]
 
 
+SETTLED = frozenset({'delivered', 'watch', 'launch'})  # the attempt results that mean the seat has the message
+
+
+def outstanding(runtime, store, attempts, name: str):
+    """What the seat has not had, read from the post itself rather than from a delivery selection, and whether the
+    reading is complete enough to prove that nothing is outstanding.
+
+    A delivery selection (Attempts.undelivered) leaves out what a compaction transition, a delivery hold or an
+    unsettled attempt is holding: those still wait for the person. A message counts until the seat has read it
+    whole, an attempt has delivered it, its watch has printed it or a launch has carried it, or it is a closed
+    obligation, a settled notice, the seat's own post, an acknowledgment or one of this alarm's own notices."""
+    read = store.read_ids(name)
+    results = attempts.latest(name)
+    settled = store.settled_notices(name)
+    waiting = [message for message in store.for_seat(name)
+               if message.kind != 'ack' and message.sender != name and message.id not in read
+               and results.get(message.id) not in SETTLED and message.id not in settled
+               and not (message.obligation and not store.is_open(message)) and not notice(runtime, message)]
+    complete = store.inventory_complete() and attempts.inventory_complete()
+    return waiting, complete
+
+
 def oldest(messages) -> datetime | None:
     """The oldest posted time, or None when nothing waits. Unknown when any time is not one with its zone."""
     times = [message.at for message in messages]
@@ -111,13 +133,15 @@ def reading(service, seat, *, now: datetime | None = None, standing: bool):
     runtime = seat.ship.runtime
     try:
         with post.reading_pass(store=service.store, attempts=service.attempts):
-            waiting = backlog(runtime, service.attempts.undelivered(service.store, seat.name))
+            waiting, complete = outstanding(runtime, service.store, service.attempts, seat.name)
         since = oldest(waiting)
         if since is not None:
             _utc(since)  # a time that cannot be shown is unknown, never a false recovery
     except Exception:
         return alarms.UNKNOWN, None, None
     if since is None:
+        if not complete:
+            return alarms.UNKNOWN, None, None  # an incomplete reading can hide work: it proves no catch-up
         return None, None, None  # proved caught up: the one reading that clears a standing alarm
     now = post.now() if now is None else now
     due = since + DUE
@@ -144,7 +168,7 @@ def step(service, seat, *, now: datetime | None = None) -> None:
                   initial=recipients(service, seat) if key is KEY else [])
 
 
-def status(seat, messages, *, now: datetime | None = None) -> str | None:
+def status(seat, store, attempts, *, now: datetime | None = None) -> str | None:
     """The status line's words for one person's seat: a standing alarm, its unreadable journal or an unknown time.
 
     Read-only, from the journal and the waiting messages the reading already holds. Only a notice in the store is
@@ -155,13 +179,18 @@ def status(seat, messages, *, now: datetime | None = None) -> str | None:
     except alarms.JournalError:
         return f'{seat.name}: overdue mail alarm journal unreadable; reports held'
     try:
-        since = oldest(backlog(runtime, messages))
+        waiting, complete = outstanding(runtime, store, attempts, seat.name)
+        since = oldest(waiting)
         if prior['key'] is None:
             return None
+        if since is None and not complete:
+            return f'{seat.name}: overdue mail reading unknown; its post inventory is incomplete'
         now = post.now() if now is None else now
         lead = f'{seat.name}: a message waited over an hour' if since is None else head(seat.name, since, now)
     except Unknown:
         return f'{seat.name}: overdue mail reading unknown; a waiting message has no readable time'
+    except Exception:
+        return f'{seat.name}: overdue mail reading unknown; its post cannot be read'
     from . import compaction, post_dir
     store = post.Store(runtime)
     told, prepared = [], []

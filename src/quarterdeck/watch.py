@@ -1519,7 +1519,7 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
         elif step == 'overdue':
             from . import overdue_mail
             # The standing hour alarm, its unreadable journal or an unknown time: the waiting messages read above.
-            if words := overdue_mail.status(seat, ctx.get('pending') or ()):
+            if words := overdue_mail.status(seat, store, attempts):
                 ops.append(('pending', words, 'append'))  # law: nothing-waits-silently
         elif step == 'queue':
             # Human alarms use owned metadata only; never read their conversation here.
