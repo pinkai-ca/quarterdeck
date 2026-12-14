@@ -348,6 +348,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `grok_models.py` | Grok's model selection diagnostics and its cached model list, read only |
 | `grok_notice.py` | an information-only inventory of the hooks, MCP and LSP that a Grok workspace declares |
 | `grok_record.py` | Grok's native ACP update stream, read through the shared JSON-lines walk |
+| `grok_release.py` | dormant Grok Build release checks, staged copies and the 24-hour watch on a published version |
 | `grok_screen.py` | Grok's fullscreen composer, measured with and without color |
 | `grok_usage.py` | Grok's own ACP billing reader, with no provider HTTP client and no token handling |
 | `grok_workspace.py` | Grok's native folder trust for the whole repository |
