@@ -13,6 +13,24 @@ FIXED_NAMES = frozenset(('pass', 'sleep', 'status', 'status_post', 'status_metad
                          'drain_drops', 'drain_accounting', 'drain_requests'))
 
 
+class InboxReplacement(Enum):
+    COLD = 'cold'
+    UNKNOWN = 'unknown'
+    YOUNG = 'young'
+    DIRECTORY = 'directory'
+    FILE = 'file'
+    ABSENT_DIRECTORY_TIME = 'absent_directory_time'
+
+
+@dataclass
+class InboxSample:
+    replacement: InboxReplacement | None = None
+    body_reads: int = 0
+
+    def body_read(self):
+        self.body_reads += 1
+
+
 class StatusTrigger(Enum):
     PROFILE = 'profile'
     FIRST = 'first_collection'
@@ -102,6 +120,7 @@ class Timings:
         self.changes = changes
         self.export_counts = export_counts
         self.published_export_counts = {}
+        self.inbox_store = None
         self.rows = {}
         self.status_checks = 0
         self.status_requests = {}
@@ -142,6 +161,21 @@ class Timings:
         row['max_cpu'] = max(row['max_cpu'], used)
         if status is not None:
             self.record_status(status, elapsed, used)
+
+    @contextmanager
+    def inbox_sample(self):
+        """Charge work to the minute the duty ends, even on a partial or failed pass."""
+        sample = InboxSample()
+        try:
+            yield sample
+        finally:
+            if self.inbox_store is None:
+                self.inbox_store = {cause.value: 0 for cause in InboxReplacement}
+                self.inbox_store.update(replacements=0, body_reads=0)
+            if sample.replacement is not None:
+                self.inbox_store['replacements'] += 1
+                self.inbox_store[sample.replacement.value] += 1
+            self.inbox_store['body_reads'] += sample.body_reads
 
     def record_status(self, sample, wall, cpu):
         modes = self.status_requests.setdefault(sample.trigger.value, {})
@@ -191,6 +225,8 @@ class Timings:
             duties['accounting_waits'] = dict(calls=self.accounting_waits, wall=0.0, cpu=0.0,
                                               max_wall=0.0, max_cpu=0.0)
         extra = {} if self.parse_cache is None else {'parse_cache': self.parse_cache}
+        if self.inbox_store is not None:
+            extra['inbox_store'] = self.inbox_store
         if self.status_requests:
             extra['status_requests'] = self.status_requests
         exports = self.export_counts() if self.export_counts is not None else None
@@ -206,6 +242,7 @@ class Timings:
         if exports is not None:
             self.published_export_counts = exports
         self.rows.clear()
+        self.inbox_store = None
         self.parse_cache = None
         self.status_checks = 0
         self.status_requests = {}

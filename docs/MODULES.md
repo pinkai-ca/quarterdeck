@@ -261,7 +261,7 @@ The modules that the framework table does not list, the module of each part amon
 | `service_inbox.py` | selects inboxes affected by a proved post change and verifies the projection, outputs and received-tail deadlines |
 | `status_worker.py` | one isolated status collector and its bounded exchange with the service, which alone publishes current readings |
 | `service_status.py` | cheap change hints and bounded comparison of quiet wake, failure and stall observations for status publication; the ship file sets unchanged refresh, thirty seconds by default; never delivery evidence |
-| `service_timing.py` | one numeric summary per minute: pass count, duty totals/maxima, status modes, resting time and export worklist reuse and classification deltas by caller |
+| `service_timing.py` | one numeric summary per minute: pass count, duty totals/maxima, status modes, resting time, inbox Store replacements and body reads, and export worklist reuse and classification deltas by caller |
 | `service_wait.py` | directory arrival notifications for service rest and drill settlement, a ten-second quiet pass floor, and ship-tick fallback while pending or watcher coverage is unproved |
 | `setup.py` | guided setup, which asks Git for a usable identity before it writes anything, with one replaceable boundary for every machine, account and live operation |
 | `setup_answers.py` | one answer resolver for setup's conversation, flags, file and summary edits |

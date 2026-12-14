@@ -188,6 +188,17 @@ Ship sessions retain 50,000 scrollback lines. Framework behavior is configured o
 
 The service log adds at most one `service-timing` summary per minute, after a duty or rest returns. It gives completed measurement counts, wall/CPU totals and maxima for every pass step, the between-duty `drain_drops`, nonempty `drain_deliveries`, `drain_accounting` and `drain_requests` calls, status collections, passes and sleep. Step names come from the code's methods and new names are carried automatically without a separate list edit. A carried name must be a Python identifier naming a Service method or one of the fixed pass, sleep, status, status_post, status_metadata, status_checks and drain labels. Other names are counted under `other` without retaining the name. The `status` duty covers requests for a full collection. The `status_post` duty covers requests for a post refresh, including fallbacks to a full collection. The `status_metadata` duty covers requests for a metadata line refresh, including its fallbacks. All include failed requests. The separate `status_checks` count covers cheap scheduling checks. Status wall time runs from dispatch to receipt and overlaps other duties. Its CPU time comes from the reader when available. A long duty belongs to the window in which it returns. Summaries carry only numbers under labels supplied by code.
 
+When the inboxes duty runs, the summary adds `inbox_store`. Its `replacements` total is the sum of six counts. An unreadable observation counts as `unknown`. Otherwise the first applicable cause wins.
+
+- `young` covers any projection input still within the timestamp window, even when its stamp also changed.
+- `cold` means the service retained no previous projection, including after a failed pass.
+- `unknown` covers changed seat roles, a different number of inputs or an unclassified replacement.
+- `directory` covers changed ancestors and created, removed or changed projection directories.
+- `file` covers a changed declaration or compaction journal stamp.
+- `absent_directory_time` means only the inherited times of still absent directories changed. Their ancestors kept their identities and all projection inputs had aged.
+
+`body_reads` counts whole message bodies read by that duty's Store, including imports and reads before a later failure. A body read again counts again. Listings, cache hits, missing files and deliveries during a pause between seats add nothing. A partial pass contributes the work it did. The counts reset after the summary is written.
+
 When a request runs, the same summary adds its `calls`, `wall` and `cpu` to `status_requests[trigger][mode][outcome]`. For a full or metadata request, the first applicable trigger wins in this order.
 
 1. `profile`

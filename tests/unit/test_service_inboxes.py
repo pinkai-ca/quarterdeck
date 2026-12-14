@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from types import SimpleNamespace
 import time
 
@@ -641,3 +642,178 @@ def test_untold_foreign_refusal_on_an_old_open_order_still_rechecks(inboxes, mon
     service.Service.inboxes(svc)
     assert calls == ['worker']
     assert refusal.UNTOLD in target.read_text()
+
+
+def check_inbox_counts(svc, bodies=0, **causes):
+    """Finish one window and check every field, including zero counts."""
+    from quarterdeck import service_timing
+    timing = svc.service_timings
+    timing.since -= service_timing.INTERVAL
+    rows = []
+    timing.publish(lambda event, **row: rows.append((event, row)))
+    [(event, row)] = rows
+    assert event == 'service-timing'
+    expected = dict(cold=0, unknown=0, young=0, directory=0, file=0, absent_directory_time=0)
+    expected.update(causes)
+    assert row['inbox_store'] == dict(expected, body_reads=bodies, replacements=sum(causes.values()))
+    assert all(type(count) is int for count in row['inbox_store'].values())
+
+
+def test_store_replacements_classify_directory_creation_removal_and_replacement(inboxes):
+    svc, _, _ = inboxes
+    check_inbox_counts(svc, 1, cold=1)
+    imports = svc.runtime / 'post/imports'
+    imports.mkdir()
+    service.Service.inboxes(svc)
+    imports.rename(imports.with_name('previous'))
+    imports.mkdir()
+    service.Service.inboxes(svc)
+    imports.rmdir()
+    service.Service.inboxes(svc)
+    check_inbox_counts(svc, 3, directory=3)
+    service.Service.inboxes(svc)
+    check_inbox_counts(svc)
+
+
+def test_only_aged_absent_directories_can_count_as_inherited_time_alone(inboxes):
+    svc, _, clock = inboxes
+    check_inbox_counts(svc, 1, cold=1)
+    folder = svc.runtime / 'post'
+
+    # All three absent directories inherit one changed parent time.
+    def move_parent_time():
+        changed = clock.ns
+        os.utime(folder, ns=(changed, changed))
+        clock.ns = folder.stat().st_mtime_ns + post.POST_TIMESTAMP_TICK_NS
+
+    move_parent_time()
+    clock.ns += 1
+    service.Service.inboxes(svc)
+    check_inbox_counts(svc, 1, absent_directory_time=1)
+    move_parent_time()
+    (svc.runtime.parent / 'ship.toml').write_text('[ship]\n# new declaration\n')
+    clock.ns += 1
+    service.Service.inboxes(svc)
+    check_inbox_counts(svc, 1, file=1)
+    move_parent_time()  # exactly at the tick is still young
+    service.Service.inboxes(svc)
+    assert svc.inbox_projection is None
+    check_inbox_counts(svc, 1, young=1)
+    clock.ns += 1
+    service.Service.inboxes(svc)
+    check_inbox_counts(svc, 1, cold=1)
+
+
+def test_inventory_counts_actual_bodies_on_append_replace_remove_and_reuse(inboxes, monkeypatch):
+    svc, order, clock = inboxes
+    check_inbox_counts(svc, 1, cold=1)
+    store = svc.store
+    reads = []
+    original = post.post_dir.read_bytes
+
+    def observe(path, *args, **kwargs):
+        data = original(path, *args, **kwargs)
+        if path.parent == store.dir:
+            reads.append(path.name)
+        return data
+
+    monkeypatch.setattr(post.post_dir, 'read_bytes', observe)
+    added = store.dir / 'ord-added.json'
+    existing = store.dir / f'{order.id}.json'
+
+    def refresh(*expected):
+        # Distinct directory stamps even on a coarse filesystem.
+        os.utime(store.dir, ns=(clock.ns, clock.ns))
+        clock.ns += 10_000_000_000
+        reads.clear()
+        service.Service.inboxes(svc)
+        assert svc.store is store
+        assert sorted(reads) == sorted(path.name for path in expected)
+        check_inbox_counts(svc, len(expected))
+
+    durable.replace_file(added, replace(order, id=added.stem).to_json())
+    refresh(added)
+    refresh()  # same two entries, both bodies reused
+    durable.replace_file(added, replace(order, id=added.stem, body='edited').to_json())
+    refresh(added, existing)
+    added.unlink()
+    refresh(existing)
+
+
+def test_imported_body_counts_once_and_suspended_delivery_is_excluded(inboxes, monkeypatch):
+    svc, order, _ = inboxes
+    check_inbox_counts(svc, 1, cold=1)
+    path = svc.store.dir / f'{order.id}.json'
+    imported = svc.runtime / 'post/imports' / path.name
+    imported.parent.mkdir()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    imported.write_text(json.dumps(dict(origin='ship', context=False, sha256=digest)))
+    reads = []
+    original = post.post_dir.read_bytes
+
+    def observe(source, *args, **kwargs):
+        data = original(source, *args, **kwargs)
+        if source == path:
+            reads.append(source)
+        return data
+
+    def checkpoint(duty):
+        assert duty == 'inboxes'
+        if len(reads) == 1:
+            with post.suspend_reading(), post.reading_pass(store=svc.store, fresh=True, filed_to='worker'):
+                svc.store._cache_at = None
+                svc.store._validated.clear()
+                svc.store.all()
+
+    svc._accounting_tick = True
+    svc.mail_checkpoint = checkpoint
+    monkeypatch.setattr(post.post_dir, 'read_bytes', observe)
+    service.Service.inboxes(svc)
+    assert reads == [path, path]
+    check_inbox_counts(svc, 1, directory=1)
+
+
+def test_incomplete_and_failed_passes_keep_only_work_done(inboxes, monkeypatch):
+    svc, _, _ = inboxes
+    check_inbox_counts(svc, 1, cold=1)
+    (svc.store.dir / 'ignored.json').mkdir()
+    with monkeypatch.context() as patch:
+        def unavailable(_):
+            raise OSError('inputs unavailable')
+        patch.setattr(service_inbox, 'inputs', unavailable)
+        service.Service.inboxes(svc)
+    assert svc.inbox_certificate is None
+    check_inbox_counts(svc, 1, unknown=1)
+
+    def fail(_):
+        raise RuntimeError('failed after reading')
+    monkeypatch.setattr(post, 'render_inbox_reading', fail)
+    with pytest.raises(RuntimeError, match='failed after reading'):
+        service.Service.inboxes(svc)
+    assert svc.inbox_certificate is None
+    check_inbox_counts(svc, 1, cold=1)
+    post.Store(svc.runtime).all()
+    assert svc.service_timings.inbox_store is None
+
+
+def test_parse_failure_counts_each_read_but_a_failed_open_counts_none(inboxes, monkeypatch):
+    svc, order, _ = inboxes
+    check_inbox_counts(svc, 1, cold=1)
+    path = svc.store.dir / f'{order.id}.json'
+    (svc.runtime / 'post/addressed').mkdir()
+    path.write_text('{')
+    with pytest.raises(json.JSONDecodeError):
+        service.Service.inboxes(svc)
+    # The failed inventory proof and the ordinary renderer each read the body.
+    check_inbox_counts(svc, 2, directory=1)
+    original = post.post_dir.read_text
+
+    def unreadable(source, **kwargs):
+        if source == path:
+            raise PermissionError('unreadable')
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(post.post_dir, 'read_text', unreadable)
+    with pytest.raises(PermissionError):
+        service.Service.inboxes(svc)
+    check_inbox_counts(svc, 0, cold=1)

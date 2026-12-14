@@ -289,3 +289,32 @@ def test_a_jailed_seat_adds_a_bubblewrap_check(drydock: Path, monkeypatch):
     monkeypatch.setattr(doctor, "program_version", lambda argv: None if argv[0] == "bwrap" else "1.0")
     check = next(c for c in doctor.checks(ship) if c.name == "sandbox")
     assert not check.passed and "install bubblewrap, or set sandbox = false" in check.detail
+
+
+def test_doctor_and_status_with_old_and_extended_timing_lines(drydock, capsys, monkeypatch):
+    from quarterdeck import post, service, service_timing
+
+    monkeypatch.delenv('QD_TMUX_SOCKET', raising=False)
+    svc = service.Service.__new__(service.Service)
+    svc.ship = load(drydock)
+    svc.runtime = svc.ship.runtime
+    svc.store = post.Store(svc.runtime)
+    svc.log_path = svc.runtime / 'log' / 'service.jsonl'
+    svc.pass_had_work = False
+    timing = service_timing.Timings()
+    svc.service_timings = timing
+    for extended in (False, True):
+        with timing.measure('inboxes'):
+            if extended:
+                svc.inboxes()
+        timing.since -= service_timing.INTERVAL
+        timing.publish(svc.log)
+        row = json.loads(svc.log_path.read_text().splitlines()[-1])
+        assert row['event'] == 'service-timing' and not svc.pass_had_work
+        assert ('inbox_store' in row) is extended
+        assert row['duties']['inboxes']['calls'] == 1
+        assert set(row['duties']['inboxes']) == {'calls', 'wall', 'cpu', 'max_wall', 'max_cpu'}
+        code, out = run(capsys, '--ship', str(drydock), 'doctor')
+        assert code == 1 and 'FAIL  service · down' in out
+        code, out = run(capsys, '--ship', str(drydock), '--json', 'status')
+        assert code == 0 and json.loads(out)['facts']['service'] == 'down'

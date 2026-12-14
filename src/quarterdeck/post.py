@@ -46,6 +46,7 @@ class _Reading:
     delivery_candidates: bool = False
     delivery_attempts: _DeliveryAttemptPass | None = None
     observe_store: tuple[Path, Callable] | None = None
+    observe_body: tuple[Store, Callable] | None = None
     names_complete: bool = True
     filed_to: str | None = None
 
@@ -90,12 +91,14 @@ def delivery_candidate_results(runtime):
 
 @contextmanager
 def reading_pass(*, store=None, attempts=None, delivery_candidates=False, observe_store=None, fresh=False,
-                 filed_to=None):
+                 filed_to=None, on_body_read=None):
     """One post/attempt view for a read-only presentation, discarded when it ends."""
     if not fresh and _READING.get() is not None:
         yield
         return
     reading = _Reading(delivery_candidates=delivery_candidates, observe_store=observe_store, filed_to=filed_to)
+    if on_body_read is not None:
+        reading.observe_body = (store, on_body_read)
     readers = _READERS.get()
     if readers is not None:
         reading.stores = readers.stores
@@ -591,6 +594,20 @@ class Store:
             reading.values['complete_store', key] = (loaded[0], before, generation())
         return loaded
 
+    def _read_body(self, path, read):
+        """Count a returned body before parsing it, only in the observing presentation."""
+        reading = _READING.get()
+        observer = reading.observe_body if reading is not None else None
+        if observer is None or observer[0] is not self:
+            return read(path)
+        try:
+            data = read(path)
+        except UnicodeDecodeError:
+            observer[1]()  # the bytes were read, even if they were not text
+            raise
+        observer[1]()
+        return data
+
     def _refresh_messages(self, children, context, started):
         """Reuse immutable files only after a complete, unchanged identity inventory."""
         from .fleet_post import local_view, provenance, stable_bytes, unrouted
@@ -639,9 +656,10 @@ class Store:
                     # The import record was read above (or known absent from the listing): local_view and its
                     # route lookup take it as read, so each message's files are read once.
                     if record is None:
-                        message = local_view(runtime, Message.from_json(post_dir.read_text(path)), imported=None)
+                        text = self._read_body(path, post_dir.read_text)
+                        message = local_view(runtime, Message.from_json(text), imported=None)
                     else:
-                        data = stable_bytes(path)
+                        data = self._read_body(path, stable_bytes)
                         message = local_view(runtime, Message.from_json(data.decode('utf-8')), data=data,
                                              imported=record)
                 except post_dir.NotRegular:
@@ -704,8 +722,9 @@ class Store:
                     # The import record is read once, and passed on to the view and, below, the route lookup.
                     imported = imports[path.stem] = provenance(self.dir.parent.parent, path.stem)
                     if imported is None:
-                        return local_view(self.dir.parent.parent, Message.from_json(path.read_text()), imported=None)
-                    data = stable_bytes(path)
+                        text = self._read_body(path, type(path).read_text)
+                        return local_view(self.dir.parent.parent, Message.from_json(text), imported=None)
+                    data = self._read_body(path, stable_bytes)
                     return local_view(self.dir.parent.parent, Message.from_json(data.decode('utf-8')), data=data,
                                       imported=imported)
 

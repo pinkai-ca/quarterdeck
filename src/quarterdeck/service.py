@@ -2019,7 +2019,8 @@ class Service:
 
     def inboxes(self) -> None:
         from . import service_inbox
-        service_inbox.refresh(self)
+        with Service.timings(self).inbox_sample() as sample:
+            service_inbox.refresh(self, sample)
 
     def file_drops(self) -> None:
         """File each seat's drop. The service sets the sender from the folder; a refusal is held and logged once.

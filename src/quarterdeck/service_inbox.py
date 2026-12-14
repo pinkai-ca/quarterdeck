@@ -6,10 +6,12 @@ import stat
 import time
 
 from . import fleet_post, forward_post, post, post_dir, post_notices, trusted_files
+from .service_timing import InboxReplacement
 from .ship import ShipError
 
 
 FULL_INTERVAL = 600  # seconds between complete inbox renders
+PROJECTION_DIRECTORIES = ('imports', 'addressed', 'forwarded')
 
 
 @dataclass(frozen=True)
@@ -77,7 +79,7 @@ def inputs(service):
     journals = sorted(forward_post.declared(runtime))
     projection = (
         observe.stamp(runtime.parent / 'ship.toml'),
-        *(observe.stamp(runtime / 'post' / name, directory=True) for name in ('imports', 'addressed', 'forwarded')),
+        *(observe.stamp(runtime / 'post' / name, directory=True) for name in PROJECTION_DIRECTORIES),
         *(observe.stamp(trusted_files.path(runtime, name, trusted_files.COMPACTION)) for name in journals),
     )
     folder = runtime / 'post' / 'inbox'
@@ -152,7 +154,38 @@ def affected(runtime, before, after):
     return names
 
 
-def refresh(service):
+def replacement_cause(prior, before, started):
+    """Classify a replacement already made, using only the projection that decided it."""
+    if before is None:
+        return InboxReplacement.UNKNOWN
+    if not all(item.aged(started) for item in before.projection):
+        return InboxReplacement.YOUNG
+    if prior is None:
+        return InboxReplacement.COLD
+    roles, previous = prior
+    if roles != before.roles or len(previous) != len(before.projection):
+        return InboxReplacement.UNKNOWN
+
+    # The declaration precedes the directories, then come the journal files.
+    # A real directory change wins over a file change. Either rules out
+    # attributing the replacement solely to an absent directory's parent time.
+    cause = InboxReplacement.UNKNOWN
+    for index, (old, new) in enumerate(zip(previous, before.projection)):
+        if old == new:
+            continue
+        if old.ancestors != new.ancestors:
+            return InboxReplacement.DIRECTORY
+        if 1 <= index <= len(PROJECTION_DIRECTORIES):
+            if old.file is not None or new.file is not None:
+                return InboxReplacement.DIRECTORY
+            if cause is InboxReplacement.UNKNOWN:
+                cause = InboxReplacement.ABSENT_DIRECTORY_TIME
+        else:
+            cause = InboxReplacement.FILE
+    return cause
+
+
+def refresh(service, sample):
     monotonic = time.monotonic()
     started, clock = time.time_ns(), post.now()
     previous = getattr(service, 'inbox_certificate', None)
@@ -167,6 +200,7 @@ def refresh(service):
     if (projection != prior_projection or before is None
             or not all(item.aged(started) for item in before.projection)):
         service.store = post.Store(service.runtime)
+        sample.replacement = replacement_cause(prior_projection, before, started)
 
     reuse = (monotonic < getattr(service, 'inbox_full_due', 0)
              and previous is not None and before is not None and previous.usable(before, started, clock))
@@ -176,7 +210,7 @@ def refresh(service):
         return
 
     store = service.store
-    with post.reading_pass(store=store, delivery_candidates=True, fresh=True):
+    with post.reading_pass(store=store, delivery_candidates=True, fresh=True, on_body_read=sample.body_read):
         context = post.InboxContext(store)
         if reuse and before.messages == previous.inputs.messages:
             inventory = previous.inventory
