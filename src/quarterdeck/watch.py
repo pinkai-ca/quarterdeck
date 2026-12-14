@@ -13,7 +13,7 @@ import json
 import os
 import sqlite3
 import tempfile
-import weakref
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
@@ -518,7 +518,8 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
         inside = _caller_jailed(ship)
         data['key_pools'] = [keyfile.status_line(pool, jailed_caller=inside) for pool in keyed]
     memo = reading_scope._READING.get()
-    inventory = memo.inventory if isinstance(memo, HeldReadings) else None
+    # A copied reading context alone does not own a witness on another thread.
+    inventory = memo.inventory if isinstance(memo, HeldReadings) and memo.inventory.active else None
     data['native_records'] = None
     opened = None
     try:
@@ -1183,11 +1184,25 @@ class _HeldStore:
         return None
 
 
-class _SourceInventory:
-    """One status worker, one ledger. SQLite data_version is local to a connection."""
+class _SourceInventory(threading.local):
+    """The witness and its data_version cache belong to one thread for one job."""
 
     def __init__(self):
+        self.active = False
         self.identity = self.witness = self.saved = None
+
+    @contextmanager
+    def job(self):
+        """Nested collections borrow the outer job's witness. Only its opener closes it."""
+        if self.active:
+            yield
+            return
+        self.active = True
+        try:
+            yield
+        finally:
+            self.active = False
+            self.close()
 
     def close(self):
         if self.witness is not None:
@@ -1248,7 +1263,6 @@ class HeldReadings(dict):
         self.used = set()
         # Separate from per-record pruning, including on metadata-only passes.
         self.inventory = _SourceInventory()
-        weakref.finalize(self, self.inventory.close)
 
     def __setitem__(self, key, value):
         self.used.add(key)
@@ -1262,7 +1276,9 @@ def held_readings(memo: HeldReadings):
     memo.used = set()
     token = reading_scope._READING.set(memo)
     try:
-        yield memo
+        # A direct collection is a complete job unless a longer owner surrounds it.
+        with memo.inventory.job():
+            yield memo
     finally:
         reading_scope._READING.reset(token)
         for key in [key for key in memo if key not in memo.used]:

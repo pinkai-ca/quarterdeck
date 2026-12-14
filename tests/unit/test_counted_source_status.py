@@ -331,6 +331,14 @@ def scans(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def memo():
+    """Several status collections within the same inventory job."""
+    readings = watch.HeldReadings()
+    with readings.inventory.job():
+        yield readings
+
+
 def held_status(memo, current):
     with watch.held_readings(memo):
         return watch.status_reading(current, SimpleNamespace())
@@ -373,7 +381,7 @@ def test_one_committed_alert_on_every_line_path_without_inventory(tmp_path, monk
         svc.ledger.close()
 
 
-def test_planned_loss_and_return_invalidate_both_publications_after_commit(tmp_path, monkeypatch):
+def test_planned_loss_and_return_invalidate_both_publications_after_commit(tmp_path, monkeypatch, memo):
     svc, _, source, _ = planning_world(tmp_path, monkeypatch)
     line = svc.runtime / presentation.NAME
     whole = status_snapshot.path(svc.runtime)
@@ -381,7 +389,6 @@ def test_planned_loss_and_return_invalidate_both_publications_after_commit(tmp_p
     try:
         svc.account_records()
         raw = source.read_bytes()
-        memo = watch.HeldReadings()
         assert held_status(memo, svc.ship)['native_records'] == SourceCounts()
         for lost in (True, False):
             line.write_text('previous line')
@@ -445,9 +452,8 @@ def test_worker_reuses_counts_across_whole_readings_and_metadata(tmp_path, monke
             db.execute('SELECT 1')
 
 
-def test_expiry_is_from_computation_and_doctor_always_reads(tmp_path, monkeypatch, scans):
+def test_expiry_is_from_computation_and_doctor_always_reads(tmp_path, monkeypatch, scans, memo):
     w = world(tmp_path, monkeypatch)
-    memo = watch.HeldReadings()
     monkeypatch.setattr(watch, 'monotonic', w.clock.monotonic)
     try:
         assert errors(w) == []
@@ -467,9 +473,8 @@ def test_expiry_is_from_computation_and_doctor_always_reads(tmp_path, monkeypatc
         w.svc.ledger.close()
 
 
-def test_commit_invalidates_immediately_and_cache_never_holds_a_read_lock(tmp_path, monkeypatch, scans):
+def test_commit_invalidates_immediately_and_cache_never_holds_a_read_lock(tmp_path, monkeypatch, scans, memo):
     w = world(tmp_path, monkeypatch)
-    memo = watch.HeldReadings()
     try:
         assert errors(w) == []
         assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
@@ -488,10 +493,9 @@ def test_commit_invalidates_immediately_and_cache_never_holds_a_read_lock(tmp_pa
         w.svc.ledger.close()
 
 
-def test_replacement_and_other_ledgers_evict_and_close_the_witness(tmp_path, monkeypatch, scans):
+def test_replacement_and_other_ledgers_evict_and_close_the_witness(tmp_path, monkeypatch, scans, memo):
     w = world(tmp_path, monkeypatch)
     other = ship.Ship(tmp_path / 'other', 'other', 'operator', tmp_path, {}, {}, {})
-    memo = watch.HeldReadings()
     path = w.svc.ledger.path
     w.svc.ledger.close()
     with Ledger(other.runtime / 'ledger.sqlite'):
@@ -512,9 +516,8 @@ def test_replacement_and_other_ledgers_evict_and_close_the_witness(tmp_path, mon
 
 
 @pytest.mark.parametrize('change', ['between-opens', 'witness-open', 'during-count', 'removed', 'commit'])
-def test_changed_ledger_cannot_publish_or_cache_a_count(tmp_path, monkeypatch, change):
+def test_changed_ledger_cannot_publish_or_cache_a_count(tmp_path, monkeypatch, change, memo):
     w = world(tmp_path, monkeypatch)
-    memo = watch.HeldReadings()
     path = w.svc.ledger.path
     new_path = tmp_path / 'new' / 'ledger.sqlite'
     with Ledger(new_path) as new:
@@ -559,10 +562,9 @@ def test_changed_ledger_cannot_publish_or_cache_a_count(tmp_path, monkeypatch, c
     assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts(without_rows=1)
 
 
-def test_unavailable_revision_discards_the_entry(tmp_path, monkeypatch, scans):
+def test_unavailable_revision_discards_the_entry(tmp_path, monkeypatch, scans, memo):
     w = world(tmp_path, monkeypatch)
     w.svc.ledger.close()
-    memo = watch.HeldReadings()
     assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
     witness = memo.inventory.witness
     witness.set_authorizer(lambda *args: sqlite3.SQLITE_DENY)
@@ -572,9 +574,8 @@ def test_unavailable_revision_discards_the_entry(tmp_path, monkeypatch, scans):
     assert len(scans) == 2
 
 
-def test_unreadable_source_metadata_is_rechecked(tmp_path, monkeypatch, scans):
+def test_unreadable_source_metadata_is_rechecked(tmp_path, monkeypatch, scans, memo):
     w = world(tmp_path, monkeypatch)
-    memo = watch.HeldReadings()
     try:
         assert errors(w) == []
         with monkeypatch.context() as patch:

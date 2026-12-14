@@ -87,7 +87,7 @@ def test_unknown_does_not_reuse_or_cache_a_retirement_and_recovers_without_write
     memo = watch.HeldReadings()
     monkeypatch.setattr(watch, 'seats', lambda *args: [])
     tmux = SimpleNamespace()
-    try:
+    with memo.inventory.job():
         retired = SourceCounts(retired=1)
         lost = SourceCounts(without_rows=1, newly_gone=1)
         assert held(memo, current)['native_records'] == retired
@@ -109,8 +109,6 @@ def test_unknown_does_not_reuse_or_cache_a_retirement_and_recovers_without_write
             assert data['facts'].source_loss is declared
             assert watch.refresh_post(kept).source_loss is declared
             assert path.read_bytes() == before
-    finally:
-        memo.inventory.close()
 
 
 def test_runtime_reload_is_explicit_and_read_failures_are_conservative(tmp_path, monkeypatch):
@@ -151,7 +149,7 @@ def test_unread_ownership_still_requires_a_stable_ledger(tmp_path, monkeypatch):
             gone(other, tmp_path / 'two')
         return counts
 
-    try:
+    with memo.inventory.job():
         with monkeypatch.context() as patch:
             patch.setattr(Ledger, 'source_counts', change)
             data = held(memo, partial)
@@ -159,8 +157,6 @@ def test_unread_ownership_still_requires_a_stable_ledger(tmp_path, monkeypatch):
         assert data['native_records_note'] == 'counts unavailable during ledger change'
         assert held(memo, partial)['native_records'] == SourceCounts(with_rows=2, newly_gone=2)
         assert memo.inventory.saved is None
-    finally:
-        memo.inventory.close()
 
 
 def test_unknown_ownership_does_not_promote_history_or_hide_other_failures(tmp_path):

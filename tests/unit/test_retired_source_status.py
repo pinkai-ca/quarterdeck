@@ -68,7 +68,7 @@ def test_retired_checkpoint_and_committed_loss_survive_redeclaration(tmp_path, m
         return count(book, seats)
 
     monkeypatch.setattr(Ledger, 'source_counts', observed)
-    try:
+    with memo.inventory.job():
         before, kept = watch.collect(current, SimpleNamespace())
         assert before.source_loss is False and ALERT not in before.line()
         assert held(memo, current)['native_records'] == retired
@@ -97,8 +97,6 @@ def test_retired_checkpoint_and_committed_loss_survive_redeclaration(tmp_path, m
             check = doctor.native_record_check(current.runtime)
             assert check.passed is not declared and check.detail == expected.detail()
             assert path.read_bytes() == original
-    finally:
-        memo.inventory.close()
 
 
 def test_folder_reappearance_and_metadata_failure_invalidate_cached_retirement(tmp_path, monkeypatch):
@@ -122,7 +120,7 @@ def test_folder_reappearance_and_metadata_failure_invalidate_cached_retirement(t
         assert reading['facts'].source_loss is active
         assert doctor.native_record_check(current.runtime).passed is not active
 
-    try:
+    with memo.inventory.job():
         check(False)
         folder.mkdir(parents=True)
         check(True)
@@ -133,8 +131,6 @@ def test_folder_reappearance_and_metadata_failure_invalidate_cached_retirement(t
             check(True)
             assert memo.inventory.saved is None
         check(False)
-    finally:
-        memo.inventory.close()
 
 
 @pytest.mark.parametrize('change', ['turn', 'launch', 'checkpoint', 'malformed', 'unknown'])

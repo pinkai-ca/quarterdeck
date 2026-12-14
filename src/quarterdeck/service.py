@@ -26,6 +26,7 @@ from contextlib import ExitStack, contextmanager
 from typing import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -253,7 +254,8 @@ class Service:
             observe(getattr(self, 'log_path', None))  # its stop's rows go to this log, by a writer of their own
         try:
             from .harness.service_scans import background_scans
-            with stop.installed(), background_scans(lambda: service_wait.defer(self)):
+            with (self.status_readings.inventory.job(), stop.installed(),
+                  background_scans(lambda: service_wait.defer(self))):
                 self.claim_service_start = None
                 try:
                     info = servicectl.lock_path(self.runtime).lstat()
@@ -286,8 +288,6 @@ class Service:
         finally:
             try:
                 status_closed = self.status_reader is None or self.status_reader.close()
-                if (readings := getattr(self, 'status_readings', None)) is not None:
-                    readings.inventory.close()
                 arrival_status.clear()
                 arrivals.close()
                 beat_stop.set()
@@ -413,7 +413,7 @@ class Service:
         return self.service_timings
 
     def tick(self) -> None:
-        with self.timings().measure('pass'):
+        with self.status_readings.inventory.job(), self.timings().measure('pass'):
             self._tick()
         self.timings().publish(self.log)
 
@@ -992,6 +992,11 @@ class Service:
                     facts.clear()
         self.status_inputs = (post_now, self.status_inputs[1] if done == 'post' else other_now, accounting)
 
+    @cached_property
+    def status_readings(self):
+        from .watch import HeldReadings
+        return HeldReadings()
+
     def publish_status(self) -> bool:
         """Publish a full or partial collection. A declined refresh falls back to a full read."""
         if (prepared := getattr(self, 'status_prepared', None)) is not None:
@@ -1004,9 +1009,6 @@ class Service:
         self.status_request = ('full', frozenset())  # a request is used once; a direct call collects in full
         kept = getattr(self, 'status_kept', None)
         sample = getattr(self, 'status_sample', None)
-        if getattr(self, 'status_readings', None) is None:
-            from .watch import HeldReadings
-            self.status_readings = HeldReadings()
         from .fleet_post import status_worklist
         from .watch import held_readings
         # An unchanged native record is read once across collections, not again in each (watch.HeldReadings).

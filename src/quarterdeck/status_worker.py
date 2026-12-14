@@ -1,6 +1,5 @@
 """One service-owned status reader. Its sole output to the publisher is an unpublished reading."""
 
-from contextlib import closing
 from dataclasses import dataclass
 import json
 import os
@@ -39,7 +38,7 @@ def _worker(channel, owner):
     from . import watch
 
     readings = watch.HeldReadings()
-    with closing(readings.inventory):
+    with readings.inventory.job():
         _jobs(channel, owner, readings)
 
 
