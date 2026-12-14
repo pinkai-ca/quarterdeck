@@ -165,8 +165,9 @@ def test_the_door_never_types_into_a_human_session(drydock: Path, tmux: Tmux):
     door = Door(desk)
     assert str(door.reading()) == "obstructed: a human's session, its watch delivers"  # law: one-door
     assert door.deliver("anything").result == "withheld"
-    time.sleep(0.3)
-    assert desk.harness.screen(tmux.capture(desk.pane().id)).box == ""
+    # The withheld delivery returned without typing; wait for the drawn box (an event, not a time) and read it empty.
+    drawn = wait_for(lambda: (screen := desk.harness.screen(tmux.capture(desk.pane().id))).box is not None and screen)
+    assert drawn.box == ""
 
 
 def test_an_empty_box_without_a_record_receipt_stays_unconfirmed(drydock: Path, tmux: Tmux, monkeypatch):
