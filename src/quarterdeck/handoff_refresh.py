@@ -877,8 +877,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
 
     def take_over(data):
         nonlocal verified
-        from . import compaction
-        if not _can_take_over(seat, acting) or not compaction.manual_ready(seat, data, store, selected, screen):
+        if not _counted_takeover(seat, acting, data, store, selected, screen):
             return False
         verified = data['attestation']
         return True
@@ -1112,6 +1111,29 @@ def act(service, data) -> str:
                     'nothing was ended')
 
 
+def _counted_takeover(seat, acting, data, store, selected, screen) -> bool:
+    """The counted recheck's takeover decision (check's take_over), as before: the act may take over, and
+    manual_ready's proof holds. Where it refuses, the fixed label of what refused is logged from this same evaluation."""
+    from . import compaction
+    refused = ('takeover-not-allowed' if not _can_take_over(seat, acting)
+               else compaction.manual_ready_refusal(seat, data, store, selected, screen))
+    if refused is not None:
+        _log_counted_refusal(seat, refused)
+        return False
+    return True
+
+
+def _log_counted_refusal(seat, label: str) -> None:
+    """One line in the service's log when the counted recheck refuses a manual takeover (compaction_hold): the fixed
+    label of the first predicate that differed, as the deciding evaluation gave it, and the act's path where it runs
+    under its labelled limit. Nothing is read again to explain it; a log that cannot be written changes nothing."""
+    from .servicectl import append_log
+    try:
+        append_log(seat.ship.runtime, 'counted-fresh-refused', seat=seat.name, path=post.limit_name(), reason=label)
+    except OSError:
+        pass
+
+
 def compaction_hold(runtime, name, *, published=(), takeover=None) -> str | None:
     """Why this seat's compaction journal holds a refresh, or None, read by compaction's own reader. It holds what
     could start or recover the seat, or publish its messages: a readiness ('ready'), the seat's automatic attestation,
@@ -1158,6 +1180,15 @@ def _disarm_unless_held(seat) -> str | None:
 
 
 def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None, acting=None, explicit_start=None) -> str:
+    """The act under its claim (_claimed_act), its shared limit named by its path: 'direct' for the explicit counted
+    fresh start (Seat._fresh_with_counted_handoff), 'queued' for the service's refresh request."""
+    with post.limit_label('direct' if explicit_start is not None else 'queued'):
+        return _claimed_act(service, seat, store, desk, name, order_id, reason, count=count, acting=acting,
+                            explicit_start=explicit_start)
+
+
+def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=None, acting=None,
+                 explicit_start=None) -> str:
     """The act under its claim: every check, the one use, the notice, every check again, then the start.
 
     The notices go to the desk, never to the old conversation of the seat being started: where that seat is the desk

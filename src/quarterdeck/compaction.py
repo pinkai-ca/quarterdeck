@@ -787,40 +787,96 @@ def manual_ready(seat, data, store, selected, screen):
     The counted fresh check owns the independent holds, including protected work and other lifecycle requests.
     The gate's saved label alone cannot establish the turn, the automatic control or current execution.
     """
+    return manual_ready_refusal(seat, data, store, selected, screen) is None
+
+
+def manual_ready_refusal(seat, data, store, selected, screen):
+    """manual_ready's proof, as the fixed label of the first predicate that differed, or None where it is proved.
+
+    The predicates are evaluated in manual_ready's order, each only once and only where every earlier one held, so
+    the decision and everything it reads are unchanged; the label only names which one refused. A label is a fixed
+    word and never carries screen, record, handoff or message data.
+    """
     from dataclasses import replace
     from . import handoff_refresh, idle
 
     order, handoff, evidence = selected
     ready, intent = data['ready'], data['attestation']
-    if (seat.session.human or not seat.spec.up or screen.unknown or data.get('reading_unknown')
-            or data['transition'] is not None
-            or not ready or not intent or intent.get('refused') or not intent['revision'] or intent['binding'] != ready
-            or data.get('manual_revision') != intent['revision']
-            or not isinstance(data.get('manual'), str) or not data['manual'].startswith(GATE_UNKNOWN)
-            or not handoff_refresh.threshold_reserves(seat, order, handoff, data)):
-        return False
+    if seat.session.human:
+        return 'human-session'
+    if not seat.spec.up:
+        return 'seat-not-up'
+    if screen.unknown:
+        return 'screen-unknown'
+    if data.get('reading_unknown'):
+        return 'reading-unknown'
+    if data['transition'] is not None:
+        return 'transition'
+    if not ready:
+        return 'not-ready'
+    if not intent:
+        return 'no-attestation'
+    if intent.get('refused'):
+        return 'attestation-refused'
+    if not intent['revision']:
+        return 'no-revision'
+    if intent['binding'] != ready:
+        return 'binding-not-ready'
+    if data.get('manual_revision') != intent['revision']:
+        return 'manual-revision'
+    if not isinstance(data.get('manual'), str) or not data['manual'].startswith(GATE_UNKNOWN):
+        return 'manual-not-gate-unknown'
+    if not handoff_refresh.threshold_reserves(seat, order, handoff, data):
+        return 'threshold-not-reserved'
     report = decode(intent['report'])
-    if (refusal(seat.name, data, report) or report.kind != 'report' or store.get(report.id) != report
-            or report.at < handoff.at):
-        return False
+    if refusal(seat.name, data, report):
+        return 'report-refused'
+    if report.kind != 'report':
+        return 'report-kind'
+    if store.get(report.id) != report:
+        return 'report-not-stored'
+    if report.at < handoff.at:
+        return 'report-before-handoff'
     record, reading, launched = current(seat)
-    if (not reading.complete or not reading.turn or not reading.state.last_input_at
-            or reading.count < seat.spec.fresh_after_compactions or reading.count != data['count']
-            or data['source_launch'] != key_for(launched)
-            or data['source'] != dict(record=str(record), harness=seat.spec.harness, conversation=reading.conversation)
-            or not reading.matches_prefix(data['extent'], data['digest'])
-            or not valid_binding(seat, data, reading, ready)
-            or evidence.get('turn') != _posting_turn(seat, record, reading)):
-        return False
+    if not reading.complete:
+        return 'reading-incomplete'
+    if not reading.turn:
+        return 'reading-no-turn'
+    if not reading.state.last_input_at:
+        return 'reading-no-input'
+    if reading.count < seat.spec.fresh_after_compactions:
+        return 'count-below-threshold'
+    if reading.count != data['count']:
+        return 'count-changed'
+    if data['source_launch'] != key_for(launched):
+        return 'source-launch'
+    if data['source'] != dict(record=str(record), harness=seat.spec.harness, conversation=reading.conversation):
+        return 'source-record'
+    if not reading.matches_prefix(data['extent'], data['digest']):
+        return 'record-prefix'
+    if not valid_binding(seat, data, reading, ready):
+        return 'binding-invalid'
+    if evidence.get('turn') != _posting_turn(seat, record, reading):
+        return 'posting-turn'
     # Only waiting input has already been lifted. A known tool, even beside an unknown one, still holds.
     state = replace(reading.state, queued=(), queue_error=None)
     hold = idle.check(state)
-    if (not hold or hold.dimension != 'tools-unknown' or state.active_tools or state.open_tool
-            or not state.completed_turns or not state.completed_turns[-1].ended
-            or report.at > state.completed_turns[-1].ended):
-        return False
+    if not hold or hold.dimension != 'tools-unknown':
+        return 'idle-not-tools-unknown'
+    if state.active_tools:
+        return 'active-tools'
+    if state.open_tool:
+        return 'open-tool'
+    if not state.completed_turns:
+        return 'no-completed-turn'
+    if not state.completed_turns[-1].ended:
+        return 'last-turn-open'
+    if report.at > state.completed_turns[-1].ended:
+        return 'report-after-turn'
     _, hold, _ = idle.second(seat, state, hold, screen=screen)
-    return hold is not None and hold.dimension == 'tools-unknown'
+    if hold is None or hold.dimension != 'tools-unknown':
+        return 'second-reading'
+    return None
 
 
 def carried_handoff(seat, data):

@@ -267,6 +267,46 @@ def shared_limit(seconds: float):
 
 
 @contextmanager
+def limit_label(label: str):
+    """Name the act under the current shared limit (shared_limit) by a fixed label, so that each post admission it
+    waits for is logged with the seconds it waited and the budget that remained (_held). Nothing of the wait, the
+    budget or the decision changes. Without a shared limit it names nothing; a nested shared_limit is unnamed."""
+    limit = _LIMIT.get()
+    if limit is None:
+        yield
+        return
+    previous = limit.get('label')
+    limit['label'] = label
+    try:
+        yield
+    finally:
+        if previous is None:
+            limit.pop('label', None)
+        else:
+            limit['label'] = previous
+
+
+def limit_name() -> str | None:
+    """The fixed label of the act under the current shared limit, or None."""
+    limit = _LIMIT.get()
+    return limit.get('label') if limit is not None else None
+
+
+def _log_admission_wait(runtime: Path, seat: str, label: str, began: float, budget: float | None, bound: float,
+                        outcome: str) -> None:
+    """One line in the service's log: a named act's admission, its actual wait, the bound it waited under and the
+    shared budget that remained when it began (None once the act owns its post and the budget is lifted). Fixed labels
+    and seconds only; a log that cannot be written changes nothing."""
+    from .servicectl import append_log
+    try:
+        append_log(runtime, 'counted-fresh-admission', seat=seat, path=label, outcome=outcome,
+                   waited_s=round(time.monotonic() - began, 3), bound_s=round(bound, 3),
+                   budget_s=None if budget is None else round(budget, 3))
+    except OSError:
+        pass
+
+
+@contextmanager
 def service_pass(*, filed=None):
     """One service pass: an admission taken with the ordinary wait waits at most PASS_WAIT in all per seat. Once one
     seat's share is spent, each later admission of it in the pass makes one try without waiting: it is taken if the
@@ -325,6 +365,9 @@ def _bounded(seat: str, wait: float | None) -> tuple[float, dict | None]:
 def _held(runtime: Path, seat: str, wait: float | None):
     from . import ship_locks
     seconds, spent = _bounded(seat, wait)
+    limit = _LIMIT.get()
+    label = limit.get('label') if limit is not None else None
+    budget = None if label is None or limit['lifted'] else max(0.0, limit['deadline'] - time.monotonic())
     began = time.monotonic()
     stack = ExitStack()
     try:
@@ -333,9 +376,13 @@ def _held(runtime: Path, seat: str, wait: float | None):
     except ship_locks.Busy:
         if spent is not None:
             spent[seat] = PASS_WAIT  # its share is spent: later tries in this pass do not wait
+        if label is not None:
+            _log_admission_wait(runtime, seat, label, began, budget, seconds, 'busy')
         raise
     if spent is not None:
         spent[seat] = spent.get(seat, 0.0) + (time.monotonic() - began)
+    if label is not None:
+        _log_admission_wait(runtime, seat, label, began, budget, seconds, 'admitted')
     with stack:
         yield descriptor
 
