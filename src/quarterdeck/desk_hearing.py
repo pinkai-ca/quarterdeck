@@ -1,0 +1,635 @@
+"""The one route by which a systems seat brings back a desk that cannot hear: restart first, then a fresh start.
+
+By the standing orders, a desk that cannot hear is the one exception to its being the Admiral's alone. A systems
+seat of this ship files ``qd recover desk``; the service decides. The framework itself establishes, from evidence it
+keeps and reads again at the last safe point, all three of: a message still waiting for the desk ten minutes or more
+by its posted time; no inbox watch for ten minutes or more, observed under the desk's post admission on one watch
+generation of one launch (every registration writes a new generation, so the same generation later proves none came
+between, across a service restart too); and the Admiral quiet twenty minutes or more by the desk's own record.
+
+An unknown tool state alone may be admitted here, and only after every other idle requirement is read again on its
+own: the turn, the queue and its certainty, any known active work, a named input hold and the last input's timed
+completion. Every other hold of the ship stays: an occupied or unreadable box, the locks, the program's safe end, a
+refused conversation, recovery and write bounds.
+
+One episode takes one restart and, on a separate request, one fresh start. The step is chosen and bound to the
+episode when the request is filed, and the episode record moves before anything is ended, so a second copy of a
+step can never become the next one. Progress that cannot be read back is uncertain and is never repeated by itself.
+A watch seen armed again, or a launch this route did not make, ends the episode.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta
+import json
+import re
+import secrets
+
+from . import durable, post
+from .ship import ShipError
+
+REASON = 'desk cannot hear'
+WAITED = timedelta(minutes=10)
+ABSENT = timedelta(minutes=10)
+QUIET = timedelta(minutes=20)
+RESTART, FRESH = 'restart', 'fresh'
+ACTING, PROVED, REFUSED, UNCERTAIN, PENDING = 'acting', 'proved', 'refused', 'uncertain', 'readback pending'
+VERSION = 1
+# Two files of the desk's trusted folder, named here alone so that no reader's stamp moves for them.
+WATCH_ABSENCE = 'watch-absence.json'  # the desk's watch first seen absent, on one generation of one launch
+HEARING_RECOVERY = 'hearing-recovery.json'  # the episode of a systems seat's recovery of a desk that cannot hear
+
+
+class Unproved(Exception):
+    """A condition of the route is not established; its words are fixed and carry no content."""
+
+
+def _now() -> datetime:
+    return post.now()
+
+
+def _aware(text) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return at if at.tzinfo is not None else None
+
+
+def launch_key(seat) -> dict | None:
+    from . import compaction
+    launched = seat.launched()
+    return compaction.key_for(launched) if launched is not None else None
+
+
+def _read(path):
+    """The file's JSON, None when absent. Unreadable raises Unproved: unavailable evidence is never absence."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, UnicodeError):
+        raise Unproved('its evidence cannot be read') from None
+    if not isinstance(data, dict) or data.get('format') != VERSION:
+        raise Unproved('its evidence is not in its form')
+    return data
+
+
+def is_desk(seat) -> bool:
+    spec = getattr(seat, 'spec', None)
+    return getattr(spec, 'role', None) == 'desk' and getattr(getattr(seat, 'session', None), 'human', False)
+
+
+# --- the watch's absence, observed by the service on the desk alone -------------------------------------------------
+
+def absence_path(seat):
+    return seat.trusted / WATCH_ABSENCE
+
+
+def episode_path(seat):
+    return seat.trusted / HEARING_RECOVERY
+
+
+def _watch(seat):
+    """The watch reading and its generation, read together under the desk's post admission: a registration publishes
+    its generation and its watch file in two steps (inbox_watch.register), and admission orders them."""
+    with post.admission(seat.ship.runtime, seat.name):
+        return post.watch_reading(seat.ship.runtime, seat.name)
+
+
+def _generation(value) -> bool:
+    return isinstance(value, str) and len(value) == 32 and all(c in '0123456789abcdef' for c in value)
+
+
+def observe(seat, *, now: datetime | None = None) -> None:
+    """On the service's pass for the desk: keep when its watch was first seen absent, on one generation of one launch.
+
+    An armed watch ends the absence and any open episode. An unknown reading changes nothing and never qualifies."""
+    if not is_desk(seat):
+        return
+    complete(seat)  # a readback left pending by a slow join is finished here, never replayed
+    now = _now() if now is None else now
+    watch = _watch(seat)
+    launch = launch_key(seat)
+    path = absence_path(seat)
+    if watch.armed is True:
+        path.unlink(missing_ok=True)
+        _end_episode(seat, 'its watch was seen armed again')
+        return
+    if launch is None:
+        path.unlink(missing_ok=True)
+        return
+    if watch.armed is not False or not _generation(watch.generation):
+        return  # unknown: neither starts nor ends an absence
+    try:
+        data = _read(path)
+    except Unproved:
+        data = None  # replaced by a reading of this pass, whose 'since' starts now
+    if data is not None and data.get('launch') == launch and data.get('generation') == watch.generation:
+        return  # the same absence stands: its first sight is kept
+    durable.replace_file(path, json.dumps(dict(format=VERSION, launch=launch, generation=watch.generation,
+                                               since=now.isoformat())) + '\n')
+
+
+def absent_since(seat) -> datetime:
+    """The first sight of the absence that still stands now, on this launch and generation. Raises Unproved."""
+    watch = _watch(seat)
+    if watch.armed is True:
+        raise Unproved('its watch is armed')
+    if watch.armed is not False or not _generation(watch.generation):
+        raise Unproved('its watch state is unknown')
+    data = _read(absence_path(seat))
+    if data is None:
+        raise Unproved('no absence of its watch has been observed')
+    since = _aware(data.get('since'))
+    if since is None or data.get('launch') != launch_key(seat) or data.get('generation') != watch.generation:
+        raise Unproved('the observed absence is not of its current launch and watch')
+    return since
+
+
+# --- the three conditions -----------------------------------------------------------------------------------------
+
+def oldest_waiting(service, seat) -> datetime:
+    try:
+        waiting = service.attempts.undelivered(service.store, seat.name)
+        complete = service.store.inventory_complete() and service.attempts.inventory_complete()
+    except Exception:
+        raise Unproved('its waiting messages cannot be read') from None
+    if not complete:  # a partial reading can show as waiting a message already delivered
+        raise Unproved('its post or attempt inventory is incomplete')
+    times = [message.at for message in waiting]
+    if any(not isinstance(at, datetime) or at.utcoffset() is None for at in times):
+        raise Unproved('a waiting message has no readable posted time')
+    if not times:
+        raise Unproved('no message waits for it')
+    return min(times)
+
+
+def quiet_since(seat, now: datetime) -> datetime:
+    from . import person_quiet
+    try:
+        data = person_quiet.read(seat, now)
+    except Exception:
+        raise Unproved("the Admiral's quiet time cannot be read") from None
+    at = _aware(data.get('at')) if isinstance(data, dict) else None
+    if at is None or data.get('launch') != launch_key(seat):
+        raise Unproved("the Admiral's quiet time is unknown")
+    return at
+
+
+def conditions(service, seat, *, now: datetime | None = None, launch=None) -> dict:
+    """All three, measured now on the current launch (and on ``launch`` where one is required). Raises Unproved."""
+    now = _now() if now is None else now
+    current = launch_key(seat)
+    if current is None:
+        raise Unproved('it has no current launch')
+    if launch is not None and current != launch:
+        raise Unproved('its launch changed')
+    waited = oldest_waiting(service, seat)
+    if now - waited < WAITED:
+        raise Unproved('no message has waited ten minutes')
+    absent = absent_since(seat)
+    if now - absent < ABSENT:
+        raise Unproved('its watch has not been absent ten minutes')
+    quiet = quiet_since(seat, now)
+    if now - quiet < QUIET:
+        raise Unproved('the Admiral has not been quiet twenty minutes')
+    return dict(waited=waited.isoformat(), absent=absent.isoformat(), quiet=quiet.isoformat(), launch=current)
+
+
+# --- the idle reading, with an unknown tool state alone admitted --------------------------------------------------
+
+def admitted(seat, reading) -> str | None:
+    """None where the record holds nothing but, at most, an unknown tool state; else the hold's fixed words.
+
+    The label alone proves nothing: idle.check names the first reason only, and its explicit mode passes a queue
+    error. So every requirement is read again here on its own, in the ordinary mode, whether a hold was named or not:
+    the turn, the queue and its certainty, known active work, a named input hold and the last input's timed completion."""
+    from . import idle
+    state, hold = reading
+    if state is None:
+        return hold.reason if hold is not None else 'it has no joined record'
+    if hold is not None and (hold.dimension != 'tools-unknown' or state.pending_tools is not None):
+        return hold.reason
+    if state.active_tools or getattr(state, 'open_tool', None):
+        return 'known work is active'
+    if state.pending_tools not in (None, ()):
+        return 'tools are pending'
+    if state.queue_error is not None:
+        return f'queue unknown: {state.queue_error}'
+    if state.queued != ():
+        return 'its queue is not proved empty'
+    other = idle.check(replace(state, pending_tools=(), active_tools=()), explicit=False)
+    return None if other is None else other.reason
+
+
+# --- the episode -----------------------------------------------------------------------------------------------------
+
+def episode(seat) -> dict | None:
+    return _read(episode_path(seat))
+
+
+def _save(seat, data) -> None:
+    durable.replace_file(episode_path(seat), json.dumps(data, sort_keys=True) + '\n')
+
+
+def _end_episode(seat, why: str) -> None:
+    try:
+        data = episode(seat)
+    except Unproved:
+        return  # an unreadable episode is never taken as ended
+    if data is not None and data.get('phase') != 'ended':
+        _save(seat, {**data, 'phase': 'ended', 'ended': why, 'ended_at': _now().isoformat()})
+
+
+def _relevant(data) -> dict | None:
+    """The launch an episode leaves the desk on: the one its step made, or the one it acted on."""
+    return data.get('result_launch') or data.get('launch')
+
+
+def _open(data, current) -> bool:
+    """An episode still stands: not ended, and not overtaken by a launch it did not make. Progress that could not
+    be read back stands whatever the launch reads, so that it is never taken as leave to act again."""
+    if data is None or data.get('phase') == 'ended':
+        return False
+    return data.get('phase') in (ACTING, UNCERTAIN, PENDING) or _relevant(data) == current
+
+
+def select(seat) -> dict:
+    """At filing, in the caller's process: the step and the episode it belongs to. Read-only: the episode is written
+    by the service alone, which also settles a delayed readback. Raises Unproved where the record cannot say."""
+    data = episode(seat)
+    current = launch_key(seat)
+    if not _open(data, current):
+        return dict(step=RESTART, episode=secrets.token_hex(8))
+    if data.get('step') == RESTART and data.get('phase') == REFUSED and data.get('launch') == current:
+        return dict(step=FRESH, episode=data['episode'])
+    if data.get('step') == RESTART and data.get('phase') == PROVED and data.get('result_launch') == current:
+        return dict(step=FRESH, episode=data['episode'])
+    if data.get('phase') == PENDING:
+        raise Unproved(f"its {data.get('step')} ran and its readback is pending; the service settles it")
+    raise Unproved(f"its recovery is {data.get('phase')} after its {data.get('step')}; nothing more is done by itself")
+
+
+def _bound(seat, step: str, identifier: str):
+    """At action: the episode still allows exactly this step. Returns the record (or None) and the required launch."""
+    complete(seat)
+    data = episode(seat)
+    current = launch_key(seat)
+    if step == RESTART:
+        if _open(data, current):
+            raise Unproved('an episode of its recovery already stands')
+        return None, None
+    if data is None or data.get('episode') != identifier or data.get('step') != RESTART:
+        raise Unproved('this fresh start is not of the episode that restarted it')
+    if data.get('phase') == REFUSED and data.get('launch') == current:
+        return data, current
+    if data.get('phase') == PROVED and data.get('result_launch') == current:
+        return data, current
+    raise Unproved(f"its restart is {data.get('phase')}; a fresh start needs a proved refusal or a proved restart")
+
+
+# --- the act ---------------------------------------------------------------------------------------------------------
+
+def _refusal(seat, why: str) -> str:
+    return f'refused: {seat.name}: {REASON} not acted on: {why}; nothing was ended'
+
+
+def caller_proved(service, ship, meta) -> str | None:
+    """The request came from a systems seat of this ship, on the launch it still runs. None, or the fixed refusal."""
+    from . import request_queue
+    name = meta.get('caller')
+    spec = getattr(ship, 'seats', {}).get(name) if isinstance(name, str) else None
+    if spec is None or spec.role != 'systems' or '@' in name:
+        return 'only a systems seat of this ship may ask'
+    proof, origin = meta.get('caller_proof'), meta.get('caller_origin')
+    try:
+        current = request_queue.launch_binding(service.seat(name))
+    except Exception:
+        current = None
+    if (not isinstance(proof, dict) or not isinstance(origin, dict) or origin != current
+            or proof.get('pane') != origin.get('pid') or proof.get('pane_start') is None
+            or proof.get('pane_start') != origin.get('start')):
+        return "the caller's launch is not proved"
+    return None
+
+
+def _final(service, seat, meta, step, identifier, required, handoff, conversation):
+    """The check at the stop boundary itself (end_proof.last_check): everything again, with nothing yet ended."""
+    def check(_seat, verb):
+        check.ran = True
+        try:
+            reading(verb)
+        except StopRefused:
+            raise
+        except Unproved as error:
+            raise StopRefused(str(error)) from None
+        except Exception as error:  # nothing has ended: a reading that fails here refuses, by its kind alone
+            raise StopRefused(f'its final reading failed ({type(error).__name__})') from None
+
+    def reading(verb):
+        from . import idle
+        if verb != (RESTART if step == RESTART else FRESH):
+            raise StopRefused('the act at its stop is not the step that was bound')
+        if launch_key(seat) != meta.get('target_launch'):
+            raise StopRefused('its launch is not the one the request was filed against')
+        if (refused := caller_proved(service, seat.ship, meta)) is not None:
+            raise StopRefused(refused)
+        data = episode(seat)
+        if data is None or data.get('episode') != identifier or data.get('phase') != ACTING or data.get('step') != step:
+            raise StopRefused('its episode changed before its stop')
+        try:
+            conditions(service, seat, launch=required)
+        except Unproved as error:
+            raise StopRefused(str(error)) from None
+        record = seat.record()
+        state = seat.harness.state(record) if record is not None else None
+        if (held := admitted(seat, (state, idle.check(state, explicit=True)))) is not None:
+            raise StopRefused(held)
+        if step == RESTART and (_record_name(seat) or '').removesuffix('.jsonl') != conversation:
+            raise StopRefused('its joined conversation changed before its stop')
+        destination(seat, step, conversation)  # the mode and target the act recorded, never its verb alone
+        if step == FRESH and chosen_handoff(service, seat) != handoff:
+            raise StopRefused('the handoff it would carry in full changed before its stop')
+        check.launches = launches(seat)  # the launches on record at the stop: exactly one more must follow
+    check.ran, check.launches = False, None
+    return check
+
+
+class StopRefused(ShipError):
+    """The route's own check refused at the stop boundary: nothing of the old program was ended."""
+
+
+def act(service, seat, meta) -> str:
+    """The service's one decision for a filed request. Always an answer: it never waits in the queue."""
+    if not is_desk(seat) or seat.name != meta.get('target'):
+        return _refusal(seat, "the route serves this ship's own desk alone")
+    if (refused := caller_proved(service, seat.ship, meta)) is not None:
+        return _refusal(seat, refused)
+    step, identifier = meta.get('step'), meta.get('episode')
+    if step not in (RESTART, FRESH) or not isinstance(identifier, str):
+        return _refusal(seat, 'its step was not bound when it was filed')
+    try:
+        prior, required = _bound(seat, step, identifier)
+        if launch_key(seat) != meta.get('target_launch'):
+            raise Unproved('its launch is not the one the request was filed against')
+        found = conditions(service, seat, launch=required)
+    except Unproved as error:
+        return _refusal(seat, str(error))
+    from . import idle
+    reading = idle.reading(seat, explicit=True, relaunch=True)
+    if (held := admitted(seat, reading)) is not None:
+        return _refusal(seat, held)
+    handoff = None
+    if step == FRESH:
+        try:
+            handoff = chosen_handoff(service, seat)
+        except Unproved as error:
+            return _refusal(seat, str(error))  # unavailable, never taken as none
+    before = seat.launched()
+    old = dict(record=_record_name(seat), conversation=getattr(before, 'resume', None))
+    if step == RESTART and old['record'] is None:
+        return _refusal(seat, 'its joined conversation is unknown, so a restart cannot be bound to it')
+    if prior is None and step == RESTART:
+        try:
+            prior = episode(seat)  # an ended or overtaken episode: its evidence is kept, not overwritten
+        except Unproved:
+            prior = None
+    history = list((prior or {}).get('history', ())) + ([{k: v for k, v in prior.items() if k != 'history'}]
+                                                          if prior else [])
+    data = dict(format=VERSION, reason=REASON, episode=identifier, step=step, phase=ACTING,
+                caller=meta['caller'], launch=found['launch'], at=_now().isoformat(), evidence=found,
+                handoff=handoff, handoff_absent=step == FRESH and handoff is None, result_launch=None,
+                before=dict(at=getattr(before, 'at', None), **old), history=history)
+    _save(seat, data)  # before anything is ended: a cut after this reads as uncertain, never as permission
+    state, _ = reading
+    from .service import Service
+    from .seat import TransitionBusy
+    from .harness import resume_target
+    from . import end_proof
+    refusals = ((StopRefused, None), (TransitionBusy, 'its post was busy'), (end_proof.Held, 'input waits in its program'),
+                (resume_target.Unproved, 'its conversation cannot be resumed'))
+    conversation = (old['record'] or '').removesuffix('.jsonl') or None
+    final = _final(service, seat, meta, step, identifier, required, handoff, conversation)
+    try:
+        with end_proof.last_check(final):
+            answer = Service._relaunch(service, seat, step == RESTART, reading=(state, None))
+    except tuple(kind for kind, _ in refusals) as error:
+        # Each is raised before anything of the old launch ends: at the stop boundary, or earlier.
+        words = next((text or str(error)) for kind, text in refusals if isinstance(error, kind))
+        _save(seat, {**data, 'phase': REFUSED, 'refusal': words})
+        return _refusal(seat, words)
+    except Exception:
+        return _uncertain(seat, data, 'the act did not finish; the old program may have ended')
+    if answer is None or answer.startswith('refused:'):
+        wait = getattr(service, 'request_wait', None)
+        label = wait[1] if isinstance(wait, tuple) and isinstance(wait[1], str) else 'it was refused'
+        _save(seat, {**data, 'phase': REFUSED, 'refusal': label})
+        return _refusal(seat, label)
+    if not final.ran:
+        return _uncertain(seat, data, 'its final check at the stop did not run')  # a stop path outside end_proof
+    _save(seat, {**data, 'phase': PENDING, 'launches_at_stop': final.launches})
+    return readback(seat, answer)
+
+
+def launches(seat) -> list[str]:
+    """The launch times on the desk's launch history (trusted record-launches.jsonl), read-only. Raises Unproved."""
+    from . import trusted_files
+    path = seat.trusted / trusted_files.LAUNCHES
+    try:
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, UnicodeError):
+        raise Unproved('its launch history cannot be read') from None
+    return [row['at'] for row in rows if isinstance(row, dict) and isinstance(row.get('at'), str)]
+
+
+def _record_name(seat) -> str | None:
+    try:
+        joined = seat.join()
+    except Exception:
+        return None
+    record = getattr(joined, 'record', None)
+    return record.name if record is not None else None
+
+
+def _uncertain(seat, data, why) -> str:
+    _save(seat, {**data, 'phase': UNCERTAIN, 'uncertain': why})
+    return (f'{seat.name}: {REASON}: its {data["step"]} is uncertain ({why}); it is not repeated by itself. '
+            f'Read {seat.name} back with qd watch before anything more.')
+
+
+INLINE_HANDOFF = 'qd > your handoff, in full; read it first\n'  # carriage_plan.build's own words
+FILE_HANDOFF = re.compile(r'qd > read (.+)/handoff\.txt whole first, before acting; it is your handoff')
+INDEX_START = '\nqd > open threads: '  # carriage_plan.build: the instructions that begin the index account
+HEADER_BYTES = 4096
+
+
+def carried_in_full(seat, launched):
+    """From the new launch's own opening argument: (True, short) of the handoff it typed in full, (True, None) where
+    that opening proves it carried none, or (False, None) where no proof can be read here.
+
+    Only the framework's opening argument counts, the one that begins with this seat's briefed header, and only the
+    part before its index begins: subjects in the index and every other argument are never read. A handoff file is
+    only this seat's own carried generation's handoff.txt, a regular file and no link, and only its first bytes are
+    read, for its header line."""
+    from pathlib import Path
+    import os
+    import stat as stat_module
+    lead = f'qd > briefed as {seat.name}, '
+    openings = [part for part in (getattr(launched, 'argv', None) or ()) if isinstance(part, str)
+                and part.startswith(lead)]
+    if len(openings) != 1 or INDEX_START not in openings[0]:
+        return False, None  # no single opening of the framework's, or one with no index account
+    before = openings[0].split(INDEX_START, 1)[0]
+    if INLINE_HANDOFF in before:
+        header = before.split(INLINE_HANDOFF, 1)[1].split('\n', 1)[0]
+    else:
+        found = [match for line in before.split('\n') if (match := FILE_HANDOFF.fullmatch(line))]
+        if len(found) > 1 or any(line.startswith('qd > read ') and 'handoff.txt' in line and not FILE_HANDOFF.fullmatch(line)
+                                 for line in before.split('\n')):
+            return False, None  # a malformed marker proves nothing
+        if not found:
+            return True, None
+        parent = Path(found[0].group(1))
+        carried = Path(seat.folder) / 'carried'
+        if (parent.parent != carried or len(parent.name) != 24
+                or any(c not in '0123456789abcdef' for c in parent.name)):
+            return False, None  # not this seat's own carried generation
+        target = parent / 'handoff.txt'
+        try:
+            for path in (carried, parent, target):
+                if stat_module.S_ISLNK(os.lstat(path).st_mode):
+                    return False, None
+            if not stat_module.S_ISREG(os.lstat(target).st_mode):
+                return False, None
+            descriptor = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            try:
+                head = os.read(descriptor, HEADER_BYTES)
+            finally:
+                os.close(descriptor)
+            if b'\n' not in head:
+                return False, None  # no complete header line within the bounded read
+            header = head.split(b'\n', 1)[0].decode('utf-8', 'strict')  # the header alone; the body is never decoded
+        except (OSError, UnicodeError):
+            return False, None
+    match = re.fullmatch(rf'qd > order from {re.escape(seat.name)} · ([a-z]{{3}}-[0-9a-f]+)(?: · .*)?', header)
+    return (True, match.group(1)) if match else (False, None)
+
+
+def chosen_handoff(service, seat) -> str | None:
+    """The handoff an unbound fresh start of this desk carries in full, chosen as Seat._carry chooses it: the current
+    reply to its compaction request where one is required, else its newest open self-order, a marked one preferred.
+    None only where a complete store reading proves there is none. Raises Unproved."""
+    from . import compaction
+    try:
+        chosen = seat._carry_selection(service.store, service.attempts)
+        roots, refused = chosen.selection.roots, chosen.refused
+        reply = compaction.current_reply(seat, service.store, roots, refused)
+        if reply.required:
+            handoff = reply.handoff
+        else:
+            handoff = seat._newest_self_order(roots, set(refused) | set(reply.excluded), prefer_marked=True)
+        complete = service.store.inventory_complete() and service.attempts.inventory_complete()
+    except Exception:
+        raise Unproved('the handoff it would carry cannot be read') from None
+    if handoff is None and not complete:
+        raise Unproved('its post inventory is incomplete, so no absence of a handoff is proved')
+    return handoff.id if handoff is not None else None
+
+
+def destination(seat, step, conversation) -> None:
+    """The destination the act recorded before retiring anything (relaunch_intent.record_destination): a resume of
+    exactly the joined conversation for a restart, a new conversation for a fresh start. Raises StopRefused."""
+    from . import relaunch_intent
+    runtime = seat.ship.runtime
+    try:
+        intent = relaunch_intent.read(runtime, relaunch_intent.path(runtime, seat.name).name, {seat.name})
+    except Exception:
+        raise StopRefused('no destination of the act is recorded') from None
+    resume, target = intent.get('resume'), intent.get('target')
+    if not isinstance(intent.get('destination'), dict):
+        raise StopRefused('no destination of the act is recorded')
+    if step == RESTART:
+        if resume is not True or not isinstance(target, dict) or target.get('id') != conversation:
+            raise StopRefused('its recorded destination is not a resume of its joined conversation')
+    elif resume is not False or target is not None:
+        raise StopRefused('its recorded destination is not a new conversation')
+
+
+def readback(seat, answer: str | None = None) -> str:
+    """Prove the step by what the desk now runs: its live pane and process, and the record it has joined.
+
+    Where the program has not joined its record yet, the readback stays pending and is finished later without
+    replaying anything (complete). A changed launch with no record proves nothing."""
+    from .seat import process_alive
+    data = episode(seat)
+    before = data['before']
+    after = seat.launched()
+    pane = seat.pane()
+    if after is None or after.at == before['at']:
+        return _uncertain(seat, data, 'no new launch reads back')
+    if pane is None or pane.dead or (pane.id, pane.pid) != (after.pane, after.pid) or not process_alive(
+            after.pid, getattr(after, 'start', None)):
+        return _uncertain(seat, data, 'its new pane or process does not read back alive')
+    try:
+        now_on_record = launches(seat)
+    except Unproved:
+        return _uncertain(seat, data, 'its launch history cannot be read')
+    since = data.get('launches_at_stop')
+    if not isinstance(since, list):
+        return _uncertain(seat, data, 'its launch history at the stop is not known')
+    new = [at for at in now_on_record if at not in since]
+    if len(new) > 1 or new and new[0] != after.at:
+        return _uncertain(seat, data, 'another launch came between: it is not this step\'s alone')
+    if not new:
+        return _pending(seat, data, launch_key(seat))  # its launch is not on its history yet
+    record = _record_name(seat)
+    key = launch_key(seat)
+    if data['step'] == RESTART:
+        resumed = (before['record'] or '').removesuffix('.jsonl') or before['conversation']
+        if after.resume is None or after.resume != resumed:
+            return _uncertain(seat, data, 'the new launch is not on the same conversation')
+        if record is None:
+            return _pending(seat, data, key)
+        if record != before['record']:
+            return _uncertain(seat, data, 'its joined record is not the conversation it continued')
+    else:
+        if after.resume is not None:
+            return _uncertain(seat, data, 'the new launch is not on a new conversation')
+        if record is None:
+            return _pending(seat, data, key)
+        if record == before['record']:
+            return _uncertain(seat, data, 'its joined record is the old conversation')
+        known, short = carried_in_full(seat, after)
+        if not known:
+            return _uncertain(seat, data, 'its opening cannot be read back')
+        if short != (post.short_of(data['handoff']) if data['handoff'] else None):
+            return _uncertain(seat, data, 'its opening did not carry the chosen handoff in full')
+    _save(seat, {**data, 'phase': PROVED, 'result_launch': key, 'record': record})
+    carried = (f"on its newest handoff {data['handoff']}" if data['handoff'] else 'with no handoff of its own')
+    done = 'restarted, keeping its conversation' if data['step'] == RESTART else f'started fresh {carried}'
+    return f'{seat.name}: {REASON}: {done}; read back on its new launch.' + (f'\n{answer}' if answer else '')
+
+
+def _pending(seat, data, key) -> str:
+    _save(seat, {**data, 'phase': PENDING, 'result_launch': key})
+    return (f'{seat.name}: {REASON}: its {data["step"]} ran; its readback waits for the new launch to join its record, '
+            'and is finished without repeating anything.')
+
+
+def complete(seat) -> None:
+    """Finish a pending readback, on the launch it was pending on; nothing is replayed."""
+    try:
+        data = episode(seat)
+    except Unproved:
+        return
+    if data is None or data.get('phase') != PENDING:
+        return
+    current = launch_key(seat)
+    if data.get('result_launch') is not None and current != data['result_launch']:
+        _uncertain(seat, data, 'its launch changed before its readback finished')
+        return
+    readback(seat)

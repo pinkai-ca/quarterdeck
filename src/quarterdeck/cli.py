@@ -340,6 +340,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--release', action='store_true',
                    help="the seat's own word, for its own request alone: apply at the end of this turn without "
                         "waiting for what the seat has running, which is lost")
+    p = verb('recover', cmd_recover, "a systems seat's recovery of its ship's desk that cannot hear: restart, then fresh")
+    p.add_argument('seat', help="the ship's own desk")
     p = verb('release-move', cmd_release_move, 'move or return a seat on a verified release pair')
     p.add_argument('seat')
     p.add_argument('side', choices=('candidate', 'stable'))
@@ -835,6 +837,28 @@ def cmd_ls(args: argparse.Namespace) -> Reading:
 def cmd_restart(args: argparse.Namespace) -> str:
     return relaunch(load_ship(args), args.seat, resume=True, cancel=getattr(args, 'cancel', None),
                     release=getattr(args, 'release', False))
+
+
+def cmd_recover(args: argparse.Namespace) -> str:
+    """File the one recovery step a desk that cannot hear allows now; the service decides and proves it."""
+    from . import caller_seat, desk_hearing, request_queue
+    ship = load_ship(args)
+    seat = seat_of(ship, args.seat)
+    if not desk_hearing.is_desk(seat) or '@' in args.seat:
+        raise ShipError(f"{args.seat} is not this ship's desk; qd recover serves the desk alone. Nothing was filed.")
+    caller = caller_seat.read(ship, [seat_of(ship, name) for name in getattr(ship, 'seats', ())])
+    spec = getattr(ship, 'seats', {}).get(caller.name) if caller.kind == 'seat' else None
+    if spec is None or spec.role != 'systems':
+        raise ShipError('only a systems seat of this ship may ask to recover the desk. Nothing was filed.')
+    try:
+        bound = desk_hearing.select(seat)
+    except desk_hearing.Unproved as error:
+        raise ShipError(f'{seat.name}: {desk_hearing.REASON}: {error}. Nothing was filed.') from None
+    if not service.alive(ship.runtime):
+        raise ShipError(f'{seat.name} was not recovered: the service decides, and it is not running. Nothing was filed.')
+    origin = request_queue.launch_binding(seat_of(ship, caller.name))
+    return service.request(ship.runtime, 'recover', seat=seat.name, target=seat.name, caller=caller.name,
+                           caller_origin=origin, target_launch=desk_hearing.launch_key(seat), **bound)
 
 
 def cmd_release_move(args: argparse.Namespace) -> str:

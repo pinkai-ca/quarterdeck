@@ -51,6 +51,21 @@ def automatic():
         _AUTOMATIC.reset(token)
 
 
+_LAST: ContextVar = ContextVar('end_proof_last', default=None)
+
+
+@contextmanager
+def last_check(check):
+    """A route's own check, run at the very stop boundary: inside require, between its two readings, with the
+    lifecycle claim and the post admission held and nothing of the old program ended. The empty-input proof stays
+    last: its second reading follows the check and must agree with the first. Raising there ends nothing."""
+    token = _LAST.set(check)
+    try:
+        yield
+    finally:
+        _LAST.reset(token)
+
+
 def wanted() -> bool:
     """Whether the act in hand is a hand restart or fresh start, whose input this module proves."""
     return not _AUTOMATIC.get()
@@ -237,6 +252,8 @@ def require(seat, verb: str) -> Reading:
     two whole readings, one after the other, must each show nothing waiting and must agree. Returns the reading, whose
     ``blind`` names a record the fresh start could not read."""
     first = read(seat, verb)
+    if (check := _LAST.get()) is not None:
+        check(seat, verb)  # a route's own reading, between the two: the empty-input proof below stays the last step
     if read(seat, verb) != first:
         _held(seat, verb, 'What waits in its program changed while it was read, so input may be waiting',
               settle=True, look=False)

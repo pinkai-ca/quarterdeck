@@ -1577,6 +1577,7 @@ class Service:
                             service_wait.defer(self)  # its post is busy: the alarm's journal is unchanged and the next pass raises it
                         except Exception as error:
                             self.human_wake_error(seat, 'alarm', error)
+                        Service.desk_watch_absence(self, seat)
                         continue
                     if pending and seat.is_up:
                         service_wait.defer(self)
@@ -1585,6 +1586,19 @@ class Service:
                     elif getattr(self, 'batch_tried', None):
                         self.batch_tried.pop(seat.name, None)
                     self.needs_human(seat)
+
+    def desk_watch_absence(self, seat: Seat) -> None:
+        """Keep when the desk's watch was first seen absent (desk_hearing.observe). The desk alone; its failure is
+        logged by its kind and never stops the pass."""
+        from . import desk_hearing
+        if not desk_hearing.is_desk(seat):
+            return
+        try:
+            desk_hearing.observe(seat)
+        except ship_locks.Busy:
+            service_wait.defer(self)  # its post is busy: the next pass observes it
+        except Exception as error:
+            self.log('error', step='desk-watch-absence', seat=seat.name, error=type(error).__name__)
 
     def human_wake_error(self, seat: Seat, phase: str, error: Exception, *, publish: bool = True) -> None:
         """One seat's failure cannot stop the crew; no arbitrary exception data escapes."""
@@ -2498,6 +2512,9 @@ class Service:
             return action(self, program=data.get('program'), **review)
         if kind == "relaunch":
             return self.relaunch_request(data)
+        if kind == "recover":
+            from . import desk_hearing
+            return desk_hearing.act(self, self.seat(data['seat']), getattr(self, 'request_metadata', {}) or {})
         if kind == "select":  # the seats failover acts on: a seat whose selection is unknown is held, not guessed
             self.refresh_ship()
             name = data['seat']

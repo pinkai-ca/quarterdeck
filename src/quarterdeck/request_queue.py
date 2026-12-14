@@ -20,7 +20,7 @@ from . import durable, post, post_dir
 from .ship import ShipError
 
 
-SEAT_KINDS = frozenset({'relaunch', 'control', 'select', 'stop', 'submit', 'press', 'type', 'set-aside', 'refresh',
+SEAT_KINDS = frozenset({'relaunch', 'recover', 'control', 'select', 'stop', 'submit', 'press', 'type', 'set-aside', 'refresh',
                         'hold-program', 'release-move', 'release-catch-up', 'release-settle', 'release-depart', 'release-restart-canary'})
 # A refresh is never applied after its window and its row offers no cancel: no command cancels it, by any way.
 UNCANCELLABLE = frozenset({'refresh'})
@@ -959,6 +959,14 @@ def enqueue(runtime, kind, data, *, name=None):
         data.pop('own', None)  # the proof is made here, into the metadata alone; never carried in the body
         if context.get('caller') is not None and context['caller'] == data.get('seat'):
             context['own'] = own_proof(data['seat'], context.get('origin'))
+    elif kind == 'recover':
+        # The caller, its launch and the step bound at filing go into the metadata alone; the caller's proof that this
+        # process descends from its own pane process is made here, as a seat's own proof is (own_proof).
+        for key in ('caller', 'caller_origin', 'step', 'episode', 'target', 'target_launch'):
+            if key in data:
+                context[key] = data.pop(key)
+        if context.get('caller') is not None:  # without a caller the service refuses it: no proof, no act
+            context['caller_proof'] = own_proof(context['caller'], context.get('caller_origin'))
     born = post.now().isoformat()  # the asked time, stamped at enqueue
     name = name or request_name(kind, datetime.now())
     folder = runtime / 'requests'
