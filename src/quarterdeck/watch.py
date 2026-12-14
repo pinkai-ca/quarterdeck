@@ -864,6 +864,7 @@ class Facts:
     release_limitations: list[str] = field(default_factory=list)  # one launch's nonblocking gates, not seats held
     source_loss: bool | None = None  # committed new loss, independent of the detailed inventory
     unattended_orders: list[str] = field(default_factory=list)
+    wake_holds: dict[str, int] = field(default_factory=dict)  # unarmed human watches, waiting count by seat
 
     def line(self) -> str:  # law: nothing-waits-silently
         from .headlines import status_line
@@ -1484,7 +1485,14 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
         elif step == 'human-wake':
             from . import human_wake
             reason = human_wake.status(seat)
-            if human_wake.action_required(seat, reason):
+            intervene = human_wake.action_required(seat, reason)
+            # Keep the observation with the slow reading. Waiting for work, a receipt, or a new
+            # observation is not proof that the wake is held. This never changes wake admission.
+            ctx['wake_held'] = bool(reason and (
+                intervene or reason in human_wake.RECORD_HOLDS or reason in human_wake.FAILURE_REASONS
+                or reason.startswith(('human wake held', 'human wake box ', 'human wake pending metadata hold'))
+                or reason.endswith(('human wake held', 'person must intervene', 'no waking input'))))
+            if intervene:
                 ops.append(('needs_human', name, 'once'))
                 ops.append(('pending', f"{name}: {reason}", 'append'))
             elif reason in human_wake.RECORD_HOLDS:  # a waiting wake its record holds: named on every line
@@ -1655,6 +1663,13 @@ def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False, curr
     for name in _SEAT_LISTS:
         if name != 'waiting':
             values[name] = lists[name]
+    # Both full and post-only readings replay unarmed only for human seats with undelivered mail.
+    # Rejoin the current count here so a rearm or the last delivery clears this alarm immediately.
+    holds = {name: len(reading.contexts[name]['pending']) for name in lists['unarmed']
+             if reading.contexts[name].get('wake_held')}  # law: nothing-waits-silently
+    values['wake_holds'] = holds
+    if holds:
+        values['needs_human'] = list(dict.fromkeys((*holds, *values['needs_human'])))
     reading.pending_work = any(values.get(key) for key in (
         'queued', 'unsettled', 'pending', 'request_waits', 'delivery_holds', 'unknown'))
     return Facts(**values)

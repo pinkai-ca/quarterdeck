@@ -23,6 +23,7 @@ class Headline(NamedTuple):
     immediate: tuple[Group, ...]
     lower: tuple[Group, ...]
     trailing: tuple[Group, ...] = ()
+    wake_holds: tuple[tuple[str, int], ...] = ()
 
 
 def columns(text: str) -> int:
@@ -92,8 +93,8 @@ def _human_summary(count):
     return (f'{count} need human',) if count else ()
 
 
-def _human_holds(facts):
-    reasons = {name: [] for name in facts.needs_human}
+def _human_holds(facts, names):
+    reasons = {name: [] for name in names}
     other_holds = []
     for item in facts.seat_holds:
         name, separator, reason = item.partition(': ')
@@ -101,7 +102,7 @@ def _human_holds(facts):
             reasons[name].append(reason)
         else:
             other_holds.append(item)
-    named = _named(facts.needs_human, 'need human', lambda name: f'{name} needs a human', singular='needs a human')
+    named = _named(names, 'need human', lambda name: f'{name} needs a human', singular='needs a human')
     if not any(reasons.values()):
         return named, other_holds
     def short_hold(name, default):
@@ -112,9 +113,9 @@ def _human_holds(facts):
                 return _plain(f'{name}: {lead}; qd release-qualify-route {command}')
         return default
 
-    short = tuple(short_hold(name, item) for name, item in zip(facts.needs_human, named.details))
+    short = tuple(short_hold(name, item) for name, item in zip(names, named.details))
     details = tuple(_plain(f"{name}: {'; '.join(reasons[name])}") if reasons[name] else short_item
-                    for name, short_item in zip(facts.needs_human, short))
+                    for name, short_item in zip(names, short))
     return named._replace(details=details, short_details=short), other_holds
 
 
@@ -182,11 +183,13 @@ def sections(facts, *, detailed=False) -> Headline:
     compacting = [detail for detail in facts.compactions
                   if not any(fallback.startswith(detail + ';') for fallback in facts.manual_fresh)]
     lead = 'SERVICE DOWN' if facts.service == 'down' else f'service {facts.service}'
+    holds = facts.wake_holds
+    names = [name for name in facts.needs_human if name not in holds]
     if detailed:
-        humans = _named(facts.needs_human, 'need human', lambda name: f'{name} needs a human', singular='needs a human')
+        humans = _named(names, 'need human', lambda name: f'{name} needs a human', singular='needs a human')
         seat_holds = facts.seat_holds
     else:
-        humans, seat_holds = _human_holds(facts)
+        humans, seat_holds = _human_holds(facts, names)
     resting, other_relaunches = _relaunch_holds(facts.relaunches)
     immediate = (
         humans,
@@ -202,12 +205,12 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.held, 'held at limit', lambda name: f'{name} held at limit', singular='limit hold'),
         _named(getattr(facts, 'program_hold_alerts', ()), 'unreadable program holds', singular='unreadable program hold'),
         _named(past, 'past read bound'),
-        _waiting(facts),
+        *((_waiting(facts),) if not holds or detailed or facts.waiting != sum(holds.values()) else ()),
         _count(facts.queued, 'queued', f'{facts.queued} queued behind a turn, oldest {facts.oldest_queued}m'),
         _count(facts.blind, 'blind'),
         _count(facts.unsettled, 'unsettled', f'{facts.unsettled} unsettled after an error'),
         _named(facts.stalled_turns, 'stalled turns', singular='stalled turn'),
-        _named(facts.unarmed, 'unarmed', lambda name: f'{name}: no watch armed'),
+        _named((name for name in facts.unarmed if name not in holds), 'unarmed', lambda name: f'{name}: no watch armed'),
         _named(facts.watch_absorptions, 'absorbed inbox messages', singular='absorbed inbox message'),
         _named(facts.pending, 'pending'),
         _named(facts.post_held, 'post holds', singular='post hold'),
@@ -266,13 +269,18 @@ def sections(facts, *, detailed=False) -> Headline:
     )
     unattended = _named(facts.unattended_orders, 'down with open orders', singular='down with an open order')
     return Headline(_plain(lead), tuple(group for group in immediate if group.count or group.summary == '0 waiting'),
-                    tuple(group for group in lower if group.count), (unattended,) if unattended.count else ())
+                    tuple(group for group in lower if group.count), (unattended,) if unattended.count else (),
+                    tuple(holds.items()))
+
+
+def wake_details(headline):
+    return [f'{name} cannot hear you. Type into it. {count} waiting' for name, count in headline.wake_holds]
 
 
 def details(facts) -> list[str]:
     headline = sections(facts, detailed=True)
-    return [item for group in (*headline.immediate, *headline.lower, *headline.trailing)
-            if group.count for item in group.details]
+    return wake_details(headline) + [item for group in (*headline.immediate, *headline.lower, *headline.trailing)
+                                     if group.count for item in group.details]
 
 
 def _fits(parts):
@@ -294,10 +302,26 @@ def _short_lead(lead):
     return 'service unknown'
 
 
+def _wake_prefix(holds):
+    """Put every name and the action before the first count. Never summarize away a recipient."""
+    if not holds:
+        return ()
+    names = ', '.join(name for name, _ in holds)
+    if len(holds) == 1:
+        counts = (f'{holds[0][1]} waiting',)
+        action = f'{names} cannot hear you. Type into it'
+    else:
+        counts = tuple(f'{name} {count} waiting' for name, count in holds)
+        action = f'{names} cannot hear you. Type into each'
+    if not _fits((action, *counts)):
+        action = f'Type into {names}'
+    return (action, *counts)
+
+
 def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False, shown_alerts=None) -> str:
     """Spend only leftover columns on unattended orders, preserving even the existing +more count."""
     line = _render(headline, lead=lead, notes=notes, extra=extra, compact=compact, shown_alerts=shown_alerts)
-    if not headline.trailing or line == POINTER:
+    if not headline.trailing or not line.endswith(SEPARATOR + POINTER):
         return line
     parts = [line.removesuffix(SEPARATOR + POINTER)]
     for group in headline.trailing:
@@ -312,11 +336,12 @@ def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False, 
 
 def _render(headline, *, lead, notes, extra, compact, shown_alerts):
     """Reserve service state, provenance and the pointer. Optionally collect the local alert items shown."""
+    prefix = _wake_prefix(headline.wake_holds)
     shown_lead = _plain(lead or headline.lead)
     immediate = [*headline.immediate, *extra]
     later_groups = headline.lower
     named = [_preferred(group) for group in (*notes, *immediate, *later_groups)]
-    full = (shown_lead, *(item for group in named for item in group), POINTER)
+    full = (*prefix, shown_lead, *(item for group in named for item in group), POINTER)
     if not compact and _fits(full):
         if shown_alerts is not None:
             shown_alerts.update(item for group in (*headline.immediate, *later_groups) if group.count
@@ -333,7 +358,7 @@ def _render(headline, *, lead, notes, extra, compact, shown_alerts):
     def line(required=choices, later=after, more=None):
         more = hidden if more is None else more
         items = [item for group in required for item in group]
-        return (*front, *items, *later, *((f'+{more} more',) if more else ()), POINTER)
+        return (*prefix, *front, *items, *later, *((f'+{more} more',) if more else ()), POINTER)
 
     if not _fits(line()):
         front[0] = _short_lead(shown_lead)
@@ -341,7 +366,12 @@ def _render(headline, *, lead, notes, extra, compact, shown_alerts):
         hidden += immediate.pop().count
         choices.pop()
     if not _fits(line()):
-        return SEPARATOR.join((*front, POINTER)) if _fits((*front, POINTER)) else POINTER
+        if _fits((*prefix, *front, POINTER)):
+            return SEPARATOR.join((*prefix, *front, POINTER))
+        if prefix:
+            # Even when the action alone exceeds the display budget, never slice it or count it as hidden.
+            return SEPARATOR.join((*prefix, front[0])) if _fits((*prefix, front[0])) else SEPARATOR.join(prefix)
+        return POINTER
     for index, group in enumerate(immediate):
         trial = choices.copy()
         if group.short_details:
@@ -410,12 +440,13 @@ def cache_document(facts):
                 group = group._replace(details=(group.fallback,) if group.fallback else ())
             bounded_groups.append(group)
         return tuple(bounded_groups)
-    return Headline(headline.lead, bounded(headline.immediate), bounded(headline.lower), bounded(headline.trailing))
+    return headline._replace(immediate=bounded(headline.immediate), lower=bounded(headline.lower),
+                             trailing=bounded(headline.trailing))
 
 
 def recover_document(raw):
     """Validate the optional rendering choices in a published status."""
-    if not isinstance(raw, (tuple, list)) or len(raw) not in (3, 4) or not isinstance(raw[0], str):
+    if not isinstance(raw, (tuple, list)) or len(raw) not in (3, 4, 5) or not isinstance(raw[0], str):
         raise ValueError('invalid status headline')
     lead, immediate, lower = raw[:3]
     def unpack(groups):
@@ -432,7 +463,11 @@ def recover_document(raw):
             result.append(Group(tuple(_plain(item) for item in items), _plain(summary), count,
                                 tuple(_plain(item) for item in short), _plain(fallback)))
         return tuple(result)
-    return Headline(lead, unpack(immediate), unpack(lower), unpack(raw[3]) if len(raw) == 4 else ())
+    holds = tuple((name, count) for name, count in raw[4]) if len(raw) == 5 else ()
+    if any(not isinstance(name, str) or not name or _plain(name) != name or type(count) is not int or count <= 0
+           for name, count in holds):
+        raise ValueError('invalid wake hold')
+    return Headline(lead, unpack(immediate), unpack(lower), unpack(raw[3]) if len(raw) >= 4 else (), holds)
 
 
 def unattended_item(text):

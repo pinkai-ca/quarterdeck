@@ -80,6 +80,17 @@ def media_gates(ship):  # law: nothing-waits-silently
     return tuple(groups)
 
 
+def _healthy_line(data, line, *, peer=False):
+    """Only a matching structured publication may put wake instructions ahead of the service lead."""
+    if not isinstance(line, str) or not line.isprintable():
+        return False
+    if line.startswith('service ok · '):
+        return not peer or (line.endswith(headlines.SEPARATOR + headlines.POINTER)
+                            and headlines.columns(line) <= headlines.WIDTH)
+    document = headlines.recover_document(data.get('headline'))
+    return bool(document.wake_holds and document.lead == 'service ok' and headlines.render(document) == line)
+
+
 def _render(data, *, lead=None, notes=(), fleet=None, gates=()):
     line = data['line']
     if (lead is None and not notes and not fleet and not gates and line.endswith(headlines.SEPARATOR + headlines.POINTER)
@@ -121,8 +132,7 @@ def cached_line(folder, *, fleet=None, notes=(), gates=None):
         data = json.loads(path.read_text())
         line = data['line']
         if (type(data['format']) is not int or data['format'] != 1
-                or not isinstance(line, str) or not line.startswith('service ok · ')
-                or '\n' in line or '\r' in line or not fresh(data['wall'], data['monotonic'])):
+                or not _healthy_line(data, line) or not fresh(data['wall'], data['monotonic'])):
             return None
         if (data['ship'] != fingerprint(folder / 'ship.toml') or data['framework'] != framework_stamp()
                 or type(data['pid']) is not int or data['pid'] <= 0 or data['process_start'] is None):
@@ -193,8 +203,7 @@ def published_reading(folder, *, status_refresh=None, notes=(), fleet=None, gate
         data = json.loads(path.read_text())
         line = data['line']
         if (type(data['format']) is not int or data['format'] != 1
-                or not isinstance(line, str) or not line.startswith('service ok · ')
-                or '\n' in line or '\r' in line
+                or not _healthy_line(data, line)
                 or type(data['wall']) is not int or type(data['monotonic']) is not int
                 or ('written' in data and type(data['written']) is not int)
                 or type(data['pid']) is not int or data['pid'] <= 0
@@ -255,9 +264,7 @@ def _peer_publication(ship, beat):
                 or data['ship'] != fingerprint(ship.file)):
             return None
         line = data['line']  # an earlier copy published only the rendered line and (sometimes) its groups
-        if (not isinstance(line, str) or not line.isprintable() or not line.startswith('service ok · ')
-                or not line.endswith(headlines.SEPARATOR + headlines.POINTER)
-                or headlines.columns(line) > headlines.WIDTH):
+        if not _healthy_line(data, line, peer=True):
             return None
         if 'alerts' in data:
             alerts = data['alerts']
@@ -268,8 +275,9 @@ def _peer_publication(ship, beat):
             document = headlines.recover_document(data['headline'])
             if headlines.render(document) != line:
                 return None
-            return [item for group in (*document.immediate, *document.lower, *document.trailing) if group.count
-                    for item in (group.details or (group.summary,))]
+            return [*headlines.wake_details(document),
+                    *(item for group in (*document.immediate, *document.lower, *document.trailing) if group.count
+                      for item in (group.details or (group.summary,)))]
         return [item for item in line.split(headlines.SEPARATOR)[1:-1] if item != '0 waiting']
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None

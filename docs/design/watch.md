@@ -10,6 +10,8 @@ The delivery pass names unreadable alarm evidence for the affected seat, includi
 
 Status and doctor share a read-only diagnosis of a leftover `service.delivery` pointer when the service is down. It names a displaced or unreadable journal, a saved identity mismatch or an unknown service owner stamp with fixed words. Active deliveries and evidence normal startup can resolve stay quiet. The reading keeps the pointer, journal and receipt bytes unchanged.
 
+When messages wait for a person’s seat, its watch is off and its wake is held, the status line names the seat first and tells the person to type into it. With several such seats, all names and the instruction come before the individual waiting counts. Other items give way first. If the instruction and counts alone exceed the usual width, the line keeps them whole. The JSON reading includes each seat in `needs_human` and its waiting count in `wake_holds`. Normal waits for a turn to finish or a watch to register do not trigger this instruction.
+
 ### Activity and door
 
 | Activity | Evidence |
