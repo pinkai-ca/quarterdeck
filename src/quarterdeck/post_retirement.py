@@ -11,7 +11,9 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
 import json
+import re
 import hashlib
 import os
 from pathlib import Path
@@ -131,10 +133,29 @@ def _resume(service, path, data, progress, counts):
 
 
 def _watch_candidates(folder, attempts, archive, progress):
-    """Read the whole generation before removing a member of any printed batch."""
+    """Read the whole generation before removing a member of any printed batch.
+
+    A seat's fresh start may still prove a request taken by the accepted print of this very generation (the native
+    fallback's accepted_prints), so the evidence of a member whose message is a fresh start's request stays, the whole
+    printed batch with it, while that request is in use: named by the seat's delivery hold while it holds or a start
+    has taken it, or by a refresh use not yet settled (handoff_refresh._open_use: a starting, failed or unreadable use
+    that is not proved over). Read afresh here, under the attempts lock the caller holds; what cannot be read keeps the
+    evidence, and an absent hold or use keeps nothing. Ordinary pruning resumes once the hold has ended and the use is
+    settled."""
     from . import inbox_watch
 
     generation = folder.name
+    runtime = folder.parents[2]  # runtime/post/watch-evidence/<generation>
+    kept = {}
+
+    def in_use(attempt):
+        key = (attempt.seat, attempt.message)
+        if not all(isinstance(part, str) for part in key):
+            return True  # an attempt record out of form cannot be judged, nor keyed: kept
+        if key not in kept:
+            kept[key] = _refresh_in_use(runtime, getattr(progress, 'service', None), *key)
+        return kept[key]
+
     candidates, held_batches = [], set()
     for path in post_dir.json_paths(folder):
         progress()
@@ -148,11 +169,91 @@ def _watch_candidates(folder, attempts, archive, progress):
         if (attempt is not None and (path.name in progress.moved_attempts or attempt.path.parent == archive)
                 and attempt.result in FINISHED
                 and evidence == inbox_watch._evidence(attempt, generation, proof)):
-            candidates.append((path, attempt, proof))
+            if not in_use(attempt):
+                candidates.append((path, attempt, proof))
+            elif proof is not None:
+                held_batches.add(proof['batch'])  # the whole accepted batch, its other members too
         elif proof is not None:
             held_batches.add(proof['batch'])
     return [(path, attempt) for path, attempt, proof in candidates
             if proof is None or proof['batch'] not in held_batches]
+
+
+def _launch_identity(launch):
+    """A launch identity in its proper form, as the seat writes it (seat.py: a pane %N, a timezone-aware launch
+    instant) with a positive process id: (pane, pid, instant), or None where any part is out of form."""
+    if not isinstance(launch, dict) or set(launch) != {'pane', 'pid', 'at'}:
+        return None
+    pane, pid, at = launch['pane'], launch['pid'], launch['at']
+    if not isinstance(pane, str) or re.fullmatch(r'%[0-9]+', pane) is None:
+        return None
+    if type(pid) is not int or pid <= 0 or not isinstance(at, str):
+        return None
+    try:
+        instant = datetime.fromisoformat(at)
+    except ValueError:
+        return None
+    return (pane, pid, instant) if instant.tzinfo is not None else None
+
+
+def _hold_may_be_current(runtime, seat, hold, *, now) -> bool:
+    """Whether a holding or taken hold has not been proved over, for keeping a receipt (never for holding mail, which
+    delivery_hold._current decides): it is over only by its own deadline, the takeover's extension included, or by a
+    boot or a launch of the seat read and proved other than its own. A boot or a launch that cannot be read, or either
+    launch identity out of form, the saved one or the current one, proves nothing, and the hold may still be current;
+    launch times are compared as instants."""
+    from . import delivery_hold
+    try:
+        limit = delivery_hold._moment(hold['until']) + (delivery_hold.HOLD if hold['state'] == 'taken' else timedelta(0))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return True  # a deadline that cannot be read or extended: deferred
+    if now >= limit:
+        return False  # its deadline passed: positively over
+    boot = delivery_hold.boot()
+    if isinstance(boot, str) and boot and hold['boot'] and boot != hold['boot']:
+        return False  # the machine started again since: proved over
+    saved, current = _launch_identity(hold['launch']), _launch_identity(delivery_hold.launch(runtime, seat))
+    if saved is not None and current is not None and saved != current:
+        return False  # the seat runs another launch now: proved over
+    return True  # current, or its identity cannot be read now: kept
+
+
+def _refresh_in_use(runtime, service, seat, message) -> bool:
+    """Whether MESSAGE to SEAT is a fresh start's request still in use (_watch_candidates): True keeps its evidence.
+    Names are checked before any path is built from them; an unreadable or inconsistent reading keeps it."""
+    from . import delivery_hold, handoff_refresh, post
+    if not isinstance(seat, str) or not isinstance(message, str):
+        return True  # an attempt record out of form cannot be judged: kept
+    if Path(seat).name == seat and seat not in ('', '.', '..'):  # no hold file can exist under another name
+        try:
+            hold = delivery_hold.load(runtime, seat)
+        except ShipError:
+            return True  # unreadable hold: never pruned on a guess
+        if (hold is not None and hold['state'] in ('holding', 'taken') and hold['request'] == message
+                and _hold_may_be_current(runtime, seat, hold, now=post.now())):
+            return True
+    if post.id_sender(message) is None or Path(message).name != message:
+        return False  # no use file is named so: a refresh use bears its request's own post id
+    try:
+        raw = post_dir.read_bytes(handoff_refresh.folder(runtime) / f'{message}.json', limit=4096)
+    except FileNotFoundError:
+        return False  # no use on record: nothing of a refresh holds it
+    except (OSError, ShipError):
+        return True
+    try:
+        use = json.loads(raw)
+        if not handoff_refresh._shaped(use) or use['order'] != message or use['seat'] != seat:
+            return True
+    except (ValueError, UnicodeError, KeyError, TypeError):
+        return True
+    if use['phase'] in ('done', 'refused'):
+        return False  # settled
+    if service is None:
+        return True  # an open-looking use with no seat to prove it over: kept
+    try:
+        return handoff_refresh._open_use(use, service.seat(seat))
+    except Exception:
+        return True
 
 
 def _prune_watch_evidence(service, counts, progress, limit, *, records=None):
