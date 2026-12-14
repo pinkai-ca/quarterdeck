@@ -55,6 +55,8 @@ def take(world, message, transport, *, attempt=2, mend=MEND, **options):
     options.setdefault('now', lambda: NOW)
     options.setdefault('running', lambda: RUNNING)
     options.setdefault('contains', lambda found, commit: (found, commit) == (mend, RUNNING))
+    if attempt == 3:  # the third mend descends strictly from the code the reviewed retry ran
+        options.setdefault('descends', lambda previous, found: (previous, found) == (RUNNING, mend))
     return qualification.retry(world.origin, world.candidate.sha256, message, attempt=attempt, transport=transport.open,
                                sweep=lambda: world.sweep, clock=lambda: world.now, **options)
 
@@ -451,3 +453,31 @@ def test_publication_reads_the_same_approval_with_its_inventory_and_its_claimed_
     (folder / 'late.json').write_bytes(b'{}\n')
     with pytest.raises(reviewed.Refused, match='not exactly one approval'):
         reviewed.verify_locked(pair.origin, digest, result.admission, attempt=3, review=message)
+
+
+
+@pytest.mark.parametrize('when', ['start', 'lock'])
+@pytest.mark.parametrize('relation', ['equal', 'older', 'unrelated', 'uncertain'])
+def test_a_third_mend_must_descend_strictly_from_the_retrys_running_code(request, pair, when, relation):
+    """Generated relations of the third mend to the commit the reviewed retry recorded as running: only a strict
+    descendant passes, at the start and again under the claim lock. Nothing is claimed otherwise."""
+    world = pair
+    calls = []
+
+    def descends(previous, found):
+        calls.append((previous, found))
+        if when == 'lock' and len(calls) == 1:
+            return (previous, found) == (RUNNING, THIRD_MEND)  # the start passes; the lock sees the relation change
+        if relation == 'uncertain':
+            raise OSError('history cannot be read')
+        return False  # older or unrelated: not a descendant
+    if relation == 'equal':
+        mend_equal = RUNNING  # a mend equal to the retry's running code never descends strictly from it
+        with pytest.raises(qualification.RetryRefused, match=qualification.MEND_NOT_NEWER):
+            take(world, third_review(world, mend=mend_equal), ThirdTransport(world), attempt=3, mend=mend_equal,
+                 contains=lambda found, commit: True, descends=lambda previous, found: True)
+    else:
+        with pytest.raises(qualification.RetryRefused, match=qualification.MEND_NOT_NEWER):
+            third(world, descends=descends)
+        assert calls and calls[0] == (RUNNING, THIRD_MEND)
+    assert not (world.folder / forms.THIRD_FOLDER / 'started.json').exists()

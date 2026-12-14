@@ -1573,7 +1573,38 @@ def _recent(message, now) -> bool:
     return at is not None and now - timedelta(hours=REVIEW_HOURS) <= at <= now
 
 
-def _reviewed(ship, review, digest, first, *, now, running, contains, attempt=2, approval=None):
+MEND_NOT_NEWER = 'the reviewed mend is not strictly newer than the code the reviewed retry ran'
+PREVIOUS_RUNNING_UNKNOWN = 'the code the reviewed retry ran cannot be read'
+
+
+def _previous_running(runtime, digest):
+    """The commit the reviewed retry (attempt 2) recorded as running, from its own started.json; refuses unknown."""
+    try:
+        started = json.loads((forms.location(runtime, digest, 2) / 'started.json').read_text(),
+                             object_pairs_hook=releases._unique)
+        running = started['retry']['running']
+    except (OSError, ValueError, KeyError, TypeError):
+        raise RetryRefused(PREVIOUS_RUNNING_UNKNOWN) from None
+    if not isinstance(running, str) or len(running) != 40 or any(c not in '0123456789abcdef' for c in running):
+        raise RetryRefused(PREVIOUS_RUNNING_UNKNOWN)
+    return running
+
+
+def _newer(ship, digest, mend, descends):
+    """A third attempt's mend descends strictly from the code the reviewed retry ran: equal, older, unrelated,
+    missing or uncertain history all refuse. The running-contains-mend check stays as well."""
+    previous = _previous_running(ship.runtime, digest)
+    if mend == previous:
+        raise RetryRefused(MEND_NOT_NEWER)
+    try:
+        newer = descends(previous, mend)
+    except Exception:
+        newer = False
+    if newer is not True:
+        raise RetryRefused(MEND_NOT_NEWER)
+
+
+def _reviewed(ship, review, digest, first, *, now, running, contains, attempt=2, approval=None, descends=None):
     """The captain's review message: its whole body exactly one approval line (a final newline allowed), naming this
     digest, these first-attempt files and the contract, and a mend the running code contains; never dated ahead,
     and from the last REVIEW_HOURS. Returns the message, the mend's commit and the running commit."""
@@ -1595,6 +1626,8 @@ def _reviewed(ship, review, digest, first, *, now, running, contains, attempt=2,
         inside = False
     if not inside:
         raise RetryRefused('the running code does not contain the reviewed mend')
+    if attempt == 3:
+        _newer(ship, digest, mend, descends or _contains(ship))
     return message, mend, commit
 
 
@@ -1640,7 +1673,7 @@ def _first_officer(ship, reason=RESTART_THIRD_CALLER):
 
 
 def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=time.time, now=None, running=None,
-          contains=None) -> Result:
+          contains=None, descends=None) -> Result:
     """Take the one reviewed second attempt of DIGEST on the captain's REVIEW message, or with ATTEMPT 3 its one
     reviewed third attempt, after the second held, on a new mend and a fresh review naming the second's own files.
     An explicit operator action: the service never calls it. Raises RetryRefused before any claim; returns the
@@ -1658,6 +1691,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     now = now or (lambda: datetime.now(UTC))
     running = running or (lambda: _running_commit(ship))
     contains = contains or _contains(ship)
+    descends = descends or contains  # is-ancestor: strictness is _newer's own, by the equality it refuses
     sweep = sweep or (lambda: observe_sweep(config.sweep_timer, clock))
     if transport is None:
         from .claude_qualification_seat import open_collector
@@ -1682,7 +1716,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
             _first_officer(ship)  # whoever enters, by the command or directly
             approval = third_approval(digest, first, named, shape, files)
     message, mend, commit = _reviewed(ship, review, digest, named, now=now, running=running, contains=contains,
-                                      attempt=attempt, approval=approval)
+                                      attempt=attempt, approval=approval, descends=descends)
     try:
         candidate = releases.staged_candidate(ship.runtime)
         pin = ship.program_pins.get(forms.PROGRAM)
@@ -1723,7 +1757,8 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
             if active != baseline or current != pin:
                 raise RetryRefused('the baseline pin changed since its review')
             reviewed, mended, running_now = _reviewed(ship, review, digest, named, now=now, running=running,
-                                                      contains=contains, attempt=3, approval=approval)
+                                                      contains=contains, attempt=3, approval=approval,
+                                                      descends=descends)  # strictly newer, again under the lock
             if (reviewed.body, mended, running_now) != (message.body, mend, commit):
                 raise RetryRefused('the review or the running mend changed since its review')
             if current_entry() != first['started']:
@@ -1758,6 +1793,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
                 inside = False
             if not inside:
                 raise RetryRefused('the running code is no longer the reviewed mend')
+            _newer(ship, digest, mend, descends)  # strictly newer than the retry's own code, again under the lock
     elif shape in ('restart', 'preparation'):
         def third():
             """Everything a retry of the held restart, or of the held private preparation, stands on, decided again
