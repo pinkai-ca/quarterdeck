@@ -37,7 +37,12 @@ def _planned(seat, launch):
     if not seat.spec.up:
         return True
     if (retiring := seat.retiring()) is not None:
-        return True if retiring.get('pid') == launch.pid else None
+        if retiring.get('pid') is None:
+            return None
+        binding = dict(pane=launch.pane, at=launch.at)
+        if (retiring['pid'] == launch.pid and retiring.get('start', launch.start) == launch.start
+                and retiring.get('launch', binding) == binding):
+            return True
     if (held := jail_end.held(seat.trusted)) is not None:
         return True if held.get('pids') else None
     try:

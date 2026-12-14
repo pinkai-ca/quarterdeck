@@ -245,6 +245,15 @@ def test_uncertain_retirement_does_not_latch(rig, monkeypatch):
     assert len(r.events()) == len(r.reports()) == 1
 
 
+def test_stale_retirement_for_reused_pid_does_not_establish_intent(rig, monkeypatch):
+    r = rig
+    r.order()
+    monkeypatch.setattr(r.seat, 'retiring', lambda: dict(pid=r.launch.pid, start='123'))
+    seat_exit.observe(r.svc, r.seat)
+    assert not seat_exit._saved(r.seat)['intentional']
+    assert len(r.events()) == len(r.reports()) == 1
+
+
 @pytest.mark.parametrize('binding', [{}, {'before': None}, {'before': '2019-01-01T00:00:00+00:00'}])
 def test_intent_without_matching_source_neither_loses_log_nor_masks_exit(rig, monkeypatch, binding):
     r = rig

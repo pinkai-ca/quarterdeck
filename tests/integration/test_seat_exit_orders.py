@@ -6,7 +6,7 @@ import signal
 
 import pytest
 
-from quarterdeck import seat as seatmod, service, ship as shipmod, watch
+from quarterdeck import seat as seatmod, service, ship as shipmod, shutdown, watch
 from quarterdeck.harness.synthetic_control import Rendezvous
 from .waiting import wait_for
 
@@ -52,20 +52,32 @@ def reports(svc):
     return [m.body for m in svc.store.for_seat('sentry') if m.kind == 'report' and m.sender == 'ship']
 
 
-def kill_fake(seat):
+def kill_fake(seat, *, window=False):
     launch = seat.launched()
     assert seat.tmux._private and seat.spec.harness == 'fake'
-    descriptor = os.pidfd_open(launch.pid)
-    try:
-        assert seat.pane().pid == launch.pid and seatmod.process_alive(launch.pid, launch.start)
-        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-    finally:
-        os.close(descriptor)
+
+    def verify():
+        pane = seat.pane()
+        assert pane and not pane.dead and (pane.id, pane.pid) == (launch.pane, launch.pid)
+        assert seat.launched() == launch and seatmod.process_alive(launch.pid, launch.start)
+
+    if window or not (hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal')):
+        verify()
+        seat.tmux.kill_window(launch.pane, expected_pid=launch.pid)
+    else:
+        descriptor = os.pidfd_open(launch.pid)
+        try:
+            verify()
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        finally:
+            os.close(descriptor)
+    wait_for(lambda: shutdown.process_gone(dict(pid=launch.pid, start=launch.start)))
     wait_for(lambda: (pane := seat.pane()) is None or pane.dead)
 
 
-@pytest.mark.parametrize('name, kind', [('worker-1', 'seat'), ('helper', 'hand')])
-def test_killed_during_order_alarms_on_first_pass_until_report(crew, name, kind):
+@pytest.mark.parametrize('name, kind, window', [('worker-1', 'seat', False), ('helper', 'hand', False),
+                                                ('helper', 'hand', True)])
+def test_killed_during_order_alarms_on_first_pass_until_report(crew, name, kind, window):
     svc = crew
     seat = seatmod.Seat(svc.ship, svc.ship.seat(name), svc.tmux)
     seat.up(resume=False)
@@ -74,7 +86,7 @@ def test_killed_during_order_alarms_on_first_pass_until_report(crew, name, kind)
         svc.deliveries()
         assert wait_for(step.reached)['pid'] == seat.launched().pid
         assert seat.harness.state(seat.record()).turn_open
-        kill_fake(seat)
+        kill_fake(seat, window=window)
     svc.deliveries()
     message = f'{kind} {name} is down with an open order'
     assert reports(svc) == [message]
