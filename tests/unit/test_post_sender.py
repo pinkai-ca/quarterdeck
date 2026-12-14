@@ -266,6 +266,16 @@ def test_a_process_outside_every_seat_may_not_claim_a_seat_group_or_retired_seat
     assert drops(drydock) == []
 
 
+@pytest.mark.parametrize('sender', ['operator@drydock', 'OPERATOR@drydock', 'Operator@elsewhere'])
+def test_the_operator_with_a_ship_is_refused_and_never_filed_as_written(drydock, capsys, operator, monkeypatch,
+                                                                        sender):
+    monkeypatch.setattr(post_sender, 'controlling_terminal', lambda: True)  # even from a terminal
+    assert cli.main(['--ship', str(drydock), 'post', 'order', '--from', sender, '--to', 'captain', 'Synthetic.']) != 0
+    assert capsys.readouterr().err == (f'qd: --from {sender} names the operator with a ship; the operator signs as '
+                                       f'--from operator alone, so nothing was posted. {post_sender.NO_TERMINAL}\n')
+    assert drops(drydock) == []
+
+
 def test_a_peer_ships_retired_seat_is_reserved_and_the_operator_and_ship_are_not(drydock):
     alpha, beta = drydock.parent / 'alpha', drydock.parent / 'beta'  # drydock itself is a template, in no fleet
     shutil.copytree(drydock, alpha)

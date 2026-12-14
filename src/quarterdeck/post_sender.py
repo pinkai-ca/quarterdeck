@@ -34,7 +34,8 @@ none (measured: Claude Code's Bash, inside a tmux pane), and are refused with on
 a tool to name itself. Nor may ``--from`` claim, in any case, bare or as ``<name>@<ship>``, a declared seat, a group
 or a retired seat (retired-seats.toml) of the ship posted to or a peer: a seat posts only from its own session, and a
 test stands in for one by its QD_SEAT. ``--from <operator>``, in any case, signs as the operator, as the default
-does; ``--from ship`` and any other name are taken as written.
+does, and ``--from <operator>@<ship>`` is refused rather than filed as written; ``--from ship`` and any other name are
+taken as written.
 This guards against a mistake, not a person: anything running as the operator can pass ``--from <operator>`` or hold
 a terminal.
 """
@@ -306,11 +307,17 @@ def reserved(ship, sender: str) -> str | None:
 def outside(ship, sender: str | None) -> str | None:
     """For a post from a process in no seat's session (QD_SEAT unset and seat_session None): the ``--from`` to sign
     with, the operator's name in any case as the operator's own; ShipError where ``sender`` names a seat, a group or a
-    retired seat, or, with no sender, where this process has no controlling terminal."""
+    retired seat, or the operator with a ship (``<operator>@<ship>``), or, with no sender, where this process has no
+    controlling terminal."""
     from .ship import ShipError
     if sender:
-        if sender.lower() == str(ship.operator).lower():
-            return str(ship.operator).lower()  # "this is me", as the default signs it
+        operator = str(ship.operator).lower()
+        if sender.lower() == operator:
+            return operator  # "this is me", as the default signs it
+        name, at, _ = sender.partition('@')
+        if at and name.lower() == operator:  # never filed as written: the operator signs by the bare name alone
+            raise ShipError(f'--from {sender} names the operator with a ship; the operator signs as --from {operator} '
+                            f'alone, so nothing was posted. {NO_TERMINAL}')
         if (what := reserved(ship, sender)) is not None:
             raise ShipError(f'--from {sender} names {what}, and a seat posts only from its own session, as itself; '
                             f'nothing was posted. {NO_TERMINAL}')
