@@ -178,6 +178,8 @@ def test_recovery_has_only_the_original_remaining_time_and_no_adapter(clock):
 
 def test_recovered_delivery_alarm_declines_without_starting_a_run(lab, clock, monkeypatch):
     def recover(*args, settlement, **kwargs):
+        held = NS(timing=dict(recipients=dict(kwargs['recipients'])))
+        patch.setattr(chain, 'read', lambda *args: held)
         with settlement(None, deadline=clock.wall + timedelta(seconds=12)):
             assert clock.armed == 12
             clock.tick += 12

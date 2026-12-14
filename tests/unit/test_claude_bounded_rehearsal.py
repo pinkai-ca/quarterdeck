@@ -97,7 +97,7 @@ class Lab:
     problem = None
     frame = READY
 
-    def __init__(self, tmp, patch):
+    def __init__(self, tmp, patch, *, saved_discovery=False):
         self.world = staged_world(tmp / 'origin')
         conf = tmp / 'conf'
         conf.mkdir()
@@ -117,17 +117,18 @@ class Lab:
         self.starts, self.grids, self.copies, self.closed, self.events = [], [], [], [], []
         self.instances = {}
         module = self.package(self.origin.folder, 'c' * 32)
-        patch.setattr(bounded.install, '__file__', str(module))
+        patch.setattr(identity.install, '__file__', str(module))
         self.fact = dict(commit='a' * 40, package_digest=copy_state.package_digest(module.parent), instance='c' * 32)
-        patch.setattr(bounded.install, 'LOADED_COPY', self.fact.copy())
+        patch.setattr(identity.install, 'LOADED_COPY', self.fact.copy())
         self.prepared = False
-        patch.setattr(releases, 'daily_look', lambda runtime, pin: self.discovery, raising=False)
+        if not saved_discovery:
+            patch.setattr(releases, 'daily_look', lambda runtime, pin: self.discovery)
         self.tree = 'c' * 40
         self.readings = []
         self.server = False
         patch.setattr(copy_state, 'select', self.select)
-        patch.setattr(bounded.install, 'running_from', lambda path: True)
-        patch.setattr(bounded.install, 'source_repo', lambda origin: tmp)
+        patch.setattr(identity.install, 'running_from', lambda path: True)
+        patch.setattr(identity.install, 'source_repo', lambda origin: tmp)
         patch.setattr(rr, '_git', self.git)
         patch.setattr(rr, 'disposable_root', lambda base=None: self.root)
         patch.setattr(rr, 'sweep_hold', lambda *args: None)

@@ -148,10 +148,9 @@ def _binding(origin, candidate, look, route) -> Binding:
     require(current.name == origin.name and pin == origin.program_pins[PROGRAM]
             and PROGRAM not in current.program_candidates and pool == subscription(origin),
             'the origin, baseline or subscription changed')
-    reader = getattr(releases, 'daily_look', None)
-    observed = reader(current.runtime, pin) if reader else None
+    observed = releases.daily_look(current.runtime, pin)
     require(observed is not None and observed.candidate == candidate and route.program == PROGRAM
-            and observed.route == route.name == 'claude-daily'
+            and observed.route == route.name == releases.DAILY_ROUTE
             and observed.at == observed.current_at == look.at and observed.batch == observed.current_batch
             and observed.day == observed.at.date().isoformat(), 'the original verified discovery is missing')
     proof = installed(current)
@@ -186,8 +185,8 @@ def prepare(origin, candidate, look, route):
         with chain._locked(origin.runtime, PROGRAM) as place:
             require(place is not None, 'the release journal is busy')
             record = chain._read(place, PROGRAM, candidate.sha256)
+            require(not chain._completions_left(place, candidate.sha256), 'the release journal already has work')
             if record is None:
-                require(not chain._completions_left(place, candidate.sha256), 'the release journal is incomplete')
                 folder = daily._private(origin.runtime, rr.EVIDENCE, PROGRAM, daily.FOLDER, candidate.sha256)
                 try:
                     chain._durable(folder, path.name, binding.fields, exclusive=True)
@@ -214,7 +213,7 @@ def verify(origin, candidate, look, route, claim) -> Binding:
     return binding
 
 
-def check_delivery(origin, digest, pairs, *, timed=True):
+def check_delivery(origin, digest, pairs, *, timed=True) -> chain.Record:
     """A hold may predate the run. The chain fixes both addressees even before either intent exists."""
     by_label = dict(pairs)
     require(len(pairs) == 2 and dict(recipients(ship.load(origin.folder), by_label.get('engineering'))) == by_label,
@@ -224,7 +223,8 @@ def check_delivery(origin, digest, pairs, *, timed=True):
     except (OSError, chain.Unreadable):
         raise rr.Refused('the delivery record is unreadable') from None
     require(record is not None, 'the delivery record is missing')
-    timing = getattr(record, 'timing', None)
+    timing = record.timing
     if timed or timing is not None:
         require(isinstance(timing, dict) and timing.get('recipients') == by_label,
                 'the bound delivery recipients or deadline are unavailable')
+    return record

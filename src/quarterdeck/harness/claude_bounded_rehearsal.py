@@ -8,10 +8,10 @@ import signal
 import threading
 import time
 
-from .. import copy_state, daily_live, install, post, release_chain as chain, release_daily_rehearsal as daily
+from .. import daily_live, post, release_chain as chain, release_daily_rehearsal as daily
 from .. import release_rehearsal as rr, ship
 from . import claude_admission, claude_rehearsal as offline, claude_release as releases
-from . import claude_rehearsal_launch as live
+from . import claude_rehearsal_identity as identity, claude_rehearsal_launch as live
 from .claude_rehearsal_launch import CASES, PROGRAM, require
 
 CONTRACT = 'claude-ready-v1-q4'
@@ -31,17 +31,8 @@ def chain_route():
 
 
 def installed(origin):
-    selected = copy_state.select(origin.folder)
-    require(selected.qd is not None and not selected.warning and install.running_from(selected.qd.parent)
-            and selected.fact and chain.DIGEST.fullmatch(selected.fact.get('package_digest', '')),
-            'a proved running installed copy is required')
-    require(install.LOADED_COPY == {key: selected.fact.get(key) for key in ('commit', 'instance', 'package_digest')},
-            'the running copy differs from the installed proof')
-    commit = selected.fact['commit']
-    require(chain.OBJECT.fullmatch(commit), 'the installed commit is unknown')
-    tree = rr._git(install.source_repo(origin), 'rev-parse', '--verify', commit + '^{tree}').strip()
-    require(chain.OBJECT.fullmatch(tree), 'the installed tree is unknown')
-    return rr.Code('installed', commit, tree, str(selected.qd.parent.parent)), selected.fact['package_digest']
+    proof = identity.installed(origin)
+    return proof.code, proof.package
 
 
 def now():
@@ -143,10 +134,12 @@ def _empty(left, expected=EMPTY):
     return left == expected and all(type(value) is int for value in left.values())
 
 
-def _live_ok(version):
+def _live_ok(version, copy):
     data = version['live']
+    artifact = version['identity']
     return (data.get('held') is None and data.get('server_unproved') is None and data.get('ran_matches') is True
-            and data.get('ran') == [version['identity']['executable_sha256']]
+            and data.get('ran') == [artifact.get('manifest_digest', artifact['executable_sha256'])]
+            and data.get('executable_sha256') == artifact['executable_sha256'] and data.get('copy') == copy
             and data.get('cases') == {name: dict(verdict='passed') for name in CASES}
             and data.get('teardown') == dict(exit=0, retained=False, not_tested=None)
             and type(data['teardown']['exit']) is int and data['teardown']['retained'] is False
@@ -167,10 +160,16 @@ class Adapter:
     observations = staticmethod(offline.observations)
     incomplete = staticmethod(offline.incomplete)
 
-    def __init__(self, origin, candidate, code, package, claim, budget):
-        self.origin, self.candidate, self.code, self.package, self.claim = origin, candidate, code, package, claim
+    def __init__(self, origin, candidate, code, package, claim, budget, *, look, recipients):
+        self.origin, self.candidate, self.code, self.claim = origin, candidate, code, claim
         self.budget = budget
-        self.pool = live.subscription(origin)
+        self.look, self.recipients = look, recipients
+        self.binding = identity.verify(origin, candidate, look, chain_route(), claim)
+        self.installation = self.binding.installation
+        require((self.installation.code, self.installation.package) == (code, package),
+                'the installation changed at claim')
+        self.pool, self.fence = self.binding.pool, self.binding.fence
+        self.copies = {}
         self.identities = {}
         self.started = []
 
@@ -187,9 +186,11 @@ class Adapter:
             require(state.result in releases.VERIFIED_RESULTS and state.pending == self.candidate.receipt()
                     and state.error is None and state.used_date == self.claim.look_at[:10],
                     'the current look did not verify this candidate')
-        require(installed(current) == (self.code, self.package) and case_contract() == self.claim.identity['contract'],
-                'the installed code or contract changed')
-        require(chain.read(current.runtime, PROGRAM, self.candidate.sha256) == self.claim, 'the rehearsal claim changed')
+        require(identity.verify(current, self.candidate, self.look, chain_route(), self.claim) == self.binding,
+                'the discovery, installation or contract changed')
+        record = identity.check_delivery(current, self.candidate.sha256, self.recipients,
+                                         timed=self.claim.timing is not None)
+        require(record == self.claim, 'the rehearsal claim changed')
         return current
 
     @contextmanager
@@ -197,13 +198,12 @@ class Adapter:
         with self.budget.working():
             require(all(item.get('removed') is True for item in result.swept), 'prior rehearsal cleanup is unresolved')
             require(not daily.attempted(self.origin.runtime, PROGRAM, self.candidate.sha256), 'prior live attempt')
-            self.fence = rr.fence(self.origin)
             self.current()
             require(self.budget.remaining() >= 2 * live.READY_SECONDS, 'insufficient time for both launches')
             yield
 
     def bind(self, origin, digest):
-        bound = offline.bind(origin, digest)
+        bound = identity.bind(origin, digest)
         self.identities[digest] = bound.identity()
         return bound
 
@@ -256,11 +256,14 @@ class Adapter:
         self.started.append(gate.side)
         gate.started = True
 
+    def proved(self, side, version):
+        return side in self.copies and _live_ok(version, identity.copy_proof(self.installation, self.copies[side]))
+
     def exercise(self, origin, bundle, reading, *, gate, **kwargs):
         result = gate.result
         self.grids(result)
         if gate.side == 'baseline':
-            require(result.held is None and _live_ok(result.versions['candidate'])
+            require(result.held is None and self.proved('candidate', result.versions['candidate'])
                     and result.pool.get('at_use', {}).get('candidate') in daily.VALID_POOL,
                     'the candidate did not pass')
         require(self.budget.remaining() >= live.READY_SECONDS, 'insufficient time for another start')
@@ -294,9 +297,9 @@ class Adapter:
             require(reading.get('contract') == CONTRACT
                     and reading.get('pool') == sha256(self.pool.name.encode()).hexdigest()
                     and reading.get('claim_at') == self.claim.spend['rehearsal']['at']
-                    and reading.get('look_at') == self.claim.look_at and _live_ok(version),
+                    and reading.get('look_at') == self.claim.look_at and self.proved(side, version),
                     f'{side} launch or idle composer unproved')
-            require(offline.bind(current, self.claim.identity[side]['digest']).identity() == version['identity'],
+            require(identity.bind(current, self.claim.identity[side]['digest']).identity() == version['identity'],
                     'the verified release changed')
         self.budget.remaining(cleanup=True)
 
@@ -328,6 +331,17 @@ def _settlement(adapter, result, *, deadline=None):
         raise chain.Declined(f'rehearsal report settlement held: {error}') from None
 
 
+@contextmanager
+def _checked_settlement(origin, digest, recipients, adapter, result, *, deadline=None):
+    """Check both labels inside the original timer. Recovery needs only the digest and the addressees."""
+    with _settlement(adapter, result, deadline=deadline):
+        identity.check_delivery(origin, digest, recipients, timed=deadline is not None)
+        if result is not None and result.held is None:
+            adapter.validate(result)
+        yield
+        identity.check_delivery(origin, digest, recipients, timed=deadline is not None)
+
+
 def enter(origin, *, candidate, look, engineering, attempting):
     """Future dispatcher seam. The original durable look belongs to discovery, never reconstructed from file times."""
     if attempting:
@@ -346,9 +360,9 @@ def enter(origin, *, candidate, look, engineering, attempting):
     route = chain_route()
     cand = chain.Artifact(candidate.version, candidate.sha256)
     base = chain.Artifact(releases._active_version(pin), pin.sha256)
-    recipients = (('engineering', engineering), ('captain', origin.release_qualification.captain))
-    require(engineering != recipients[1][1] and all(name in origin.seats for _, name in recipients),
-            'two declared recipients are required')
+    recipients = identity.recipients(origin, engineering)
+    require(identity.recipients(ship.load(origin.folder), engineering) == recipients,
+            'the rehearsal recipients changed before claim')
     adapter = None
 
     def run(bound, baseline):
@@ -361,14 +375,14 @@ def enter(origin, *, candidate, look, engineering, attempting):
             budget = Budget(datetime.fromisoformat(claim.spend['rehearsal']['at']), original)
             # Include both sweeps, teardown and the evidence writes outside Adapter.work.
             with budget.working(cleanup=True):
-                adapter = Adapter(origin, candidate, code, package, claim, budget)
+                adapter = Adapter(origin, candidate, code, package, claim, budget, look=look, recipients=recipients)
                 return rr.rehearse(origin, PROGRAM, bound.digest, baseline.digest, live=True, rehearsal=adapter,
                                    invoke=adapter.invoke, code=code)
         except rr.Refused as error:
             raise chain.Declined(f'{error} (rehearsal completion or cleanup unproved)') from None
 
     def settlement(result, *, deadline=None):
-        return _settlement(adapter, result, deadline=deadline)
+        return _checked_settlement(origin, candidate.sha256, recipients, adapter, result, deadline=deadline)
 
     return daily.enter(origin.runtime, route, candidate=cand, baseline=base, code=dict(commit=code.commit, tree=code.tree),
                        look=look, run=run, contract=case_contract, recipients=recipients, attempting=False,
