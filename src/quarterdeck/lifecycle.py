@@ -63,7 +63,9 @@ def claim(runtime: Path, name: str, *, wait: float = 0, retire: bool = False):
                 except BlockingIOError:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise Busy(f'{name}: another lifecycle transition is in progress; retry when it ends') from None
+                        held = Busy(f'{name}: another lifecycle transition is in progress; retry when it ends')
+                        held.claim_held = name  # this claim itself was held for the whole wait: nothing claimed
+                        raise held from None
                     time.sleep(min(0.05, remaining))
             current = path.lstat()
             if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):

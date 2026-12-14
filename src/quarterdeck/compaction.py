@@ -9,6 +9,7 @@ use, with its second witness. What that proof cannot settle stays ready for manu
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import re
@@ -1136,6 +1137,26 @@ def armed(runtime, name):
         return False
 
 
+class _ClaimDeferred(Exception):
+    """The automatic start met this seat's lifecycle claim held at its entry: deferred to the next pass."""
+
+
+@contextmanager
+def _automatic_claim(seat):
+    """The seat's zero-wait automatic lifecycle claim. Contention at its own entry, the claim held by another caller
+    (a direct or counted fresh start, an explicit takeover), defers the whole act: nothing is claimed, saved or ended,
+    and no flag is written. Any error once the claim is held, or another lock's, keeps its own path."""
+    from . import lifecycle
+    with ExitStack() as held:
+        try:
+            held.enter_context(seat._lifecycle(automatic=True))
+        except lifecycle.Busy as busy:
+            if getattr(busy, 'claim_held', None) != seat.name:
+                raise  # not this claim's own contention: its own path, as before
+            raise _ClaimDeferred() from None
+        yield
+
+
 @resting_failover.reading_pass()
 def tick(seat, *, store=None):
     from . import ship_locks
@@ -1206,7 +1227,7 @@ def tick(seat, *, store=None):
                 or not data.get('ready')):
             return
         lifecycle_taken = True
-        with seat._lifecycle(automatic=True), seat._transition():
+        with _automatic_claim(seat), seat._transition():
             if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
                 return
             try:  # the post, as owner, before the gate: held through the stop until the new launch is recorded
@@ -1248,6 +1269,8 @@ def tick(seat, *, store=None):
                 seat.bound_handoff = None
     except BusyHeld:
         raise  # its words are the whole hold; nothing of the journal changes
+    except _ClaimDeferred:
+        return  # another caller holds the seat's transition: the next pass looks again, and nothing here changed
     except UnfinishedStart as held:  # before any claim: nothing is claimed or ended, and the reading is not unknown
         try:
             with post.admission(runtime, seat.name):
