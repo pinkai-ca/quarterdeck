@@ -58,7 +58,7 @@ def qd(ship, monkeypatch, seat, *argv):
 def imported(fleet_pair, monkeypatch):
     """The desk's order, filed on office and fetched by agora: agora's lead holds it open."""
     office, agora, office_store, agora_store = fleet_pair
-    qd(office, monkeypatch, None, 'order', '--from', 'desk', '--to', 'lead@agora', BODY)
+    qd(office, monkeypatch, 'desk', 'order', '--to', 'lead@agora', BODY)  # the desk's own post
     post.file_drops(office_store, office)
     fleet.run(office, office_store)
     fleet.run(agora, agora_store)

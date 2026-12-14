@@ -19,6 +19,7 @@ import pytest
 from quarterdeck import cli, doctor, fleet_post, install, ledger_reading, post, ship as shipmod, standing
 from quarterdeck.ledger import Ledger
 from tests.checkout_free import checkout_free  # noqa: F401
+from tests.sender import terminal_session
 from quarterdeck.ship import ShipError
 
 
@@ -502,8 +503,9 @@ def test_desk_request_installed_copy_and_operator_reply_round_trip(project, tmp_
     env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}
     ordinary_shell = tmp_path / "small project"
     ordinary_shell.mkdir()
-    result = subprocess.run(["qd", "-n", "Review this file"], input="the attachment\n", cwd=ordinary_shell,
-                            env=env, capture_output=True, text=True, check=True)
+    with terminal_session() as session:  # the person's own terminal; the attachment still comes on a pipe
+        result = subprocess.run(["qd", "-n", "Review this file"], input="the attachment\n", cwd=ordinary_shell,
+                                env=env, capture_output=True, text=True, check=True, **session)
     assert len(result.stdout.splitlines()) == 1
     flags = ["--ship", str(office)] if layout == 'office-only' else []
     command = ["qd", *flags, "inbox", "--wait"]
@@ -556,6 +558,7 @@ from types import SimpleNamespace
 sys.path.insert(0, {str(Path(cli.__file__).parents[1])!r})
 from quarterdeck import cli, desk_request, post, post_sender, ship
 post_sender.seat_session = lambda ship: None
+post_sender.controlling_terminal = lambda: True  # the person's own terminal
 cli.seat_of = lambda ship, seat: SimpleNamespace(is_up=True)
 cli.service.alive = lambda runtime: True
 store = post.Store(ship.load(ship.find()).runtime)

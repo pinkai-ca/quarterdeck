@@ -12,6 +12,7 @@ import pytest
 
 from quarterdeck import cli, group_post, post, service, structure_outcome, thread_context
 from quarterdeck.ship import Group, Pool, SeatSpec, Session, Ship, ShipError
+from tests.sender import at_terminal
 
 REVIEWERS = tuple(f'reviewer-{n}' for n in range(1, 6))
 LIMIT = 1024 * 1024
@@ -54,6 +55,7 @@ def test_lead_and_five_reviewers_fan_out_recover_finish_and_close(ship, monkeypa
     monkeypatch.setattr(cli, 'load_ship', lambda args: ship)
     monkeypatch.setattr(cli, 'delivery_note', lambda ship, to: 'synthetic delivery pending')
     monkeypatch.delenv('QD_SEAT', raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     args = cli.build_parser().parse_args(['post', 'order', '--to', 'reviewers', 'Review a fictional bridge.'])
     assert '5 body-identical copies' in cli.cmd_post(args)
 

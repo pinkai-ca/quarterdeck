@@ -12,6 +12,7 @@ import pytest
 from quarterdeck import cli
 from quarterdeck.cli import parse_value
 from quarterdeck.ship import load
+from tests.sender import as_seat, at_terminal
 
 
 def run(capsys, *argv: str) -> tuple[int, str, str]:
@@ -214,12 +215,14 @@ def test_an_ack_needs_no_body_and_wakes_nobody(drydock: Path, capsys, monkeypatc
     monkeypatch.delenv("QD_TMUX_SOCKET", raising=False)  # no server: the test ship's own, never started
     monkeypatch.setenv("QD_SHIP", str(drydock))
     monkeypatch.delenv("QD_SEAT", raising=False)  # run from inside a seat, this shell would post as that seat and refuse --from
+    at_terminal(monkeypatch)  # the person's own terminal
     code, out, _ = run(capsys, "post", "order", "--to", "worker-1", "build it")
     assert out.startswith("Posted ord-") and " to worker-1. Nothing more to do: the ship delivers it. " in out
     short = out.split()[1]
     store, attempts = post.Store(drydock / "runtime"), post.Attempts(drydock / "runtime")
     post.file_drops(store)  # the ack names an order the service has already filed
-    code, out, err = run(capsys, "post", "ack", "--from", "worker-1", "--re", short)
+    with as_seat("worker-1"):
+        code, out, err = run(capsys, "post", "ack", "--re", short)
     assert code == 0, err
     assert out.startswith("Posted ack-") and "Nothing more to do: the ship files it." in out and out.strip().endswith(f"claims {short} for the ledger; an ack wakes nobody")
     post.file_drops(store)
@@ -241,13 +244,17 @@ def test_a_seat_posts_as_itself_and_only_a_shell_that_is_no_seat_may_name_a_send
     monkeypatch.delenv("QD_TMUX_SOCKET", raising=False)  # no server: the test ship's own, never started
     monkeypatch.setenv("QD_SHIP", str(drydock))
     monkeypatch.delenv("QD_SEAT", raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     store = post.Store(drydock / "runtime")
     code, out, _ = run(capsys, "post", "order", "--to", "worker-1", "from the operator's own shell")
     post.file_drops(store)
     assert code == 0 and store.all()[-1].sender == "operator"
-    code, out, _ = run(capsys, "post", "order", "--from", "desk", "--to", "worker-1", "the desk, from a shell that is no seat")
+    code, out, err = run(capsys, "post", "order", "--from", "desk", "--to", "worker-1", "the desk, from a shell that is no seat")
+    assert code == 2 and "--from desk names a seat of ship drydock" in err
+    assert store.all()[-1].sender == "operator", "nothing was stored"
+    code, out, _ = run(capsys, "post", "order", "--from", "samplebot", "--to", "worker-1", "a service that names itself")
     post.file_drops(store)
-    assert code == 0 and store.all()[-1].sender == "desk"
+    assert code == 0 and store.all()[-1].sender == "samplebot"
     monkeypatch.setenv("QD_SEAT", "worker-1")
     code, out, _ = run(capsys, "post", "report", "--to", "captain", "signed by the seat itself")
     post.file_drops(store)

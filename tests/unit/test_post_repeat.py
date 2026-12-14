@@ -13,10 +13,13 @@ from pathlib import Path
 import pytest
 
 from quarterdeck import cli, post, ship as shipmod
+from tests.sender import at_terminal, seat_named
 
 
 def qd(capsys, drydock: Path, *argv: str) -> tuple[int, str]:
-    code = cli.main(["--ship", str(drydock), "post", *argv])
+    """qd post; a --from that names a seat stands in for that seat's own post, by its QD_SEAT."""
+    with seat_named(argv):
+        code = cli.main(["--ship", str(drydock), "post", *argv])
     captured = capsys.readouterr()
     assert code == 0, captured.err
     return code, captured.out.strip()
@@ -25,6 +28,7 @@ def qd(capsys, drydock: Path, *argv: str) -> tuple[int, str]:
 @pytest.fixture
 def operator(monkeypatch):
     monkeypatch.delenv("QD_SEAT", raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
 
 
 def stored(drydock: Path) -> list[post.Message]:
@@ -167,6 +171,7 @@ def test_an_ack_moves_the_claim_back_and_only_the_latest_claim_is_a_repeat(drydo
 
 def test_a_seat_posts_as_itself_and_the_guard_reads_its_own_drop(drydock, capsys, monkeypatch):
     monkeypatch.delenv("QD_SEAT", raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     order = an_order(capsys, drydock)
     monkeypatch.setenv("QD_SEAT", "worker-1")
     _, first = qd(capsys, drydock, "report", "--re", order.id, "filed")

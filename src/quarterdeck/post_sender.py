@@ -25,6 +25,18 @@ seat's own folder.
 Nothing of another process is read but its parent and its start time from /proc/<pid>/stat, and the name of
 process 1 from /proc/1/comm (the jail's bubblewrap, or the machine's init); of this process's own environment, only
 the measured markers and homes, and a home's value is never printed.
+
+A process in no seat's session is still not taken for the operator by default (``outside``). With no ``--from`` it
+signs as the operator only where it has a controlling terminal: /dev/tty opens, as it does in a person's terminal
+window, an editor's terminal and ``ssh -t``, and in a script, a pipe into qd or a redirection run from one, since
+stdin is not what is read. A timer, a service, ``ssh`` without ``-t``, ``setsid`` and an AI program's tool shell have
+none (measured: Claude Code's Bash, inside a tmux pane), and are refused with one fixed line (NO_TERMINAL) that tells
+a tool to name itself. Nor may ``--from`` claim, in any case, bare or as ``<name>@<ship>``, a declared seat, a group
+or a retired seat (retired-seats.toml) of the ship posted to or a peer: a seat posts only from its own session, and a
+test stands in for one by its QD_SEAT. ``--from <operator>``, in any case, signs as the operator, as the default
+does; ``--from ship`` and any other name are taken as written.
+This guards against a mistake, not a person: anything running as the operator can pass ``--from <operator>`` or hold
+a terminal.
 """
 
 from __future__ import annotations
@@ -165,14 +177,19 @@ def by_pane(ship, *, pid: int | None = None, proc: Path = PROC, environ=None,
     return None
 
 
-def _declared(folder: Path, ship) -> tuple[str, ...]:
+def _declaration(folder: Path, ship):
     if Path(folder) == Path(ship.folder):
-        return tuple(ship.seats)
+        return ship
     from . import ship as shipmod
     try:
-        return tuple(shipmod.load(folder).seats)
+        return shipmod.load(folder)
     except (shipmod.ShipError, OSError, ValueError):
-        return ()  # an unreadable peer declares nothing: never guessed
+        return None  # an unreadable peer declares nothing: never guessed
+
+
+def _declared(folder: Path, ship) -> tuple[str, ...]:
+    found = _declaration(folder, ship)
+    return () if found is None else tuple(found.seats)
 
 
 def _seat_of_home(value: str, folders: list[Path], ship) -> tuple[Path, str] | None:
@@ -243,3 +260,61 @@ def seat_session(ship, *, pid: int | None = None, proc: Path = PROC, environ=Non
     if (found := by_home(ship, environ=environ, programs=programs, folders=folders)) is not None:
         return found
     return by_jail(ship, proc=proc, environ=environ, folders=folders)
+
+
+TTY = '/dev/tty'
+NO_TERMINAL = ('A program, job or AI tool names itself: --from ship or --from <its own name>. '
+               '--from <operator> is for a person typing, never for a tool.')  # the one line, as Security set it
+RETIRED = 'retired-seats.toml'
+
+
+def controlling_terminal(path: str = TTY) -> bool:
+    """Whether this process has a controlling terminal: its /dev/tty opens. Nothing is read from it, and it is never
+    made this process's terminal (O_NOCTTY); stdin is not looked at."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False  # ENXIO: no controlling terminal; any other failure proves none either
+    os.close(descriptor)
+    return True
+
+
+def _retired(folder: Path) -> tuple[str, ...]:
+    from .ship_inventory import read_table
+    table = read_table(Path(folder), RETIRED, os.getuid())
+    seats = table.get('seats') if isinstance(table, dict) else None
+    return tuple(name for name in seats if isinstance(name, str)) if isinstance(seats, dict) else ()
+
+
+def reserved(ship, sender: str) -> str | None:
+    """What this ``--from`` names that a process outside every seat's session may not claim, or None: a declared
+    seat, a group or a retired seat of the ship posted to or a peer, in any case, bare or as ``<name>@<ship>``. An
+    unreadable declaration or retired table reserves nothing of its own, as for the session's signals."""
+    name = sender.partition('@')[0].lower()
+    if not name or name in ('ship', str(ship.operator).lower()):
+        return None  # the ship's own notices, and the person's "this is me", are no seat's
+    for folder in _ship_folders(ship):
+        declaration = _declaration(folder, ship)
+        seats = () if declaration is None else declaration.seats
+        groups = () if declaration is None else declaration.groups
+        for what, names in (('a seat', seats), ('a group', groups), ('a retired seat', _retired(folder))):
+            if name in (str(each).lower() for each in names):
+                return f'{what} of ship {Path(folder).name}'
+    return None
+
+
+def outside(ship, sender: str | None) -> str | None:
+    """For a post from a process in no seat's session (QD_SEAT unset and seat_session None): the ``--from`` to sign
+    with, the operator's name in any case as the operator's own; ShipError where ``sender`` names a seat, a group or a
+    retired seat, or, with no sender, where this process has no controlling terminal."""
+    from .ship import ShipError
+    if sender:
+        if sender.lower() == str(ship.operator).lower():
+            return str(ship.operator).lower()  # "this is me", as the default signs it
+        if (what := reserved(ship, sender)) is not None:
+            raise ShipError(f'--from {sender} names {what}, and a seat posts only from its own session, as itself; '
+                            f'nothing was posted. {NO_TERMINAL}')
+        return sender
+    if not controlling_terminal():  # read at the call, so a test stands a terminal in where it means to
+        raise ShipError(NO_TERMINAL)
+    return None

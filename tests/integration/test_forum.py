@@ -11,6 +11,7 @@ from quarterdeck import cli, post, seat as seatmod, service, ship as shipmod
 
 from .waiting import wait_for
 from tests.conftest import TEST_TICK
+from tests.sender import at_terminal, seat_named
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +38,7 @@ def forum(tmp_path, tmux, monkeypatch):
     monkeypatch.setenv('QD_TMUX_SOCKET', tmux.socket)
     monkeypatch.setenv('QD_SHIP', str(folder))
     monkeypatch.delenv('QD_SEAT', raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     tmux.new_session('Synthetic bootstrap')
     tmux.kill_session('Synthetic bootstrap')
     ship = shipmod.load(folder)
@@ -47,7 +49,8 @@ def forum(tmp_path, tmux, monkeypatch):
 
 
 def qd(capsys, *args):
-    code = cli.main(list(args))
+    with seat_named(args):  # a --from that names a seat is that seat's own post
+        code = cli.main(list(args))
     output = capsys.readouterr()
     assert code == 0, output.err
     text = output.out

@@ -20,6 +20,7 @@ from quarterdeck.tmux import Tmux
 
 from .progress import service_progress
 from .waiting import wait_for
+from tests.sender import at_terminal, seat_named
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -49,6 +50,7 @@ def ship(drydock: Path, tmux: Tmux, monkeypatch) -> shipmod.Ship:
     monkeypatch.setenv("QD_TMUX_SOCKET", tmux.socket)
     monkeypatch.setenv("QD_SHIP", str(drydock))
     monkeypatch.delenv("QD_SEAT", raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     ship = shipmod.load(drydock)
     tmux.new_session('Synthetic bootstrap')
     tmux.kill_session('Synthetic bootstrap')
@@ -57,7 +59,8 @@ def ship(drydock: Path, tmux: Tmux, monkeypatch) -> shipmod.Ship:
 
 
 def qd(capsys, *argv: str) -> str:
-    code = cli.main(list(argv))
+    with seat_named(argv):  # a --from that names a seat is that seat's own post
+        code = cli.main(list(argv))
     out = capsys.readouterr()
     assert code == 0, out.err
     text = out.out.rstrip("\n")

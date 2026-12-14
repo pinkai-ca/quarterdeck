@@ -20,6 +20,7 @@ from quarterdeck.seat import BusyHeld, TransitionBusy
 from quarterdeck.service import REQUEST_BUSY, Service
 from .test_lock_first_admission import BOUND, DIRECT, NOTHING_ENDED, Holder, fresh, ship_for, start_with_open_work
 from .waiting import wait_for
+from tests.sender import at_terminal, seat_named
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -33,11 +34,14 @@ def _cli(monkeypatch, ship, tmux):
     monkeypatch.setenv('QD_TMUX_SOCKET', tmux.socket)
     monkeypatch.setenv('QD_SHIP', str(ship.folder))
     monkeypatch.delenv('QD_SEAT', raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
 
 
 def _qd(capsys, *argv):
+    """qd in this process; a --from that names a seat is that seat's own post (tests.sender.seat_named)."""
     began = time.monotonic()
-    code = cli.main(list(argv))
+    with seat_named(argv):
+        code = cli.main(list(argv))
     out = capsys.readouterr()
     assert code == 0, out.err
     return out.out.strip(), time.monotonic() - began

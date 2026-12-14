@@ -1858,6 +1858,8 @@ def cmd_desk_request(parser: argparse.ArgumentParser, argv: list[str], request: 
             return help_only()
         if refusal is not None:
             raise refusal
+        if not post_sender.controlling_terminal():  # law: identity; the operator, only from a terminal
+            raise ShipError(post_sender.NO_TERMINAL)
 
         if request.to is None:
             selected, recipient = desk_request.destination(origin)
@@ -1996,6 +1998,7 @@ def cmd_post(args: argparse.Namespace) -> str:
         from . import post_sender
         if (session := post_sender.seat_session(ship)) is not None:  # law: identity
             raise ShipError(session.refusal(ship.folder, args.sender))
+        args.sender = post_sender.outside(ship, args.sender)  # law: identity; no seat's name, the operator by a tty
     sender = seat_here or args.sender or ship.operator.lower()  # a seat's identity is the one its launch set, never a flag
     office_seat = ship.kind == 'office' and seat_here in ship.seats
     lookup = None

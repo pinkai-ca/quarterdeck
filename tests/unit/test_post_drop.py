@@ -9,6 +9,7 @@ import pytest
 
 from quarterdeck import cli, post, ship as shipmod
 from quarterdeck.ship import ShipError
+from tests.sender import at_terminal
 
 
 
@@ -21,6 +22,7 @@ def runtime(tmp_path: Path) -> Path:
 
 def test_an_open_post_is_filed_once_and_the_bytes_match(drydock, monkeypatch, capsys):
     monkeypatch.delenv("QD_SEAT", raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     code = cli.main(["--ship", str(drydock), "post", "order", "--to", "captain", "Count the stars café"])
     output = capsys.readouterr().out
     assert code == 0 and "· filed by the service ·" in output

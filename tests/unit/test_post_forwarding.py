@@ -5,6 +5,7 @@ import json
 import pytest
 
 from quarterdeck import cli, fleet_post as fleet, post, post_threads, ship as shipmod
+from tests.sender import as_seat
 from tests.unit.test_fleet_post import pair, wire
 
 
@@ -114,8 +115,9 @@ def test_cli_accepts_a_retired_name_qualified_by_its_old_ship(pair, monkeypatch,
     left, right, source, destination = pair
     right = forward(right, 'retired-seat', 'writer@alpha')
     monkeypatch.delenv('QD_SEAT', raising=False)
-    assert cli.main(['--ship', str(left.folder), 'post', 'question', '--from', 'writer',
-                     '--to', 'retired-seat@beta', 'Reach the declared new address.']) == 0
+    with as_seat('writer'):
+        assert cli.main(['--ship', str(left.folder), 'post', 'question',
+                         '--to', 'retired-seat@beta', 'Reach the declared new address.']) == 0
     capsys.readouterr()
     post.file_drops(source)  # the service files the seat's drop on its tick
     fleet.run(left, source)

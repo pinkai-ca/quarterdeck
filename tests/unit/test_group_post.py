@@ -15,6 +15,7 @@ from quarterdeck import cli, group_post, post, service, ship as shipmod, thread_
 from quarterdeck.harness import get as get_harness
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.ledger import Ledger
+from tests.sender import at_terminal
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -249,6 +250,7 @@ def test_group_cli_and_lead_forward_use_the_same_original_request(forum, monkeyp
     monkeypatch.setattr(cli, 'load_ship', lambda args: forum)
     monkeypatch.setattr(cli, 'delivery_note', lambda ship, to: 'synthetic delivery pending')
     monkeypatch.delenv('QD_SEAT', raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     args = cli.build_parser().parse_args(['post', 'order', '--to', 'reviewers', 'Synthetic brief'])
     assert '4 body-identical copies' in cli.cmd_post(args)
     store = post.Store(forum.runtime)
@@ -284,6 +286,7 @@ def test_group_body_file_preserves_crlf_bytes(forum, monkeypatch, tmp_path):
     monkeypatch.setattr(cli, 'load_ship', lambda args: forum)
     monkeypatch.setattr(cli, 'delivery_note', lambda ship, to: 'synthetic delivery pending')
     monkeypatch.delenv('QD_SEAT', raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     body_file = tmp_path / 'brief.txt'
     original = b'  Synthetic brief.\r\nSecond line.\r\n'
     body_file.write_bytes(original)
@@ -298,6 +301,7 @@ def test_group_stdin_preserves_crlf_before_universal_newline_decoding(forum, mon
     monkeypatch.setattr(cli, 'load_ship', lambda args: forum)
     monkeypatch.setattr(cli, 'delivery_note', lambda ship, to: 'synthetic delivery pending')
     monkeypatch.delenv('QD_SEAT', raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     original = ' \tUnicode α\r\nSecond line.\r\n  '.encode()
     stream = io.TextIOWrapper(io.BytesIO(original), encoding='utf-8', newline=None)
     monkeypatch.setattr(cli.sys, 'stdin', stream)

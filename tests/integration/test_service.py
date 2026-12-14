@@ -19,6 +19,7 @@ from quarterdeck.tmux import Tmux
 from .waiting import await_drop, decided, posted_short, wait_for
 from .progress import service_progress
 from quarterdeck.harness.synthetic_control import Rendezvous, events
+from tests.sender import as_seat, at_terminal
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -33,6 +34,7 @@ def ship(drydock: Path, tmux: Tmux, monkeypatch) -> shipmod.Ship:
     monkeypatch.setenv("QD_TMUX_SOCKET", tmux.socket)
     monkeypatch.setenv("QD_SHIP", str(drydock))
     monkeypatch.delenv("QD_SEAT", raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     ship = shipmod.load(drydock)
     # The creator starts the server; CLI/service receive only an existing transport.
     tmux.new_session('Synthetic bootstrap')
@@ -82,7 +84,8 @@ def test_up_starts_the_service_and_the_service_delivers(ship: shipmod.Ship, tmux
     inbox = wait_for(rendered_order)
     assert f"order {message.short} from operator" in inbox and "## Open (1)" in inbox
     # the addressee's report closes it, and the inbox follows
-    qd(capsys, "post", "report", "--from", "captain", "--re", message.short, "counted: many")
+    with as_seat("captain"):
+        qd(capsys, "post", "report", "--re", message.short, "counted: many")
     wait_for(lambda: "## Open (0)" in (ship.runtime / "post" / "inbox" / "captain.md").read_text())
     assert "service stopped" in qd(capsys, "down").splitlines()[-1] and not service.alive(ship.runtime)
 
@@ -452,8 +455,10 @@ def test_an_ack_wakes_nobody_and_a_resend_to_the_office_goes_to_its_watch(ship: 
     qd(capsys, "up", "captain")
     qd(capsys, "up", "desk")
     captain = seatmod.Seat(ship, ship.seat("captain"), tmux)
-    order = posted_short(qd(capsys, "post", "order", "--from", "captain", "--to", "worker-1", "build it"))
-    qd(capsys, "post", "ack", "--from", "worker-1", "--re", order)
+    with as_seat("captain"):
+        order = posted_short(qd(capsys, "post", "order", "--to", "worker-1", "build it"))
+    with as_seat("worker-1"):
+        qd(capsys, "post", "ack", "--re", order)
     service_progress(ship)
     assert post.Attempts(ship.runtime).all() == [], "an ack is never typed into the captain's pane"  # law: open-until-closed
     assert captain.record() is None, "and the captain was never woken"

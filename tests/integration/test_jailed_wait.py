@@ -22,6 +22,7 @@ from quarterdeck.tmux import Tmux
 from .progress import service_progress
 from .test_sandbox import namespaces_allowed
 from .waiting import await_drop, wait_for
+from tests.sender import seat_named
 
 pytestmark = pytest.mark.skipif(not namespaces_allowed(), reason="bubblewrap is not installed, or cannot make a namespace here (inside a jail)")
 
@@ -50,7 +51,8 @@ def ship(drydock: Path, tmux: Tmux, tmp_path: Path, monkeypatch) -> shipmod.Ship
 
 
 def qd(capsys, *argv: str) -> str:
-    code = cli.main(list(argv))
+    with seat_named(argv):  # a --from that names a seat is that seat's own post
+        code = cli.main(list(argv))
     out = capsys.readouterr()
     assert code == 0, out.err
     text = out.out.rstrip('\n')

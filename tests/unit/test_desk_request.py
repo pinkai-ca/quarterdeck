@@ -19,6 +19,7 @@ import pytest
 
 from quarterdeck import cli, desk_request, fleet_post, output, post, post_index, post_sender, ship as shipmod, standing
 from quarterdeck.ship import ShipError
+from tests.sender import at_terminal
 
 USAGE = 'Send a request with qd "a sentence", echo text | qd, qd -t SEAT, or qd -n'
 
@@ -173,6 +174,7 @@ def shell(tmp_path, monkeypatch):
     monkeypatch.delenv('QD_SEAT', raising=False)
     identity = Mock(return_value=None)
     monkeypatch.setattr(post_sender, 'seat_session', identity)
+    at_terminal(monkeypatch)  # the person's own terminal
     monkeypatch.setattr(cli.service, 'alive', Mock(return_value=True))
     monkeypatch.setattr(cli, 'seat_of', Mock(return_value=SimpleNamespace(is_up=True)))
     return SimpleNamespace(project=project, workspace=workspace, identity=identity)
@@ -850,6 +852,7 @@ from types import SimpleNamespace
 sys.path.insert(0, {str(Path(cli.__file__).parents[1])!r})
 from quarterdeck import main, cli, desk_request, post_sender
 post_sender.seat_session = lambda ship: None
+post_sender.controlling_terminal = lambda: True  # the person's own terminal
 cli.service.alive = lambda runtime: True
 cli.seat_of = lambda ship, seat: SimpleNamespace(is_up=True)
 wait_for_reply = desk_request.wait_for_reply
@@ -872,6 +875,7 @@ import sys
 sys.path.insert(0, {str(Path(cli.__file__).parents[1])!r})
 from quarterdeck import main, cli, desk_request, post, post_sender
 post_sender.seat_session = lambda ship: None
+post_sender.controlling_terminal = lambda: True  # the person's own terminal
 cli.service.alive = lambda runtime: True
 
 def reply(store, message, sender, recipient, stream):

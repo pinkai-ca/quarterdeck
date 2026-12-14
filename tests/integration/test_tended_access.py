@@ -14,6 +14,7 @@ from quarterdeck.tmux import Tmux
 
 from .test_list_sessions import owned_inventory_processes, read
 from .waiting import wait_for
+from tests.sender import at_terminal
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -117,6 +118,7 @@ def test_a_tenders_seats_read_and_act_on_its_tended_ship(drydock, tmp_path, tmux
     def as_operator(current, *words):
         for name in ('QD_SEAT', 'TMUX', 'TMUX_PANE'):
             monkeypatch.delenv(name, raising=False)
+        at_terminal(monkeypatch)  # the person's own terminal
         monkeypatch.setenv('QD_TMUX_SOCKET', servers[current.folder].socket)
         return read(capsys, '--ship', str(current.folder), *words)
 

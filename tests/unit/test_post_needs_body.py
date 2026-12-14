@@ -7,6 +7,7 @@ from io import StringIO
 import pytest
 
 from quarterdeck import cli, post, ship as shipmod
+from tests.sender import at_terminal
 
 
 @pytest.mark.parametrize("kind", ["order", "question", "report", "answer", "ack"])
@@ -50,6 +51,7 @@ def test_missing_body_has_the_same_reason(drydock, capsys, monkeypatch, kind):
 @pytest.mark.parametrize("source", ["argument", "file", "stdin"])
 def test_nonempty_text_is_still_posted(drydock, tmp_path, capsys, monkeypatch, source):
     monkeypatch.delenv("QD_SEAT", raising=False)
+    at_terminal(monkeypatch)  # the person's own terminal
     body = " \tThe measured result.\n "
     if source == "file":
         path = tmp_path / "body.txt"

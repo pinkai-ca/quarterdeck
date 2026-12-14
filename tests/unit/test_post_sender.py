@@ -2,21 +2,26 @@
 
 A seat's shell that lost QD_SEAT is still the seat's: qd post finds the seat by its process ancestry, joined to a
 launch record by process id and start time together, and refuses before anything is filed. A shell under no
-recorded pane signs as the operator, as before. Synthetic ships and synthetic or throwaway processes only.
+recorded pane signs as the operator, as before, where it has a controlling terminal; without one, and for a --from
+that names a seat, a group or a retired seat, it is refused with one fixed line. Synthetic ships and synthetic or
+throwaway processes only: a terminal is a pseudo-terminal this test opens.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import pty
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
 from quarterdeck import cli, post_sender, servicectl, ship as shipmod, trusted_files
+from tests.sender import terminal_session
 
 
 def record(ship_folder: Path, seat: str, pid: int, start: str | None, pane: str = '%9') -> None:
@@ -123,14 +128,25 @@ def test_a_marker_naming_an_unrecorded_process_signs_as_before(drydock, tmp_path
     assert post_sender.seat_session(shipmod.load(drydock), pid=400, proc=proc, environ={'CLAUDE_PID': '500'}) is None
 
 
-def throwaway_post(drydock: Path, *argv: str, seat: str | None = None) -> subprocess.CompletedProcess:
-    """qd post from an ordinary child process of this test, its environment without QD_SEAT unless given."""
+def throwaway_qd(drydock: Path, *argv: str, seat: str | None = None, terminal: bool = False,
+                 input: str | None = None, stdout=subprocess.PIPE) -> subprocess.CompletedProcess:
+    """qd from an ordinary child process of this test, its environment without QD_SEAT unless given. The child starts
+    a session of its own, so it holds no terminal of the test's; with ``terminal`` a pseudo-terminal this test opens
+    becomes its controlling terminal, while its stdin stays a pipe (``input``, else /dev/null) and its stdout whatever
+    is given."""
     env = {name: value for name, value in os.environ.items() if name not in ('QD_SEAT', 'QD_SHIP')}
     if seat:
         env['QD_SEAT'] = seat
     code = 'import sys; from quarterdeck import cli; sys.exit(cli.main(sys.argv[1:]))'
-    return subprocess.run([sys.executable, '-c', code, '--ship', str(drydock), 'post', *argv],
-                          env=env, capture_output=True, text=True, timeout=120)
+    given = {'stdin': subprocess.DEVNULL} if input is None else {'input': input}
+    with terminal_session() if terminal else nullcontext({'start_new_session': True}) as session:
+        return subprocess.run([sys.executable, '-c', code, '--ship', str(drydock), *argv], env=env, **given,
+                              stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=120, **session)
+
+
+def throwaway_post(drydock: Path, *argv: str, seat: str | None = None, terminal: bool = False,
+                   **given) -> subprocess.CompletedProcess:
+    return throwaway_qd(drydock, 'post', *argv, seat=seat, terminal=terminal, **given)
 
 
 def test_a_process_below_a_recorded_pane_without_qd_seat_is_refused_before_filing(drydock):
@@ -156,12 +172,142 @@ def test_a_seat_that_names_itself_posts_as_before(drydock):
 
 def test_a_shell_under_no_recorded_pane_signs_as_the_operator(drydock):
     record(drydock, 'worker-1', os.getpid(), '1')  # a stale record of this process id: not this process
-    result = throwaway_post(drydock, 'order', '--to', 'captain', 'Synthetic: from the person.')
+    result = throwaway_post(drydock, 'order', '--to', 'captain', 'Synthetic: from the person.', terminal=True)
     assert result.returncode == 0, result.stderr
     assert [path.parent.name for path in drops(drydock)] == ['operator']
-    result = throwaway_post(drydock, 'order', '--from', 'captain', '--to', 'worker-1', 'Synthetic: by --from.')
+    result = throwaway_post(drydock, 'order', '--from', 'samplebot', '--to', 'worker-1', 'Synthetic: by --from.')
     assert result.returncode == 0, result.stderr
-    assert sorted(path.parent.name for path in drops(drydock)) == ['captain', 'operator']
+    assert sorted(path.parent.name for path in drops(drydock)) == ['operator', 'samplebot']
+
+
+REFUSED = f'qd: {post_sender.NO_TERMINAL}\n'
+
+
+def test_the_refusal_is_the_one_line_security_set():
+    assert post_sender.NO_TERMINAL == ('A program, job or AI tool names itself: --from ship or --from <its own name>. '
+                                       '--from <operator> is for a person typing, never for a tool.')
+
+
+def test_without_a_controlling_terminal_no_sender_is_refused_before_filing(drydock):
+    result = throwaway_post(drydock, 'order', '--to', 'captain', 'Synthetic: from a job.')
+    assert result.returncode != 0
+    assert result.stderr == REFUSED  # one line, the fixed words alone
+    assert drops(drydock) == []
+
+
+def test_a_pipe_in_and_a_redirection_out_from_a_terminal_sign_as_the_operator(drydock, tmp_path):
+    out = tmp_path / 'out.txt'
+    with out.open('w') as stream:
+        result = throwaway_post(drydock, 'order', '--to', 'captain', '-', terminal=True, stdout=stream,
+                                input='Synthetic: an error log piped in.\n')
+    assert result.returncode == 0, result.stderr
+    assert [path.parent.name for path in drops(drydock)] == ['operator']
+    assert 'Synthetic: an error log piped in.' in drops(drydock)[0].read_text()
+    assert out.read_text()  # the answer went to the file, not a terminal
+
+
+def test_the_same_pipe_without_a_terminal_is_refused(drydock):
+    result = throwaway_post(drydock, 'order', '--to', 'captain', '-', input='Synthetic: from a timer.\n')
+    assert result.returncode != 0 and result.stderr == REFUSED
+    assert drops(drydock) == []
+
+
+@pytest.mark.parametrize('sender, signed', [('ship', 'ship'), ('operator', 'operator'), ('OPERATOR', 'operator'),
+                                            ('Operator', 'operator'), ('samplebot', 'samplebot')])
+def test_without_a_terminal_a_job_that_names_itself_or_the_operator_posts(drydock, sender, signed):
+    result = throwaway_post(drydock, 'order', '--from', sender, '--to', 'captain', 'Synthetic: named.')
+    assert result.returncode == 0, result.stderr
+    assert [path.parent.name for path in drops(drydock)] == [signed]
+
+
+def test_a_seat_posts_as_itself_without_a_terminal(drydock):
+    result = throwaway_post(drydock, 'order', '--to', 'captain', 'Synthetic: a seat.', seat='worker-1')
+    assert result.returncode == 0, result.stderr
+    assert [path.parent.name for path in drops(drydock)] == ['worker-1']
+
+
+def test_the_bare_form_signs_as_the_operator_only_from_a_terminal(drydock):
+    result = throwaway_qd(drydock, '-n', 'Synthetic: a sentence from a job.')
+    assert result.returncode != 0 and result.stderr == REFUSED
+    assert drops(drydock) == []
+    result = throwaway_qd(drydock, '-n', 'Synthetic: a sentence from the person.', terminal=True)
+    assert result.returncode == 0, result.stderr
+    assert 'operator' in {path.parent.name for path in drops(drydock)}
+
+
+def test_the_bare_form_without_words_still_prints_its_help_without_a_terminal(drydock):
+    result = throwaway_qd(drydock)
+    assert result.returncode == 0, result.stderr
+    assert 'usage' in result.stdout.lower() and post_sender.NO_TERMINAL not in result.stderr
+    assert drops(drydock) == []
+
+
+def declare_group_and_retired(folder: Path, retired: str = 'worker-2') -> None:
+    file = folder / 'ship.toml'
+    file.write_text(file.read_text() + '\n[groups.crew]\nlead = "captain"\nmembers = ["worker-1"]\n')
+    (folder / post_sender.RETIRED).write_text(f'[seats.{retired}]\nsession = "crew"\nrole = "worker"\n')
+
+
+@pytest.mark.parametrize('sender, what', [
+    ('captain', 'a seat of ship drydock'), ('CAPTAIN', 'a seat of ship drydock'),
+    ('Worker-1', 'a seat of ship drydock'), ('desk', 'a seat of ship drydock'),
+    ('captain@drydock', 'a seat of ship drydock'), ('crew', 'a group of ship drydock'),
+    ('Crew', 'a group of ship drydock'), ('worker-2', 'a retired seat of ship drydock'),
+    ('WORKER-2', 'a retired seat of ship drydock'),
+])
+def test_a_process_outside_every_seat_may_not_claim_a_seat_group_or_retired_seat(drydock, capsys, operator,
+                                                                                    monkeypatch, sender, what):
+    declare_group_and_retired(drydock)
+    monkeypatch.setattr(post_sender, 'controlling_terminal', lambda: True)  # even from a terminal
+    assert cli.main(['--ship', str(drydock), 'post', 'order', '--from', sender, '--to', 'captain', 'Synthetic.']) != 0
+    err = capsys.readouterr().err
+    assert err == (f'qd: --from {sender} names {what}, and a seat posts only from its own session, as itself; '
+                   f'nothing was posted. {post_sender.NO_TERMINAL}\n')
+    assert drops(drydock) == []
+
+
+def test_a_peer_ships_retired_seat_is_reserved_and_the_operator_and_ship_are_not(drydock):
+    alpha, beta = drydock.parent / 'alpha', drydock.parent / 'beta'  # drydock itself is a template, in no fleet
+    shutil.copytree(drydock, alpha)
+    shutil.copytree(drydock, beta)
+    (beta / post_sender.RETIRED).write_text('[seats.scout]\nsession = "crew"\n')
+    ship = shipmod.load(alpha)
+    assert post_sender.reserved(ship, 'Scout') == 'a retired seat of ship beta'
+    assert post_sender.reserved(ship, 'scout@alpha') == 'a retired seat of ship beta'
+    for name in ('ship', 'operator', 'OPERATOR', 'samplebot', 'scout-2', ''):
+        assert post_sender.reserved(ship, name) is None, name
+
+
+@pytest.mark.parametrize('table', ['not toml [\n[seats.worker-2]\n', 'seats = "worker-2"\n', '[worker-2]\nx = 1\n',
+                                   None])
+def test_a_retired_table_that_cannot_be_read_as_seats_reserves_nothing_of_its_own(drydock, tmp_path, table):
+    if table is None:  # a link is not followed
+        (tmp_path / 'elsewhere.toml').write_text('[seats.worker-2]\nsession = "crew"\n')
+        (drydock / post_sender.RETIRED).symlink_to(tmp_path / 'elsewhere.toml')
+    else:
+        (drydock / post_sender.RETIRED).write_text(table)
+    ship = shipmod.load(drydock)
+    assert post_sender.reserved(ship, 'captain') == 'a seat of ship drydock'
+    assert post_sender.reserved(ship, 'worker-2') is None
+
+
+def test_the_probe_is_the_controlling_terminal_and_never_stdin(tmp_path):
+    assert post_sender.controlling_terminal(str(tmp_path / 'no-such-terminal')) is False
+    code = 'import sys; from quarterdeck import post_sender; print(post_sender.controlling_terminal())'
+
+    def run(**given) -> str:
+        return subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=60,
+                              start_new_session=True, **given).stdout.strip()
+    assert run() == 'False'
+    master, slave = pty.openpty()
+    try:
+        assert run(stdin=slave) == 'False'  # a terminal on stdin that is not the controlling terminal
+    finally:
+        os.close(master)
+        os.close(slave)
+    with terminal_session() as session:
+        session.pop('start_new_session')
+        assert run(stdin=subprocess.DEVNULL, **session) == 'True'
 
 
 def test_resend_signs_nothing_and_is_not_asked(drydock, capsys, operator, monkeypatch):
@@ -278,6 +424,7 @@ def test_qd_post_refuses_on_the_second_signal_without_printing_the_home(drydock,
     assert str(home) not in err
     assert drops(drydock) == before
     monkeypatch.delenv('SYNTHETIC_MARK')
+    monkeypatch.setattr(post_sender, 'controlling_terminal', lambda: True)  # the person's terminal
     assert cli.main(['--ship', str(drydock), 'post', 'order', '--to', 'captain', 'Synthetic: by the person.']) == 0
     assert [path.parent.name for path in drops(drydock)] == ['operator']
 

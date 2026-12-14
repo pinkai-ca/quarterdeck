@@ -9,6 +9,7 @@ import pytest
 
 from quarterdeck import cli, human_wake, post, seat as seatmod, service, ship as shipmod
 from tests.conftest import ROOT, TEST_TICK
+from tests.sender import as_seat
 
 from .progress import service_progress
 from .waiting import wait_for
@@ -51,7 +52,8 @@ def test_a_forwarded_desk_is_never_typed_into_on_either_ship_and_only_the_new_de
         qd(right, 'up', 'desk')
         old = seatmod.Seat(left, left.seat('desk'), tmux)
         new = seatmod.Seat(right, right.seat('desk'), peer)
-        qd(left, 'post', 'question', '--from', 'worker-1', '--to', 'desk', 'Synthetic question to the old desk.')
+        with as_seat('worker-1'):
+            qd(left, 'post', 'question', '--to', 'desk', 'Synthetic question to the old desk.')
         source, destination = post.Store(left.runtime), post.Store(right.runtime)
         wait_for(lambda: len(source.all()) == 1, seconds=30)  # the running service files the drop on its tick
         question, = source.all()

@@ -101,7 +101,7 @@ The desk asks what you meant where it is unclear, gives the crew its orders, and
 
 This is the way Quarterdeck's creator works.
 
-From any shell, `qd` takes a sentence to the desk and waits for its reply:
+From your terminal, `qd` sends a sentence to the desk as you and waits for its reply, including when you pipe input or run a script. Automated jobs name themselves with `qd post order --to desk --from ship` or `--from <name>`:
 
 ```sh
 qd "find out why the date tests fail"

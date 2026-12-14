@@ -11,6 +11,7 @@ import pytest
 
 from quarterdeck import cli, fleet as declarations, fleet_post as fleet, post, post_threads, ship as shipmod
 from quarterdeck.service import Service
+from tests.sender import as_seat
 
 
 @pytest.fixture
@@ -235,14 +236,16 @@ def test_unchanged_export_and_fetch_do_not_fsync_every_post_again(pair, monkeypa
 def test_cli_uses_qualified_address_and_default_reply_target(pair, monkeypatch, capsys):
     left, right, source, destination = pair
     monkeypatch.delenv('QD_SEAT', raising=False)
-    assert cli.main(['--ship', str(left.folder), 'post', 'question', '--from', 'writer',
-                     '--to', 'captain@beta', 'Which plan?']) == 0
+    with as_seat('writer'):
+        assert cli.main(['--ship', str(left.folder), 'post', 'question',
+                         '--to', 'captain@beta', 'Which plan?']) == 0
     assert 'waiting for the addressee ship to fetch' in capsys.readouterr().out
     post.file_drops(source)  # the service files the seat's drop on its tick
     fleet.run(left, source); fleet.run(right, destination)
     question = destination.for_seat('captain')[0]
-    assert cli.main(['--ship', str(right.folder), 'post', 'answer', '--from', 'captain',
-                     '--re', question.id, 'Plan one.']) == 0
+    with as_seat('captain'):
+        assert cli.main(['--ship', str(right.folder), 'post', 'answer',
+                         '--re', question.id, 'Plan one.']) == 0
     post.file_drops(destination)
     fleet.run(right, destination); fleet.run(left, source)
     assert not source.is_open(source.get(question.id))

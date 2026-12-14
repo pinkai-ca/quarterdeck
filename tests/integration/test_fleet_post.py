@@ -1,6 +1,7 @@
 """Real service processes fetch between two synthetic crews on private servers."""
 
 from quarterdeck import cli, fleet_post, post, seat as seatmod, service
+from tests.sender import seat_named
 from tests.unit.test_fleet_post import pair
 
 from .progress import service_progress
@@ -16,7 +17,8 @@ def test_two_services_fetch_and_deliver_one_original_then_return_its_report(pair
 
     def qd(ship, server, *args):
         monkeypatch.setenv('QD_TMUX_SOCKET', server.socket)
-        code = cli.main(['--ship', str(ship.folder), *args])
+        with seat_named(args):  # a --from that names a seat is that seat's own post
+            code = cli.main(['--ship', str(ship.folder), *args])
         output = capsys.readouterr()
         assert code == 0, output.err
         return output.out
