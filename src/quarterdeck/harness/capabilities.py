@@ -412,3 +412,13 @@ def unrelated_input_skips(harness: str | None) -> frozenset[tuple[str, str]]:
     if harness in ('claude', 'fake'):
         return frozenset({('queue-operation', 'task notification queue unresolved')})
     return frozenset()
+
+
+# The programs a daily live check or another throwaway runs in the operator's own home, by name, and no other: each
+# has no home switch and keeps its sign-in and state in that home. Every other program runs in private roots of its
+# throwaway, whatever its metadata says (daily_live.invoke).
+OPERATOR_HOME_PROGRAMS = frozenset({'antigravity'})
+
+
+def runs_in_operator_home(program: str) -> bool:
+    return program in OPERATOR_HOME_PROGRAMS

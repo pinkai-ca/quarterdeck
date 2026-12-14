@@ -66,15 +66,16 @@ class CheckRun:
     operator_home: bool = False  # the named exception ran, in the operator's own home (OPERATOR_HOME)
 
 
-# Every check's program runs in private roots of its own under its throwaway. The one exception is a native program
-# whose adapter declares no home switch at all, neither a home variable nor a private home of its own: it runs in the
-# operator's home, as before, and its report says so each time it runs, by its adapter's own display name.
+# Every check's program runs in private roots of its own under its throwaway. The one exception is named, by program,
+# in its adapter registry (harness.capabilities.OPERATOR_HOME_PROGRAMS): it runs in the operator's home, as before,
+# and its report says so each time it runs, by its adapter's own display name. No metadata makes another exception.
 OPERATOR_HOME = "ran in the operator's home: {program} has no home switch"
 
 
-def runs_in_operator_home(adapter) -> bool:
-    """The named exception, from adapter metadata alone."""
-    return not adapter.synthetic and adapter.home_variable is None and not adapter.private_version_home
+def private_for(adapter) -> bool:
+    """Whether a check of this adapter's program runs in private roots: always, but for the named exception."""
+    from .harness.capabilities import runs_in_operator_home
+    return not runs_in_operator_home(adapter.name)
 
 
 def operator_home_line(program: str) -> str:
@@ -549,7 +550,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     roots = None  # the private roots, from staging to teardown; None for the named exception
     home = None
     ran = False
-    private = not runs_in_operator_home(adapter)
+    private = private_for(adapter)
     try:
         parent.mkdir(mode=0o700, parents=True, exist_ok=False)
         owned = parent

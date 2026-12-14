@@ -224,7 +224,17 @@ def test_antigravity_says_it_ran_in_the_operator_s_home_only_when_it_ran():
     held = CheckRun('antigravity', None, '', not_tested='generated reason')
     assert "ran in the operator's home" not in '\n'.join(report(held))
     from quarterdeck import harness as harnesses
-    assert {name for name in harnesses.NAMES if daily_live.runs_in_operator_home(harnesses.get(name))} == {'antigravity'}
+    assert {name for name in harnesses.NAMES if not daily_live.private_for(harnesses.get(name))} == {'antigravity'}
+
+
+def test_the_exception_is_one_named_program_never_its_metadata():
+    """A differently named adapter with exactly Antigravity's home metadata still runs in private roots."""
+    from quarterdeck import harness as harnesses
+    named = harnesses.get('antigravity')
+    stand_in = SimpleNamespace(name='generated-agent', home_variable=named.home_variable, synthetic=named.synthetic,
+                               private_version_home=named.private_version_home, display_name='Generated Agent')
+    assert (stand_in.home_variable, stand_in.synthetic, stand_in.private_version_home) == (None, False, False)
+    assert daily_live.private_for(stand_in) is True and daily_live.private_for(named) is False
 
 
 def test_every_registered_adapter_s_home_variable_is_private():
