@@ -171,6 +171,45 @@ def test_uncertainty_before_first_check_keeps_both_checks(delivery, monkeypatch,
 
 
 @crew
+@pytest.mark.parametrize('count,proved', [
+    (1, True), ('missing', False), ('unreadable', False), (None, False),
+    (True, False), (1.0, False), ('1', False), (0, False), (2, False),
+])
+def test_only_one_integer_link_allows_skipping_history(delivery, monkeypatch, count, proved):
+    w = delivery
+    store = w.svc.store
+    message = store.new('order', 'worker', w.seat.name, 'Work')
+    listing = post.post_dir.list_children
+
+    class Unreadable(SimpleNamespace):
+        @property
+        def st_nlink(self):
+            raise OSError('link count unavailable')
+
+    def listed(folder, **kwargs):
+        rows = listing(folder, **kwargs)
+        if folder == store.dir and kwargs.get('with_stat'):
+            # Only the older, already delivered message has a stand-in.
+            for index, (name, info) in enumerate(rows):
+                if name == w.message.id + '.json':
+                    fields = ('st_dev', 'st_ino', 'st_mode', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+                    metadata = Unreadable if count == 'unreadable' else SimpleNamespace
+                    observed = metadata(**{field: getattr(info, field) for field in fields})
+                    if count not in ('missing', 'unreadable'):
+                        observed.st_nlink = count
+                    rows[index] = name, observed
+        return rows
+
+    monkeypatch.setattr(post.post_dir, 'list_children', listed)
+    w.svc.deliveries()
+    assert w.checks == [(False, False), (True, False)]
+    assert w.reads == ([] if proved else [False, True])
+    assert store.get(w.message.id) == w.message and store.get(message.id) == message
+    assert store.inventory_complete()
+    accepted_once(w, message)
+
+
+@crew
 def test_explicit_resend_without_selection_uses_both_checks(delivery):
     w = delivery
     message = w.svc.store.new('order', 'worker', w.seat.name, 'Work')

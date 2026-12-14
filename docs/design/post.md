@@ -39,6 +39,8 @@ and delivery. It checks the exact selected message against its immutable file
 and requires the same complete inventory of single-link files, unchanged
 routing inputs past the timestamp margin and an uninterrupted quiet watch.
 This covers freshly filed mail without certifying a young inventory for reuse.
+Only an integer link count of one proves a single link. A missing, unreadable
+or invalid count leaves ordinary reading intact and keeps both full checks.
 On a scheduled pass, the seat-exit order check and pending selection share
 this observed read. An alarm suspends the read and clears its observations.
 If it publishes a report, the directory change invalidates the watch even

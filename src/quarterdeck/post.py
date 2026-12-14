@@ -392,6 +392,15 @@ def _eligible_handoff(runtime: Path, message: Message) -> bool:
     return spec is not None and spec.role != 'hand'
 
 
+def _single_link(info):
+    """Link count is optional for reading, required for a directory watch."""
+    try:
+        count = info.st_nlink
+    except Exception:
+        return False
+    return type(count) is int and count == 1
+
+
 class Store:
     """Every message of a ship, one immutable file each."""
 
@@ -584,7 +593,7 @@ class Store:
             if not stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
                 complete = False
                 continue
-            if info.st_nlink != 1:
+            if self._single_links and not _single_link(info):
                 self._single_links = False  # a write via another name can escape this directory's watch
             record = None if local is not None and local(path.stem) else provenance(runtime, path.stem)
             imports[path.stem] = record
