@@ -611,16 +611,19 @@ class Service:
         failed or busy seat cannot retain the front of this queue. No lock spans the turn boundary.
         """
         if not self.delivery_ready or not getattr(self, 'filed_recipients', None):
+            post.finish_filed_reading()
             return
         name = next((name for name in self.filed_recipients if name != exclude), None)
         if name is None:
+            post.finish_filed_reading()
             return  # leave the active act's hint exactly where it was
         del self.filed_recipients[name]
         if name not in self.ship.seats or name in getattr(self.ship, 'forward', {}):
+            post.finish_filed_reading()
             return
         try:
             seat = self.seat(name)
-            with post.reading_pass(store=self.store, fresh=True):
+            with post.reading_pass(store=self.store, fresh=True, filed_to=name):
                 post.render_inbox(self.runtime, self.store, name, open_only=seat.spec.role == 'hand')
             if name in self._viewed_seats():
                 self._refresh_views([name])
@@ -633,6 +636,8 @@ class Service:
             if exclude is not None:
                 self.filed_recipients[name] = None
             self.log('error', step='drain_deliveries', seat=name, error=repr(error))
+        finally:
+            post.finish_filed_reading()
 
     def mail_checkpoint(self, duty):
         """Long seat walks yield only between seats, outside lifecycle, delivery and post admission."""
@@ -1531,7 +1536,8 @@ class Service:
             for seat in Service.delivery_seats(self, only):
                 with Service.seat_guard(self, 'deliveries', seat):
                     with post.reading_pass(store=self.store, attempts=self.attempts, delivery_candidates=True,
-                                           observe_store=notices.observe):
+                                           observe_store=notices.observe,
+                                           filed_to=seat.name if only is not None else None):
                         if only is None:
                             with Service.seat_guard(self, 'seat-exit', seat):
                                 seat_exit.observe(self, seat)

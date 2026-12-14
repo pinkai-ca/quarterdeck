@@ -285,6 +285,17 @@ A Store refresh still inventories message names through the no-follow directory 
 
 Attempt files are mutable: each read scans their file identities, sizes and nanosecond modification/change times, reusing parsed attempts only while those match. This sees another process's same-path or same-size rewrite without relying on directory time. Failed scans or malformed files raise rather than return cached success or a partial empty reading. Both caches are in memory; their on-disk formats are unchanged. A reading or service phase derives its attempt results from one explicit inventory; journal reconciliation takes a fresh inventory after it may have changed receipts.
 
+For a single local drop, the service can extend a complete, aged Store inventory
+for the targeted inbox and queue reads. It starts a directory watch before
+checking the old inventory stamp and publishing. The watch must report exactly
+the new filename. Each read independently checks the directory, routing stamps,
+single-link file identity, exact bytes and local message, and requires a quiet
+watch. The new message and any reply are inserted in timestamp and id order
+without changing prior views. A second publication, forwarding declaration,
+uncertain observation or lost watch restores ordinary inventory checks.
+The append gives no timestamp certificate. The watch ends by the end of the
+service pass. Attempts, admission, notice checks and alarms keep their own reads.
+
 The crew delivery candidate read shares the recipient index of a certified Store listing and the latest results of a rechecked attempt inventory. Each seat still obtains a canonical Store view, so a publication between seats appears in the next eligible view. An uncertified Store goes through the ordinary candidate scan. Read receipts and routing checks remain current for each seat. The indexes select candidates only. The existing admission, receipt reconciliation, human wakes and alarms use their own readings.
 
 Journal reconciliation partitions that pass's inventory by seat and active location once. An undeclared seat's abandonment receives only its active rows; archived evidence remains in the global receipt lookup and tracked-path result. The partition plans work only: each candidate is still resolved and read again under the existing attempt write lock, and legacy reconciliation still rechecks every file/index identity after journal recovery.

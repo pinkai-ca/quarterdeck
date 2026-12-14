@@ -47,6 +47,7 @@ class _Reading:
     delivery_attempts: _DeliveryAttemptPass | None = None
     observe_store: tuple[Path, Callable] | None = None
     names_complete: bool = True
+    filed_to: str | None = None
 
 
 @contextmanager
@@ -88,12 +89,13 @@ def delivery_candidate_results(runtime):
 
 
 @contextmanager
-def reading_pass(*, store=None, attempts=None, delivery_candidates=False, observe_store=None, fresh=False):
+def reading_pass(*, store=None, attempts=None, delivery_candidates=False, observe_store=None, fresh=False,
+                 filed_to=None):
     """One post/attempt view for a read-only presentation, discarded when it ends."""
     if not fresh and _READING.get() is not None:
         yield
         return
-    reading = _Reading(delivery_candidates=delivery_candidates, observe_store=observe_store)
+    reading = _Reading(delivery_candidates=delivery_candidates, observe_store=observe_store, filed_to=filed_to)
     readers = _READERS.get()
     if readers is not None:
         reading.stores = readers.stores
@@ -243,6 +245,7 @@ POST_WAIT = 90.0
 PASS_WAIT = 1.0  # a service pass waits at most this long in all for one seat's admission, then skips that seat
 _PASS: ContextVar[dict | None] = ContextVar('service_pass_admission', default=None)
 _FILED = ContextVar('service_filed_recipients', default=None)
+_APPEND = ContextVar('service_delivery_append', default=None)
 _LIMIT: ContextVar[dict | None] = ContextVar('shared_admission_limit', default=None)
 
 
@@ -266,6 +269,10 @@ def service_pass(*, filed=None):
     seat's share is spent, each later admission of it in the pass makes one try without waiting: it is taken if the
     post has freed, else Busy at once. A caller that must keep an order (the drops of one sender) holds back its later
     acts itself; the next pass gives every seat its share again."""
+    from .post_append import DeliveryAppend
+    finish_filed_reading()
+    append = DeliveryAppend(filed[0]) if filed is not None else None
+    watching = _APPEND.set(append)
     token = _PASS.set({})
     observing = _FILED.set(filed)
     try:
@@ -273,6 +280,16 @@ def service_pass(*, filed=None):
     finally:
         _FILED.reset(observing)
         _PASS.reset(token)
+        _APPEND.reset(watching)
+        if append is not None:
+            append.close()
+
+
+def finish_filed_reading():
+    """Drop any remaining evidence when a targeted drain ends or is skipped."""
+    append = _APPEND.get()
+    if append is not None:
+        append.close()
 
 
 @contextmanager
@@ -493,7 +510,15 @@ class Store:
         """File a drop's exact text. Admission is taken here; the bytes are not rewritten."""
         if Message.from_json(text) != message:
             raise ShipError("drop bytes are not this message")
-        return self._admitted(message, lambda: self._write_text(message, text))
+
+        def publish():
+            return self._write_text(message, text)
+
+        append = _APPEND.get()
+        if append is None:
+            return self._admitted(message, publish)
+        with append.filing(self, message, text):
+            return self._admitted(message, publish)
 
     def _admitted(self, message: Message, publish, *, wait: float | None = None) -> Path:
         """Take admission for the message's parties, then publish it through the given writer. A post's own save
@@ -647,6 +672,13 @@ class Store:
 
     def _load_current(self) -> tuple[list[Message], dict[str, list[Message]]]:
         """Immutable messages and replies; recent directory listings stay untrusted."""
+        reading = _READING.get()
+        if reading is not None and reading.filed_to is not None:
+            append = _APPEND.get()
+            if append is not None and append.watch is not None:
+                result = append.read(self, reading.filed_to, selection=reading.delivery_candidates)
+                if result is not None:
+                    return result
         cached_at = self._cache_at
         self._cache_at = None  # a failed refresh cannot certify the previous listing
         started = time.time_ns()

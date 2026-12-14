@@ -216,6 +216,7 @@ The modules that the framework table does not list, the module of each part amon
 | `post.py` | Post: orders, reports, questions, answers and acknowledgments as immutable files; the store, the inbox, the attempts and the watch. The delivery duty can share candidate history while a complete same-pass inventory remains covered. |
 | `file_watch.py` | current watch fallback evidence and fixed diagnostics for private status |
 | `inotify_pressure.py` | bounded kernel inotify instance-limit read |
+| `post_append.py` | watches one local filing and verifies its inbox and delivery reads against the last complete store inventory |
 | `post_index.py` | disposable metadata index for exact post references and recipient inboxes |
 | `post_lookup.py` | optional bounded candidate reads for ordinary reply references and threads |
 | `post_dir.py` | every path under `runtime/post` opened folder by folder, so that a link is refused by name and never followed |
