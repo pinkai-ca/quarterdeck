@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import alarms, lifecycle, post, presentation, seat_exit, service, ship as shipmod, status_snapshot
-from quarterdeck import tmux as tmuxmod, watch
+from quarterdeck import alarms, headlines, lifecycle, post, presentation, seat_exit, service, ship as shipmod
+from quarterdeck import status_snapshot, tmux as tmuxmod, watch
 from quarterdeck.seat import Launched, Seat
 
 
@@ -56,6 +56,18 @@ def rig(drydock, monkeypatch):
                           events=events, reports=reports, start=start, order=order, line=line)
     for current in services:
         current.ledger.close()
+
+
+def test_hand_alarm_keeps_its_name_after_holds_and_login_on_a_bounded_line():
+    wide = '界' * 90
+    message = 'hand helper is down with an open order'
+    facts = watch.Facts('ok', 0, 0, 0, seat_holds=[wide], sign_in_failures=[wide],
+                        login=[(wide, 'now')], unattended_orders=[message], disks=[('/', 97)])
+    cached = headlines.recover_document(json.loads(json.dumps(headlines.cache_document(facts))))
+    for line in (facts.line(), headlines.render(cached)):
+        assert line.split(headlines.SEPARATOR)[1:6] == [
+            '1 seat held', '1 sign-in failure', '1 login needed', message, 'disk: / 97%']
+        assert headlines.columns(line) <= headlines.WIDTH
 
 
 @pytest.mark.parametrize('status, sig', [(0, None), (17, None), (None, 9), (None, None)])

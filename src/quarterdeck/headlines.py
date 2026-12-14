@@ -188,7 +188,6 @@ def sections(facts, *, detailed=False) -> Headline:
     resting, other_relaunches = _relaunch_holds(facts.relaunches)
     immediate = (
         humans,
-        _named(facts.unattended_orders, 'down with open orders', singular='down with an open order'),
         *((note(SOURCE_LOSS, SOURCE_LOSS),) if getattr(facts, 'source_loss', False) else ()),
         _pane_exits(facts.pane_exits, detailed=detailed),
         *_seat_holds(seat_holds, detailed=detailed),
@@ -196,6 +195,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.sign_in_failures, 'sign-in failures', singular='sign-in failure'),
         _named(facts.usage_errors, 'usage evidence needs human'),
         _named(facts.login, 'login needed', lambda row: f'{row[0]} login needed by {row[1]}'),
+        _named(facts.unattended_orders, 'down with open orders', singular='down with an open order'),
         _named(facts.disks, 'disk alerts', lambda row: f'disk: {disk_line(row)}', singular='disk alert'),
         _named(getattr(facts, 'local_engines', ()), 'local engines', singular='local engine'),
         _named(facts.held, 'held at limit', lambda name: f'{name} held at limit', singular='limit hold'),
