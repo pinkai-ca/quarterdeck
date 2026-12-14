@@ -250,6 +250,24 @@ _PASS: ContextVar[dict | None] = ContextVar('service_pass_admission', default=No
 _FILED = ContextVar('service_filed_recipients', default=None)
 _APPEND = ContextVar('service_delivery_append', default=None)
 _LIMIT: ContextVar[dict | None] = ContextVar('shared_admission_limit', default=None)
+# Who holds a seat's post admission, by a fixed kind its code path names (holder), for the one line a long hold writes
+# once the lock is released: the innermost named path at the moment the lock is taken; 'other' where none is named.
+HOLDER_KINDS = ('delivery', 'inbox render', 'model mismatch', 'compaction', 'qd post', 'fresh start', 'other')
+SLOW_HOLD_SECONDS = 2.0  # a hold strictly longer than this is logged, compared unrounded
+_HOLDER: ContextVar[str] = ContextVar('post_admission_holder', default='other')
+
+
+@contextmanager
+def holder(kind: str):
+    """Name the code path under which every post admission taken here is held, by one of HOLDER_KINDS. Nothing of
+    a wait, a hold or a decision changes; a nested path names its own admissions."""
+    if kind not in HOLDER_KINDS:
+        raise ValueError(f'unknown post admission holder kind: {kind}')
+    token = _HOLDER.set(kind)
+    try:
+        yield
+    finally:
+        _HOLDER.reset(token)
 
 
 @contextmanager
@@ -379,12 +397,30 @@ def _held(runtime: Path, seat: str, wait: float | None):
         if label is not None:
             _log_admission_wait(runtime, label, began, budget, seconds, 'busy')
         raise
+    kind = _HOLDER.get()  # the path that took the lock
+    acquired = time.monotonic()  # the hold is measured from here: its wait is not part of it
     if spent is not None:
-        spent[seat] = spent.get(seat, 0.0) + (time.monotonic() - began)
-    with stack:  # the admission is released whatever the log line meets
-        if label is not None:
-            _log_admission_wait(runtime, label, began, budget, seconds, 'admitted')
-        yield descriptor
+        spent[seat] = spent.get(seat, 0.0) + (acquired - began)
+    try:
+        with stack:  # the admission is released whatever the log line meets
+            if label is not None:
+                _log_admission_wait(runtime, label, began, budget, seconds, 'admitted')
+            yield descriptor
+    finally:
+        _log_long_hold(runtime, kind, seat, acquired)  # once the lock is released, whatever the act met
+
+
+def _log_long_hold(runtime: Path, kind: str, seat: str, acquired: float) -> None:
+    """One line in the service's log for a post admission held strictly longer than SLOW_HOLD_SECONDS, written after
+    its lock is released: the holder's fixed kind, the seat whose lock it is and the seconds it was held, rounded to
+    milliseconds only in the line. Best effort: nothing it meets reaches the act."""
+    try:
+        held = time.monotonic() - acquired
+        if held > SLOW_HOLD_SECONDS:
+            from .servicectl import append_log
+            append_log(runtime, 'post-admission-held', kind=kind, seat=seat, held_s=round(held, 3))
+    except Exception:
+        pass
 
 
 def admission_owner(runtime: Path, seat: str) -> AdmissionOwner | None:

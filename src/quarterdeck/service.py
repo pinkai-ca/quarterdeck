@@ -60,6 +60,13 @@ ACCOUNT_RETRY = 60.0  # unchanged transient source failures, never provider paci
 RELAUNCH_RETRY = 30.0  # transient automatic lifecycle failures, per seat and decision
 SCRATCH_REPORT_INTERVAL = 60 * 60
 REQUEST_BUSY = 'its post is busy for the moment, so nothing was ended; the request waits for the next pass'
+# The holder kind (post.holder) of each duty whose post admissions a long hold names; any other duty is 'other', and
+# a fresh start inside a duty names its own (Service.relaunch, handoff_refresh.act).
+# The drains between duties name their own (drain_drops, drain_deliveries) wherever they are entered; anything else a
+# drain checkpoint runs is 'other', never the duty it interrupts.
+ADMISSION_HOLDERS = {'deliveries': 'delivery', 'inboxes': 'inbox render', 'model_differences': 'model mismatch',
+                     'compactions': 'compaction', 'file_drops': 'qd post', 'fresh_handoffs': 'fresh start',
+                     'fresh_after_order': 'fresh start'}
 MAIL_CHECK_SECONDS = 0.25  # cooperative, only between independent seats
 QUICK_REQUEST_SECONDS = 0.02
 QUICK_REQUEST_OPERATIONS = 128
@@ -545,7 +552,8 @@ class Service:
             self.loop_stamp(step.__name__)  # a slow duty reads as busy, then stuck, never as ok; the beat thread
             self.heartbeat()  # proves only that the process is alive, never that this loop is moving
             try:
-                with self.timings().measure(step.__name__), Service.non_accounting(self, step.__name__):
+                with (self.timings().measure(step.__name__), Service.non_accounting(self, step.__name__),
+                      post.holder(ADMISSION_HOLDERS.get(step.__name__, 'other'))):
                     step()
                     if step == self.reconcile:
                         self.delivery_ready = True
@@ -600,7 +608,7 @@ class Service:
         for name in ('drain_drops', 'drain_deliveries', 'drain_accounting', 'drain_requests'):
             if name == 'drain_deliveries' and not getattr(self, 'filed_recipients', None):
                 continue
-            with self.timings().measure(name):
+            with self.timings().measure(name), post.holder('other'):  # a drain names its own holder
                 getattr(self, name)()
         self.next_mail_check = time.monotonic() + MAIL_CHECK_SECONDS
 
@@ -610,34 +618,35 @@ class Service:
         The regular walk still handles earlier waits, changed screens, unobserved writes and recovery. A
         failed or busy seat cannot retain the front of this queue. No lock spans the turn boundary.
         """
-        if not self.delivery_ready or not getattr(self, 'filed_recipients', None):
-            post.finish_filed_reading()
-            return
-        name = next((name for name in self.filed_recipients if name != exclude), None)
-        if name is None:
-            post.finish_filed_reading()
-            return  # leave the active act's hint exactly where it was
-        del self.filed_recipients[name]
-        if name not in self.ship.seats or name in getattr(self.ship, 'forward', {}):
-            post.finish_filed_reading()
-            return
-        try:
-            seat = self.seat(name)
-            with post.reading_pass(store=self.store, fresh=True, filed_to=name):
-                post.render_inbox(self.runtime, self.store, name, open_only=seat.spec.role == 'hand')
-            if name in self._viewed_seats():
-                self._refresh_views([name])
-            self.deliveries(only=seat)
-        except SelectionError as error:
-            if exclude is not None:
-                self.filed_recipients[name] = None
-            self.hold_selection(error)
-        except Exception as error:
-            if exclude is not None:
-                self.filed_recipients[name] = None
-            self.log('error', step='drain_deliveries', seat=name, error=repr(error))
-        finally:
-            post.finish_filed_reading()
+        with post.holder('delivery'):  # wherever it is entered: between duties, at a mail or an act checkpoint
+            if not self.delivery_ready or not getattr(self, 'filed_recipients', None):
+                post.finish_filed_reading()
+                return
+            name = next((name for name in self.filed_recipients if name != exclude), None)
+            if name is None:
+                post.finish_filed_reading()
+                return  # leave the active act's hint exactly where it was
+            del self.filed_recipients[name]
+            if name not in self.ship.seats or name in getattr(self.ship, 'forward', {}):
+                post.finish_filed_reading()
+                return
+            try:
+                seat = self.seat(name)
+                with post.reading_pass(store=self.store, fresh=True, filed_to=name):
+                    post.render_inbox(self.runtime, self.store, name, open_only=seat.spec.role == 'hand')
+                if name in self._viewed_seats():
+                    self._refresh_views([name])
+                self.deliveries(only=seat)
+            except SelectionError as error:
+                if exclude is not None:
+                    self.filed_recipients[name] = None
+                self.hold_selection(error)
+            except Exception as error:
+                if exclude is not None:
+                    self.filed_recipients[name] = None
+                self.log('error', step='drain_deliveries', seat=name, error=repr(error))
+            finally:
+                post.finish_filed_reading()
 
     def mail_checkpoint(self, duty):
         """Long seat walks yield only between seats, outside lifecycle, delivery and post admission."""
@@ -645,7 +654,7 @@ class Service:
             return
         self.loop_stamp('drain')
         try:
-            with post.suspend_reading():
+            with post.suspend_reading(), post.holder('other'):  # never the duty it interrupts; drains name their own
                 self.heartbeat()
                 self.drain_drops()
                 self.drain_deliveries()
@@ -658,7 +667,8 @@ class Service:
     def drain_drops(self) -> None:
         """Give queued post a bounded turn between duties, independently of pass length."""
         try:
-            self.file_drops()
+            with post.holder('qd post'):
+                self.file_drops()
         except Exception as error:
             self.log('error', step='file_drops', error=repr(error), trace=traceback.format_exc())
 
@@ -671,7 +681,7 @@ class Service:
         """
         if getattr(self, '_accounting_tick', False) is not True:
             return
-        with post.suspend_reading():
+        with post.suspend_reading(), post.holder('other'):  # never the act it interrupts; drains name their own
             for name in ('drain_drops', 'status_due', 'drain_deliveries'):
                 try:
                     if name == 'drain_deliveries':
@@ -2929,7 +2939,8 @@ class Service:
         from . import relaunch_intent
         seat.defer_opening = True
         seat.acting_request = getattr(self, 'request_path', None)  # its own request, for a counting handoff's check
-        with relaunch_intent.section(self, seat, 'relaunch', resume=resume):
+        with (relaunch_intent.section(self, seat, 'relaunch', resume=resume),
+              post.holder('other' if resume else 'fresh start')):
             if resume:
                 proof = seat.restart(strict=strict) if strict is not None else seat.restart()
             elif counted is not None:

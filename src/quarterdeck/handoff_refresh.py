@@ -1098,7 +1098,7 @@ def act(service, data) -> str:
     # The ordinary 30 s wait for the act's post admissions, never a later pass: a refresh is never applied later.
     # The automatic claim waits for no other transition and disarms nothing; compaction is disarmed only once every
     # check has passed, just before the stop.
-    with post.ordinary_waits(), post.shared_limit(POST_LIMIT):
+    with post.ordinary_waits(), post.shared_limit(POST_LIMIT), post.holder('fresh start'):
         try:
             with seat._lifecycle(automatic=True):
                 asked = dict(count=data.get('count')) if data.get('asker') == post.SHIP else {}  # the ship's own asking

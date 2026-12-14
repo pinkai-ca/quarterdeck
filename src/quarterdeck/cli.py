@@ -1199,12 +1199,15 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
         try:
             if resume:
                 proof = seat.restart()
-            elif counted is not None:
-                proof = seat.fresh(explicit=getattr(seat, 'withdrawn_pool', None) is not None, counted=counted)
-            elif getattr(seat, 'withdrawn_pool', None) is not None:
-                proof = seat.fresh(explicit=True)
             else:
-                proof = seat.fresh()
+                with post.holder('fresh start'):
+                    if counted is not None:
+                        proof = seat.fresh(explicit=getattr(seat, 'withdrawn_pool', None) is not None,
+                                           counted=counted)
+                    elif getattr(seat, 'withdrawn_pool', None) is not None:
+                        proof = seat.fresh(explicit=True)
+                    else:
+                        proof = seat.fresh()
         except ShipError as error:
             from .harness import resume_target
             from .seat import TransitionBusy
