@@ -62,6 +62,82 @@ class CheckRun:
     not_tested: str | None = None
     week: str | None = None  # what the check used of the program's week, or that no measured reading says
     not_tested_tonight: bool = False
+    home: dict[str, str] | None = None  # each stage's fixed verdict: 'private', 'not private' or 'not observed'
+    operator_home: bool = False  # the named exception ran, in the operator's own home (OPERATOR_HOME)
+
+
+# Every check's program runs in private roots of its own under its throwaway, with one named exception: Antigravity
+# has no home switch, so it runs in the operator's home, as before, and says so each time it runs.
+OPERATOR_HOME_PROGRAMS = frozenset({'antigravity'})
+OPERATOR_HOME = "ran in the operator's home: Antigravity has no home switch"
+PRIVATE_XDG = ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR')
+NOT_OBSERVED = 'not observed'
+
+
+def home_names() -> tuple[str, ...]:
+    """HOME, the XDG roots and every registered adapter's own home variable, from adapter metadata alone. An adapter
+    that cannot be built is an error here, never a variable silently left out."""
+    names = {'HOME', *PRIVATE_XDG}
+    for name in harnesses.NAMES:
+        variable = harnesses.get(name).home_variable
+        if variable:
+            names.add(variable)
+    return tuple(sorted(names))
+
+
+def private_roots(parent: Path) -> dict[str, str]:
+    """A fresh 0700 folder for each name, made exclusively inside the throwaway, which its teardown removes."""
+    base = parent / 'private-home'
+    base.mkdir(mode=0o700)
+    roots = {}
+    for name in home_names():
+        folder = base / name.lower()
+        folder.mkdir(mode=0o700)
+        roots[name] = str(folder)
+    return roots
+
+
+def private_environment(parent: Path, roots: dict[str, str]) -> dict[str, str]:
+    """The environment the throwaway's server and child start with: this process's, with the private roots in place of
+    HOME, the XDG roots and the home variables, and the two markers that carry them through a child's own probes and
+    each pane's gate. This process's own environment is never changed: a service thread shares it with the crew."""
+    from . import version_reading
+    env = os.environ.copy()
+    for key in ('TMUX', 'TMUX_PANE'):
+        env.pop(key, None)  # the server is never started from inside another
+    env.update(roots)
+    env[version_reading.PRIVATE_ROOT] = str(parent)
+    env[version_reading.PRIVATE_NAMES] = ':'.join(roots)
+    return env
+
+
+def server_verdict(tmux: Tmux, roots: dict[str, str], parent: Path) -> str:
+    """The server's own global environment, which every pane inherits, read once after it starts."""
+    from . import version_reading
+    try:
+        lines = tmux.run('show-environment', '-g').splitlines()
+    except (TmuxError, OSError):
+        return NOT_OBSERVED
+    found = {}
+    for line in lines:
+        name, assignment, value = line.partition('=')
+        if assignment and not name.startswith('-'):
+            found[name] = value
+    return version_reading.private_verdict(found, roots, str(parent))
+
+
+def recorded_verdicts(parent: Path, stage: str) -> str:
+    """A stage the throwaway's probes or gates judged and recorded (version_reading.record_verdict,
+    start_gate._record): 'not private' where any did, 'private' where all did, 'not observed' where none did."""
+    from . import version_reading
+    folder = parent / version_reading.VERDICTS
+    try:
+        names = os.listdir(folder) if folder.is_dir() and not folder.is_symlink() else []
+    except OSError:
+        names = []
+    if any(name.startswith(f'{stage}-not-private-') for name in names):
+        return 'not private'
+    return 'private' if any(name.startswith(f'{stage}-private-') for name in names) else NOT_OBSERVED
 
 
 def _no_pool_reason(program: str) -> str:
@@ -277,8 +353,9 @@ def _restore(previous: str | None) -> None:
 
 SYSTEM_TMP = Path('/tmp')  # what every jail replaces with its own; TMPDIR may name a folder a jail is given
 
-def open_private(ship_parent: Path) -> Tmux:
-    """A creator-owned server. An inherited ``TMUX_TMPDIR`` is not where it is created."""
+def open_private(ship_parent: Path, environment: dict[str, str] | None = None) -> Tmux:
+    """A creator-owned server. An inherited ``TMUX_TMPDIR`` is not where it is created. With ``environment``, the
+    server is born with it and every client command runs with it (Tmux.private)."""
     places: list[Path] = []
     memory = memory_root()
     if memory is not None:
@@ -304,7 +381,7 @@ def open_private(ship_parent: Path) -> Tmux:
         previous = os.environ.get("TMUX_TMPDIR")
         os.environ["TMUX_TMPDIR"] = str(place)
         try:
-            return Tmux.private(place)
+            return Tmux.private(place) if environment is None else Tmux.private(place, environment=environment)
         except (TmuxError, OSError) as error:
             errors.append(f"{place}: {error}")
         finally:
@@ -312,8 +389,8 @@ def open_private(ship_parent: Path) -> Tmux:
     raise TmuxError("no private tmux server; " + "; ".join(errors))
 
 
-def _child_env(folder: Path, socket: str) -> dict[str, str]:
-    env = os.environ.copy()
+def _child_env(folder: Path, socket: str, base: dict[str, str] | None = None) -> dict[str, str]:
+    env = (os.environ if base is None else base).copy()
     for key in ("QD_SEAT", "TMUX", "TMUX_PANE", "TMUX_TMPDIR", "QD_DEFAULT_SHIP",
                 "QD_COPY_START", "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"):
         env.pop(key, None)
@@ -459,6 +536,10 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     not_tested = None
     week = None
     folder = None
+    roots = None  # the private roots, from staging to teardown; None for the named exception
+    home = None
+    ran = False
+    private = adapter.name not in OPERATOR_HOME_PROGRAMS
     try:
         parent.mkdir(mode=0o700, parents=True, exist_ok=False)
         owned = parent
@@ -515,24 +596,44 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
             qd = qd or installed_qd(origin)
         else:
             qd = str(install.stage_disposable_copy(origin, copied))
-        tmux = open_private(parent)
+        environment = None
+        if private:
+            # After staging, with the origin's own HOME, so every pool resolves as it always has; before the server,
+            # every probe and every program. They go with the throwaway at teardown.
+            roots = private_roots(parent)
+            environment = private_environment(parent, roots)
+            home = {}
+        tmux = open_private(parent, environment)
         socket = tmux.socket
         pool_fence.bind_socket(parent, folder, socket)  # the scratch names its server before the check starts
         from . import disposable_lease
         disposable_lease.admit(copied, "daily live check")  # its lifetime timer runs before its server does
         start_private(tmux)
         disposable_lease.pin_server(copied, tmux)  # the timer ends this exact server and no other
-        env = _child_env(folder, socket)
+        env = _child_env(folder, socket, environment)
+        from . import version_reading
+        if roots is not None:
+            home['server'] = server_verdict(tmux, roots, parent)
+            if exercise is None:
+                home['child'] = version_reading.private_verdict(env, roots, str(parent))
+            if 'not private' in home.values():  # judged before anything runs: nothing runs outside its roots
+                raise ShipError('its private home was not in place before the check; nothing was run')
         if exercise is None:
             completed = subprocess.run(
                 [qd, "--ship", str(folder), "check", program, "--minimal"],
                 env=env, capture_output=True, text=True, check=False,
             )
+            ran = True  # the child started and ended: a creation that failed raised above, and claims no run
             code = completed.returncode
             output = _bounded(completed.stdout + completed.stderr)
         else:
+            ran = True
             try:
-                exercise(scoped(copied), tmux, qd, env)
+                if roots is None:
+                    exercise(scoped(copied), tmux, qd, env)
+                else:
+                    with version_reading.private_roots(roots, str(parent)):
+                        exercise(scoped(copied), tmux, qd, env)
             except Exception as error:
                 output = f'qualification exercise did not finish ({type(error).__name__})'
             else:
@@ -546,6 +647,19 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
                 week = week_used(program, folder / shipmod.RUNTIME)  # read before the throwaway is removed
             except Exception:  # nothing read here may keep the throwaway from its cleanup below
                 week = f"{program}: use of its week: no measured reading ({UNREADABLE})"
+        if home is not None:
+            try:  # read before the throwaway is removed; what was never recorded stays 'not observed'
+                home.setdefault('server', NOT_OBSERVED)
+                if exercise is None:
+                    home.setdefault('child', NOT_OBSERVED)
+                home['probes'] = recorded_verdicts(parent, 'probe')
+                home['launch'] = recorded_verdicts(parent, 'launch')
+            except Exception:
+                home = {stage: NOT_OBSERVED for stage in ('server', 'child', 'probes', 'launch')}
+            if 'not private' in home.values() and code is not None:
+                code = None
+                output = _bounded('check did not finish: its program would not have run in its private home at: '
+                                  + ', '.join(stage for stage, verdict in home.items() if verdict == 'not private'))
         try:
             retained = _release(tmux, owned)
         except OSError as error:
@@ -553,7 +667,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         if after_teardown is not None:
             after_teardown(retained is None)
     return CheckRun(program, code, output, place=str(parent), socket=socket, retained=retained, week=week,
-                    not_tested=not_tested, not_tested_tonight=not_tested is not None)
+                    not_tested=not_tested, not_tested_tonight=not_tested is not None, home=home,
+                    operator_home=ran and not private)
 
 
 def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRun],
@@ -589,6 +704,10 @@ def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRu
         lines.append(f"{choice.program}: {choice.why}; {state}")
         if run.week:
             lines.append(f"  {run.week}")
+        if run.operator_home:
+            lines.append(f"  {OPERATOR_HOME}")
+        if run.home:
+            lines.append("  home: " + " · ".join(f"{stage} {verdict}" for stage, verdict in run.home.items()))
         if run.retained:
             lines.append(f"  retained: {run.retained}")
         if run.output and (run.exit_code != 0 or run.retained):

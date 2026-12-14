@@ -26,6 +26,7 @@ from quarterdeck.harness import codex_cases, codex_release as codex, codex_signa
 from quarterdeck.harness.codex import CodexHarness
 from quarterdeck.harness.codex_program import PinnedCodex
 from quarterdeck.ship import ProgramPinError, ShipError, load, program_adapter
+from tests.unit.private_server_stand_in import answer
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -1017,9 +1018,9 @@ def test_only_the_fixed_origins_are_requested_or_followed(url, allowed):
 def disposable(monkeypatch):
     paths = []
 
-    def private(parent):
+    def private(parent, environment=None):
         paths.append(parent)
-        return SimpleNamespace(socket=str(parent / 'private'), close=lambda: True)
+        return SimpleNamespace(socket=str(parent / 'private'), close=lambda: True, run=answer(environment))
 
     monkeypatch.setattr(daily_live, 'open_private', private)
     monkeypatch.setattr(daily_live, 'start_private', lambda server: None)

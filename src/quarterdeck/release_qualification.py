@@ -366,6 +366,7 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                 else:
                     save(outcome)
                 return 'held'
+            _log_home(origin, release.program, run)
             passed = run.exit_code == 0 and run.retained is None and set(state.cases) == set(names)
             outcome = replace(state, result='passed' if passed else 'held', teardown_pending=run.retained is not None,
                               failures=0 if passed else state.failures)
@@ -374,6 +375,17 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                 return outcome.result
             save(outcome)
             return state.result
+
+
+def _log_home(origin, program, run) -> None:
+    """The qualification's private-home verdicts, by stage, in fixed words, into the service's log: its saved state
+    keeps its own format, and a 'not private' stage has already made the run fail (daily_live.invoke)."""
+    from .servicectl import append_log
+    try:
+        append_log(origin.runtime, 'qualification-home', program=program, home=getattr(run, 'home', None),
+                   operator_home=bool(getattr(run, 'operator_home', False)))
+    except OSError:
+        pass
 
 
 def _passing(state, names):

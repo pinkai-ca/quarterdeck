@@ -20,6 +20,7 @@ from quarterdeck.harness.opencode import OpenCodeHarness
 from quarterdeck.ship import load
 from tests.unit.test_program_bundles import DECLARATION
 from tests.unit.test_opencode_fresh_record import FreshDatabase
+from tests.unit.private_server_stand_in import answer
 
 TODAY = datetime(2030, 1, 1, 16, tzinfo=UTC)
 TOMORROW = TODAY + timedelta(days=1)
@@ -128,9 +129,9 @@ sha256 = "{pin.sha256}"
     origin = load(folder)
     paths = []
 
-    def private(parent):
+    def private(parent, environment=None):
         paths.append(parent)
-        return SimpleNamespace(socket=str(parent / 'private'), close=lambda: True)
+        return SimpleNamespace(socket=str(parent / 'private'), close=lambda: True, run=answer(environment))
 
     def start(server):
         lease = disposable_lease.reading(paths[-1])

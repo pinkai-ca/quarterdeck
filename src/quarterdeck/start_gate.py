@@ -153,6 +153,86 @@ def _goes(folder, made):
             and all(launch.get(key) == made.get(key) for key in ('pane', 'pid', 'start', 'at')))
 
 
+PRIVATE_ROOT, PRIVATE_NAMES, VERDICTS = 'QD_PRIVATE_ROOT', 'QD_PRIVATE_NAMES', '.qd-private-verdicts'
+
+
+def _contained(value, root):
+    if not value or not os.path.isabs(value):
+        return False
+    real_root = os.path.realpath(root)
+    return all(os.path.commonpath([candidate, real_root]) == real_root and candidate != real_root
+               for candidate in (os.path.normpath(value), os.path.realpath(value)))
+
+
+def effective_environment(words, environ):
+    """The environment the program will start with: this process's, then the leading ``env`` words (-i, -u NAME,
+    NAME=VALUE), then a jail's own (bwrap: --clearenv, --setenv NAME VALUE, --unsetenv NAME), in order."""
+    effective = dict(environ)
+    index = 0
+    if words and os.path.basename(words[0]) == 'env':
+        index = 1
+        while index < len(words):
+            word = words[index]
+            if word == '-i':
+                effective, index = {}, index + 1
+            elif word == '-u' and index + 1 < len(words):
+                effective.pop(words[index + 1], None)
+                index += 2
+            elif '=' in word and not word.startswith('=') and os.sep not in word.partition('=')[0]:
+                name, _, value = word.partition('=')
+                effective[name] = value
+                index += 1
+            else:
+                break
+    rest = words[index:]
+    if rest and os.path.basename(rest[0]) == 'bwrap':
+        if '--clearenv' in rest:
+            effective = {}
+        at = 1
+        while at < len(rest):
+            if rest[at] == '--setenv' and at + 2 < len(rest):
+                effective[rest[at + 1]] = rest[at + 2]
+                at += 3
+            elif rest[at] == '--unsetenv' and at + 1 < len(rest):
+                effective.pop(rest[at + 1], None)
+                at += 2
+            else:
+                at += 1
+    return effective
+
+
+def private_verdict(words, environ):
+    """None outside a throwaway's private roots (every crew seat: nothing is judged). Inside one: 'private' where the
+    program's HOME is set and inside the scratch root and every other private name it keeps is too, else 'not
+    private'. The same rule as version_reading.private_verdict."""
+    root, listed = environ.get(PRIVATE_ROOT), environ.get(PRIVATE_NAMES)
+    if not root or not listed:
+        return None
+    effective = effective_environment(words, environ)
+    if not _contained(effective.get('HOME'), root):
+        return 'not private'
+    for name in listed.split(':'):
+        if name in effective and not _contained(effective[name], root):
+            return 'not private'
+    return 'private'
+
+
+def _record(root, verdict):
+    folder = os.path.join(root, VERDICTS)
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    except OSError:
+        return
+    try:
+        if os.path.isdir(folder) and not os.path.islink(folder):
+            name = f'launch-{verdict.replace(" ", "-")}-{os.getpid()}-{secrets.token_hex(4)}'
+            os.close(os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+    except OSError:
+        return
+
+
 def main(argv):
     if len(argv) != 1:
         return 5
@@ -191,6 +271,12 @@ def main(argv):
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
+    verdict = private_verdict(words, os.environ)
+    if verdict is not None:
+        _record(os.environ[PRIVATE_ROOT], verdict)
+        if verdict != 'private':  # judged before the program runs: it never starts outside its private roots
+            print('The program would not run in its private home. The program did not start.', file=sys.stderr)
+            return 125
     try:
         if executable is not None and program_identity(executable['program'], executable['path'], os.getcwd()
                                                        ) != tuple(executable['identity']):

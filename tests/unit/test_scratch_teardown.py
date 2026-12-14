@@ -25,6 +25,7 @@ from quarterdeck.drill import Check
 
 from .test_pool_fence_carry import (CARRIED, LEAF, T0, UNPROVED, chair, lock_live, metadata_freshness, renew,
                                     shared, snapshot, write)  # noqa: F401  (shared is the fixture)
+from tests.unit.private_server_stand_in import answer
 
 RENEWAL = b"synthetic renewal"
 
@@ -291,9 +292,9 @@ def test_the_daily_check_carries_its_copy_before_removing_it(tmp_path, monkeypat
         order.append("check ended")
         return SimpleNamespace(returncode=0, stdout="synthetic check", stderr="")
 
-    monkeypatch.setattr(daily_live, "open_private", lambda parent: SimpleNamespace(
+    monkeypatch.setattr(daily_live, "open_private", lambda parent, environment=None: SimpleNamespace(
         socket="/synthetic/private/socket", close=lambda: order.append("close server") or True,
-        new_session=lambda name: "bootstrap", kill_session_id=lambda identity: None, run=lambda *args: "80x24\n"))
+        new_session=lambda name: "bootstrap", kill_session_id=lambda identity: None, run=answer(environment)))
     monkeypatch.setattr(daily_live.subprocess, "run", check)
     monkeypatch.setattr(disposable_lease, "pin_server", lambda ship, server: None)  # a stand-in server has no pid
     result = daily_live.invoke(origin, "fake", tmp_path / "scratch", "/synthetic/qd")

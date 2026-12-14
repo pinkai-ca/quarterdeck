@@ -8,6 +8,7 @@ import pytest
 
 from quarterdeck import daily_live, disposable_lease, install
 from quarterdeck.ship import ShipError, load
+from tests.unit.private_server_stand_in import answer
 
 real_run = subprocess.run  # the stand-ins below take only the check's own call
 
@@ -78,12 +79,12 @@ cwd = "../project"
         seen.append(copied.folder)
         workspaces.append(copied.workspace)
 
-    def private(parent):
+    def private(parent, environment=None):
         # Workspace preparation precedes even opening the private server.
         check_copy(parent / origin.folder.name)
         return SimpleNamespace(socket='/synthetic/private/socket', close=lambda: True,
                                new_session=lambda name: 'bootstrap', kill_session_id=lambda identity: None,
-                               run=lambda *args: '80x24\n')
+                               run=answer(environment))
 
     def run(argv, **kwargs):
         if argv[:1] == ['git']:
@@ -128,7 +129,7 @@ def test_install_preparation_failure_removes_the_partial_throwaway(tmp_path, mon
         raise ShipError('synthetic copy proof failure')
 
     monkeypatch.setattr(install, 'stage_disposable_copy', fail)
-    monkeypatch.setattr(daily_live, 'open_private', lambda _: pytest.fail('started before copy was proved'))
+    monkeypatch.setattr(daily_live, 'open_private', lambda *_: pytest.fail('started before copy was proved'))
     result = daily_live.invoke(origin, 'fake', tmp_path / 'scratch', '/unused/checkout-qd')
 
     assert result.exit_code is None
@@ -176,9 +177,9 @@ provider = "synthetic"
         checked.append(copied.folder)
         return SimpleNamespace(returncode=0, stdout='synthetic check', stderr='')
 
-    monkeypatch.setattr(daily_live, 'open_private', lambda parent: SimpleNamespace(
+    monkeypatch.setattr(daily_live, 'open_private', lambda parent, environment=None: SimpleNamespace(
         socket='/synthetic/private/socket', close=lambda: True, new_session=lambda name: 'bootstrap',
-        kill_session_id=lambda identity: None, run=lambda *args: '80x24\n'))
+        kill_session_id=lambda identity: None, run=answer(environment)))
     monkeypatch.setattr(daily_live.subprocess, 'run', run)
     pinned = []
     monkeypatch.setattr(disposable_lease, 'pin_server', lambda ship, server: pinned.append((ship.folder, server.socket)))

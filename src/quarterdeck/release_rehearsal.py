@@ -896,7 +896,8 @@ def _live(origin, rehearsal, bundle: Bundle, root: Path, result: Result, invoke,
             run = invoke(origin, bundle.program, root, exercise=exercise, artifact=declared)  # the release in use
         else:
             run = invoke(origin, bundle.program, root, exercise=exercise, artifact=bundle.pin, discovered=True)
-        reading['teardown'] = dict(exit=run.exit_code, retained=run.retained is not None, not_tested=run.not_tested)
+        reading['teardown'] = dict(exit=run.exit_code, retained=run.retained is not None, not_tested=run.not_tested,
+                                   home=run.home, operator_home=run.operator_home)  # each stage's fixed verdict
     except Refused as error:
         reading.setdefault('held', str(error))
     except Exception as error:

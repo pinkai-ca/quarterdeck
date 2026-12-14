@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 
 from .start_gate import program_identity
@@ -47,6 +49,99 @@ class _Probe:
 
 _probe: ContextVar[_Probe | None] = ContextVar("version_probe", default=None)
 
+# A throwaway's private program roots (daily_live.invoke): HOME, the XDG roots and the programs' home variables, each
+# a folder of its own inside the throwaway's scratch root. In-process they travel in this context alone, never in
+# os.environ, which a service thread shares with the crew's launches; in a child qd they arrive in its environment
+# under the two markers, since a context does not cross exec.
+PRIVATE_ROOT = 'QD_PRIVATE_ROOT'
+PRIVATE_NAMES = 'QD_PRIVATE_NAMES'
+VERDICTS = '.qd-private-verdicts'  # under the scratch root: one empty file per judged stage, named by its verdict
+_private: ContextVar[tuple[dict[str, str], str] | None] = ContextVar("private_program_roots", default=None)
+
+
+@contextmanager
+def private_roots(names: dict[str, str], root: str):
+    """Within this context every version command runs with these names, as daily_live.invoke's exercise does."""
+    token = _private.set((dict(names), str(root)))
+    try:
+        yield
+    finally:
+        _private.reset(token)
+
+
+def _private_roots() -> tuple[dict[str, str], str] | None:
+    held = _private.get()
+    if held is not None:
+        return held
+    root, listed = os.environ.get(PRIVATE_ROOT), os.environ.get(PRIVATE_NAMES)
+    if not root or not listed:
+        return None
+    return {name: os.environ[name] for name in listed.split(':') if os.environ.get(name)}, root
+
+
+def contained(value: str | None, root: str) -> bool:
+    """An absolute path inside the scratch root, as written and as resolved."""
+    if not value or not os.path.isabs(value):
+        return False
+    real_root = os.path.realpath(root)
+    return all(os.path.commonpath([candidate, real_root]) == real_root and candidate != real_root
+               for candidate in (os.path.normpath(value), os.path.realpath(value)))
+
+
+def private_verdict(effective: dict[str, str], names, root: str) -> str:
+    """'private' where HOME is set and inside the scratch root and every other private name the command keeps lies
+    inside it too (a program's own private HOME or XDG folders, as Grok's, OpenCode's and Muse's, included); else
+    'not private'. An unset XDG root or home variable falls back under HOME."""
+    if not contained(effective.get('HOME'), root):
+        return 'not private'
+    for name in names:
+        if name in effective and not contained(effective[name], root):
+            return 'not private'
+    return 'private'
+
+
+def record_verdict(root: str, stage: str, verdict: str) -> None:
+    """One empty file under the scratch root's verdict folder, never through a link; a failure records nothing, so the
+    stage reads 'not observed', never private."""
+    folder = os.path.join(root, VERDICTS)
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    except OSError:
+        return
+    try:
+        if not os.path.isdir(folder) or os.path.islink(folder):
+            return
+        name = f'{stage}-{verdict.replace(" ", "-")}-{os.getpid()}-{secrets.token_hex(4)}'
+        os.close(os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+    except OSError:
+        return
+
+
+def _privately(argv: tuple[str, ...]) -> tuple[tuple[str, ...], str | None]:
+    """The probe's command with the private names set first (an adapter's own later assignments still win), and its
+    verdict, judged on the environment the command will run with, before it runs."""
+    held = _private_roots()
+    if held is None:
+        return argv, None
+    names, root = held
+    assignments = [f'{name}={value}' for name, value in names.items()]
+    if argv and argv[0] == 'env':
+        index = 2 if argv[1:2] == ('-i',) else 1
+        argv = (*argv[:index], *assignments, *argv[index:])
+        effective = {} if argv[1:2] == ('-i',) else dict(os.environ)
+    else:
+        argv = ('env', *assignments, *argv)
+        index, effective = 1, dict(os.environ)
+    while index < len(argv):
+        name, assignment, value = argv[index].partition('=')
+        if not assignment or os.sep in name:
+            break
+        effective[name] = value
+        index += 1
+    return argv, private_verdict(effective, names, root)
+
 
 def _read(argv: tuple[str, ...], **options) -> tuple[str | None, str | None]:
     """Preserve version tokens from either stream, even when the command exits nonzero."""
@@ -70,6 +165,14 @@ def _read(argv: tuple[str, ...], **options) -> tuple[str | None, str | None]:
 
 def program_version(argv: tuple[str, ...]) -> str | None:
     probe = _probe.get()
+    argv, verdict = _privately(tuple(argv))
+    if verdict is not None:
+        _names, root = _private_roots()
+        record_verdict(root, 'probe', verdict)
+        if verdict != 'private':  # judged before it runs: a probe that would not be private is not run
+            if probe is not None:
+                probe.result = Observation(None, NOT_RUN)
+            return None
     if probe is None:
         return _read(argv)[0]
 

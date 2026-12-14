@@ -12,6 +12,7 @@ from quarterdeck import check, check_capacity, cli, daily_live, disposable_lease
 from quarterdeck import seat, setup, ship
 from quarterdeck.ledger import Ledger
 from quarterdeck.ship import Pool
+from tests.unit.private_server_stand_in import answer
 
 
 NOW = datetime(2026, 12, 1, 23, tzinfo=timezone.utc)
@@ -299,9 +300,10 @@ def test_nightly_child_uses_the_preflight_pool_with_a_key_declared_first(tmp_pat
     monkeypatch.setattr(ship, 'fence', lambda *args: None)
     monkeypatch.setattr(ship, 'stage_program_pin', lambda *args: None)
     monkeypatch.setattr(daily_live, '_release', lambda tmux, folder: None)
-    monkeypatch.setattr(daily_live, '_child_env', lambda folder, socket: {})
+    monkeypatch.setattr(daily_live, '_child_env', lambda folder, socket, base=None: dict(base or {}))
     monkeypatch.setattr(install, 'stage_disposable_copy', lambda *args: tmp_path / 'unused-qd')
-    monkeypatch.setattr(daily_live, 'open_private', lambda *args: SimpleNamespace(socket='synthetic'))
+    monkeypatch.setattr(daily_live, 'open_private',
+                        lambda parent, environment=None: SimpleNamespace(socket='synthetic', run=answer(environment)))
     monkeypatch.setattr(daily_live, 'start_private', lambda tmux: None)
     monkeypatch.setattr(disposable_lease, 'admit', lambda *args: None)
     monkeypatch.setattr(disposable_lease, 'pin_server', lambda *args: None)
