@@ -111,7 +111,7 @@ def _open(store, name):
 
 def _notify(service, seat, key):
     name = seat.name
-    previous = alarms.load(service.runtime, name, CHANNEL)['key']
+    previous = alarms.load(seat.ship.runtime, name, CHANNEL)['key']
     if key is None and previous is None:
         return
     if previous != key:
@@ -126,15 +126,16 @@ def observe(service, seat):
     if not hasattr(seat, 'trusted'):
         return  # a delivery-only view supplies no trusted launch evidence
     launch = seat.launched()
+    runtime = seat.ship.runtime
     gone = launch is not None and _gone(launch)
     if not gone:
-        if not alarms.path(service.runtime, seat.name, CHANNEL).exists():
+        if not alarms.path(runtime, seat.name, CHANNEL).exists():
             return
-        prior = alarms.load(service.runtime, seat.name, CHANNEL)['key']
+        prior = alarms.load(runtime, seat.name, CHANNEL)['key']
         if prior is None or launch is not None and prior == _identity(launch):
             return
     try:
-        with lifecycle.claim(service.runtime, seat.name):
+        with lifecycle.claim(runtime, seat.name):
             if seat.launched() != launch:
                 service_wait.defer(service)
                 return
@@ -147,10 +148,11 @@ def observe(service, seat):
                 pane = seat.pane()
             except (OSError, TmuxError):
                 pane = None  # process evidence still stands, but there is no exit status
-            if not launch.start and pane is not None and not pane.dead:
-                # Old launches have no process start. A live matching pane contradicts an absent PID.
-                return
             if seat.launched() != launch:
+                service_wait.defer(service)
+                return
+            if pane is not None and not pane.dead and (pane.id, pane.pid) == (launch.pane, launch.pid):
+                # A matching live pane contradicts process loss even with a recorded start.
                 service_wait.defer(service)
                 return
             planned = _planned(seat, launch)

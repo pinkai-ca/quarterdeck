@@ -268,7 +268,7 @@ def _peer_publication(ship, beat):
             document = headlines.recover_document(data['headline'])
             if headlines.render(document) != line:
                 return None
-            return [item for group in (*document.immediate, *document.lower) if group.count
+            return [item for group in (*document.immediate, *document.lower, *document.trailing) if group.count
                     for item in (group.details or (group.summary,))]
         return [item for item in line.split(headlines.SEPARATOR)[1:-1] if item != '0 waiting']
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -356,6 +356,24 @@ def fleet_groups(reading, *, shared=frozenset()):
 def _render_fleet(document, fleet, *, lead=None, notes=(), gates=()):
     if not fleet:
         return headlines.render(document, lead=lead, notes=notes, extra=gates)
+    # Fleet JSON contains plain alerts. Separate only the exact exit wording, never a
+    # suffix count inferred from a possibly older headline. Leave the detailed view intact.
+    trailing = list(document.trailing)
+    peers = {}
+    for name, peer in fleet.get('tended_ships', {}).items():
+        orders, ordinary = [], []
+        for alert in peer['alerts']:
+            if headlines.unattended_item(alert):
+                orders.append(f'{name}: {alert}')
+            else:
+                ordinary.append(alert)
+        if orders:
+            # A bounded publication can already be a count. Never count that as one seat.
+            trailing.extend(headlines.note(item, item) for item in orders)
+            peers[name] = dict(peer, alerts=ordinary)
+    if peers:
+        fleet = dict(fleet, tended_ships={**fleet['tended_ships'], **peers})
+        document = document._replace(trailing=tuple(trailing))
     local = {item for group in (*document.immediate, *document.lower) if group.count
              for item in (*group.details, *group.short_details, group.fallback) if item}
     shared = local.intersection(alert for peer in fleet.get('tended_ships', {}).values() for alert in peer['alerts'])

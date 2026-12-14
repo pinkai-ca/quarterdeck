@@ -1,5 +1,6 @@
 """One display-column budget for the operational status line."""
 
+import re
 from typing import NamedTuple
 from unicodedata import east_asian_width
 
@@ -21,6 +22,7 @@ class Headline(NamedTuple):
     lead: str
     immediate: tuple[Group, ...]
     lower: tuple[Group, ...]
+    trailing: tuple[Group, ...] = ()
 
 
 def columns(text: str) -> int:
@@ -195,7 +197,6 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.sign_in_failures, 'sign-in failures', singular='sign-in failure'),
         _named(facts.usage_errors, 'usage evidence needs human'),
         _named(facts.login, 'login needed', lambda row: f'{row[0]} login needed by {row[1]}'),
-        _named(facts.unattended_orders, 'down with open orders', singular='down with an open order'),
         _named(facts.disks, 'disk alerts', lambda row: f'disk: {disk_line(row)}', singular='disk alert'),
         _named(getattr(facts, 'local_engines', ()), 'local engines', singular='local engine'),
         _named(facts.held, 'held at limit', lambda name: f'{name} held at limit', singular='limit hold'),
@@ -263,13 +264,14 @@ def sections(facts, *, detailed=False) -> Headline:
         release_waits._replace(fallback=untested),
         _named(getattr(facts, 'tended_relations', ()), 'tended ships unproved', singular='tended ship unproved'),
     )
+    unattended = _named(facts.unattended_orders, 'down with open orders', singular='down with an open order')
     return Headline(_plain(lead), tuple(group for group in immediate if group.count or group.summary == '0 waiting'),
-                    tuple(group for group in lower if group.count))
+                    tuple(group for group in lower if group.count), (unattended,) if unattended.count else ())
 
 
 def details(facts) -> list[str]:
     headline = sections(facts, detailed=True)
-    return [item for group in (*headline.immediate, *headline.lower)
+    return [item for group in (*headline.immediate, *headline.lower, *headline.trailing)
             if group.count for item in group.details]
 
 
@@ -293,6 +295,22 @@ def _short_lead(lead):
 
 
 def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False, shown_alerts=None) -> str:
+    """Spend only leftover columns on unattended orders, preserving even the existing +more count."""
+    line = _render(headline, lead=lead, notes=notes, extra=extra, compact=compact, shown_alerts=shown_alerts)
+    if not headline.trailing or line == POINTER:
+        return line
+    parts = [line.removesuffix(SEPARATOR + POINTER)]
+    for group in headline.trailing:
+        for items in (_preferred(group), (group.summary,)):
+            if _fits((*parts, *items, POINTER)):
+                parts.extend(items)
+                if shown_alerts is not None:
+                    shown_alerts.update(items)
+                break
+    return SEPARATOR.join((*parts, POINTER))
+
+
+def _render(headline, *, lead, notes, extra, compact, shown_alerts):
     """Reserve service state, provenance and the pointer. Optionally collect the local alert items shown."""
     shown_lead = _plain(lead or headline.lead)
     immediate = [*headline.immediate, *extra]
@@ -392,14 +410,14 @@ def cache_document(facts):
                 group = group._replace(details=(group.fallback,) if group.fallback else ())
             bounded_groups.append(group)
         return tuple(bounded_groups)
-    return Headline(headline.lead, bounded(headline.immediate), bounded(headline.lower))
+    return Headline(headline.lead, bounded(headline.immediate), bounded(headline.lower), bounded(headline.trailing))
 
 
 def recover_document(raw):
     """Validate the optional rendering choices in a published status."""
-    if not isinstance(raw, (tuple, list)) or len(raw) != 3 or not isinstance(raw[0], str):
+    if not isinstance(raw, (tuple, list)) or len(raw) not in (3, 4) or not isinstance(raw[0], str):
         raise ValueError('invalid status headline')
-    lead, immediate, lower = raw
+    lead, immediate, lower = raw[:3]
     def unpack(groups):
         result = []
         for items, summary, count, *extra in groups:
@@ -414,7 +432,13 @@ def recover_document(raw):
             result.append(Group(tuple(_plain(item) for item in items), _plain(summary), count,
                                 tuple(_plain(item) for item in short), _plain(fallback)))
         return tuple(result)
-    return Headline(lead, unpack(immediate), unpack(lower))
+    return Headline(lead, unpack(immediate), unpack(lower), unpack(raw[3]) if len(raw) == 4 else ())
+
+
+def unattended_item(text):
+    """Recognize only complete seat-exit alerts or their bounded summaries in plain publications."""
+    return re.fullmatch(r'(?:hand|seat) [\w.-]+ is down with an open order|1 down with an open order'
+                        r'|(?:[2-9]|[1-9][0-9]+) down with open orders', text) is not None
 
 
 def text_document(text):
@@ -422,7 +446,8 @@ def text_document(text):
     first, *items = text.split(SEPARATOR)
     items = [item for item in items if item not in (POINTER, 'details: qd status')]
     groups = tuple(Group((_plain(item),), _plain(item), 1) for item in items if _plain(item))
-    return Headline(first, (), groups)
+    return Headline(first, (), tuple(group for group in groups if not unattended_item(group.summary)),
+                    tuple(group for group in groups if unattended_item(group.summary)))
 
 
 def bound_text(text, *, lead=None, notes=(), extra=()):

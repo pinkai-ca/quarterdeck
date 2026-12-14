@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import alarms, headlines, lifecycle, post, presentation, seat_exit, service, ship as shipmod
-from quarterdeck import status_snapshot, tmux as tmuxmod, watch
+from quarterdeck import service_wait, status_snapshot, tmux as tmuxmod, watch
 from quarterdeck.seat import Launched, Seat
 
 
@@ -58,16 +58,108 @@ def rig(drydock, monkeypatch):
         current.ledger.close()
 
 
-def test_hand_alarm_keeps_its_name_after_holds_and_login_on_a_bounded_line():
+def test_hand_alarm_keeps_its_name_after_all_existing_groups_on_a_bounded_line():
     wide = '界' * 90
     message = 'hand helper is down with an open order'
     facts = watch.Facts('ok', 0, 0, 0, seat_holds=[wide], sign_in_failures=[wide],
                         login=[(wide, 'now')], unattended_orders=[message], disks=[('/', 97)])
     cached = headlines.recover_document(json.loads(json.dumps(headlines.cache_document(facts))))
     for line in (facts.line(), headlines.render(cached)):
-        assert line.split(headlines.SEPARATOR)[1:6] == [
-            '1 seat held', '1 sign-in failure', '1 login needed', message, 'disk: / 97%']
+        assert line.split(headlines.SEPARATOR)[1:-1] == [
+            '1 seat held', '1 sign-in failure', '1 login needed', 'disk: / 97%', '0 waiting', message]
         assert headlines.columns(line) <= headlines.WIDTH
+
+
+def test_unattended_order_uses_only_spare_columns_after_lower_groups_and_extra(monkeypatch):
+    message = 'hand helper is down with an open order'
+    facts = watch.Facts('ok', 1, 2, 0, seat_holds=['worker: saved pool missing'],
+                        tended_relations=['tender unproved'])
+    changed = replace(facts, unattended_orders=[message])
+    extra = (headlines.note('card held', 'held'),)
+    notes = (headlines.note('stale', 'stale'),)
+    before = headlines.cache_document(facts)
+    original = headlines.render(before, notes=notes, extra=extra)
+    assert 'worker: saved pool missing' in original and 'tender unproved' in original and 'card held' in original
+    assert headlines.render(headlines.recover_document(list(before[:3])), notes=notes, extra=extra) == original
+    document = headlines.cache_document(changed)
+    cached = json.loads(json.dumps(document))
+    summary = '1 down with an open order'
+    for item in ('', summary, message):
+        expected = original.removesuffix('qd status') + (item + headlines.SEPARATOR if item else '') + 'qd status'
+        monkeypatch.setattr(headlines, 'WIDTH', headlines.columns(expected))
+        for layout in (document, headlines.recover_document(cached)):
+            shown = set()
+            assert headlines.render(layout, notes=notes, extra=extra, shown_alerts=shown) == expected
+            assert (message in shown) == (item == message)
+        data = dict(line=changed.line(), headline=cached)
+        assert presentation._render(data, notes=notes, gates=extra) == expected
+        assert presentation.collected_line(changed, None, notes=notes, gates=extra) == expected
+    assert headlines.details(changed) == [*headlines.details(facts), message]
+
+
+def test_plain_line_only_moves_exact_exit_words_behind_existing_alerts():
+    message = 'seat worker-1 is down with an open order'
+    similar = message + ' pending review'
+    text = headlines.SEPARATOR.join(('service ok', message, similar, 'disk warning', 'qd status'))
+    assert headlines.bound_text(text).split(headlines.SEPARATOR) == [
+        'service ok', similar, 'disk warning', message, 'qd status']
+
+
+@pytest.mark.parametrize('layout', ['old', 'mismatch', 'current', 'bounded'])
+def test_fleet_keeps_existing_peer_alerts_and_gates_before_exits(rig, monkeypatch, layout):
+    ship = rig.seat.ship
+    message = 'hand helper is down with an open order'
+    existing = 'worker: saved pool missing'
+    peer = watch.Facts('ok', 0, 0, 0, seat_holds=[existing])
+    if layout != 'old':
+        peer = replace(peer, unattended_orders=[message])
+    document = headlines.cache_document(peer)
+    data = dict(format=1, written=100, pid=100, process_start='123', ship=presentation.fingerprint(ship.file),
+                line=peer.line(), headline=document[:3] if layout == 'old' else document)
+    alerts = [existing]
+    if layout in ('current', 'bounded'):
+        alerts.append(message)
+    if layout != 'bounded':
+        data['alerts'] = alerts
+    (ship.runtime / presentation.NAME).write_text(json.dumps(data))
+    monkeypatch.setattr(presentation.time, 'time_ns', lambda: 100)
+    monkeypatch.setattr(presentation, 'process_start', lambda pid: '123')
+    monkeypatch.setattr(presentation.servicectl, 'read_heartbeat', lambda runtime: (100, 0))
+    monkeypatch.setattr(watch, 'service_state', lambda runtime: 'ok')
+    reading = presentation._peer_reading(ship)
+    assert reading == dict(service='service ok', alerts=alerts)
+    fleet = dict(tended_ships=dict(mission=reading))
+    original = dict(tended_ships=dict(mission=dict(service='service ok', alerts=[existing])))
+    local = watch.Facts('ok', 0, 0, 0, operational_notices=['local notice'])
+    gates = (headlines.note('card held', 'held'),)
+    baseline = presentation.collected_line(local, None, fleet=original, gates=gates)
+    assert f'mission: {existing}' in baseline and 'card held' in baseline and 'local notice' in baseline
+    line = presentation.collected_line(local, None, fleet=fleet, gates=gates)
+    if message in alerts:
+        assert line == baseline.removesuffix('qd status') + f'mission: {message} · qd status'
+    else:
+        assert line == baseline
+    monkeypatch.setattr(headlines, 'WIDTH', headlines.columns(baseline))
+    assert presentation.collected_line(local, None, fleet=fleet, gates=gates) == baseline
+    assert fleet == dict(tended_ships=dict(mission=dict(service='service ok', alerts=alerts)))
+
+
+@pytest.mark.parametrize('compact', [False, True])
+def test_no_change_to_crowded_summaries_or_more_count(compact):
+    from .test_bounded_status_line import crowded
+
+    message = 'seat worker is down with an open order'
+    facts = replace(crowded(), unattended_orders=[])
+    changed = replace(facts, unattended_orders=[message])
+    notes = (headlines.note('copy warning ' + '界' * 100, 'copy warning'),)
+    extra = (headlines.note('card held', 'held'),)
+    options = dict(notes=notes, extra=extra, compact=compact)
+    original = headlines.render(headlines.cache_document(facts), **options)
+    assert '50 need human' in original and '1 seat held' in original and ' more' in original
+    document = headlines.cache_document(changed)
+    for layout in (document, headlines.recover_document(json.loads(json.dumps(document)))):
+        assert headlines.render(layout, **options) == original
+    assert headlines.details(changed) == [*headlines.details(facts), message]
 
 
 @pytest.mark.parametrize('status, sig', [(0, None), (17, None), (None, 9), (None, None)])
@@ -195,14 +287,45 @@ def test_lifecycle_busy_and_stale_observation_cannot_publish(rig, monkeypatch):
     assert not r.events() and not r.reports()
 
 
-def test_legacy_launch_with_a_live_matching_pane_is_inconclusive(rig):
+@pytest.mark.parametrize('start', [None, '567'])
+@pytest.mark.parametrize('gone', [False, True])
+def test_live_matching_pane_never_writes_an_exit_or_a_hold_on_a_partial_service(rig, start, gone):
     r = rig
     r.order()
-    replace(r.launch, start=None).write(r.seat.trusted / 'launch.json')
-    r.ended.add((r.launch.pid, None))
+    replace(r.launch, start=start).write(r.seat.trusted / 'launch.json')
+    r.ended.clear()
+    if gone:
+        r.ended.add((r.launch.pid, start))
     r.panes[r.pane.id] = replace(r.pane, dead=False)
+    partial = SimpleNamespace(ship=r.seat.ship, log=r.svc.log, store=r.svc.store, rest=service_wait.Rest())
+    with service.Service.seat_guard(partial, 'seat-exit', r.seat):
+        seat_exit.observe(partial, r.seat)
+    assert not partial.seat_holds and not (r.seat.ship.runtime / service.SEAT_HOLDS).exists()
+    assert partial.rest.pending is gone and partial.rest.deadline == float('inf')
+    assert seat_exit._saved(r.seat) is None and 'open order' not in r.line()
     seat_exit.observe(r.svc, r.seat)
     assert not r.events() and not r.reports()
+    r.panes[r.pane.id] = r.pane
+    seat_exit.observe(r.svc, r.seat)
+    assert len(r.events()) == len(r.reports()) == int(gone)
+
+
+def test_real_exit_read_error_still_holds_only_that_seat(rig, monkeypatch):
+    r = rig
+
+    def unreadable():
+        raise OSError('synthetic launch read failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r.seat, 'launched', unreadable)
+        with r.svc.seat_guard('seat-exit', r.seat):
+            seat_exit.observe(r.svc, r.seat)
+    path = r.seat.ship.runtime / service.SEAT_HOLDS
+    assert json.loads(path.read_text()) == {r.seat.name: {'seat-exit': 'OSError: synthetic launch read failure'}}
+    assert not r.events() and not r.reports()
+    with r.svc.seat_guard('seat-exit', r.seat):
+        seat_exit.observe(r.svc, r.seat)
+    assert json.loads(path.read_text()) == {}
 
 
 def test_retry_delivery_of_alarm_separate_from_durable_exit_and_clears_on_report(rig, monkeypatch):
