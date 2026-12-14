@@ -14,7 +14,7 @@ import threading
 
 from .. import release_chain as chain, release_daily_rehearsal as daily, release_rehearsal as rr, ship
 from . import claude_admission, claude_bounded_rehearsal as rehearsal
-from . import claude_rehearsal_identity as identity, claude_release as releases
+from . import claude_rehearsal_expiry as expiry, claude_rehearsal_identity as identity, claude_release as releases
 
 PROGRAM = rehearsal.PROGRAM
 UNREADABLE = (OSError, ValueError, TypeError, KeyError, OverflowError, ship.ShipError, releases.Held)
@@ -95,30 +95,15 @@ def _outstanding(record):
             or record.stage == chain.HELD and (record.report or {}).get('state') != 'delivered')
 
 
-def _unprojected(runtime, records, digest):
-    """A cut after identity.json but before FOUND still reserves that discovery."""
-    directory = runtime / rr.EVIDENCE / PROGRAM / daily.FOLDER
-    try:
-        names = os.listdir(directory)
-    except FileNotFoundError:
-        return False
-    for name in names:
-        if name != digest and chain.DIGEST.fullmatch(name) and name not in records:
-            try:
-                (directory / name / 'identity.json').lstat()
-            except FileNotFoundError:
-                continue
-            return True
-    return False
-
-
-def _project(origin, state, candidate, binding, pairs, expected):
+def _project(origin, state, candidate, binding, pairs, expected, older):
     """Compare a cheap source snapshot under the locks after the expensive verification outside them."""
     runtime, digest = origin.runtime, candidate.sha256
     with _source(runtime) as current, _legacy(runtime, digest) as prior, chain._locked(runtime, PROGRAM) as place:
         if place is None:
             return chain.Step('lock-busy')
-        if current != state:
+        if (current != state or current.candidate() != candidate or not current.binding
+                or current.binding != binding.fields.get('discovery') or current.look['batch'] != binding.fields['batch']
+                or releases._daily_time(current.look).isoformat() != binding.fields['look_at']):
             return chain.Step('changed')
         rows = chain.records(runtime, PROGRAM)
         if None in rows:
@@ -127,10 +112,10 @@ def _project(origin, state, candidate, binding, pairs, expected):
         record = records.get(digest)
         if record != expected:
             return chain.Step('changed', record)
-        if any(row.digest != digest and _outstanding(row) for row in records.values()):
+        if record and record.stage == chain.EXPIRED:
+            return chain.Step(chain.EXPIRED, record)
+        if {row.digest: row for row in rows if row.digest != digest and _outstanding(row)} != older:
             return chain.Step('outstanding')
-        if _unprojected(runtime, records, digest):
-            return chain.Step('unprojected')
         timing = dict(recipients=dict(pairs), delivery_at=None, completed_at=None, alarms={})
         found = chain.Record(PROGRAM, candidate.version, digest, binding.fields['look_at'],
                              identity=binding.fields['identity'], timing=timing)
@@ -140,10 +125,20 @@ def _project(origin, state, candidate, binding, pairs, expected):
         if record and chain._completed(place, digest, chain.REHEARSING):
             reason = 'the rehearsal claim was interrupted'
             return chain.Step(chain.HELD, chain._hold(place, record, chain.FOUND, reason))
-        identity.prepare_locked(origin, candidate, binding, place)
-        if record is None:
-            chain._write(place, found)
-        if prior or daily.attempted(runtime, PROGRAM, digest):
+        attempted = prior or expiry.attempted(runtime, digest)
+        with ExitStack() as guards:
+            closures = expiry.closures(runtime, place, records, older, pairs, rehearsal.chain_route(),
+                                       binding, rehearsal.now, guards)
+            if closures and (attempted or record is not None):
+                return chain.Step('outstanding')
+            # A crash here leaves either no changes or the exact successor binding. If that
+            # reservation itself expires, the next verified release must supersede it as well.
+            identity.prepare_locked(origin, candidate, binding, place)
+            for closed in closures:
+                chain._write(place, closed)
+            if record is None:
+                chain._write(place, found)
+        if attempted:
             return chain.Step(chain.HELD, chain._hold(place, found, chain.FOUND, 'an earlier attempt already exists'))
         return chain.Step(chain.FOUND, found)
 
@@ -158,12 +153,17 @@ def _dispatch(origin, pairs, pending):
             return chain.Step('mismatch' if pending else 'no-daily-look')
         at = releases._daily_time(state.look)
         candidate = state.candidate()
-    if candidate is None or pending and any(row.digest != candidate.sha256 for row in pending):
+    if candidate is None:
+        return chain.Step('mismatch')
+    older = {row.digest: row for row in pending if row.digest != candidate.sha256}
+    if any(rehearsal.now() < chain.rehearsal_deadline(row) for row in older.values()):
         return chain.Step('mismatch')
     record = chain.read(runtime, PROGRAM, candidate.sha256)
-    if pending and pending != [record]:
+    if any(row != record for row in pending if row.digest == candidate.sha256):
         return chain.Step('changed', record)
     if record is not None:
+        if record.stage == chain.EXPIRED:
+            return chain.Step(chain.EXPIRED, record)
         if not record.timing or record.timing['recipients'] != dict(pairs):
             return chain.Step('mismatch', record)
         if record.stage == chain.HELD:
@@ -195,7 +195,7 @@ def _dispatch(origin, pairs, pending):
                 locks.enter_context(rr.owned_root(root))
             except rr.Refused:
                 return chain.Step('busy')
-            step = _project(origin, state, candidate, binding, pairs, record)
+            step = _project(origin, state, candidate, binding, pairs, record, older)
     if step.action == chain.HELD:
         return _report(origin, step.record, pairs)
     if step.action != chain.FOUND:
@@ -221,15 +221,20 @@ def dispatch(origin, *, engineering) -> tuple[chain.Step, ...]:
             return (*findings, chain.Step('timer-busy'))
         # Finish pending reports even if a different digest has an uncertain or overdue owner.
         pending = [step.record for step in checks if step.action in (chain.HELD, 'gone') and _outstanding(step.record)]
+        waiting = [step.record for step in checks if step.action == chain.FOUND]
         for record in sorted(pending, key=chain.rehearsal_deadline):
+            if record.stage == chain.HELD and rehearsal.now() >= chain.rehearsal_deadline(record):
+                waiting.append(record)
+                continue
             try:
                 recover = _report if record.stage == chain.HELD else _interrupted
                 findings.append(recover(current, record, pairs))
             except UNREADABLE:
                 findings.append(chain.Step('unreadable', record))
         if not findings:
-            found = [step.record for step in checks if step.action == chain.FOUND]
-            findings.append(_dispatch(origin, pairs, found))
+            findings.append(_dispatch(origin, pairs, waiting))
+    except expiry.Unprojected:
+        findings.append(chain.Step('unprojected'))
     except Busy:
         findings.append(chain.Step('busy'))
     except rr.Refused:

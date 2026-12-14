@@ -775,10 +775,12 @@ def run(ship: Ship, *, now: datetime | None = None, readings=None, history_error
                 results[choice.program] = check(ship, choice.program, root, qd)
         except Exception as error:  # a stand-in or a copy that raises still has to be reported
             results[choice.program] = CheckRun(choice.program, None, _bounded(f"check did not finish: {error}"))
+    from . import release_chain
+    closures = release_chain.expiry_lines(ship.runtime, day=moment)
     shipmod.fence(ship)
     message = post.Store(ship.runtime).new(
         "report", post.SHIP, to,
-        report_body(moment, choices, results, history_error),
+        report_body(moment, choices, results, history_error) + ''.join(line + '\n' for line in closures),
         subject="Daily live test",
     )
     # Recorded once the report is filed: a cut between the two can repeat a report, never lose one.

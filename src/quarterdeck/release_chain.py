@@ -84,7 +84,8 @@ FOUND, REHEARSING, REHEARSED, COUNTING = 'found', 'rehearsing', 'rehearsed', 'co
 QUALIFIED, CHECKING = 'qualified', 'checking'  # an ordinary route only: its counted proof passed; its ordinary check
 COUNTED, EVIDENCE_ONLY, HELD = 'counted', 'evidence-only', 'held'
 RUNNING = (REHEARSING, COUNTING, CHECKING)
-TERMINAL = (COUNTED, EVIDENCE_ONLY, HELD)
+EXPIRED = 'expired'
+TERMINAL = (COUNTED, EVIDENCE_ONLY, HELD, EXPIRED)
 STAGES = (FOUND, REHEARSING, REHEARSED, COUNTING, QUALIFIED, CHECKING, *TERMINAL)
 REPORT_STATES = ('dispatching', 'failed', 'delivered')
 CEILINGS = (None, REHEARSED)  # an entry that may go no further than the rehearsal (ceiling=REHEARSED)
@@ -221,6 +222,7 @@ class Record:
     counted_result: dict | None = None  # an ordinary route only, and written only there
     ordinary_result: dict | None = None
     timing: dict | None = None  # bounded daily rehearsal only, including its first delivery and overdue notices
+    closure: dict | None = None  # terminal supersession, preserving the original fields above
 
     def deadline(self, name: str) -> datetime:
         return datetime.fromisoformat(self.look_at) + timedelta(minutes=DEADLINES[name])
@@ -758,6 +760,47 @@ def _valid_report(record: Record) -> bool:
     return report.get('state') in ('failed', 'delivered') and set(report) == {'key', 'state', 'attempts'}
 
 
+def _valid_expiry(record):
+    """Verify the prior state under its own rules. A binding alone never had a claim or addressees."""
+    end = record.closure
+    if (record.program != 'claude' or not isinstance(end, dict)
+            or set(end) != {'prior', 'at', 'batch', 'successor', 'version', 'look_at', 'new_batch', 'binding'}
+            or end['prior'] not in ('binding', FOUND, HELD)
+            or not all(_canonical_utc(at) for at in (record.look_at, end['at'], end['look_at']))
+            or not all(DIGEST.fullmatch(value) for value in (record.digest, end['successor'], end['binding']))
+            or end['successor'] == record.digest or not TOKEN.fullmatch(end['new_batch'])
+            or end['batch'] == end['new_batch'] or not _moment(record.look_at) < _moment(end['look_at'])
+            or not _moment(end['look_at']) <= _moment(end['at']) < (
+                _moment(end['look_at']) + timedelta(minutes=DEADLINES['rehearsed']))):
+        return False
+
+    def version(value):
+        if not re.fullmatch(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}', value):
+            raise ValueError('invalid release version')
+        return tuple(map(int, value.split('.')))
+
+    if version(end['version']) <= version(record.version):
+        return False
+    bare = end['prior'] == 'binding'
+    prior = replace(record, stage=FOUND if bare else end['prior'], closure=None)
+    _validate(_fields(prior), prior.program, prior.digest)
+    if (bare != (prior.timing is None) or prior.outcome is not None or set(prior.spend) - {'rehearsal'}
+            or not prior.spend and prior.rehearsal is not None):
+        return False
+    if prior.stage == HELD:
+        if (prior.hold['stage'] not in REHEARSAL_HOLDS or (prior.report or {}).get('state') == 'delivered'
+                or bool(prior.spend) != (prior.hold['stage'] != FOUND)):
+            return False
+    if prior.identity is None:
+        if prior.stage != HELD or prior.hold['stage'] != FOUND or prior.spend or end['batch'] is not None:
+            return False
+    elif (not TOKEN.fullmatch(end['batch']) or prior.identity['route'] != 'claude-daily'
+          or _ordinary(prior.identity) or not prior.identity['counted']):
+        return False
+    deadline = prior.deadline('rehearsed') if bare else rehearsal_deadline(prior)
+    return _moment(end['at']) >= deadline
+
+
 def _validate(raw, program: str, digest: str) -> Record:
     """A record exactly as the chain writes it, or Unreadable: never repaired, overwritten or spent on."""
     try:
@@ -765,7 +808,12 @@ def _validate(raw, program: str, digest: str) -> Record:
     except TypeError as error:
         raise Unreadable('release chain record has unknown or missing fields') from error
     try:
-        ok = (record.program == program and record.digest == digest and isinstance(record.version, str)
+        if record.stage == EXPIRED:
+            if record.program == program and record.digest == digest and _valid_expiry(record):
+                return record
+            raise Unreadable('inconsistent expiry')
+        ok = (record.closure is None and record.program == program and record.digest == digest
+              and isinstance(record.version, str)
               and bool(VERSION.fullmatch(record.version)) and _aware(record.look_at) and record.stage in STAGES
               and (record.owner is not None) == (record.stage in RUNNING)
               and (record.owner is None or _valid_owner(record.owner))
@@ -786,7 +834,8 @@ def _validate(raw, program: str, digest: str) -> Record:
               and _valid_results(record)
               and ((record.stage == HELD) == (record.hold is not None))
               and (record.hold is None or isinstance(record.hold, dict) and set(record.hold) == {'stage', 'reason'}
-                   and record.hold['stage'] in STAGES and isinstance(record.hold['reason'], str)
+                   and record.hold['stage'] in STAGES and record.hold['stage'] != EXPIRED
+                   and isinstance(record.hold['reason'], str)
                    and len(record.hold['reason']) <= REASON_CHARS)
               and _valid_report(record) and _valid_timing(record))
     except (TypeError, KeyError, AttributeError, ValueError, OverflowError):
@@ -808,7 +857,7 @@ def _fields(record: Record) -> dict:
     """The record as written: an ordinary route's two results only where they stand, so a route without ordinary
     work writes exactly the fields it always has."""
     return {key: value for key, value in record.__dict__.items()
-            if key not in ('counted_result', 'ordinary_result', 'timing') or value is not None}
+            if key not in ('counted_result', 'ordinary_result', 'timing', 'closure') or value is not None}
 
 
 def _write(place: Path, record: Record) -> None:
@@ -1049,6 +1098,8 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
             record = _read(place, route.program, candidate.digest)
         except (Unreadable, OSError):
             return Step('unreadable')
+        if record is not None and record.stage == EXPIRED:
+            return Step(EXPIRED, record)
         if reverified is not None and (record is None or canonical(_fields(record)) != reverified[0]):
             # The record verified outside the lock is gone or another now: nothing is created, applied, held,
             # reported or claimed on what was not verified. The next entry reads it anew.
@@ -1172,6 +1223,8 @@ def _claim(place, record, route, identity, at, me, starts, entry, reverified=Non
     """Under the lock: apply a recorded outcome, settle a stage left by its owner, answer a terminal record only for
     its exact identity, then claim the next stage, writing it durably before any spend. Under the rehearsal ceiling
     only the rehearsal is settled or claimed: a rehearsed record and every later stage are returned untouched."""
+    if record.stage == EXPIRED:
+        return Step(EXPIRED, record)
     if ceiling == REHEARSED and (record.stage not in (FOUND, REHEARSING, HELD)
                                  or record.stage == HELD and (record.hold or {}).get('stage') not in REHEARSAL_HOLDS):
         return Step(record.stage, record)  # rehearsed, or counted or ordinary work: not this entry's to touch
@@ -1594,6 +1647,8 @@ def _report(runtime, program, record, report, me, starts, now, *, existing_only=
 
 def _check_owner(place, record, now, me, starts) -> Step:
     """Read a bounded claim under the journal lock. Never dispatch, release or replace an owner here."""
+    if record.stage == EXPIRED:
+        return Step(EXPIRED, record)
     if record.stage == REHEARSING:
         stage, owner = REHEARSING, record.owner
 
@@ -1649,7 +1704,7 @@ def check_owners(runtime, program, *, recipients, now, owner, starts) -> list[St
                 continue
             try:
                 record = _read(place, program, name[:-5])
-                if record is None or record.timing is None:
+                if record is None or record.stage == EXPIRED or record.timing is None:
                     continue
                 if record.timing['recipients'] != dict(recipients):
                     steps.append(Step('mismatch', record))
@@ -1662,6 +1717,22 @@ def check_owners(runtime, program, *, recipients, now, owner, starts) -> list[St
 
 # ---- the reading --------------------------------------------------------------------------------------------------
 
+def _expiry_line(record):
+    reason = 'expired: report not delivered' if record.closure['prior'] == HELD else 'expired: not started'
+    return (f"{record.program} {record.version} {reason} "
+            f"(superseded by {record.closure['version']} at {record.closure['at']})")
+
+
+def expiry_lines(runtime, *, day=None):
+    """For the full status table or the civil date covered by an existing daily report."""
+    try:
+        return [_expiry_line(row) for row in records(runtime, 'claude')
+                if row.stage == EXPIRED and (day is None or
+                    _moment(row.closure['at']).astimezone(day.tzinfo).date() == day.date())]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return ['claude release chain unreadable']
+
+
 def status(runtime: Path, program: str, *, now=None) -> list[str]:
     """One line for each candidate that holds or has passed its stage's deadline. A journal that cannot be read
     says so; it is never read as empty."""
@@ -1670,6 +1741,9 @@ def status(runtime: Path, program: str, *, now=None) -> list[str]:
         found = records(runtime, program)
         lines = []
         for record in found:
+            if record.stage == EXPIRED:
+                lines.append(_expiry_line(record))
+                continue
             if record.stage == HELD:
                 pending = ''
                 if record.timing is not None and (record.report or {}).get('state') != 'delivered':

@@ -19,7 +19,7 @@ can be eligible; anything unread stays unread.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 import fcntl
 import hashlib
@@ -278,6 +278,26 @@ def _bounded_pairs(recipients):
     return pairs
 
 
+@contextmanager
+def alarm_guard(runtime, record):
+    """Serialize closure with previously selected alarms. No sender takes the journal lock here."""
+    if record.program != 'claude' or not (record.timing or {}).get('alarms'):
+        yield
+        return
+    folder = _private(runtime, EVIDENCE, record.program, FOLDER, record.digest)
+    fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def alarm_notice(record, stage, token):
+    return (f'Daily rehearsal of {record.program} {record.version} (digest {record.digest}) is overdue '
+            f'at {stage} under owner {token}. Check the outstanding work before proceeding.')
+
+
 def check_owners(runtime: Path, program: str, *, recipients, now=None, owner=None, starts=chain.process_start,
                  store=None) -> list[chain.Step]:
     """Before any early return, reconcile completions and finish both immutable intents for each overdue owner."""
@@ -286,13 +306,16 @@ def check_owners(runtime: Path, program: str, *, recipients, now=None, owner=Non
                                owner=owner or chain.current_owner(), starts=starts)
     for step in tuple(steps):
         record = step.record
-        if record is None or step.action == 'mismatch':
+        if record is None or record.stage == chain.EXPIRED or step.action == 'mismatch':
             continue
         for stage, token in record.timing['alarms'].items():
-            body = (f'Daily rehearsal of {program} {record.version} (digest {record.digest}) is overdue '
-                    f'at {stage} under owner {token}. Check the outstanding work before proceeding.')
+            body = alarm_notice(record, stage, token)
             try:
-                sent = deliver(runtime, program, record.digest, f'alarm-{stage}-{token}', body, pairs, store=store)
+                with alarm_guard(runtime, record):
+                    if program == 'claude' and chain.read(runtime, program, record.digest) != record:
+                        steps.append(chain.Step('changed', record))
+                        break
+                    sent = deliver(runtime, program, record.digest, f'alarm-{stage}-{token}', body, pairs, store=store)
             except (OSError, ValueError, chain.Unreadable, chain.Oversized):
                 sent = False
             if not sent:
@@ -303,6 +326,12 @@ def check_owners(runtime: Path, program: str, *, recipients, now=None, owner=Non
 def attempted(runtime: Path, program: str, digest: str) -> bool:
     """Whether this candidate's one live attempt on the ship is spent, by a manual or a daily rehearsal alike."""
     return os.path.lexists(runtime / EVIDENCE / program / 'attempts' / f'{digest}.json')
+
+
+def hold_notice(record):
+    hold = record.hold or {}
+    return (f'The daily rehearsal of {record.program} {record.version} (digest {record.digest[:12]}) held at '
+            f'{hold.get("stage")}: {hold.get("reason")}')
 
 
 def _reporter(runtime, program, pairs, settlement, now, store, *, bounded):
@@ -321,9 +350,7 @@ def _reporter(runtime, program, pairs, settlement, now, store, *, bounded):
         recovered = body is None or deliver(runtime, program, record.digest, REPORT, body, pairs, store=store, timely=timely)
         if body is not None and recovered and conveyed(record, body):
             return True  # the delivered rehearsal report states every reason of this hold: no second message
-        hold = record.hold or {}
-        notice = (f'The daily rehearsal of {program} {record.version} (digest {record.digest[:12]}) held at '
-                  f'{hold.get("stage")}: {hold.get("reason")}')
+        notice = hold_notice(record)
         noticed = deliver(runtime, program, record.digest, f'hold-{key}', notice, pairs, store=store, timely=timely)
         return recovered and noticed
 

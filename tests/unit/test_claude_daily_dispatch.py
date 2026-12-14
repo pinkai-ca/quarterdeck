@@ -466,19 +466,19 @@ def test_drift_after_claim_cannot_open_the_adapter(day, monkeypatch, change):
     assert all(to in PAIRS.values() for to, _ in day.messages())
 
 
-def offer_other(day):
+def offer_other(day, *, version='2.1.347', batch='b'):
     """Keep day.digest pointing at the original record while discovery offers a different release."""
-    data = b'a different generated release'
-    day.candidate = replace(day.candidate, version='2.1.347', size=len(data), sha256=sha256(data).hexdigest())
+    data = b'a different generated release ' + batch.encode()
+    day.candidate = replace(day.candidate, version=version, size=len(data), sha256=sha256(data).hexdigest())
     staged = day.origin.folder / day.candidate.path
     staged.parent.mkdir(mode=0o700)
     staged.write_bytes(data)
     staged.chmod(0o500)
     staged.parent.chmod(0o500)
-    day.offer(batch='b')
+    day.offer(batch=batch)
     look = releases.daily_look(day.runtime, day.origin.program_pins['claude'])
     assert look is not None and look.candidate == day.candidate and look.candidate.sha256 != day.digest
-    assert look.at == look.current_at == day.clock.wall and look.batch == look.current_batch == 'b' * 32
+    assert look.at == look.current_at == day.clock.wall and look.batch == look.current_batch == batch * 32
 
 
 @pytest.mark.parametrize('stage', ['found', 'binding'])
@@ -491,23 +491,22 @@ def test_other_batch_cannot_skip_unfinished_projection(day, monkeypatch, stage):
     assert not identity._path(day.origin, day.candidate).exists() and not day.events
 
 
-def next_day(day):
+def next_day(day, **changes):
     with releases._directory(day.runtime) as root, releases._state_folder(root) as folder:
         releases._preserve_first(folder, releases._read_state(folder.path))
     day.move(86400)
-    offer_other(day)
+    offer_other(day, **changes)
 
 
-@pytest.mark.parametrize('stage,expected', [('partial-hold', chain.HELD), ('found', 'mismatch'),
-                                            ('binding', 'unprojected')])
-def test_expired_work_still_blocks_a_verified_next_day_release(day, monkeypatch, stage, expected):
+@pytest.mark.parametrize('stage', ['partial-hold', 'found', 'binding'])
+def test_expired_work_still_blocks_a_verified_next_day_digest_at_the_same_version(day, monkeypatch, stage):
     if stage == 'partial-hold':
         cut_first_hold_post(day, monkeypatch)
     else:
         cut_write(monkeypatch, day, day.digest + '.json' if stage == 'found' else 'identity.json')
         assert identity._path(day.origin, day.candidate).is_file()
     old = day.read()
-    next_day(day)
+    next_day(day, version=day.candidate.version)
     if stage == 'binding':
         assert old is None and day.clock.wall > START + timedelta(minutes=chain.DEADLINES['rehearsed'])
     else:
@@ -523,10 +522,10 @@ def test_expired_work_still_blocks_a_verified_next_day_release(day, monkeypatch,
     monkeypatch.setattr(chain, 'advance', unexpected)
     for _ in range(2):
         result = day.step()
-        assert result.action == expected
+        assert result.action == 'mismatch'
         status = chain.status(day.runtime, 'claude', now=day.clock.now)
         if stage == 'partial-hold':
-            assert result.record == old and old.report['state'] == 'dispatching'
+            assert old.report['state'] == 'dispatching'
             assert len(status) == 1 and f"delivery {old.report['key']} outstanding" in status[0]
         elif stage == 'found':
             assert old.stage == chain.FOUND and len(status) == 1

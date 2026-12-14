@@ -332,6 +332,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `claude_rehearsal.py` | the registered offline Claude rehearsal adapter, verified release bindings, geometry, signed-out first screens and refusal of live requests |
 | `claude_bounded_rehearsal.py` | the dormant Claude rehearsal contract, claim and time limits, two-sided verdict, recovery and report delivery |
 | `claude_daily_dispatch.py` | dormant dispatch of an original verified Claude look through rehearsal, outstanding owner checks and report-only recovery |
+| `claude_rehearsal_expiry.py` | original discovery, journal and delivery checks before a newer verified Claude release can close overdue work |
 | `claude_rehearsal_identity.py` | the original Claude discovery and installation binding, declared recipients, disposable copy proofs and verified entry hashes |
 | `claude_rehearsal_launch.py` | one fresh local launch inside a leased copy, verified private pin, empty composer, open door and bounded check for unexpected records |
 | `codex_rehearsal.py` | the Codex adapter of the uncounted release rehearsal: the fleet's geometry, the account-free start under the offline frame, the fixed tool turn (whose probe starts the seat once and passes the live gate before its paste) and one plain turn, every fixed case on its own, the record and screen read into structure, and the observations, unknown where their evidence is not whole on both versions |

@@ -168,6 +168,18 @@ def _binding(origin, candidate, look, route) -> Binding:
                   receipt=_digest(candidate.receipt()), baseline=_digest([pin.program_path, pin.admission_sha256]),
                   instance=_digest(proof.instance), package=proof.package, fence=fence,
                   subscription=_digest([pool.name, pool.kind, pool.provider, str(pool.config_dir)]))
+    # The archive keeps this composite, which cannot be recovered from the separate receipt and pin hashes.
+    with releases._directory(current.runtime) as root, releases._state_folder(root) as folder:
+        source = releases._read_state(folder.path)
+        if source.look is not None:
+            require(source.result in releases.VERIFIED_RESULTS and source.candidate() == candidate
+                    and releases._daily_time(source.look) == observed.at and source.look['batch'] == observed.batch
+                    and source.binding == releases._binding(source.look, source.result, candidate, pin, source.look),
+                    'the discovery changed during verification')
+            fields.update(discovery=source.binding, result=source.result,
+                          source=dict(platform=candidate.platform, size=candidate.size,
+                                      manifest=candidate.manifest_sha256, path=pin.program_path,
+                                      admission=pin.admission_sha256))
     return Binding(proof, pool, fence, fields)
 
 
@@ -234,6 +246,7 @@ def check_delivery(origin, digest, pairs, *, timed=True) -> chain.Record:
     except (OSError, chain.Unreadable):
         raise rr.Refused('the delivery record is unreadable') from None
     require(record is not None, 'the delivery record is missing')
+    require(record.stage != chain.EXPIRED, 'the rehearsal is permanently closed')
     timing = record.timing
     if timed or timing is not None:
         require(isinstance(timing, dict) and timing.get('recipients') == by_label,

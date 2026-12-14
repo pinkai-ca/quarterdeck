@@ -548,6 +548,9 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
         data.setdefault('native_records_note', 'counts unavailable during ledger change')
     elif declared is None:
         data['native_records_note'] = ledger.OWNERSHIP_UNREAD
+    from . import release_chain
+    if closures := release_chain.expiry_lines(ship.runtime):
+        data['rehearsal_closures'] = closures
     return data
 
 
@@ -604,6 +607,7 @@ def render_table(data: dict) -> list[str]:
     rows += check_outcome.alarms(data.get('check_outcomes', []))
     rows += check_outcome.unknown_alarms(data.get('check_outcomes', []))
     rows += data.get('check_outcome_errors', [])
+    rows += data.get('rehearsal_closures', [])
     if 'native_records' in data:
         counts = data['native_records']
         note = data.get('native_records_note')
