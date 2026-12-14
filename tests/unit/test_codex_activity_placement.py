@@ -40,7 +40,7 @@ def test_the_nearest_live_row_is_working_as_before():
     assert screen('', WORKING, '', '').working is True
 
 
-@pytest.mark.parametrize('read', {
+@pytest.mark.parametrize('case', {
     'stale working row in the transcript': screen(WORKING, '', 'more text', '', ''),
     'an earlier marker with the placed row': screen(TASK, '', '• Generated.', '', WORKING, ROW, '', ''),
     'marker on a non-live row': screen('• Generated text (esc to interrupt)', '', ''),
