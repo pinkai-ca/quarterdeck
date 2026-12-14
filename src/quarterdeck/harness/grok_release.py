@@ -18,6 +18,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import time
 from typing import Callable
@@ -230,13 +231,14 @@ def binary(transfer, version, size, left, output=None, expected=None):
         return seen, sha.hexdigest()
 
 
-def stage(programs, version, size, transfer, sync, left):
+def stage(programs, version, size, transfer, sync, left, remember):
     name = entry(version)
     with discovery.directory(programs, 0o700) as parent, tempfile.TemporaryDirectory(dir=programs) as temp:
         folder = Path(temp)
         with discovery.directory(folder, 0o700) as staging:
             with (folder / name).open('xb') as output:
                 seen, raw = binary(transfer, version, size, left, output)
+                remember(seen, raw)
                 output.flush()
                 os.fchmod(output.fileno(), 0o500)
                 require(sync(output.fileno()) is not False, 'file sync failed')
@@ -251,7 +253,14 @@ def stage(programs, version, size, transfer, sync, left):
                 left()
                 require(os.path.samestat(folder.lstat(), os.fstat(staging.fd))
                         and os.path.samestat(programs.lstat(), os.fstat(parent.fd)), 'staging folder changed')
-                _rename_noreplace(folder.name, pin.bundle.name, parent.fd, parent.fd)
+                try:
+                    _rename_noreplace(folder.name, pin.bundle.name, parent.fd, parent.fd)
+                except FileExistsError:
+                    # Never repair or replace a collision. The fresh download defines
+                    # the entire expected bundle, including its path, modes and bytes.
+                    os.fchmod(staging.fd, 0o700)
+                    require(stat.S_IMODE(pin.bundle.lstat().st_mode) == 0o500
+                            and describe(pin, programs) == copy, 'existing staged copy differs')
             except BaseException:
                 os.fchmod(staging.fd, 0o700)
                 raise
@@ -275,6 +284,30 @@ def read_state(place, name):
             and isinstance(saved['state'], dict) and saved['digest'] == key_of(saved['state']),
             'unreadable Grok release state')
     return saved['state']
+
+
+@dataclass(frozen=True)
+class FirstReading:
+    """Immutable even if staging, proof or publication never finishes."""
+
+    target: str
+    version: str
+    raw: str
+    seen: Headers
+    prior: Copy
+    look: str
+
+    def save(self, place):
+        save_state(place, entry(self.version) + '.first', self, new=True)
+
+    @classmethod
+    def read(cls, place, version):
+        data = read_state(place, entry(version) + '.first')
+        first = cls(seen=Headers(**data.pop('seen')), prior=Copy(**data.pop('prior')), **data)
+        require(first.version == version and first.target == TARGET and chain.DIGEST.fullmatch(first.raw)
+                and version_of(version) > version_of(first.prior.version), 'invalid first reading')
+        instant(first.look)
+        return first
 
 
 @dataclass(frozen=True)
@@ -316,6 +349,9 @@ class Watch:
         version_of(version)
         data = read_state(place, version + '.watch')
         watch = cls(Copy(**data.pop('prior')), Copy(**data.pop('candidate')), Headers(**data.pop('seen')), **data)
+        require(FirstReading.read(place, version)
+                == FirstReading(TARGET, version, watch.candidate.raw, watch.seen, watch.prior, watch.look),
+                'watch differs from first reading')
         require(watch.candidate.version == version and watch.candidate.bundle
                 and version_of(version) > version_of(watch.prior.version) and chain.DIGEST.fullmatch(watch.proof)
                 and instant(watch.prepared) >= instant(watch.look)
@@ -356,12 +392,13 @@ class Notice:
     reason: str
     detected: str
     watch: str | None = None
+    generation: str | None = None
     pending: list = field(default_factory=lambda: list(RECIPIENTS))
     restore: bool = False
 
     @property
     def name(self):
-        return key_of([self.version, self.digest, self.reason]) + '.alarm'
+        return key_of([self.version, self.digest, self.reason, self.watch, self.generation]) + '.alarm'
 
     @classmethod
     def read(cls, place, name):
@@ -382,6 +419,8 @@ class Notice:
                 watch = Watch.read(place, self.version)
                 require(self.watch == watch.key and self.digest == watch.candidate.raw, 'watch identity changed')
                 adapter._recover(place, watch)
+                require(self.generation is None or self.generation == watch.generation,
+                        'publication generation changed')
                 expected = watch.candidate.pin(adapter.programs)
                 # Expiry stops new checks. It cannot cancel a duty already
                 # recorded during this publication's watch.
@@ -432,35 +471,55 @@ class Adapter:
     def programs(self):
         return self.runtime / 'programs'
 
-    def _notice(self, place, copy, reason, watch=None):
-        notice = Notice(copy.version, copy.raw, reason, stamp(self.now()),
-                        watch.key if watch else None, restore=bool(watch))
+    def _enqueue(self, place, version, raw, reason, watch):
+        notice = Notice(version, raw, reason, stamp(self.now()), watch.key if watch else None,
+                        watch.generation if watch else None, restore=bool(watch))
         try:
             save_state(place, notice.name, notice, new=True)
         except FileExistsError:
-            notice = Notice.read(place, notice.name)
-        return notice.deliver(place, self)
+            pass
+        return notice.name
+
+    def _notice(self, place, copy, reason, watch=None):
+        name = self._enqueue(place, copy.version, copy.raw, reason, watch)
+        return Notice.read(place, name).deliver(place, self)
+
+    def _observed(self, claim, version, raw, reason, watch=None):
+        # Exclusive, identity-bound creation needs no read/modify/write lock.
+        # A concurrent watch can delay delivery but cannot erase this observation.
+        name = self._enqueue(claim[0], version, raw, reason, watch)
+        try:
+            with self._transition(claim) as place:
+                return Notice.read(place, name).deliver(place, self)
+        except Hold:
+            return f'{reason}, alarm queued'
+
+    def _compare(self, claim, first, size, left, watch=None):
+        try:
+            binary(self.transfer, first.version, size, left, expected=(first.seen, first.raw))
+        except Changed as error:
+            raise Hold(self._observed(claim, first.version, first.raw, str(error), watch)) from None
 
     def _recover(self, place, watch):
         if not watch.published:
             watch.start(place, self.receipt(watch.key), self)
 
-    def _regression(self, place, prior):
+    def _regression(self, claim, prior):
         watched = None
         try:
-            watch = Watch.read(place, prior.version)
+            watch = Watch.read(claim[0], prior.version)
         except FileNotFoundError:
             pass
         else:
             if watch.candidate == prior and (not watch.published or watch.active(self.now())):
                 watched = watch
-        return self._notice(place, prior, 'stable older than default', watched)
+        return self._observed(claim, prior.version, prior.raw, 'stable older than default', watched)
 
     @contextmanager
     def _transition(self, claim):
-        identity, reservation = claim
+        original, reservation = claim
         with chain._locked(self.runtime, 'grok-watch') as place:
-            require(place is not None and place.identity == identity
+            require(place is not None and place.identity == original.identity
                     and chain._read_json(place / 'daily') == reservation, 'daily claim changed or busy')
             yield place
 
@@ -480,7 +539,7 @@ class Adapter:
             failures = previous['failures'] + 1
             reservation = dict(day=day, failures=failures, look=stamp(budget.began))
             chain._durable(place, 'daily', reservation)
-            claim = place.identity, reservation
+            claim = place, reservation
         try:
             result = self._daily(claim, budget, look, route, dict(code), pool)
             with self._transition(claim) as place:
@@ -502,13 +561,37 @@ class Adapter:
         budget.remaining('verified')
         require(self.active() == old, 'default changed during discovery')
         if version_of(version) < version_of(prior.version):
-            with self._transition(claim) as place:
-                return f'{version} ' + self._regression(place, prior)
+            return f'{version} ' + self._regression(claim, prior)
         if version == prior.version:
             return f'{version} equal to default'
         with self._transition(claim) as place:
-            require(not os.path.lexists(place / (version + '.watch')), 'previous publication requires review')
-        copy, seen = stage(self.programs, version, size, self.transfer, self.sync, budget.attempt('verified'))
+            watch = Watch.read(place, version) if os.path.lexists(place / (version + '.watch')) else None
+            try:
+                first = FirstReading.read(place, version)
+            except FileNotFoundError:
+                first = None
+        if first is not None:
+            # A new day permits a comparison, never a new testing budget or spend.
+            watched = watch if watch and (not watch.published or watch.active(self.now())) else None
+            self._compare(claim, first, size, budget.attempt('verified'), watched)
+            reason = 'publication already attempted' if watch else 'previous attempt incomplete'
+            raise Hold(f'{version} existing hold from {first.look}, identical source, {reason}')
+
+        def remember(headers, raw):
+            # Keep the first verified source even if the following sync or rename
+            # fails. An exclusive create in the claimed folder cannot rewrite it.
+            try:
+                FirstReading(TARGET, version, raw, headers, prior, stamp(budget.began)).save(claim[0])
+            except FileExistsError:
+                # Two daily looks can straddle midnight while still downloading.
+                previous = FirstReading.read(claim[0], version)
+                if (raw, headers) != (previous.raw, previous.seen):
+                    reason = 'published SHA-256 changed' if raw != previous.raw else 'published metadata changed'
+                    raise Hold(self._observed(claim, version, previous.raw, reason)) from None
+                raise Hold(f'{version} existing hold from {previous.look}') from None
+
+        copy, seen = stage(self.programs, version, size, self.transfer, self.sync, budget.attempt('verified'), remember)
+        first = FirstReading(TARGET, version, copy.raw, seen, prior, stamp(budget.began))
         pin = copy.pin(self.programs)
         staged = chain.Staged(TARGET, pin.program_path, copy.raw)
         identity = chain.identity_of(route, candidate=copy.artifact, baseline=prior.artifact,
@@ -521,15 +604,13 @@ class Adapter:
         def reread(phase, reserve=0):
             left = budget.attempt(phase, reserve)
             start = self.monotonic()
-            try:
-                binary(self.transfer, version, size, left, expected=(seen, copy.raw))
-            except Changed as error:
-                with self._transition(claim) as place:
-                    raise Hold(self._notice(place, copy, str(error))) from None
+            self._compare(claim, first, size, left)
             left()
             return self.monotonic() - start
 
         pair()
+        require(chain.read(self.runtime, 'grok', copy.artifact.digest) is None,
+                'existing chain attempt, no further spend')
         duration = reread('verified')
         began = None
 
@@ -539,6 +620,8 @@ class Adapter:
             budget.remaining('verified')
             began = self.now()
 
+        with self._transition(claim) as place:
+            require(FirstReading.read(place, version) == first, 'first reading changed')
         budget.remaining('verified')
         result = self.prove(old, pin, staged, look, start=start, remaining=budget.remaining)
         budget.remaining('checked', completed=True)
@@ -558,6 +641,7 @@ class Adapter:
         reread('published', COMMIT_SECONDS)
         pair()
         with self._transition(claim) as place:
+            require(FirstReading.read(place, version) == first, 'first reading changed')
             require(proof == key_of(vars(result)), 'ordinary proof changed')
             require(self.active() == old and remaining() > COMMIT_SECONDS, 'default changed or no commit margin')
             watch = Watch(prior, copy, seen, stamp(budget.began), stamp(self.now()), proof)

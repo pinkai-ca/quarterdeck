@@ -518,3 +518,135 @@ def test_repeated_daily_unavailability_surfaces_without_more_discovery(lab):
     with pytest.raises(release.Hold, match='repeated daily failure'):
         lab.daily()
     assert len(lab.calls) == 2 and not lab.actions and not lab.sent
+
+
+@pytest.mark.parametrize('cut', ['file-sync', 'rename', 'reread', 'proof', 'intent'])
+@pytest.mark.parametrize('change', ['identical', 'digest', 'headers'])
+def test_first_verified_source_survives_interruption_and_later_look(lab, cut, change):
+    def interrupt(*args, **kwargs):
+        raise OSError
+
+    if cut == 'file-sync':
+        lab.fail.add(1)
+    elif cut == 'rename':
+        lab.fail.add(3)  # renamed, parent sync unconfirmed
+    elif cut == 'reread':
+        def fail_reread(response):
+            if len(lab.calls) == 3:
+                response.status = 503
+        lab.modify = fail_reread
+    elif cut == 'proof':
+        lab.after_proof = interrupt
+    else:
+        lab.publish = interrupt
+
+    with pytest.raises(release.Hold):
+        lab.daily()
+    original_actions = lab.actions.copy()
+    assert lab.current == lab.old and not lab.sent
+    place = chain.folder(lab.runtime, 'grok-watch')
+    first = release.FirstReading.read(place, '1.0.10')
+    assert first.target == 'linux-x86_64' and first.look == START.isoformat()
+    assert first.raw == sha(DATA) and first.prior.raw == lab.old.sha256
+    assert (first.seen.length, first.seen.etag, first.seen.md5) == (
+        len(DATA), '"generated"', response_headers(DATA)[2][1].partition('md5=')[2])
+    assert all(DATA not in path.read_bytes() for path in place.iterdir())
+    original = {p.name: p.stat().st_ino for p in lab.programs.iterdir()}
+    before = len(lab.calls)
+    lab.fail.clear()
+    lab.advance(86400)
+
+    def change_source(response):
+        if response.url == BINARY and change == 'digest':
+            response.write(b'?')  # same size and all the original metadata
+            response.seek(0)
+        if response.url == BINARY and change == 'headers':
+            response.headers[1] = ('ETag', '"another"')
+
+    lab.modify = change_source
+    reason = {'identical': 'existing hold from ' + START.isoformat(), 'digest': 'SHA-256 changed',
+              'headers': 'metadata changed'}[change]
+    with pytest.raises(release.Hold) as held:
+        lab.daily()
+    assert reason in str(held.value)
+    assert [call[:2] for call in lab.calls[before:]] == [('GET', STABLE), ('GET', BINARY)]
+    assert lab.roles() == ([] if change == 'identical' else ['security', 'desk'])
+    assert first == release.FirstReading.read(place, '1.0.10')
+    assert original == {p.name: p.stat().st_ino for p in lab.programs.iterdir()}
+    assert lab.actions == original_actions and lab.current == lab.old
+
+
+@pytest.mark.parametrize('spent', [False, True])
+def test_verified_identical_directory_reused_only_for_an_unspent_first_attempt(lab, spent):
+    folder = lab.programs / ('grok-1.0.10-' + sha(DATA))
+    folder.mkdir(mode=0o700)
+    path = folder / 'grok-1.0.10-linux-x86_64'
+    path.write_bytes(DATA)
+    path.chmod(0o500)
+    folder.chmod(0o500)
+    identity = (folder.stat().st_ino, path.stat().st_ino)
+    if spent:
+        digest = release.program_bundle.bundle_digest(folder, path.name)
+        with chain._locked(lab.runtime, 'grok') as place:
+            chain._write(place, chain.Record('grok', '1.0.10', digest, (START - release.DAY).isoformat()))
+        with pytest.raises(release.Hold, match='existing chain attempt'):
+            lab.daily()
+        assert lab.current == lab.old and not lab.actions
+    else:
+        assert 'published' in lab.daily()
+        assert lab.current.verified() == path and lab.actions == ['prove', 'publish']
+    assert (folder.stat().st_ino, path.stat().st_ino) == identity
+    assert len(list(lab.programs.iterdir())) == 2
+
+
+def test_observed_mutation_survives_busy_transition_until_recovery(lab):
+    from contextlib import ExitStack
+
+    with ExitStack() as locks:
+        def change_while_busy(response):
+            if len(lab.calls) == 3:
+                assert locks.enter_context(chain._locked(lab.runtime, 'grok-watch')) is not None
+                response.write(b'?')
+                response.seek(0)
+        lab.modify = change_while_busy
+        with pytest.raises(release.Hold, match='SHA-256 changed, alarm queued'):
+            lab.daily()
+        assert not lab.actions and not lab.sent
+    lab.resume()
+    assert lab.roles() == ['security', 'desk'] and not lab.resume()
+    assert lab.current == lab.old
+
+
+def test_prior_notice_cannot_satisfy_a_published_generations_rollback_or_alarm(lab):
+    lab.daily()
+    adapter = lab.adapter()
+    with chain._locked(lab.runtime, 'grok-watch') as place:
+        watch = release.Watch.read(place, '1.0.10')
+        # Model an acknowledged alarm without a publication duty for the very same bytes.
+        adapter._notice(place, watch.candidate, 'published metadata changed')
+    assert lab.roles() == ['security', 'desk']
+    first_key = lab.sent[0][1]
+    lab.advance(3600)
+    lab.modify = lambda response: response.headers.__setitem__(1, ('ETag', '"changed"'))
+    assert 'restored' in lab.resume()[0][1]
+    assert lab.current == lab.old and lab.roles() == ['security', 'desk'] * 2
+    assert lab.sent[2][1] != first_key
+    assert not lab.resume()
+
+
+def test_first_reading_won_during_download_still_gets_a_digest_comparison(lab):
+    def concurrent(response):
+        if response.url == BINARY:
+            with chain._locked(lab.runtime, 'grok-watch') as place:
+                earlier = release.FirstReading(release.TARGET, '1.0.10', sha(DATA), release.headers(response),
+                                               release.describe(lab.old, lab.programs), START.isoformat())
+                earlier.save(place)
+            replacement = b'!' * len(DATA)
+            response.headers = response_headers(replacement)
+            response.write(replacement)
+            response.seek(0)
+    lab.modify = concurrent
+    with pytest.raises(release.Hold, match='SHA-256 changed'):
+        lab.daily()
+    assert lab.roles() == ['security', 'desk'] and not lab.actions
+    assert list(lab.programs.iterdir()) == [lab.old.path]
