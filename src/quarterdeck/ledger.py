@@ -17,6 +17,7 @@ import re
 import sqlite3
 import json
 import secrets
+from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
@@ -46,6 +47,8 @@ PRESENT_INCOMPLETE = "source-present:incomplete:v1"
 GONE_COUNTED = "source gone after counting; completeness unproved"
 GONE_EMPTY = "source gone without ledger rows"
 GONE_CHECKPOINT = "source gone since last successful read"
+OWNERSHIP_UNREAD = "ownership unread"
+RELOAD_SEATS = object()  # Only an explicit runtime lookup may consult a different declaration.
 
 
 @dataclass(frozen=True)
@@ -65,22 +68,37 @@ class SourceCounts:
     def passed(self) -> bool:
         return not (self.newly_gone or self.unreadable or self.unread_spans or self.unknown_spans)
 
-    def detail(self) -> str:
+    def detail(self, note=None) -> str:
         return (f"{self.with_rows} gone with ledger rows · {self.without_rows} gone without ledger rows"
                 f" · {self.unproved} completeness unproved · {self.newly_gone} newly gone"
                 f" · {self.unreadable} unreadable · {self.unread_spans} gone with unread spans"
                 f" · {self.unknown_spans} gone with unknown span coverage"
-                f" · {self.retired} gone with its retired seat")
+                f" · {self.retired} gone with its retired seat" + (f" · {note}" if note else ""))
+
+
+def seat_names(declared):
+    """None means unread, including a malformed or only partially readable mapping."""
+    if not isinstance(declared, Mapping):
+        return None
+    try:
+        names = frozenset(declared)
+        if len(names) == len(declared) and all(isinstance(name, str) and valid_name(name) for name in names):
+            return names
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, ShipError):
+        pass
+    return None
 
 
 class SourceSeats:
     """Ownership and seat availability for one reading. Never infer a seat from a record path."""
 
-    def __init__(self, runtime: Path, declared=None):
+    def __init__(self, runtime: Path, declared=RELOAD_SEATS):
         self.runtime = runtime
         self.folders = {}
         self.query = None
-        self.declared = frozenset(declared) if declared is not None else None
+        self.reload = declared is RELOAD_SEATS
+        self.declared = seat_names(declared)
+        self.note = OWNERSHIP_UNREAD if not self.reload and self.declared is None else None
 
     def _declaration(self):
         from .ship import RUNTIME, load
@@ -90,8 +108,8 @@ class SourceSeats:
         try:
             ship = load(self.runtime.parent)
             if ship.runtime == self.runtime:
-                return frozenset(ship.seats)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, ShipError):
+                return seat_names(ship.seats)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, ShipError):
             pass
         return None
 
@@ -105,13 +123,13 @@ class SourceSeats:
         return False
 
     def unchanged(self, declared):
-        return (self.declared == frozenset(declared)
+        return (self.declared == seat_names(declared)
                 and all(self._absent(seat) == old for seat, old in self.folders.items()))
 
     def retired(self, db, record):
+        if not self.reload and self.declared is None:
+            return False
         if self.query is None:
-            if self.declared is None:
-                self.declared = self._declaration()
             # Older books can lack whole tables or ownership columns. Consult
             # only the named record, including a checkpoint with zero turns.
             parts = []
@@ -125,8 +143,6 @@ class SourceSeats:
                 value = column if column in columns else 'NULL'
                 parts.append(f'SELECT {int(checkpoint)}, {value} FROM {table} WHERE record=:record')
             self.query = ' UNION '.join(parts)
-        if self.declared is None:
-            return False
         owners = set()
         for checkpoint, seat in db.execute(self.query, {'record': record}):
             if checkpoint:
@@ -138,7 +154,8 @@ class SourceSeats:
                         or evidence[2] is not None or not evidence[4]):
                     return False
                 seat = evidence[0]
-            if not isinstance(seat, str) or seat == UNKNOWN or not valid_name(seat) or seat in self.declared:
+            if (not isinstance(seat, str) or seat == UNKNOWN or not valid_name(seat)
+                    or (self.declared is not None and seat in self.declared)):
                 return False
             owners.add(seat)
         if len(owners) != 1:
@@ -146,7 +163,17 @@ class SourceSeats:
         seat = owners.pop()
         if seat not in self.folders:
             self.folders[seat] = self._absent(seat)
-        return self.folders[seat] is True
+        if self.folders[seat] is not True:
+            return False
+        if self.reload:
+            # Only an absent seat folder can require a declaration lookup.
+            # Standalone ledgers outside a ship runtime have no such lookup.
+            from .ship import RUNTIME
+            self.reload = False
+            self.declared = self._declaration()
+            if self.declared is None and self.runtime.name == RUNTIME:
+                self.note = OWNERSHIP_UNREAD
+        return self.declared is not None and seat not in self.declared
 
 
 @dataclass(frozen=True)
@@ -614,7 +641,7 @@ class Ledger:
         """How many turns of this record are already in the Ledger."""
         return self.db.execute("SELECT COUNT(*) FROM turns WHERE record = ?", (str(record),)).fetchone()[0]
 
-    def source_loss(self, declared=None) -> bool:
+    def source_loss(self, declared=RELOAD_SEATS) -> bool:
         """A committed new loss remains actionable unless its owner retired with the folder."""
         seats = SourceSeats(self.path.parent, declared)
         rows = self.db.execute('SELECT record, seat FROM records WHERE evidence=?', (NEW_LOSS,)).fetchall()

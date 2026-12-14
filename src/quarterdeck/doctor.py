@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import copy_state, credential, endpoint, fleet, harness as harnesses, install, post, providers, sandbox, servicectl, shutdown, watch
-from . import key_proof, keyfile
+from . import key_proof, keyfile, ledger
 from .drill import Check, wait_for
 from .headlines import disk_line
 from .harness import claude_sign_in
@@ -41,7 +41,9 @@ def checks(ship: Ship) -> list[Check]:
     """Every check, passed or failed, each with what it found or what would lift it."""
     from .harness import claude_extra_usage as extra_usage
 
-    found = [Check("ship file", True, f"{ship.file.name}: {len(ship.seats)} seats, {len(ship.pools)} pools, {len(ship.sessions)} sessions; "
+    ship, declared = watch.reading_ship(ship)
+    seats = f"{len(declared)} seats" if declared is not None else "seat list unread"
+    found = [Check("ship file", declared is not None, f"{ship.file.name}: {seats}, {len(ship.pools)} pools, {len(ship.sessions)} sessions; "
                    f"carry_bytes={getattr(ship, 'carry_bytes', CARRY_BYTES)} UTF-8 bytes (first message and index-page policy bound)")]
     shell = shell_check()
     if shell is not None:
@@ -89,31 +91,32 @@ def checks(ship: Ship) -> list[Check]:
         found.append(Check("service", alive, "alive" if alive else "down; qd up starts it"))
         if not alive and (reason := shutdown.startup_diagnosis(ship.runtime)):
             found.append(Check("delivery startup", False, reason))
-    found.append(native_record_check(ship.runtime, ship.seats))
+    found.append(native_record_check(ship.runtime, declared))
     low = watch.disks([ship.runtime, ship.workspace, Path(tempfile.gettempdir())])
     found.append(Check("disk", not low, "room on every filesystem the ship writes to" if not low
                        else "nearly full: " + ", ".join(disk_line(row) for row in low)))
     return found
 
 
-def native_record_check(runtime: Path, declared=None) -> Check:
+def native_record_check(runtime: Path, declared=ledger.RELOAD_SEATS) -> Check:
     """A retained turn alone cannot prove that the entire record was counted."""
     from .ledger import Ledger, SourceCounts, SourceSeats
 
     name = "native records"
     path = runtime / "ledger.sqlite"
+    seats = SourceSeats(runtime, declared)
     try:
         path.stat()
         book = Ledger.reading(path)
         if book is None:
             return Check(name, False, "ledger record inventory unreadable")
         with book:
-            counts = book.source_counts(SourceSeats(runtime, declared))
+            counts = book.source_counts(seats)
     except FileNotFoundError:
         counts = SourceCounts()  # no ledger yet
     except (OSError, sqlite3.Error):
         return Check(name, False, "ledger record inventory unreadable")
-    return Check(name, counts.passed, counts.detail())
+    return Check(name, counts.passed, counts.detail(seats.note))
 
 
 def _subscription_identity(pool: Pool):

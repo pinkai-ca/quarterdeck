@@ -427,13 +427,15 @@ def prepare(ship, tmux, framework, store, attempts, kept, door_seats, line_only,
             facts = watch.facts(current, tmux, store=store, attempts=attempts, keep=keep, **options)
             if whole and isinstance(facts, watch.Facts):
                 whole_reading = watch.status_reading(current, tmux, store=store, collected=facts)
-                post_observation = post.store_observation(current.runtime)
+                # A missing seat declaration cannot establish public title coverage.
+                post_observation = (post.store_observation(current.runtime)
+                                    if watch.reading_ship(current)[1] is not None else None)
         collection = keep[0] if keep else None
         if metadata and collection is None:
             return None, kept
     else:
         collection = kept
-        facts = watch.refresh_post(kept, store=store, attempts=attempts, door_seats=door_seats)
+        facts = watch.refresh_post(kept, store=store, attempts=attempts, door_seats=door_seats, current=ship)
         if facts is None:
             return None, kept
     headline = headlines.cache_document(facts) if isinstance(facts, watch.Facts) else None

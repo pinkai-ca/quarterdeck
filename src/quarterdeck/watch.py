@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from time import monotonic
+from types import MappingProxyType
 
 from . import delivery_hold, handoff_refresh, keyfile, trusted_files
 from . import post_retirement, accounting_health, acts, check_outcome, credential, idle, ledger, move_hold, server_recovery, pending as pending_delivery, post, post_dir, program_use, providers, quota, record_owner, recovery, request_queue, servicectl as service
@@ -450,6 +451,33 @@ def service_state(runtime: Path, *, now=None) -> str:
     return f"busy {int(age)}s in {duty}" if age > service.BUSY_SECONDS else "ok"
 
 
+class _UnreadSeats:
+    """Keep independent readings available when no seat rows can be enumerated."""
+
+    seats = MappingProxyType({})
+
+    def __init__(self, ship):
+        self.ship = ship
+
+    def __getattr__(self, name):
+        return getattr(self.ship, name)
+
+
+def reading_ship(ship):
+    """A view for seat iteration and the separate declaration evidence for ownership."""
+    if isinstance(ship, _UnreadSeats):
+        return ship, None
+    try:
+        declared = ship.seats
+        # Only the names establish membership. Other readers may have just
+        # the fields they need, or supply the resolved seats independently.
+        if ledger.seat_names(declared) is not None:
+            return ship, declared
+    except (AttributeError, OSError, KeyError, TypeError, ValueError, RuntimeError, ShipError):
+        pass
+    return _UnreadSeats(ship), None
+
+
 @post.reading_pass()
 @reading_scope.reading_pass()
 @admission_keys.proof_pass()
@@ -457,6 +485,9 @@ def service_state(runtime: Path, *, now=None) -> str:
 @resting_failover.reading_pass()
 def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dict:
     from .harness import claude_extra_usage as extra_usage
+    ship, declared = reading_ship(ship)
+    if declared is None and isinstance(collected, Facts):
+        collected = replace(collected, source_loss=_source_loss(ship.runtime, None))
     store, post_held = _post_listing(ship, post.Store(ship.runtime) if store is None else store)
     requests = request_queue.pending(ship.runtime)
     for row in requests:
@@ -501,8 +532,8 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
                 if keyed:
                     from .ledger_reading import key_spends
                     data['key_pools'] += key_spends(ship, book, datetime.now().astimezone())
-                data['native_records'] = (book.source_counts(ledger.SourceSeats(ship.runtime, ship.seats))
-                                          if inventory is None else inventory.read(book, opened, ship.seats))
+                data['native_records'] = (book.source_counts(ledger.SourceSeats(ship.runtime, declared))
+                                          if inventory is None else inventory.read(book, opened, declared))
     except FileNotFoundError:
         if opened is None and (inventory is None or inventory.identity is None):
             data['native_records'] = ledger.SourceCounts()
@@ -514,6 +545,8 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
             inventory.close()
     if data['native_records'] is None:
         data.setdefault('native_records_note', 'counts unavailable during ledger change')
+    elif declared is None:
+        data['native_records_note'] = ledger.OWNERSHIP_UNREAD
     return data
 
 
@@ -572,7 +605,8 @@ def render_table(data: dict) -> list[str]:
     rows += data.get('check_outcome_errors', [])
     if 'native_records' in data:
         counts = data['native_records']
-        detail = counts.detail() if counts else data.get('native_records_note', 'ledger record inventory unreadable')
+        note = data.get('native_records_note')
+        detail = counts.detail(note) if counts else note or 'ledger record inventory unreadable'
         rows.append('  ship-wide native records · ' + detail)
     if extra := [line for line in dict.fromkeys(alerts) if line not in rows]:
         rows.extend(['  operational alerts:', *(f'    {line}' for line in extra)])
@@ -1182,15 +1216,19 @@ class _SourceInventory:
         if not os.path.samestat(opened, path.stat()):
             return None
         now = monotonic()
-        if self.saved is not None:
+        if declared is not None and self.saved is not None:
             previous, started, counts, seats = self.saved
             if previous == revision and 0 <= now - started < 600 and seats.unchanged(declared):
                 return counts
         self.saved = None
         seats = ledger.SourceSeats(path.parent, declared)
         counts = book.source_counts(seats)
-        if not seats.unchanged(declared) or self.version() != revision or not os.path.samestat(opened, path.stat()):
+        if seats.declared is not None and not seats.unchanged(declared):
             return None
+        if self.version() != revision or not os.path.samestat(opened, path.stat()):
+            return None
+        if seats.declared is None:
+            return counts  # A stable ordinary inventory, with no retirement inference or reuse.
         if not counts.unreadable and None not in seats.folders.values():
             self.saved = revision, now, counts, seats
         return counts
@@ -1575,17 +1613,20 @@ def _post_reading(ship, store, attempts, post_held):
     return store, attempts, post_held, records, attempts.latest(attempts=records)
 
 
-def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False) -> Facts:
+def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False, current=None) -> Facts:
     from . import operational_notices, shutdown
 
     values = dict(reading.slow)
     values.update(fields)
     # A post-only refresh keeps an earlier ship. Load today's declaration
     # only if there is a committed loss to classify.
-    values['source_loss'] = _source_loss(reading.ship.runtime, None if reused else reading.ship.seats)
+    ship, declared = reading_ship(reading.ship)
+    if reused and declared is not None:
+        declared = ledger.RELOAD_SEATS if current is None or reading_ship(current)[1] is not None else None
+    values['source_loss'] = _source_loss(ship.runtime, declared)
     values['operational_notices'] = operational_notices.readings(reading.ship.runtime)
     from . import tended_access
-    values['tended_relations'] = tended_access.relation_alerts(reading.ship)
+    values['tended_relations'] = tended_access.relation_alerts(ship)
     if values['service'] == 'down':
         values['startup_delivery'] = shutdown.startup_diagnosis(reading.ship.runtime)
     for name in _SEAT_LISTS:
@@ -1660,6 +1701,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     The line alone has no use for the allowance and usage rows in a whole reading.
     Its independent alert readers still run, including those without a metadata stamp.
     """
+    ship, _ = reading_ship(ship)
     store, attempts, post_held, records, latest = _post_reading(ship, store, attempts, post_held)
     selected = seats(ship, tmux, False)
     # Seats whose launch record reads: a refused record holds its seat alone, said by that seat's own line.
@@ -1763,13 +1805,13 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
 @post.reading_pass()
 @reading_scope.reading_pass()
 @admission_keys.proof_pass()
-def refresh_post(reading: Collection, *, store=None, attempts=None, door_seats=frozenset()) -> Facts | None:
+def refresh_post(reading: Collection, *, store=None, attempts=None, door_seats=frozenset(), current=None) -> Facts | None:
     """The facts after post traffic alone: the post steps and fields read again, the rest as last collected.
 
     ``door_seats`` are seats whose own pending or drop folder changed: their door step is read again too. None
     when a seat's last reading stopped at a post step, whose later steps never ran: only a full collection can
     say what they give."""
-    ship = reading.ship
+    ship, _ = reading_ship(reading.ship)
     store, attempts, post_held, records, latest = _post_reading(ship, store, attempts, None)
     for seat in reading.selected:
         ran, ctx = reading.steps.get(seat.name, []), reading.contexts.get(seat.name, {})
@@ -1785,7 +1827,7 @@ def refresh_post(reading: Collection, *, store=None, attempts=None, door_seats=f
                     return None  # a post step now stops the seat: the steps after it need a full collection
     lists = _replay(reading)
     return _facts(reading, lists, _post_fields(ship, store, attempts, post_held, records, latest, lists['waiting'],
-                                               reading), reused=True)
+                                               reading), reused=True, current=current)
 
 
 @contextmanager
