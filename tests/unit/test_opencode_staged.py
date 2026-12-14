@@ -253,13 +253,14 @@ def test_mutation_or_withdrawal_alerts_both_with_no_second_discovery(local, when
             mutate()
             return local.read(*args)
         local.ports = replace(local.ports, retained=read)
+    reason = 'withdrawn' if endpoint == TAG else 'changed'
     if when == 'settlement':
         assert local.collect() == 'evidence'
         mutate()
         assert local.readback() == 'held'
     else:
-        assert local.collect() == ('withdrawn' if endpoint == TAG else 'changed')
-    assert {who for who, _ in local.messages} == {'reviewer', 'office'}
+        assert local.collect() == reason
+    assert sorted(local.messages.values()) == [('office', reason), ('reviewer', reason)]
     assert sum(url == LATEST for url, _ in local.urls) == 1
 
 
