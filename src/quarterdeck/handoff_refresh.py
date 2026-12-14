@@ -10,11 +10,13 @@ background tools and watch. It never retries, and it asks the seat for nothing.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timedelta
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from . import post, post_dir
@@ -42,7 +44,8 @@ def given(reason, count=None) -> str:
         return f'reason given: {compactions(count)}'
     return REASONS[reason]
 POST_LIMIT = 30.0  # one deadline from the act's start, its checks' time included, for every post wait before the stop
-ASKER_SECONDS = WAIT_SECONDS + POST_LIMIT  # how long qd refresh waits for its answer; past it the result is unknown
+FINAL_RESERVE = 5.0  # one floor for the final counted transition admission alone (post.final_reserve)
+ASKER_SECONDS = WAIT_SECONDS + POST_LIMIT + FINAL_RESERVE  # how long qd refresh waits for its answer; past it, unknown
 COUNTED_UNSETTLED = 'its counted handoff has an unsettled fresh start'
 LOSSES = ('input still waiting in its window (keyboard, phone or a published page), a draft in its box, its own '
           'unfinished background work and its inbox watch, and the thread of the old conversation')
@@ -497,9 +500,10 @@ def threshold_reserves(seat, request, handoff, data):
             and data['handoff_digest'] == compaction.digest(handoff.to_json()) and handoff.id not in data['used'])
 
 
-def explicit_handoff(seat, store=None, *, expected=None, own=None):
-    """Select from the live requests, then require this exact handoff's durable posting proof."""
-    candidate, why = _explicit_handoff(seat, store, expected=expected, own=own)
+def explicit_handoff(seat, store=None, *, expected=None, own=None, uses=None):
+    """Select from the live requests, then require this exact handoff's durable posting proof. ``uses`` is the
+    calling check's own fresh reading of every use record, read once for that one check."""
+    candidate, why = _explicit_handoff(seat, store, expected=expected, own=own, uses=uses)
     if candidate is None and expected is None and getattr(getattr(seat, 'spec', None), 'fresh_after_compactions', None):
         ordinary_fresh_notice(seat)  # refuse before choosing ordinary recovery; check again under admission
     return candidate, why
@@ -539,7 +543,7 @@ def ordinary_fresh_notice(seat) -> str | None:
     return f'{seat.name}: no reply posted to its compaction request {request.short}. Readiness cleared.'
 
 
-def _explicit_handoff(seat, store, *, expected, own):
+def _explicit_handoff(seat, store, *, expected, own, uses=None):
     from . import compaction, delivery_hold
 
     try:
@@ -579,7 +583,7 @@ def _explicit_handoff(seat, store, *, expected, own):
             if held['state'] == 'done':
                 return None, 'its counted handoff has already been used'
         if any(use.get('seat') == seat.name and (use.get('order'), use.get('handoff')) != (own, handoff.id)
-               and _open_use(use, seat) for use in records(runtime)):
+               and _open_use(use, seat) for use in (records(runtime) if uses is None else uses)):
             return None, COUNTED_UNSETTLED
         evidence = delivery_hold.publication(held, handoff.id)
         if evidence is None:
@@ -716,8 +720,9 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     from .door import Door
     explicit = getattr(acting, 'handoff', None)
     selected = None
+    inventory = records(service.runtime)  # one fresh reading of every use for this one check, shared below
     if explicit is not None:
-        selected, why = explicit_handoff(seat, store, expected=explicit, own=own)
+        selected, why = explicit_handoff(seat, store, expected=explicit, own=own, uses=inventory)
         if why is not None:
             return None, why
         if selected[0].id != order_id:
@@ -725,7 +730,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     threshold = selected is not None and selected[2]['owner'] == 'compaction'
     if not threshold and not seat.spec.refresh:
         return None, 'its declaration does not set refresh = true'
-    uses = [use for use in records(service.runtime) if use.get('order') != own
+    uses = [use for use in inventory if use.get('order') != own
             and not (use.get('phase') == 'refused' and use.get('unspent') is True)]
     if any(use['phase'] == 'unknown' for use in uses):
         return None, 'a fresh start record cannot be read'
@@ -1182,9 +1187,66 @@ def _disarm_unless_held(seat) -> str | None:
 def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None, acting=None, explicit_start=None) -> str:
     """The act under its claim (_claimed_act), its shared limit named by its path: 'direct' for the explicit counted
     fresh start (Seat._fresh_with_counted_handoff), 'queued' for the service's refresh request."""
-    with post.limit_label('direct' if explicit_start is not None else 'queued'):
-        return _claimed_act(service, seat, store, desk, name, order_id, reason, count=count, acting=acting,
-                            explicit_start=explicit_start)
+    label = 'direct' if explicit_start is not None else 'queued'
+    steps = _Steps()
+    token = _STEPS.set(steps)
+    outcome = 'error'
+    try:
+        with post.limit_label(label):
+            answer = _claimed_act(service, seat, store, desk, name, order_id, reason, count=count, acting=acting,
+                                  explicit_start=explicit_start)
+        outcome = next((kind for kind in ('refused', 'failed', 'unknown') if answer.startswith(kind + ':')), 'started')
+        return answer
+    except BaseException as error:
+        from .seat import TransitionBusy
+        outcome = 'busy' if isinstance(error, TransitionBusy) else 'error'
+        raise
+    finally:
+        _STEPS.reset(token)
+        steps.log(service, label, outcome)  # best effort: never changes the answer or the exception
+
+
+class _Steps:
+    """The counted act's own stages, timed on the monotonic clock: fixed labels and seconds only, best effort."""
+    STAGES = ('first_check', 'notice', 'recheck', 'start')
+
+    def __init__(self):
+        self.started, self.seconds = {}, {}
+
+    def begin(self, stage):
+        self.started.setdefault(stage, time.monotonic())
+
+    def end(self, stage):
+        """Once, for a stage that began: its time ends here, before any refusal handling or follow-up notice."""
+        if stage in self.started and stage not in self.seconds:
+            self.seconds[stage] = round(time.monotonic() - self.started[stage], 3)
+
+    def log(self, service, label, outcome):
+        """One line, best effort: the runtime's lookup, the import and the write are all inside the guard, and a
+        service with no runtime writes nothing."""
+        try:
+            runtime = getattr(service, 'runtime', None)
+            if runtime is None:
+                return
+            from .servicectl import append_log
+            append_log(runtime, 'counted-fresh-steps', path=label, outcome=outcome,
+                       **{f'{stage}_s': self.seconds.get(stage, 'unknown' if stage in self.started else 'unreached')
+                          for stage in self.STAGES})
+        except Exception:
+            pass  # a log that cannot be written changes nothing
+
+
+_STEPS = ContextVar('counted_fresh_steps', default=None)
+
+
+def _begin(stage):
+    if (steps := _STEPS.get()) is not None:
+        steps.begin(stage)
+
+
+def _end(stage):
+    if (steps := _STEPS.get()) is not None:
+        steps.end(stage)
 
 
 def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=None, acting=None,
@@ -1200,13 +1262,16 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     from . import compaction, relaunch_intent
     from .seat import TransitionBusy, process_alive
     evidence = []
+    _begin('first_check')
     try:
         options = {'acting': acting} if acting is not None else {}
         handoff, why = check(service, seat, order_id, store, evidence=evidence, **options)
     except Exception as error:
         handoff, why = None, f'a check could not be made ({error})'
+    _end('first_check')
     if why is not None:
         return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+    _begin('notice')  # the use record and the notice before the stop
     try:
         launch = compaction.key_for(seat.launched())
         start = post.now()  # the start every notice of this refresh reports
@@ -1222,6 +1287,7 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
             use['remote_input'] = remote_input
         _save(service.runtime, use)  # one use, saved before the notice and the stop
     except Exception as error:
+        _end('notice')
         return (f'refused: {name}: not started fresh on request {order_id}: the record of this fresh start could not '
                 f'be saved ({error}); nothing was ended')
     # Keep the use before the notice so a cut-short start cannot be replayed. Only a proved pre-stop refusal of
@@ -1267,14 +1333,18 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         if not own and desk is not None:
             store.new('report', post.SHIP, desk, use['notices'][0])
     except Exception as error:
+        _end('notice')
         unsaved = settled('the notice could not be posted')
         return (f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended; '
                 f'{used_up}' + (f'. {unsaved}' if unsaved else ''))
+    _end('notice')
+    _begin('recheck')
     rechecked = []
     try:
         _, why = check(service, seat, order_id, store, own=order_id, evidence=rechecked, **options)
     except Exception as error:
         why = f'a check could not be made ({error})'
+    _end('recheck')
     if why is not None:
         return not_started(why)
     if rechecked != evidence:
@@ -1282,15 +1352,22 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     seat.bound_handoff = handoff.id
     if own:  # the fresh desk finds both lines in its opening; the second is true wherever that opening is read
         seat.staged_notices = (use['notices'][0], started_unconfirmed(name, start, remote_input=remote_input))
+    _begin('start')
     try:
         if explicit_start is not None:
-            proof = explicit_start()  # the ordinary fresh path owns its intent, final check, retirement and start
+            # The transition boundary: its own admission alone may take the one floor (post.final_reserve).
+            with post.final_reserve(seat.ship.runtime, name, FINAL_RESERVE):
+                proof = explicit_start()  # the ordinary fresh path owns its intent, final check, retirement and start
         else:
             if held := _disarm_unless_held(seat):  # every check has passed: a prepared compaction no longer starts it
+                _end('start')
                 return not_started(f'it is held: {held}')
             with relaunch_intent.section(service, seat, 'refresh', resume=False):
-                proof = seat._fresh()
+                with post.final_reserve(seat.ship.runtime, name, FINAL_RESERVE):
+                    proof = seat._fresh()
+        _end('start')
     except TransitionBusy as error:  # its post was busy for the whole wait before anything was ended
+        _end('start')
         if explicit_start is not None:
             settled('its post was busy for the whole wait')
             raise
@@ -1298,6 +1375,7 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         detail = '' if str(error) == BUSY_WORDS.format(seat=name) else f' ({error})'  # never the busy words twice
         return not_started(f'its post was busy for the whole wait{detail}', earlier=True)
     except Exception as error:
+        _end('start')
         try:  # the old launch still running proves that nothing was ended
             old = seat.launched()
             intact = (old is not None and compaction.key_for(old) == launch and seat.is_up

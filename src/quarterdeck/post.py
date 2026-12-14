@@ -250,6 +250,24 @@ _PASS: ContextVar[dict | None] = ContextVar('service_pass_admission', default=No
 _FILED = ContextVar('service_filed_recipients', default=None)
 _APPEND = ContextVar('service_delivery_append', default=None)
 _LIMIT: ContextVar[dict | None] = ContextVar('shared_admission_limit', default=None)
+_FINAL: ContextVar[dict | None] = ContextVar('final_transition_reserve', default=None)
+_OWNING: ContextVar[tuple | None] = ContextVar('owning_admission_wait', default=None)
+
+
+@contextmanager
+def final_reserve(runtime: Path, seat: str, seconds: float):
+    """Arm one floor of SECONDS for SEAT's next own_admission under the current shared limit: the counted act's final
+    transition admission, at its boundary. It is capped by that admission's base wait (an explicit wait, a service
+    pass share or ship_locks.WAIT), used once, and never given to another seat, another owner, a nested or later
+    shared limit, a plain admission (the notice's among them) or anything after this scope ends. Every other wait is
+    as before, so an act's admission waits before its stop are at most its shared limit plus this one floor."""
+    limit = _LIMIT.get()
+    token = _FINAL.set(None if limit is None else dict(runtime=Path(runtime), seat=seat, seconds=seconds, limit=limit,
+                                                      used=False))
+    try:
+        yield
+    finally:
+        _FINAL.reset(token)
 # Who holds a seat's post admission, by a fixed kind its code path names (holder), for the one line a long hold writes
 # once the lock is released: the innermost named path at the moment the lock is taken; 'other' where none is named.
 HOLDER_KINDS = ('delivery', 'inbox render', 'model mismatch', 'compaction', 'qd post', 'fresh start', 'other')
@@ -373,9 +391,15 @@ def _bounded(seat: str, wait: float | None) -> tuple[float, dict | None]:
         seconds, spent = (ship_locks.WAIT if wait is None else wait), None
     else:
         seconds = max(0.0, PASS_WAIT - spent.get(seat, 0.0))
+    base = seconds
     limit = _LIMIT.get()
     if limit is not None and not limit['lifted']:
         seconds = min(seconds, max(0.0, limit['deadline'] - time.monotonic()))
+        final, owning = _FINAL.get(), _OWNING.get()
+        if (final is not None and not final['used'] and final['limit'] is limit and final['seat'] == seat
+                and owning == (final['runtime'], seat)):
+            final['used'] = True  # the transition's own admission, once: its floor, capped by its base wait
+            seconds = max(seconds, min(base, final['seconds']))
     return seconds, spent
 
 
@@ -430,16 +454,23 @@ def admission_owner(runtime: Path, seat: str) -> AdmissionOwner | None:
 @contextmanager
 def own_admission(runtime: Path, seat: str, *, wait: float | None = None):
     """Take this seat's post admission for a whole transition, as its owner (AdmissionOwner)."""
-    with _held(runtime, seat, wait) as descriptor:
-        if (limit := _LIMIT.get()) is not None:
-            limit['lifted'] = True  # the act owns its post for its transition: its own waits stand from here
-        owner = AdmissionOwner(runtime, seat, descriptor)
-        token = _ADMISSION_OWNERS.set(_ADMISSION_OWNERS.get() + (owner,))
-        try:
-            yield owner
-        finally:
-            owner.active = False
-            _ADMISSION_OWNERS.reset(token)
+    owning = _OWNING.set((Path(runtime), seat))  # only this acquisition may take an armed final_reserve
+    try:
+        with _held(runtime, seat, wait) as descriptor:
+            _OWNING.reset(owning)
+            owning = None
+            if (limit := _LIMIT.get()) is not None:
+                limit['lifted'] = True  # the act owns its post for its transition: its own waits stand from here
+            owner = AdmissionOwner(runtime, seat, descriptor)
+            token = _ADMISSION_OWNERS.set(_ADMISSION_OWNERS.get() + (owner,))
+            try:
+                yield owner
+            finally:
+                owner.active = False
+                _ADMISSION_OWNERS.reset(token)
+    finally:
+        if owning is not None:
+            _OWNING.reset(owning)
 
 
 @contextmanager

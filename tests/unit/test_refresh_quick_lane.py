@@ -199,13 +199,14 @@ def test_a_refresh_no_pause_saw_is_never_refused_as_passed_over(world):
     assert outcome(refresh) == TAKEN
 
 
-@pytest.mark.parametrize('kind, seconds', [('refresh', 120.0), ('stop', servicectl.ANSWER_SECONDS)])
+@pytest.mark.parametrize('kind, seconds', [('refresh', 125.0), ('stop', servicectl.ANSWER_SECONDS)])
 def test_the_asker_of_a_refresh_waits_for_its_window_and_its_act(drydock, monkeypatch, kind, seconds):
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(servicectl, 'time', SimpleNamespace(monotonic=lambda: clock.now,
                                                             sleep=lambda dt: setattr(clock, 'now', clock.now + dt)))
     monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
-    assert handoff_refresh.ASKER_SECONDS == handoff_refresh.WAIT_SECONDS + handoff_refresh.POST_LIMIT == 120.0
+    assert handoff_refresh.ASKER_SECONDS == (handoff_refresh.WAIT_SECONDS + handoff_refresh.POST_LIMIT
+                                             + handoff_refresh.FINAL_RESERVE) == 125.0  # the 90 s window, unchanged
     servicectl.request(ship.load(drydock).runtime, kind, seat=SEAT, order='ord-synthetic', why='compactions')
     assert seconds <= clock.now <= seconds + 0.2
 
