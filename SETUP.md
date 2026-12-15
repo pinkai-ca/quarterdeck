@@ -17,7 +17,7 @@ mkdir -p ~/.local/bin  # your folder for commands, made if it is missing
 ln -sf "$PWD/.venv/bin/qd" ~/.local/bin/qd  # qd is linked into it, replacing any qd already there, so that it runs from any folder
 ```
 
-Run everything after this from inside the checkout, where `qd` is `.venv/bin/qd`. The last line makes `qd` a command in every folder for your person; if `~/.local/bin` is not on their PATH, tell them.
+Run everything after this from inside the checkout, where `qd` is `.venv/bin/qd`. If `~/.local/bin` is already on your person's PATH, leave it alone. Otherwise, offer to add it. Find the exact startup file their shell reads in new terminals. Show them the file's path and the exact line for their shell. Edit that file only on a yes and only if it does not already add the directory. The terminal already open keeps its PATH. If the shell or file is unclear, leave files alone. Give your person a line for the current terminal only if you know its shell. Otherwise, use `.venv/bin/qd` from the checkout.
 
 ## 2. Look at the machine
 
@@ -39,7 +39,7 @@ Ask in this order, a question or two at a time. Offer a suggestion with each, so
 
 ## 4. Show them the ship
 
-Write their answers into a file outside the checkout, and let setup show the ship it would write. A file with no `accept` in it writes nothing.
+For a new office and crew, write their answers into a file outside the checkout. If the example file already exists, use another path throughout unless your person approves replacing it. Leave out `accept`, `check`, `start` and `proposal_code` for the preview.
 
 ```sh
 .venv/bin/qd setup --answers ~/ship-answers.json
@@ -72,7 +72,7 @@ For the ship below, this is the whole file:
 - `qd setup --help` lists every answer. An answer's name in the file is its flag's name, with `_` for `-`.
 - Run setup from your person's own shell, never from the shell of a ship's agent.
 
-The preview lists the six programs the guides cover, each marked found or not found on PATH, then shows the proposed ship. Setup checks that the chosen programs are ready only after you accept.
+The preview lists the six programs the guides cover, each marked found or not found on PATH, then shows the proposed ship. Finding a program does not tell you whether it is ready.
 
 ```
 Operator name:  Operator
@@ -94,28 +94,31 @@ Runs on
   Claude Code   a subscription you are signed in to (~/.claude)
 ```
 
-It ends `qd: missing answer accept; pass --accept ANSWER or --answers FILE`, and has written nothing. Show your person the ship, change the file as they say, and run it again, until they say yes.
+Below the proposal, look for `Proposal code:` followed by `v1:` and 64 lowercase hexadecimal digits. The preview ends with `qd: missing answer accept; pass --accept ANSWER or --answers FILE`. Nothing was saved. Fill in any choices that depended on discovery and preview again. If the proposal or its code is missing or incomplete, stop and report what setup said.
+
+Copy the **whole proposal into your own reply**, including any notes, every row of the table, every `Runs on` line and the exact proposal code. Ask only “May I save this ship?” and wait. If an answer or the code changes, show the whole new preview and code and ask again.
 
 ## 5. Write it, check it, bring it up
 
-Ask your person separately whether to write the configuration, run live checks and start agents. Taking defaults still requires all three answers.
+**Save.** Only after a yes, use the same answers file and replace `<approved code>` with the complete code you showed, including its version. The code detects changes. It cannot tell you who approved the proposal.
 
-- `accept`: write the ship.
-- `check`: run `qd check` on each harness, which spends a few of their turns.
-- `start`: start the desk and bring the crew up, which gives each agent one first turn.
+```sh
+.venv/bin/qd setup --answers ~/ship-answers.json --proposal-code '<approved code>' --accept yes --check no --start no
+```
 
-Add all three to the file, each as `"yes"` or `"no"`, and run the command once more. Setup then:
+If setup says `setup proposal changed; nothing was saved`, tell your person nothing was saved. Show the whole new proposal and code in your reply. Wait for a new yes before using that code.
 
-- makes their office first: `office/` in the checkout, with a git repository of its own, and starts the desk there, where they said yes to `start`;
-- writes the ship under `ships/`, commits it, and marks it as your person's default ship;
-- reads whether each harness is ready. A missing sign-in is shown with that harness's own sign-in command: tell your person, and never run it for them;
-- runs the checks and brings the crew up, where they said yes. Where they said no, setup prints the command that continues from there.
+A successful save creates and commits the office in `office/` and the crew in `ships/`, each in its own Git repository, and marks the crew as the default ship. It skips readiness checks, live checks and startup. If setup prints a `To continue` command, do not run it. It can combine two decisions that need separate answers.
 
-A refusal names its reason and what would lift it: report it to your person as setup words it, and mend only what is yours to mend.
+**Check.** After a successful save, ask whether to run live checks. Explain that they can spend a few turns. Only on a yes, run `.venv/bin/qd --ship ./office check <harness>` for the desk and `.venv/bin/qd --ship <crew folder> check <harness>` for each harness in the saved crew. Use the folder setup reported, such as `ships/Endeavour`, and the program name, such as `codex`. Report the results before asking about startup.
+
+**Start.** After successful checks or an explicit no to checks, ask whether to start the office and crew. Opening briefs can spend each agent's first turn. Only on a yes, run `.venv/bin/qd init` from the checkout for the saved office, then `.venv/bin/qd --ship <crew folder> up` for the crew. One yes covers only the question you asked. Without an answer, wait.
+
+If a write, readiness check, live check or start fails, stop. Report the refusal and its remedy as the program words them, including what was already saved or started. Even a failed write can leave files behind. Mend only what is yours to mend. If a sign-in is missing, show your person the harness's sign-in command. Never run it for them.
 
 ## 6. Hand over
 
-Setup's office lines name the command that opens their desk, `Desk access: qd --ship <office folder> attach office`, and end with `Office ready; tell the desk what you want to work on.` From the folder they cloned, `.venv/bin/qd --ship office attach` opens the same desk. `qd attach` alone opens the crew's ship, their default ship, and not the office.
+When the office starts, `qd setup` or `qd init` names the command that opens their desk, `Desk access: qd --ship <office folder> attach office`, and ends the office output with `Office ready; tell the desk what you want to work on.` From the folder they cloned, `.venv/bin/qd --ship ./office attach` opens the same desk. `qd attach` alone opens the crew's ship, their default ship, and not the office.
 
 A desk on Claude Code, Codex, Grok Build, OpenCode or pi is woken by the ship with the desk's first waiting message. A desk on another harness hears the crew only after the desk has taken a turn: your person starts by typing to it.
 
