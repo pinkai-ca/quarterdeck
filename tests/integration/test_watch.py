@@ -58,7 +58,8 @@ def test_activity_and_door_from_record_and_screen(ship: shipmod.Ship, tmux: Tmux
     (ship.runtime / "trusted" / "captain" / "launch.json").write_text(
         '{"pane": "%s", "pid": %d, "at": "2026-11-07T00:00:00+00:00", "pool": "fake", "resume": null, "argv": [], "version": "fake"}'
         % (pane.id, pane.pid))
-    wait_for(lambda: tmux.pane(pane.id) and tmux.pane(pane.id).dead)
+    # The terminal's close can mark the pane dead before tmux has reaped its exit status: wait for both, one read each.
+    wait_for(lambda: (p := tmux.pane(pane.id)) is not None and p.dead and p.exit_status is not None)
     assert str(watch.activity(captain)) == "off, exited 7"
 
 
