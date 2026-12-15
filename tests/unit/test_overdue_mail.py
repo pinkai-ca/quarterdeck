@@ -225,7 +225,29 @@ def test_status_names_a_standing_alarm_and_an_unreadable_journal(yard):
     assert om.status(seat, store, attempts, now=at(62)) == 'desk: overdue mail alarm journal unreadable; reports held'
 
 
+def test_a_delivery_only_view_is_left_alone_and_a_full_seat_still_logs_by_kind(yard, monkeypatch):
+    logged, stepped = [], []
+    monkeypatch.setattr(yard.svc, 'log', lambda event, **data: logged.append((event, data)))
+    monkeypatch.setattr(om, 'step', lambda svc, seat: stepped.append(seat.name))
+    view = SimpleNamespace(name='desk', session=SimpleNamespace(human=True))  # no trusted launch evidence
+    service.Service.overdue_mail(yard.svc, view)
+    assert stepped == [] and logged == []  # as seat_exit.observe leaves such a view: no step, no error
+    full = yard.seat('desk')
+    assert hasattr(full, 'trusted')
+    service.Service.overdue_mail(yard.svc, full)
+    assert stepped == ['desk']
+
+
+def test_both_paths_reach_the_step_only_through_the_guarded_hook():
+    import inspect
+    source = inspect.getsource(service.Service.deliveries)
+    held = source.index('if launch_held:')
+    assert source.count('Service.overdue_mail(self, seat)') == 2 and 'overdue_mail.step(' not in source
+    assert held < source.index('Service.overdue_mail(self, seat)', held)  # the held launch's, and the ordinary pass's
+
+
 def test_the_service_hook_logs_by_kind_and_keeps_going(yard, monkeypatch):
+    assert hasattr(yard.seat('desk'), 'trusted')  # a full seat: its genuine errors are logged
     logged = []
     monkeypatch.setattr(yard.svc, 'log', lambda event, **data: logged.append((event, data)))
     monkeypatch.setattr(om, 'step', lambda svc, seat: (_ for _ in ()).throw(ValueError('private words')))

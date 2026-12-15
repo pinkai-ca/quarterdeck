@@ -1643,6 +1643,8 @@ class Service:
     def overdue_mail(self, seat: Seat) -> None:
         """A message an hour old for a person's seat, told to the systems seats and the desk. One seat's failure is
         logged by its kind and never stops the pass; its journal and the status line keep what stands."""
+        if not hasattr(seat, 'trusted'):
+            return  # a delivery-only view supplies no trusted launch evidence
         from . import alarms, overdue_mail
         try:
             overdue_mail.step(self, seat)
