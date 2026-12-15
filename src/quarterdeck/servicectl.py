@@ -617,7 +617,13 @@ def recorded_owner(runtime: Path, left: dict[int, str]) -> tuple[int, str] | Non
     return (pid, start) if start is not None and left[pid] == start else None
 
 
-def stop(runtime: Path, *, down_text: bool = False) -> str:
+class _StopProof(str):
+    """The original stop proof, with an optional summary for the down command alone."""
+
+    down_text: str
+
+
+def stop(runtime: Path) -> str:
     """Signal the lock's owner; confirm its exit, ending its tree if it outlives the grace."""
     from . import shutdown
 
@@ -625,16 +631,21 @@ def stop(runtime: Path, *, down_text: bool = False) -> str:
     told: set[int] = set()  # the tmux servers the line already names
     observations = []
     try:
-        line = _stop(runtime, previous, told, observations, down_text=down_text)
+        line, summary = _stop(runtime, previous, told, observations)
     finally:
         if observations:
             shutdown.log_released_owner(runtime, observations[0])
     words = stop_barrier.spared_words({pid: start for pid, start in (previous or {}).items() if pid not in told})
-    return line + (f" · {words}" if words else "")
+    proof = line + (f" · {words}" if words else "")
+    if summary is None:
+        return proof
+    result = _StopProof(proof)
+    result.down_text = f'{summary}\n  {proof}'
+    return result
 
 
-def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int], observations: list[dict],
-          *, down_text: bool = False) -> str:
+def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
+          observations: list[dict]) -> tuple[str, str | None]:
     from . import service_processes, shutdown, write_bound
 
     def end_tree(known):
@@ -690,17 +701,17 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int], observ
             stop_barrier.require_clear(runtime)
             told.update(bound.servers)
             return (f"service killed · earlier stop's tree confirmed ended: {stop_barrier.names(previous)}"
-                    f" · {bound.proof}" + (f" · {bound.spared()}" if bound.servers else ""))
+                    f" · {bound.proof}" + (f" · {bound.spared()}" if bound.servers else "")), None
         else:
             stop_barrier.require_clear(runtime)
     if not alive(runtime):
         remove_heartbeat(runtime)
-        return "service was not running"
+        return "service was not running", None
     pid = holder(runtime)  # the lock's holder, never a beat: a dead service's beat names a pid that is not the service
     if pid is None:
         if not alive(runtime):  # it ended between the two readings
             remove_heartbeat(runtime)
-            return "service was not running"
+            return "service was not running", None
         raise ShipError(f"a service holds {lock_path(runtime)} but its holder cannot be read"
                         f" (lock table: {_lock_rows(lock_path(runtime))}); fuser {lock_path(runtime)} names it")
     start = shutdown.process_start(pid)
@@ -812,11 +823,11 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int], observ
                     + (f" · relaunch of {', '.join(released)} left unfinished for the next service" if released else "")
                     + (f" · {detail}" if detail else ""))
             # Only a confirmed service exit can carry the summary. Keep the full proof below it.
-            if down_text and getattr(process_scope, 'used_fallback', False):
+            summary = None
+            if getattr(process_scope, 'used_fallback', False):
                 summary = ('service stopped; no private service scope found' if process_scope.no_private
                            else 'could not read the service scope')
-                return f'{summary}\n  {proof}'
-            return proof
+            return proof, summary
     raise ShipError(f"service {pid} still holds {lock_path(runtime)} after SIGKILL")
 
 

@@ -177,6 +177,7 @@ def test_down_only_explains_the_confirmed_fallback(tmp_path, monkeypatch, path, 
     detail = (f'session 123 (service cgroup unavailable: {error})' if error else f'cgroup {UNIT}')
     raw = f'service stopped · pid 123 · processes re-read: {detail} · generated detail'
     assert servicectl.stop(tmp_path) == raw
-    assert cli.cmd_down(SimpleNamespace(seat=None, json=True)) == ['seats down', raw]
+    machine = cli.cmd_down(SimpleNamespace(seat=None, json=True))
+    assert json.dumps(output.value(machine)) == json.dumps(['seats down', raw])
     text = cli.cmd_down(SimpleNamespace(seat=None, json=False))
     assert text == ['seats down', f'{summary}\n  {raw}' if summary else raw]

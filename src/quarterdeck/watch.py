@@ -572,6 +572,7 @@ def _door_text(door: Reading) -> str:
 
 
 def render_table(data: dict) -> list[str]:
+    from .compaction import display_status
     from .harness import claude_extra_usage as extra_usage
     state = data["service"]
     head = f"service {state}" + ("; qd up restarts it" if state == "down" else "")
@@ -603,7 +604,7 @@ def render_table(data: dict) -> list[str]:
         if (scratch := getattr(r, 'scratch', None)) and (issue := scratch.issue_text()):
             rows.append(f"  {issue}")
         if r.compaction:
-            rows.append(f"  {getattr(r.compaction, 'display', r.compaction)}")
+            rows.append(f"  {display_status(r.compaction)}")
         if r.wake:
             rows.append(f"  {r.wake}")
     rows += data.get('resting_provisional', [])
@@ -724,6 +725,7 @@ def unread_delivery(seat, launched) -> dict | None:
 
 
 def render_full(data: dict) -> list[str]:
+    from .compaction import display_status
     r = data["seat"]
     today = f"{r.today} tokens today" + (" (+: some turns were not measured)" if r.today.unmeasured else "")
     lines = [f"{r.name}: {r.activity} · door {_door_text(r.door)} · order {r.order_text} · {today}",
@@ -735,7 +737,7 @@ def render_full(data: dict) -> list[str]:
     if scratch := getattr(r, 'scratch', None):
         lines.append(f"  {scratch.text()}")
     if r.compaction:
-        lines.append(f"  {getattr(r.compaction, 'display', r.compaction)}")
+        lines.append(f"  {display_status(r.compaction)}")
     lines += ['  ' + request_queue.describe(row) for row in data.get('requests', ())]
     if r.wake:
         lines.append(f"  {r.wake}")

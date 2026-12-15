@@ -1297,6 +1297,11 @@ def tick(seat, *, store=None):
             save(runtime, seat.name, data)
 
 
+# Only the stable live fresh branch below can produce this pending reason.
+_FRESH_PENDING = 'new conversation not yet joined'
+_REACTIVE_HOLD = 'compaction count unknown: reactive-compact held'
+
+
 def fresh_record_status(seat, data):
     """A fresh launch cannot use its predecessor's cached count; no journal is changed."""
     try:
@@ -1311,7 +1316,7 @@ def fresh_record_status(seat, data):
             return 'launch changed during compaction read', False
         if joined.record is None:
             if joined.reason == 'no record yet':
-                return 'new conversation not yet joined', True
+                return _FRESH_PENDING, True
             return joined.reason or 'current record join unknown', False
         prior = (data or {}).get('source') or {}
         if str(joined.record) in launched.records_before or str(joined.record) == prior.get('record'):
@@ -1362,16 +1367,13 @@ def _summary_reason(reason: str) -> str:
     return reason
 
 
-class _RecordStatus(str):
-    """Keep the raw count reading for JSON and attach its text at the evidence point."""
-
-    display: str
-
-
-def _record_status(reason, *, pending=False):
-    raw = _RecordStatus(f"compaction count {'pending' if pending else 'unknown'}: {reason}")
-    raw.display = ('Waiting for the first message to count compactions' if pending
-                   else f'Cannot count compactions from this record yet · {reason}')
+def display_status(raw: str) -> str:
+    """Render only the count states that travel unchanged through status JSON."""
+    if raw == f'compaction count pending: {_FRESH_PENDING}':
+        return 'Waiting for the first message to count compactions'
+    prefix = 'compaction count unknown: '
+    if raw.startswith(prefix) and raw != _REACTIVE_HOLD:
+        return 'Cannot count compactions from this record yet · ' + raw[len(prefix):]
     return raw
 
 
@@ -1383,7 +1385,7 @@ def status(seat, *, alerts_only=False, summary=False):
         if admission_keys.trial_context(seat.ship):
             from .harness.claude_trial_proof import visible_hold
             if visible_hold(seat, seat.launched()):
-                return 'compaction count unknown: reactive-compact held'
+                return _REACTIVE_HOLD
         data = load(seat.ship.runtime, seat.name)
     except ShipError as error:
         return str(error)
@@ -1401,12 +1403,10 @@ def status(seat, *, alerts_only=False, summary=False):
         reason, pending = fresh
         if pending and alerts_only and not claimed:
             return None
+        label = f"compaction count {'pending' if pending else 'unknown'}: {reason}"
         if not pending and _asks(seat):
-            reason += _asks.suffix
-        label = _record_status(reason, pending=pending)
-        if claimed:
-            return f'fresh transition claimed; {label}'
-        return str(label) if alerts_only else label
+            label += _asks.suffix
+        return f'fresh transition claimed; {label}' if claimed else label
     if data is None or data.get('error') or data.get('reading_unknown') or data.get('count') is None:
         reason = data['reason'] if data else 'awaiting current record'
         if summary:
@@ -1414,8 +1414,7 @@ def status(seat, *, alerts_only=False, summary=False):
         if claimed:
             label = 'fresh transition claimed; compaction count unknown'
             return label if alerts_only else f'{label}: {reason}'
-        label = _record_status(f'{reason}' + (_asks.suffix if _asks(seat) else ''))
-        return str(label) if alerts_only else label
+        return f'compaction count unknown: {reason}' + (_asks.suffix if _asks(seat) else '')
     count = data['count']
     if claimed:
         detail = 'fresh transition claimed; waiting for proved successor'

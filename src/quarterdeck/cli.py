@@ -765,7 +765,9 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
         return [proof, *_carried(args, ship, root, [args.seat])]
     tmux = Tmux.for_ship(ship)
     relaunch_intent.clear_all(ship, f'qd down by {caller_of(ship)}')
-    proofs = seatmod.bring_down(ship, tmux) + [service.stop(ship.runtime, down_text=not getattr(args, 'json', False))]
+    proofs = seatmod.bring_down(ship, tmux) + [service.stop(ship.runtime)]
+    if not getattr(args, 'json', False):
+        proofs[-1] = getattr(proofs[-1], 'down_text', proofs[-1])
     if tmux.legacy:
         proofs.append(f"tmux: brought down on tmux's default server {tmux.socket}, which is left running; "
                       f"qd up now starts this ship on its own server {shipsocket(ship)}")

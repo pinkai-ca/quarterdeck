@@ -83,7 +83,7 @@ def test_the_table_and_the_line(ship: shipmod.Ship, tmux: Tmux, capsys, monkeypa
     assert len(seated) == 3 and sorted(table) == ["captain", "desk", "worker-1"]
     assert "waiting for its first record" in table["captain"] and "open" in table["captain"]
     assert "obstructed: unknown dialog: Something else, needs a human" in table["worker-1"] and order.short in table["worker-1"]
-    assert "obstructed: a human's session, its watch delivers" in table["desk"]
+    assert "Messages go through the inbox watch" in table["desk"]
     assert rows[listed] == "open orders: 1" and rows[listed + 1].startswith(f"  {order.short} desk → worker-1")
     line = qd(capsys, "status", "--line")
     assert line == "SERVICE DOWN · worker-1 needs a human · 2 waiting, oldest 2m (worker-1) · desk: no watch armed · qd status"

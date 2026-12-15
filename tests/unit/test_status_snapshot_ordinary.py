@@ -113,6 +113,52 @@ def test_fresh_json_status_preserves_every_feed_field(published, monkeypatch):
     assert status_snapshot.requested(ship)
 
 
+def test_compaction_text_survives_serving_without_extra_fields(published, monkeypatch):
+    from quarterdeck import compaction, ledger
+    from quarterdeck.door import Reading
+
+    ship, _, clock, cold = published
+    seat = SimpleNamespace(name='desk', ship=ship, spec=SimpleNamespace(fresh_after_compactions=2))
+    monkeypatch.setattr(compaction, 'load', lambda *_: None)
+    monkeypatch.setattr(compaction, '_asks', lambda _: False)
+    reasons = [('new conversation not yet joined', True), ('record unreadable', False)]
+    direct = []
+    for reason, pending in reasons:
+        monkeypatch.setattr(compaction, 'fresh_record_status', lambda *_, result=(reason, pending): result)
+        direct.append(compaction.status(seat, summary=True))
+    raw = ['compaction count pending: new conversation not yet joined',
+           'compaction count unknown: record unreadable',
+           'compaction count unknown: reactive-compact held',
+           'fresh transition claimed; compaction count pending: new conversation not yet joined',
+           'compaction count pending: new conversation not yet joined (unproved)']
+    assert direct == raw[:2] and all(type(value) is str for value in direct)
+    rows = [watch.SeatReading(f'seat-{i}', watch.Activity('idle'),
+                              Reading(False, "a human's session", "its watch delivers"),
+                              None, ledger.Count(), 'demo', 'demo', 'claude', compaction=value)
+            for i, value in enumerate(direct + raw[2:])]
+    reading = {**cold, 'seats': rows}
+    status_snapshot.publish(ship, reading, wall=clock[0], monotonic=clock[1],
+                            framework=presentation.framework_stamp(), stamp=presentation.fingerprint(ship.file))
+    served = status()
+    assert served.pop('reading')['mode'] == 'served'
+    assert served == output.value(reading)
+    assert [item['compaction'] for item in served['seats']] == raw
+
+    # The service delivers JSON. Restore only the ordinary nested row types the text renderers need.
+    restored = [watch.SeatReading(**{**item, 'activity': watch.Activity(**item['activity']),
+                                     'door': Reading(**item['door']), 'today': ledger.Count(**item['today'])})
+                for item in served['seats']]
+    table = watch.render_table({**reading, 'seats': restored})
+    assert table == watch.render_table(reading)
+    expected = ['Waiting for the first message to count compactions',
+                'Cannot count compactions from this record yet · record unreadable', *raw[2:]]
+    detail = dict(record=None, record_absent=None, record_limits=None, state=None, screen=None, usage=[])
+    for original, received, words in zip(rows, restored, expected, strict=True):
+        lines = watch.render_full(dict(detail, seat=received))
+        assert lines == watch.render_full(dict(detail, seat=original))
+        assert f'  {words}' in lines and f'  {words}' in table
+
+
 def test_served_status_reads_current_watch_write_notice(published, monkeypatch):
     ship, _, _, _ = published
     before = status_snapshot.path(ship.runtime).read_bytes()
