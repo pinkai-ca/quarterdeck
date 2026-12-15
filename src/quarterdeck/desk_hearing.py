@@ -367,6 +367,8 @@ def act(service, seat, meta) -> str:
         return _refusal(seat, "the route serves this ship's own desk alone")
     if (refused := caller_proved(service, seat.ship, meta)) is not None:
         return _refusal(seat, refused)
+    if (spent := _spent(service, seat, meta)) is not None:
+        return spent if isinstance(spent, str) else _move_first(service, seat)
     step, identifier = meta.get('step'), meta.get('episode')
 
     def refuse(why, reason='refused'):
@@ -473,6 +475,63 @@ def launches(seat) -> list[str]:
     except (OSError, ValueError, UnicodeError):
         raise Unproved('its launch history cannot be read') from None
     return [row['at'] for row in rows if isinstance(row, dict) and isinstance(row.get('at'), str)]
+
+
+def _spent(service, seat, meta):
+    """At a spent subscription (its current pool walled, another named): True, for the move first; a refusal's words
+    where that cannot be read, or the desk is not proved unable to hear on the launch the request was filed against;
+    None where its pool is not spent, so that the restart and fresh steps go on as ever. Idle or not: a turn the
+    limit refused is one shape the move may pass, never a condition of it."""
+    from . import quota
+    if len(getattr(seat.spec, 'pools', ())) < 2:
+        return None
+    try:
+        walled = quota.current_walled(seat, service.ledger)
+    except Exception as error:  # an unread limit is not a spent one, and not a free one: nothing is acted on
+        return _refusal(seat, f'its subscription limit could not be read ({type(error).__name__})')
+    if not walled:
+        return None
+    try:
+        if meta.get('target_launch') is None:
+            raise Unproved('its launch was not bound when it was filed')
+        conditions(service, seat, launch=meta['target_launch'])
+    except Unproved as error:
+        return _refusal(seat, str(error))
+    return True
+
+
+def _move_first(service, seat) -> str:
+    """qd recover's first step at a spent subscription: the same pool move the service makes at a wall, by its own
+    destination, holds and mutation (Service._wall_move_reading, quota.destination, Service._move_at_break), proved
+    again at its last boundary and resuming the conversation. Its answer is the move, or why it did not happen:
+    never a restart or a fresh start after it, since either would meet the same spent subscription."""
+    from . import quota, recovery, relaunch_intent, resting_failover
+    from .service import Service
+    source, before = seat.pool.name, seat.launched()
+    after = 'no restart or fresh start at a spent subscription'
+    if getattr(seat, 'withdrawn_pool', None) is not None:
+        return _refusal(seat, f'its pool {source} is spent and its move is withdrawn; {after}')
+    if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
+        return _refusal(seat, f'its pool {source} is spent and a resting move holds it; {after}')
+    if not seat.is_up:
+        return _refusal(seat, f'its pool {source} is spent and it is down; {after}')
+    if (reason := recovery.held(seat)) or relaunch_intent.pending(seat):
+        return _refusal(seat, f'its pool {source} is spent and {reason or "a relaunch is pending"}; {after}')
+    hold, allowance = Service._wall_move_reading(service, seat)
+    if hold is not None:
+        return _refusal(seat, f'its pool {source} is spent and its move waits: {hold.reason}; {after}')
+    target, why = quota.destination(service.ledger, seat, lambda name: service.known_open(seat, name))
+    if target is None:
+        return _refusal(seat, f'its pool {source} is spent and no other subscription it names is open'
+                              + (f' ({why})' if why else '') + f'; {after}')
+    try:
+        Service._move_at_break(service, seat, target, allowance=allowance, recheck=True)
+    except Exception as error:  # the move's own holds and refusals: answered, never followed by another step
+        return _refusal(seat, f'its move to {target} did not happen ({exception_class(error)}); {after}')
+    current = seat.launched()
+    if current is None or current == before or getattr(current, 'pool', None) != target:
+        return _refusal(seat, f'its move to {target} did not pass its last check; {after}')
+    return f'{seat.name}: moved to pool {target} from its spent {source}, resuming its conversation'
 
 
 def _record_name(seat) -> str | None:

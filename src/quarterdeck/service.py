@@ -58,6 +58,8 @@ STATUS_INTERVAL = 0.7  # cheap change checks; deadlines start after the check/co
 FULL_STATUS_INTERVAL = 5.0  # space out metadata-triggered readings; post traffic refreshes at once
 ACCOUNT_RETRY = 60.0  # unchanged transient source failures, never provider pacing
 RELAUNCH_RETRY = 30.0  # transient automatic lifecycle failures, per seat and decision
+LIMIT_REFUSED = 'limit-refused'  # a wall move's allowance past an open turn (Service._wall_move_reading)
+CLOSED_HISTORY = 'closed-history'  # its allowance past the ended launch's queue history, each hold proved
 SCRATCH_REPORT_INTERVAL = 60 * 60
 REQUEST_BUSY = 'its post is busy for the moment, so nothing was ended; the request waits for the next pass'
 # The holder kind (post.holder) of each duty whose post admissions a long hold names; any other duty is 'other', and
@@ -4159,7 +4161,8 @@ class Service:
 
         binding, came_from = move_hold.generation(seat), seat.pool.name
         unproved = None
-        if hold := self._wall_idle_hold(seat):
+        hold, allowance = Service._wall_move_reading(self, seat)
+        if hold:
             if not seat.session.human and self._record_identity_hold(hold.reason):
                 try:
                     # A conversation that can be named keeps the idle hold. No destination is weighed first.
@@ -4190,7 +4193,8 @@ class Service:
             move_hold.publish_wall(seat, binding, came_from, category, detail=hold.reason)
             return
         Service._automatic_transition(self, seat, 'pool move',
-                                      lambda: self._move_at_break(seat, target, unproved=unproved),
+                                      lambda: self._move_at_break(seat, target, unproved=unproved,
+                                                                  allowance=allowance),
                                       target=target)
 
     def _signed_out_move(self, seat: Seat, signed: str) -> None:
@@ -4229,11 +4233,33 @@ class Service:
                                                                   cause=f'signed out: {signed}'),
                                       target=target)
 
-    def _move_at_break(self, seat, pool, *, returning=False, unproved=None, cause=None):
+    def _move_at_break(self, seat, pool, *, returning=False, unproved=None, cause=None, allowance=None,
+                       recheck=False):
+        """ALLOWANCE (_wall_move_reading's, where one admitted the move) is proved again at the last boundary, under the
+        seat's lifecycle claim (failover_to's ready), and such a move resumes its conversation or does not happen:
+        never a new conversation in its place. RECHECK asks the same last proof of a move no allowance admitted (qd
+        recover's first step)."""
         from . import fresh_handoff, keyfile, program_holds, relaunch_intent
         from .harness import resume_target
 
         source = seat.pool.name
+        ready = None
+        if allowance is not None or recheck:
+            launched, record = seat.launched(), seat.record()
+
+            def ready():
+                # The last boundary, under the lifecycle claim: the same pool, launch and record; the pool still
+                # walled; no delivery in flight; the same reading and allowance (turn, record, tools and queue,
+                # the teardown record); the box read and empty. The resume is proved next, by the move itself.
+                try:
+                    if seat.pool.name != source or seat.launched() != launched or seat.record() != record:
+                        return False
+                    if not quota.current_walled(seat, self.ledger) or pending_delivery.active(seat):
+                        return False
+                    hold, again = Service._wall_move_reading(self, seat)
+                    return hold is None and again == allowance and idle.at_rest(Door(seat).screen())
+                except Exception:
+                    return False  # a last reading that fails proves nothing: the move holds
         if not program_holds.policy(seat).permits(seat, pool):
             return
         if not returning and quota.by_key(seat.ship.pools.get(pool)):
@@ -4255,15 +4281,16 @@ class Service:
                               if seat.declaration.for_pool(pool).harness != seat.spec.harness
                               else 'the existing conversation could not be identified')
                     raise resume_target.Unproved(seat.name, reason, launch=seat.launched(), pool=pool)
+                last = {} if ready is None else {'ready': ready}  # an allowed move's last boundary, under its claim
                 if not returning and quota.by_key(seat.ship.pools.get(pool)):
-                    proof = seat.failover_to(pool, key_rule=True)  # the key rule again, the step before the down
+                    proof = seat.failover_to(pool, key_rule=True, **last)  # the key rule again, the step before the down
                 else:
-                    proof = seat.failover_to(pool)
+                    proof = seat.failover_to(pool, **last)
             except resume_target.Unproved as error:
                 if relaunch_intent.destination_recorded(seat):
                     raise ShipError(f'{seat.name}: resume became unproved after the move began') from error
-                if seat.session.human:
-                    raise
+                if seat.session.human or allowance is not None or recheck:
+                    raise  # such a move keeps its conversation or holds: no new conversation from it
                 if returning and seat.pool.provider != self.ship.pools[pool].provider:
                     if not keyfile.usable(seat.pool):
                         raise FreshMoveHeld()
@@ -4444,6 +4471,61 @@ class Service:
         """The ordinary live proof shared by failover, select and relaunch."""
         _, hold = idle.reading(seat)
         return hold.reason if hold is not None else None
+
+    def _wall_move_reading(self, seat: Seat) -> tuple[idle.Hold | None, str | None]:
+        """The automatic move off a walled pool, and qd recover's first step at one: (hold, allowance).
+
+        _wall_idle_hold first, as ever. Two allowances may pass its hold, for this move only, and only while the
+        seat's current pool is walled; the move then proves everything again at its last boundary (_move_at_break)
+        and keeps its conversation or does not happen. Turn accounting and the generic idle reading are unchanged.
+
+        LIMIT_REFUSED, past an open turn alone: the reader proves the open turn's last row is the provider's refusal
+        at a limit on this launch, with every tool answered and none live (harness.limit_refused_turn), and the same
+        reading with that turn taken as ended holds nothing else: the queue certain and empty, a person's typing
+        included, no tool pending or active, every other hold.
+
+        CLOSED_HISTORY, past the program's stopped notices of tasks the ended launch left running, and no other queue
+        hold: the reader proves each notice's task, one by one, the launch just before this one's and unseen since,
+        and every other task of an earlier launch ended (harness.closed_history_turn). Where the record cannot prove a
+        stopped task ended with its program, qd's own teardown must have recorded that the ended launch's processes
+        ended (launch_teardown). The proof was read against this very launch; the record shows the turn ended and
+        nothing queued; the screen shows the box read and empty with nothing queued; and the same reading with those
+        notices set aside holds nothing else. Every other queue cause, mixed, missing or unread, holds."""
+        hold = self._wall_idle_hold(seat)
+        if hold is None:
+            return None, None
+        if hold.dimension == 'turn-open' and Service._limit_refused_proved(self, seat):
+            return None, LIMIT_REFUSED
+        if hold.dimension == 'queue-unknown' and Service._closed_history_proved(self, seat):
+            return None, CLOSED_HISTORY
+        return hold, None
+
+    def _closed_history_proved(self, seat: Seat) -> bool:
+        from . import launch_teardown
+        reader = getattr(seat.harness, 'closed_history_turn', None)
+        if not callable(reader) or not quota.current_walled(seat, self.ledger):
+            return False
+        try:
+            launched, record = seat.launched(), seat.record()
+            if launched is None or record is None or launched.pool != seat.pool.name:
+                return False
+            proof = reader(record)
+            if proof is None or proof.launch != (datetime.fromisoformat(launched.at), launched.pid, launched.pool):
+                return False
+            state, hold = idle.move_reading(seat)
+        except (OSError, ValueError, TypeError, ShipError):
+            return False
+        if (state is None or hold is None or hold.dimension != 'queue-unknown' or state.queue_error != proof.reason
+                or state.turn_open is not False or state.queued != ()
+                or idle.check(replace(state, queue_error=None, pending_tools=proof.pending,
+                                      active_tools=proof.active)) is not None):
+            return False
+        if proof.teardown and not launch_teardown.proved(seat.trusted, proof.previous):
+            return False  # a stopped task the record cannot end, and no teardown of its launch on record: held
+        try:
+            return idle.at_rest(Door(seat).screen())  # a person's typing is never inferred from the record alone
+        except Exception:
+            return False
 
     def not_idle_at_wall(self, seat: Seat) -> str | None:
         hold = self._wall_idle_hold(seat)

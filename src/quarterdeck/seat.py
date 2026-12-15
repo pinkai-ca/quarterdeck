@@ -2833,6 +2833,11 @@ class Seat:
             return (f"{self.name} down · {closed} · "
                     + jail_end.words(self.name, jail_end.held(self.trusted)).removeprefix(f"{self.name}: ")
                     + ("; relaunch refused" if relaunch else ""))
+        if program is not None and launched is not None and launched.pid in tree:
+            # Every process of the live program's tree, read before the window closed, is gone: qd's own record of it,
+            # for the one move that needs it (launch_teardown). Not written, that move holds; nothing else changes.
+            from . import launch_teardown
+            launch_teardown.record(self.trusted, launched)
         if not self._finish_retirement(launched):
             closed = f"pane {pane.id} closed" if pane is not None else "no pane"
             proof = f"{self.name} down · {closed} · process ended; credential renewal for {launched.pool} pending"

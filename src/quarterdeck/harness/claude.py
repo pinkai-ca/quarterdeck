@@ -1974,6 +1974,34 @@ def _wall_clock() -> datetime:
 
 
 @dataclass(frozen=True)
+class LimitRefused:
+    """For a pool move alone: the open turn's last row is the provider's refusal at a subscription limit, with every
+    tool call of the turn answered and none live. A move may count that turn as ended (service._wall_move_reading);
+    turn accounting does not (the turn stays open). ``key`` names the refusal row's own wall (limit:<uuid>)."""
+
+    at: datetime
+    key: str
+
+
+@dataclass(frozen=True)
+class ClosedHistory:
+    """For a pool move alone: the record's only queue hold is the program's stopped notice of tasks the ended launch
+    left running, each proved that launch's, one by one (_Reader.closed_history). ``launch`` is the joined launch it
+    was read against (its time, pid and pool), which the move compares with the seat's own; ``previous`` is the
+    ended launch's time; ``stops`` counts the notices. ``teardown`` says that some stopped task's end is not proved
+    by the record, so that the move needs qd's own record that the ended launch's processes ended (launch_teardown). ``pending`` and ``active`` are the reader's own launch-scoped tool projection
+    with only the stopped tasks taken out, so the idle rules still judge whatever else runs in this launch."""
+
+    launch: tuple[datetime, int, str]
+    previous: datetime
+    stops: int
+    teardown: bool
+    pending: tuple[str, ...]
+    active: tuple
+    reason: str
+
+
+@dataclass(frozen=True)
 class _RefreshClose:
     """The root input and end of the latest turn, for requested refresh only."""
 
@@ -2556,7 +2584,15 @@ class _Reader(JsonLinesReader):
         tail_clear = reader.refresh_tail(snapshot, rows)
         if _held(record, snapshot) and snapshot.ends_newline:
             snapshot.readers[key] = reader, len(snapshot.rows), len(snapshot.skipped)
-        state = replace(reader.state(), projection_usage=claude_record.projection_usage(snapshot))
+        read = reader.state()
+        state = replace(read, projection_usage=claude_record.projection_usage(snapshot))
+        if (closed := getattr(read, '_closed_history', None)) is not None:
+            object.__setattr__(state, '_closed_history', closed)  # private, as the marks below
+        refused = reader.open.get('limit_refused') if reader.open is not None else None
+        if (refused is not None and state.turn_open is True and state.pending_tools == () and not state.active_tools
+                and not state.open_tool and not reader.live_tools):
+            # Kept out of normal state serialization and comparisons, as the refresh close below.
+            object.__setattr__(state, '_limit_refused', refused)
         if reader.refresh_closed is not None and not reader.mixed_remote:
             turn, given, _ = reader.refresh_closed
             # Keep this evidence out of normal state serialization and comparisons.
@@ -2711,6 +2747,9 @@ class _Reader(JsonLinesReader):
         own_completion = (None if stopped or self.bash_relaunch.pending or bash_unknown or monitor_held or owner_failed
                           or self.watch_completion.waiting or self.watch_completion.unknown
                           else own_watch_completion(state, self.task_queue, self.background))
+        closed = None
+        live = (self.bash_relaunch.pending or bash_unknown or self.watch_completion.waiting
+                or self.watch_completion.unknown or monitor_held or owner_failed)
         if stopped or other_queue:
             # A bridged seat's ordinary exit that did not settle keeps the stopped notice's own name (bridged_only).
             bridged = self.bash_relaunch.bridged_only(boundary, settled_calls)
@@ -2721,6 +2760,9 @@ class _Reader(JsonLinesReader):
                        and not owner_failed and self.task_queue.monitor_launch_unproved(monitor_held))
             reason = STOPPED_RESUME if named else (UNPROVED_MONITOR_LAUNCH if monitor else
                                                  'task notification queue unresolved')
+            if (not live and not tools_held and state.queue_error is None and state.queued == ()
+                    and state.turn_open is False and not unrecorded and not self.mixed_remote and self.ends_newline):
+                closed = self.closed_history(notices, scope, boundary, settled, settled_calls, launched_at, reason)
             state = replace(state, pending_tools=None, queue_error=state.queue_error or reason)
             tools_held = True
         if self.answering_notice():
@@ -2752,12 +2794,72 @@ class _Reader(JsonLinesReader):
                             pending_tools=state.pending_tools if tools_held or state.pending_tools != base_pending
                             else native.pending_tools)
         if self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold or unrecorded:
-            return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
-                                input_hold=held, queue_holds=queue_holds, error_hold=error_hold,
-                                own_watch_completion=own_completion,
-                                unrecorded_hold=unrecorded,
-                                unrecorded_queued=(state.queued or ()).count(UNRECORDED) if unrecorded else 0)
+            state = _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
+                                 input_hold=held, queue_holds=queue_holds, error_hold=error_hold,
+                                 own_watch_completion=own_completion,
+                                 unrecorded_hold=unrecorded,
+                                 unrecorded_queued=(state.queued or ()).count(UNRECORDED) if unrecorded else 0)
+        if (closed is not None and state.turn_open is False and state.queued == () and error_hold is None
+                and held is None and absorbed is None and own_completion is None
+                and state.queue_error == closed.reason
+                and queue_holds == (f'stopped notice: carrier-unsettled ({closed.stops})',)):
+            # Kept out of normal state serialization and comparisons, as the refresh close (read_snapshot).
+            object.__setattr__(state, '_closed_history', closed)
         return state
+
+    def closed_history(self, notices, scope, boundary, settled, settled_calls, launched_at, reason
+                       ) -> ClosedHistory | None:
+        """Every stopped notice proved, one by one, to be history of the launch just before this one, and nothing else
+        held: a ClosedHistory, or None for anything missing, ambiguous, mixed or unread. Nothing live may stand beside
+        it (the caller's reading: no Bash relaunch, watch completion or Monitor doubt, no pending notice or callback).
+
+        A stopped notice the program wrote in this launch must name exactly one task: its native identity the
+        notice's, a Bash call, valid, dated, never unknown, still pending in the record, called and started in the
+        ended launch and unseen since. Where the record also ends it with that launch (task_states, on a version
+        whose process death is measured), nothing more is asked; otherwise ``teardown`` asks the move for qd's own
+        record that the ended launch's processes ended.
+
+        No other hold of the task queue passes. A notice it holds under any other cause leaves the task it names
+        unknown (held_notice), so no such hold can show an ended task: those, and every attribution, Monitor,
+        callback, crossing, launch or pending cause, stay held.
+
+        Every other task started before this launch must already be ended, or be a settled watch."""
+        if scope is None or boundary is None or (launched_at is not None and launched_at != boundary):
+            return None
+        launch, history = scope
+        queue = self.task_queue
+        if (len(history) < 2 or history[-1][0] != boundary or self.background.unbound or self.background.early
+                or queue.pending is not None or queue.callback is not None
+                or any(not queue.ledger.proved(carrier) for carrier in queue.provisional_owners.values())):
+            return None
+        previous = history[-2][0]
+        if queue.causes != {'stopped'}:
+            return None
+        pending = [notice for index, notice in enumerate(notices) if index not in settled]
+        calls = {call for _, call, _ in pending}
+        if not pending or len(calls) != len(pending) or calls & set(settled_calls):
+            return None
+        ended = {task.call: task.phase for task in self.background.task_states(boundary)}
+        teardown = False
+        for at, call, identity in pending:
+            task = self.background.tasks.get(call)
+            if (at is None or task is None or call in self.background.unknown_calls or task.task != identity
+                    or task.kind != 'Bash' or task.phase != 'pending' or task.invalid or task.undated_evidence
+                    or task.called_at is None or not previous <= task.called_at < boundary
+                    or not previous <= task.started < boundary or task.latest >= boundary or at < boundary
+                    or task.other_evidence_at is None or task.other_evidence_at >= boundary):
+                return None
+            teardown = teardown or ended.get(call) != 'ended-by-relaunch'
+        for task in self.background.task_states(boundary):
+            if (task.call not in calls and task.call not in settled_calls
+                    and task.started < boundary and task.phase not in ('ended', 'ended-by-relaunch')):
+                return None  # an earlier launch's work no notice names: unaccounted for
+        rest = self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
+                                     launched_at=boundary, settled_watches=set(settled_calls) | calls)
+        if rest.pending_tools is None:
+            return None
+        return ClosedHistory((boundary, launch['pid'], launch['pool']), previous, len(pending), teardown,
+                             tuple(rest.pending_tools), tuple(rest.active_tools), reason)
 
     def retire_consumed(self, state, scope):
         """Retire only the ordinary queue entries bound to a proved carrier turn or transcript transport.
@@ -2807,6 +2909,8 @@ class _Reader(JsonLinesReader):
         row, after_dequeue = entry, self.after_dequeue  # a textless dequeue counted before this row, if any
         if entry.get('type') == 'queue-operation' and not entry.get('isSidechain'):
             self.count_row(entry)  # before any reader, the ordinary queue or a private one, takes it
+        if self.open is not None:
+            self.open.pop('limit_refused', None)  # any later row, of any kind, even unfinished: no longer the last
         watch_turn = self.open.get('watch_turn') if self.open is not None else None
         task_callback = self.open is not None and self.open.get('task_callback')
         if (entry is self.unterminated
@@ -3534,6 +3638,8 @@ class _Reader(JsonLinesReader):
         if plan_wall and 'watch_turn' in self.open:
             self.plan_limit_at = self._plan_limit_end(entry, message)
         terminal_at = self._terminal_error_end(entry, message)
+        if terminal_at is None and (refused := self._limit_refused_mid_turn(entry, message)) is not None:
+            self.open['limit_refused'] = refused  # until any later row of the turn (take)
         self.open["model"] = self.model
         key = message.get("id") or entry.get("requestId") or entry.get("uuid") or len(self.open["usage"])
         measured = usage_tokens(message.get("usage"))
@@ -3611,6 +3717,27 @@ class _Reader(JsonLinesReader):
             background = self.background.state(State(pending_tools=()))
             if background.pending_tools == ():
                 return at
+        return None
+
+    def _limit_refused_mid_turn(self, entry: dict, message: dict) -> LimitRefused | None:
+        """The provider's refusal at a subscription limit, as the open turn's own row, after the turn's earlier work:
+        the measured terminal envelope (terminal_api_error_shape) of a 429 carrying rejected-limit info in a refused
+        window, without overage or a paused daily cap, on this record's own session and the measured version, dated
+        within the turn, with no tool call live. _terminal_error_end ends only a turn with no earlier work; this
+        names the later case for a pool move, never for turn accounting. Nothing about the refusal is guessed: any
+        field out of form is None."""
+        at, uuid = when(entry.get('timestamp')), entry.get('uuid')
+        if (entry is self.unterminated or self.live_tools or at is None or at < self.open['started']
+                or not isinstance(uuid, str) or not uuid or entry.get('sessionId') != self.record.stem
+                or entry.get('isSidechain') is not False or entry.get('apiErrorStatus') != 429
+                or _error_version(entry, self.binding) != TERMINAL_ERROR_VERSION
+                or not terminal_api_error_shape(entry, message)):
+            return None
+        info = rejected_limit_info(entry)
+        window = info.get('rateLimitType') if isinstance(info, dict) else None
+        if (isinstance(window, str) and window in REFUSED_WINDOWS and type(info.get('resetsAt')) is int
+                and info.get('isUsingOverage') is False and info.get('dailyCapPaused', False) is False):
+            return LimitRefused(at, f'limit:{uuid}')
         return None
 
     def _plan_limit_end(self, entry: dict, message: dict) -> datetime | None:
@@ -4153,6 +4280,17 @@ class ClaudeHarness(Harness):
     reading_fingerprint = staticmethod(children_fingerprint)
     native_status_stream = True
     box_geometry_known = True  # box_columns below declares the established text area
+
+    def limit_refused_turn(self, record) -> LimitRefused | None:
+        """For a pool move alone: the current reading's open turn ended in the provider's limit refusal, with every
+        tool answered, none live and nothing background pending (LimitRefused). The ordinary cached reading, its
+        state's private mark; None wherever it is not proved."""
+        return getattr(self.state(record), '_limit_refused', None)
+
+    def closed_history_turn(self, record) -> ClosedHistory | None:
+        """For a pool move alone: every queue hold of the current reading proved history of the ended launch
+        (ClosedHistory); None wherever not proved."""
+        return getattr(self.state(record), '_closed_history', None)
 
     def state_for_relaunch(self, record, launched_at):
         # This rare lifecycle read uses a fresh reader, never changes the cached record state.

@@ -197,6 +197,7 @@ The modules that the framework table does not list, the module of each part amon
 | `idle.py` | the one live idle proof that relaunch, failover and selection share, and the move reading that lets a person's seat move past its own completed watch's waiting notice |
 | `inbox_watch.py` | a seat's own inbox watch, its retained generation, native binding, and attempt and print evidence |
 | `jail_end.py` | a seat's sandbox ends whole: its tree and orphans at the stop, a hold where they do not end, and the sweep of a stray sandbox |
+| `launch_teardown.py` | qd's own record, written at a seat's successful teardown, that one launch's processes ended, tied to that exact launch; read only by the move past a previous launch's stopped notices |
 | `jail_environment.py` | what an environment may hold, named once: the jail's allowlist, the unjailed panes' and the service's declared lists, the names of the proxy settings that an unjailed seat's launch carries, the pattern of names that look secret, and the launcher that starts each jail from bwrap's `--clearenv` |
 | `key_launch.py` | the launcher that puts a pool's key into its program, on no process's command line |
 | `key_proof.py` | qd doctor's proof that a key works, by one call to the provider that spends nothing |
