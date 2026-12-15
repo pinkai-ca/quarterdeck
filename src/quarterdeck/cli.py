@@ -766,13 +766,14 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
     tmux = Tmux.for_ship(ship)
     relaunch_intent.clear_all(ship, f'qd down by {caller_of(ship)}')
     proofs = seatmod.bring_down(ship, tmux) + [service.stop(ship.runtime)]
-    from . import server_recovery
-    server_recovery.retire_after_down(ship, tmux)  # only once every seat and the service are proved down
     if tmux.legacy:
         proofs.append(f"tmux: brought down on tmux's default server {tmux.socket}, which is left running; "
                       f"qd up now starts this ship on its own server {shipsocket(ship)}")
     if root is not None:
         proofs += _carried(args, ship, root, None)
+    if getattr(args, 'exit_code', 0) in (None, 0):  # a command that failed, its carried settlement too, keeps it
+        from . import server_recovery
+        server_recovery.retire_after_down(ship, tmux)  # only once every seat and the service are proved down
     return proofs
 
 

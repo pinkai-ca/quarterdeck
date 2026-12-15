@@ -4,6 +4,9 @@ Generated cases on a drydock ship (test_ship_server_recovery's fixture): a pass 
 down holds it, then the down completes or does not; every other state and every uncertain or changed case is kept."""
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -128,11 +131,145 @@ def test_no_state_writes_nothing(ship):  # noqa: F811
     assert not recovery.state_path(ship.runtime).exists()
 
 
-def down_command(monkeypatch, *, seat=None, fail=None):
+def busy_state(case, **fields):
+    data = dict(format=recovery.FORMAT, attempts=[], stopped=None, unknown=BUSY, held=[])
+    data.update(fields)
+    path = recovery.state_path(case.runtime)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize('field, value', [('unknown', 1), ('unknown', True), ('unknown', ['captain']),
+                                          ('unknown', {'seat': 'captain'}), ('unknown', 1.5),
+                                          ('stopped', ''), ('stopped', 0), ('stopped', False), ('stopped', []),
+                                          ('stopped', {})])
+def test_a_malformed_note_or_stop_is_kept_without_raising(ship, field, value):  # noqa: F811
+    before = busy_state(ship, **{field: value})
+    assert recovery.retire_after_down(ship.ship, ship.server) is None and saved(ship) == before
+
+
+@pytest.mark.parametrize('extra', [1, recovery.KEEP, recovery.KEEP + 3])
+def test_a_retirement_leaves_a_long_history_untouched(ship, extra):  # noqa: F811
+    attempts = [dict(at=f'2026-12-{day:02d}T10:00:00+00:00', outcome='recovered', seats=['captain'])
+                for day in range(1, extra + 1)]
+    busy_state(ship, attempts=attempts, held=['worker-1 stays down: synthetic'])
+    assert recovery.retire_after_down(ship.ship, ship.server) == BUSY
+    after = json.loads(saved(ship))
+    assert after['attempts'] == attempts and after['held'] == ['worker-1 stays down: synthetic']
+    assert after['unknown'] is None and after['stopped'] is None
+
+
+def trusted(case):
+    return case.runtime / 'trusted'
+
+
+@pytest.mark.parametrize('case', ['dangling declared launch', 'unreadable declared folder', 'trusted is a file',
+                                  'dangling undeclared launch', 'undeclared launch file', 'unreadable undeclared folder',
+                                  'unreadable trusted folder'])
+def test_an_inventory_that_is_not_strictly_empty_keeps_the_note(ship, case):  # noqa: F811
+    before = busy_state(ship)
+    folder = trusted(ship)
+    folder.mkdir(parents=True, exist_ok=True)
+    locked = None
+    if case == 'dangling declared launch':
+        (folder / 'captain').mkdir(exist_ok=True)
+        (folder / 'captain' / 'launch.json').symlink_to(folder / 'captain' / 'gone')
+    elif case == 'unreadable declared folder':
+        (folder / 'captain').mkdir(exist_ok=True)
+        locked = folder / 'captain'
+    elif case == 'trusted is a file':
+        os.rename(folder, ship.runtime / 'trusted-aside')
+        folder.write_text('synthetic')
+    elif case == 'dangling undeclared launch':
+        (folder / 'old-seat-yarrow').mkdir()
+        (folder / 'old-seat-yarrow' / 'launch.json').symlink_to(folder / 'gone')
+    elif case == 'undeclared launch file':
+        (folder / 'old-seat-yarrow').mkdir()
+        (folder / 'old-seat-yarrow' / 'launch.json').write_text('{')
+    elif case == 'unreadable undeclared folder':
+        (folder / 'old-seat-yarrow').mkdir()
+        locked = folder / 'old-seat-yarrow'
+    else:
+        locked = folder
+    if locked is not None:
+        locked.chmod(0)
+    try:
+        assert recovery._no_launch_left(ship.ship) is False
+        assert recovery.retire_after_down(ship.ship, ship.server) is None
+    finally:
+        if locked is not None:
+            locked.chmod(0o700)
+    assert saved(ship) == before
+
+
+def test_a_plain_file_among_the_seat_folders_is_no_launch(ship):  # noqa: F811
+    busy_state(ship)
+    trusted(ship).mkdir(parents=True, exist_ok=True)
+    (trusted(ship) / 'synthetic-note.txt').write_text('not a seat')
+    assert recovery._no_launch_left(ship.ship) is True
+    assert recovery.retire_after_down(ship.ship, ship.server) == BUSY
+
+
+@pytest.mark.parametrize('change', ['held added', 'attempt added', 'stopped', 'other note', 'removed'])
+def test_a_state_changed_before_the_locks_are_held_is_kept(ship, monkeypatch, change):  # noqa: F811
+    busy_state(ship)
+    real = servicectl.acquire_lock
+
+    def changing(runtime):
+        path = recovery.state_path(runtime)
+        if change == 'removed':
+            path.unlink()
+        else:
+            data = json.loads(path.read_text())
+            data.update({'held added': {'held': ['worker-1 stays down: synthetic']},
+                         'attempt added': {'attempts': [dict(at='2026-12-15T10:00:00+00:00', outcome='started',
+                                                             seats=['captain'])]},
+                         'stopped': {'stopped': 'recovery failed: synthetic'},
+                         'other note': {'unknown': 'worker-1 lifecycle busy; waiting, no attempt used'}}[change])
+            path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+        return real(runtime)
+    monkeypatch.setattr(servicectl, 'acquire_lock', changing)
+    path = recovery.state_path(ship.runtime)
+    assert recovery.retire_after_down(ship.ship, ship.server) is None
+    if change == 'removed':
+        assert not path.exists()
+    else:
+        assert json.loads(path.read_text())['unknown'] != None, 'the writer\'s change stands'  # noqa: E711
+
+
+@pytest.mark.parametrize('state', ['absent', 'other note', 'stopped', 'unreadable', 'not text'])
+def test_the_common_path_takes_no_lock(ship, monkeypatch, state):  # noqa: F811
+    if state == 'other note':
+        busy_state(ship, unknown='the ship server socket is unreadable: synthetic')
+    elif state == 'stopped':
+        busy_state(ship, stopped='recovery failed: synthetic')
+    elif state == 'unreadable':
+        busy_state(ship)
+        recovery.state_path(ship.runtime).write_text('{')
+    elif state == 'not text':
+        busy_state(ship, unknown=1)
+    monkeypatch.setattr(servicectl, 'acquire_lock', lambda runtime: pytest.fail('a lock was taken'))
+    monkeypatch.setattr(lifecycle, 'claim', lambda *a, **k: pytest.fail('a claim was taken'))
+    assert recovery.retire_after_down(ship.ship, ship.server) is None
+
+
+def down_command(monkeypatch, *, seat=None, fail=None, carried=None):
     calls = []
     fake = SimpleNamespace(runtime='synthetic-runtime', folder=SimpleNamespace(name='synthetic'))
     monkeypatch.setattr(cli, 'load_ship', lambda args: fake)
-    monkeypatch.setattr('quarterdeck.scratch_teardown.bound_root', lambda ship: None)
+    monkeypatch.setattr('quarterdeck.scratch_teardown.bound_root',
+                        lambda ship: None if carried is None else Path('synthetic-root'))
+
+    def settle(args, ship, root, names):
+        calls.append('carried')
+        if carried == 'raises':
+            raise ShipError('synthetic: settlement unreadable')
+        if carried == 'failed':
+            args.exit_code = 1
+            return ['renewal not carried']
+        return ['renewal carried']
+    monkeypatch.setattr(cli, '_carried', settle)
     monkeypatch.setattr(cli.relaunch_intent, 'clear_all', lambda *a, **k: calls.append('clear'))
     monkeypatch.setattr(cli.relaunch_intent, 'clear', lambda *a, **k: calls.append('clear one'))
     monkeypatch.setattr(cli, 'caller_of', lambda ship: 'synthetic')
@@ -176,3 +313,22 @@ def test_a_single_seats_down_retires_nothing(monkeypatch):
     calls = down_command(monkeypatch)
     cli.cmd_down(SimpleNamespace(seat='captain'))
     assert calls == ['clear one', 'seat down']
+
+
+def test_a_carried_settlement_that_succeeds_retires_after_it(monkeypatch):
+    calls = down_command(monkeypatch, carried='clear')
+    args = SimpleNamespace(seat=None)
+    assert cli.cmd_down(args) == ['seats down', 'service stopped', 'renewal carried']
+    assert calls == ['clear', 'down', 'stop', 'carried', 'retire'] and getattr(args, 'exit_code', 0) == 0
+
+
+@pytest.mark.parametrize('carried', ['failed', 'raises'])
+def test_a_failed_carried_settlement_never_retires(monkeypatch, carried):
+    calls = down_command(monkeypatch, carried=carried)
+    args = SimpleNamespace(seat=None)
+    if carried == 'raises':
+        with pytest.raises(ShipError):
+            cli.cmd_down(args)
+    else:
+        assert cli.cmd_down(args)[-1] == 'renewal not carried' and args.exit_code == 1
+    assert calls == ['clear', 'down', 'stop', 'carried'], 'the failed command keeps the note'

@@ -333,33 +333,85 @@ def retire_after_down(ship: Ship, tmux) -> str | None:
     seat's lifecycle claim (LIFECYCLE_BUSY), which no later pass of the stopped service would settle. Returns the note
     it retired, or None, which leaves everything as it was.
 
-    Only that note goes, and only on a proved complete whole down, read under the ship's service lock (no service runs
-    or starts meanwhile) and every declared seat's lifecycle claim (no seat's up or down runs meanwhile): no declared
-    or undeclared seat has a launch left (formerly_up), and none is held by a down still finishing (down_hold). A
-    stopped recovery, its attempts, the seats it holds down, any other unknown reason, a note naming no seat of this
-    ship, a service or a seat transition that holds its lock, and any record that cannot be read are all kept."""
+    Only that note goes, and only on a proved complete whole down. A first reading, with no lock taken, finds an
+    eligible note or leaves at once: the common path creates no lock. Then, under the ship's service lock (no service
+    runs or starts meanwhile) and every declared seat's lifecycle claim (no seat's up or down runs meanwhile), the
+    state is read again and must be byte for byte the first reading; no launch may be left, by a strict reading
+    (_no_launch_left); and no seat may be held by a down still finishing (down_hold). It writes the state back with
+    only the note gone: its attempts, however many (save would trim them), the seats it holds down, and everything else
+    as they were. A stopped recovery, any other unknown reason or a note that is not text, a note naming no seat of
+    this ship, a service or a seat transition that holds its lock, a changed state, and any record that cannot be read
+    are all kept."""
     from . import lifecycle, servicectl
     from .seat import Seat
     runtime = ship.runtime
     try:
+        first = _eligible(ship, runtime)
+        if first is None:
+            return None
         with ExitStack() as locks:
             locks.enter_context(servicectl.acquire_lock(runtime))
             for name in sorted(ship.seats):
                 locks.enter_context(lifecycle.claim(runtime, name))
-            data = read(runtime)
-            found = LIFECYCLE_BUSY.fullmatch(data['unknown'] or '')
-            if data['stopped'] or found is None or found['seat'] not in ship.seats:
-                return None
-            members, stray = formerly_up(ship, tmux)
-            if members or stray:
+            again = _eligible(ship, runtime)
+            if again is None or again[0] != first[0]:
+                return None  # changed since the first reading: kept for its writer's next reading
+            raw, data, note = again
+            if not _no_launch_left(ship):
                 return None
             if any(down_hold(Seat(ship, spec, tmux)) is not None for spec in ship.seats.values()):
                 return None
-            data['unknown'] = None  # the attempts, the held seats and a stop stay as they are
-            save(runtime, data)
-            return found[0]
+            data['unknown'] = None
+            durable.replace_file(state_path(runtime), json.dumps(data, indent=2, sort_keys=True) + '\n')
+            return note
     except (OSError, ValueError, ShipError):
         return None
+
+
+def _eligible(ship: Ship, runtime: Path) -> tuple[bytes, dict, str] | None:
+    """The saved state's bytes, its reading and its note, where it holds a lifecycle-busy note for a seat of this ship
+    and no stop; None for everything else, an absent or unreadable state included."""
+    try:
+        raw = state_path(runtime).read_bytes()
+        data = read(runtime)
+    except (OSError, ShipError):
+        return None
+    note, stopped = data.get('unknown'), data.get('stopped')
+    if stopped is not None or not isinstance(note, str) or raw != state_path(runtime).read_bytes():
+        return None
+    found = LIFECYCLE_BUSY.fullmatch(note)
+    return (raw, data, note) if found is not None and found['seat'] in ship.seats else None
+
+
+def _no_launch_left(ship: Ship) -> bool:
+    """For a down's retirement alone, strictly: every declared seat's launch file is proved absent (lstat finds no
+    entry; a dangling link or an unreadable folder is not absence), and the trusted folder lists no undeclared seat
+    with any entry at its launch file. Anything that cannot be read is not absence."""
+    for name in ship.seats:
+        try:
+            os.lstat(trusted_files.path(ship.runtime, name, trusted_files.LAUNCH))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    try:
+        entries = list(os.scandir(trusted_files.root(ship.runtime)))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.name in ship.seats:
+            continue
+        try:
+            os.lstat(os.path.join(entry.path, trusted_files.LAUNCH))
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # no launch there, or not a seat's folder at all
+        except OSError:
+            return False
+        return False
+    return True
 
 
 def refused_hold(seat) -> str | None:
