@@ -47,11 +47,63 @@ wait_for = drill.wait_for
 gate = Path(sys.argv[1]) if len(sys.argv) > 1 else None
 release = gate.with_name('file-reports') if gate else None
 observation = {}
+RENDEZVOUS = 60
 
-def expire_wait_at_filing_boundary(exercise, predicate, seconds):
+def round_orders(exercise):
     orders = [m for m in exercise.store.all() if m.kind == 'order' and m.subject == 'drill round 2']
     crew_orders = [order for order in orders if order.to != 'desk']
     assert len(orders) == 6 and len(crew_orders) == 4
+    return orders, crew_orders
+
+def wait_for_report_turns(exercise, predicate, seconds):
+    # The simulator accepts input before running its report command. Wait
+    # for each command's own completed turn, charging the elapsed time to
+    # the matrix once even when scheduling delays the command past expiry.
+    assert seconds == 5 * 2
+    started = time.monotonic()
+    _, orders = round_orders(exercise)
+    crew = {seat.name: seat for seat in exercise.seats() if not seat.session.human}
+    forms = [(order.to, post.delivered_forms(order)) for order in orders]
+
+    def matches(text, variants):
+        return any(input_receipt.same_text(text, form) for form in variants)
+
+    def submitted():
+        keyboard = {name: events(seat.home) for name, seat in crew.items()}
+        return all(any(e['event'] == 'submitted' and matches(e['text'], variants) for e in keyboard[name])
+                   for name, variants in forms)
+
+    def completed():
+        turns = {}
+        for name, seat in crew.items():
+            record = seat.lookup_record()
+            turns[name] = seat.harness.state(record).completed_turns if record else ()
+        ready = True
+        for name, variants in forms:
+            found = [t for t in turns[name] if matches(t.input, variants)]
+            if not found:
+                ready = False
+                continue
+            assert len(found) == 1 and len(found[0].tools) == 1, 'ambiguous report turn'
+            turn = found[0]
+            call = turn.tools[0]
+            assert call.name == 'Bash' and call.failed is False, 'report command failed or unproved'
+            assert turn.ended is not None and turn.successful is True, 'report turn did not succeed'
+        return ready
+
+    # Only submitted work can use the fixture's real-time rendezvous guard.
+    # The matrix alone checks closure, receipts and eligibility for grace.
+    def left(budget):
+        return budget - (time.monotonic() - started)
+
+    assert wait_for(submitted, left(seconds)), 'round 2 orders were not submitted'
+    assert wait_for(completed, left(RENDEZVOUS)), 'report commands did not finish'
+    observation['successful_report_turns'] = len(orders)
+    remaining = left(seconds)
+    return wait_for(predicate, remaining) if remaining > 0 else predicate()
+
+def expire_wait_at_filing_boundary(exercise, predicate, seconds):
+    orders, crew_orders = round_orders(exercise)
 
     def delivered_and_queued():
         for order in crew_orders:
@@ -60,7 +112,7 @@ def expire_wait_at_filing_boundary(exercise, predicate, seconds):
                 return False
         return all(sum(a.accepted for a in exercise.attempts.for_message(order.id)) == 1 for order in orders)
 
-    assert wait_for(delivered_and_queued, 60), 'service never reached the report filing boundary'
+    assert wait_for(delivered_and_queued, RENDEZVOUS), 'service never reached the report filing boundary'
     assert all(exercise.store.closing_report(order) is None for order in crew_orders)
     observation['reports_queued_at_deadline'] = len(crew_orders)
     elapsed = 0.0
@@ -116,6 +168,8 @@ def racing_matrix(self, label):
     self.patience = 5
     if gate:
         drill.wait_for = lambda predicate, seconds: expire_wait_at_filing_boundary(self, predicate, seconds)
+    else:
+        drill.wait_for = lambda predicate, seconds: wait_for_report_turns(self, predicate, seconds)
     try:
         matrix(self, label)
         keyboard = events(worker.home)
@@ -171,6 +225,8 @@ def test_installed_matrix_keeps_its_explicit_lifecycle_after_new_round_orders(
         assert result['race'].pop('reports_queued_at_deadline') == 4
         assert sum('round 2:' in line and 'matching report seen in drop' in line
                    for line in result['lines']) == 4
+    else:
+        assert result['race'].pop('successful_report_turns') == 4
     assert result['race'] == dict(configured_after_order=False, worker_orders={
         sender: dict(submitted=1, accepted=1, closed=True) for sender in ('captain', 'desk')})
     assert not list(Path(env['TMPDIR']).glob('qd-drill-*'))
