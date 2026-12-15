@@ -180,4 +180,4 @@ def test_down_only_explains_the_confirmed_fallback(tmp_path, monkeypatch, path, 
     machine = cli.cmd_down(SimpleNamespace(seat=None, json=True))
     assert json.dumps(output.value(machine)) == json.dumps(['seats down', raw])
     text = cli.cmd_down(SimpleNamespace(seat=None, json=False))
-    assert text == ['seats down', f'{summary}\n  {raw}' if summary else raw]
+    assert text == ['seats down', f'{summary}\n{raw}' if summary else raw]

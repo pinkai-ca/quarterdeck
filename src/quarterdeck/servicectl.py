@@ -640,7 +640,7 @@ def stop(runtime: Path) -> str:
     if summary is None:
         return proof
     result = _StopProof(proof)
-    result.down_text = f'{summary}\n  {proof}'
+    result.down_text = f'{summary}\n{proof}'
     return result
 
 
