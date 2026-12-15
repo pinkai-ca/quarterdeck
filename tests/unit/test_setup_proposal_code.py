@@ -633,9 +633,14 @@ def test_short_preview_output_fails_without_saving(machine, monkeypatch, phase):
     answers.write_text(json.dumps(machine.answers))
     before = machine.snapshot()
 
+    from quarterdeck.harness import setup_programs
+    first = setup_programs.STANDARD_PROGRAMS[0]
+    assert first in machine.available  # so discovery's listing writes its found line
+    listing = f"{setup_programs.label(first)}: found on PATH"  # show_programs' own first program line, nowhere else
+
     class FailingOutput(io.StringIO):
         def write(self, value):
-            needle = {"discovery": "stand-in discovery", "proposal": "Runs on", "code": "Proposal code:"}.get(phase)
+            needle = {"discovery": listing, "proposal": "Runs on", "code": "Proposal code:"}.get(phase)
             if needle is not None and needle in value:
                 return len(value) - 1
             return super().write(value)
