@@ -356,6 +356,12 @@ def test_the_route_is_synthetic_end_to_end_and_opens_nothing_outside_its_server(
         assert str(pinned.resolve()).startswith(str(built.root.resolve()) + os.sep)
         assert pin.sha256 == hashlib.sha256(PROGRAM.read_bytes()).hexdigest()
         assert built.home["server"] == "private"
+        state = json.loads(built.state_file().read_text())
+        assert state == dict(root=str(built.root), window="five_hour", spent=str(built.staged("spent")),
+                             destination=str(built.staged("destination")))
+        assert standin.gate(built.env, str(pinned)) == state  # its --version is answered from the first probe on
+        with pytest.raises(standin.Refused, match="program outside the scratch"):
+            standin.gate(built.env, str(PROGRAM))  # the same file anywhere else answers nothing
         assert built.env["QD_PRIVATE_ROOT"] == str(built.root) and built.env["QD_SHIP"] == str(ship.folder)
         assert built.tmux.sessions() == []  # nothing launched
         assert not (ship.runtime / "seats" / "desk" / "home").exists()

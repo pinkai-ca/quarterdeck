@@ -73,6 +73,19 @@ def generated_origin(base: Path, *, model: str, effort: str) -> Path:
     return origin
 
 
+WINDOWS = ("five_hour", "seven_day")  # claude_spent_turn.WINDOWS
+
+
+def write_state(root: Path, copied: shipmod.Ship, window: str) -> Path:
+    """claude-standin.json: exactly root, spent, destination and window, root being QD_PRIVATE_ROOT."""
+    state = {"root": str(root), "window": window,
+             **{pool: str(copied.pool(pool).config_dir) for pool in POOLS}}
+    path = root / STATE
+    durable.replace_file(path, json.dumps(state, sort_keys=True) + "\n")
+    path.chmod(0o600)
+    return path
+
+
 @dataclass
 class Route:
     ship: shipmod.Ship
@@ -93,9 +106,13 @@ class Route:
 
 
 @contextmanager
-def route(*, model: str = "claude-haiku-5-5", effort: str = "low", life: int = LIFE, where: Path | None = None):
+def route(*, model: str = "claude-haiku-5-5", effort: str = "low", window: str = "five_hour", life: int = LIFE,
+          where: Path | None = None):
     """Build the throwaway, yield it, and always tear it down; the teardown's retained words are on Route.retained,
-    never raised. A private home judged 'not private' refuses before anything runs in it."""
+    never raised. A private home judged 'not private' refuses before anything runs in it. The stand-in's state file
+    is written here, once, as soon as the pools are staged: before any program pin, version probe or start."""
+    if window not in WINDOWS:
+        raise ValueError("a refused window is five_hour or seven_day")
     base = Path(tempfile.mkdtemp(prefix="qd-standin-origin-", dir=where))
     parent = Path(tempfile.mkdtemp(prefix="qd-standin-", dir=where))
     tmux = owned = folder = roots = None
@@ -114,6 +131,7 @@ def route(*, model: str = "claude-haiku-5-5", effort: str = "low", life: int = L
         pool_fence.mark(parent, life=life)
         pool_fence.stage_copy(parent, folder, origin_folder, socket=None)  # before anything of it starts
         copied = shipmod.load(folder)
+        write_state(parent, copied, window)  # the stand-in's gate needs it from its very first --version
         shipmod.fence(copied)
         shipmod.stage_program_pin(origin, copied, "claude")
         copied = shipmod.load(folder)
