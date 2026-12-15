@@ -1340,7 +1340,8 @@ class TaskNoticeQueue:
             self.hold('task-callback-turn-unproved', pending)
             return False
         task = self.background.failed_notice_task(pending)
-        if pending.notice.call in self.earlier_calls or task is None or task.timeout_ack.prompt == prompt:
+        if (pending.notice.call in self.earlier_calls or task is None
+                or self.background.failed_ack(task).prompt == prompt):
             self.hold('failed-bash-acknowledgement-unproved', pending)
             return False
         self.callback = FailedBashCallback(pending, prompt, uuid, at)
@@ -2277,12 +2278,18 @@ class BackgroundBash:
         return (self.owns_notice(task, pending, acknowledgement, versions)
                 and pending.text == shell_notice_text(task, 'completed', acknowledgement))
 
+    @staticmethod
+    def failed_ack(task):
+        """The acknowledgement a failed notice is checked against: a timed-out call's, as measured before, else an
+        explicit background call's own measured acknowledgement (2.1.331). Never an absorbed or a watch's one."""
+        return task.timeout_ack if task.timeout_ack is not None else task.bash_ack
+
     def failed_notice_task(self, pending):
         task = self.tasks.get(pending.notice.call)
-        if (task is None or not self.owns_notice(task, pending, task.timeout_ack)
-                or task.timeout_ack.named_by_command):  # its failed form is not measured
+        ack = self.failed_ack(task) if task is not None else None
+        if (ack is None or not self.owns_notice(task, pending, ack)
+                or ack.named_by_command):  # its failed form is not measured
             return None
-        ack = task.timeout_ack
         summary = FAILED_BASH.fullmatch(pending.text.partition('<summary>')[2].partition('</summary>')[0])
         if summary is not None and summary[1] == ack.description:
             expected = shell_notice_text(task, 'failed', ack, exit_code=summary[2])
