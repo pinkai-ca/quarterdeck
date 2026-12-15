@@ -4527,6 +4527,28 @@ class Service:
         except Exception:
             return False
 
+    def _limit_refused_proved(self, seat: Seat) -> bool:
+        reader = getattr(seat.harness, 'limit_refused_turn', None)
+        if not callable(reader) or not quota.current_walled(seat, self.ledger):
+            return False
+        try:
+            launched, record = seat.launched(), seat.record()
+            if launched is None or record is None:
+                return False
+            refused = reader(record)
+            if refused is None or refused.at < datetime.fromisoformat(launched.at):
+                return False  # a refusal before this launch belongs to another, possibly on another subscription
+            state, hold = idle.move_reading(seat)
+        except (OSError, ValueError, TypeError, ShipError):
+            return False
+        if state is None or hold is None or hold.dimension != 'turn-open' or state.turn_open is not True:
+            return False
+        rest = idle.check(replace(state, turn_open=False))
+        # The turn stays uncounted, so its last input has no completed turn: the refusal is the end the move counts.
+        # Completion is the check's last: everything before it (queue, input, tools) has passed.
+        return rest is None or (rest.dimension == 'completion' and state.last_input_at is not None
+                                and state.last_input_at <= refused.at)
+
     def not_idle_at_wall(self, seat: Seat) -> str | None:
         hold = self._wall_idle_hold(seat)
         return hold.reason if hold is not None else None
