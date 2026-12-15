@@ -148,12 +148,20 @@ def selection_label(selected: dict | None) -> str:
     return 'targets: ' + ', '.join(selected['targets'])
 
 
+def _claude_standing(record) -> list[str]:
+    """The Claude-only standing files as the run's own selectors took them, paths only; nothing for older receipts."""
+    from .standing import claude_line
+    line = claude_line(record)
+    return [f'- {line}'] if line else []
+
+
 def render(result: dict, console: str, failures: list[dict]) -> str:
     target, runner, outcome = result['target'], result['runner'], result['outcome']
     counts = result.get('evidence', {}).get('counts') or {}
     observed = result.get('evidence', {}).get('observed_at_least') or {}
     out = [f'# Test run {result["run"]}', '',
            f'- selection: **{selection_label(result.get("selection"))}**',
+           *_claude_standing(result.get('standing_claude_only')),
            f'- status: **{outcome["status"]}**',
            f'- exits: wrapper {outcome["wrapper_exit"]}, pytest {outcome.get("pytest_exit")}, '
            f'signal {outcome.get("signal")}, cleanup {result.get("cleanup", {}).get("outcome")}',

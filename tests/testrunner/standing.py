@@ -65,8 +65,75 @@ GROUPS = {
     'Release qualification': (
         'tests/unit/test_claude_qualification.py',
     ),
+    # Every test file that calls Service.deliveries (directly, or through a module helper or an alias), but the three
+    # slow ones (SERVICE_CHANGED) and those run on Claude alone (CLAUDE_ONLY_GROUPS). Kept whole by
+    # test_standing_delivery_callers.
+    'Delivery callers': (
+        'tests/unit/test_stop_wake_composition.py',
+        'tests/contract/test_flag_wrap.py',
+        'tests/integration/test_delivery_hold_routes.py',
+        'tests/integration/test_lost_journal_door.py',
+        'tests/integration/test_marked_handoff_carriage.py',
+        'tests/integration/test_refresh_handoff_held.py',
+        'tests/integration/test_seat_exit_orders.py',
+        'tests/integration/test_structure_outcome.py',
+        'tests/integration/test_upgrade_rebrief.py',
+        'tests/unit/test_codex_fast_draft_delivery.py',
+        'tests/unit/test_codex_wrap_transport.py',
+        'tests/unit/test_delivery_reading.py',
+        'tests/unit/test_delivery_store_append.py',
+        'tests/unit/test_door_choice_once.py',
+        'tests/unit/test_door_named_signs.py',
+        'tests/unit/test_door_waits_while_screening.py',
+        'tests/unit/test_hand_door_one_order.py',
+        'tests/unit/test_human_wake_claude_validation.py',
+        'tests/unit/test_idle_cadence.py',
+        'tests/unit/test_input_receipt.py',
+        'tests/unit/test_pending_delivery.py',
+        'tests/unit/test_priority_delivery.py',
+        'tests/unit/test_receipt_display_queue.py',
+        'tests/unit/test_receipt_rows.py',
+        'tests/unit/test_seat_exit.py',
+        'tests/unit/test_thinking_recovery.py',
+        'tests/unit/test_thread_settlement.py',
+        'tests/unit/test_undeclared_launch_pool.py',
+    ),
 }
 FILES = tuple(path for group in GROUPS.values() for path in group)
+
+# The slow delivery callers: standing only when the target's service may have changed (service_changed).
+SERVICE_CHANGED = (
+    'tests/integration/test_lock_first_busy_waits.py',
+    'tests/unit/test_door_unread_screen.py',
+    'tests/unit/test_program_rollout.py',
+)
+SERVICE = 'src/quarterdeck/service.py'
+
+
+def service_changed(top: Path) -> bool:
+    """The target checkout at main or behind it, or with its service not proved unchanged since its merge base with
+    main (a change, an error or no Git): the slow delivery callers run. Only a later commit that leaves it unchanged
+    goes without them."""
+    from .gitops import MAIN, ok
+    return ok(top, 'merge-base', '--is-ancestor', 'HEAD', MAIN) or not ok(
+        top, 'diff', '--quiet', '--no-ext-diff', '--no-textconv', '--merge-base', MAIN, 'HEAD', '--', SERVICE)
+
+
+def ordinary(top: Path) -> tuple:
+    """The ordinary standing files for this target: always FILES, then SERVICE_CHANGED where service_changed."""
+    return FILES + (SERVICE_CHANGED if service_changed(top) else ())
+
+# Standing files run on Claude alone (the signing run, with --claude-standing): never added to an ordinary run, and
+# shown on every run as selected, covered, partial, omitted or absent by its actual selectors (claude_coverage).
+CLAUDE_ONLY_GROUPS = {
+    'Delivery callers on Claude': (
+        'tests/integration/test_jail_journal_defences.py',
+        'tests/integration/test_jail_trusted_folder.py',
+        'tests/integration/test_pr_screen_alarm_case.py',
+    ),
+}
+CLAUDE_ONLY = tuple(path for group in CLAUDE_ONLY_GROUPS.values() for path in group)
+COVERAGE = ('selected', 'covered', 'partial', 'omitted', 'absent')
 FAST_DIRS = ('tests/unit', 'tests/contract')
 
 # These cases check the literal pytest arguments even when their directory
@@ -89,9 +156,12 @@ def split_target(item: str) -> tuple[Path, str]:
     return path, node
 
 
-def expand(top: Path, targets: list[str]) -> tuple[list[str], list[str]]:
-    """Resolve selectors once, against the target (which may predate some checks)."""
-    present = {name for name in FILES if (top / name).is_file()}
+def expand(top: Path, targets: list[str], *, claude: bool = False) -> tuple[list[str], list[str]]:
+    """Resolve selectors once, against the target (which may predate some checks). With claude the Claude-only
+    standing files are added after the ordinary ones, the same way; their absence is told by claude_coverage alone."""
+    usual = ordinary(top)
+    standing = usual + (CLAUDE_ONLY if claude else ())
+    present = {name for name in standing if (top / name).is_file()}
     if not present:
         return targets, []  # other projects, including the runner's synthetic fixtures
 
@@ -104,7 +174,7 @@ def expand(top: Path, targets: list[str]) -> tuple[list[str], list[str]]:
             node = ''
             item = str(path)
         unique.setdefault((path, node), item)
-    for name in FILES:
+    for name in standing:
         if name in present:
             unique.setdefault((Path(name), ''), name)
 
@@ -120,11 +190,52 @@ def expand(top: Path, targets: list[str]) -> tuple[list[str], list[str]]:
                     path.match('test_*.py') or path.match('*_test.py') or (top / path).is_dir()):
                 continue
         selected.append(item)
-    return selected, [name for name in FILES if name not in present]
+    return selected, [name for name in usual if name not in present]
 
 
 def fast_selectors(targets: list[str]) -> bool:
-    """Recognize old directory-only receipts and ordered standing additions."""
+    """Recognize old directory-only receipts and ordered standing additions, Claude-only ones last."""
     dirs = [name for name in FAST_DIRS if name in targets]
-    extra = [name for name in FILES if name.startswith('tests/integration/') and name in targets]
+    extra = [name for name in FILES + SERVICE_CHANGED + CLAUDE_ONLY
+             if name.startswith('tests/integration/') and name in targets]
     return bool(dirs) and targets == dirs + extra
+
+
+def claude_coverage(top: Path, requested: list[str], *, included: bool, whole: bool = False) -> dict:
+    """Each Claude-only standing file by what the run's own selectors do with it, paths only: absent from the target;
+    covered by the selectors as given (the whole project, a named directory or its whole path); selected by
+    --claude-standing; partial where only nodes of it were named; omitted otherwise. Nothing unscheduled is claimed."""
+    given = [split_target(item) for item in requested]
+    found = {kind: [] for kind in COVERAGE}
+    for name in CLAUDE_ONLY:
+        path = Path(name)
+        if not (top / name).is_file():
+            kind = 'absent'
+        elif whole or any(not node and (named == path or named in path.parents) for named, node in given):
+            kind = 'covered'
+        elif included:
+            kind = 'selected'
+        elif any(node and named == path for named, node in given):
+            kind = 'partial'
+        else:
+            kind = 'omitted'
+        found[kind].append(name)
+    return {'included': included, **found}
+
+
+CLAUDE_LABELS = {  # each kind of the record, named for what the selection did with the file, never what ran
+    'selected': 'selected by --claude-standing',
+    'covered': 'already covered by the selection',
+    'partial': 'node-only selection',
+    'omitted': 'omitted from the selection',
+    'absent': 'absent from the target',
+}
+
+
+def claude_line(coverage: dict | None) -> str | None:
+    """One line for the console and the report from the receipt's record: each nonempty kind with its paths. It says
+    what the selection holds, before pytest starts, and nothing of what ran. None for a run without the record."""
+    if not isinstance(coverage, dict):
+        return None
+    parts = [f'{CLAUDE_LABELS[kind]}: {", ".join(coverage[kind])}' for kind in COVERAGE if coverage.get(kind)]
+    return 'Claude-only standing files: ' + '; '.join(parts) if parts else None

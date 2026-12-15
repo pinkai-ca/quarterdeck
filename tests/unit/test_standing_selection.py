@@ -32,12 +32,13 @@ def receipt(selection):
 
 
 def test_canonical_groups_are_whole_existing_files_and_already_expanded_lists_are_stable():
-    assert len(set(standing.FILES)) == len(standing.FILES) == 36
+    assert len(set(standing.FILES)) == len(standing.FILES) == 64  # the 36 before, then 28 delivery callers
     assert all(name.startswith('tests/') and name.endswith('.py') and (TOP / name).is_file()
                for name in standing.FILES)
-    supplied = [OTHER, *reversed(standing.FILES)]
+    usual = standing.ordinary(TOP)  # FILES, and the slow callers where this checkout's service may have changed
+    supplied = [OTHER, *reversed(usual)]
     assert select(*supplied)['targets'] == supplied
-    assert select(OTHER)['targets'] == [OTHER, *standing.FILES]
+    assert select(OTHER)['targets'] == [OTHER, *usual]
 
 
 def test_standing_node_becomes_one_whole_file_at_first_position_and_other_nodes_survive():
@@ -45,9 +46,9 @@ def test_standing_node_becomes_one_whole_file_at_first_position_and_other_nodes_
     node = OTHER + '::Test::test_case[a//b::c]'
     another = OTHER + '::Test::test_case[d]'
     selected = select('./' + first + '::test_a', node, './' + node, another, first, first + '::test_b')
-    assert selected['targets'] == [first, node, another, *(p for p in standing.FILES if p != first)]
+    assert selected['targets'] == [first, node, another, *(p for p in standing.ordinary(TOP) if p != first)]
     full, nodes = selection_check.recorded_selectors(receipt(selected))
-    assert full == set(map(PurePosixPath, standing.FILES))
+    assert full == set(map(PurePosixPath, standing.ordinary(TOP)))
     assert nodes == {PurePosixPath(OTHER)}
 
 
@@ -63,7 +64,7 @@ def test_directories_in_either_order_cover_only_their_descendants(tmp_path):
 
 
 def test_duplicate_nodes_and_whole_file_aliases_are_coalesced():
-    assert select(OTHER + '::test_a', OTHER, './' + OTHER, CHECK)['targets'] == [OTHER, *standing.FILES]
+    assert select(OTHER + '::test_a', OTHER, './' + OTHER, CHECK)['targets'] == [OTHER, *standing.ordinary(TOP)]
 
 
 @pytest.mark.parametrize('node', sorted(standing.EXPLICIT))
@@ -99,7 +100,7 @@ def test_older_target_records_absence_and_only_names_existing_files(tmp_path):
     make_files(tmp_path, CHECK, ENDPOINT)
     selected = select(CHECK, top=tmp_path)
     assert selected['targets'] == [CHECK, ENDPOINT]
-    assert selected['standing_absent'] == [p for p in standing.FILES if p not in (CHECK, ENDPOINT)]
+    assert selected['standing_absent'] == [p for p in standing.ordinary(tmp_path) if p not in (CHECK, ENDPOINT)]
     fast = select(top=tmp_path)
     assert fast['targets'] == ['tests/unit', ENDPOINT]
     assert fast['standing_absent'] == selected['standing_absent']

@@ -26,6 +26,9 @@ def parser() -> argparse.ArgumentParser:
                        help='existing unit/contract directories plus standing tests, 16 workers by default; neither: whole project at 8')
     lanes.add_argument('--whole', dest='lane', action='store_const', const='whole',
                        help='every test, 8 workers by default; required for a signing run')
+    p.add_argument('--claude-standing', action='store_true',
+                   help='fast and named runs on Claude (the signing run): also take the Claude-only standing files; '
+                        'every run records them as selected, covered, partial, omitted or absent')
     p.add_argument('--target', help='the worktree to test (default: the one the current directory is in)')
     p.add_argument('--ci-layout', action='store_true',
                    help='use an independent owned repository and CI pytest/disk layout inside required memory storage (local tools only)')

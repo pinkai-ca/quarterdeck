@@ -81,6 +81,7 @@ def selection(args, top: Path) -> dict:
     """Resolve a lane against the target project, without starting a test or changing files."""
     targets = list(args.targets)
     lane = getattr(args, 'lane', None)
+    claude = bool(getattr(args, 'claude_standing', False))
     if lane is not None and targets:
         raise Refused('--fast and --whole cannot be combined with named targets')
     name = 'targets' if targets else (lane or 'fast')
@@ -93,6 +94,8 @@ def selection(args, top: Path) -> dict:
             name, reason = 'whole', 'no tests/unit or tests/contract'
             # The old project-wide pytest discovery, including projects with tests at their root.
     elif name == 'whole':
+        if claude:
+            raise Refused('--claude-standing is for fast and named runs; --whole already takes every test')
         targets = ['tests']
     maximum = 16 if name == 'fast' else 8
     workers = maximum if args.workers is None else args.workers
@@ -100,7 +103,7 @@ def selection(args, top: Path) -> dict:
         raise Refused(f'-n takes 0 to {maximum} workers for {name}')
     absent = []
     if name != 'whole':
-        targets, absent = standing.expand(top, targets)
+        targets, absent = standing.expand(top, targets, claude=claude)
     selected = {'name': name, 'targets': targets, 'workers': workers, 'slots': 2 if name == 'fast' else 1}
     if absent:
         selected['standing_absent'] = absent
@@ -109,11 +112,27 @@ def selection(args, top: Path) -> dict:
     return selected
 
 
+def claude_standing(args, top: Path, selected: dict) -> dict | None:
+    """The receipt's record of the Claude-only standing files, by the run's own selectors (standing.claude_coverage);
+    None for a project with neither standing set, as before. Paths and kinds only."""
+    if not any((top / path).is_file() for path in standing.FILES + standing.SERVICE_CHANGED + standing.CLAUDE_ONLY):
+        return None
+    if selected['name'] == 'targets':
+        requested = list(args.targets)  # the selectors as given, before the standing files were added
+    elif selected['name'] == 'fast':
+        requested = [path for path in standing.FAST_DIRS if (top / path).exists()]
+    else:
+        requested = []
+    return standing.claude_coverage(top, requested, included=bool(getattr(args, 'claude_standing', False)),
+                                    whole=selected['name'] == 'whole')
+
+
 class Runner:
     def __init__(self, args, runner_files: list[Path]):
         self.args = args
         self.ci_layout = getattr(args, 'ci_layout', False)
         self.selection = None  # resolve only once the run's target project is known
+        self.claude_standing = None  # the Claude-only standing files' record, with the selection
         self.runner_files = runner_files
         self.signal = None
         self.timed_out = False
@@ -322,11 +341,14 @@ class Runner:
             with self.time_limit():
                 target = gitops.resolve(Path(args.target) if args.target else Path.cwd())
                 self.selection = selection(args, target.top)
+                self.claude_standing = claude_standing(args, target.top, self.selection)
                 args.workers = self.selection['workers']
                 print('testrun: ' + report.selection_label(self.selection), flush=True)
                 if self.selection.get('standing_absent'):
                     print('testrun: standing files absent from target: ' +
                           ', '.join(self.selection['standing_absent']), flush=True)
+                if line := standing.claude_line(self.claude_standing):
+                    print('testrun: ' + line, flush=True)
                 problems = gitops.dirty(target.top)
                 if problems:
                     shown = '\n  '.join(problems[:20]) + ('\n  ...' if len(problems) > 20 else '')
@@ -410,6 +432,7 @@ class Runner:
         clean.record(root, run, self.state)
         os.close(root.child(RESULTS, run, 'sessions'))
         result = {'run': run, 'change': change, 'selection': self.selection,
+                  **({'standing_claude_only': self.claude_standing} if self.claude_standing is not None else {}),
                   'mode': 'ci-layout' if self.ci_layout else 'isolated',
                   'ci_full_invocation': bool(self.ci_layout and self.selection is not None and self.selection['name'] == 'whole'
                                              and args.workers == 8), 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'),

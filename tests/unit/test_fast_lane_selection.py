@@ -14,8 +14,11 @@ def chosen(*arguments, top=None):
                          top if top is not None else Path(__file__).resolve().parents[2])
 
 
-FAST = ['tests/unit', 'tests/contract', 'tests/integration/test_drill_round2.py',
-        'tests/integration/test_up_local_endpoint.py', 'tests/integration/test_lifecycle_coordination.py']
+TOP = Path(__file__).resolve().parents[2]
+FIRST = ['tests/integration/test_drill_round2.py', 'tests/integration/test_up_local_endpoint.py',
+         'tests/integration/test_lifecycle_coordination.py']  # the standing integration files before the callers
+FAST = ['tests/unit', 'tests/contract', *(path for path in standing.ordinary(TOP) if path.startswith('tests/integration/'))]
+assert FAST[2:5] == FIRST  # they keep their place, first
 
 
 @pytest.mark.parametrize('arguments', [(), ('--fast',)])
@@ -33,7 +36,8 @@ def test_signing_requires_an_explicit_whole_choice():
 
 def test_named_targets_keep_order_node_and_their_default_workers():
     paths = ['tests/unit/example.py::test_sample', 'tests/contract/example.py']
-    assert chosen(*paths) == {'name': 'targets', 'targets': [*paths, *standing.FILES], 'workers': 8, 'slots': 1}
+    assert chosen(*paths) == {'name': 'targets', 'targets': [*paths, *standing.ordinary(TOP)], 'workers': 8,
+                              'slots': 1}
 
 
 @pytest.mark.parametrize('lane,workers', [('--fast', 0), ('--fast', 2), ('--fast', 16),
@@ -76,7 +80,7 @@ def test_selection_is_pure_and_direct_runner_callers_can_omit_lane():
     args = SimpleNamespace(targets=['tests/unit/example.py'], workers=2)
     before = deepcopy(args)
     assert run.selection(args, Path(__file__).resolve().parents[2]) == {
-        'name': 'targets', 'targets': ['tests/unit/example.py', *standing.FILES], 'workers': 2, 'slots': 1,
+        'name': 'targets', 'targets': ['tests/unit/example.py', *standing.ordinary(TOP)], 'workers': 2, 'slots': 1,
     }
     assert vars(args) == vars(before)
 
