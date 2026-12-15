@@ -290,6 +290,35 @@ def ship_sessions(tmux: "Tmux", ship) -> list[str]:
             if title in titles and tmux.session_environment(title, "QD_SHIP") == str(ship.folder)]
 
 
+RUNTIME_DIR = 'XDG_RUNTIME_DIR'
+# What systemd-run --user reaches the user's manager by: its private socket under the runtime folder, or the bus.
+MANAGER_VARIABLES = (RUNTIME_DIR, 'DBUS_SESSION_BUS_ADDRESS')
+
+
+def _manager_reach(env):
+    """The environment systemd-run --user runs with, and the env(1) words that give tmux back its declared one.
+
+    systemd-run reaches the manager under $XDG_RUNTIME_DIR, and falls back to the session bus only where that is unset
+    (systemd 259). A server declared with a runtime folder other than the caller's, such as the release check's private
+    home, could not reach it: its probe and its scope run with the caller's own manager variables, and after the
+    scope's '--' env(1) sets each declared value back, or unsets one the declaration does not have, so the server's
+    process and global environment are exactly the declared ones and none of the caller's bus details leaks into it.
+    Equal folders, an undeclared environment or a caller without one are left exactly as declared."""
+    if env is None:
+        return env, ()
+    own, declared = os.environ.get(RUNTIME_DIR), env.get(RUNTIME_DIR)
+    if not own or declared is None or declared == own:
+        return env, ()
+    manager = dict(env)
+    for name in MANAGER_VARIABLES:
+        if name in os.environ:
+            manager[name] = os.environ[name]
+        else:
+            manager.pop(name, None)  # never one the caller does not have
+    changed = [name for name in MANAGER_VARIABLES if manager.get(name) != env.get(name)]
+    unset = [word for name in changed if name not in env for word in ('-u', name)]
+    return manager, (*unset, *(f'{name}={env[name]}' for name in changed if name in env))
+
 class Tmux:
     """A tmux server: a ship's own by its socket, or an owned absolute endpoint in tests.
 
@@ -472,7 +501,7 @@ class Tmux:
             env = {**(os.environ if env is None else env), OWNER: self._owned.nonce}
             from .servicectl import in_service_scope
             if in_service_scope():
-                command = self._in_own_scope(command, env)
+                command, env = self._in_own_scope(command, env)
         if self.ship and not self.legacy and args and args[0] == 'new-session':
             # The ship's own server starts, and tmux copies a client's desktop variables into each new session, from
             # a declared environment, never the caller's: every seat it runs inherits it.
@@ -484,7 +513,7 @@ class Tmux:
                 if '-N' not in address:
                     command = ['tmux', '-u', *address, '-N', *args]
             else:
-                command = self._in_own_scope(command, env)
+                command, env = self._in_own_scope(command, env)
         bound = self.command_timeout if self.command_timeout is not None else (PRIVATE_COMMAND_WAIT if self._private else None)
         try:
             done = self._runner(command, input=stdin, capture_output=True, text=True, env=env, timeout=bound)
@@ -514,19 +543,30 @@ class Tmux:
             return False
         return done.returncode == 0
 
-    def _in_own_scope(self, command: list[str], env) -> list[str]:
+    def _in_own_scope(self, command: list[str], env) -> tuple[list[str], dict | None]:
         """The ship's server is born in a transient systemd scope of its own, as the service is, never in its caller's
         (the service's own scope, or a person's pane): it belongs to neither, and outlives both. Where systemd-run or
-        the user's manager cannot be reached, only an ordinary caller can supply the fallback scope."""
+        the user's manager cannot be reached, only an ordinary caller can supply the fallback scope. Returns the
+        command and the environment it runs with: a server whose runtime folder is not the caller's asks for its
+        scope with the caller's manager variables, and is still born with exactly its own (_manager_reach)."""
+        import shutil
         from types import SimpleNamespace
         from .servicectl import in_service_scope, scope_unit, scoped
+        manager, restore = _manager_reach(env)
         scope, why = scoped(SimpleNamespace(name=self.name or 'ship'),
-                            env, kind='tmux-server', run=self._runner)
+                            manager, kind='tmux-server', run=self._runner)
+        program = None
+        if scope and restore:
+            program = shutil.which('env', path=manager.get('PATH'))
+            if program is None:
+                scope, why = [], "env is absent, which gives the server its own runtime folder"
         if not scope and in_service_scope():
             raise TmuxError(f'tmux server needs a separate scope to keep seats out of the service scope: {why}')
         self.started_server = (f"tmux server started in its own scope {scope_unit(scope)}" if scope else
                                f"tmux server started in the caller's scope: {why}")
-        return [*scope, *command]
+        if not scope:
+            return command, env
+        return [*scope, *((program, *restore) if restore else ()), *command], manager
 
     # -- sessions and windows ----------------------------------------------------------
 
