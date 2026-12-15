@@ -10,7 +10,7 @@ from .ledger import Budget, Ledger, PLUS_NOTE, UNATTRIBUTED, figure
 from .provenance import UNKNOWN
 from .ship import Ship
 from .usage_cache import Reading, parse, skipped_access_read
-from . import keyfile, providers
+from . import keyfile, ledger_notice, providers
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,7 @@ def notes(data: dict) -> list[str]:
             detail += (f" · row {row['row_type']}, message role {row['message_role']}, "
                        f"block {row['block_type']}, content {content}")
         found.append(f"stream row limit: {Path(row['record']).name} · {path} ({row['size']:,} encoded bytes){read}{detail}")
-    return found
+    return found + ledger_notice.lines(data)
 
 
 def collect(book: Ledger, ship: Ship | None = None, *, by: str | None = None, tools: bool = False) -> dict:
@@ -81,6 +81,7 @@ def collect(book: Ledger, ship: Ship | None = None, *, by: str | None = None, to
         data['accounting_note'] = 'accounting catching up: historical figures and key spend are last known'
     if ship is not None:
         data.update(providers.identities(ship))
+        data.update(ledger_notice.read(ship))
     if tools:
         return {**data, "rows": [ToolRow(*r) for r in book.tools()]}
     if by:
@@ -127,12 +128,13 @@ def collect(book: Ledger, ship: Ship | None = None, *, by: str | None = None, to
 def missing(*, by: str | None = None, tools: bool = False, ship: Ship | None = None) -> dict:
     return {"available": False, "reason": "no ledger yet: the service writes it once the ship is up",
             "kind": "tools" if tools else "rollup" if by else "pools", "by": by,
+            **(ledger_notice.read(ship) if ship else {}),
             "rows": [], "windows": [], **(providers.identities(ship) if ship else {"pools": [], "harnesses": []})}
 
 
 def render(data: dict) -> list[str]:
     if not data["available"]:
-        return [data["reason"]]
+        return [data["reason"], *ledger_notice.lines(data)]
     if data["kind"] == "rollup":
         lines = render_rollup(data)
     elif data["kind"] == "tools":

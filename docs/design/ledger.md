@@ -6,6 +6,14 @@ A page of [the design](../DESIGN.md).
 
 The Ledger accounts for ended turns, provider allowances and machine use by pool, seat and order. Native records supply measurements; missing evidence is counted and marked rather than guessed. One SQLite file lives in runtime. The service is its only writer; status, watch and ledger commands open it read-only and never migrate it or replay history. Idempotent ingestion counts each turn once.
 
+### Known missing turns
+
+The ship's first officer can file one outstanding notice using previously approved counts. For example, `qd ledger-notice --through 2024-05-04 --turns 9 --record 6:worker-1 --record 3` labels the records by their order. Give a count alone for an anonymous record. Never supply a record name, identifier or path. Include a declared crew seat only when approved for publication. The counts must add up to the total. The command does not inspect records or establish the approval.
+
+The notice lives in `runtime/ledger-notice`, separate from the database. The complete file is published once under the ordinary storage policy. Repeating the same filing leaves it unchanged. A different filing is refused. Only a proved correction may retire it. Neither recovery acknowledgment nor `doctor --fix` clears it.
+
+Local `qd ledger` readings include the notice in their notes and in the optional JSON field `ledger_notice`, even without a book. `qd doctor` reports whether it can read the notice. Both show the shortfall separately from measured figures and report an unreadable notice without quoting it. A seat no longer declared on a crew session loses its displayed name.
+
 ### Measurements and cost
 
 Each turn stores tokens by reported billing class, program-stated cost, tool calls/durations/verdicts, elapsed time and charged subagent turns. The headline separates cached reads, uncached reads and writes. An unreported token class inside an actual measurement is zero; an absent or malformed whole measurement is unknown. Measured siblings still contribute, and incomplete totals carry `+` meaning at least this much. Explicit measured zero is complete.

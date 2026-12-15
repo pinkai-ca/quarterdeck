@@ -520,6 +520,11 @@ def build_parser() -> argparse.ArgumentParser:
     recovery = p.add_mutually_exclusive_group()
     recovery.add_argument('--recover', action='store_true', help='check the ledger and preserve/rebuild it if malformed; service must be stopped')
     recovery.add_argument('--clear-recovery', action='store_true', help='acknowledge ledger recovery alarms; keep all evidence')
+    p = verb("ledger-notice", cmd_ledger_notice, "file approved missing turn counts for this ship")
+    p.add_argument("--through", required=True, action="append", metavar="YYYY-MM-DD")
+    p.add_argument("--turns", required=True, action="append", metavar="TOTAL")
+    p.add_argument("--record", required=True, action="append", metavar="COUNT[:PUBLIC_SEAT]",
+                   help="once per record in approved order, count alone for an anonymous record")
     p = verb("service", cmd_service, "run the ship's service in the foreground (qd up starts it detached)")
     settle = p.add_mutually_exclusive_group()
     settle.add_argument('--settle-barrier', action='store_true',
@@ -2303,6 +2308,20 @@ def cmd_service(args: argparse.Namespace) -> str | None:
         raise
 
 
+def cmd_ledger_notice(args: argparse.Namespace) -> str:
+    from . import ledger_notice, retry_caller
+    ship = load_ship(args)
+    try:
+        officer = retry_caller.admit(ship).seat
+    except ShipError:
+        officer = None
+    if not officer:
+        raise ShipError("only this ship's first officer can file a ledger notice")
+    if len(args.through) != 1 or len(args.turns) != 1:
+        raise ShipError("supply --through and --turns exactly once each")
+    return ledger_notice.file(ship, args.through[0], args.turns[0], args.record)
+
+
 def cmd_ledger(args: argparse.Namespace) -> Reading:
     ship = load_ship(args)
     if getattr(args, 'crews', False) or getattr(args, 'crew', None) is not None:  # presence: an empty --crew too
@@ -2383,7 +2402,8 @@ def cmd_doctor(args: argparse.Namespace) -> Reading | list[str]:
                        lambda d: [str(c) for c in d["checks"]])
     found = doctor.checks(ship)
     lines = [str(c) for c in found]
-    failed = [c for c in found if not c.passed]
+    # A missing-turn notice stays for a proved correction, even if its file cannot be read.
+    failed = [c for c in found if not c.passed and c.name != doctor.NOTICE]
     if failed and args.fix:
         lines += ["", "the failures handed to a seat:"] + [str(c) for c in doctor.fix(ship, failed, Tmux.for_ship(ship))]
         found = doctor.checks(ship)

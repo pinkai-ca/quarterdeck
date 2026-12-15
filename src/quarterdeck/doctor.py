@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import copy_state, credential, endpoint, fleet, harness as harnesses, install, post, providers, sandbox, servicectl, shutdown, watch
-from . import key_proof, keyfile, ledger
+from . import key_proof, keyfile, ledger, ledger_notice
 from .drill import Check, wait_for
 from .headlines import disk_line
 from .harness import claude_sign_in
@@ -34,6 +34,7 @@ from . import ship as shipmod
 from .tmux import Tmux
 
 PATIENCE = 600.0  # a fix is a turn of real work
+NOTICE = "ledger notice"
 
 
 
@@ -93,6 +94,8 @@ def checks(ship: Ship) -> list[Check]:
             found.append(Check("delivery startup", False, reason))
     found.append(native_record_check(ship.runtime, declared))
     found.append(accounting_completion_check(ship.runtime))
+    if notice := ledger_notice.read(ship):
+        found.append(Check(NOTICE, 'error' not in notice['ledger_notice'], ' · '.join(ledger_notice.lines(notice))))
     low = watch.disks([ship.runtime, ship.workspace, Path(tempfile.gettempdir())])
     found.append(Check("disk", not low, "room on every filesystem the ship writes to" if not low
                        else "nearly full: " + ", ".join(disk_line(row) for row in low)))
