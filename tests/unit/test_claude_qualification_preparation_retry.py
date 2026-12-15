@@ -172,6 +172,8 @@ NEAR = {
         **json.loads(world.first['started.json']),
         'candidate': {**json.loads(world.first['started.json'])['candidate'], 'sha256': 'e' * 64}}),
         qualification.FIRST_NOT_RETRIABLE),
+    'non-canonical-started': (lambda world: write(world, 'started.json', world.first['started.json'] + b' '),
+                              qualification.FIRST_NOT_RETRIABLE),
     'started-extra-key': (lambda world: write(world, 'started.json', {**json.loads(world.first['started.json']),
                                                                        'retry': {}}),
                           qualification.FIRST_NOT_RETRIABLE),
@@ -239,3 +241,43 @@ def test_the_two_earlier_shapes_never_read_as_this_one(tmp_path):
         qualification._preparation_attempt(world.origin.runtime, world.candidate.sha256)
     assert str(refused.value) == qualification.FIRST_NOT_RETRIABLE
     assert qualification._retriable_first(world.origin.runtime, world.candidate.sha256)[2] == 'baseline'
+
+
+def test_the_claim_is_this_ships_exact_entry(world):
+    first, claim, _ = qualification._retriable_first(world.origin.runtime, world.candidate.sha256)
+    assert world.first['started.json'] == forms.canonical(claim)
+    entry = qualification._entry(world.origin, world.candidate, forms.Artifact(
+        qualification.releases._active_version(world.origin.program_pins[forms.PROGRAM]),
+        world.origin.program_pins[forms.PROGRAM].sha256))
+    assert sha256(forms.canonical(entry)).hexdigest() == first['started']
+
+
+def _rename(world):
+    world.origin.name = 'another-ship'
+
+
+@pytest.mark.parametrize('when', ['before', 'under-lock', 'at-claim'])
+def test_a_claim_that_is_not_this_ships_entry_claims_nothing(world, monkeypatch, when):
+    if when == 'before':
+        _rename(world)  # the same files, the same review: only the entry this ship would write differs
+    elif when == 'under-lock':
+        real = qualification.private_declaration
+
+        def declared(*args, **kwargs):
+            found = real(*args, **kwargs)
+            _rename(world)  # after every check outside the lock
+            return found
+        monkeypatch.setattr(qualification, 'private_declaration', declared)
+    else:
+        real = qualification._blocked
+
+        def blocked(sweep, clock):
+            _rename(world)  # after the artifacts are verified again and the sweep is read
+            return real(sweep, clock)
+        monkeypatch.setattr(qualification, '_blocked', blocked)
+    transport = RetryTransport(world)
+    with pytest.raises(qualification.RetryRefused) as refused:
+        retry(world, review(world), transport)
+    assert str(refused.value) == qualification.ENTRY_DIFFERS and not refused.value.spent
+    assert transport.opened == 0 and not (world.folder / forms.RETRY_FOLDER / 'started.json').exists()
+    assert first_unchanged(world)

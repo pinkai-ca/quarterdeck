@@ -1356,6 +1356,7 @@ def _preparation_attempt(runtime, digest):
         socket = json.loads(evidence['socket.json'])
         exact = (tickets == []
                  and isinstance(started, dict) and started.keys() == STARTED_KEYS
+                 and raws['started.json'] == forms.canonical(started)
                  and isinstance(started['candidate'], dict) and isinstance(started['baseline'], dict)
                  and started['candidate'].get('sha256') == digest
                  and isinstance(result, dict) and result.keys() == RESULT_KEYS | {'usage'}
@@ -1693,7 +1694,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     if dict(version=baseline.version, sha256=baseline.sha256) != claim.get('baseline'):
         raise RetryRefused('the baseline pin is not the one the first attempt ran')
     current_entry = lambda: hashlib.sha256(forms.canonical(_entry(ship, candidate, baseline))).hexdigest()
-    if attempt == 3 and shape == 'restart' and current_entry() != first['started']:
+    if (attempt == 3 and shape == 'restart' or shape == 'preparation') and current_entry() != first['started']:
         raise RetryRefused(ENTRY_DIFFERS)  # the first attempt's whole claim, as this ship would write it now
     try:
         private_declaration(ship, candidate, retried / 'private')
@@ -1759,9 +1760,10 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
                 raise RetryRefused('the running code is no longer the reviewed mend')
     elif shape in ('restart', 'preparation'):
         def third():
-            """Everything a retry of the held restart, or of the held private preparation, stands on, decided again under the lock, never wider than
-            before it: the first attempt's files, the staged release and the baseline pin, the review itself and the
-            running mend."""
+            """Everything a retry of the held restart, or of the held private preparation, stands on, decided again
+            under the lock, never wider than before it: the first attempt's files, the staged release and the baseline
+            pin, the review itself and the running mend; for the private preparation, its whole claim as this ship's
+            entry too."""
             try:
                 staged = releases.staged_candidate(ship.runtime)
                 current = ship.program_pins.get(forms.PROGRAM)
@@ -1776,6 +1778,14 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
                                                    contains=contains)
             if (again.body, mended, running_now) != (message.body, mend, commit):
                 raise RetryRefused('the review or the running mend changed since its review')
+            if shape == 'preparation' and current_entry() != first['started']:
+                raise RetryRefused(ENTRY_DIFFERS)
+
+        if shape == 'preparation':
+            def at_claim():
+                """At the claim itself, after the slow steps: the first attempt's claim still this ship's entry."""
+                if current_entry() != first['started']:
+                    raise RetryRefused(ENTRY_DIFFERS)
     try:
         result = _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline,
                                transport=transport, sweep=sweep, clock=clock, fresh=lambda: _recent(message, now()),
