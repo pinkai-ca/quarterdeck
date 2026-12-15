@@ -11,6 +11,8 @@ import pytest
 from quarterdeck import accounting_gate, trusted_files
 from quarterdeck.accounting_gate import BACKSTOP, Gate
 
+from .test_accounting_gate import AgedClock
+
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
@@ -36,7 +38,8 @@ def world(tmp_path, monkeypatch):
         paths[name] = record
         db.execute('INSERT INTO turns VALUES (?,?)', (str(record), name))
     db.commit()
-    clock = SimpleNamespace(wall=time.time_ns() + 10_000_000_000, mono=0.0)
+    real_time_ns = time.time_ns  # bound before the shared time module's own is patched below
+    clock = AgedClock(real_time_ns, 10_000_000_000, mono=0.0)
     monkeypatch.setattr(accounting_gate.time, 'time_ns', lambda: clock.wall)
     monkeypatch.setattr(accounting_gate.time, 'monotonic', lambda: clock.mono)
     monkeypatch.setattr(accounting_gate.reader_stamp, 'attributions', lambda: {'fake': ['reader', 'engine']})
@@ -196,6 +199,7 @@ def test_young_outside_wal_retries_its_seat_without_discarding_other_marks(world
     assert e.gate.allowed(e.service) and e.gate.scope == {alpha}
     assert e.begin({alpha})
     wal.write_text('Ordinary WAL append.\n')
+    e.clock.pin()  # stamped exactly at the gate's own reading: young
     os.utime(wal, ns=(e.clock.wall, e.clock.wall))
     e.finish({alpha})
     p = e.gate.partitions

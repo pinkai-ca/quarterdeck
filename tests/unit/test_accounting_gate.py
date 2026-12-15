@@ -14,6 +14,35 @@ from quarterdeck.accounting_slices import Driver
 from quarterdeck.accounting_gate import BACKSTOP, Gate
 
 
+class AgedClock(SimpleNamespace):
+    """A test's wall clock for code that dates files by a filesystem tick (post.POST_TIMESTAMP_TICK_NS).
+
+    By default each reading of wall is the real clock plus LEAD, taken at that reading: every file the test writes is
+    aged, however slowly the test runs. A time taken once at setup was overtaken on a loaded runner, and a file
+    written some seconds later read young. Once a case sets wall itself (an assignment or +=) or pins it, it reads
+    exactly that value from then on, so young, reversed and exact-tick cases stay controlled exactly. REAL_TIME_NS is
+    bound before the caller patches the shared time module, whose time_ns this clock then stands in for. Other
+    fields (monotonic, mono, at) are carried as ordinary attributes."""
+
+    def __init__(self, real_time_ns, lead, **fields):
+        super().__init__(**fields)
+        self._real, self._lead, self._override = real_time_ns, lead, None
+
+    @property
+    def wall(self):
+        return self._real() + self._lead if self._override is None else self._override
+
+    @wall.setter
+    def wall(self, value):
+        self._override = value
+
+    ns = wall  # the inbox fixture's name for the same reading
+
+    def pin(self):
+        """From here on, exactly the reading it gives now."""
+        self.wall = self.wall
+
+
 @pytest.fixture
 def example(tmp_path, monkeypatch):
     runtime = tmp_path / 'runtime'
@@ -36,7 +65,8 @@ def example(tmp_path, monkeypatch):
     db.execute('CREATE TABLE output (value TEXT)')
     db.execute('INSERT INTO turns VALUES (?,?)', (str(record), 'ordinary-builder'))
     db.commit()
-    clock = SimpleNamespace(wall=time.time_ns() + 10_000_000_000, monotonic=0.0)
+    real_time_ns = time.time_ns  # bound before the shared time module's own is patched below
+    clock = AgedClock(real_time_ns, 10_000_000_000, monotonic=0.0)
     monkeypatch.setattr(accounting_gate.time, 'time_ns', lambda: clock.wall)
     monkeypatch.setattr(accounting_gate.time, 'monotonic', lambda: clock.monotonic)
     version = ['ordinary-engine']
@@ -311,6 +341,7 @@ def test_a_change_made_while_collecting_starts_the_next_job(example, monkeypatch
                 e.record.write_text('Ordinary input changed while collecting.\n')
             elif change == 'new-record':
                 found.write_text('Ordinary record that appeared while collecting.\n')
+                e.clock.pin()  # one exact time for its stamp and the tick after it
                 os.utime(found, ns=(e.clock.wall, e.clock.wall))  # written after the gate's reading
                 e.clock.wall += 3 * post.POST_TIMESTAMP_TICK_NS
             elif change == 'found-unchanged':
@@ -409,6 +440,7 @@ def test_start_reason_preserves_short_circuit_decisions(example, monkeypatch, re
 def test_invalid_reading_reason_is_class_only_and_decision_is_unchanged(example, monkeypatch, failure):
     e = example
     e.complete()
+    e.clock.pin()  # the stood-in record is stamped exactly at the gate's own reading: young
     original = Path.stat
     def changed(path, *args, **kwargs):
         if path == e.record:

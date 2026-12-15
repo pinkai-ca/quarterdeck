@@ -13,6 +13,8 @@ import pytest
 from quarterdeck import compaction, durable, post, refusal, service, service_inbox
 from quarterdeck.ship import ShipError
 
+from .test_accounting_gate import AgedClock
+
 
 def moved(path):
     """What a change to a folder moves: its identity, size and modification times. Never its access time,
@@ -31,7 +33,8 @@ def inboxes(tmp_path, monkeypatch):
     svc = SimpleNamespace(runtime=runtime, store=store,
                           ship=SimpleNamespace(seats={'worker': None, 'issuer': None}),
                           log=lambda *a, **kw: None)
-    clock = SimpleNamespace(ns=time.time_ns() + 10_000_000_000, at=datetime(2032, 1, 1, tzinfo=timezone.utc))
+    real_time_ns = time.time_ns  # bound before the shared time module's own is patched below
+    clock = AgedClock(real_time_ns, 10_000_000_000, at=datetime(2032, 1, 1, tzinfo=timezone.utc))
     monkeypatch.setattr(service_inbox.time, 'time_ns', lambda: clock.ns)
     monkeypatch.setattr(post, 'now', lambda: clock.at)
     order = store.new('order', 'issuer', 'worker', 'synthetic', due='literal due time')
@@ -723,6 +726,7 @@ def test_inventory_counts_actual_bodies_on_append_replace_remove_and_reuse(inbox
 
     def refresh(*expected):
         # Distinct directory stamps even on a coarse filesystem.
+        clock.pin()  # one exact time for the stamp and the reading ten seconds after it
         os.utime(store.dir, ns=(clock.ns, clock.ns))
         clock.ns += 10_000_000_000
         reads.clear()
