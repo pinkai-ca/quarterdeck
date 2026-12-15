@@ -23,6 +23,7 @@ def test_the_check_proves_its_seat_ran_the_selected_program(tmp_path: Path, monk
     tmux = SimpleNamespace(has_session=lambda name: name in sessions, kill_session=lambda name: sessions.discard(name),
                            new_session=lambda name, **kwargs: (sessions.add(name) or name), status_line=lambda *a: None,
                            kill_session_id=lambda name: sessions.discard(name),
+                           session_label=lambda session, owner: False,
                            pane=lambda ident: Pane(ident, "Synthetic", "worker", 222, 80, 24, False, False, None))
     monkeypatch.setattr(FakeHarness, "version", lambda self: "synthetic")
     monkeypatch.setattr(FakeHarness, "selected_program", lambda self: selected, raising=False)
@@ -53,6 +54,7 @@ def test_an_adapter_without_one_selection_keeps_its_rows(tmp_path: Path, monkeyp
     tmux = SimpleNamespace(has_session=lambda name: name in sessions, kill_session=lambda name: sessions.discard(name),
                            new_session=lambda name, **kwargs: (sessions.add(name) or name), status_line=lambda *a: None,
                            kill_session_id=lambda name: sessions.discard(name),
+                           session_label=lambda session, owner: False,
                            pane=lambda ident: Pane(ident, "Synthetic", "worker", 222, 80, 24, False, False, None))
     monkeypatch.setattr(FakeHarness, "version", lambda self: "synthetic")
     monkeypatch.setattr(check, "probe", lambda checked, seat, orders: [Check("synthetic probe", True)])

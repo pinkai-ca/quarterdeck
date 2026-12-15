@@ -42,7 +42,8 @@ def upgraded(drydock, tmp_path, monkeypatch):
                     argv=['synthetic'],harness='fake',resume='same-conversation',version='synthetic')
         (folder/'launch.json').write_text(json.dumps(launch))
         panes[f'%{i}']=Pane(f'%{i}',ship.session_of(ship.seat(name)).title,name,100+i,80,24,False,False,None)
-    tmux=SimpleNamespace(pane=panes.get,has_session=lambda title:False)
+    tmux=SimpleNamespace(pane=panes.get,has_session=lambda title:False,
+                         session_details=lambda titles,*,owner=None:{})
     venv=ship.runtime/'venv';(venv/'bin').mkdir(parents=True)
     (venv/'bin/python').touch();(venv/'bin/python').chmod(0o755)
     shutil.copytree(framework,venv/'share/quarterdeck/standing-orders')

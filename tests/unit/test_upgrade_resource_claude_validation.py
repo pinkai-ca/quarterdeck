@@ -468,7 +468,9 @@ def harness(drydock, tmp_path, monkeypatch):
     monkeypatch.setattr(install.servicectl, 'stop', stop)
     monkeypatch.setattr(install.servicectl, 'start', start)
     h.tmux = SimpleNamespace(has_session=lambda title: True,
-                             status_line=lambda title, command: h.statuses.append(title))
+                             status_line=lambda title, command: h.statuses.append(title),
+                             session_details=lambda titles, *, owner=None: dict.fromkeys(titles),
+                             session_label=lambda session, owner: False)
     return h
 
 

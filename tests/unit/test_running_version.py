@@ -23,6 +23,7 @@ def simulated_launch(monkeypatch):
         new_session=lambda name, **kwargs: sessions.add(name) or name,
         kill_session_id=sessions.discard,
         status_line=lambda *args: None,
+        session_label=lambda session, owner: False,
     )
 
     def open_window(self, argv, env, path, attempt=None):

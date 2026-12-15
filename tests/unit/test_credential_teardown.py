@@ -71,6 +71,9 @@ class Tmux:
     def status_line(self, *args):
         pass
 
+    def session_label(self, session, owner):
+        return False
+
 
 @pytest.fixture
 def ship(tmp_path, monkeypatch):

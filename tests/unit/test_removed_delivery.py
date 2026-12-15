@@ -110,6 +110,7 @@ def test_check_retires_all_unresolved_attempts_and_journals_before_deleting_seat
                            kill_session=lambda name: state.update(session=False),
                            new_session=lambda name, **kwargs: (state.update(session=True) or name),
                            status_line=lambda *args: None, kill_session_id=lambda name: state.update(session=False),
+                           session_label=lambda session, owner: False,
                            pane=lambda ident: Pane(ident, "Synthetic", "worker", 111, 80, 24, False, False, None),
                            keys=no_keys, paste=no_keys)
     monkeypatch.setattr(FakeHarness, "version", lambda self: "synthetic")

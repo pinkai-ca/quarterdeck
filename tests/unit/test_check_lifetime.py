@@ -41,6 +41,7 @@ def test_service_leaves_live_check_to_owner_and_teardown_retires_only_uncertaint
                            kill_session=lambda name: sessions.remove(name),
                            new_session=lambda name, **kwargs: (sessions.add(name) or name),
                            status_line=lambda *args: None, kill_session_id=lambda name: sessions.discard(name),
+                           session_label=lambda session, owner: False,
                            pane=lambda ident: Pane(ident, "Synthetic", "worker", 111 if ident == "%1" else 222,
                                                    80, 24, False, False, None), keys=no_keys, paste=no_keys)
     svc = Service(ship, tmux)
@@ -129,6 +130,7 @@ from tests.unit.test_removed_delivery import launch
 ship = synthetic_ship(Path(sys.argv[1]))
 tmux = SimpleNamespace(has_session=lambda name: False,
                        new_session=lambda name, **kwargs: name, status_line=lambda *args: None,
+                       session_label=lambda session, owner: False,
                        pane=lambda name: SimpleNamespace(id='%1', pid=111))
 FakeHarness.version = lambda self: 'synthetic'
 def probe(checked, seat, orders):

@@ -78,7 +78,8 @@ def task_check(tmp_path, monkeypatch):
         reach('session-end')
 
     tmux = SimpleNamespace(has_session=session.__contains__, new_session=new_session,
-                           kill_session_id=kill_session, status_line=lambda *_: reach('status'))
+                           kill_session_id=kill_session, status_line=lambda *_: reach('status'),
+                           session_label=lambda session, owner: False)
 
     def build_home(home, *_):
         home.mkdir(parents=True, exist_ok=True)

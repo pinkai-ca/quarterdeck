@@ -61,6 +61,9 @@ class Server:
     def status_line(self, *args):
         pass
 
+    def session_label(self, session, owner):
+        return False
+
     # panes
     def start(self, session, pane, *, stubborn=False):
         program = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])

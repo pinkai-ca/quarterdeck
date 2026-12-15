@@ -34,6 +34,9 @@ class Sessions:
     def status_line(self, *args):
         pass
 
+    def session_label(self, session, owner):
+        return False
+
     def pane(self, ident):
         return SimpleNamespace(id=ident, pid=111, dead=False)
 
