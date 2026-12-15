@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import stat
@@ -27,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = ROOT / "standins" / "claude_spent_turn.py"
 FIXTURE = ROOT / "fixtures" / "claude" / "2.1.331" / "notice-forms-and-resume.jsonl"
 TEMPLATE_ROWS = {"prompt": 9, "tool_use": 35, "tool_result": 36, "reply": 103, "duration": 104}
+SESSION_OR_MESSAGE_ID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 
 
 def load_program():
@@ -72,7 +74,8 @@ class Scratch:
 
     def write_state(self, **changes):
         state = dict(root=str(self.root), spent=str(self.pools["spent"]),
-                     destination=str(self.pools["destination"]), window="five_hour", **changes)
+                     destination=str(self.pools["destination"]), window="five_hour")
+        state.update(changes)
         (self.root / standin.STATE).write_text(json.dumps(state))
 
     def sign_in(self, pool):
@@ -194,7 +197,7 @@ def test_the_leg_is_read_from_the_links_target_and_the_sign_in_is_never_opened(s
 
     monkeypatch.setattr(os, "open", watched)
     state = standin.gate(scratch.environ, str(scratch.program))
-    home = standin.full_gate(scratch.environ, state)
+    home = standin.full_gate(scratch.environ, state, str(scratch.program))
     assert standin.leg(home, state) == "spent"
     scratch.sign_in("destination")
     assert standin.leg(home, state) == "destination"
@@ -225,9 +228,19 @@ def test_the_program_reaches_nothing_and_starts_nothing():
     assert len(credential_uses) == 2  # the link's own path and its name check, in leg() alone
 
 
+def blank_ids(value):
+    if isinstance(value, dict):
+        return {key: blank_ids(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [blank_ids(item) for item in value]
+    if isinstance(value, str) and SESSION_OR_MESSAGE_ID.fullmatch(value):
+        return ""  # as the repository's own rule names one (test_repository.UUID)
+    return value
+
+
 def test_its_templates_are_the_measured_rows():
     rows = [json.loads(line) for line in FIXTURE.read_text().splitlines()]
-    assert standin.TEMPLATES == {name: rows[index - 1] for name, index in TEMPLATE_ROWS.items()}
+    assert standin.TEMPLATES == {name: blank_ids(rows[index - 1]) for name, index in TEMPLATE_ROWS.items()}
 
 
 # -- the screen -------------------------------------------------------------------------------------------------
@@ -307,7 +320,7 @@ def test_the_destination_resumes_the_same_record_and_completes_its_turn(scratch)
 
 
 def test_a_record_it_did_not_write_is_never_resumed(scratch):
-    session = "00000000-0000-4000-8000-000000000001"
+    session = json.loads(FIXTURE.read_text().splitlines()[0])["sessionId"]
     path = Path(standin.record_path(str(scratch.home), session))
     path.parent.mkdir(parents=True)
     shutil.copyfile(FIXTURE, path)

@@ -13,8 +13,8 @@ resumes that same record and answers the next input as an ordinary completed tur
 each, and never rewritten.
 
 TEMPLATES are the measured rows of tests/fixtures/claude/2.1.331/notice-forms-and-resume.jsonl (rows 9, 35, 36, 103
-and 104), already synthetic there; every identity, time and text in them is replaced as each row is written.
-test_claude_spent_turn_standin holds them equal to the fixture."""
+and 104), already synthetic there, with every session or message id left blank; every identity, time and text in
+them is filled as each row is written. test_claude_spent_turn_standin holds them equal to the fixture so blanked."""
 
 import json
 import os
@@ -52,13 +52,13 @@ TEMPLATES = json.loads(r'''{
  "prompt": {
   "parentUuid": null,
   "isSidechain": false,
-  "promptId": "00000000-0000-4000-8000-000000000006",
+  "promptId": "",
   "type": "user",
   "message": {
    "role": "user",
    "content": "Synthetic text 2."
   },
-  "uuid": "00000000-0000-4000-8000-000000000005",
+  "uuid": "",
   "timestamp": "2026-01-01T00:00:00.868Z",
   "permissionMode": "bypassPermissions",
   "origin": {
@@ -66,7 +66,7 @@ TEMPLATES = json.loads(r'''{
   },
   "promptSource": "typed",
   "turnOrigin": "human",
-  "turnPromptId": "00000000-0000-4000-8000-000000000006",
+  "turnPromptId": "",
   "turnPosition": {
    "promptIndex": 1,
    "turnIndex": 1
@@ -74,13 +74,13 @@ TEMPLATES = json.loads(r'''{
   "userType": "external",
   "entrypoint": "cli",
   "cwd": "/synthetic/project",
-  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "sessionId": "",
   "version": "2.1.331",
   "gitBranch": "HEAD",
   "dataFlowOn": true
  },
  "tool_use": {
-  "parentUuid": "00000000-0000-4000-8000-000000000018",
+  "parentUuid": "",
   "isSidechain": false,
   "message": {
    "model": "claude-opus-5-5",
@@ -152,29 +152,29 @@ TEMPLATES = json.loads(r'''{
   },
   "apiBlockIndex": 1,
   "requestId": "Synthetic text 333.",
-  "requestRef": "00000000-0000-4000-8000-000000000013",
+  "requestRef": "",
   "requestedModel": "claude-opus-5-5",
   "promptCacheRequested": "1h",
   "type": "assistant",
-  "uuid": "00000000-0000-4000-8000-000000000019",
+  "uuid": "",
   "timestamp": "2026-01-01T00:00:02.906Z",
   "advisorModel": "claude-opus-5-5",
   "effort": "medium",
   "perTurnEffort": "medium",
   "madeBy": "model",
-  "session_id": "00000000-0000-4000-8000-000000000001",
+  "session_id": "",
   "userType": "external",
   "entrypoint": "cli",
   "cwd": "/synthetic/project",
-  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "sessionId": "",
   "version": "2.1.331",
   "gitBranch": "HEAD",
   "dataFlowOn": true
  },
  "tool_result": {
-  "parentUuid": "00000000-0000-4000-8000-000000000019",
+  "parentUuid": "",
   "isSidechain": false,
-  "promptId": "00000000-0000-4000-8000-000000000006",
+  "promptId": "",
   "type": "user",
   "message": {
    "role": "user",
@@ -187,7 +187,7 @@ TEMPLATES = json.loads(r'''{
     }
    ]
   },
-  "uuid": "00000000-0000-4000-8000-000000000020",
+  "uuid": "",
   "timestamp": "2026-01-01T00:00:03.701Z",
   "toolUseResult": {
    "stdout": "Synthetic text 336.",
@@ -197,23 +197,23 @@ TEMPLATES = json.loads(r'''{
    "noOutputExpected": false
   },
   "sandboxed": false,
-  "sourceToolAssistantUUID": "00000000-0000-4000-8000-000000000019",
+  "sourceToolAssistantUUID": "",
   "permissionDecision": {
    "decision": "accept",
    "source": "config",
    "reasonType": "mode"
   },
-  "session_id": "00000000-0000-4000-8000-000000000001",
+  "session_id": "",
   "userType": "external",
   "entrypoint": "cli",
   "cwd": "/synthetic/project",
-  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "sessionId": "",
   "version": "2.1.331",
   "gitBranch": "HEAD",
   "dataFlowOn": true
  },
  "reply": {
-  "parentUuid": "00000000-0000-4000-8000-000000000056",
+  "parentUuid": "",
   "isSidechain": false,
   "message": {
    "model": "claude-opus-5-5",
@@ -270,39 +270,39 @@ TEMPLATES = json.loads(r'''{
   },
   "apiBlockIndex": 0,
   "requestId": "Synthetic text 426.",
-  "requestRef": "00000000-0000-4000-8000-000000000057",
+  "requestRef": "",
   "requestedModel": "claude-opus-5-5",
   "promptCacheRequested": "1h",
   "type": "assistant",
-  "uuid": "00000000-0000-4000-8000-000000000058",
+  "uuid": "",
   "timestamp": "2026-01-01T00:00:23.720Z",
   "advisorModel": "claude-opus-5-5",
   "effort": "medium",
   "perTurnEffort": "medium",
   "madeBy": "model",
-  "session_id": "00000000-0000-4000-8000-000000000001",
+  "session_id": "",
   "userType": "external",
   "entrypoint": "cli",
   "cwd": "/synthetic/project",
-  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "sessionId": "",
   "version": "2.1.331",
   "gitBranch": "HEAD",
   "dataFlowOn": true
  },
  "duration": {
-  "parentUuid": "00000000-0000-4000-8000-000000000058",
+  "parentUuid": "",
   "isSidechain": false,
   "type": "system",
   "subtype": "turn_duration",
   "durationMs": 22938,
   "messageCount": 41,
   "timestamp": "2026-01-01T00:00:23.732Z",
-  "uuid": "00000000-0000-4000-8000-000000000059",
+  "uuid": "",
   "isMeta": false,
   "userType": "external",
   "entrypoint": "cli",
   "cwd": "/synthetic/project",
-  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "sessionId": "",
   "version": "2.1.331",
   "gitBranch": "HEAD",
   "dataFlowOn": true
@@ -380,7 +380,7 @@ def gate(environ, program):
     return state
 
 
-def full_gate(environ, state):
+def full_gate(environ, state, program):
     """Every mode but --version: the seat's whole context inside the private root, and nothing that reaches out."""
     root = state["root"]
     names = environ.get("QD_PRIVATE_NAMES", "")
@@ -390,7 +390,8 @@ def full_gate(environ, state):
     if not home or not os.path.isabs(home) or not inside(home, root) or not _owned_folder(home, private=False):
         refuse("config dir outside the root")
     ship = environ.get("QD_SHIP")
-    if not ship or os.path.dirname(os.path.abspath(ship)) != os.path.abspath(root):
+    if (not ship or os.path.dirname(os.path.abspath(ship)) != os.path.abspath(root)
+            or not inside(os.path.realpath(program), os.path.join(ship, "runtime", "programs"))):
         refuse("not the scratch's ship")
     if not inside(os.getcwd(), root):
         refuse("working folder outside the root")
@@ -678,7 +679,7 @@ def keys(screen, data):
             screen.paste, screen.pending = b"", buffer[6:]
             continue
         if buffer.startswith(b"\x1b"):
-            match = re.match(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]", buffer)
+            match = re.match(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\\]^_]", buffer)
             if match is None:
                 if len(buffer) < 8:
                     break  # an escape still arriving
@@ -749,7 +750,7 @@ def serve(environ, argv, program):
     if argv == ["--version"]:
         sys.stdout.write(f"{VERSION} (Claude Code)\n")
         return 0
-    home = full_gate(environ, state)
+    home = full_gate(environ, state, program)
     options, session = parse(argv)
     which = leg(home, state)
     fresh = "--session-id" in options
