@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import door, idle, launch_teardown, pending as pending_delivery, quota, service
+from quarterdeck import door, idle, launch_teardown, pending as pending_delivery, quota, service, trusted_files
 from quarterdeck.harness import claude, resume_target
 from quarterdeck.harness.claude_background import STOPPED_RESUME
 
@@ -315,6 +315,7 @@ def walled(case, tmp_path, monkeypatch):
         seat.ship.folder = tmp_path / 'ship'
         seat.harness = claude.ClaudeHarness()
         seat.record = lambda: path
+        seat.trusted = trusted_files.folder(path.parents[5], 'quill')  # the record's own: its launch journal is there
         moves, readies = [], []
 
         def failover_to(target, *, ready=None, key_rule=False):
@@ -418,6 +419,21 @@ def test_closed_stopped_history_moves_keeping_its_conversation(walled, tmp_path,
 def test_without_the_ended_launchs_own_teardown_record_the_move_holds(walled, tmp_path, teardown):
     path, current = stopped_history(tmp_path)
     move = walled(path, at=current.at, pid=current.pid, teardown=teardown)
+    assert service.Service._wall_move_reading(move.svc, move.seat)[0].dimension == 'queue-unknown'
+    move.svc.failover()
+    assert move.moves == [] and move.fresh == []
+
+
+@pytest.mark.parametrize('joined', ['another-record', 'same-record'])
+def test_two_launches_at_the_ended_launchs_time_hold(walled, tmp_path, joined):
+    """The record names a launch by its time: where the journal holds two at it, the record cannot say which ended."""
+    path, current = stopped_history(tmp_path)
+    folder = trusted_files.folder(path.parents[5], 'quill')
+    record_name = str(path) if joined == 'same-record' else str(path.with_name('synthetic-other.jsonl'))
+    with (folder / trusted_files.LAUNCHES).open('a') as stream:
+        stream.write(json.dumps(dict(record=record_name, at=PREVIOUS.isoformat(), pool='synthetic',
+                                     harness='claude')) + '\n')
+    move = walled(path, at=current.at, pid=current.pid)
     assert service.Service._wall_move_reading(move.svc, move.seat)[0].dimension == 'queue-unknown'
     move.svc.failover()
     assert move.moves == [] and move.fresh == []
@@ -557,9 +573,17 @@ def test_an_unbound_request_is_refused_at_a_spent_subscription(monkeypatch):
 
 # -- qd's own teardown record ------------------------------------------------------------------------------------------
 
+def journal(trusted, *launches):
+    """The seat's launch journal, as provenance.remember_launch writes it: (record, time) for each launch line."""
+    (trusted / trusted_files.LAUNCHES).write_text(''.join(
+        json.dumps(dict(record=record, at=at.isoformat(), pool='synthetic', harness='claude')) + '\n'
+        for record, at in launches))
+
+
 def test_the_teardown_record_names_one_launch_with_nothing_else(tmp_path):
     launched = SimpleNamespace(at=PREVIOUS.isoformat(), pid=52344, start=4242, pane='%9', pool='synthetic')
     assert launch_teardown.record(tmp_path, launched)
+    journal(tmp_path, ('/synthetic/record.jsonl', PREVIOUS), ('/synthetic/record.jsonl', AT + timedelta(seconds=5)))
     written = (tmp_path / 'ended-launch.json').read_text()
     assert json.loads(written) == {'format': 1, 'launch': PREVIOUS.isoformat(), 'pid': 52344, 'start': '4242'}
     assert len(written) <= launch_teardown.BOUND
@@ -572,12 +596,14 @@ def test_a_later_teardown_writes_over_the_earlier_one(tmp_path):
         at = AT + timedelta(seconds=second)
         assert launch_teardown.record(tmp_path, SimpleNamespace(at=at.isoformat(), pid=52340 + second, start='1'))
     assert [path.name for path in tmp_path.iterdir()] == ['ended-launch.json']
+    journal(tmp_path, *(('/synthetic/record.jsonl', AT + timedelta(seconds=second)) for second in (1, 2, 3, 4)))
     assert launch_teardown.proved(tmp_path, AT + timedelta(seconds=3))
     assert not launch_teardown.proved(tmp_path, AT + timedelta(seconds=2))
 
 
 @pytest.mark.parametrize('damage', ['absent', 'garbled', 'oversized', 'extra-field', 'untimed', 'unread'])
 def test_a_missing_or_damaged_teardown_record_proves_nothing(tmp_path, damage):
+    journal(tmp_path, ('/synthetic/record.jsonl', PREVIOUS))  # the journal names the launch: the record alone fails
     data = dict(format=1, launch=PREVIOUS.isoformat(), pid=52344, start='4242')
     target = tmp_path / 'ended-launch.json'
     if damage == 'garbled':
@@ -591,6 +617,31 @@ def test_a_missing_or_damaged_teardown_record_proves_nothing(tmp_path, damage):
     elif damage == 'unread':
         target.mkdir()
     assert not launch_teardown.proved(tmp_path, PREVIOUS)
+
+
+JOURNALS = {  # each a seat's launch journal beside a sound teardown record of PREVIOUS
+    'none': None,
+    'two-launches-one-time': [('/synthetic/one.jsonl', PREVIOUS), ('/synthetic/two.jsonl', PREVIOUS)],
+    'one-record-twice': [('/synthetic/one.jsonl', PREVIOUS), ('/synthetic/one.jsonl', PREVIOUS)],
+    'another-time': [('/synthetic/one.jsonl', PREVIOUS + timedelta(seconds=1))],
+    'a-line-out-of-form': '{"record": "/synthetic/one.jsonl", "at": "%s"}\n{"at": 1}\n' % PREVIOUS.isoformat(),
+    'an-untimed-line': '{"record": "/synthetic/one.jsonl", "at": "%s"}\n' % PREVIOUS.replace(tzinfo=None).isoformat(),
+    'over-its-bound': '{"record": "/synthetic/one.jsonl", "at": "%s"}\n' % PREVIOUS.isoformat()
+                      + '\n' * launch_teardown.JOURNAL_BOUND,
+}
+
+
+@pytest.mark.parametrize('form', sorted(JOURNALS))
+def test_a_time_the_journal_does_not_name_as_one_launch_proves_nothing(tmp_path, form):
+    assert launch_teardown.record(tmp_path, SimpleNamespace(at=PREVIOUS.isoformat(), pid=52344, start='4242'))
+    content = JOURNALS[form]
+    if isinstance(content, str):
+        (tmp_path / trusted_files.LAUNCHES).write_text(content)
+    elif content is not None:
+        journal(tmp_path, *content)
+    assert not launch_teardown.proved(tmp_path, PREVIOUS)
+    journal(tmp_path, ('/synthetic/one.jsonl', PREVIOUS))
+    assert launch_teardown.proved(tmp_path, PREVIOUS), 'the same record, with one launch at its time'
 
 
 def test_a_record_that_cannot_be_written_is_only_false(tmp_path):

@@ -21,6 +21,7 @@ from pathlib import Path
 from . import durable, trusted_files
 
 BOUND = 512  # the record's own size bound: more is out of form
+JOURNAL_BOUND = 1 << 20  # the launch journal's bound, as its other readers keep it (claude_watch.joined_launches)
 
 
 def record(trusted: Path, launched) -> bool:
@@ -36,7 +37,13 @@ def record(trusted: Path, launched) -> bool:
 
 def proved(trusted: Path, launched_at: datetime) -> bool:
     """Whether qd's own teardown recorded that the launch started at LAUNCHED_AT ended with every process of its
-    tree. Anything missing, unreadable or out of form is not proved."""
+    tree. Anything missing, unreadable or out of form is not proved.
+
+    A time names one launch only where the seat's own launch journal holds exactly one launch at it, whatever record
+    it joined: two at one time, one launch joined to two records, a journal missing, over its bound or with a line
+    out of form, and the record cannot say which launch it ended, so nothing is proved."""
+    if not _one_launch_at(trusted, launched_at):
+        return False
     try:
         with open(trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
             raw = stream.read(BOUND + 1)
@@ -48,5 +55,25 @@ def proved(trusted: Path, launched_at: datetime) -> bool:
                 and data['format'] == 1 and type(data['pid']) is int and data['pid'] > 0
                 and isinstance(data['start'], str) and data['start'].isdigit()
                 and at.utcoffset() is not None and at == launched_at)
+    except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, AttributeError):
+        return False
+
+
+def _one_launch_at(trusted: Path, launched_at: datetime) -> bool:
+    try:
+        with open(trusted / trusted_files.LAUNCHES, 'rb') as stream:
+            raw = stream.read(JOURNAL_BOUND + 1)
+        if len(raw) > JOURNAL_BOUND:
+            return False
+        found = 0
+        for line in raw.decode('utf-8').splitlines():
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            at = datetime.fromisoformat(entry['at'])
+            if not isinstance(entry.get('record'), str) or at.utcoffset() is None:
+                return False
+            found += at == launched_at
+        return found == 1
     except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, AttributeError):
         return False

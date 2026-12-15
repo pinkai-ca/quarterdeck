@@ -1,6 +1,7 @@
 """qd's own teardown record of an ended launch, written by a real down and restart of a fake program on a private tmux
 server, for a crew seat and a person's seat alike: one small file naming exactly the launch that ended, written over at
-the next teardown. A record that cannot be written leaves the down and restart as they were."""
+the next teardown, and proved against the seat's own launch journal, which holds that launch once. A record that cannot
+be written leaves the down and restart as they were."""
 
 from __future__ import annotations
 
@@ -40,9 +41,8 @@ def ended(seat, launched):
 def test_a_down_records_the_launch_it_ended(seat_of, name):
     seat = seat_of(name)
     assert seat.session.human is (name == 'desk')
-    seat.up(resume=False)
+    start_with_conversation(seat)  # its record joined, so its launch is in the seat's journal
     launched = seat.launched()
-    wait_for(lambda: seat.harness.synthetic_ready(seat.home))
     assert not ended(seat, launched)
     assert seat.down().endswith('closed · process ended')
     assert ended(seat, launched) and seat.launched() is None
