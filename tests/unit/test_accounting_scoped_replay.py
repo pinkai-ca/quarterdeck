@@ -72,8 +72,12 @@ def test_scoped_whole_inventory_equals_full_job_in_every_ledger_row(tmp_path, mo
     origin = datetime(2040, 1, 1, tzinfo=timezone.utc)
     at = [origin]
     monkeypatch.setattr(synthetic_record, 'now', lambda: at[0])
-    future = time.time_ns() + 10_000_000_000
-    clock = SimpleNamespace(time_ns=lambda: future, monotonic=lambda: clock.now, now=0.0)
+    # The gate's readings are dated 10 s after the real clock, at each reading, never at one time taken at setup: a
+    # record this test writes is then never within a filesystem tick of a reading (accounting_gate.capture's
+    # 'tick-young'), however slowly the test runs, exactly as in a fast run. A setup-time constant was overtaken on a
+    # loaded runner: alpha's later turn, written 8 s or more after setup, read young and stayed dirty beside beta's.
+    ahead = 10_000_000_000
+    clock = SimpleNamespace(time_ns=lambda: time.time_ns() + ahead, monotonic=lambda: clock.now, now=0.0)
     monkeypatch.setattr(accounting_gate, 'time', clock)
     reader = FakeHarness()
     owners, selected = {}, []
