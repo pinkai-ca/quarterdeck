@@ -1,11 +1,13 @@
 """A slow owned tmux command or an exiting server does not fail lifecycle or cleanup; a stuck holder still refuses."""
 from __future__ import annotations
 
+import fcntl
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -121,42 +123,99 @@ def test_a_slow_owned_command_does_not_hold_cleanup(tmux):
     assert not endpoint.exists() and not endpoint.parent.exists()
 
 
-def readers_taking_turns(tmux, seconds, lease=.05, count=2):
+READERS_LIMIT = 60.0  # the readers' own safety end, should a test die before it stops them; never a measure
+
+
+def readers_taking_turns(tmux, stop, lease=.05, count=2):
     """Processes taking shared transport leases through the framework's own lock, overlapping one another, as the
-    service's pane reads and an observer's do on a loaded machine; each retries a busy answer."""
-    code = ('import sys,time\nfrom quarterdeck import tmux_socket\n'
-            'socket,lease,offset,seconds=sys.argv[1],*map(float,sys.argv[2:])\n'
-            'time.sleep(offset)\nprint("reading",flush=True)\nend=time.monotonic()+seconds\nbusy=0\n'
-            'while time.monotonic()<end:\n'
+    service's pane reads and an observer's do on a loaded machine; each retries a busy answer. They take turns until
+    the file STOP exists (stop_readers), however long the operation they contend with takes."""
+    code = ('import os,sys,time\nfrom quarterdeck import tmux_socket\n'
+            'socket,stop=sys.argv[1:3]\nlease,offset,limit=map(float,sys.argv[3:])\n'
+            'time.sleep(offset)\nprint("reading",flush=True)\nend=time.monotonic()+limit\nbusy=0\n'
+            'while not os.path.exists(stop) and time.monotonic()<end:\n'
             ' try:\n  with tmux_socket.locked(socket,exclusive=False):\n   time.sleep(lease)\n'
             ' except tmux_socket.OwnershipError:\n  busy+=1\n'
             ' time.sleep(.005)\nprint("busy",busy,flush=True)\n')
-    readers = [subprocess.Popen([sys.executable, '-c', code, tmux.socket, str(lease), str(lease * n / count), str(seconds)],
-                                stdout=subprocess.PIPE, text=True) for n in range(count)]
-    for reader in readers:
-        assert reader.stdout.readline().strip() == 'reading'
+    readers = []
+    try:
+        for n in range(count):
+            readers.append(subprocess.Popen([sys.executable, '-c', code, tmux.socket, str(stop), str(lease),
+                                             str(lease * n / count), str(READERS_LIMIT)],
+                                            stdout=subprocess.PIPE, text=True))
+        for reader in readers:
+            assert reader.stdout.readline().strip() == 'reading'
+    except BaseException:
+        stop_readers(readers, stop)
+        raise
     time.sleep(lease * 2)  # the leases overlap before the exclusive operation begins
     return readers
 
 
-def test_readers_taking_turns_do_not_starve_a_fresh_start(drydock, tmux):
+def stop_readers(readers, stop):
+    """Stop the readers and reap every one, whatever the test met: each report, or None for one that had to be killed."""
+    Path(stop).touch()
+    reports = []
+    for reader in readers:
+        try:
+            reports.append(reader.communicate(timeout=10)[0])
+        except subprocess.TimeoutExpired:
+            reader.kill()
+            reader.communicate()
+            reports.append(None)
+    return reports
+
+
+class InjectedClock:
+    """The clock the lock's own deadline reads (tmux_socket.time) and the test measures with: one source for both."""
+
+    def __init__(self):
+        self.offset = 0.0
+
+    def __call__(self):
+        return time.monotonic() + self.offset
+
+
+def test_readers_taking_turns_do_not_starve_a_fresh_start(drydock, tmux, monkeypatch, tmp_path):
     """The red on 0ad797d: shared leases overlapping one another kept the lock shared for the whole budget, so the
-    drill's fresh start found it never free and its retirement failed busy, though no read was slow."""
+    drill's fresh start found it never free and its retirement failed busy, though no read was slow.
+
+    The budget bounds each exclusive acquisition's own wait (tmux_socket._acquire), on the clock its deadline reads:
+    ca896d411 bounded the whole fresh start instead, whose own work outside every lease passes 2 s on a slow runner
+    with no starvation at all (reproduced at 5% of one CPU at 37f70a1 and at 1c7f0b8, CI's 2.78 s). The readers take
+    turns until the fresh start has ended, so the contention covers every exclusive wait however slow it is."""
     ship = shipmod.load(drydock)
     seat = seatmod.Seat(ship, ship.seat('worker-1'), tmux)
     seat.up(False)
     old = seat.launched()
-    readers = readers_taking_turns(tmux, BUDGET * 3)
+    clock = InjectedClock()
+    monkeypatch.setattr(tmux_socket, 'time', SimpleNamespace(monotonic=clock, sleep=time.sleep))
+    readers, acquisitions = [], []
+    real_acquire = tmux_socket._acquire
+
+    def acquire(descriptor, operation, deadline):
+        began = clock()
+        real_acquire(descriptor, operation, deadline)
+        if operation & fcntl.LOCK_EX:
+            acquisitions.append((clock() - began, bool(readers) and all(r.poll() is None for r in readers)))
+    monkeypatch.setattr(tmux_socket, '_acquire', acquire)
+    stop = tmp_path / 'readers-stop'
+    readers.extend(readers_taking_turns(tmux, stop))
     try:
-        started = time.monotonic()
         seat.fresh()
-        waited = time.monotonic() - started
+        alive_to_the_end = all(reader.poll() is None for reader in readers)
     finally:
-        reports = [reader.communicate(timeout=BUDGET * 3 + 10)[0] for reader in readers]
+        reports = stop_readers(readers, stop)
     new = seat.launched()
     assert new.pane != old.pane and tmux.pane(old.pane) is None and tmux.pane(new.pane).pid == new.pid
-    assert waited < BUDGET, 'the waiting operation went before new leases instead of using up its budget'
-    assert any(int(report.split()[-1]) > 0 for report in reports), 'a reader met the waiting operation and was turned away'
+    assert alive_to_the_end, 'the readers were still taking turns when the fresh start ended'
+    assert acquisitions and any(met for _, met in acquisitions), 'an exclusive acquisition met the readers'
+    longest = max(wait for wait, _ in acquisitions)
+    assert all(wait < BUDGET for wait, _ in acquisitions), (
+        f'an exclusive acquisition waited {longest:.3f} s: the waiting operation used up its budget instead of '
+        'going before new leases')
+    assert None not in reports and any(int(report.split()[-1]) > 0 for report in reports), (
+        'a reader met the waiting operation and was turned away')
 
 
 def test_a_waiting_exclusive_operation_turns_new_readers_away_and_leaves_no_entry(tmux):
