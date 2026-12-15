@@ -163,6 +163,58 @@ def test_a_nearby_form_is_no_refusal(tmp_path, change):
     assert getattr(state, '_limit_refused', None) is None
 
 
+def measured_attachments(parent):
+    """Context attachments chained after the turn's last row, as the measured loopback writes them before a request."""
+    rows = []
+    for name in ('environment', 'date', 'prompt_snapshot'):
+        rows.append(row('attachment', 2.5, NEW, uuid=f'attachment-{name}', parentUuid=parent,
+                        attachment=dict(type=name)))
+        parent = rows[-1]['uuid']
+    return rows
+
+
+SKIPPED = {  # rows between the turn's last chain row and its refusal that the chain passes over
+    'attachments': lambda: measured_attachments('result-a'),
+    'request-metadata': lambda: [dict(type='api-request', sessionId=SESSION, id='synthetic-request',
+                                      timestamp=(AT + timedelta(seconds=2.6)).isoformat())],
+}
+
+UNCHAINED = {  # a refusal that does not continue the turn's own proved chain
+    'earlier-parent': lambda: worked_turn() + [refusal(parent='input-a')],
+    'unanswered-call-parent': lambda: worked_turn() + [refusal(parent='call-a')],
+    'unknown-uuid-row-between': lambda: worked_turn() + [dict(type='progress', uuid='progress-a', parentUuid='result-a',
+                                                             isSidechain=False, sessionId=SESSION,
+                                                             timestamp=(AT + timedelta(seconds=2.6)).isoformat()),
+                                                        refusal()],
+    'other-session-row-between': lambda: worked_turn() + [dict(row('user', 2.6, NEW, uuid='other-a',
+                                                                   message=dict(role='user', content='x')),
+                                                               sessionId='synthetic-other-session'), refusal()],
+    'parent-before-the-turn': lambda: [row('user', -5, NEW, uuid='before-a', message=dict(role='user', content='x')),
+                                       *worked_turn()[:1], refusal(parent='before-a')],
+}
+
+
+@pytest.mark.parametrize('between', sorted(SKIPPED))
+def test_rows_without_a_place_in_the_chain_are_passed_over(tmp_path, between):
+    rows = SKIPPED[between]()
+    parent = rows[-1]['uuid'] if 'uuid' in rows[-1] else 'result-a'
+    state = claude.state(record(tmp_path, worked_turn() + rows + [refusal(parent=parent)]))
+    assert getattr(state, '_limit_refused', None) is not None
+
+
+@pytest.mark.parametrize('shape', sorted(UNCHAINED))
+def test_a_refusal_outside_the_turns_own_chain_is_no_refusal(tmp_path, shape):
+    state = claude.state(record(tmp_path, UNCHAINED[shape]()))
+    assert getattr(state, '_limit_refused', None) is None and state.turn_open is not False
+
+
+def test_an_unread_line_before_the_refusal_ends_the_chain(tmp_path):
+    path = record(tmp_path, refused_mid_turn())
+    lines = path.read_text().splitlines(keepends=True)
+    path.write_text(''.join(lines[:-1]) + 'not a row\n' + lines[-1])
+    assert getattr(claude.state(path), '_limit_refused', None) is None
+
+
 def test_a_refusal_with_no_earlier_work_keeps_its_own_end(tmp_path):
     rows = terminal_refusal_rows(at=AT + timedelta(seconds=3), session=SESSION)
     state = claude.state(record(tmp_path, [dict(entry, version=NEW) for entry in rows]))
@@ -391,6 +443,16 @@ def test_an_ambiguous_final_sequence_holds(walled, tmp_path, form):
     move = walled(record(tmp_path, refused_mid_turn() + FINAL[form]()), human=True)
     hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
     assert hold is not None and allowance is None, 'the open turn or the queued line holds, and no allowance passes it'
+    move.svc.failover()
+    assert move.moves == [] and move.fresh == []
+
+
+@pytest.mark.parametrize('human', [False, True], ids=['crew', 'person'])
+@pytest.mark.parametrize('shape', ['earlier-parent', 'parent-before-the-turn'])
+def test_a_refusal_outside_the_turns_chain_moves_nothing(walled, tmp_path, human, shape):
+    move = walled(record(tmp_path, UNCHAINED[shape]()), human=human)
+    hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
+    assert hold is not None and allowance is None
     move.svc.failover()
     assert move.moves == [] and move.fresh == []
 

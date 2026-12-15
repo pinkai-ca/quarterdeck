@@ -2659,6 +2659,8 @@ class _Reader(JsonLinesReader):
         self.walls = []
         self.extra_usage = []
         self.notice_input = None  # accounting candidate only: a notice cannot open a turn
+        self.chain_tip = None  # (uuid, time) of the last complete main-chain row of this session, where proved
+        self.chain_parent = None  # the chain tip before the row being taken
         self.notice_unanswered, self.notice_at = False, None  # a notice no assistant row has followed, and its time
         self.watch_input_id = None  # input identity is distinct from a person's prompt or a receipt
         self.refresh_watch_receipt = None  # exact callback root, its native task, and the completion enqueue
@@ -2911,6 +2913,8 @@ class _Reader(JsonLinesReader):
             self.count_row(entry)  # before any reader, the ordinary queue or a private one, takes it
         if self.open is not None:
             self.open.pop('limit_refused', None)  # any later row, of any kind, even unfinished: no longer the last
+        self.chain_parent = self.chain_tip  # the row a refusal here must continue (_limit_refused_mid_turn)
+        self.chain_tip = self._chain_step(entry)
         watch_turn = self.open.get('watch_turn') if self.open is not None else None
         task_callback = self.open is not None and self.open.get('task_callback')
         if (entry is self.unterminated
@@ -3238,6 +3242,7 @@ class _Reader(JsonLinesReader):
         departure, so an open hold can no longer close, and one opened later cannot either."""
         super().unknown_tools(*diagnostic)
         self.queued_compaction = self.plan_limit_at = None
+        self.chain_tip = None  # an unread line, or a row not taken, may have been the chain's next row
         self.unaccountable('an unreadable row')
 
     def settle_empty(self) -> None:
@@ -3719,14 +3724,36 @@ class _Reader(JsonLinesReader):
                 return at
         return None
 
+    def _chain_step(self, entry: dict):
+        """The main-chain tip after ENTRY. A row without a uuid (queue operations, requests, data-flow and session
+        metadata) and a sidechain row (a subagent's own chain) leave it as it was. A complete root row of this session,
+        user, assistant, attachment or system, becomes it. Anything else, an unfinished row or a uuid row of another
+        session, another kind or no sidechain mark, ends it: no predecessor is carried across it."""
+        uuid = entry.get('uuid')
+        if entry is self.unterminated:
+            return None
+        if not isinstance(uuid, str) or not uuid:
+            return self.chain_tip if 'uuid' not in entry else None
+        if entry.get('isSidechain') is True:
+            return self.chain_tip
+        if (entry.get('isSidechain') is False and entry.get('sessionId') == self.record.stem
+                and entry.get('type') in ('user', 'assistant', 'attachment', 'system')):
+            return uuid, when(entry.get('timestamp'))
+        return None
+
     def _limit_refused_mid_turn(self, entry: dict, message: dict) -> LimitRefused | None:
-        """The provider's refusal at a subscription limit, as the open turn's own row, after the turn's earlier work:
-        the measured terminal envelope (terminal_api_error_shape) of a 429 carrying rejected-limit info in a refused
+        """The provider's refusal at a subscription limit, as the open turn's own row, after the turn's earlier work,
+        continuing the turn's own chain: its parent is the last complete main-chain row of this session before it,
+        dated within the turn (_chain_step). It is the measured terminal envelope (terminal_api_error_shape) of a 429 carrying rejected-limit info in a refused
         window, without overage or a paused daily cap, on this record's own session and the measured version, dated
         within the turn, with no tool call live. _terminal_error_end ends only a turn with no earlier work; this
         names the later case for a pool move, never for turn accounting. Nothing about the refusal is guessed: any
         field out of form is None."""
         at, uuid = when(entry.get('timestamp')), entry.get('uuid')
+        parent = self.chain_parent
+        if (parent is None or entry.get('parentUuid') != parent[0] or parent[1] is None
+                or parent[1] < self.open['started']):
+            return None  # not the continuation of this turn's own proved chain
         if (entry is self.unterminated or self.live_tools or at is None or at < self.open['started']
                 or not isinstance(uuid, str) or not uuid or entry.get('sessionId') != self.record.stem
                 or entry.get('isSidechain') is not False or entry.get('apiErrorStatus') != 429
