@@ -31,6 +31,11 @@ class NamespacePathTooLong(OwnershipError):
     pass
 
 
+class NamespaceBusy(OwnershipError):
+    """A shared lease's one try (LOCK_SH, no wait) met an exclusive holder or its waiting mark: this one transport
+    command was refused, the server and the namespace are as they were. Never raised for an exclusive wait."""
+
+
 class ShutdownPending(OwnershipError):
     pass
 
@@ -95,7 +100,7 @@ def _acquire(descriptor, operation, deadline):
     attempted = False
     while True:
         if attempted and time.monotonic() >= deadline:
-            raise OwnershipError('private namespace busy; ownership uncertain, retained')
+            raise _busy(operation)
         attempted = True
         try:
             fcntl.flock(descriptor, operation | fcntl.LOCK_NB)
@@ -103,8 +108,15 @@ def _acquire(descriptor, operation, deadline):
         except BlockingIOError:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise OwnershipError('private namespace busy; ownership uncertain, retained') from None
+                raise _busy(operation) from None
             time.sleep(min(.01, remaining))
+
+
+def _busy(operation):
+    """The same words either way; the type tells a shared lease's one refused try (NamespaceBusy) from an
+    exclusive operation that waited its whole budget (OwnershipError, as before)."""
+    kind = NamespaceBusy if operation == fcntl.LOCK_SH else OwnershipError
+    return kind('private namespace busy; ownership uncertain, retained')
 
 
 def private_endpoint(path) -> bool:

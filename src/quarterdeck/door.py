@@ -118,6 +118,9 @@ def mouse_reporting_hold(modes: dict[str, bool] | None) -> str | None:
     return None
 
 
+CAPTURE_BUSY = 'screen busy for one capture; read again next pass'  # PrivateNamespaceBusy at the capture alone
+
+
 @dataclass(frozen=True)
 class Reading:
     """Can the typing path deliver: open, or obstructed with the reason and what clears it."""
@@ -185,6 +188,7 @@ class Door:
         self._comparison_pane = None
         self.captured_text: str | None = None
         self.capture_failed = False
+        self.capture_busy = False  # read before any capture (reading(None), initial_obstruction(None)): not busy
         self._box_wait_timed_out = False
         self.unread = False
         self.refused = False  # this delivery has refused a list of choices: never twice, never typed unread after
@@ -198,9 +202,10 @@ class Door:
         self.captured_pane = None
         self.captured_text = None
         self.capture_failed = False  # the pane is there but its frame could not be read: not an absent program
+        self.capture_busy = False  # that capture itself refused for one try by a private namespace's exclusive holder
         try:
             if hasattr(self.seat, 'read_pane'):
-                found = self.seat.read_pane()
+                found = self._capture(self.seat.read_pane)
                 if found is None:
                     return None
                 pane, text = found
@@ -208,7 +213,7 @@ class Door:
                 pane = self.seat.pane()
                 if pane is None or pane.dead:
                     return None
-                text = self.tmux.capture(pane.id)
+                text = self._capture(lambda: self.tmux.capture(pane.id))
             self.captured_pane = pane
             screen = self.known(self.padded(self.read_frame(pane, text)))
             self.captured_text = text
@@ -217,6 +222,15 @@ class Door:
             self.captured_pane = None
             self.capture_failed = True
             return None
+
+    def _capture(self, read):
+        """The capture itself. Only its own typed refusal by a private namespace's one-try shared lease is busy."""
+        from .tmux import PrivateNamespaceBusy
+        try:
+            return read()
+        except PrivateNamespaceBusy:
+            self.capture_busy = True
+            raise
 
     def read_frame(self, pane, text: str) -> Screen:
         """Interpret the captured frame with evidence specific to its launch."""
@@ -535,6 +549,8 @@ class Door:
         if hold := pending.held(self.seat, screen, self.proof, wall):
             return Reading(False, hold[0], hold[1], waiting=hold[2])
         if screen is None:
+            if self.capture_busy:  # held, never typed into blind, and no person called: the next pass reads it again
+                return Reading(False, CAPTURE_BUSY, "time")
             if self.capture_failed:
                 return Reading(False, "screen could not be captured", "needs a human")  # never typed into blind
             return Reading(False, "no program in the pane", "qd up")
@@ -652,7 +668,9 @@ class Door:
         """Alarm evidence only: confirm an unknown frame twice, never grant Door authority."""
         if self.seat.session.human:
             reading = self.reading()
-            if (provider_wait_reader(self.harness.name)
+            # A reading whose own capture was busy is not looked at again: a second capture could reset the flag
+            # its alarm rests on. Where the reading took none, this look is the capture, and its flag stands.
+            if (not self.capture_busy and provider_wait_reader(self.harness.name)
                     and isinstance(screen := self.screen(), ProviderWaitScreen)):
                 reading = replace(reading, provider_wait=screen.launch_key)
             return reading, reading.reason if reading.clears == 'needs a human' else None
@@ -664,7 +682,9 @@ class Door:
             unknown = (f'unknown dialog: {screen.unknown}' if screen.unknown is not None
                        else 'box not found on the screen' if screen.box is None and screen.text.strip() else None)
             if reason == unknown:
+                busy = self.capture_busy  # the reading returned is the first capture's: so is its flag
                 confirmed = self.screen()
+                self.capture_busy = busy
                 if (launched is None or self.seat.launched() != launched or confirmed is None
                         or confirmed.text != screen.text):
                     reason = None

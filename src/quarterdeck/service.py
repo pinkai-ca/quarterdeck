@@ -1704,6 +1704,15 @@ class Service:
             if wake is not None:
                 service_wait.defer(self)
             reason = reason or (wake if human_wake.action_required(seat, wake) else None)
+        stalled = None
+        if seat.session.human and release_hold is None:
+            from . import stalled_turn
+            stalled = stalled_turn.alarm(seat)
+        if reason is None and stalled is None and door is not None and getattr(door, 'capture_busy', False):
+            # A busy capture alone: no reading of the screen this pass, and nothing else to tell. The door's standing
+            # alarm, its age, its frame and the provider wait stay as they are; the next pass reads the screen again.
+            service_wait.defer(self)
+            return
         before = self.told.get(seat.name)
         if reason != before:
             self.told[seat.name] = reason
@@ -1713,10 +1722,9 @@ class Service:
             box_text_frames.keep(self, seat, door, reading, door_reason, before)
         body = f'{seat.name} obstructed, {door_reason}' if door_reason else None
         if seat.session.human and release_hold is None:
-            from . import stalled_turn
             # The systems seat's to judge: a report only, never a restart, a wake or any other act. Beside a reason
             # already standing it changes the alarm's words, so a new report says both rather than one hiding it.
-            if stalled := stalled_turn.alarm(seat):
+            if stalled:
                 door_reason = f'{door_reason}; {stalled}' if door_reason else stalled
                 body = f'{body}; {stalled}' if body else f'{seat.name}: {stalled}'
         alarms.notify(self, seat.name, seat.session.human, door_reason, body,

@@ -18,7 +18,7 @@ from collections.abc import Set
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from .tmux_socket import Namespace, NamespacePathTooLong, OwnedSocket, OwnershipError, ShutdownPending
+from .tmux_socket import Namespace, NamespaceBusy, NamespacePathTooLong, OwnedSocket, OwnershipError, ShutdownPending
 from .tmux_socket import OWNER, locked, private_endpoint
 
 HISTORY_LINES = 50_000
@@ -64,6 +64,11 @@ class PrivateTmuxError(TmuxError):
 
 class PrivateTmuxPathTooLong(TmuxError):
     """The private endpoint could not fit in the kernel's socket address."""
+
+
+class PrivateNamespaceBusy(PrivateTmuxError):
+    """A private observer's transport command refused for one try by an exclusive operation of the namespace
+    (tmux_socket.NamespaceBusy): transient, the server and its panes untouched."""
 
 
 class TmuxUnanswered(PrivateTmuxError):
@@ -447,6 +452,8 @@ class Tmux:
                         self._owned.record(held, lambda: self._run('display-message', '-p', '#{pid}', ';',
                                                                  'show-environment', '-g', OWNER))
                     return result
+            except NamespaceBusy as error:
+                raise PrivateNamespaceBusy(str(error)) from error
             except (OSError, ValueError, OwnershipError) as error:
                 raise PrivateTmuxError(str(error)) from error
         return self._run(*args, stdin=stdin)
