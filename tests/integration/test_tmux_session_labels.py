@@ -7,7 +7,6 @@ import shlex
 import pytest
 
 from quarterdeck import install, seat
-from quarterdeck.headlines import WIDTH
 from quarterdeck.ship import load
 from quarterdeck.tmux import TmuxError
 
@@ -53,7 +52,7 @@ def test_launch_fits_the_stock_label_without_renaming_the_session_or_window(dryd
     assert tmux.run("display-message", "-pt", target, "#{T:status-left}") == "[Office] \n"
     assert [(pane.session, pane.window) for pane in tmux.panes("Office")] == [("Office", "Maeve")]
     command = shlex.join([str(seat.qd_bin() / "qd"), "--ship", str(ship.folder), "status", "--line"])
-    assert right(tmux, target) == ("5", str(WIDTH), f"#({command})")
+    assert right(tmux, target) == ("5", "32767", f"#({command})")
 
 
 @pytest.mark.parametrize("temporary", [False, True])
@@ -73,7 +72,7 @@ def test_label_refusal_keeps_session_creation_best_effort(drydock, tmux, monkeyp
         right_update = args[:2] == ("set-option", "-t") and args[3] == "status-right"
         if (probe and operation == "probe") or (write and operation == "write") or (right_update and operation == "right"):
             if operation != "right":
-                assert right(tmux, target) == ("5", str(WIDTH), f"#({command})")
+                assert right(tmux, target) == ("5", "32767", f"#({command})")
             refusals.append(operation)
             invoke("show-options", "-t", target, "invalid-proof-option")
         return invoke(*args, **kwargs)
@@ -95,7 +94,7 @@ def test_label_refusal_keeps_session_creation_best_effort(drydock, tmux, monkeyp
         assert [(pane.session, pane.window) for pane in tmux.panes(title)] == [(title, "Maeve")]
         assert local(tmux, "status-left", target) == local(tmux, MARKER, target) == ""
         assert effective(tmux, "status-left", target) == STOCK_LEFT
-        assert right(tmux, target) == ("5", str(WIDTH), f"#({command})")
+        assert right(tmux, target) == ("5", "32767", f"#({command})")
 
     if operation == "right":
         with pytest.raises(TmuxError, match="invalid-proof-option"):
@@ -173,7 +172,7 @@ def test_sync_reconciles_existing_owned_sessions_and_preserves_local_edits(drydo
     updated = f"already runs {head}; installed copy unchanged; session labels updated"
     no_op = f"already runs {head}; nothing to do"
     command = shlex.join([str(ship.runtime / "venv/bin/qd"), "--ship", str(ship.folder), "status", "--line"])
-    assert right(tmux) == ("5", str(WIDTH), f"#({command})")
+    assert right(tmux) == ("5", "32767", f"#({command})")
     assert tmux.run("display-message", "-pt", TARGET, "#{T:status-left}") == "[SecondO] \n"
     assert local(tmux, "status-justify") == "centre"
     assert local(tmux, "status-left", "=Crew:") == ""
