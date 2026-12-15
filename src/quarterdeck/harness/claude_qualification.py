@@ -1227,8 +1227,8 @@ def _first_attempt(runtime, digest):
 
 
 FIRST_NOT_BASELINE = 'the first attempt is not a held zero-input baseline launch'
-FIRST_NOT_RETRIABLE = ('the first attempt is neither a held zero-input baseline launch nor a held same-version '
-                       'restart launch of the one reviewed shape')
+FIRST_NOT_RETRIABLE = ('the first attempt is neither a held zero-input baseline launch, a held same-version '
+                       'restart launch of the one reviewed shape, nor a held private preparation before any ticket')
 RESTART_NO_THIRD = 'a first attempt held at its same-version restart launch has one reviewed retry and no third attempt'
 # The one other first attempt a reviewed retry takes: every stage from the baseline's start to the candidate's
 # same-version restart reserved in order, each by its own exact ticket (one baseline input, five candidate inputs,
@@ -1302,15 +1302,96 @@ def _as_planned(folder, tickets, steps, digest, baseline_digest):
                     for name, raw in (*expected.items(), *receipts.items())))
 
 
+# The third first-attempt shape a reviewed retry takes: held at its private preparation, before any ticket, because its
+# private transport failed to start (measured on 2.1.347's first attempt, where the service could not give its private
+# server a scope). Its folder holds exactly the claim, the result, the socket, the empty shapes reading and the private
+# home's verdicts, each by its exact bytes, and at most the hold notices; nothing numbered, no scratch, no usage.
+PREPARATION_STAGE = 'private preparation'
+PREPARATION_DETAIL = 'private transport failed'
+PREPARATION_FILES = frozenset(('started.json', 'result.json', 'socket.json', RECORD_SHAPES,
+                               'private-home.json'))  # claude_qualification_seat.PRIVATE_HOME
+PREPARATION_NOTICES = frozenset(('hold-captain.json', 'hold-desk.json', 'holds-posted', 'holds.lock'))
+PREPARATION_CALLER = ('a retry of a first attempt held at its private preparation is taken only by the declared first '
+                      'officer in its own seat')
+PREPARATION_NO_THIRD = 'a first attempt held at its private preparation has one reviewed retry and no third attempt'
+
+
+def _preparation_details():
+    """The details the generic transport failure writes before any ticket: its word, then every case unproved, in
+    contract order, with nothing observed, no prior evidence among them."""
+    return (PREPARATION_DETAIL, *(case_line(case.name, forms.EXCLUDED if case.name in forms.EXCLUSIONS
+                                            else 'missing observation') for case in forms.CASES))
+
+
+def _evidence_bytes(folder, name):
+    fd = releases._owned_file(folder / name, releases.FILE_READ, 0o400)
+    with os.fdopen(fd, 'rb') as stream:
+        raw = stream.read(forms.METADATA_LIMIT + 1)
+    if len(raw) > forms.METADATA_LIMIT:
+        raise RetryRefused('the first attempt is larger than its bound')
+    return raw
+
+
+def _preparation_attempt(runtime, digest):
+    """The first attempt's two digests and its claim, only when it is exactly the held private preparation above:
+    every file by its exact canonical bytes, nothing missing and nothing else in its folder. Read only."""
+    from .claude_qualification_seat import HOME_STAGES, PRIVATE_HOME
+    from . import claude_qualification_shapes as shapes
+
+    folder = forms.location(runtime, digest)
+    try:
+        with os.scandir(folder) as items:
+            # Each file regular; the reviewed retry's own folder, once claimed, a real folder beside them.
+            entries = {item.name: (item.is_dir(follow_symlinks=False) if item.name == forms.RETRY_FOLDER
+                                   else item.is_file(follow_symlinks=False)) for item in items}
+    except OSError:
+        raise RetryRefused('the first attempt cannot be read whole') from None
+    if not (PREPARATION_FILES <= entries.keys() <= PREPARATION_FILES | PREPARATION_NOTICES | {forms.RETRY_FOLDER}
+            and all(entries.values())):
+        raise RetryRefused(FIRST_NOT_RETRIABLE)  # another shape, a missing or extra file: never read further
+    try:
+        raws, tickets = _attempt_files(folder)
+        started, result = (json.loads(raws[name]) for name in ('started.json', 'result.json'))
+        evidence = {name: _evidence_bytes(folder, name) for name in ('socket.json', RECORD_SHAPES, PRIVATE_HOME)}
+        socket = json.loads(evidence['socket.json'])
+        exact = (tickets == []
+                 and isinstance(started, dict) and started.keys() == STARTED_KEYS
+                 and isinstance(started['candidate'], dict) and isinstance(started['baseline'], dict)
+                 and started['candidate'].get('sha256') == digest
+                 and isinstance(result, dict) and result.keys() == RESULT_KEYS | {'usage'}
+                 and raws['result.json'] == forms.canonical(result)
+                 and forms.canonical([started['contract'], result['contract'], result['state'], result['stage'],
+                                      result['admission'], result['usage']])
+                 == forms.canonical([forms.CONTRACT, forms.CONTRACT, 'held', PREPARATION_STAGE, None,
+                                     meter.unmeasured()])
+                 and isinstance(result['details'], list) and tuple(result['details']) == _preparation_details()
+                 and isinstance(socket, dict) and isinstance(socket.get('socket'), str) and socket['socket']
+                 and evidence['socket.json'] == forms.canonical({'contract': forms.CONTRACT, 'socket': socket['socket']})
+                 and evidence[RECORD_SHAPES] == forms.canonical(shapes.diagnostics())
+                 and evidence[PRIVATE_HOME] == forms.canonical(
+                     {'contract': forms.CONTRACT, 'home': dict.fromkeys(HOME_STAGES, 'not observed')}))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, releases.Held):
+        raise RetryRefused('the first attempt cannot be read whole') from None
+    if not exact:
+        raise RetryRefused(FIRST_NOT_RETRIABLE)
+    return dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
+                result=hashlib.sha256(raws['result.json']).hexdigest()), started
+
+
 def _retriable_first(runtime, digest):
     """The first attempt a reviewed retry may take, and which shape it is: the zero-input baseline launch, read
-    exactly as before, or else the one held same-version restart launch."""
+    exactly as before, or else the one held same-version restart launch, or else the one held private preparation."""
     try:
         return (*_first_attempt(runtime, digest), 'baseline')
     except RetryRefused as refused:
         if str(refused) != FIRST_NOT_BASELINE:
             raise
-    return (*_restart_attempt(runtime, digest), 'restart')
+    try:
+        return (*_restart_attempt(runtime, digest), 'restart')
+    except RetryRefused as refused:
+        if str(refused) != FIRST_NOT_RETRIABLE:
+            raise
+    return (*_preparation_attempt(runtime, digest), 'preparation')
 
 
 def _second_attempt(runtime, digest, claim):
@@ -1436,7 +1517,11 @@ def third_chain(runtime, digest):
         try:
             first, claim = _restart_attempt(runtime, digest)
         except RetryRefused:
-            raise refused from None
+            try:
+                _preparation_attempt(runtime, digest)
+            except RetryRefused:
+                raise refused from None
+            raise RetryRefused(PREPARATION_NO_THIRD) from None
         if not os.path.lexists(forms.location(runtime, digest, 2) / 'started.json'):
             raise RetryRefused(RESTART_NO_THIRD)  # no reviewed retry: as before
         try:
@@ -1538,17 +1623,18 @@ def _contains(ship):
     return contains
 
 
-def _first_officer(ship):
-    """The restart shape's third attempt is the declared first officer's alone, proved running in its own seat:
-    retry_caller.admit's officer branch, with an operator shell refused too."""
+def _first_officer(ship, reason=RESTART_THIRD_CALLER):
+    """The restart shape's third attempt, and the retry of a held private preparation, are the declared first
+    officer's alone, proved running in its own seat: retry_caller.admit's officer branch, with an operator shell
+    refused too."""
     from .. import retry_caller
 
     try:
         caller = retry_caller.admit(ship)
     except ShipError as error:
-        raise RetryRefused(f'{RESTART_THIRD_CALLER} ({error})') from None
+        raise RetryRefused(f'{reason} ({error})') from None
     if getattr(caller, 'seat', None) is None:
-        raise RetryRefused(RESTART_THIRD_CALLER)
+        raise RetryRefused(reason)
     return caller
 
 
@@ -1587,6 +1673,8 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     if attempt == 2:
         first, claim, shape = _retriable_first(ship.runtime, digest)
         named = first  # attempt 2 is approved on the first attempt's own files
+        if shape == 'preparation':
+            _first_officer(ship, PREPARATION_CALLER)  # whoever enters, by the command or directly
     else:
         first, claim, named, shape, files = third_chain(ship.runtime, digest)
         if shape == 'restart':
@@ -1669,9 +1757,9 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
                 inside = False
             if not inside:
                 raise RetryRefused('the running code is no longer the reviewed mend')
-    elif shape == 'restart':
+    elif shape in ('restart', 'preparation'):
         def third():
-            """Everything a retry of the held restart stands on, decided again under the lock, never wider than
+            """Everything a retry of the held restart, or of the held private preparation, stands on, decided again under the lock, never wider than
             before it: the first attempt's files, the staged release and the baseline pin, the review itself and the
             running mend."""
             try:
@@ -1692,7 +1780,8 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
         result = _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline,
                                transport=transport, sweep=sweep, clock=clock, fresh=lambda: _recent(message, now()),
                                attempt=attempt, second=named if attempt == 3 else None, third=third,
-                               reread=_restart_attempt if shape == 'restart' else None, at_claim=at_claim)
+                               reread={'restart': _restart_attempt, 'preparation': _preparation_attempt}.get(shape),
+                               at_claim=at_claim)
     except RetryRefused:
         raise
     except (OSError, releases.Held, ValueError, ProgramPinError):
