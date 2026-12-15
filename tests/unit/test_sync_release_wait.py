@@ -143,13 +143,16 @@ def test_a_lock_that_cannot_be_proved_the_ships_own_refuses_and_holds_nothing(tm
 
 # -- the sync: held from its last safe boundary to the release of its install lock -----------------------------------
 
-def ship_at(tmp_path, monkeypatch):
+def ship_at(tmp_path, monkeypatch, *, recovery=False):
+    """A ship with no copy installed. The sync-boundary tests stub its copy recovery; RECOVERY leaves recover and
+    _recover as they are, for the tests of the recovery itself."""
     folder = tmp_path / 'ship'
     folder.mkdir()
     (folder / 'ship.toml').write_text(declaration('alone'))
     loaded = shipmod.load(folder)
-    monkeypatch.setattr(install, 'recover', lambda ship: [])
-    monkeypatch.setattr(install, '_recover', lambda ship, data, **kw: [])
+    if not recovery:
+        monkeypatch.setattr(install, 'recover', lambda ship: [])
+        monkeypatch.setattr(install, '_recover', lambda ship, data, **kw: [])
     monkeypatch.setattr(install.copy_state, 'select', lambda *a, **k: SimpleNamespace(qd=None, fact=None, state=None))
     monkeypatch.setattr(servicectl, 'stop', lambda runtime: pytest.fail('the service was stopped'))
     return loaded
@@ -312,7 +315,7 @@ def pending_journal(**changes):
 def test_a_recovery_meeting_a_running_look_raises_with_its_journal_untouched_and_nothing_stopped(tmp_path, monkeypatch):
     import copy
     from contextlib import ExitStack
-    ship = ship_at(tmp_path, monkeypatch)
+    ship = ship_at(tmp_path, monkeypatch, recovery=True)
     lock = source(ship.runtime, 'codex')
     running = look(lock)
     monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
@@ -331,7 +334,7 @@ def test_a_recovery_meeting_a_running_look_raises_with_its_journal_untouched_and
 @pytest.mark.parametrize('case', ['service not running', 'activated cleanup'])
 def test_a_recovery_that_cannot_stop_a_service_takes_no_hold(tmp_path, monkeypatch, case):
     from contextlib import ExitStack
-    ship = ship_at(tmp_path, monkeypatch)
+    ship = ship_at(tmp_path, monkeypatch, recovery=True)
     monkeypatch.setattr(release_quiet, 'held', lambda *a, **k: pytest.fail('a release lock was taken'))
     monkeypatch.setattr(servicectl, 'alive', lambda runtime: False)
     monkeypatch.setattr(install, '_cleanup', lambda *a, **k: None)
@@ -346,7 +349,7 @@ def test_a_recovery_that_cannot_stop_a_service_takes_no_hold(tmp_path, monkeypat
 
 
 def test_a_recovery_holds_the_looks_until_its_install_lock_is_released(tmp_path, monkeypatch):
-    ship = ship_at(tmp_path, monkeypatch)
+    ship = ship_at(tmp_path, monkeypatch, recovery=True)
     lock = source(ship.runtime, 'codex')
     seen = []
     monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)

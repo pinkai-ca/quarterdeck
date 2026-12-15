@@ -1,13 +1,14 @@
 """A copy operation never interrupts a release look: it holds every look's own lock before it stops the service.
 
-Each daily release look (claude_release, codex_release and opencode_release, on the service's
+Each source's daily release look (harness.release_sources.NAMES, on the service's
 program-release-discovery thread) holds its source's ``program-releases/<source>/poll.lock`` for its whole run: the
 claim of its day, discovery, verification, publication and the qualification it starts. A look that finds the lock
 held does nothing and tries again later. So the sync takes each of those locks, waiting at most WAIT for a running
 look to finish, and keeps them until its install lock is released (install._upgrade). While it holds them, no look
 runs and none can begin: a look the service starts meanwhile, the old service's or the new one's, finds its lock
-held and returns. Only a finished look counts as a safe point; no point inside a look is assumed safe. Claude's
-separate release-qualification thread holds its own attempt lock from its preflight to its terminal result; that
+held and returns. Only a finished look counts as a safe point; no point inside a look is assumed safe. The
+separate release-qualification thread holds its own attempt lock (release_sources.QUALIFICATION_LOCK) from its
+preflight to its terminal result; that
 lock is held the same way where it applies, and a qualification that meets it defers at its preflight, spending
 nothing. A copy recovery that may stop a running service takes the same hold before it writes anything
 (install._recover), so a refusal keeps its pending journal as it was.
@@ -30,11 +31,11 @@ import time
 
 from . import release_discovery as discovery
 from .harness.release_sources import NAMES as SOURCES  # every source whose look runs under its poll.lock
+from .harness.release_sources import QUALIFICATION, QUALIFICATION_LOCK
 from .ship import ShipError
 
 WAIT = 20 * 60.0  # seconds a sync waits for a running release look to finish, as a sync waits for a catch-up
 STEP = 1.0  # seconds between tries while a look holds its lock
-QUALIFICATION = 'claude qualification'  # the name the attempt lock goes by in a refusal
 
 
 _HOLDING = threading.local()  # the runtimes this thread already holds, so a nested hold takes nothing again
@@ -75,16 +76,17 @@ def _open(runtime: Path, source: str, declared: bool) -> int | None:
 
 
 def _open_attempt(runtime: Path, enabled: bool) -> int | None:
-    """Claude's release-qualification attempt lock (program-releases/claude/qualifications/attempt.lock), which its
-    own thread holds from its preflight to its terminal result, apart from the source's poll lock. Applicable where
-    its folder exists, or where the ship runs that thread (release_qualification) and Claude's source folder exists:
-    there its folder and lock are made as its first attempt makes them. The source folder is never made here: without
-    it no attempt can begin. None otherwise."""
+    """The release-qualification thread's attempt lock (release_sources.QUALIFICATION_LOCK under program-releases),
+    which that thread holds from its preflight to its terminal result, apart from the source's poll lock. Applicable
+    where its folder exists, or where the ship runs that thread (release_qualification) and its source's folder
+    exists: there its folder and lock are made as its first attempt makes them. The source folder is never made
+    here: without it no attempt can begin. None otherwise."""
+    source, folder_name, lock_name = QUALIFICATION_LOCK
     try:
         with discovery.directory(runtime / 'program-releases', 0o700) as parent:
-            with discovery.directory(parent.path / 'claude', 0o700) as source:
-                with discovery.directory(source.path / 'qualifications', 0o700, create=enabled) as folder:
-                    return _lock(folder, 'attempt.lock')
+            with discovery.directory(parent.path / source, 0o700) as owner:
+                with discovery.directory(owner.path / folder_name, 0o700, create=enabled) as folder:
+                    return _lock(folder, lock_name)
     except FileNotFoundError:
         return None
 
@@ -94,7 +96,7 @@ def held(runtime: Path, declared=(), *, qualification: bool = False, wait: float
          monotonic=time.monotonic, sleep=time.sleep):
     """Hold every release look's lock for the caller's block, waiting at most WAIT for running looks.
 
-    The locks are every source's poll lock, and Claude's qualification attempt lock where applicable
+    The locks are every source's poll lock, and the qualification thread's attempt lock where applicable
     (_open_attempt). Raises Looking, holding nothing, when a lock is still held at the end or cannot be read. A hold
     inside one this thread already has for the runtime takes nothing and waits for nothing: a recovery's rollback
     inside a sync keeps the sync's locks, and never waits on itself."""

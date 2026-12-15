@@ -2,6 +2,11 @@
 
 NAMES = ('claude', 'opencode', 'codex')
 REHEARSALS = ('codex', 'claude')  # programs with an adapter for the uncounted release rehearsal (release_rehearsal)
+# The Claude release-qualification thread's own attempt lock under program-releases (claude_qualification), held from
+# its preflight to its terminal result, apart from the source's poll lock; and its name in a sync's refusal
+# (release_quiet). Its last folder is made as that thread's first attempt makes it; the ones above it never are.
+QUALIFICATION_LOCK = ('claude', 'qualifications', 'attempt.lock')
+QUALIFICATION = 'claude qualification'
 
 
 def adapters():

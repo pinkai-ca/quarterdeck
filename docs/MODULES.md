@@ -246,7 +246,7 @@ The modules that the framework table does not list, the module of each part amon
 | `release_daily_rehearsal.py` | one daily rehearsal of a verified release on its chain record and no further (`release_chain.advance` with the rehearsal ceiling; disabled, nothing calls it yet): the look's own clock, nothing while the batch is attempting, the one live attempt shared with a manual rehearsal, the report to the recipients the caller names by an intent saved per recipient and read back exactly, one notice for each hold whose every reason the delivered report does not state, and the saved result, its report.txt bound by the rehearsal's own renderer and its pool proved signed in throughout, translated into the chain's fields |
 | `release_discovery.py` | shared publisher polling schedule, daily claims, bounded downloads and release state files |
 | `release_qualification.py` | disposable qualification runs, bounded case evidence and exact eligibility receipts, including one attempt inside a publisher batch's claimed day |
-| `release_quiet.py` | a sync holds every release source's poll lock before it stops the service: a running look is waited for within its bound, none begins meanwhile, and at the bound nothing is stopped |
+| `release_quiet.py` | a sync, and a copy recovery that may stop a running service, holds every release source's poll lock and the qualification thread's attempt lock before it stops the service, all at once or none: a running look is waited for within its bound, none begins meanwhile, and at the bound nothing is stopped and a pending journal is kept |
 | `release_rehearsal.py` | the uncounted rehearsal of a verified release beside another: both bundles and the code bound by identity, the account-free start and the live turns in private disposables, cleanup proved on every path, the ship's state fenced, structure-only evidence and the report |
 | `relaunch_intent.py` | a relaunch the service makes as one section a stop waits out: its intent written and a line logged before the down, a line after the up, and an intent a killed service left finished once by the next service, or said on the status line |
 | `refused_fresh.py` | a refused fresh start of a person's seat, kept with its launch, moment and fixed reason class while that launch cannot hear, and its status words |
@@ -364,7 +364,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `reader_stamp.py` | reader identities derived from files, independent of where Quarterdeck is installed |
 | `reading_scope.py` | one reading's own cache: a program's record that has not changed is read once within that reading, and nothing is kept beyond it |
 | `service_scans.py` | the service loop's context for background record scans and deferred reads |
-| `release_sources.py` | registry of adapters for release discovery, qualification, rollout, rehearsal and expiry, plus commands for reviewed retries and settlement |
+| `release_sources.py` | registry of adapters for release discovery, qualification, rollout, rehearsal and expiry, plus commands for reviewed retries and settlement, and the qualification thread's attempt lock that a sync holds |
 | `thinking.py`, `opencode_thinking.py`, `pi_thinking.py` | the proved controls that turn a model's thinking off and back on in OpenCode and pi, and the values and checks the controls share |
 
 ### Under `ships/`
