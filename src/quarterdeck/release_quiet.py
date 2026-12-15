@@ -1,4 +1,4 @@
-"""A sync never interrupts a release look: it holds every release source's own poll lock before it stops the service.
+"""A copy operation never interrupts a release look: it holds every look's own lock before it stops the service.
 
 Each daily release look (claude_release, codex_release and opencode_release, on the service's
 program-release-discovery thread) holds its source's ``program-releases/<source>/poll.lock`` for its whole run: the
@@ -6,7 +6,11 @@ claim of its day, discovery, verification, publication and the qualification it 
 held does nothing and tries again later. So the sync takes each of those locks, waiting at most WAIT for a running
 look to finish, and keeps them until its install lock is released (install._upgrade). While it holds them, no look
 runs and none can begin: a look the service starts meanwhile, the old service's or the new one's, finds its lock
-held and returns. Only a finished look counts as a safe point; no point inside a look is assumed safe.
+held and returns. Only a finished look counts as a safe point; no point inside a look is assumed safe. Claude's
+separate release-qualification thread holds its own attempt lock from its preflight to its terminal result; that
+lock is held the same way where it applies, and a qualification that meets it defers at its preflight, spending
+nothing. A copy recovery that may stop a running service takes the same hold before it writes anything
+(install._recover), so a refusal keeps its pending journal as it was.
 
 When a lock is still held at the end of the wait, the sync is refused before anything is journalled or stopped,
 naming the sources still looking: the service and the look go on as they were. A lock that cannot be opened or
@@ -21,6 +25,7 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
+import threading
 import time
 
 from . import release_discovery as discovery
@@ -29,6 +34,10 @@ from .ship import ShipError
 
 WAIT = 20 * 60.0  # seconds a sync waits for a running release look to finish, as a sync waits for a catch-up
 STEP = 1.0  # seconds between tries while a look holds its lock
+QUALIFICATION = 'claude qualification'  # the name the attempt lock goes by in a refusal
+
+
+_HOLDING = threading.local()  # the runtimes this thread already holds, so a nested hold takes nothing again
 
 
 class Looking(ShipError):
@@ -39,12 +48,17 @@ class Looking(ShipError):
         if doubt:
             words = '; '.join(f'{source}: {why}' for source, why in sorted(doubt.items()))
             text = (f'the release looks\' locks cannot be read ({words}); the service and its looks were left as '
-                    'they were; nothing was stopped')
+                    'they were; nothing was stopped and any pending copy operation is kept')
         else:
-            text = (f'a release look is running for {", ".join(sources)}; the sync waited {waited:.0f} s for it '
-                    'and left the service and the look running; nothing was stopped: sync again once it ends')
+            text = (f'a release look is running for {", ".join(sources)}; the copy operation waited {waited:.0f} s '
+                    'for it and left the service and the look running; nothing was stopped and any pending copy '
+                    'operation is kept: try again once it ends')
         super().__init__(text)
         self.sources, self.waited, self.doubt = list(sources), waited, dict(doubt)
+
+
+def _lock(folder, name: str) -> int:
+    return discovery.owned_file(folder.path / name, os.O_RDWR | os.O_CREAT)
 
 
 def _open(runtime: Path, source: str, declared: bool) -> int | None:
@@ -53,53 +67,85 @@ def _open(runtime: Path, source: str, declared: bool) -> int | None:
     try:
         with discovery.directory(runtime / 'program-releases', 0o700, create=declared) as parent:
             with discovery.directory(parent.path / source, 0o700, create=declared) as folder:
-                return discovery.owned_file(folder.path / 'poll.lock', os.O_RDWR | os.O_CREAT)
+                return _lock(folder, 'poll.lock')
     except FileNotFoundError:
         if declared:
             raise
         return None
 
 
-@contextmanager
-def held(runtime: Path, declared=(), *, wait: float | None = None, monotonic=time.monotonic, sleep=time.sleep):
-    """Hold every release source's poll lock for the caller's block, waiting at most WAIT for running looks.
+def _open_attempt(runtime: Path, enabled: bool) -> int | None:
+    """Claude's release-qualification attempt lock (program-releases/claude/qualifications/attempt.lock), which its
+    own thread holds from its preflight to its terminal result, apart from the source's poll lock. Applicable where
+    its folder exists, or where the ship runs that thread (release_qualification) and Claude's source folder exists:
+    there its folder and lock are made as its first attempt makes them. The source folder is never made here: without
+    it no attempt can begin. None otherwise."""
+    try:
+        with discovery.directory(runtime / 'program-releases', 0o700) as parent:
+            with discovery.directory(parent.path / 'claude', 0o700) as source:
+                with discovery.directory(source.path / 'qualifications', 0o700, create=enabled) as folder:
+                    return _lock(folder, 'attempt.lock')
+    except FileNotFoundError:
+        return None
 
-    Raises Looking, holding nothing, when a lock is still held at the end or cannot be read."""
+
+@contextmanager
+def held(runtime: Path, declared=(), *, qualification: bool = False, wait: float | None = None,
+         monotonic=time.monotonic, sleep=time.sleep):
+    """Hold every release look's lock for the caller's block, waiting at most WAIT for running looks.
+
+    The locks are every source's poll lock, and Claude's qualification attempt lock where applicable
+    (_open_attempt). Raises Looking, holding nothing, when a lock is still held at the end or cannot be read. A hold
+    inside one this thread already has for the runtime takes nothing and waits for nothing: a recovery's rollback
+    inside a sync keeps the sync's locks, and never waits on itself."""
     runtime, wait = Path(runtime), WAIT if wait is None else wait
+    key = str(runtime.resolve())
+    mine = getattr(_HOLDING, 'runtimes', None)
+    if mine is None:
+        mine = _HOLDING.runtimes = set()
+    if key in mine:
+        yield []
+        return
     held_fds: dict[str, int] = {}
     pending: dict[str, int] = {}
     doubt: dict[str, str] = {}
     try:
-        for source in SOURCES:
+        openers = [(source, lambda source=source: _open(runtime, source, source in declared)) for source in SOURCES]
+        openers.append((QUALIFICATION, lambda: _open_attempt(runtime, qualification)))
+        for name, opener in openers:
             try:
-                fd = _open(runtime, source, source in declared)
+                fd = opener()
             except (OSError, ValueError) as error:  # an unowned or unreadable lock or folder is doubt
-                doubt[source] = type(error).__name__
+                doubt[name] = type(error).__name__
                 continue
             if fd is not None:
-                pending[source] = fd
+                pending[name] = fd
         if doubt:
             raise Looking([], 0.0, doubt)
         started = monotonic()
         while True:
             taken, busy = [], []
-            for source, fd in pending.items():
+            for name, fd in pending.items():
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    busy.append(source)
+                    busy.append(name)
                 else:
-                    taken.append(source)
+                    taken.append(name)
             if not busy:
                 held_fds, pending = pending, {}
                 break
-            for source in taken:  # all or none: a free source's look is not kept waiting behind another's
-                fcntl.flock(pending[source], fcntl.LOCK_UN)
+            for name in taken:  # all or none: a free look is not kept waiting behind another's
+                fcntl.flock(pending[name], fcntl.LOCK_UN)
             waited = monotonic() - started
             if waited >= wait:
                 raise Looking(sorted(busy), waited)
             sleep(min(STEP, wait - waited))
-        yield sorted(held_fds)
+        mine.add(key)
+        try:
+            yield sorted(held_fds)
+        finally:
+            mine.discard(key)
     finally:
         for fd in (*held_fds.values(), *pending.values()):
             os.close(fd)

@@ -227,3 +227,163 @@ def test_a_sync_still_waiting_keeps_no_free_sources_lock(tmp_path):
 def test_the_sources_are_the_registrys_own():
     from quarterdeck.harness import release_sources
     assert release_quiet.SOURCES is release_sources.NAMES
+
+
+# -- Claude's release-qualification attempt lock, held the same way where it applies --------------------------------
+
+def attempt_lock(runtime):
+    folder = runtime / 'program-releases' / 'claude' / 'qualifications'
+    folder.mkdir(parents=True, exist_ok=True)
+    for path in (runtime / 'program-releases', runtime / 'program-releases' / 'claude', folder):
+        os.chmod(path, 0o700)
+    lock = folder / 'attempt.lock'
+    lock.touch()
+    os.chmod(lock, 0o600)
+    return lock
+
+
+def test_an_existing_qualification_attempt_lock_is_held_and_an_attempt_meeting_it_defers(tmp_path):
+    lock = attempt_lock(tmp_path)
+    with release_quiet.held(tmp_path) as held:
+        assert release_quiet.QUALIFICATION in held and 'claude' in held
+        assert not begins(lock), 'the attempt meets its lock at preflight and defers, spending nothing'
+    assert begins(lock)
+
+
+@pytest.mark.parametrize('enabled, source_exists, made', [(True, True, True), (True, False, False),
+                                                          (False, True, False), (False, False, False)])
+def test_the_attempt_lock_is_made_only_where_the_thread_runs_and_could_begin(tmp_path, enabled, source_exists, made):
+    if source_exists:
+        source(tmp_path, 'claude')
+    with release_quiet.held(tmp_path, qualification=enabled) as held:
+        lock = tmp_path / 'program-releases' / 'claude' / 'qualifications' / 'attempt.lock'
+        assert lock.exists() is made and (release_quiet.QUALIFICATION in held) is made
+        if made:
+            assert stat.S_IMODE(lock.stat().st_mode) == 0o600 and not begins(lock)
+    assert source_exists or not (tmp_path / 'program-releases').exists(), 'no source folder is made for it'
+
+
+@pytest.mark.parametrize('ends', [2.0, None])
+def test_a_running_qualification_is_waited_for_within_the_same_all_or_none_bound(tmp_path, ends):
+    codex, lock = source(tmp_path, 'codex'), attempt_lock(tmp_path)
+    running = look(lock)
+    meanwhile = []
+    clock = Clock({ends: lambda: os.close(running)} if ends else {})
+
+    def sleep(seconds):
+        meanwhile.append(begins(codex))
+        clock.sleep(seconds)
+    try:
+        if ends:
+            with release_quiet.held(tmp_path, monotonic=clock.monotonic, sleep=sleep) as held:
+                assert release_quiet.QUALIFICATION in held and not begins(lock) and not begins(codex)
+        else:
+            with pytest.raises(release_quiet.Looking, match='claude qualification'):
+                with release_quiet.held(tmp_path, wait=3.0, monotonic=clock.monotonic, sleep=sleep):
+                    pass
+            assert begins(codex) and not begins(lock), 'nothing kept; the qualification runs on'
+        assert meanwhile and all(meanwhile), 'codex\'s look was never kept waiting behind it'
+    finally:
+        if not ends:
+            os.close(running)
+
+
+# -- one hold per thread: a nested hold takes nothing and waits for nothing --------------------------------------------
+
+def test_a_nested_hold_on_the_same_runtime_takes_nothing_and_keeps_the_outer_hold(tmp_path):
+    lock = source(tmp_path, 'codex')
+    with release_quiet.held(tmp_path) as outer:
+        assert outer == ['codex']
+        with release_quiet.held(tmp_path, wait=0.0, sleep=lambda s: pytest.fail('a nested hold waited')) as inner:
+            assert inner == [] and not begins(lock)
+        assert not begins(lock), 'the outer hold is kept after the nested one ends'
+    assert begins(lock)
+
+
+# -- a pending copy recovery that may stop the running service waits before it writes anything ------------------------
+
+def pending_journal(**changes):
+    pending = dict(kind='sync', token='0' * 32, moves=[], backup=None, was_running=True, mutable=True,
+                   backup_started=False, activated=False, restored=False, backup_ready=False, phase='swapping')
+    pending.update(changes)
+    return dict(pending=pending)
+
+
+def test_a_recovery_meeting_a_running_look_raises_with_its_journal_untouched_and_nothing_stopped(tmp_path, monkeypatch):
+    import copy
+    from contextlib import ExitStack
+    ship = ship_at(tmp_path, monkeypatch)
+    lock = source(ship.runtime, 'codex')
+    running = look(lock)
+    monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
+    monkeypatch.setattr(release_quiet, 'WAIT', 0.0)
+    monkeypatch.setattr(install, '_journal_fallback', lambda *a, **k: pytest.fail('recovery wrote before its wait'))
+    data = pending_journal()
+    before = copy.deepcopy(data)
+    try:
+        with pytest.raises(release_quiet.Looking, match='pending copy operation is kept'), ExitStack() as looks:
+            install._recover(ship, data, looks=looks)
+        assert data == before
+    finally:
+        os.close(running)
+
+
+@pytest.mark.parametrize('case', ['service not running', 'activated cleanup'])
+def test_a_recovery_that_cannot_stop_a_service_takes_no_hold(tmp_path, monkeypatch, case):
+    from contextlib import ExitStack
+    ship = ship_at(tmp_path, monkeypatch)
+    monkeypatch.setattr(release_quiet, 'held', lambda *a, **k: pytest.fail('a release lock was taken'))
+    monkeypatch.setattr(servicectl, 'alive', lambda runtime: False)
+    monkeypatch.setattr(install, '_cleanup', lambda *a, **k: None)
+    monkeypatch.setattr(install, '_journal_fallback', lambda *a, **k: (_ for _ in ()).throw(Reached()))
+    data = pending_journal(activated=case == 'activated cleanup')
+    with ExitStack() as looks:
+        if case == 'activated cleanup':
+            assert install._recover(ship, data, looks=looks) == ['completed the activated copy cleanup']
+        else:
+            with pytest.raises(Reached):
+                install._recover(ship, data, looks=looks)
+
+
+def test_a_recovery_holds_the_looks_until_its_install_lock_is_released(tmp_path, monkeypatch):
+    ship = ship_at(tmp_path, monkeypatch)
+    lock = source(ship.runtime, 'codex')
+    seen = []
+    monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
+    monkeypatch.setattr(install.copy_state, 'read', lambda runtime: pending_journal())
+    monkeypatch.setattr(install, '_state', lambda runtime: pending_journal())
+
+    def fallback(ship, data):
+        seen.append(begins(lock))
+        raise Reached
+    monkeypatch.setattr(install, '_journal_fallback', fallback)
+    with pytest.raises(Reached):
+        install.recover(ship)
+    assert seen == [False] and begins(lock)
+
+
+def test_a_syncs_recovery_that_times_out_is_refused_as_not_quiet(tmp_path, monkeypatch):
+    ship = ship_at(tmp_path, monkeypatch)
+    monkeypatch.setattr(install, 'recover', lambda ship: (_ for _ in ()).throw(release_quiet.Looking(['codex'], 0.0)))
+    with pytest.raises(install.NotQuiet, match='release look is running for codex'):
+        sync(ship, tmp_path)
+
+
+def test_no_release_look_or_qualification_takes_the_install_lock():
+    """A look holding its lock never waits for the install lock a waiting sync holds: no deadlock to the bound."""
+    import ast
+    from pathlib import Path
+    root = Path(install.__file__).parent
+    paths = [*root.glob('release_*.py'), *root.glob('harness/*release*.py'), *root.glob('harness/*qualification*.py'),
+             *root.glob('harness/claude_publication*.py'), *root.glob('harness/*_cases.py')]
+    found = []
+    for path in paths:
+        if path.name == 'release_quiet.py':
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            name = getattr(node, 'attr', None) or getattr(node, 'id', None)
+            if name in ('install_lock', 'upgrade', '_upgrade', 'recover', 'bootstrap_service'):
+                if isinstance(node, ast.Attribute) and getattr(node.value, 'id', '') != 'install':
+                    continue
+                found.append(f'{path.name}:{node.lineno}:{name}')
+    assert found == []

@@ -617,8 +617,21 @@ def _restart_old(ship: Ship, data: dict, *, bootstrap: bool) -> list[str]:
                             startup_token=pending['token'])]
 
 
-def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
-    """Undo unfinished mutation, or finish cleanup after durable activation. Caller holds install lock."""
+def _hold_looks(ship: Ship, looks: ExitStack) -> None:
+    """Hold every release look's lock until LOOKS closes (release_quiet): a running look is waited for within its
+    bound, and none begins meanwhile. A hold this thread already has takes nothing. Raises release_quiet.Looking,
+    holding nothing, at the bound."""
+    from . import release_quiet
+    looks.enter_context(release_quiet.held(ship.runtime, getattr(ship, 'release_sources', ()) or (),
+                                           qualification=bool(getattr(ship, 'release_qualification', None))))
+
+
+def _recover(ship: Ship, data: dict, *, bootstrap: bool = False, looks: ExitStack | None = None) -> list[str]:
+    """Undo unfinished mutation, or finish cleanup after durable activation. Caller holds install lock.
+
+    A recovery that may stop a running service, by undoing a mutable copy or by settling forward, first holds the
+    release looks (_hold_looks, until LOOKS closes, or until it returns), before it writes anything: at the bound it
+    raises with the pending journal kept as it was."""
     pending = data.get('pending')
     if pending is None:
         return []
@@ -643,6 +656,11 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
     if pending.get('activated'):
         _cleanup(ship, data)
         return ['completed the activated copy cleanup']
+    if looks is None:
+        with ExitStack() as own:
+            return _recover(ship, data, bootstrap=bootstrap, looks=own)
+    if servicectl.alive(ship.runtime):  # its looks run in the service a recovery may stop: wait, writing nothing yet
+        _hold_looks(ship, looks)
     _journal_fallback(ship, data)
     phase = pending.get('phase', 'unknown')
     _failure(data, phase)
@@ -835,8 +853,8 @@ def recover(ship: Ship) -> list[str]:
         raise ShipError('installed state unreadable; no recovery guessed; inspect qd doctor') from None
     if not data or data.get('pending') is None:
         return []
-    with install_lock(ship):
-        return _recover(ship, _state(ship.runtime))
+    with install_lock(ship), ExitStack() as looks:
+        return _recover(ship, _state(ship.runtime), looks=looks)
 
 
 def _capable(source: Path) -> bool:
@@ -1252,7 +1270,11 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
         raise ShipError('a bound previous copy is returned to only by --back')
     if target is not None and (back or copy_state.COMMIT.fullmatch(target[1]) is None):
         raise ShipError('a pinned local target requires a complete commit and cannot go back')
-    recovery_proofs = recover(ship)  # before source discovery, target resolution, or a no-op
+    from . import release_quiet
+    try:
+        recovery_proofs = recover(ship)  # before source discovery, target resolution, or a no-op
+    except release_quiet.Looking as looking:  # its pending journal kept as it was, nothing stopped
+        raise NotQuiet(str(looking)) from None
     repo, commit = (None, None) if back else (target or resolve_target(source_repo(ship), ref))
     if mode:
         if Path(__file__).resolve().parents[2] != repo:
@@ -1280,7 +1302,10 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
     from .seat import prepare_program_path  # noqa: F401
     with install_lock(ship), ExitStack() as release_looks:
         data = _state(ship.runtime)
-        recovered = [*recovery_proofs, *_recover(ship, data)]
+        try:
+            recovered = [*recovery_proofs, *_recover(ship, data, looks=release_looks)]
+        except release_quiet.Looking as looking:
+            raise NotQuiet(str(looking), recovery_proofs) from None
         old = data.get('current')
         if guarded:
             route_cutover.check_transition(ship, data, commit, True, mode=mode)
@@ -1307,11 +1332,11 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
                         instance=uuid4().hex, proof='unproven')
         gate = _journal_gate(ship, data, old, fact if back else None, fact['commit'], back=back,
                              archive=archive, repo=repo)
-        from . import release_quiet
         try:
             # No release look runs or begins from here until the install lock is released: a running one is waited
-            # for, within its bound; at the bound nothing is journalled or stopped, and the look runs on.
-            release_looks.enter_context(release_quiet.held(ship.runtime, getattr(ship, 'release_sources', ())))
+            # for, within its bound; at the bound nothing is journalled or stopped, and the look runs on. A hold the
+            # recovery above already took is kept, not taken again.
+            _hold_looks(ship, release_looks)
         except release_quiet.Looking as looking:
             raise NotQuiet(str(looking), recovered) from None
         if quiet is not None and (reason := quiet()) is not None:  # asked last, after the wait, with the looks held
@@ -1390,7 +1415,7 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
             _failure(data, phase, cause=cause)
             try:
                 _save(ship.runtime, data)
-                restoration = _recover(ship, data)
+                restoration = _recover(ship, data, looks=release_looks)  # the operation's own hold, kept
             except SettledForward as settled:
                 raise SettledForward(f'copy operation failed during {phase}: {detail}; {settled}',
                                      back_to=settled.back_to) from None
@@ -1502,10 +1527,10 @@ def bootstrap_service(ship: Ship, argv: list[str]) -> None:
         _start_writer(ship)  # under the lock its installer holds for this startup
         return  # the live parent owns the install lock and will confirm/finalize startup
     changed = False
-    with install_lock(ship):
+    with install_lock(ship), ExitStack() as looks:
         data = _state(ship.runtime)
         if data.get('pending'):
-            _recover(ship, data, bootstrap=True)
+            _recover(ship, data, bootstrap=True, looks=looks)
             changed = True
     selected = copy_state.select(ship.folder, mode=ship.code, mode_known=True)
     if selected.qd is None:
