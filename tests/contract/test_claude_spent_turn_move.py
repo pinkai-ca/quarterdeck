@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import timedelta
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +24,7 @@ from quarterdeck.harness import claude, resume_target
 from quarterdeck.harness.claude_background import STOPPED_RESUME
 
 from tests.contract import test_claude_own_watch as forms
-from tests.contract.test_claude_own_watch import AT, NEW, OLD, SESSION, queue, record, row, tool, typed
+from tests.contract.test_claude_own_watch import AT, NEW, OLD, SESSION, queue, record, row, stamp, tool, typed
 from tests.contract.test_claude_watch_resume_binding import append, launch
 from tests.unit.test_idle_second_witness import NOTHING, Case, case, text  # noqa: F401 (the case fixture)
 from tests.unit.test_spent_only_walls import terminal_refusal_rows
@@ -124,6 +125,65 @@ FINAL = {  # after the turn's work and its refusal: the ship's wake line queued,
 }
 
 
+# Pike's measured topology of a refused turn after completed work (his boolean check on 2.1.331): each refusal's parent
+# is the row before it of this session's main chain that carries a uuid; between them only rows with no uuid.
+MEASURED_FORMS = Path(__file__).parents[1] / 'fixtures/claude/2.1.331/notice-queued-input-ahead.jsonl'
+UUIDLESS = ('agent-name', 'api-request', 'api-request-blob', 'atis-latch', 'bridge-session', 'custom-title', 'last-prompt',
+            'mode', 'permission-mode', 'session-owner')
+
+
+def uuidless(kind, seconds):
+    """One measured row of KIND, which carries no uuid, moved to this record's session and time."""
+    if kind == 'bridge-session':
+        return dict(type='bridge-session', sessionId=SESSION, bridgeSessionId='synthetic-bridge', lastSequenceNum=0,
+                    ownerAccountUuid='synthetic-account', ownerOrganizationUuid='synthetic-organization')
+    found = next(entry for entry in map(json.loads, MEASURED_FORMS.read_text().splitlines()) if entry['type'] == kind)
+    found = dict(found, sessionId=SESSION)
+    if 'timestamp' in found:
+        found['timestamp'] = stamp(seconds)
+    assert 'uuid' not in found
+    return found
+
+
+def tool_rounds(count=3):
+    """A typed input and COUNT answered tool rounds, its last row a user tool_result."""
+    rows, parent = [dict(typed(0, 'prompt-a', 'Synthetic task.'), uuid='input-a')], 'input-a'
+    for index in range(count):
+        name = 'abc'[index]
+        call = tool(1 + index, NEW, f'toolu_Read{name}', 'Read', file_path=f'/synthetic/{name}')
+        call.update(uuid=f'call-{name}', parentUuid=parent)
+        result = row('user', 1.5 + index, NEW, uuid=f'result-{name}', parentUuid=f'call-{name}', promptId='prompt-a',
+                     sourceToolAssistantUUID=f'call-{name}', toolUseResult=dict(type='text'),
+                     message=dict(role='user', content=[dict(type='tool_result', tool_use_id=f'toolu_Read{name}',
+                                                             content='synthetic', is_error=False)]))
+        rows += [call, result]
+        parent = f'result-{name}'
+    return rows
+
+
+def topology(*, through_second=True, between_first=(), between_second=()):
+    """The measured sequence: the rounds; every uuid-less kind; the first refusal on the last tool_result; the ship's
+    wake line enqueued and dequeued; its user text row; a request blob and a request; the second refusal on that row."""
+    first = refusal(5, parent='result-c')
+    rows = [*tool_rounds(), *(uuidless(kind, 4.9) for kind in UUIDLESS), *between_first, first]
+    if through_second:
+        wake = dict(carried(20.02, first['uuid']), uuid='wake-row')
+        rows += [queue('enqueue', 20, content=WAKE), queue('dequeue', 20.01), wake,
+                 uuidless('api-request-blob', 20.5), uuidless('api-request', 20.6), *between_second,
+                 refusal(21, parent='wake-row')]
+    return rows
+
+
+UUID_BETWEEN = {  # a row that carries a uuid between the chain's row and the refusal: each holds the allowance
+    'sidechain-user': lambda: dict(row('user', 4.95, NEW, uuid='side-a', parentUuid='side-0',
+                                       message=dict(role='user', content='x')), isSidechain=True),
+    'progress': lambda: dict(type='progress', uuid='progress-a', parentUuid='result-c', isSidechain=False,
+                             sessionId=SESSION, timestamp=stamp(4.95)),
+    'other-session': lambda: dict(row('user', 4.95, NEW, uuid='other-a', message=dict(role='user', content='x')),
+                                  sessionId='synthetic-other-session'),
+}
+
+
 def stopped_history(tmp_path):
     """A background shell of the launch before this one, its program gone, and this launch's resume notice of it."""
     path = record(tmp_path, forms.started_watch())
@@ -213,6 +273,24 @@ def test_an_unread_line_before_the_refusal_ends_the_chain(tmp_path):
     lines = path.read_text().splitlines(keepends=True)
     path.write_text(''.join(lines[:-1]) + 'not a row\n' + lines[-1])
     assert getattr(claude.state(path), '_limit_refused', None) is None
+
+
+def test_the_measured_topology_names_the_first_refusal_across_every_uuidless_kind(tmp_path):
+    state = claude.state(record(tmp_path, topology(through_second=False)))
+    assert state.turn_open is True and state.queued == () and state.pending_tools == ()
+    assert getattr(state, '_limit_refused', None) == claude.LimitRefused(AT + timedelta(seconds=5), 'limit:refusal-5')
+
+
+def test_the_measured_topology_reads_idle_after_the_second_refused_request(tmp_path):
+    """The wake line's own request, refused at once, is ended by the reader's own terminal path: no allowance."""
+    state = claude.state(record(tmp_path, topology()))
+    assert state.turn_open is False and state.queued == () and state.queue_error is None and idle.check(state) is None
+
+
+@pytest.mark.parametrize('kind', sorted(UUID_BETWEEN))
+def test_a_row_with_a_uuid_between_holds_the_allowance(tmp_path, kind):
+    state = claude.state(record(tmp_path, topology(through_second=False, between_first=[UUID_BETWEEN[kind]()])))
+    assert getattr(state, '_limit_refused', None) is None and state.turn_open is not False
 
 
 def test_a_refusal_with_no_earlier_work_keeps_its_own_end(tmp_path):
@@ -457,6 +535,26 @@ def test_a_refusal_outside_the_turns_chain_moves_nothing(walled, tmp_path, human
     assert move.moves == [] and move.fresh == []
 
 
+@pytest.mark.parametrize('human', [False, True], ids=['crew', 'person'])
+def test_the_measured_topology_moves_automatically_at_either_refusal(walled, tmp_path, human):
+    """Before the wake line: by the allowance, proved again at the last boundary. After its refused request: as any
+    idle seat at its wall. Either way once, to the next subscription, keeping the conversation; never fresh."""
+    for through_second, expected in ((False, service.LIMIT_REFUSED), (True, None)):
+        move = walled(record(tmp_path / str(through_second), topology(through_second=through_second)), human=human)
+        assert service.Service._wall_move_reading(move.svc, move.seat) == (None, expected)
+        move.svc.failover()
+        assert move.moves == ['pool-oak'] and move.fresh == []
+        assert move.readies == (['pool-oak'] if expected else [])
+
+
+@pytest.mark.parametrize('kind', sorted(UUID_BETWEEN))
+def test_a_row_with_a_uuid_between_moves_nothing(walled, tmp_path, kind):
+    move = walled(record(tmp_path, topology(through_second=False, between_first=[UUID_BETWEEN[kind]()])), human=True)
+    assert service.Service._wall_move_reading(move.svc, move.seat)[0] is not None
+    move.svc.failover()
+    assert move.moves == [] and move.fresh == []
+
+
 def test_a_refusal_before_this_launch_is_another_launchs(walled, tmp_path):
     move = walled(record(tmp_path, refused_mid_turn()), at=(AT + timedelta(seconds=10)).isoformat(), pid=101001)
     assert service.Service._wall_move_reading(move.svc, move.seat)[0] is not None
@@ -597,6 +695,12 @@ def test_recover_moves_the_desk_past_its_ended_launchs_stops(recover, tmp_path):
     path, current = stopped_history(tmp_path)
     answer, move, steps = recover(path, at=current.at, pid=current.pid)
     assert 'moved to pool pool-oak' in answer and move.moves == ['pool-oak'] and steps == []
+
+
+def test_recover_moves_the_desk_in_the_measured_topology(recover, tmp_path):
+    for through_second in (False, True):
+        answer, move, steps = recover(record(tmp_path / str(through_second), topology(through_second=through_second)))
+        assert 'moved to pool pool-oak' in answer and move.moves == ['pool-oak'] and steps == []
 
 
 def test_recover_moves_a_desk_whose_turn_its_refusal_ended(recover, tmp_path):

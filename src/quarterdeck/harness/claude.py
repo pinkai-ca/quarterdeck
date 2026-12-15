@@ -3725,17 +3725,18 @@ class _Reader(JsonLinesReader):
         return None
 
     def _chain_step(self, entry: dict):
-        """The main-chain tip after ENTRY. A row without a uuid (queue operations, requests, data-flow and session
-        metadata) and a sidechain row (a subagent's own chain) leave it as it was. A complete root row of this session,
-        user, assistant, attachment or system, becomes it. Anything else, an unfinished row or a uuid row of another
-        session, another kind or no sidechain mark, ends it: no predecessor is carried across it."""
+        """The main-chain tip after ENTRY. Only a row without a uuid at all (queue operations, requests and their blobs,
+        session metadata such as titles, names, modes, owner, latches, the last prompt and the bridge pointer) leaves
+        it as it was. A complete root row of this session, user, assistant, attachment or system, becomes it. Every
+        other row that carries a uuid, a sidechain's included, and an unfinished row end it: no predecessor is carried
+        across it. As measured on 2.1.331, each refusal's parent is the row so found (Pike's topology check)."""
         uuid = entry.get('uuid')
         if entry is self.unterminated:
             return None
-        if not isinstance(uuid, str) or not uuid:
-            return self.chain_tip if 'uuid' not in entry else None
-        if entry.get('isSidechain') is True:
+        if 'uuid' not in entry:
             return self.chain_tip
+        if not isinstance(uuid, str) or not uuid:
+            return None
         if (entry.get('isSidechain') is False and entry.get('sessionId') == self.record.stem
                 and entry.get('type') in ('user', 'assistant', 'attachment', 'system')):
             return uuid, when(entry.get('timestamp'))
