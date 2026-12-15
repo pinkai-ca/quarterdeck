@@ -56,11 +56,11 @@ def round_orders(exercise):
     return orders, crew_orders
 
 def wait_for_report_turns(exercise, predicate, seconds):
-    # The simulator accepts input before running its report command. Wait
-    # for each command's own completed turn, charging the elapsed time to
-    # the matrix once even when scheduling delays the command past expiry.
+    # Both simulator events share one real hang guard. Only the matrix
+    # predicate uses the injected clock, leaving its filing grace untouched.
+    guard = time.monotonic() + RENDEZVOUS
     assert seconds == 5 * 2
-    started = time.monotonic()
+    elapsed = 0.0
     _, orders = round_orders(exercise)
     crew = {seat.name: seat for seat in exercise.seats() if not seat.session.human}
     forms = [(order.to, post.delivered_forms(order)) for order in orders]
@@ -91,16 +91,25 @@ def wait_for_report_turns(exercise, predicate, seconds):
             assert turn.ended is not None and turn.successful is True, 'report turn did not succeed'
         return ready
 
-    # Only submitted work can use the fixture's real-time rendezvous guard.
-    # The matrix alone checks closure, receipts and eligibility for grace.
-    def left(budget):
-        return budget - (time.monotonic() - started)
+    def report_events(remaining):
+        nonlocal elapsed
+        assert remaining == seconds
+        assert wait_for(submitted, guard - time.monotonic()), 'round 2 orders were not submitted'
+        assert wait_for(completed, guard - time.monotonic()), 'report commands did not finish'
+        assert time.monotonic() <= guard, 'report rendezvous expired'
+        elapsed += remaining
+        return True  # one final predicate read at expiry, no further wait
 
-    assert wait_for(submitted, left(seconds)), 'round 2 orders were not submitted'
-    assert wait_for(completed, left(RENDEZVOUS)), 'report commands did not finish'
-    observation['successful_report_turns'] = len(orders)
-    remaining = left(seconds)
-    return wait_for(predicate, remaining) if remaining > 0 else predicate()
+    def matrix_ready():
+        # Even a filed report can precede the command's return.
+        if elapsed < seconds:
+            return False
+        observation['successful_report_turns'] = len(orders)
+        return predicate()
+
+    matrix_ready._drill_clock = lambda: elapsed
+    matrix_ready._drill_wait = report_events
+    return wait_for(matrix_ready, seconds)
 
 def expire_wait_at_filing_boundary(exercise, predicate, seconds):
     orders, crew_orders = round_orders(exercise)
