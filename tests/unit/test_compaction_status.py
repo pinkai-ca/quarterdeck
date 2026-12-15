@@ -153,7 +153,11 @@ def test_fresh_launch_does_not_render_the_previous_conversations_count(ship_view
         expected = f'compaction count unknown: {join_reason}'
         assert compaction.status(seat, alerts_only=True) == expected
     assert compaction.status(seat) == expected
-    assert f'  {expected}' in watch.render_full(watch.seat_reading(seat))
+    displayed = ('Waiting for the first message to count compactions' if join_reason == 'no record yet'
+                 else f'Cannot count compactions from this record yet · {join_reason}')
+    row = watch.seat_reading(seat)
+    assert row['seat'].compaction == expected
+    assert f'  {displayed}' in watch.render_full(row)
     assert compaction.path(ship.runtime, seat.name).read_bytes() == before
     assert compaction.load(ship.runtime, seat.name)['count'] == 2
     if join_reason == 'no record yet':

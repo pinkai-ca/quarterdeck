@@ -287,7 +287,11 @@ def test_the_reason_reaches_status_and_the_detailed_watch(ship_view, monkeypatch
     seat = Seat(ship, ship.seat(seat.name), tmux)
     detailed = watch.render_full(watch.seat_reading(seat))
     facts = watch.facts(ship, tmux)
-    assert f'  {detail}' in detailed
+
+    def displayed(raw):
+        return '  Cannot count compactions from this record yet · ' + raw.removeprefix('compaction count unknown: ')
+
+    assert displayed(detail) in detailed
     assert facts.compactions == [f'{seat.name}: {summary}']
     line = facts.line()
     expected_line = '1 compaction reading' if check.endswith('(row time)') else summary
@@ -305,7 +309,7 @@ def test_the_reason_reaches_status_and_the_detailed_watch(ship_view, monkeypatch
     assert loads == [seat.name]
     assert status['seats'][0].compaction == summary
     table = watch.render_table(status)
-    assert f'  {summary}' in table
+    assert displayed(summary) in table
     if summary != detail:
-        assert detail not in '\n'.join(table) and detail not in line
+        assert displayed(detail) not in table and detail not in '\n'.join(table) and detail not in line
     assert SECRET not in '\n'.join([*detailed, *table, line])

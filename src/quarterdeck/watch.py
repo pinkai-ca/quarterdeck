@@ -564,6 +564,13 @@ def _caller_jailed(ship: Ship) -> bool:
     return spec is not None and any(ship.jailed(spec.for_pool(name), ship.pools[name]) for name in spec.pools)
 
 
+def _door_text(door: Reading) -> str:
+    # This describes the delivery route. The separate wake reading says whether it is armed.
+    if door == Reading(False, "a human's session", "its watch delivers"):
+        return "Messages go through the inbox watch"
+    return str(door)
+
+
 def render_table(data: dict) -> list[str]:
     from .harness import claude_extra_usage as extra_usage
     state = data["service"]
@@ -588,7 +595,7 @@ def render_table(data: dict) -> list[str]:
     if data.get('accounting_note'):
         rows.insert(1, data['accounting_note'])
     for r in data["seats"]:
-        rows.append(f"{r.name:<10} {str(r.activity):<24} {str(r.door):<40} {r.order_text:<10} {str(r.today):>12}  {r.harness_text} · {r.provider_name or 'unknown'} · {r.pool} · {r.model_text} · {r.effort_text}")
+        rows.append(f"{r.name:<10} {str(r.activity):<24} {_door_text(r.door):<40} {r.order_text:<10} {str(r.today):>12}  {r.harness_text} · {r.provider_name or 'unknown'} · {r.pool} · {r.model_text} · {r.effort_text}")
         if note := getattr(r, 'pool_note', None):
             rows.append(f"  {note}")
         if warning := getattr(r, 'selection_text', None):
@@ -596,7 +603,7 @@ def render_table(data: dict) -> list[str]:
         if (scratch := getattr(r, 'scratch', None)) and (issue := scratch.issue_text()):
             rows.append(f"  {issue}")
         if r.compaction:
-            rows.append(f"  {r.compaction}")
+            rows.append(f"  {getattr(r.compaction, 'display', r.compaction)}")
         if r.wake:
             rows.append(f"  {r.wake}")
     rows += data.get('resting_provisional', [])
@@ -719,7 +726,7 @@ def unread_delivery(seat, launched) -> dict | None:
 def render_full(data: dict) -> list[str]:
     r = data["seat"]
     today = f"{r.today} tokens today" + (" (+: some turns were not measured)" if r.today.unmeasured else "")
-    lines = [f"{r.name}: {r.activity} · door {r.door} · order {r.order_text} · {today}",
+    lines = [f"{r.name}: {r.activity} · door {_door_text(r.door)} · order {r.order_text} · {today}",
              f"  {r.harness_text} · provider {r.provider_name or 'unknown'} · pool {r.pool} · model {r.model_text} · effort {r.effort_text}"]
     if note := getattr(r, 'pool_note', None):
         lines.append(f"  {note}")
@@ -728,7 +735,7 @@ def render_full(data: dict) -> list[str]:
     if scratch := getattr(r, 'scratch', None):
         lines.append(f"  {scratch.text()}")
     if r.compaction:
-        lines.append(f"  {r.compaction}")
+        lines.append(f"  {getattr(r.compaction, 'display', r.compaction)}")
     lines += ['  ' + request_queue.describe(row) for row in data.get('requests', ())]
     if r.wake:
         lines.append(f"  {r.wake}")

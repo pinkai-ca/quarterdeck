@@ -14,6 +14,8 @@ When messages wait for a person’s seat, its watch is off and its wake is held,
 
 ### Activity and door
 
+The status table and named watch say `Messages go through the inbox watch` for the closed door whose only reason is `a human's session` and whose clearance is `its watch delivers`. The wake reading stays separate. This wording makes no claim about whether the watch is armed. JSON, probes and drills retain the original door reading.
+
 | Activity | Evidence |
 | --- | --- |
 | idle | Last turn ended, nothing queued. A never-active seat is not stalled. |
@@ -96,6 +98,8 @@ After a root compaction on 2.1.331, a `task_status` attachment in its measured r
 
 A live seat with the exact idle reading `no record yet` appears as `waiting for its first record` in the table and named watch. The record detail includes a separate reason when the two readings differ.
 
+The table and named watch say `Waiting for the first message to count compactions` only for the pending count of a stable, live fresh launch with the matching reader, an explicit no-record-yet join and no claimed transition. An unknown record count reads `Cannot count compactions from this record yet` followed by its reason. Missing origin, metadata alone and unreadable history cannot establish initial waiting. Claimed transitions, alerts and JSON keep the underlying reading.
+
 Running model is read from the owned record first, then an adapter-proved screen identity. With an explicit declaration and no observed model, the table and named watch show `not seen yet (ship file: MODEL)`. Comparison uses the effective pool/seat choice and that adapter's identity rule; default selection invents no expected ID. Only a matching pending model control suppresses its own temporary difference. Unknown observations neither create a difference alarm nor clear a previously proved one.
 
 A proved difference produces fixed report intents for up systems recipients, with saved deduplication. With none up, the status line retains the seat/difference even when crowded. Journals hold canonical model names and operational intents, not native captures. Visible startup model/effort refusals remain separate from declared and observed values; they neither rewrite the declaration nor change the model automatically.
@@ -141,6 +145,8 @@ A tmux server in that scope (a process named `tmux: server`, possible after an o
 The service's scope is started with `--collect`, so systemd removes its folder once it is empty: a cgroup read whole earlier in this stop whose folder is gone once its owner is proved gone is an empty scope, and the line says `service cgroup ended with it`; a folder never read in this stop still falls back.
 
 The proof line names the cgroup's re-read and any fallback, with the error that caused it, and it names any forced end.
+
+After a confirmed stop using the session or process group, `qd down` adds `service stopped; no private service scope found` when the readable cgroup path lacked a private service unit. An unreadable or malformed scope instead gets `could not read the service scope`. The complete stop proof follows the summary and remains the sole service proof in JSON.
 
 A start, including copy recovery, refuses while any recorded exit is unconfirmed or the barrier is unreadable, and names that hold in status. Once every identity is proved gone, the next start or recovery clears the barrier itself. Cached status cannot hide a standing barrier.
 

@@ -327,7 +327,7 @@ def downed(monkeypatch, steps, ship):
     monkeypatch.setattr(cli.seatmod, "bring_down", lambda ship, tmux: steps.append("end programs") or ["seats down"])
     monkeypatch.setattr(cli.seatmod, "is_leftover", lambda ship, name: False)
     monkeypatch.setattr(cli.seatmod, "is_check_scratch", lambda ship, name: False)
-    monkeypatch.setattr(cli.service, "stop", lambda runtime: steps.append("stop service") or "service stopped")
+    monkeypatch.setattr(cli.service, "stop", lambda runtime, *, down_text: steps.append("stop service") or "service stopped")
     monkeypatch.setattr(cli, "seat_of", lambda ship, name: SimpleNamespace(
         down=lambda: steps.append(f"end {name}") or f"{name} down"))
 

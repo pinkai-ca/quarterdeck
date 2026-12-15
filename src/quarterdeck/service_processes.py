@@ -14,6 +14,7 @@ PROC = Path('/proc')
 CGROUPS = Path('/sys/fs/cgroup')
 UNIT = re.compile(r'qd-service-[A-Za-z0-9_.-]+-[0-9a-f]{8}\.scope')
 SERVER = 'tmux: server'  # the name tmux gives its server process
+_NO_PRIVATE = 'not a private service cgroup'
 
 
 # A process gone since it was listed: absent when its /proc file is opened (ENOENT), or reaped between the open
@@ -148,7 +149,7 @@ def cgroup(pid):
     for index, part in enumerate(parts):
         if UNIT.fullmatch(part):
             return CGROUPS.joinpath(*parts[1:index + 1])
-    raise ValueError('not a private service cgroup')
+    raise ValueError(_NO_PRIVATE)
 
 
 def server(pid):
@@ -200,6 +201,8 @@ class Scope:
     unbound: str = 'none found'  # why no cgroup was bound at capture, for the fallback's line
     owner: tuple[int, str] | None = None  # the service's own pid and start, as capture bound it
     seen: bool = False  # its cgroup was read whole once in this stop: a folder gone since is a scope that ended
+    no_private: bool = False  # a readable path without a private unit, for down text only
+    used_fallback: bool = False
 
     def read(self):
         """The scope's live processes, less any tmux server in it and every process under one."""
@@ -222,6 +225,7 @@ class Scope:
         return f"a tmux server is in the service's scope (pid {pids}); left running with its panes"
 
     def members(self):
+        self.used_fallback = False
         unavailable = self.unbound
         if self.folder is not None:
             try:
@@ -260,6 +264,7 @@ class Scope:
                 continue
             if state not in EXITED and (session if kind == 'session' else group) == number:
                 found[int(entry.name)] = start
+        self.used_fallback = True
         self.proof = f'processes re-read: {kind} {number} (service cgroup unavailable: {unavailable})'
         return found
 
@@ -328,12 +333,16 @@ def capture(pid, start, *, owners=None, runtime=None):
     owners = {pid: start} if owners is None else owners
     fallback = ('session', session) if session in owners else ('process group', group) if group in owners else None
     folder, identity, unbound = None, None, 'none found'
+    no_private = False
     try:
         folder = cgroup(pid)
         identity = mark(folder)
     except (OSError, ValueError, StopIteration) as error:
+        # Malformed paths are ValueError too. Keep the existing proof unchanged.
+        no_private = type(error) is ValueError and error.args == (_NO_PRIVATE,)
         folder, unbound = None, type(error).__name__
     if folder is None and fallback is None:
         raise Uncertain('service has no provable private process scope')
     anchor = fallback[1] if fallback is not None else pid
-    return Scope(anchor, owners.get(anchor, start), fallback, folder, identity, unbound=unbound, owner=(pid, start))
+    return Scope(anchor, owners.get(anchor, start), fallback, folder, identity, unbound=unbound,
+                 owner=(pid, start), no_private=no_private)

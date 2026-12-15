@@ -1362,6 +1362,19 @@ def _summary_reason(reason: str) -> str:
     return reason
 
 
+class _RecordStatus(str):
+    """Keep the raw count reading for JSON and attach its text at the evidence point."""
+
+    display: str
+
+
+def _record_status(reason, *, pending=False):
+    raw = _RecordStatus(f"compaction count {'pending' if pending else 'unknown'}: {reason}")
+    raw.display = ('Waiting for the first message to count compactions' if pending
+                   else f'Cannot count compactions from this record yet · {reason}')
+    return raw
+
+
 def status(seat, *, alerts_only=False, summary=False):
     """Read the journal for detailed watch, summary status or actionable status-line entries."""
     threshold = seat.spec.fresh_after_compactions
@@ -1388,10 +1401,12 @@ def status(seat, *, alerts_only=False, summary=False):
         reason, pending = fresh
         if pending and alerts_only and not claimed:
             return None
-        label = f"compaction count {'pending' if pending else 'unknown'}: {reason}"
         if not pending and _asks(seat):
-            label += _asks.suffix
-        return f'fresh transition claimed; {label}' if claimed else label
+            reason += _asks.suffix
+        label = _record_status(reason, pending=pending)
+        if claimed:
+            return f'fresh transition claimed; {label}'
+        return str(label) if alerts_only else label
     if data is None or data.get('error') or data.get('reading_unknown') or data.get('count') is None:
         reason = data['reason'] if data else 'awaiting current record'
         if summary:
@@ -1399,7 +1414,8 @@ def status(seat, *, alerts_only=False, summary=False):
         if claimed:
             label = 'fresh transition claimed; compaction count unknown'
             return label if alerts_only else f'{label}: {reason}'
-        return f'compaction count unknown: {reason}' + (_asks.suffix if _asks(seat) else '')
+        label = _record_status(f'{reason}' + (_asks.suffix if _asks(seat) else ''))
+        return str(label) if alerts_only else label
     count = data['count']
     if claimed:
         detail = 'fresh transition claimed; waiting for proved successor'

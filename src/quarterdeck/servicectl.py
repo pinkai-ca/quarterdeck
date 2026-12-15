@@ -617,7 +617,7 @@ def recorded_owner(runtime: Path, left: dict[int, str]) -> tuple[int, str] | Non
     return (pid, start) if start is not None and left[pid] == start else None
 
 
-def stop(runtime: Path) -> str:
+def stop(runtime: Path, *, down_text: bool = False) -> str:
     """Signal the lock's owner; confirm its exit, ending its tree if it outlives the grace."""
     from . import shutdown
 
@@ -625,7 +625,7 @@ def stop(runtime: Path) -> str:
     told: set[int] = set()  # the tmux servers the line already names
     observations = []
     try:
-        line = _stop(runtime, previous, told, observations)
+        line = _stop(runtime, previous, told, observations, down_text=down_text)
     finally:
         if observations:
             shutdown.log_released_owner(runtime, observations[0])
@@ -633,7 +633,8 @@ def stop(runtime: Path) -> str:
     return line + (f" · {words}" if words else "")
 
 
-def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int], observations: list[dict]) -> str:
+def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int], observations: list[dict],
+          *, down_text: bool = False) -> str:
     from . import service_processes, shutdown, write_bound
 
     def end_tree(known):
@@ -794,7 +795,7 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int], observ
             told.update(process_scope.servers)
             bound = max(shutdown.DELIVERY_GRACE if extended else shutdown.ORDINARY_GRACE,
                         relaunch_intent.GRACE if relaunching else 0)
-            return (f"service {how} · pid {pid}"
+            proof = (f"service {how} · pid {pid}"
                     + f" · {process_scope.proof}"
                     + (f" · {leftovers_ended}" if leftovers_ended else "")
                     + (f" · {process_scope.spared()}" if process_scope.servers else "")
@@ -810,6 +811,12 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int], observ
                        and time.monotonic() - term_started > shutdown.SLOW_STOP else "")
                     + (f" · relaunch of {', '.join(released)} left unfinished for the next service" if released else "")
                     + (f" · {detail}" if detail else ""))
+            # Only a confirmed service exit can carry the summary. Keep the full proof below it.
+            if down_text and getattr(process_scope, 'used_fallback', False):
+                summary = ('service stopped; no private service scope found' if process_scope.no_private
+                           else 'could not read the service scope')
+                return f'{summary}\n  {proof}'
+            return proof
     raise ShipError(f"service {pid} still holds {lock_path(runtime)} after SIGKILL")
 
 
