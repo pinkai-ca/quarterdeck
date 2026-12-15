@@ -72,10 +72,10 @@ def test_anything_short_of_the_exact_chain_stays_held(tmp_path, fault):
         payload = payload.replace('/synthetic/shell.output', '/synthetic/wrong.output')
     elif fault == 'named-by-command':
         start[1]['message']['content'][0]['input'].pop('description')  # its failed form is not measured
-    elif fault == 'resume':
-        start.append(bash.metadata('derived-from', sessions=[dict(type='claude_code_session', id=bash.SESSION,
-                                                                  via='resume')]))
     start.append(native_end(5, 'synthetic-previous-end', start[-1]['uuid']))
+    if fault == 'resume':  # before the turn's end, as the timed-out form's test places it
+        start.insert(-1, bash.metadata('derived-from', sessions=[dict(type='claude_code_session', id=bash.SESSION,
+                                                                      via='resume')]))
     rows = standalone_task_callback(payload)
     if fault == 'duplicate-notice':
         again = copy.deepcopy(rows[2])
