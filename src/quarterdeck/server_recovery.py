@@ -12,14 +12,19 @@ process is dead, so no second owner can exist. Anything else is unknown and star
 At most two attempts in an hour, each written durably before any effect: a crash counts, a clock that runs
 backwards counts as exhausted, and a third attempt or any bring-up that is not whole stops until a person runs
 qd up (law: nothing-waits-silently; law: context-is-cache).
+A pass that meets a seat's lifecycle claim says so and waits (LIFECYCLE_BUSY). A whole qd down that ends every seat
+and stops the service leaves no pass to settle that note, so the down retires it itself (retire_after_down), under the
+service lock and every seat's claim, and only that note: a partial, failed or uncertain down keeps it.
 """
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 
@@ -31,6 +36,8 @@ LIMIT = 2  # attempts within WINDOW
 WINDOW = timedelta(hours=1)
 KEEP = 8  # attempts kept on file
 CLEARED = 'cleared by qd up'
+# The transient note a pass leaves when it meets a seat's lifecycle claim (pass_once): retired after a whole down.
+LIFECYCLE_BUSY = re.compile(r'(?P<seat>[^\s;]+) lifecycle busy; waiting, no attempt used')
 
 
 def state_path(runtime: Path) -> Path:
@@ -319,6 +326,40 @@ def _settle_unknown(runtime: Path, data: dict, reason: str | None, held: list[st
         data['unknown'], data['held'] = reason, held
         save(runtime, data)
     return f'unknown: {reason}' if reason else None
+
+
+def retire_after_down(ship: Ship, tmux) -> str | None:
+    """After a whole qd down that ended every seat and stopped the service: retire a pass's transient note that it met a
+    seat's lifecycle claim (LIFECYCLE_BUSY), which no later pass of the stopped service would settle. Returns the note
+    it retired, or None, which leaves everything as it was.
+
+    Only that note goes, and only on a proved complete whole down, read under the ship's service lock (no service runs
+    or starts meanwhile) and every declared seat's lifecycle claim (no seat's up or down runs meanwhile): no declared
+    or undeclared seat has a launch left (formerly_up), and none is held by a down still finishing (down_hold). A
+    stopped recovery, its attempts, the seats it holds down, any other unknown reason, a note naming no seat of this
+    ship, a service or a seat transition that holds its lock, and any record that cannot be read are all kept."""
+    from . import lifecycle, servicectl
+    from .seat import Seat
+    runtime = ship.runtime
+    try:
+        with ExitStack() as locks:
+            locks.enter_context(servicectl.acquire_lock(runtime))
+            for name in sorted(ship.seats):
+                locks.enter_context(lifecycle.claim(runtime, name))
+            data = read(runtime)
+            found = LIFECYCLE_BUSY.fullmatch(data['unknown'] or '')
+            if data['stopped'] or found is None or found['seat'] not in ship.seats:
+                return None
+            members, stray = formerly_up(ship, tmux)
+            if members or stray:
+                return None
+            if any(down_hold(Seat(ship, spec, tmux)) is not None for spec in ship.seats.values()):
+                return None
+            data['unknown'] = None  # the attempts, the held seats and a stop stay as they are
+            save(runtime, data)
+            return found[0]
+    except (OSError, ValueError, ShipError):
+        return None
 
 
 def refused_hold(seat) -> str | None:
