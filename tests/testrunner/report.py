@@ -169,6 +169,9 @@ def render(result: dict, console: str, failures: list[dict]) -> str:
            f'- change: `{result.get("change")}`',
            f'- mode: `{result.get("mode", "isolated")}`; full CI-layout invocation: '
            f'{result.get("ci_full_invocation", False)} (local tools; no hosted-runner or drill proof)',
+           *([f'- **experimental, measurement only**: CI layout with the shared queue '
+              f'`{" ".join(result["experimental"].get("distribution", []))}` (--ci-ordered), not ci.yml\'s distribution']
+             if (result.get('experimental') or {}).get('ci_ordered') else []),
            f'- run checkout: tree `{result.get("checkout", {}).get("tree")}` (equals target: '
            f'{result.get("checkout", {}).get("tree") == target["tree"]})',
            f'- runner: `{runner.get("checkout")}` HEAD `{runner.get("head")}` files match HEAD: {runner.get("matches_head")}',

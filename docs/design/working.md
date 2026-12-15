@@ -20,6 +20,7 @@ Receipt-bearing output remains strict: `qd inbox --wait` must serialize, write a
 | --- | --- |
 | `run [--fast\|--whole\|targets] [--target PATH] [-n N] [--timeout S] [--wait S]` | Test the resolved worktree's committed HEAD in an owned detached checkout. Dirty work refuses. |
 | `run --ci-layout --whole -n 8` | Use the independent repository/environment layout described below. |
+| `run --ci-layout --ci-ordered --whole -n 8` | Measurement only, experimental: the same CI layout with the shared queue (longest known files first, `--maxschedchunk 1`) in place of ci.yml's distribution. The result records `experimental` and never `ci_full_invocation`; it is not a signing run. Without `--ci-layout` it refuses. |
 | `run --jail` | Execute target code inside the tool's bubblewrap boundary. |
 | `check-selection RUN FILE [FILE ...]` | Compare reviewer-supplied repository-relative test files with the selectors in one saved run. |
 | `catalogue RUN --output tests/testrunner/durations.json` | Write the duration catalogue that orders runs' tests, from one passed whole run. |

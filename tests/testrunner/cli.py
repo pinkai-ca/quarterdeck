@@ -32,6 +32,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--target', help='the worktree to test (default: the one the current directory is in)')
     p.add_argument('--ci-layout', action='store_true',
                    help='use an independent owned repository and CI pytest/disk layout inside required memory storage (local tools only)')
+    p.add_argument('--ci-ordered', action='store_true',
+                   help='measurement only, experimental: with --ci-layout, hand the workers their tests through the '
+                        'ordinary shared queue (longest known files first, --maxschedchunk 1) instead of ci.yml\'s '
+                        'distribution; everything else of the CI layout is unchanged, and the result marks the run '
+                        'experimental and no full CI invocation')
     p.add_argument('-n', dest='workers', type=int, default=None,
                    help='xdist workers: fast defaults to 16, at most 16; whole/named default to 8, at most 8 (0: none)')
     p.add_argument('--timeout', type=float, default=3600.0,
@@ -91,6 +96,8 @@ def main(argv: list[str] | None, runner_files: list[Path]) -> int:
         if args.verb == 'run':
             if args.jail and args.ci_layout:
                 raise Refused('choose either --jail or --ci-layout. Jailed runs lack the markers needed to verify the CI layout')
+            if args.ci_ordered and not args.ci_layout:
+                raise Refused('--ci-ordered measures the CI layout with the shared queue: it requires --ci-layout')
             if not math.isfinite(args.timeout) or args.timeout <= 0:
                 raise Refused('--timeout must be finite and greater than zero')
             return run.Runner(args, runner_files).main()
