@@ -568,30 +568,100 @@ def _same_episode(seat, data) -> bool:
 
 
 LEFT = 'desk-recovery-left'
+LEFT_QUEUE = 'desk-recovery-left.json'  # in the desk's trusted folder: each left-as-is step still to be told, oldest first
+
+
+def left_queue_path(seat):
+    return seat.trusted / LEFT_QUEUE
+
+
+def _left_entry(entry):
+    """A queued step, validated, or None: its episode id, a fixed step and a bounded class (or none) alone."""
+    if not isinstance(entry, dict) or set(entry) != {'episode', 'step', 'class'}:
+        return None
+    identifier, step, kind = entry['episode'], entry['step'], entry['class']
+    # Any episode the act accepts: a string, as act checks it, with no cutoff of its own; it is never in the words.
+    if not isinstance(identifier, str) or step not in (RESTART, FRESH):
+        return None
+    if kind is not None and not (isinstance(kind, str) and kind.isidentifier() and kind.isascii() and len(kind) <= 64):
+        return None
+    return dict(episode=identifier, step=step, **{'class': kind})
+
+
+def _left_queue(seat) -> list:
+    data = _read(left_queue_path(seat))  # Unproved when it cannot be read: never taken as empty
+    if data is None:
+        return []
+    if not isinstance(data.get('pending'), list):
+        raise Unproved('its left-as-is queue is not in its form')
+    return data['pending']
+
+
+def _left_save(seat, pending) -> None:
+    durable.replace_file(left_queue_path(seat), json.dumps(dict(format=VERSION, pending=pending), sort_keys=True) + '\n')
+
+
+def _left_words(seat, entry) -> str:
+    kind = entry['class']
+    return (f"{seat.name}: {REASON}: recovery {entry['step']} uncertain{f' ({kind})' if kind else ''}; its episode "
+            'changed or cannot be read and was left as it is; not repeated.')
+
+
+def _left_recipients(seat) -> list:
+    return sorted(spec.name for spec in seat.ship.seats.values() if spec.role in ('systems', 'captain'))
+
+
+def left_alarm(service, seat) -> None:
+    """Tell each queued left-as-is step to the systems and captain seats through the one alarm journal, oldest first.
+    alarms.notify saves its reports before it publishes and never repeats one it filed; a step leaves the queue only
+    once every recipient's report is published, so a later step never overwrites an earlier one's pending reports.
+    A busy post raises (ship_locks.Busy) with nothing changed, and the next pass tries again. An entry not in its form
+    is kept as found, never told and never dropped, and named in the service log on each pass."""
+    from . import alarms, compaction
+    pending, index, kept = _left_queue(seat), 0, 0
+    while index < len(pending):
+        entry = _left_entry(pending[index])
+        if entry is None:
+            kept, index = kept + 1, index + 1
+            continue
+        key = [entry['episode'], entry['step'], 'left-as-is', entry['class']]
+        recipients = _left_recipients(seat)
+        alarms.notify(service, seat.name, True, key, _left_words(seat, entry), channel=LEFT, ship=seat.ship,
+                      initial=recipients)
+        journal = alarms.load(seat.ship.runtime, seat.name, LEFT)
+        filed = {compaction.decode(intent).to for intent in journal['reports']
+                 if compaction.decode(intent).id in journal.get('published', [])}
+        if journal['key'] != key or not set(recipients) <= filed:
+            break  # some recipient still waits for its report: the next pass tries again
+        pending = pending[:index] + pending[index + 1:]
+        _left_save(seat, pending)
+    if kept and callable(log := getattr(service, 'log', None)):
+        log('held', step='desk-recovery-left', seat=seat.name, reason=f'{kept} queued step(s) not in their form; kept')
 
 
 def _left_as_is(service, seat, identifier, step, kind) -> str:
-    """Uncertain, with the episode another's or unreadable: never written over. Told once to the systems and captain
-    seats by its own journal, outside any lock, with the step and class alone."""
-    from . import alarms
-    words = (f"{seat.name}: {REASON}: recovery {step} uncertain{f' ({kind})' if kind else ''}; its episode changed "
-             'or cannot be read and was left as it is; not repeated.')
+    """Uncertain, with the episode another's or unreadable: never written over. The step is queued durably first,
+    before any recipient's post is asked for, then told to the systems and captain seats (left_alarm), outside any
+    lock, with the step and class alone; whatever a busy post holds back, the service's next pass tells."""
+    entry = _left_entry(dict(episode=identifier, step=step, **{'class': kind}))
+    log = getattr(service, 'log', None)
+    if entry is None and callable(log):  # never skipped in silence
+        log('held', step='desk-recovery-left', seat=seat.name, reason='its step could not be queued in its form')
     try:
-        recipients = [spec.name for spec in seat.ship.seats.values() if spec.role in ('systems', 'captain')]
-        alarms.notify(service, seat.name, True, [identifier, step, 'left-as-is', kind], words, channel=LEFT,
-                      ship=seat.ship, initial=recipients)
+        if entry is not None:
+            pending = _left_queue(seat)
+            if not any(_left_entry(item) == entry for item in pending):
+                _left_save(seat, [*pending, entry])
+        left_alarm(service, seat)
     except Exception as error:
-        log = getattr(service, 'log', None)
-        if callable(log):
+        from . import ship_locks
+        if isinstance(error, ship_locks.Busy):
+            from . import service_wait
+            service_wait.defer(service)
+        elif callable(log):
             log('error', step='desk-recovery-left', seat=seat.name, error=type(error).__name__)
     return (f"{seat.name}: {REASON}: its {step} is uncertain{f' ({kind})' if kind else ''}; its episode changed or "
             'cannot be read, so it is left as it is and nothing is repeated.')
-
-
-def exception_class(error) -> str:
-    """The exception's class name alone, bounded and safe to display: never its text."""
-    name = type(error).__name__
-    return name if name.isidentifier() and name.isascii() and len(name) <= 64 else 'Exception'
 
 
 def _validated(data):

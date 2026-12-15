@@ -1593,6 +1593,7 @@ class Service:
                         except Exception as error:
                             self.human_wake_error(seat, phase, error)
                         Service.overdue_mail(self, seat)  # before needs_human: another journal's error never skips it
+                        Service.desk_recovery_alarm(self, seat)  # first: a rearm ending the episode never hides it
                         try:
                             self.needs_human(seat)  # genuine alarms survive a down seat or failed wake
                         except alarms.JournalError:
@@ -1601,7 +1602,6 @@ class Service:
                             service_wait.defer(self)  # its post is busy: the alarm's journal is unchanged and the next pass raises it
                         except Exception as error:
                             self.human_wake_error(seat, 'alarm', error)
-                        Service.desk_recovery_alarm(self, seat)  # first: a rearm ending the episode never hides it
                         Service.desk_watch_absence(self, seat)
                         continue
                     if pending and seat.is_up:
@@ -1613,19 +1613,21 @@ class Service:
                     self.needs_human(seat)
 
     def desk_recovery_alarm(self, seat: Seat) -> None:
-        """An uncertain recovery of the desk, told once to the systems and captain seats (desk_hearing.alarm). Its
-        failure is logged by its kind and never stops the pass; the journal keeps what was saved."""
+        """An uncertain recovery of the desk, told once to the systems and captain seats (desk_hearing.alarm), and each
+        step left as it is, retried until every recipient has its report (desk_hearing.left_alarm). Each on its own:
+        a failure is logged by its kind and never stops the pass or the other; the journals keep what was saved."""
         from . import alarms, desk_hearing
         if not desk_hearing.is_desk(seat):
             return
-        try:
-            desk_hearing.alarm(self, seat)
-        except ship_locks.Busy:
-            service_wait.defer(self)  # a recipient's post is busy: the next pass files it
-        except alarms.JournalError:
-            self.log('held', step='desk-recovery-alarm', seat=seat.name, reason='alarm journal unreadable; reports held')
-        except Exception as error:
-            self.log('error', step='desk-recovery-alarm', seat=seat.name, error=type(error).__name__)
+        for step, tell in (('desk-recovery-alarm', desk_hearing.alarm), ('desk-recovery-left', desk_hearing.left_alarm)):
+            try:  # each alarm on its own: one's failure never holds the other
+                tell(self, seat)
+            except ship_locks.Busy:
+                service_wait.defer(self)  # a recipient's post is busy: the next pass files it
+            except alarms.JournalError:
+                self.log('held', step=step, seat=seat.name, reason='alarm journal unreadable; reports held')
+            except Exception as error:
+                self.log('error', step=step, seat=seat.name, error=type(error).__name__)
 
     def desk_watch_absence(self, seat: Seat) -> None:
         """Keep when the desk's watch was first seen absent (desk_hearing.observe). The desk alone; its failure is
