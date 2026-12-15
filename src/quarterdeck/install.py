@@ -9,7 +9,7 @@ from __future__ import annotations
 import ast
 import base64
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import csv
 import ctypes
 from dataclasses import dataclass
@@ -1278,7 +1278,7 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
         raise archive_problem or ShipError('target does not implement provider route enrollment')
     # Preload controller dependencies before the live package changes.
     from .seat import prepare_program_path  # noqa: F401
-    with install_lock(ship):
+    with install_lock(ship), ExitStack() as release_looks:
         data = _state(ship.runtime)
         recovered = [*recovery_proofs, *_recover(ship, data)]
         old = data.get('current')
@@ -1307,7 +1307,14 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
                         instance=uuid4().hex, proof='unproven')
         gate = _journal_gate(ship, data, old, fact if back else None, fact['commit'], back=back,
                              archive=archive, repo=repo)
-        if quiet is not None and (reason := quiet()) is not None:
+        from . import release_quiet
+        try:
+            # No release look runs or begins from here until the install lock is released: a running one is waited
+            # for, within its bound; at the bound nothing is journalled or stopped, and the look runs on.
+            release_looks.enter_context(release_quiet.held(ship.runtime, getattr(ship, 'release_sources', ())))
+        except release_quiet.Looking as looking:
+            raise NotQuiet(str(looking), recovered) from None
+        if quiet is not None and (reason := quiet()) is not None:  # asked last, after the wait, with the looks held
             raise NotQuiet(reason, recovered)
         pending = _snapshot_operation(ship, data, 'back' if back else 'sync', fact)
         pending['journal'] = gate
