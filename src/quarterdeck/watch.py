@@ -81,7 +81,11 @@ def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activi
             return Activity("unknown", "owned pane identity or activity unreadable")
         return Activity("off", "no pane" if seat.launched() else "down")
     if pane.dead:
-        return Activity("off", "exit status not yet known" if pane.exit_status is None else f"exited {pane.exit_status}")
+        if pane.exit_status is not None:
+            return Activity("off", f"exited {pane.exit_status}")
+        if getattr(pane, 'dead_signal', None) is not None:  # tmux names the signal and no exit code: it was killed
+            return Activity("off", f"killed by signal {pane.dead_signal}")
+        return Activity("off", "exit status not yet known")
     join = seat.join()
     if join.record is None:
         if join.reason and join.reason.split(":")[0] in (
