@@ -382,8 +382,9 @@ def _later_input(seat, launched, record, handoff_at, store, attempts, *, waiting
     if not confirmed:
         return None
     try:
+        from .harness import handoff_prefix
         inputs = seat.harness.inputs(record)
-        if any(problem['line'] > 0 for problem in getattr(inputs, 'skipped', ())):
+        if not handoff_prefix.receipts_readable(seat, launched, record, inputs):
             return 'its ship delivery evidence cannot be read'
         for attempt in confirmed:
             forms = post.delivered_forms(messages[attempt.message])

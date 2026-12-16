@@ -48,6 +48,8 @@ def save_launch_route(folder: Path, launch) -> None:
     evidence = {'identity': launch_route_binding(launch), 'provider_route': launch.provider_route}
     if (artifact := getattr(launch, 'release_artifact', None)) is not None:
         evidence['release_artifact'] = artifact
+    if (prefix := getattr(launch, 'handoff_prefix', None)) is not None:
+        evidence['handoff_prefix'] = prefix
     durable.replace_file(path, json.dumps(evidence) + '\n')
 
 
@@ -61,18 +63,20 @@ def load_launch_route(folder: Path, launch):
             _ROUTE_EVIDENCE.drop(key)
             return launch
         if kept := _ROUTE_EVIDENCE.get(key, (stamp,)):
-            identity, route, artifact = kept
+            identity, route, artifact, prefix = kept
         else:
             raw = seat_files.read_text(path)
             data = json.loads(raw) if raw is not None else {}
             identity, route, artifact = data['identity'], data['provider_route'], data.get('release_artifact')
+            prefix = data.get('handoff_prefix')
             after = trusted_cache.link_stamp(path)
             if stamp != after:
                 raise ValueError('provider route changed during its read')
-            _ROUTE_EVIDENCE.keep(key, (stamp,), (after,), started, (identity, route, artifact))
+            _ROUTE_EVIDENCE.keep(key, (stamp,), (after,), started, (identity, route, artifact, prefix))
         if not launch.start or identity != launch_route_binding(launch) or not valid_provider_route(route):
             raise ValueError('unproved launch route')
-        return replace(launch, provider_route=dict(route), route_unproved=False, release_artifact=artifact)
+        return replace(launch, provider_route=dict(route), route_unproved=False, release_artifact=artifact,
+                       handoff_prefix=dict(prefix) if isinstance(prefix, dict) else prefix)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         _ROUTE_EVIDENCE.drop(key)
         return replace(launch, route_unproved=True)
