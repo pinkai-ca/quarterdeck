@@ -165,7 +165,8 @@ def nightly(tmp_path, monkeypatch):
     checks, walls = [], []
     blocked = set()
     origin = with_pools(KEY_PAID, SUB)
-    origin.runtime = tmp_path
+    origin.runtime = tmp_path / 'runtime'
+    origin.runtime.mkdir()
     origin.seats = {'desk': SimpleNamespace(role='desk')}
     monkeypatch.setattr(ship, 'fence', lambda origin: None)
     monkeypatch.setattr(check_capacity, 'reserve', lambda origin: nullcontext(None))
