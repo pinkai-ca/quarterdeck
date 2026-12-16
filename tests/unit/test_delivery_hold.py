@@ -6,7 +6,7 @@ delivery_hold.prove, with the pane-ancestry proof stood in for (the test process
 request_queue's own, tested there). Every turn identity is read from the generated record itself."""
 
 from dataclasses import fields, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import inspect
 import json
 import re
@@ -182,6 +182,99 @@ def test_the_hold_ends_at_its_deadline_and_every_post_is_delivered_again(held, m
     assert delivery_hold.status(w.svc.runtime, [w.seat.name], now=post.now()) == []
 
 
+@pytest.mark.parametrize('window', ['absent', 'active', 'expired'])
+def test_every_threshold_reply_waits_for_the_successor(held, monkeypatch, window):
+    from types import SimpleNamespace
+    from quarterdeck import service
+
+    w = held
+    name, store = w.seat.name, w.svc.store
+    start = post.now()
+    replies = []
+    for index in range(3):
+        moment = start + timedelta(seconds=index)
+        monkeypatch.setattr(post, 'now', lambda: moment)
+        replies.append(handoff(w, proof=window != 'absent', body=f'Synthetic handoff {index}'))
+    if window == 'absent':
+        assert state(w) is None
+    else:
+        assert state(w)['used'] == [replies[0].id]
+        if window == 'expired':
+            moment = datetime.fromisoformat(state(w)['until'])
+    work = store.new('order', name, name, 'Synthetic ordinary self-order')
+    note = store.new('order', name, name, 'Synthetic reply to ordinary work', re=work)
+    other = store.new('order', 'desk', name, 'Synthetic other sender', re=w.request)
+    pending = set(waiting(w))
+    assert {work.id, note.id, other.id} & pending == (set() if window == 'active' else {work.id, note.id, other.id})
+    assert all(item.id not in pending and store.is_open(item) for item in replies)
+    assert {item.id for item in replies} <= set(carried(w))
+    monkeypatch.setattr(service, 'Door', lambda seat: SimpleNamespace(
+        reading=lambda: SimpleNamespace(open=True, clears=None)))
+    for item in replies:
+        assert 'waits for its fresh start' in w.svc._deliver_current(w.seat, item)
+        assert 'waits for its fresh start' in w.svc.answer(dict(kind='resend', message=item.id))
+        assert not w.svc.attempts.for_message(item.id)
+
+
+@pytest.mark.parametrize('taken', [False, True])
+def test_expiry_preserves_the_latest_publication_and_takeover(held, monkeypatch, taken):
+    w = held
+    runtime, name = w.svc.runtime, w.seat.name
+    first = handoff(w)
+    moment = first.at + timedelta(seconds=1)
+    monkeypatch.setattr(post, 'now', lambda: moment)
+    latest = handoff(w, body='Synthetic replacement')
+    w.svc.store.new('report', name, post.SHIP, 'Synthetic reply', re=w.request)
+    if taken:
+        assert delivery_hold.take_over(runtime, w.svc.store, name, now=moment)
+    before = state(w)
+    assert before['publication']['handoff'] == latest.id
+    moment = datetime.fromisoformat(before['until'])
+    if taken:
+        delivery_hold.settle_expiry(w.svc, name)
+        assert state(w) == before
+        moment += delivery_hold.HOLD
+    assert not waiting(w)
+    assert delivery_hold.line(runtime, w.svc.store, name, now=moment) is None
+    assert state(w) == before
+    for _ in range(2):
+        delivery_hold.settle_expiry(w.svc, name)
+    expected = dict(before, state='expired')
+    if taken:
+        expected['started'] = True
+    assert state(w) == expected
+    assert expiry_events(w) == [dict(seat=name, state='expired', request=w.request.id, handoff=first.id,
+                                    until=before['until'], taken=taken)]
+
+
+def expiry_events(w):
+    events = [json.loads(line) for line in w.svc.log_path.read_text().splitlines()]
+    return [{k: v for k, v in event.items() if k not in ('at', 'event')}
+            for event in events if event['event'] == 'delivery-hold']
+
+
+def test_expiry_rechecks_a_concurrent_takeover_inside_admission(held, monkeypatch):
+    from contextlib import contextmanager
+
+    w = held
+    runtime, name = w.svc.runtime, w.seat.name
+    handoff(w)
+    deadline = datetime.fromisoformat(state(w)['until'])
+    monkeypatch.setattr(post, 'now', lambda: deadline)
+    admission = post.admission
+
+    @contextmanager
+    def after_takeover(runtime, name):
+        with admission(runtime, name):
+            assert delivery_hold.take_over(runtime, w.svc.store, name, now=deadline - timedelta(microseconds=1))
+        with admission(runtime, name):
+            yield
+
+    monkeypatch.setattr(post, 'admission', after_takeover)
+    delivery_hold.settle_expiry(w.svc, name)
+    assert state(w)['state'] == 'taken'
+
+
 def test_a_service_restart_on_the_same_boot_keeps_the_deadline(held):
     w = held
     handoff(w)
@@ -308,13 +401,17 @@ def prior(w, **fields):
     return data
 
 
-def test_a_stale_takeover_counts_as_ended_and_a_new_handoff_arms(held):
+@pytest.mark.parametrize('previous', ['holding', 'taken'])
+def test_an_expired_window_is_logged_before_a_new_handoff_arms(held, previous):
     w = held
     long_ago = post.now() - 3 * delivery_hold.HOLD
-    earlier = prior(w, at=long_ago.isoformat(), until=(long_ago + delivery_hold.HOLD).isoformat())
+    earlier = prior(w, state=previous, at=long_ago.isoformat(), until=(long_ago + delivery_hold.HOLD).isoformat())
     hand = handoff(w)
     assert state(w)['handoff'] == hand.id and state(w)['state'] == 'holding'
     assert earlier['handoff'] in state(w)['used'], 'what the seat used before is kept'
+    delivery_hold.settle_expiry(w.svc, w.seat.name)
+    assert expiry_events(w) == [dict(seat=w.seat.name, state='expired', request=earlier['request'],
+                                    handoff=earlier['handoff'], until=earlier['until'], taken=previous == 'taken')]
 
 
 def test_a_still_current_takeover_is_never_replaced(held):

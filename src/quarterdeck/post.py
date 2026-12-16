@@ -514,6 +514,34 @@ def marked_handoff(runtime: Path, message: Message) -> bool:
             and forward_post.recorded(runtime, message.id, imported=None) is None)
 
 
+def successor_only(runtime: Path, store, message: Message) -> bool:
+    """Identify the seat's own handoff independently of any current reservation or delivery window."""
+    if message.kind != 'order' or message.sender != message.to:
+        return False
+    if marked_handoff(runtime, message):
+        return True
+    if not message.re:
+        return False
+    from . import compaction, fresh_handoff, handoff_refresh
+    try:
+        request = store.get(message.re)
+    except ShipError:
+        return False
+    if handoff_refresh.refresh_reply(runtime, message, request):
+        return True
+    if (request.id, request.kind, request.sender, request.to) != (message.re, 'order', SHIP, message.to):
+        return False
+    if request.body in (compaction.THRESHOLD_BODY, compaction.LEGACY_THRESHOLD_BODY):
+        return True
+    if request.subject == fresh_handoff.SUBJECT and request.re is None:
+        return True
+    try:
+        data = compaction.load(runtime, message.to)
+    except ShipError:
+        return False
+    return data is not None and request.id in data['protocol_requests']
+
+
 def _eligible_handoff(runtime: Path, message: Message) -> bool:
     """A new marked drop must come from a currently declared seat that carries handoffs."""
     if not marked_handoff(runtime, message):
@@ -1929,6 +1957,15 @@ class _OperatorInboxStore(Store):
         super().__init__(store.dir.parent.parent)
         self._index = index
 
+    def get(self, ref: str) -> Message:
+        """A batch of self-replies can share one indexed lookup of their exact parent."""
+        if ref == short_of(ref):
+            return super().get(ref)  # short names still require the Store's ambiguity check
+        message = reading_value('operator-message', (self.dir.absolute(), ref), lambda: self._index.get(ref))
+        if message is None:
+            raise ShipError(f"no message {ref!r} in {self.dir}")
+        return message
+
     def for_seat(self, seat: str) -> list[Message]:
         return reading_value('seat', (self.dir.absolute(), seat), lambda: self._index.for_seat(seat))
 
@@ -2708,9 +2745,8 @@ class Attempts:
         waiting = [m for m in store.for_seat(seat)
                    if m.id not in reserved and m.id not in read and not skipped(m.id) and m.kind != "ack"]  # law: open-until-closed
         if not for_launch:  # handoffs held from the current conversation still belong to the next opening
-            from .handoff_refresh import held_back
             runtime = store.dir.parent.parent
-            waiting = [m for m in waiting if not marked_handoff(runtime, m) and not held_back(runtime, store, m)]
+            waiting = [m for m in waiting if not successor_only(runtime, store, m)]
             from . import delivery_hold  # a seat's handoff to its fresh start: the successor carries what it holds
             armed = delivery_hold.handoffs(runtime, seat)
             waiting = [m for m in waiting if m.id not in armed]

@@ -92,6 +92,11 @@ def held_back(runtime, store, message) -> bool:
         request = store.get(message.re)
     except ShipError:
         return False
+    return refresh_reply(runtime, message, request)
+
+
+def refresh_reply(runtime, message, request):
+    """The refresh rule for a self-order with its parent already resolved."""
     if ((request.kind, request.to, request.subject) != ('order', message.to, SUBJECT) or request.sender == message.to
             or request.at > message.at):
         return False
@@ -640,7 +645,7 @@ def _fallback_refusal(ordinary: str | None, fallback: str) -> str:
     return f'{ordinary}. The native fallback refused because {fallback}'
 
 
-def _reports_for_handoff(store, order, handoff, reports):
+def _reports_for_handoff(store, order, handoff, reports, *, threshold=False):
     """A report naming an earlier own handoff is separate when it preceded the current handoff."""
     from . import compaction
 
@@ -648,15 +653,18 @@ def _reports_for_handoff(store, order, handoff, reports):
     current = []
     for report in reports:
         line = report.body.strip().partition('\n')[0]
-        if match := HANDOFF.fullmatch(line):
-            reference = match[1]
-        elif line.startswith(ready):
+        if line.startswith(ready):
             reference = line[len(ready):].partition('. ')[0]
             if report.body != compaction.ATTESTATION_BODY.format(request=order.id, handoff=reference):
                 reference = None
+        elif threshold:
+            # The first line alone cannot separate a malformed or conflicting clearance.
+            reference = compaction.clear_report_handoff(report)
+        elif match := HANDOFF.fullmatch(line):
+            reference = match[1]
         else:
             reference = None
-        if ((report.sender, report.to) == (handoff.sender, post.SHIP)
+        if ((report.sender, report.to, report.re) == (handoff.sender, post.SHIP, order.id)
                 and report.at < handoff.at and reference):
             try:
                 earlier = store.get(reference)
@@ -671,19 +679,24 @@ def _reports_for_handoff(store, order, handoff, reports):
     return current
 
 
-def _threshold_report(seat, order, handoff, held, reports):
+def _threshold_report(store, seat, order, handoff, held, reports):
     from . import compaction, delivery_hold
 
     author = (seat.name, post.SHIP)
     automatic = compaction.ATTESTATION_BODY.format(request=order.id, handoff=handoff.id)
-    reports = [report for report in reports if (report.sender, report.to, report.body) != (*author, automatic)]
+    reports = [report for report in reports
+               if (report.sender, report.to, report.re, report.body) != (*author, order.id, automatic)]
     if any(report.sender == seat.name and report.body.strip() == NOT_READY for report in reports):
         return None, 'its report says that protected work is open'
     if len(reports) != 1 or (reports[0].sender, reports[0].to) != author:
         return None, 'its threshold request needs exactly one report from the seat to ship clearing protected work'
     report = reports[0]
-    if (compaction.clear_report_handoff(report) not in (handoff.id, handoff.short)
-            or held.get('clear_report') != delivery_hold.digest(report)):
+    reference = compaction.clear_report_handoff(report)
+    try:
+        named = store.get(reference) if reference else None
+    except ShipError:
+        named = None  # the short reference must still identify a unique handoff
+    if report.re != order.id or named != handoff or held.get('clear_report') != delivery_hold.digest(report):
         return None, 'its threshold report does not prove that protected work is clear on this handoff'
     return report, None
 
@@ -748,7 +761,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         return None, f'an earlier fresh start of {seat.name} failed or is unsettled'
     reports = [reply for reply in store.replies(order) if reply.kind == 'report']
     if explicit is not None:
-        reports = _reports_for_handoff(store, order, selected[1], reports)
+        reports = _reports_for_handoff(store, order, selected[1], reports, threshold=threshold)
     if threshold:
         handoff = selected[1]
         report = None  # first prove that the posting turn ended
@@ -813,7 +826,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     if state is None or state.turn_open is not False:
         return None, 'its turn is open or its record cannot be read'
     if threshold:
-        report, why = _threshold_report(seat, order, handoff, selected[2], reports)
+        report, why = _threshold_report(store, seat, order, handoff, selected[2], reports)
         if why is not None:
             return None, why
         if report.at < handoff.at:

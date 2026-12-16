@@ -1546,7 +1546,7 @@ class Service:
             Service.mail_checkpoint(self, 'deliveries')
 
     def deliveries(self, *, only=None) -> None:
-        from . import program_rollout, seat_exit
+        from . import delivery_hold, program_rollout, seat_exit
 
         with (post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers,
               contextlib.closing(post_notices.DeliveryPass(self.store)) as notices):
@@ -1557,6 +1557,9 @@ class Service:
             if not getattr(self.attempts, 'inventory_complete', lambda: False)():
                 service_wait.defer(self)
             for seat in Service.delivery_seats(self, only):
+                if only is None and getattr(self, 'runtime', None) is not None:
+                    with Service.seat_guard(self, 'delivery-hold', seat):
+                        delivery_hold.settle_expiry(self, seat.name)
                 with Service.seat_guard(self, 'deliveries', seat):
                     with post.reading_pass(store=self.store, attempts=self.attempts, delivery_candidates=True,
                                            observe_store=notices.observe,
@@ -1992,8 +1995,7 @@ class Service:
                 from . import compaction, fresh_handoff
                 if fresh_handoff.blocks_delivery(self.runtime, message):
                     return f'{seat.name}: handoff waits for the next conversation'
-                from .handoff_refresh import held_back
-                if post.marked_handoff(self.runtime, message) or held_back(self.runtime, self.store, message):
+                if post.successor_only(self.runtime, self.store, message):
                     return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
                 reserved, transitioning = compaction.withheld(self.runtime, seat.name)
                 if transitioning or message.id in reserved:
@@ -2559,8 +2561,7 @@ class Service:
                 from . import compaction, fresh_handoff
                 if fresh_handoff.blocks_delivery(self.runtime, message):
                     return f'{seat.name}: handoff waits for the next conversation'
-                from .handoff_refresh import held_back
-                if post.marked_handoff(self.runtime, message) or held_back(self.runtime, self.store, message):
+                if post.successor_only(self.runtime, self.store, message):
                     return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
                 reserved, transitioning = compaction.withheld(self.runtime, seat.name)
                 if transitioning or message.id in reserved:
@@ -2577,6 +2578,8 @@ class Service:
                             f"it is not typed again (law: one-door); send a reworded message instead")
                 if seat.session.human:  # the Office is reached by its watch alone: the message is offered to it again
                     with post.admission(self.runtime, seat.name):  # the hold's own admission decides
+                        if post.successor_only(self.runtime, self.store, message):
+                            return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
                         if delivery_hold.holds(self.runtime, self.store, seat.name, message, now=post.now()):
                             return f'{message.short} to {seat.name} · {delivery_hold.HELD_DETAIL}'
                         self.attempts.close(self.attempts.open(message, seat.name, None, None, None), "resend",

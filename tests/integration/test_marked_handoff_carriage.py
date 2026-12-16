@@ -321,13 +321,24 @@ def test_current_pane_and_resend_hold_the_handoff_and_deliver_unmarked_work(ship
         service.ledger.close()
 
 
-def test_neither_watch_prints_or_opens_an_attempt_for_a_marked_handoff(ship, tmux):
+@pytest.mark.parametrize('kind', ['marked', 'threshold', 'legacy'])
+def test_neither_watch_prints_or_opens_an_attempt_for_a_marked_handoff(ship, tmux, kind):
+    from quarterdeck import compaction
+
     desk = up(ship, tmux, 'desk')
     service = Service(ship, tmux)
     try:
         store = service.store
-        handoff = marked(store, desk.name)
-        file_marked(ship, store, handoff)
+        if kind == 'marked':
+            handoff = marked(store, desk.name)
+            file_marked(ship, store, handoff)
+        else:
+            body = compaction.THRESHOLD_BODY if kind == 'threshold' else compaction.LEGACY_THRESHOLD_BODY
+            request = store.new('order', post.SHIP, desk.name, body)
+            handoff = store.new('order', desk.name, desk.name, 'Synthetic threshold handoff', re=request)
+            store.new('report', desk.name, post.SHIP, 'Synthetic reply', re=request)
+            assert not post.marked_handoff(ship.runtime, handoff)
+            assert compaction.withheld(ship.runtime, desk.name) == (set(), False)
         assert human_wake.metadata_context(desk)[1] is False
         assert 'waits for its fresh start' in service.answer({'kind': 'resend', 'message': handoff.id})
 

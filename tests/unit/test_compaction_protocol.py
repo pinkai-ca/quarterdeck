@@ -320,7 +320,9 @@ def test_new_input_or_compaction_invalidates_and_releases_reservation(world, cha
     data = compaction.load(w.svc.runtime, w.seat.name)
     assert data['ready'] is None and data['reserved'] is None and hand.id in data['used']
     assert not w.calls
-    assert hand in w.svc.attempts.undelivered(w.svc.store, w.seat.name)
+    assert w.svc.store.is_open(hand)
+    assert hand not in w.svc.attempts.undelivered(w.svc.store, w.seat.name)
+    assert hand in w.svc.attempts.undelivered(w.svc.store, w.seat.name, for_launch=True)
 
 
 def test_a_later_tool_in_the_attested_turn_keeps_readiness_and_the_gate_waits_for_the_turn(world):
@@ -725,7 +727,9 @@ def test_disabling_an_armed_revision_releases_without_closing(world, value):
     compaction.tick(w.seat)
     data = compaction.load(w.svc.runtime, w.seat.name)
     assert data['disabled'] and data['ready'] is None and data['reserved'] is None
-    assert w.svc.store.is_open(hand) and hand in w.svc.attempts.undelivered(w.svc.store, w.seat.name)
+    assert w.svc.store.is_open(hand)
+    assert hand not in w.svc.attempts.undelivered(w.svc.store, w.seat.name)
+    assert hand in w.svc.attempts.undelivered(w.svc.store, w.seat.name, for_launch=True)
     assert w.calls == []
 
 

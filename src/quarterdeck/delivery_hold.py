@@ -355,6 +355,8 @@ def arm(runtime, store, message, request, *, owner, operator, now, turn=None) ->
     current_launch = launch(runtime, seat)
     if current_launch is None or not all(current_launch.values()):
         return None
+    if prior is not None:
+        _expire_locked(runtime, seat, prior, now=now)  # replacement can precede the service's next pass
     data = dict(version=VERSION, seat=seat, request=request.id, owner=owner, operator=operator, handoff=message.id,
                 digest=digest(message), launch=current_launch, boot=boot() or '', at=now.isoformat(),
                 until=(now + HOLD).isoformat(), state='holding', used=(used + [message.id])[-KEPT:],
@@ -441,13 +443,16 @@ def admitting(runtime, store, message) -> None:
 
 # -- reading ---------------------------------------------------------------------------------------------------------
 
+def _deadline(data):
+    return _moment(data['until']) + (HOLD if data['state'] == 'taken' else timedelta(0))
+
+
 def _current(runtime, data, *, now) -> bool:
     """The hold's own conditions: its boot and the seat's launch unchanged and its deadline not passed. A start that
     took it over keeps it past the deadline, but never more than one more HOLD: a start lost on the way holds no
     seat for good, and a stale takeover counts as ended."""
-    limit = _moment(data['until']) + (HOLD if data['state'] == 'taken' else timedelta(0))
     return (data['boot'] != '' and data['boot'] == (boot() or '') and data['launch'] == launch(runtime, data['seat'])
-            and now < limit)
+            and now < _deadline(data))
 
 
 def _usable(runtime, data) -> bool:
@@ -514,8 +519,7 @@ def _routine_held(runtime, data, *, now) -> bool:
 
 
 def _reading(runtime, data, *, now) -> dict:
-    limit = _moment(data['until']) + (HOLD if data['state'] == 'taken' else timedelta(0))  # as _current reads it
-    return {**data, ROUTINE: _routine_held(runtime, data, now=now), DEADLINE: limit.isoformat()}
+    return {**data, ROUTINE: _routine_held(runtime, data, now=now), DEADLINE: _deadline(data).isoformat()}
 
 
 def _due_by(message, deadline, *, unknown_passes) -> bool:
@@ -621,6 +625,34 @@ def end(runtime, seat, state, *, handoff=None) -> dict | None:
     data['state'] = state
     save(runtime, seat, data)
     return data
+
+
+def _expire_locked(runtime, seat, data, *, now):
+    """End and record only the elapsed window under recipient admission, before it can be replaced."""
+    from .servicectl import append_log
+    if data and data['state'] in ('holding', 'taken') and now >= _deadline(data):
+        if ended := end(runtime, seat, 'expired', handoff=data['handoff']):
+            append_log(runtime, 'delivery-hold', seat=seat, state=ended['state'], request=ended['request'],
+                       handoff=ended['handoff'], until=data['until'], taken=data['state'] == 'taken')
+
+
+def settle_expiry(service, seat):
+    """Schedule the end even without mail. Only a due window needs admission and a fresh read."""
+    from . import post, service_wait
+    runtime = service.runtime
+    try:
+        data = load(runtime, seat)
+    except ShipError:
+        return  # status reports an unreadable hold, leave it intact
+    if not data or data['state'] not in ('holding', 'taken'):
+        return
+    remaining = (_deadline(data) - post.now()).total_seconds()
+    if remaining > 0:
+        service_wait.defer(service, at=monotonic() + remaining)
+        return
+    with post.admission(runtime, seat):
+        # A takeover or replacement can have changed the deadline since the first read.
+        _expire_locked(runtime, seat, load(runtime, seat), now=post.now())
 
 
 def cancel(runtime, seat) -> dict | None:

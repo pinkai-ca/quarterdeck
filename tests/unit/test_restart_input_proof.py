@@ -850,7 +850,7 @@ def lifecycle_request(r, store):
                      subject=handoff_refresh.SUBJECT)
 
 
-def publish_reply(r, store, order, monkeypatch, *, clearance=True, proved=True):
+def publish_reply(r, store, order, monkeypatch, *, clearance=True, proved=True, full_id=False):
     monkeypatch.setattr(delivery_hold, '_seat', lambda *a: r.seat)
     monkeypatch.setattr(delivery_hold, '_seat_at', lambda *a: r.seat)
     monkeypatch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
@@ -861,7 +861,7 @@ def publish_reply(r, store, order, monkeypatch, *, clearance=True, proved=True):
         assert delivery_hold.prove(r.ship, handoff) is not None
     store.write(handoff)
     if clearance:
-        body = f'Handoff: {handoff.short}\nProtected work: none open'
+        body = f'Handoff: {handoff.id if full_id else handoff.short}\nProtected work: none open'
         if not r.seat.spec.fresh_after_compactions:
             body += '\nHanded on: none'
         report = store.prepare('report', 'worker', post.SHIP, body, re=order.id)
@@ -956,6 +956,65 @@ def test_a_new_proved_handoff_on_the_same_lifecycle_request(counting_seat, monke
             assert delivery_hold.load(runtime, 'worker')['state'] == 'done'
         return
     assert not r.live['killed']
+
+
+@pytest.mark.parametrize('case', ['renewed', 'missing', 'duplicate', 'wrong author', 'wrong digest',
+                                  'malformed earlier', 'other request', 'ambiguous', 'full collision', 'late earlier'])
+def test_only_the_latest_threshold_reply_can_clear_a_renewal(tmp_path, monkeypatch, case):
+    r = stand_in(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    store = post.Store(runtime)
+    order = lifecycle_request(r, store)
+    task = store.new('order', 'desk', 'worker', 'Generated status request')
+    earlier = []
+    for index in range(4):
+        old = publish_reply(r, store, order, monkeypatch, full_id=True)
+        earlier.append(old)
+        store.new('report', 'worker', post.SHIP, compaction.ATTESTATION_BODY.format(
+            request=order.id, handoff=old.id), re=order)
+        r.source.end(f'Generated earlier end {index}')
+    if case == 'malformed earlier':
+        store.new('report', 'worker', post.SHIP, f'Handoff: {old.id}\nProtected work: uncertain', re=order)
+    if case == 'other request':
+        other = store.new('order', 'desk', 'worker', 'Generated unrelated order')
+        unrelated = store.new('order', 'worker', 'worker', 'Generated note', re=other)
+        store.new('report', 'worker', post.SHIP, f'Handoff: {unrelated.id}\nProtected work: finished', re=order)
+    latest = publish_reply(r, store, order, monkeypatch, clearance=case != 'missing', full_id=case != 'ambiguous')
+    for reply in earlier:
+        store.new('report', 'worker', post.SHIP, 'Superseded by the current notes', re=reply)
+        assert not store.is_open(reply)
+    store.new('report', 'worker', 'desk', 'Generated status', re=task)
+    assert store.is_open(latest)
+    if case == 'late earlier':
+        store.new('report', 'worker', post.SHIP, f'Handoff: {old.id}\nProtected work: finished', re=order)
+    if case in ('duplicate', 'wrong author'):
+        sender = 'worker' if case == 'duplicate' else 'desk'
+        store.new('report', sender, post.SHIP, f'Handoff: {latest.id}\nProtected work: finished', re=order)
+    if case in ('ambiguous', 'full collision'):
+        # A later collision means the proved short reference no longer selects exactly one message.
+        collision = store.prepare('order', 'desk', 'worker', 'Generated unrelated order')
+        store.write(replace(collision, id=f'ord-other-{latest.short[4:]}'))
+    r.source.end('Generated renewal end')
+    held = delivery_hold.load(runtime, 'worker')
+    assert held['publication']['handoff'] == latest.id
+    assert ('clear_report' in held['publication']) == (case != 'missing')
+    if case in ('renewed', 'missing'):
+        reports = [m for m in store.replies(order) if m.kind == 'report']
+        assert len(reports) == (9 if case == 'renewed' else 8)
+        refs = [compaction.clear_report_handoff(m) for m in reports]
+        assert [ref for ref in refs if ref] == [m.id for m in earlier] + ([latest.id] if case == 'renewed' else [])
+    if case == 'wrong digest':
+        held['publication']['clear_report'] = held['clear_report']
+        delivery_hold.save(runtime, 'worker', held)
+    r.live['screens'] = [WAITING['a draft']]
+    if case in ('renewed', 'full collision'):
+        assert went_ahead(latest) in direct_fresh(r)().splitlines()
+        [use] = handoff_refresh.records(runtime)
+        assert use['handoff'] == latest.id and use['phase'] == 'done'
+    else:
+        with pytest.raises(end_proof.Held, match='report'):
+            direct_fresh(r)()
+        assert not r.live['killed']
 
 
 @pytest.mark.parametrize('other', [False, True])

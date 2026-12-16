@@ -499,6 +499,56 @@ def test_answer_publication_admits_both_parties_once_in_order(tmp_path, monkeypa
     assert store.get(answer.id) == answer
 
 
+@pytest.mark.parametrize('human_delivery', [False], indirect=True)
+def test_idle_service_schedules_and_ends_a_delivery_hold_once(human_delivery, monkeypatch):
+    from quarterdeck import delivery_hold, service_wait
+
+    w = human_delivery
+    service, name = w.svc, w.seat.name
+    store, runtime = service.store, service.runtime
+    handoff = replace(store.prepare('order', name, name, 'Synthetic notes', re=w.message), speed=post.HANDOFF_SPEED)
+    store.write(handoff)
+    now = post.now()
+    with post.admission(runtime, name):
+        before = delivery_hold.arm(runtime, store, handoff, w.message, owner='refresh', operator='operator', now=now)
+    assert before and not service.attempts.undelivered(store, name)
+    monkeypatch.setattr(post, 'now', lambda: now)
+    monkeypatch.setattr(delivery_hold, 'monotonic', lambda: 100)
+    service.rest = service_wait.Rest()
+    service.deliveries()
+    assert service.rest.deadline == 100 + delivery_hold.HOLD.total_seconds()
+    now += delivery_hold.HOLD
+    assert delivery_hold.load(runtime, name) == before
+    for _ in range(2):
+        service.deliveries()
+    assert delivery_hold.load(runtime, name) == dict(before, state='expired')
+    logs = [json.loads(line) for line in service.log_path.read_text().splitlines()]
+    assert [row['handoff'] for row in logs if row['event'] == 'delivery-hold'] == [handoff.id]
+    assert not service.attempts.for_message(handoff.id) and not w.terminal.typed
+
+
+def test_operator_watch_uses_one_indexed_parent_for_repeated_handoffs(tmp_path, monkeypatch):
+    from quarterdeck import compaction
+
+    runtime = tmp_path / 'runtime'
+    store = post.Store(runtime)
+    request = store.new('order', post.SHIP, 'reader', compaction.THRESHOLD_BODY)
+    for _ in range(3):
+        store.new('order', 'reader', 'reader', 'Synthetic threshold reply', re=request)
+    work = store.new('order', 'reader', 'reader', 'Ordinary self-order')
+    read, calls = post_index.MessageIndex.get, []
+
+    def lookup(index, identifier):
+        calls.append(identifier)
+        return read(index, identifier)
+
+    monkeypatch.setattr(post_index.MessageIndex, 'get', lookup)
+    monkeypatch.setattr(post.Store, '_loaded', lambda *_: pytest.fail('unexpected whole-store read'))
+    messages, opened, *_ = post.operator_ready(runtime, 'reader')
+    assert messages == [request, work] and calls == [request.id]
+    post.printed(runtime, opened)
+
+
 @pytest.mark.parametrize('route', ['watch', 'operator'])
 def test_watch_records_only_own_answer_and_preserves_explicit_reoffer(tmp_path, route):
     runtime = tmp_path / 'runtime'
