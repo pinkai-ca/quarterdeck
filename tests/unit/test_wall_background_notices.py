@@ -1,13 +1,17 @@
 """A person's move at a wall past background notices (Service._background_notices_proved, process_tree).
 
-The rule, by parts, with stand-ins for the reader's proof, the seat and the process table:
+The service's rule, by parts, with stand-ins for the reader's proof, the seat and the process table (the production
+reader and wall decision are exercised in tests/contract/test_claude_wall_background_move.py):
 - an item every row of which lies in the launch's proved physical prefix is prior history and moves; a missing,
   failed or changing prefix proof, or an item that cannot be placed, is current, and a current item moves only on
-  its own per-slot proof; an item still open always holds;
-- a prior background task needs qd's teardown record of the ended launch; a current one needs the final-boundary
-  process proof: no live descendant of the program but its one registered inbox watch and that watch's own shell;
-- the turn is closed, or open only in its proved limit refusal on this launch; queued typing, typing after the last
-  proved turn end and a box that is not empty each hold;
+  its own native link; an item still open always holds; each hold is named;
+- a prior background task needs the joined launches to show it of the launch just before this one and qd's teardown
+  record of that launch; a current one needs its registration inside this launch's proved part, holds as live work
+  where the record shows it pending, needs a pending watch to be this launch's registered one, and needs the
+  final-boundary process proof;
+- the turn is closed, or open only in the reader's own checked limit refusal on this launch; queued typing, any input
+  of the record after the last proved turn end, an unreadable input reading and a box that is not empty each hold;
+- the record and launch evidence read the same around the whole proof;
 - the move's notice names fixed kinds and counts, nothing else.
 Nothing here reads a real record or a real process.
 """
@@ -20,15 +24,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import idle, launch_teardown, process_tree, quota, service
+from quarterdeck import idle, inbox_watch, launch_teardown, process_tree, quota, service
 from quarterdeck.harness import claude
 from quarterdeck.harness.types import State, Tokens, Turn
 from quarterdeck.service import BACKGROUND_NOTICES, Service
 
 AT = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 UNRESOLVED = 'task notification queue unresolved'
-Item, Task = claude.BackgroundItem, claude.BackgroundTask
+Item = claude.BackgroundItem
+PREVIOUS = AT + timedelta(seconds=-600)
 SECRET = 'synthetic private words that must never reach a notice'
+
+
+def task(call_line=12, ack_line=13, *, watch=False, phase='unknown', of_previous=False):
+    return claude.BackgroundTask(call_line, ack_line, watch, phase, AT + timedelta(seconds=-30), of_previous)
 
 
 def turn(started=-20, ended=-10):
@@ -48,131 +57,193 @@ def screen(box=''):
                            fresh=None)
 
 
-def judged(monkeypatch, items=(), tasks=(), *, previous=None, refused=None, reason=UNRESOLVED, old=10, state=None,
-           dimension='queue-unknown', human=True, walled=True, box='', sole=True, teardown=True, launched_at=AT):
-    proof = claude.BackgroundNotices(tuple(items), tuple(tasks), previous, refused, reason)
-    launched = SimpleNamespace(at=(launched_at + timedelta(seconds=-60)).isoformat(), pool='synthetic', pid=101,
-                               start='77', pane='%1')
+def judged(monkeypatch, items=(), tasks=(), *, previous=PREVIOUS, refused=None, reason=UNRESOLVED, old=10,
+           state=None, dimension='queue-unknown', human=True, walled=True, box='', sole=True, teardown=True,
+           inputs=(AT + timedelta(seconds=-15),), registered_watch=True, evidence=('stable', 'stable'),
+           blocker=None, proof=True):
+    made = claude.BackgroundNotices(tuple(items), tuple(tasks), previous, reason) if proof else None
+    launched = SimpleNamespace(at=(AT + timedelta(seconds=-60)).isoformat(), pool='synthetic', pid=101, start='77',
+                               pane='%1')
+
+    def person_inputs(record, excluded):
+        if isinstance(inputs, Exception):
+            raise inputs
+        return list(inputs)
+
+    harness = SimpleNamespace(background_notice_turn=lambda record: made,
+                              background_notice_blocker=lambda record: blocker,
+                              limit_refused_turn=lambda record: refused, person_inputs=person_inputs)
     seat = SimpleNamespace(name='quill', session=SimpleNamespace(human=human), launched=lambda: launched,
                            record=lambda: Path('/synthetic/record.jsonl'), pool=SimpleNamespace(name='synthetic'),
-                           trusted=Path('/synthetic/trusted'),
-                           harness=SimpleNamespace(background_notice_turn=lambda record: proof))
+                           trusted=Path('/synthetic/trusted'), harness=harness)
     svc = Service.__new__(Service)
     svc.ledger = object()
     taken = state if state is not None else reading(queue_error=reason)
+    stamps = iter(evidence)
     monkeypatch.setattr(quota, 'current_walled', lambda *args: walled)
     monkeypatch.setattr(Service, '_proved_prefix_rows', staticmethod(lambda *args: old))
+    monkeypatch.setattr(Service, '_wall_evidence', staticmethod(lambda *args: next(stamps, 'moved')))
     monkeypatch.setattr(idle, 'move_reading', lambda target: (taken, idle.Hold(dimension, 'synthetic hold')))
     monkeypatch.setattr(service, 'Door', lambda target: SimpleNamespace(screen=lambda: screen(box)))
     monkeypatch.setattr(process_tree, 'sole_watch', lambda target, launch: sole)
     monkeypatch.setattr(launch_teardown, 'proved', lambda trusted, at: teardown and at == previous)
+    monkeypatch.setattr(inbox_watch, 'current', lambda target, called_at: registered_watch)
     return Service._background_notices_proved(svc, seat)
+
+
+def passes(monkeypatch, *args, **kwargs):
+    risk, reason = judged(monkeypatch, *args, **kwargs)
+    assert reason is None, reason
+    return risk
+
+
+def held(monkeypatch, *args, **kwargs):
+    risk, reason = judged(monkeypatch, *args, **kwargs)
+    assert risk is None and reason, 'a hold always names itself'
+    assert SECRET not in reason
+    return reason
 
 
 # -- the partition by the proved physical prefix ----------------------------------------------------------------
 
 def test_items_wholly_in_the_proved_prefix_are_prior_and_move(monkeypatch):
-    risk = judged(monkeypatch, [Item('stopped', (3,)), Item('held', (4, 5, 6)), Item('relaunch', (7, 8))], old=10)
+    risk = passes(monkeypatch, [Item('stopped', (3,)), Item('held', (4, 5, 6)), Item('relaunch', (7, 8))], old=10)
     assert risk == 'prior held 1, prior relaunch 1, prior stopped 1'
 
 
 @pytest.mark.parametrize('old', [0, 4], ids=['no-proved-prefix', 'prefix-ends-inside-the-item'])
 def test_an_item_not_wholly_in_a_proved_prefix_is_current_and_holds(monkeypatch, old):
-    assert judged(monkeypatch, [Item('held', (4, 5, 6))], old=old) is None
+    assert held(monkeypatch, [Item('held', (4, 5, 6))], old=old) == 'a current held item without its own native link'
 
 
 def test_an_item_that_cannot_be_placed_is_current(monkeypatch):
-    assert judged(monkeypatch, [Item('stopped', None)], old=10) is None
-    assert judged(monkeypatch, [Item('stopped', ())], old=10) is None
+    assert held(monkeypatch, [Item('stopped', None)], old=10)
+    assert held(monkeypatch, [Item('stopped', ())], old=10)
 
 
-def test_a_current_item_moves_only_on_its_own_proof(monkeypatch):
-    assert judged(monkeypatch, [Item('held', (12, 13), proved=True)], old=10) == 'held 1'
-    assert judged(monkeypatch, [Item('held', (12, 13), proved=False)], old=10) is None
-    assert judged(monkeypatch, [Item('stopped', (3,)), Item('held', (12,), proved=True)], old=10) == \
+def test_a_current_item_moves_only_on_its_own_native_link(monkeypatch):
+    assert passes(monkeypatch, [Item('held', (12, 13), proved=True)], old=10) == 'held 1'
+    assert held(monkeypatch, [Item('held', (12, 13), proved=False)], old=10)
+    assert passes(monkeypatch, [Item('stopped', (3,)), Item('held', (12,), proved=True)], old=10) == \
         'held 1, prior stopped 1'
 
 
 def test_an_open_item_holds_wherever_it_lies(monkeypatch):
-    assert judged(monkeypatch, [Item('pending', (3,), open=True)], old=10) is None
-    assert judged(monkeypatch, [Item('completion', None, proved=True, open=True)], old=10) is None
+    assert held(monkeypatch, [Item('pending', (3,), open=True)], old=10) == 'a pending item still open'
+    assert held(monkeypatch, [Item('completion', None, proved=True, open=True)], old=10)
 
 
-# -- background tasks: teardown before the prefix, the process proof after it -----------------------------------
+def test_no_item_and_no_queue_doubt_is_no_part_of_this_allowance(monkeypatch):
+    assert judged(monkeypatch, proof=False) == (None, None)
+    assert judged(monkeypatch, proof=False, blocker='queued input') == (None, 'queued input')
+    assert held(monkeypatch, [], old=10) == 'the reading changed'
 
-def test_a_current_background_task_needs_the_final_boundary_process_proof(monkeypatch):
+
+# -- background tasks: the launch, the place, the phase and the process proof -----------------------------------
+
+def test_a_current_registered_task_of_unknown_phase_needs_the_final_boundary_process_proof(monkeypatch):
     items = [Item('stopped', (3,))]
-    assert judged(monkeypatch, items, [Task(12, False)], sole=True) == 'background task 1, prior stopped 1'
-    assert judged(monkeypatch, items, [Task(12, False)], sole=False) is None
-    assert judged(monkeypatch, items, [Task(None, True)], sole=False) is None, 'an unplaced call is current'
+    assert passes(monkeypatch, items, [task(12, 13)], sole=True) == 'background task 1, prior stopped 1'
+    assert held(monkeypatch, items, [task(12, 13)], sole=False) == 'live processes under the program'
 
 
-def test_a_prior_background_task_needs_the_ended_launchs_teardown(monkeypatch):
-    items, previous = [Item('stopped', (3,))], AT + timedelta(seconds=-600)
-    assert judged(monkeypatch, items, [Task(2, False)], previous=previous) == 'prior background task 1, prior stopped 1'
-    assert judged(monkeypatch, items, [Task(2, False)], previous=previous, teardown=False) is None
-    assert judged(monkeypatch, items, [Task(2, False)], previous=None) is None
+@pytest.mark.parametrize(('lines', 'old'), [((None, 13), 10), ((12, None), 10), ((9, 13), 10), ((12, 13), 0)],
+                         ids=['call-unplaced', 'acknowledgement-unplaced', 'across-the-prefix', 'no-proved-prefix'])
+def test_a_task_without_a_proved_place_holds(monkeypatch, lines, old):
+    assert held(monkeypatch, [Item('held', (12,), proved=True)], [task(*lines)], old=old) == \
+        'a background task without a proved place'
+
+
+def test_live_work_by_the_record_holds_and_only_the_registered_watch_is_infrastructure(monkeypatch):
+    items = [Item('stopped', (3,))]
+    assert held(monkeypatch, items, [task(phase='pending')]) == 'live background work'
+    assert passes(monkeypatch, items, [task(phase='pending', watch=True)]) == 'background task 1, prior stopped 1'
+    assert held(monkeypatch, items, [task(phase='pending', watch=True)], registered_watch=False) == \
+        "a watch that is not this launch's registered one"
+
+
+def test_an_earlier_task_needs_its_own_launchs_teardown(monkeypatch):
+    items = [Item('stopped', (3,))]
+    assert passes(monkeypatch, items, [task(2, 3, of_previous=True)]) == 'prior background task 1, prior stopped 1'
+    for change in (dict(of_previous=False), dict(teardown=False), dict(previous=None)):
+        made = task(2, 3, of_previous=change.get('of_previous', True))
+        options = {key: value for key, value in change.items() if key != 'of_previous'}
+        assert held(monkeypatch, items, [made], **options) == \
+            "an earlier background task without its own launch's teardown"
 
 
 def test_no_task_needs_no_process_reading(monkeypatch):
-    assert judged(monkeypatch, [Item('stopped', (3,))], sole=False) == 'prior stopped 1'
+    assert passes(monkeypatch, [Item('stopped', (3,))], sole=False) == 'prior stopped 1'
 
 
-# -- the turn, a person's input and the box ----------------------------------------------------------------------
+# -- the turn, a person's input, the box and the evidence --------------------------------------------------------
 
-def test_an_open_turn_moves_only_in_its_proved_refusal_on_this_launch(monkeypatch):
+def test_an_open_turn_moves_only_in_the_readers_checked_limit_refusal_on_this_launch(monkeypatch):
     open_turn = reading(turn_open=True, completed_turns=(), last_input_at=AT + timedelta(seconds=-5))
-    refused = claude.LimitRefused(AT, 'limit:synthetic')
-    items = [Item('stopped', (3,))]
-    assert judged(monkeypatch, items, state=open_turn, dimension='turn-open') is None
-    assert judged(monkeypatch, items, state=open_turn, dimension='turn-open', refused=refused) == 'prior stopped 1'
-    early = claude.LimitRefused(AT + timedelta(seconds=-120), 'limit:synthetic')
-    assert judged(monkeypatch, items, state=open_turn, dimension='turn-open', refused=early) is None, \
-        'a refusal before this launch is another launch\'s'
-
-
-@pytest.mark.parametrize('form', ['queued-typing', 'typing-after-the-last-end', 'typing-after-the-refusal',
-                                  'unknown-turn', 'box-not-empty'])
-def test_every_possible_input_of_a_person_holds(monkeypatch, form):
     items, refused = [Item('stopped', (3,))], claude.LimitRefused(AT, 'limit:synthetic')
+    assert held(monkeypatch, items, state=open_turn, dimension='turn-open') == \
+        'an open turn without its proved limit refusal'
+    assert passes(monkeypatch, items, state=open_turn, dimension='turn-open', refused=refused,
+                  inputs=(AT + timedelta(seconds=-5),)) == 'prior stopped 1'
+    early = claude.LimitRefused(AT + timedelta(seconds=-120), 'limit:synthetic')
+    assert held(monkeypatch, items, state=open_turn, dimension='turn-open', refused=early)
+
+
+@pytest.mark.parametrize('form', ['queued-typing', 'input-after-the-last-end', 'input-after-the-refusal',
+                                  'unreadable-inputs', 'no-proved-end', 'unknown-turn', 'box-not-empty'])
+def test_every_possible_input_of_a_person_holds_by_name(monkeypatch, form):
+    items, refused = [Item('stopped', (3,))], claude.LimitRefused(AT, 'limit:synthetic')
+    later = (AT + timedelta(seconds=-5),)
     if form == 'queued-typing':
-        assert judged(monkeypatch, items, state=reading(queued=('a typed line',))) is None
-    elif form == 'typing-after-the-last-end':
-        assert judged(monkeypatch, items, state=reading(last_input_at=AT + timedelta(seconds=-5))) is None
-    elif form == 'typing-after-the-refusal':
-        open_turn = reading(turn_open=True, completed_turns=(), last_input_at=AT + timedelta(seconds=5))
-        assert judged(monkeypatch, items, state=open_turn, dimension='turn-open', refused=refused) is None
+        assert held(monkeypatch, items, state=reading(queued=('a typed line',)))
+    elif form == 'input-after-the-last-end':
+        assert held(monkeypatch, items, inputs=later) == 'input after the last proved turn end'
+    elif form == 'input-after-the-refusal':
+        open_turn = reading(turn_open=True, completed_turns=(), last_input_at=AT + timedelta(seconds=-5))
+        assert held(monkeypatch, items, state=open_turn, dimension='turn-open', refused=refused,
+                    inputs=(AT + timedelta(seconds=5),)) == 'input after the last proved turn end'
+    elif form == 'unreadable-inputs':
+        assert held(monkeypatch, items, inputs=ValueError('unreadable')) == "the record's inputs cannot be read"
+    elif form == 'no-proved-end':
+        assert held(monkeypatch, items, state=reading(completed_turns=()))
     elif form == 'unknown-turn':
-        assert judged(monkeypatch, items, state=reading(turn_open=None), dimension='turn-open') is None
+        assert held(monkeypatch, items, state=reading(turn_open=None), dimension='turn-open') == 'an unknown turn'
     else:
-        assert judged(monkeypatch, items, box='❯\xa0synthetic typing') is None
+        assert held(monkeypatch, items, box='❯\xa0synthetic typing') == 'a box not proved empty'
 
 
-@pytest.mark.parametrize('change', ['crew', 'not-walled', 'other-reason', 'other-dimension', 'no-proof'])
-def test_everything_else_holds(monkeypatch, change):
+def test_the_record_and_launch_evidence_must_read_the_same_around_the_whole_proof(monkeypatch):
+    items = [Item('stopped', (3,))]
+    assert held(monkeypatch, items, evidence=('stable', 'moved')) == 'the record or launch changed during the proof'
+    assert held(monkeypatch, items, evidence=(None, None)) == 'the record or launch evidence cannot be read'
+
+
+@pytest.mark.parametrize('change', ['crew', 'not-walled', 'other-reason', 'other-dimension'])
+def test_everything_else_holds_or_does_not_apply(monkeypatch, change):
     items = [Item('stopped', (3,))]
     if change == 'crew':
-        assert judged(monkeypatch, items, human=False) is None
+        assert judged(monkeypatch, items, human=False) == (None, None)
     elif change == 'not-walled':
-        assert judged(monkeypatch, items, walled=False) is None
+        assert judged(monkeypatch, items, walled=False) == (None, None)
     elif change == 'other-reason':
-        assert judged(monkeypatch, items, state=reading(queue_error='unknown queue operation')) is None
-    elif change == 'other-dimension':
-        assert judged(monkeypatch, items, dimension='tools-unknown') is None
+        assert held(monkeypatch, items, state=reading(queue_error='unknown queue operation')) == 'the reading changed'
     else:
-        assert judged(monkeypatch, [], old=10) is None, 'no item: nothing for this allowance to pass'
+        assert held(monkeypatch, items, dimension='tools-unknown') == 'the reading changed'
 
 
-def test_the_wall_reading_names_the_allowance_after_the_two_it_already_had(monkeypatch):
+def test_the_wall_reading_names_the_allowance_or_what_holds_it(monkeypatch):
     seat = SimpleNamespace(name='quill')
     svc = Service.__new__(Service)
     monkeypatch.setattr(Service, '_wall_idle_hold', lambda self, target: idle.Hold('queue-unknown', 'synthetic'))
     monkeypatch.setattr(Service, '_limit_refused_proved', lambda self, target: False)
     monkeypatch.setattr(Service, '_closed_history_proved', lambda self, target: False)
-    monkeypatch.setattr(Service, '_background_notices_proved', lambda self, target: 'prior stopped 2')
+    monkeypatch.setattr(Service, '_background_notices_proved', lambda self, target: ('prior stopped 2', None))
     assert Service._wall_move_reading(svc, seat) == (None, f'{BACKGROUND_NOTICES}: prior stopped 2')
-    monkeypatch.setattr(Service, '_background_notices_proved', lambda self, target: None)
-    assert Service._wall_move_reading(svc, seat)[0] == idle.Hold('queue-unknown', 'synthetic')
+    monkeypatch.setattr(Service, '_background_notices_proved', lambda self, target: (None, 'live background work'))
+    assert Service._wall_move_reading(svc, seat) == (
+        idle.Hold('queue-unknown', 'synthetic; background notices held: live background work'), None)
+    monkeypatch.setattr(Service, '_background_notices_proved', lambda self, target: (None, None))
+    assert Service._wall_move_reading(svc, seat) == (idle.Hold('queue-unknown', 'synthetic'), None)
     monkeypatch.setattr(Service, '_closed_history_proved', lambda self, target: True)
     assert Service._wall_move_reading(svc, seat) == (None, service.CLOSED_HISTORY), 'the earlier allowances first'
 
