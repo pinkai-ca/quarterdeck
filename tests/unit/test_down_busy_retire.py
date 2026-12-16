@@ -289,7 +289,7 @@ def down_command(monkeypatch, *, seat=None, fail=None, carried=None):
     monkeypatch.setattr(seatmod, 'bring_down', bring_down)
     monkeypatch.setattr(cli.service, 'stop', stop)
     monkeypatch.setattr(recovery, 'retire_after_down', lambda ship, tmux: calls.append('retire'))
-    monkeypatch.setattr(cli, 'seat_of', lambda ship, name: SimpleNamespace(down=lambda: calls.append('seat down')))
+    monkeypatch.setattr(cli, 'seat_of', lambda ship, name: SimpleNamespace(down=lambda **asked: calls.append('seat down')))
     monkeypatch.setattr(seatmod, 'is_leftover', lambda ship, name: False)
     monkeypatch.setattr(seatmod, 'is_check_scratch', lambda ship, name: False)
     return calls

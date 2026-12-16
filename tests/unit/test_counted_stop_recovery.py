@@ -101,8 +101,9 @@ def test_a_stale_release_falls_to_the_ordinary_refusal_verbatim(tmp_path, monkey
     counted(r, monkeypatch)
     r.source.begin('Synthetic later input', 'synthetic-model', 'high')
     r.source.end('Synthetic later reply')
-    compaction.tick(r.seat)
-    assert compaction.load(r.ship.runtime, 'worker')['reserved'] is None
+    data = compaction.load(r.ship.runtime, 'worker')  # the release that later turn made (compaction.release)
+    compaction.release(data, 'a later turn took input')
+    compaction.save(r.ship.runtime, 'worker', data)
     text = refused(r)
     words = fresh_words(r)
     assert 'Codex 0.177.1' in words
@@ -206,6 +207,10 @@ def test_the_next_start_is_ordinary_recovery_and_carries_no_voided_reply(tmp_pat
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     _, reply = counted(r, monkeypatch)
+    old = r.seat.launched()
+    # The stand-in has no start attempt; in a seat the attempt's retired mark names the launch now ending.
+    monkeypatch.setattr(compaction, '_ending_launch', lambda seat: dict(pane=old.pane, pid=old.pid, at=old.at,
+                                                                        start=old.start))
     r.seat.down(caller=SYSTEMS, override='a runaway loop', cleared_by='qd down by spock')
     if route == 'up --fresh':
         choice = compaction.current_reply(r.seat, post.Store(runtime), [reply], ())
