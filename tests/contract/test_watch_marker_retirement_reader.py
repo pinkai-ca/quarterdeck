@@ -1,5 +1,6 @@
 """Real registrations, a real binding and the record reader: a sweep leaves every historical reading as it was."""
 
+import functools
 import json
 from types import SimpleNamespace
 
@@ -11,6 +12,12 @@ from quarterdeck.harness.claude_background import STOPPED_RESUME
 
 from .test_claude_own_watch import resume_notice, record, started_watch
 from .test_claude_watch_resume_binding import append, bind, current_seat, launch, register
+
+
+@pytest.fixture(autouse=True)
+def still_clock(monkeypatch):
+    """A sweep pass reads a clock that never moves, so its result never depends on how long the machine takes."""
+    monkeypatch.setattr(sweep, 'run', functools.partial(sweep.run, clock=lambda: 0.0))
 
 
 def readings(path):
