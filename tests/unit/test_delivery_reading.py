@@ -340,6 +340,79 @@ model = "synthetic"
 
 
 @pytest.mark.parametrize('human_delivery', [False], indirect=True)
+@pytest.mark.parametrize('attest', [False, True], ids=['clearance', 'clearance-and-attestation'])
+def test_report_before_first_delivery_keeps_the_handoff_current(human_delivery, monkeypatch, attest):
+    from quarterdeck import compaction, handoff_refresh, post_threads
+    from quarterdeck.harness.compactions import Compactions
+
+    w = human_delivery
+    seat, store, attempts = w.seat, w.svc.store, w.svc.attempts
+    seat.spec = replace(seat.spec, fresh_after_compactions=2)
+    w.record.begin('Finish the current work', 'synthetic', 'high')
+    data = compaction.new()
+    with post.admission(seat.ship.runtime, seat.name):
+        compaction.threshold(seat, data)
+    request = compaction.decode(data['request'])
+    thread = post_threads.whole(store, request.id, seat.name)
+    assert thread.messages == (request,) and not thread.readable
+    w.record.tool_start('bash', f'qd thread {request.id}')
+    w.record.tool_end(post_threads.render(thread), failed=False)
+    assert request.id not in store.read_ids(seat.name)
+    handoff = store.new('order', seat.name, seat.name, 'Resume here', re=request)
+    report = store.new('report', seat.name, post.SHIP,
+                       f'Handoff: {handoff.id}\nProtected work: finished', re=request)
+    assert compaction.clear_report_handoff(report) == handoff.id
+    state = seat.harness.state(w.record.path)
+    assert state.turn_open
+    if attest:
+        # The synthetic harness has no compaction counter. Use its actual open turn for the binding.
+        reading = Compactions(conversation=state.conversation, count=2, reason=None, turn=state.input_id,
+                              origin=seat.harness.first_timestamp(w.record.path), state=state)
+        with monkeypatch.context() as patch:
+            patch.setattr(compaction, 'current', lambda s: (w.record.path, reading, s.launched()))
+            intent = compaction.prepare_ready(seat, request.id, handoff.id)
+        assert store.get(intent['report']).body == compaction.ATTESTATION_BODY.format(
+            request=request.id, handoff=handoff.id)
+    assert store.closing_report(request) == report
+    assert store.is_open(handoff)
+    assert compaction.load(seat.ship.runtime, seat.name)['reserved'] == handoff.id
+    posts = [request, *store.replies(request)]
+    assert handoff in posts and report in posts
+    assert sum(m.kind == 'report' for m in posts) == 1 + attest
+    assert not attempts.for_message(request.id)
+    w.record.end('Handoff filed.')
+    state, turns = seat.harness.read(w.record.path)
+    assert not state.turn_open and not handoff_refresh.stale(state, turns, handoff.at, report.at)
+
+    w.svc.deliveries()
+    for message in posts:  # law: post-is-files
+        assert (store.dir / f'{message.id}.json').read_bytes() == message.to_json().encode()
+    if w.terminal.entered:
+        assert w.terminal.typed == w.terminal.entered == [post.typed([request])]
+        assert [a.result for a in attempts.for_message(request.id)] == ['delivered']
+        assert seat.harness.state(w.record.path).turn_open
+        w.record.end('Unexpected later turn.')
+        later, completed = seat.harness.read(w.record.path)
+        assert len(completed) == len(turns) + 1
+        assert handoff_refresh.stale(later, completed, handoff.at, report.at)
+        pytest.fail('First automatic typing after the closing report started a new turn and staled the handoff')
+    assert not w.terminal.typed
+    assert [a.result for a in attempts.for_message(request.id)] == ['replied']
+
+
+@pytest.mark.parametrize('human_delivery', [False], indirect=True)
+def test_another_seats_answer_cannot_suppress_first_delivery(human_delivery):
+    w = human_delivery
+    store = w.svc.store
+    question = store.new('question', 'operator', w.seat.name, 'Synthetic question')
+    answer = store.new('answer', 'worker', 'operator', 'An answer from someone else', re=question)
+    assert store.closing(question) == answer
+    w.svc.deliveries()
+    assert w.terminal.typed == w.terminal.entered == [post.typed([question])]
+    assert [a.result for a in w.svc.attempts.for_message(question.id)] == ['delivered']
+
+
+@pytest.mark.parametrize('human_delivery', [False], indirect=True)
 def test_walk_rechecks_deliveries_served_at_its_own_checkpoint(human_delivery, monkeypatch):
     """The original candidate pass reaches the same reader again after the nested door has closed."""
     w = human_delivery
