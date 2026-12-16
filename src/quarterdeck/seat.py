@@ -2061,6 +2061,8 @@ class Seat:
         finally:
             self._start_nonce = None
         (self.trusted / ROUTE_RESUME_HELD).unlink(missing_ok=True)
+        from . import override_stop  # a seat an override stopped: this started launch is its ordinary recovery
+        override_stop.recovered(self.ship.runtime, self.name, launched, 'resumed' if resume_id else 'fresh')
         if launch.deferred_opening is not None:
             launched = self._deliver_opening(launched)
         attempts = post.Attempts(self.ship.runtime)
@@ -2654,17 +2656,217 @@ class Seat:
                         f"{bound:g} s; its pane stays for a look, and qd up {self.name} "
                         f"tries again")
 
-    def down(self) -> str:
-        with self._lifecycle(wait=True):
+    def down(self, *, caller=None, override: str | None = None, cleared_by: str | None = None) -> str:
+        """End this seat. ``caller`` (caller_seat.Caller) is who asked through qd down: a seat's or an unproved
+        caller's down of this seat while it is live and holds a handoff from its current launch is refused, before
+        its relaunch intent is cleared (``cleared_by``) or its compaction readiness disarmed, unless a systems seat
+        gives ``override`` (override_stop). The operator's own down, and every internal one (caller None), are as
+        ever."""
+        guarded = caller is not None and caller.kind != 'terminal'
+        if override is not None:
+            from . import override_stop
+            override = override_stop.reason(override)
+            spec = self.ship.seats.get(caller.name) if guarded and caller.kind == 'seat' else None
+            if spec is None or spec.role != 'systems':
+                raise ShipError('only a systems seat of this ship may stop a seat with --override; nothing was ended')
+        with self._lifecycle(wait=True, disarm=False), ExitStack() as owned:
+            guard = None
+            if guarded:
+                guard = self._down_guard_under_claim(owned, caller, override)
+            if cleared_by is not None:
+                from . import relaunch_intent
+                relaunch_intent.clear(self.ship.runtime, self.name, cleared_by)
+            self._disarm_compaction()  # reentrant under the admission the guard owns
             from . import seat_migration
             if (lifted := seat_migration.close_unconfirmed(self.ship, self.name, self.tmux)) is not None:
                 return lifted  # a person's down on a seat its files move held: its own window alone
             cancelled = self._cancel_undecided_start() or getattr(self, '_start_cancelled', False)
-            proof = self._down()
+            self._down_guard = guard
+            try:
+                proof = self._down()
+            except BaseException as error:
+                if guard is not None and guard.get('act') is not None:
+                    from . import override_stop
+                    override_stop.ended(self.ship.runtime, self.name, guard['act'],
+                                        'failed', (str(error).splitlines() or [type(error).__name__])[0][:200])
+                raise
+            finally:
+                self._down_guard = None
+            if guard is not None and guard.get('act') is not None:
+                self._override_outcome(guard['act'], proof)
             (self.trusted / LOCAL_ENDPOINT_HELD).unlink(missing_ok=True)
             from . import start_attempt
             return (f'{self.name}{start_attempt.CANCELLED}\n{proof}' if cancelled
                     else proof)
+
+    def _down_guard_under_claim(self, owned, caller, override) -> dict | None:
+        """Under the lifecycle claim and this seat's own post admission, before anything changes: read whether the
+        live seat holds a handoff from its current launch. With one (or with a reading that cannot tell) and no
+        override, refuse with the fresh start's own reason; with an override, record the act and void what was found
+        before anything else. Returns the binding the last check in _end_down compares, or None for a seat not live."""
+        from . import override_stop, ship_locks
+        launched = self.launched()
+        pane = self.pane()
+        if launched is None or pane is None or pane.dead or (pane.id, pane.pid) != (launched.pane, launched.pid):
+            if override is not None:
+                raise ShipError(f'{self.name} is not live; --override stops a live seat alone, and qd down '
+                                f'{self.name} retires what is left. Nothing was ended.')
+            return None  # a stopped seat: its recovery is ordinary, as ever
+        try:
+            owned.enter_context(post.own_admission(self.ship.runtime, self.name))
+        except ship_locks.Busy:
+            raise TransitionBusy(BUSY_WORDS.format(seat=self.name)) from None
+        identity = dict(pane=launched.pane, pid=launched.pid, at=launched.at, start=launched.start)
+        try:
+            found, uncertain = self.current_handoffs(launched), None
+        except (OSError, ValueError, TypeError, KeyError, ShipError) as error:
+            found, uncertain = set(), (str(error).splitlines() or ['unreadable'])[0]
+        if not found and uncertain is None:
+            if override is not None:
+                raise ShipError(f'{self.name} holds no handoff from its current launch; qd down {self.name} '
+                                'stops it without --override. Nothing was ended.')
+            return dict(launch=identity, found=set(), act=None)
+        if override is None:
+            raise ShipError(self._down_refusal(uncertain))
+        if uncertain is not None:
+            found |= self._open_own_orders()  # void every open order to itself as well, since none can be told apart
+        act = override_stop.begin(self.ship.runtime, self.name, caller=caller.name, why=override,
+                                  launch=identity, handoffs=found)
+        override_stop.tell_captain(self.ship, self.name, act)
+        from . import delivery_hold
+        try:  # its hold kept deliveries for a successor that will not count: ordinary delivery resumes
+            hold = delivery_hold.load(self.ship.runtime, self.name)
+            if hold is not None and hold['state'] == 'holding' and hold['handoff'] in found:
+                delivery_hold.end(self.ship.runtime, self.name, 'cancelled', handoff=hold['handoff'])
+        except ShipError:
+            pass  # an unreadable hold authorizes no fresh start; its own status names it
+        return dict(launch=identity, found=found, act=act['id'])
+
+    def current_handoffs(self, launched) -> set[str]:
+        """Every handoff the current launch has given, counted or not: its compaction reservation, the handoffs of
+        its compaction journal and of its delivery hold that this launch posted, and its own orders answering this
+        launch's compaction or refresh request, closed or released included. A bare request with no reply or
+        reservation is none. Anything that cannot be read raises."""
+        from . import compaction, delivery_hold, handoff_refresh
+        runtime, name = self.ship.runtime, self.name
+        since = datetime.fromisoformat(launched.at)
+        store = post.Store(runtime)
+
+        def own(message):
+            return (message.kind, message.sender, message.to) == ('order', name, name) and message.at >= since
+
+        found = set()
+        data = compaction.load(runtime, name)
+        if data is not None:
+            for handoff_id in [data['reserved'], *data['used']]:
+                if handoff_id is not None and own(store.get(handoff_id)):
+                    found.add(store.get(handoff_id).id)
+        # Every request to this launch, not only the newest: an older request's handoff still guards the launch when
+        # a bare newer request follows it.
+        asked = compaction._compaction_requests(store, name, data) | {
+            message.id for message in store.for_seat(name)
+            if (message.kind, message.to, message.subject) == ('order', name, handoff_refresh.SUBJECT)
+            and message.sender != name}
+        found.update(message.id for message in store.for_seat(name)
+                     if own(message) and message.re in asked and message.at > store.get(message.re).at)
+        hold = delivery_hold.load(runtime, name)
+        if hold is not None and hold['launch'] == dict(pane=launched.pane, pid=launched.pid, at=launched.at):
+            for handoff_id in {hold['handoff'], (hold.get('publication') or {}).get('handoff')} - {None}:
+                if own(store.get(handoff_id)):
+                    found.add(store.get(handoff_id).id)
+        return found
+
+    def _open_own_orders(self) -> set[str]:
+        try:
+            store = post.Store(self.ship.runtime)
+            return {message.id for message in store.open_for(self.name)
+                    if (message.kind, message.sender, message.to) == ('order', self.name, self.name)}
+        except (OSError, ValueError, ShipError):
+            return set()  # the record's launch window voids them all the same (override_stop.counts)
+
+    def _down_refusal(self, uncertain: str | None) -> str:
+        """The refusal of a crew seat's down: what qd fresh would do now, in its own words."""
+        opening = f'{self.name}: not stopped; it stays running and this request changed nothing.'
+        tail = (f' A systems seat that must stop it whatever its handoff gives qd down {self.name} --override REASON.')
+        if uncertain is not None:
+            return (f'{opening} Whether it holds a handoff from its current launch cannot be read ({uncertain}), '
+                    f'and a down would end that handoff without the fresh start\'s checks.{tail}')
+        verdict = self._fresh_verdict()
+        said = (f'qd fresh {self.name} replaces it on that proof.' if verdict is None
+                else f'qd fresh {self.name} refuses now: {verdict}')
+        return (f'{opening} It holds a handoff from its current launch, and a down would end it without the fresh '
+                f'start\'s checks; {said}{tail}')
+
+    def _fresh_verdict(self) -> str | None:
+        """What qd fresh of this live seat would refuse with now, in its own words and in its own order, or None when
+        it would go ahead. Its resting hold; its selection (explicit_handoff, with the ordinary notice's holds and the
+        unsettled refusal); with a counted candidate, its one desk and the counted act's own first check
+        (handoff_refresh.first_check), then its recovery hold and its write bound; without one, its recovery hold and
+        the ordinary proof of what waits in its program. Read only: nothing is claimed, saved or changed."""
+        from types import SimpleNamespace
+        from . import end_proof, handoff_refresh, write_bound
+        from .recovery import require_clear
+        try:
+            resting_failover.require_clear(self)
+            store = post.Store(self.ship.runtime)
+            candidate, why = handoff_refresh.explicit_handoff(self, store)
+            if candidate is None:
+                if why == handoff_refresh.COUNTED_UNSETTLED:
+                    return end_proof.words(self, 'fresh', why, look=False)
+                require_clear(self)
+                end_proof.require(self, 'fresh')
+                return None
+            order, handoff, _ = candidate
+            if len([spec for spec in self.ship.seats.values() if spec.role == 'desk']) > 1:
+                return f'{self.name}: the counted fresh start has more than one desk for its notices'
+            acting = SimpleNamespace(request=None, handoff=handoff.id, counted_record=None, direct=True)
+            _, refused = handoff_refresh.first_check(SimpleNamespace(runtime=self.ship.runtime), self, self.name,
+                                                     order.id, store, acting=acting)
+            if refused is not None:
+                return refused
+            require_clear(self)
+            write_bound.require_clear(self)
+            return None
+        except ShipError as error:  # end_proof.Held and every other hold: its own words
+            return str(error)
+
+    def _final_down_binding(self, launched) -> None:
+        """Defence in depth at the last step of a guarded down, before its window is closed. The binding that decides is
+        the guard's, under the claim and the owned post admission, before any intent is cleared or anything disarmed;
+        that admission keeps every writer of a handoff, its reservation and its hold out until the stop. Here the
+        launch must still be the guard's, and a handoff it did not see (none can appear) refuses, or under an
+        override is voided too, before anything ends."""
+        guard = getattr(self, '_down_guard', None)
+        if guard is None or guard.get('checked'):
+            return
+        guard['checked'] = True
+        identity = dict(pane=launched.pane, pid=launched.pid, at=launched.at, start=launched.start) if launched else None
+        if identity != guard['launch']:
+            raise ShipError(f'{self.name}: launch identity changed during its down; nothing was ended')
+        try:
+            found = self.current_handoffs(launched)
+        except (OSError, ValueError, TypeError, KeyError, ShipError):
+            found = None
+        if guard['act'] is not None:
+            from . import override_stop
+            if found is None:
+                found = self._open_own_orders()
+            if added := found - guard['found']:
+                override_stop.extend(self.ship.runtime, self.name, guard['act'], added)
+            return
+        if found is None or found - guard['found']:
+            raise ShipError(f'{self.name}: not stopped; a handoff from its current launch appeared, or could not be '
+                            f'read, while it was being stopped. Nothing was ended; qd down {self.name} reads it again.')
+
+    def _override_outcome(self, act_id, proof) -> None:
+        from . import override_stop
+        launched = self.launched()
+        if 'process still ending' in proof:
+            override_stop.ended(self.ship.runtime, self.name, act_id, 'still ending')
+        elif launched is None and not self.is_up:
+            override_stop.ended(self.ship.runtime, self.name, act_id, 'stopped')
+        else:
+            override_stop.ended(self.ship.runtime, self.name, act_id, 'unknown', proof.splitlines()[0][:200])
 
     def _cancel_undecided_start(self) -> bool:
         """qd down's first step: a start not yet decided gets 'cancel'. When cancel wins, that program can never start:
@@ -2793,6 +2995,7 @@ class Seat:
                 self._require_counted_handoff(proving)
             explicit_fresh = proving['verb'] == 'fresh'
             proving['ended'] = True  # proved once, for this act's one old program; a later down is not its to prove
+        self._final_down_binding(launched)  # a guarded qd down's last check, before its window is closed
         self._retire_window(launched)
         if self.launched() != launched:
             raise ShipError(f"{self.name}: launch identity changed during retirement; launch retained")

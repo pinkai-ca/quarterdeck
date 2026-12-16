@@ -499,11 +499,12 @@ def current_refresh_request(store, name, launched):
 
 
 def threshold_reserves(seat, request, handoff, data):
-    from . import compaction
+    from . import compaction, override_stop
 
     return (data is not None and not data.get('disabled') and seat.spec.fresh_after_compactions
             and compaction._request(seat.name, data) == request and data['reserved'] == handoff.id
-            and data['handoff_digest'] == compaction.digest(handoff.to_json()) and handoff.id not in data['used'])
+            and data['handoff_digest'] == compaction.digest(handoff.to_json()) and handoff.id not in data['used']
+            and override_stop.counts(seat.ship.runtime, seat.name, handoff))
 
 
 def explicit_handoff(seat, store=None, *, expected=None, own=None, uses=None):
@@ -777,6 +778,9 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         except ShipError:
             return None, f'handoff {handoff_id} does not exist'
     handoff_id = handoff.id  # a short id, as qd post prints it first, is compared and recorded by its full id
+    from . import override_stop
+    if not override_stop.counts(service.runtime, seat.name, handoff):
+        return None, f'{handoff_id} was voided when a systems seat stopped {seat.name} over it; a new handoff counts'
     if ((handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', seat.name, seat.name, order.id)
             or order.at > handoff.at or report is not None and handoff.at > report.at or not store.is_open(handoff)
             or explicit is not None and handoff_id != explicit):
@@ -1198,6 +1202,19 @@ def _disarm_unless_held(seat) -> str | None:
     return None
 
 
+def first_check(service, seat, name, order_id, store, *, acting=None, evidence=None):
+    """(handoff, None), or (None, the act's refusal in its own words): the counted act's first check, before its use
+    is saved, so no use of its own is excluded. A crew seat's refused down quotes it (Seat._fresh_verdict)."""
+    try:
+        options = {'acting': acting} if acting is not None else {}
+        handoff, why = check(service, seat, order_id, store, evidence=[] if evidence is None else evidence, **options)
+    except Exception as error:
+        handoff, why = None, f'a check could not be made ({error})'
+    if why is not None:
+        return None, f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+    return handoff, None
+
+
 def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None, acting=None, explicit_start=None) -> str:
     """The act under its claim (_claimed_act), its shared limit named by its path: 'direct' for the explicit counted
     fresh start (Seat._fresh_with_counted_handoff), 'queued' for the service's refresh request."""
@@ -1276,15 +1293,12 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     from . import compaction, relaunch_intent
     from .seat import TransitionBusy, process_alive
     evidence = []
+    options = {'acting': acting} if acting is not None else {}  # the recheck below takes the same act
     _begin('first_check')
-    try:
-        options = {'acting': acting} if acting is not None else {}
-        handoff, why = check(service, seat, order_id, store, evidence=evidence, **options)
-    except Exception as error:
-        handoff, why = None, f'a check could not be made ({error})'
+    handoff, refused = first_check(service, seat, name, order_id, store, acting=acting, evidence=evidence)
     _end('first_check')
-    if why is not None:
-        return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+    if refused is not None:
+        return refused
     _begin('notice')  # the use record and the notice before the stop
     try:
         launch = compaction.key_for(seat.launched())

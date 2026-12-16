@@ -334,6 +334,9 @@ def build_parser() -> argparse.ArgumentParser:
     pools.add_argument("--pool-once", metavar="CHOICE", help="use a declared pool for this launch only, keeping the saved choice")
     p = verb("down", cmd_down, "end one seat, retire an abandoned temporary seat or check scratch, or bring down the ship")
     p.add_argument("seat", nargs="?")
+    p.add_argument("--override", metavar="REASON",
+                   help="a systems seat's stop of one live seat whatever its current handoff, which then never counts; "
+                        "recorded before the stop, named in the status and to the captain")
     p = verb("restart", cmd_restart, "relaunch a seat with resume: the conversation continues")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p.add_argument('--cancel', nargs='?', const='*', metavar='REQUEST', help='cancel this request id, or all pending relaunches of the seat')
@@ -756,6 +759,10 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
     ship = load_ship(args)
     from . import scratch_teardown
     root = scratch_teardown.bound_root(ship)  # a throwaway's down proves its renewals carried; an ordinary one is as was
+    override = getattr(args, 'override', None)
+    if override is not None and (not args.seat or '@' in args.seat or args.seat not in getattr(ship, 'seats', {})
+                                 or seatmod.is_leftover(ship, args.seat) or seatmod.is_check_scratch(ship, args.seat)):
+        raise ShipError('--override stops one live declared seat of this ship, named; nothing was ended')
     if args.seat:
         if seatmod.is_leftover(ship, args.seat):
             proof = seatmod.down_leftover(ship, Tmux.for_ship(ship), args.seat)  # a temporary seat its run left behind
@@ -763,8 +770,11 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
             # It retires only a check with no home, hold or session left; the same check below proves that holds.
             proof = seatmod.down_check_scratch(ship, Tmux.for_ship(ship), args.seat)
         else:
-            relaunch_intent.clear(ship.runtime, args.seat, f'qd down by {caller_of(ship)}')  # the person's word stands
-            proof = seat_of(ship, args.seat).down()
+            from . import caller_seat
+            caller = caller_seat.read(ship, [seat_of(ship, name) for name in getattr(ship, 'seats', ())])
+            # The person's word stands: the intent is cleared under the seat's claim, once its guard has passed.
+            proof = seat_of(ship, args.seat).down(caller=caller, override=override,
+                                                  cleared_by=f'qd down by {caller_of(ship)}')
         if root is None:
             return proof
         return [proof, *_carried(args, ship, root, [args.seat])]

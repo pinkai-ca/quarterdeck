@@ -491,15 +491,20 @@ def valid_binding(seat, data, reading, saved):
 
 
 def open_self_handoff(store, name, handoff):
-    return (handoff.kind, handoff.sender, handoff.to) == ('order', name, name) and store.is_open(handoff)
+    """An open order of the seat to itself that may still count: none an override voided (override_stop)."""
+    from . import override_stop
+    return ((handoff.kind, handoff.sender, handoff.to) == ('order', name, name) and store.is_open(handoff)
+            and override_stop.counts(store.dir.parent.parent, name, handoff))
 
 
 def open_handoff(runtime, data):
     if not data.get('reserved'):
         return False
+    from . import override_stop
     store = post.Store(runtime)
     handoff = store.get(data['reserved'])
-    return digest(handoff.to_json()) == data.get('handoff_digest') and store.is_open(handoff)
+    return (digest(handoff.to_json()) == data.get('handoff_digest') and store.is_open(handoff)
+            and override_stop.counts(runtime, handoff.sender, handoff))
 
 
 def attest_manual(seat, handoff_ref):
@@ -995,6 +1000,18 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
         if open_replies := [m for m in roots if m.id in excluded]:
             raise held(f'{unknown}, so whether its compaction reply {open_replies[-1].short} is current is unknown')
         return ReplyChoice(excluded=excluded)
+    from . import override_stop
+    try:
+        voided = override_stop.stopped(runtime, name, ending)
+    except ShipError as error:
+        raise held(str(error)) from None
+    if voided:
+        # A systems seat stopped the launch now ending over its handoff: no reply of it counts or is required, and
+        # none is typed. A start of that reply not yet settled is a hold of its own, and stands.
+        if ours and (hold['state'] in ('taken', 'failed') or hold.get('started') and hold['state'] == 'cancelled'):
+            raise held('a start of its voided compaction reply is not yet settled')
+        return ReplyChoice(required=True, excluded=excluded,
+                           note='its handoff was voided when a systems seat stopped it; its open messages are indexed')
     named = hold.get('publication', hold)['handoff'] if ours else None
     counted = (data or {}).get('source_launch')
     whole = isinstance(counted, dict) and all(counted.get(key) not in (None, '') for key in LAUNCH_KEYS)
