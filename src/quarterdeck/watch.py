@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -855,7 +856,7 @@ class Facts:
     relaunches: list[str] = field(default_factory=list)  # a relaunch a stopped service left unfinished (relaunch_intent)
     write_bounds: list[str] = field(default_factory=list)  # a jailed seat stopped at its write bound (write_bound)
     jail_sweeps: list[str] = field(default_factory=list)  # a stray sandbox the sweep ended, within the day (jail_end)
-    record_bounds: list[str] = field(default_factory=list)  # a seat's record near or past its read bound (record_file)
+    record_bounds: list[str] = field(default_factory=list)  # records and launch journals approaching a read bound
     retirement: str | None = None
     accounting: str | None = None
     operational_notices: list[str] = field(default_factory=list)
@@ -1709,6 +1710,21 @@ def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False, curr
     return Facts(**values)
 
 
+def _launch_journal_bounds(ship: Ship) -> list[str]:
+    """One active warning per declared seat, rebuilt on each collection even for seats that are down."""
+    from .launch_teardown import JOURNAL_BOUND
+
+    warnings = []
+    for name in sorted(ship.seats):
+        try:
+            info = trusted_files.path(ship.runtime, name, trusted_files.LAUNCHES).lstat()
+        except OSError:
+            continue  # no measured size for this seat
+        if stat.S_ISREG(info.st_mode) and 5 * info.st_size > 3 * JOURNAL_BOUND:
+            warnings.append(f'{name} launch journal {info.st_size} B (over 60% of 1 MiB)')
+    return warnings
+
+
 def _record_bounds(ship, seats):
     from . import human_wake
     from .harness import record_file
@@ -1842,7 +1858,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         write_bounds=write_bound.status(ship),
         local_engines=local_engines.status(ship),
         jail_sweeps=jail_end.status(ship),
-        record_bounds=_record_bounds(ship, readable),
+        record_bounds=_record_bounds(ship, readable) + _launch_journal_bounds(ship),
         screening=pr_screen.status(ship.runtime),
         brief_git=brief_change.status(ship.runtime),
         model_mismatches=model_mismatch.unrouted(ship, readable, pending_model=request_queue.pending_model),
