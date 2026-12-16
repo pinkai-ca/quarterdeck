@@ -195,4 +195,3 @@ def test_on_the_ordinary_path_its_start_is_applied_without_the_reread(person, re
     order, handoff = answer(person)
     applied(person, order, handoff)
     assert not rereads
-
