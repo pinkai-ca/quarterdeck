@@ -1,4 +1,4 @@
-"""Synthetic Google group policy examples; no real membership or provider calls."""
+"""Generated Google usage for measured and synthetic memberships. No provider calls."""
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -110,12 +110,15 @@ def test_separate_periods_retain_independent_fractions(at):
 
 
 def test_the_real_tables_hold_only_the_measured_rows_and_leave_the_rest_unknown():
-    """The rows the live proof of 2026-11-13 measured, and nothing inferred from a name."""
+    """Only the three original measurements and the two proved Carbon High relations."""
     flash, argon, sonnet = "Gemini 3.8 Flash (Low)", "Gemini 4 Argon (Low)", "Claude Sonnet 5.5 (Low)"
     groups = ("Gemini Models", "Gemini 4 Argon", "Claude and GPT models")
-    assert models.MEMBERSHIP == {(group, model): group == home for model, home in
-                                 ((flash, "Gemini Models"), (argon, "Gemini 4 Argon"), (sonnet, "Claude and GPT models"))
-                                 for group in groups}
+    original = {flash: "Gemini Models", argon: "Gemini 4 Argon", sonnet: "Claude and GPT models"}
+    assert models.MEMBERSHIP == {(group, model): group == home for model, home in original.items()
+                                 for group in groups} | {
+        ("Gemini Models", "Gemini 4 Carbon (High)"): True,
+        ("Claude and GPT models", "Gemini 4 Carbon (High)"): False,
+    }
     assert models.ALL_MODEL_GROUPS == frozenset()
     reader = AntigravityHarness()
     assert reader.usage_scope("Gemini Models", "gemini-3.8-flash-low") is True, "the launch id is the recorded name"
@@ -250,6 +253,43 @@ def test_source_model_and_destination_model_are_resolved_separately(tmp_path, fa
     screen = Screen("", None, shows={"model": FLASH_MODEL})
     assert model_scope(seat, POOL, running=True, screen=screen)(ARGON) is True
     assert model_scope(seat, POOL)(ARGON) is False
+
+
+@pytest.mark.parametrize("spent", ["weekly", "5h", None])
+def test_carbon_high_uses_each_reported_gemini_window_for_record_and_destination(book, at, tmp_path, spent):
+    seat = seat_for_model(tmp_path, "Gemini 4 Carbon (High)", "gemini-4-carbon-high")
+    remaining = {"weekly": 0.75, "5h": 0.5}
+    if spent:
+        remaining[spent] = 0
+    groups = [
+        {"name": "Gemini Models", "buckets": [bucket(at, period, left) for period, left in remaining.items()]},
+        {"name": "Claude and GPT models", "buckets": [bucket(at, period, 0) for period in remaining]},
+    ]
+    book.record_usage(POOL, parse_usage(document(at, groups), at))
+    assert {row.window: row.used for row in book.usage.rows(POOL) if row.group == "Gemini Models"} == {
+        f"Gemini Models / {period}": 1 - left for period, left in remaining.items()}
+    for carbon in (model_scope(seat, POOL, running=True, screen=Screen("", None)), model_scope(seat, POOL)):
+        assert carbon.event(refusal(at, group="Gemini Models")) is True
+        assert carbon.event(refusal(at, group="Claude and GPT models")) is False
+        assert book.usage_known(POOL, scope=carbon)
+        walls = book.walls(pool=POOL, scope=carbon)
+        if spent:
+            reason, = walls
+            assert f"Gemini Models / {spent}" in reason
+        else:
+            assert not walls
+    assert cached_open(seat.ship, book, POOL, seat) is (spent is None)
+    assert len(book.walls(pool=POOL, scope=scope("claude-sonnet-5-5-low"))) == 2
+
+
+def test_unmeasured_argon_relation_proves_neither_a_carbon_wall_nor_room(book, at):
+    groups = [{"name": "Gemini Models", "buckets": [bucket(at, "weekly", 1)]},
+              {"name": "Gemini 4 Argon", "buckets": [bucket(at, "weekly", 0)]}]
+    book.record_usage(POOL, parse_usage(document(at, groups), at))
+    carbon = scope("gemini-4-carbon-high")
+    assert carbon.event(refusal(at, group="Gemini 4 Argon")) is None
+    assert not book.walled(POOL, scope=carbon)
+    assert not book.usage_known(POOL, scope=carbon)
 
 
 def test_no_like_seat_uses_actual_screen_model_when_record_has_none(tmp_path, facts):

@@ -43,15 +43,18 @@ A banner seen on the screen before the record shows it is persisted under the la
 
 Usage comes from the program's own command, `agy -p /usage --output-format json`, which on 1.5.2 answers without opening a conversation. The service runs it every five minutes for each declared Google subscription pool. Every returned group's bucket is retained independently and may constrain only proved member models. The historical Gemini 4 Argon weekly storage key stays `7d`; detailed status and ledger label its group, and show the other returned groups and periods separately. An unsuccessful whole read reports unavailable usage without inventing an Argon-only reading. The program is found on the PATH as every launch finds it.
 
-`harness/antigravity_models.py` records three native identities and their measured quota memberships and exclusions:
+`harness/antigravity_models.py` records the measured quota memberships and exclusions for these exact models.
 
 | Launch model ID | Recorded model name | Member of | Excluded from |
 | --- | --- | --- | --- |
 | `gemini-3.8-flash-low` | Gemini 3.8 Flash (Low) | Gemini Models | Gemini 4 Argon, Claude and GPT models |
 | `gemini-4-argon-low` | Gemini 4 Argon (Low) | Gemini 4 Argon | Gemini Models, Claude and GPT models |
 | `claude-sonnet-5-5-low` | Claude Sonnet 5.5 (Low) | Claude and GPT models | Gemini Models, Gemini 4 Argon |
+| `gemini-4-carbon-high` | Gemini 4 Carbon (High) | Gemini Models | Claude and GPT models |
 
 The First Officer's proof on agy 1.5.5 ran from 19:33 to 19:35 UTC on 13 November 2026. Each model was selected by ID for one opening turn on a throwaway ship, and the native record named the display model above. A native `/usage` reading before and after each turn showed the Gemini Models 5-hour and weekly buckets increase for Flash, the Gemini 4 Argon weekly bucket increase for Argon, and the Claude and GPT models 5-hour and weekly buckets increase for Sonnet. The other groups in the table held steady for each turn.
+
+In a separate measurement, one Gemini 4 Carbon (High) prompt used two turns. The Gemini Models 5-hour and weekly windows reflected the usage. The adapter uses the reported fractions directly. The observed turn count supplies no fixed conversion from prompts to turns. Only the exact launch ID and recorded name identify this quota scope. The footer family alone leaves it unknown.
 
 The all-model group table is empty. Other model, tier and group relations remain unknown. A group's label, a similar name, a successful turn or a matching reset alone establishes no membership. Unknown scope proves no group wall and no automatic destination room.
 
@@ -59,7 +62,7 @@ The book keeps one complete reading per window, replacing fraction, reset and re
 
 `qd check antigravity --model <id>` selects the throwaway seat's model without editing pools or another seat. Requested-model confirmation uses the owned record first and the screen as a startup fallback, then requires a confirming owned-record model at completion. An absent screen model supplies no contrary evidence; an explicit screen model must agree with the requested identity. Only exact equality or an adapter-proved native identity can confirm it. 1.5.5's footer shows the family and the tier apart (`Gemini 3.8 Flash · low`) where the record names `Gemini 3.8 Flash (Low)`: a shown family is consistent when it is the requested model's measured family and a shown tier, if any, is its tier. It never confirms the tier: with no record model the check fails. Another family or another tier contradicts. The proof names requested, launched and record-observed models. This source change supplies no new installed proof or proven mark.
 
-On 1.5.24, Antigravity records `gemini-4-carbon-high` as `Gemini 4 Carbon (High)` and can show `Gemini 4 Carbon` alone in the footer. Watch and model-mismatch notices treat that footer as compatible with the declaration when the record supplies no model. The footer leaves effort unknown. A record that reports only the family remains a mismatch, as does an explicitly different footer tier. These observations are scoped to the measured release and are used only for operational comparison.
+On 1.5.24, Antigravity records `gemini-4-carbon-high` as `Gemini 4 Carbon (High)` and can show `Gemini 4 Carbon` alone in the footer. Watch and model-mismatch notices treat that footer as compatible with the declaration when the record supplies no model. The footer leaves effort unknown. A record that reports only the family remains a mismatch, as does an explicitly different footer tier. These footer observations are scoped to the measured release and are used only for operational comparison.
 
 
 ## Version evidence

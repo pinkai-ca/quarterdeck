@@ -261,9 +261,11 @@ def test_catalogue_lookup_preserves_legacy_pairs_unknown_names_and_quota_scope()
     assert compare(harness, MODEL_ID, 'Gemini-4-Carbon', version=TIERLESS_VERSION, source='screen').status == 'mismatch'
     assert compare(harness, 'gemini-4-argon-low', FAMILY, version=TIERLESS_VERSION, source='screen').status == 'mismatch'
     assert harness.model_matches(MODEL_ID, HIGH) is None
-    for group in ('Gemini Models', 'Gemini 4 Argon', 'Claude and GPT models'):
-        assert harness.usage_scope(group, MODEL_ID) is None
-        assert harness.usage_scope(group, HIGH) is None
+    for group, measured in (('Gemini Models', True), ('Gemini 4 Argon', None), ('Claude and GPT models', False)):
+        assert harness.usage_scope(group, MODEL_ID) is measured
+        assert harness.usage_scope(group, HIGH) is measured
+        for unmeasured in (FAMILY, MEDIUM, 'gemini-4-carbon-medium'):
+            assert harness.usage_scope(group, unmeasured) is None
 
 
 def take_down(world, how):

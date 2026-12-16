@@ -3,7 +3,7 @@
 Populate only from explicit program/sign-in statements, with reviewed provenance.
 Every relation not listed stays unknown: another model, another effort's spelling or another group.
 
-Provenance of every row below: a live proof on agy 1.5.5 with the ship's Google sign-in, on
+Provenance of the Flash, Argon and Sonnet rows: a live proof on agy 1.5.5 with the ship's Google sign-in, on
 2026-11-13 between 19:33 and 19:35 UTC, run under the First Officer. Three turns, each one opening
 turn of `qd check antigravity --model <id>` on a throwaway ship, each read by the program's own
 /usage command before and after:
@@ -15,9 +15,13 @@ turn of `qd check antigravity --model <id>` on a throwaway ship, each read by th
   0 -> 0.00927; "Gemini Models" and the Argon week did not move.
 Each launch named the model by its id and the program recorded the turn under its display name,
 which is the identity equality below.
+
+The First Officer measured Carbon High against both Gemini Models windows (5-hour and weekly).
+One prompt used two turns in that measurement. Usage comes from the reported windows.
 """
 
 FLASH, ARGON, SONNET = "Gemini 3.8 Flash (Low)", "Gemini 4 Argon (Low)", "Claude Sonnet 5.5 (Low)"
+CARBON_HIGH = "Gemini 4 Carbon (High)"
 GEMINI, ARGON_WEEK, CLAUDE_GPT = "Gemini Models", "Gemini 4 Argon", "Claude and GPT models"
 
 # An explicit relation (including an explicit exclusion), never a family classifier.
@@ -25,6 +29,7 @@ MEMBERSHIP: dict[tuple[str, str], bool] = {
     (GEMINI, FLASH): True, (ARGON_WEEK, FLASH): False, (CLAUDE_GPT, FLASH): False,
     (ARGON_WEEK, ARGON): True, (GEMINI, ARGON): False, (CLAUDE_GPT, ARGON): False,
     (CLAUDE_GPT, SONNET): True, (GEMINI, SONNET): False, (ARGON_WEEK, SONNET): False,
+    (GEMINI, CARBON_HIGH): True, (CLAUDE_GPT, CARBON_HIGH): False,
 }
 ALL_MODEL_GROUPS: frozenset[str] = frozenset()
 # Each spelling -> canonical native identifier, only when the program explicitly equates them:
@@ -34,6 +39,8 @@ MODEL_IDENTITIES: dict[str, str] = {
     "gemini-4-argon-low": ARGON, ARGON: ARGON,
     "claude-sonnet-5-5-low": SONNET, SONNET: SONNET,
 }
+# Keep Carbon's operational identity release-specific in operational_models.
+QUOTA_ALIASES = {"gemini-4-carbon-high": CARBON_HIGH}
 
 
 def applies(group: str | None, model: str | None) -> bool | None:
@@ -41,6 +48,7 @@ def applies(group: str | None, model: str | None) -> bool | None:
         return True
     if group is None or not model:
         return None
+    model = QUOTA_ALIASES.get(model, model)
     return MEMBERSHIP.get((group, MODEL_IDENTITIES.get(model, model)))
 
 
