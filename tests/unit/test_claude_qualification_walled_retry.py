@@ -290,10 +290,11 @@ SHAPES = {
 
 @pytest.mark.parametrize('change', sorted(SHAPES))
 def test_anything_short_of_the_exact_files_and_receipts_is_refused(world, change):
+    message = approve(world)  # a review of the folder as it was; the shape refuses before any review is read
     SHAPES[change](world)
     transport = RetryTransport(world)
     with pytest.raises(qualification.RetryRefused) as refused:
-        take(world, transport=transport)
+        take(world, message, transport)
     assert str(refused.value) in (qualification.FIRST_NOT_RETRIABLE, 'the first attempt cannot be read whole')
     assert not refused.value.spent and transport.opened == 0 and not claimed(world)
     assert world.officer == [], 'no shape, no caller asked'
