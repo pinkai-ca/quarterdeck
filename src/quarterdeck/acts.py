@@ -309,8 +309,37 @@ def protection_on(question: str) -> str | None:
     return found.group(0)
 
 
+# A dialog's own key hints, as OpenCode and pi draw theirs below a question ("↑↓ select  enter submit  esc dismiss"):
+# beside a box, any such row means a dialog is drawn, and the whole screen is read.
+DIALOG_HINT = re.compile(
+    r"↑↓|\b(?:esc|enter|tab|space)\s+(?:to\s+)?(?:submit|dismiss|select|confirm|cancel|close|reject|allow|deny|approve|"
+    r"accept|choose)\b", re.I)
+
+
+def typing_frame(screen, program: str | None) -> list[str] | None:
+    """The rows a typed line is read under where the program's own input frame is measured
+    (composer_frames.typing_frame) and the screen is idle: the box read and empty, not working, nothing queued, no
+    interruption or unknown layout, and no dialog drawn anywhere (no dialog's top frame, no dialog's key hint). None
+    otherwise: the whole screen, or the dialog's frame, is read as before."""
+    from .harness.composer_frames import typing_frame as frame_of
+    if (screen.box != "" or screen.working is not False or screen.queued or screen.interruption is not None
+            or screen.unknown or screen.starting or screen.fresh):
+        return None
+    rows = screen.text.rstrip("\n").split("\n")
+    frame = frame_of(program, rows)
+    if not frame:
+        return None
+    if any(TOP_FRAME.match(row) or DIALOG_HINT.search(normalised(row)) or HINT.search(normalised(row))
+           for row in rows):
+        return None
+    return [rows[y] for y in frame]
+
+
 def _read(screen, choice: str | None, program: str | None) -> tuple[list[str], str]:
-    """The dialog's rows the guard reads, and where they start (region)."""
+    """The dialog's rows the guard reads, and where they start (region). A typed line on an idle screen with a
+    measured input frame is read under that frame alone (typing_frame)."""
+    if choice is None and (frame := typing_frame(screen, program)) is not None:
+        return frame, "the program's own input frame"
     rows = screen.text.rstrip("\n").split("\n")
     at = next((y for y, row in enumerate(rows) if choice and choice in row), None) if choice else None
     if at is None:

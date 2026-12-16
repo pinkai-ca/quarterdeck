@@ -152,6 +152,32 @@ def _bar(line: str) -> str | None:
     return found.group(1) if found else None
 
 
+# The session layout's footer right under the composer's rule, measured on 1.19.5: the working folder, the context
+# figure and the command hint ("   /srv/ship/work      14.2K (14%)  ctrl+p commands"). The fresh layout's footer
+# ("tab agents  ctrl+p commands", a tip below it) and the working one ("esc interrupt") are not this form.
+SESSION_FOOTER = re.compile(r"^\s+~?/\S*\s{2,}\d+(?:\.\d+)?[KM]? \(\d{1,3}%\)\s{2}ctrl\+p commands\s*$")
+
+
+def typing_rows(lines: list[str]) -> list[int] | None:
+    """The rows of the composer's own frame that the systems seat's typing guard reads, on the session layout as
+    1.19.5 draws it: the box (the bar block straight above the status row) and its status row ('Build auto · <model>
+    <pool>'). The frame is that box, its status row, the bottom rule and one session footer, with only blank rows
+    below; the rule and the footer are the program's own fixed drawing, matched whole, and are not read. None where
+    any part of it is not drawn as measured: the guard then reads the whole screen, as before."""
+    footer = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip()), None)
+    if footer is None or footer < 3 or not SESSION_FOOTER.match(lines[footer]):
+        return None
+    rule, status = footer - 1, footer - 2
+    if not RULE.match(lines[rule]) or not STATUS.match(lines[status]):
+        return None
+    top = status
+    while top > 0 and _bar(lines[top - 1]) is not None and not QUEUED_TAG.match(lines[top - 1]):
+        top -= 1
+    if status - top < 2:  # a box is at least its pad rows
+        return None
+    return list(range(top, status + 1))
+
+
 def _wrapped_folder_pad(lines: list[str], rule_at: int) -> bool:
     """Prove the native two-line folder in the session sidebar, beside the final pad and status."""
     rule = lines[rule_at].rstrip(" ")

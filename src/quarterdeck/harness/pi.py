@@ -392,6 +392,23 @@ CLIPPED_OFF_FOOTER = re.compile(
     r"[0-9]+\.[0-9]+%/[0-9]+k \(auto\) {2,}(?P<model>grok-4\.20-0309-non-reasoning) • thinking of"
 )
 RULE_80 = "─" * 80
+
+
+def typing_rows(lines: list[str]) -> list[int] | None:
+    """The rows of the editor's own frame that the systems seat's typing guard reads, as 0.74.2 and 0.79.0 draw it: its
+    two rules and the rows between them. The frame is those, the working directory and the model footer (FOOTER) on
+    the screen's last row; the directory and the footer are the program's own drawing and are not read. None where any
+    part of it is not drawn as measured: the guard then reads the whole screen, as before."""
+    footer = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip()), None)
+    if footer is None or footer < 3 or not FOOTER.match(lines[footer]):
+        return None
+    bottom = footer - 2  # the working directory sits between the bottom rule and the footer
+    if not RULE.match(lines[bottom]) or not lines[footer - 1].strip() or RULE.match(lines[footer - 1]):
+        return None
+    top = next((i for i in range(bottom - 1, -1, -1) if RULE.match(lines[i])), None)
+    if top is None or bottom - top < 2:
+        return None
+    return list(range(top, bottom + 1))
 WORKING = re.compile(r"^\s*[⠁-⣿] Working\.\.\.", re.M)
 QUEUED_HINT = "Alt+Up to edit all queued messages"
 STEERING = re.compile(r"^\s*Steering: (.*?)\s*$", re.M)
