@@ -8,15 +8,24 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import pty
 import re
+import select
 import shutil
+import signal
 import socket
 import stat
+import struct
+import subprocess
+import sys
+import termios
+import time
 import uuid
 
 import pytest
@@ -172,12 +181,24 @@ def test_a_launch_outside_its_working_folder_refuses(scratch, monkeypatch, tmp_p
 
 @pytest.mark.parametrize("argv", [
     ["--session-id", "not-a-uuid"], [], ["--remote-control", "desk", "--session-id", str(uuid.uuid4())],
-    ["--session-id", str(uuid.uuid4()), "an opening"], ["--session-id", str(uuid.uuid4()), "--model", "other"],
+    ["--session-id", str(uuid.uuid4()), "an opening", "another"], ["--session-id", str(uuid.uuid4()), ""],
+    ["--session-id", str(uuid.uuid4()), "--model", "other"],
     ["--session-id", str(uuid.uuid4()), "--resume", str(uuid.uuid4())], ["--print", "x"],
-], ids=["bad-session", "no-session", "remote-control", "opening", "model", "both", "unserved"])
+], ids=["bad-session", "no-session", "remote-control", "two-openings", "empty-opening", "model", "both", "unserved"])
 def test_only_the_adapters_own_launch_arguments_are_served(scratch, argv):
     with pytest.raises(standin.Refused):
         serve(scratch, argv)
+
+
+def test_one_positional_opening_is_served_as_the_adapter_appends_it():
+    session = str(uuid.uuid4())
+    text = "qd > synthetic opening\nits second line"
+    options, parsed, opening = standin.parse(["--setting-sources", "user", "--resume", session, text])
+    assert (options["--resume"], parsed, opening) == (session, session, text)
+    assert standin.parse(["--session-id", session])[2] is None
+    for argv in (["--resume", session, text, text], [text, "--resume", session, "another"]):
+        with pytest.raises(standin.Refused, match="arguments not its form"):
+            standin.parse(argv)
 
 
 @pytest.mark.parametrize(("pool", "argv"), [("spent", "--resume"), ("destination", "--session-id")])
@@ -317,6 +338,149 @@ def test_the_destination_resumes_the_same_record_and_completes_its_turn(scratch)
     assert {row.get("sessionId") for row in rows} == {session}
     state, turns = claude.ClaudeHarness().reader(path)
     assert state.turn_open is False and len(turns) >= 1 and turns[-1].successful is True
+
+
+# -- an opening on the command line, as the adapter appends it: the leg's one input, with no key pressed -------------
+
+class Running:
+    """The stand-in itself, run from the scratch under a pseudo-terminal of 80 x 24, its screen drained as it draws."""
+
+    def __init__(self, world, argv):
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        self.process = subprocess.Popen([sys.executable, "-I", str(world.program), *argv], stdin=slave, stdout=slave,
+                                        stderr=slave, cwd=world.workspace, env=world.environ, close_fds=True,
+                                        start_new_session=True)
+        os.close(slave)
+        self.screen = b""
+
+    def drain(self, seconds):
+        ready, _, _ = select.select([self.master], [], [], seconds)
+        if ready:
+            try:
+                self.screen += os.read(self.master, 65536)
+            except OSError:
+                pass
+
+    def until(self, check, seconds=20):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if check():
+                return True
+            if self.process.poll() is not None:
+                return check()
+            self.drain(0.1)
+        return check()
+
+    def type(self, data):
+        os.write(self.master, data)
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.send_signal(signal.SIGTERM)
+        try:
+            status = self.process.wait(10)
+        finally:
+            os.close(self.master)
+        return status
+
+
+def rows_of(path):
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def prompts(rows):
+    return [row for row in rows if row.get("type") == "user" and isinstance(row["message"]["content"], str)]
+
+
+LAUNCH = ["--setting-sources", "user", "--name", "desk", "--model", "claude-haiku-5-5", "--effort", "low"]
+OPENING = "qd > synthetic opening: one message waits\nits second line\n\tand an indented third"
+
+
+def spent_with_opening(world, session):
+    """The spent leg launched with an opening: its tool exchange and refusal written with no key pressed."""
+    path = Path(standin.record_path(str(world.home), session))
+    run = Running(world, [*LAUNCH, "--session-id", session, OPENING])
+    try:
+        assert run.until(lambda: (rows := rows_of(path)) and rows[-1].get("apiError") == "usage_limit_reached"), \
+            run.screen.decode(errors="replace")[-400:]
+        assert run.process.poll() is None, "it stays up after its opening, as after a typed input"
+        assert "Bash(true)" in run.screen.decode(errors="replace")
+    finally:
+        assert run.stop() == 0
+    return path
+
+
+def test_a_fresh_launchs_opening_is_its_typed_input_and_leaves_the_measured_refusal_open(scratch):
+    session = str(uuid.uuid4())
+    path = spent_with_opening(scratch, session)
+    rows = rows_of(path)
+    [prompt] = prompts(rows)
+    assert prompt["message"]["content"] == OPENING, "the opening's text, multiline, exactly once"
+    typed = prompts(rows_of(Path(source_record(scratch, str(uuid.uuid4())).path)))[0]
+    assert prompt.keys() == typed.keys() and prompt["promptSource"] == typed["promptSource"]
+    assert [row["type"] for row in rows[4:]] == ["user", "assistant", "user", "assistant"]
+    last = rows[-1]
+    assert claude_limits.rejected_limit_info(last)["rateLimitType"] == "five_hour"
+    assert claude.terminal_api_error_shape(last, last["message"])
+    assert last["parentUuid"] == rows[-2]["uuid"] and rows[-2]["message"]["content"][0]["type"] == "tool_result"
+    state, turns = claude.ClaudeHarness().reader(path)
+    assert state.turn_open is True and turns == [] and state.pending_tools == ()
+
+
+def test_a_resumes_opening_is_the_resumed_input_and_completes_on_the_same_record(scratch):
+    session = str(uuid.uuid4())
+    path = spent_with_opening(scratch, session)
+    before = path.read_bytes()
+    scratch.sign_in("destination")
+    resumed = "qd > synthetic index of open messages\nline two"
+    run = Running(scratch, [*LAUNCH, "--resume", session, resumed])
+    try:
+        assert run.until(lambda: rows_of(path)[-1].get("subtype") == "turn_duration"), \
+            run.screen.decode(errors="replace")[-400:]
+        assert run.process.poll() is None, "it stays up after its opening, as after a typed input"
+    finally:
+        assert run.stop() == 0
+    after = path.read_bytes()
+    assert after.startswith(before) and len(after) > len(before), "the earlier record is left byte for byte"
+    rows = rows_of(path)
+    assert [row["message"]["content"] for row in prompts(rows)] == [OPENING, resumed], "each opening once, in order"
+    assert len({row["uuid"] for row in rows if "uuid" in row}) == sum(1 for row in rows if "uuid" in row)
+    assert {row.get("sessionId") for row in rows} == {session}
+    state, turns = claude.ClaudeHarness().reader(path)
+    assert state.turn_open is False and len(turns) >= 1 and turns[-1].successful is True
+
+
+def test_after_an_opening_a_typed_input_is_a_second_input_and_refuses_writing_nothing(scratch):
+    session = str(uuid.uuid4())
+    path = spent_with_opening(scratch, session)
+    scratch.sign_in("destination")
+    run = Running(scratch, [*LAUNCH, "--resume", session, "qd > synthetic index"])
+    try:
+        assert run.until(lambda: rows_of(path)[-1].get("subtype") == "turn_duration")
+        written = path.read_bytes()
+        run.type(b"Synthetic typed input\r")
+        assert run.until(lambda: run.process.poll() is not None)
+        assert run.process.returncode == 2 and b"a second input is not served" in run.screen
+        assert path.read_bytes() == written
+    finally:
+        run.stop()
+
+
+def test_without_an_opening_it_waits_for_the_typed_input_as_before(scratch):
+    session = str(uuid.uuid4())
+    path = Path(standin.record_path(str(scratch.home), session))
+    run = Running(scratch, [*LAUNCH, "--session-id", session])
+    try:
+        assert run.until(lambda: b"bypass permissions" in run.screen)
+        run.until(lambda: False, seconds=1)
+        assert rows_of(path) == [] and run.process.poll() is None, "nothing is written before a key"
+        run.type(b"Synthetic typed input\r")
+        assert run.until(lambda: (rows := rows_of(path)) and rows[-1].get("apiError") == "usage_limit_reached")
+    finally:
+        assert run.stop() == 0
+    [prompt] = prompts(rows_of(path))
+    assert prompt["message"]["content"] == "Synthetic typed input"
 
 
 def test_a_record_it_did_not_write_is_never_resumed(scratch):

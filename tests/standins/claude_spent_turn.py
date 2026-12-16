@@ -6,11 +6,13 @@ It is never Claude and never reaches a provider. It opens no socket, starts no p
 runs only inside the throwaway that spent_turn_route builds: everything it checks is named in gate() and leg(), and
 anything else refuses with one fixed word on stderr and writes nothing.
 
-On the SPENT pool (the seat home's sign-in link names the state file's 'spent' folder), the first typed input
-records a completed tool exchange and then the program's own synthetic usage-limit refusal, in Claude Code 2.1.331's
-measured row shapes, and leaves the turn open. On the DESTINATION pool (--resume, the link names 'destination'), it
-resumes that same record and answers the next input as an ordinary completed turn. Rows are appended, one JSON line
-each, and never rewritten.
+On the SPENT pool (the seat home's sign-in link names the state file's 'spent' folder), the first input records a
+completed tool exchange and then the program's own synthetic usage-limit refusal, in Claude Code 2.1.331's measured
+row shapes, and leaves the turn open. On the DESTINATION pool (--resume, the link names 'destination'), it resumes
+that same record and answers the next input as an ordinary completed turn. A leg's one input is typed, or is the one
+positional opening its launch carries, as the adapter appends it: that opening is submitted at once, through the same
+prompt row and turn as a typed input, and the leg then waits as it does after a typed one. Rows are appended, one
+JSON line each, and never rewritten.
 
 TEMPLATES are the measured rows of tests/fixtures/claude/2.1.331/notice-forms-and-resume.jsonl (rows 9, 35, 36, 103
 and 104), already synthetic there, with every session or message id left blank; every identity, time and text in
@@ -432,9 +434,9 @@ def parse(argv):
         elif opening is None:
             opening = word
         else:
-            refuse("arguments not its form")
-    if opening is not None:
-        refuse("an opening is not served")
+            refuse("arguments not its form")  # one opening at most, as the adapter appends it
+    if opening is not None and not opening:
+        refuse("arguments not its form")  # the adapter appends no empty opening
     if ("--session-id" in options) == ("--resume" in options):
         refuse("neither a new nor a resumed conversation")
     session = options.get("--session-id") or options["--resume"]
@@ -446,7 +448,7 @@ def parse(argv):
     model = options.get("--model")
     if model is not None and model not in MODELS:
         refuse("model not served")
-    return options, session
+    return options, session, opening
 
 
 # -- the record -------------------------------------------------------------------------------------------------
@@ -751,7 +753,7 @@ def serve(environ, argv, program):
         sys.stdout.write(f"{VERSION} (Claude Code)\n")
         return 0
     home = full_gate(environ, state, program)
-    options, session = parse(argv)
+    options, session, opening = parse(argv)
     which = leg(home, state)
     fresh = "--session-id" in options
     if which == "spent" and not fresh:
@@ -768,11 +770,36 @@ def serve(environ, argv, program):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
     signal.signal(signal.SIGWINCH, lambda *_: screen.draw())
+    answered = False
+
+    def submit(text):
+        """The leg's one input, typed or given as the launch's opening: the same prompt row and the same turn."""
+        nonlocal answered
+        if answered:
+            refuse("a second input is not served")
+        answered = True
+        started = clock()
+        screen.say(*("❯ " + line for line in text.split("\n")))
+        if fresh and not record.rows:
+            opening_rows(record, options.get("--name", "stand-in"))
+        row, prompt = prompt_row(record, text)
+        record.append(row)
+        if which == "spent":
+            tool_rows(record, prompt)
+            resets = int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp())
+            record.append(refusal_row(record, state["window"], resets))
+            screen.say("⏺ Bash(true)", "  ⎿  (No output)", "  ⎿  " + LIMIT_TEXT)
+        else:
+            reply_rows(record, prompt, started)
+            screen.say("⏺ Stand-in reply.")
+
     try:
         tty.setraw(0)
         os.write(1, b"\x1b[?2004h")  # bracketed paste, as Claude Code enables it
         screen.draw()
-        answered = False
+        if opening is not None:
+            submit(opening)  # submitted at once, as Claude Code submits its command-line prompt: no key is awaited
+            screen.draw()
         while True:
             ready, _, _ = select.select([0], [], [], 1.0)
             if not ready:
@@ -784,23 +811,7 @@ def serve(environ, argv, program):
                 if text.startswith("/"):
                     screen.say("❯ " + text.split("\n")[0], "  ⎿  Not served by the stand-in.")
                     continue
-                if answered:
-                    refuse("a second input is not served")
-                answered = True
-                started = clock()
-                screen.say(*("❯ " + line for line in text.split("\n")))
-                if fresh and not record.rows:
-                    opening_rows(record, options.get("--name", "stand-in"))
-                row, prompt = prompt_row(record, text)
-                record.append(row)
-                if which == "spent":
-                    tool_rows(record, prompt)
-                    resets = int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp())
-                    record.append(refusal_row(record, state["window"], resets))
-                    screen.say("⏺ Bash(true)", "  ⎿  (No output)", "  ⎿  " + LIMIT_TEXT)
-                else:
-                    reply_rows(record, prompt, started)
-                    screen.say("⏺ Stand-in reply.")
+                submit(text)
             screen.draw()
     finally:
         os.write(1, b"\x1b[?2004l")
