@@ -879,6 +879,31 @@ def _remote_input_restated(row, session: str, counted: set[str]) -> bool:
                     if _data_flow_event(item, ('RemoteControlInput',))))
 
 
+def _marked_reads(row, flagged) -> set[str]:
+    """The marked Read events of a row _marked_bookkeeping read: its plain row's one item, where that item is one."""
+    return {old['event_id'] for old, new in zip(row['records'], flagged['records'])
+            if new is not old and new['tool_name'] == 'Read'}
+
+
+def _marked_read_restated(row, session: str, read: set[str], counted: set[str]) -> bool:
+    """For the quiet time alone, measured on 2.1.331: a compaction snapshot of the record's own session that restates
+    marked Read events the quiet reader has already read, each alone in a plain row of the same record, earlier (READ).
+    Every marked item must be such a Read; without the marks the snapshot must be measured bookkeeping or restate only
+    Remote Control inputs already counted (_remote_input_restated). A marked Read not read earlier, any other mark,
+    and any other envelope stay unknown. The shared recognizers and the receipt reader never see the unmarked row."""
+    if (not isinstance(row, dict) or row.keys() != {'type', 'v', 'sessionId', 'records', 'snapshot'}
+            or row['type'] != 'data-flow-records' or row['snapshot'] is not True
+            or type(row['v']) is not int or row['v'] != 1 or row['sessionId'] != session
+            or not isinstance(row['records'], list)):
+        return False
+    stripped = [_without_no_message(item) for item in row['records']]
+    marked = [new for new, old in zip(stripped, row['records']) if new is not old]
+    if not marked or not all(_data_flow_event(item, ('Read',)) and item['event_id'] in read for item in marked):
+        return False
+    unmarked = dict(row, records=stripped)
+    return data_flow_metadata(unmarked) or _remote_input_restated(unmarked, session, counted)
+
+
 HISTORY_SUPPRESSION = 'history-suppression'
 
 
@@ -1502,7 +1527,8 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
     The person's input from Remote Control, in its measured 2.1.331 form, counts at the time of the queued
     row written right after it, or of the typed root the receipt reader joins it to; a compaction snapshot that
     restates only inputs counted so, or a plain row repeating one, is no new input. A data-flow row whose only
-    unmeasured items are the two measured bookkeeping items marked no_message (_without_no_message) is bookkeeping.
+    unmeasured items are the two measured bookkeeping items marked no_message (_without_no_message) is bookkeeping,
+    and so is a compaction snapshot restating only marked Read events already read so (_marked_read_restated).
     Any other form of such a row, or one whose queued row is not (yet) written right after it, leaves the time
     unknown, in the words it had before.
     """
@@ -1527,6 +1553,7 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
     undated_remote = False
     phone = flow_row = None  # (line, event id) of a Remote Control input waiting for its queued row, and its row
     counted = set()  # the Remote Control inputs counted at their time in this record
+    read_marks = set()  # the marked Read events read alone in a plain row of this record, as bookkeeping
 
     def person(row, text):
         if text is not None and text.strip() in excluded:
@@ -1568,7 +1595,10 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
                     flagged = _marked_bookkeeping(row, session)
                     if flagged is not None and (data_flow_metadata(flagged)
                                                 or _remote_input_restated(flagged, session, counted)):
+                        read_marks.update(_marked_reads(row, flagged))
                         continue  # measured bookkeeping, marked no_message: no input
+                    if _marked_read_restated(row, session, read_marks, counted):
+                        continue  # a snapshot restating marked Reads already read: no new input
                 if mixed_remote_input(row):
                     raise ValueError(MIXED_REMOTE_INPUT)
                 raise UnknownDataFlow.of(row)
@@ -2169,6 +2199,83 @@ def _refresh_context(value, *, before_handoff):
     return False
 
 
+# The linked attachment envelope measured on 2.1.331 around the two handoff-turn attachments below: the eight keys of
+# every linked row and its seven others, exactly.
+_REFRESH_ATTACHMENT_ENVELOPE = frozenset({
+    'type', 'timestamp', 'version', 'isSidechain', 'sessionId', 'uuid', 'parentUuid', 'attachment',
+    'cwd', 'dataFlowOn', 'entrypoint', 'gitBranch', 'session_id', 'slug', 'userType'})
+
+
+def _refresh_attachment_envelope(row, session) -> bool:
+    return (row.keys() == _REFRESH_ATTACHMENT_ENVELOPE and row['isSidechain'] is False
+            and row['session_id'] == session and type(row['dataFlowOn']) is bool
+            and all(isinstance(row[key], str) for key in ('cwd', 'entrypoint', 'gitBranch', 'slug', 'userType')))
+
+
+_THINKING_DROP_KEYS = frozenset({'type', 'blockHashes', 'clientChange', 'firstReportForThreadInProcess', 'model',
+                                 'newlyDropped', 'querySource', 'requestId', 'thinkingBlocksSent', 'thinkingTurnsSent'})
+_THINKING_CHANGE_KEYS = frozenset({'baseline', 'callNumber', 'firstChangedMessageIndex', 'kinds'})
+_THINKING_DROPPED_KEYS = frozenset({'blockCount', 'first', 'last', 'reason', 'reasonCounts', 'turnCount'})
+_THINKING_BLOCK_KEYS = frozenset({'blockIndex', 'messageIndex'})
+
+
+def _count(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _refresh_thinking_drop(value) -> bool:
+    """The program's note of the thinking blocks it dropped from a request (attachment thinking_drop), measured on
+    2.1.331 in a handoff turn: hashes, counts, indexes and fixed names only, no text of the conversation. Exactly its
+    measured keys and types, one reason counted under its own name; any other form refuses."""
+    if not isinstance(value, dict) or value.keys() != _THINKING_DROP_KEYS or value['type'] != 'thinking_drop':
+        return False
+    hashes, change, dropped = value['blockHashes'], value['clientChange'], value['newlyDropped']
+    if not (isinstance(hashes, list) and hashes and all(isinstance(item, str) and item for item in hashes)
+            and isinstance(change, dict) and change.keys() == _THINKING_CHANGE_KEYS
+            and isinstance(change['baseline'], str) and isinstance(change['kinds'], str)
+            and _count(change['callNumber']) and _count(change['firstChangedMessageIndex'])
+            and isinstance(dropped, dict) and dropped.keys() == _THINKING_DROPPED_KEYS):
+        return False
+    reason, counts = dropped['reason'], dropped['reasonCounts']
+    return (type(value['firstReportForThreadInProcess']) is bool
+            and all(isinstance(value[key], str) and value[key] for key in ('model', 'querySource', 'requestId'))
+            and _count(value['thinkingBlocksSent']) and _count(value['thinkingTurnsSent'])
+            and _count(dropped['blockCount']) and _count(dropped['turnCount'])
+            and all(isinstance(block, dict) and block.keys() == _THINKING_BLOCK_KEYS
+                    and all(map(_count, block.values())) for block in (dropped['first'], dropped['last']))
+            and isinstance(reason, str) and bool(reason)
+            and isinstance(counts, dict) and counts.keys() == {reason} and _count(counts[reason]))
+
+
+_HOOK_MESSAGE_KEYS = frozenset({'type', 'content', 'hookEvent', 'hookName', 'toolUseID'})
+_COMPLETED_CALL_HOOK = 'PostToolUse'
+
+
+def _refresh_completed_call_hook(value, call_names, result) -> bool:
+    """A completed tool call's hook message (attachment hook_system_message), measured on 2.1.331 in a handoff turn:
+    its event the completed-call event, its name that event and the called tool's own name, and its toolUseID the one
+    call whose one result is RESULT, the row directly before it (its call's id and tool in CALL_NAMES, this turn's
+    calls). Its text is never read, only that it is text. Any other event, name, link or field refuses."""
+    if (not isinstance(value, dict) or value.keys() != _HOOK_MESSAGE_KEYS or value['type'] != 'hook_system_message'
+            or not isinstance(value['content'], str) or result is None):
+        return False
+    call = value['toolUseID']
+    return (isinstance(call, str) and result == (call,) and call in call_names
+            and value['hookEvent'] == _COMPLETED_CALL_HOOK
+            and value['hookName'] == f'{_COMPLETED_CALL_HOOK}:{call_names[call]}')
+
+
+def _refresh_notes_update(row, session) -> bool:
+    """The seat's own notes update in its handoff turn, measured on 2.1.331: an undated plain data-flow row of the
+    record's session holding its sent response beside the program's memory write of 42 (_data_flow_sent_pair's
+    memory form), exactly. Its Read form, any other memory id and any other envelope refuse."""
+    items = row.get('records')
+    return (row.keys() == {'type', 'v', 'sessionId', 'records'} and row['type'] == 'data-flow-records'
+            and type(row['v']) is int and row['v'] == 1 and row['sessionId'] == session
+            and isinstance(items, list) and _data_flow_sent_pair(items, session)
+            and any(_data_flow_memory_write(item, id_pattern=_SHORT_MEMORY_WRITE_ID) for item in items))
+
+
 _REFRESH_DEFERRED_LISTS = frozenset({'nameOnlyAnnouncements', 'strippedReferences', 'toolInputCopies'})
 
 
@@ -2291,6 +2398,8 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
     prompt, parent = root.get('promptId', root['uuid']), root['uuid']
     latest = _refresh_root_at(root, session)
     seen, calls, pending = {parent: latest}, set(), {}
+    call_names = {}  # this turn's tool calls, by id, with their tool's name
+    result = None  # the last tool result row: (its line, its calls, its uuid)
     results, deltas, remote_events = set(), [], set()
     reply = None
     deferred_floor = None
@@ -2342,6 +2451,9 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
             continue
         if _refresh_metadata(row, session, parent, prompt, latest, closed_at is not None):
             continue
+        if (kind == 'data-flow-records' and closed_at is None and reply is None and latest < handoff_at
+                and _refresh_notes_update(row, session)):
+            continue  # the seat's notes update before its handoff: bookkeeping, no input
         at = _refresh_root_at(row, session)
         deferred = _refresh_deferred_tools(row)
         uuid = row.get('uuid')
@@ -2366,6 +2478,7 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
             for identity in ids:
                 del pending[identity]
                 results.add(identity)
+            result = (number, tuple(ids), uuid)
         else:
             if closed_at is not None:
                 return None, 'later turn or unclassified row after the handoff turn'
@@ -2393,6 +2506,7 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
                         if not native_task_id(identity) or identity in calls or not isinstance(name, str) or not name:
                             return None, 'duplicate or unproved tool call in the handoff turn'
                         calls.add(identity)
+                        call_names[identity] = name
                         pending[identity] = _RefreshCall(uuid, response)
                 elif (stop == 'end_turn' and not tools and not pending
                       and (reply is None or has_response and reply == (response,))):
@@ -2407,6 +2521,12 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
             elif kind == 'attachment' and (absorbed_attachment or _refresh_context(
                     row.get('attachment'), before_handoff=at < handoff_at)):
                 pass  # root context or a recorded consumption attachment independently proved by the queue reader
+            elif (kind == 'attachment' and at < handoff_at and reply is None
+                  and _refresh_attachment_envelope(row, session)
+                  and (_refresh_thinking_drop(row['attachment']) or _refresh_completed_call_hook(
+                      row['attachment'], call_names,
+                      result[1] if result is not None and result[0] == number - 1 and result[2] == parent else None))):
+                pass  # the program's note of dropped thinking, or a completed call's hook right after its one result
             else:
                 return None, 'unclassified physical row in the handoff turn'
         seen[uuid] = at
