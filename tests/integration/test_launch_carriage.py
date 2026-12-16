@@ -366,8 +366,10 @@ def test_a_jailed_seat_reads_its_own_file_and_no_other_seats_with_no_mount_added
     long_mounts = jail_words(captain)
     assert long_mounts == short_mounts, "the jail is the same: no mount is added for the file"
     path = carried_file(first_input(captain, 0))
+    # other.rc is the completion signal the poll waits on: written last, under another name in the same folder and
+    # renamed into place, so it appears only with cat's exit status in it and after seen.txt and other.txt are whole.
     command = (f"$ sha256sum {path} > {workspace}/seen.txt; cat {other}/synthetic.txt > {workspace}/other.txt 2>&1; "
-               f"echo $? > {workspace}/other.rc")
+               f"echo $? > {workspace}/other.rc.part && mv {workspace}/other.rc.part {workspace}/other.rc")
     wait_for(lambda: captain.harness.screen(tmux.capture(captain.pane().id)).box is not None)
     tmux.paste(captain.pane().id, command)
     tmux.keys(captain.pane().id, "Enter")
@@ -377,8 +379,12 @@ def test_a_jailed_seat_reads_its_own_file_and_no_other_seats_with_no_mount_added
     assert "another seat's carriage" not in (workspace / "other.txt").read_text()
 
 
-PROGRAM = ("import sys, json, time, pathlib; "
-           "pathlib.Path(sys.argv[1]).write_text(json.dumps([len(a.encode()) for a in sys.argv[2:]] + [sys.argv[-1]])); "
+# The output is written whole and closed under another name in the same folder, then renamed into place: the poll
+# sees either no argv.json or the whole of it, never a file that exists before its bytes do.
+PROGRAM = ("import sys, json, time, os, pathlib; "
+           "out = pathlib.Path(sys.argv[1]); part = out.with_name(f'{out.name}.{os.getpid()}.part'); "
+           "part.write_text(json.dumps([len(a.encode()) for a in sys.argv[2:]] + [sys.argv[-1]])); "
+           "os.replace(part, out); "
            "time.sleep(60)")
 
 
