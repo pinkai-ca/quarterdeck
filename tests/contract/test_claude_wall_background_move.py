@@ -27,6 +27,8 @@ from tests.contract import test_claude_2331_background as base_forms
 from tests.contract import test_claude_monitor_callback as callback_forms
 from tests.contract import test_claude_own_watch as forms
 from tests.contract import test_claude_remaining_task_notices as cause_forms
+from tests.contract import test_claude_2331_compact_bash_restoration as restoration
+from tests.contract import test_claude_enqueue_hold_expiry as hold_forms
 from tests.contract.test_claude_331_bash_resume import before_restart, resume_rows
 from tests.contract.test_claude_spent_turn_move import TYPED_BOX, stopped_history, walled  # noqa: F401 (the fixture)
 from tests.contract.test_claude_watch_resume_binding import append, launch
@@ -334,3 +336,80 @@ def test_without_the_slug_the_reader_settles_the_notice_and_the_seat_moves_as_ev
     move = seated(walled, path, launch_fields)
     current(monkeypatch)
     assert service.Service._wall_move_reading(move.svc, move.seat) == (None, None)
+
+
+# -- what a native link cannot carry: other evidence about its task, an unplaced row, an uncounted repeat ---------
+
+def test_a_task_invalidated_by_other_evidence_keeps_its_discharged_notice_from_passing(walled, tmp_path, monkeypatch):
+    status = base_forms.row('attachment', 9, attachment=dict(type='task_status', taskId=base_forms.SHELL,
+                                                            status='completed', taskType='local_bash'))
+    path, launch_fields = slug_absorbed(tmp_path, later=[status])
+    task = claude._Reader(path).background.tasks[base_forms.SHELL_CALL]
+    assert {'held-task-notification', 'unmeasured-or-conflicting-task-status'} <= set(task.evidence_errors)
+    assert claude.ClaudeHarness().background_notice_turn(path) is None
+    move = seated(walled, path, launch_fields)
+    current(monkeypatch)
+    hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
+    assert allowance is None and hold is not None
+
+
+def test_a_repeated_opener_uuid_leaves_the_notice_unplaced_and_unproved(walled, tmp_path, monkeypatch):
+    repeat = base_forms.row('system', 9, subtype='synthetic', uuid='synthetic-attachment')
+    path, launch_fields = slug_absorbed(tmp_path, later=[repeat])
+    assert claude.ClaudeHarness().background_notice_turn(path) is None
+    move = seated(walled, path, launch_fields)
+    current(monkeypatch)
+    hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
+    assert allowance is None and hold is not None
+
+
+def test_a_measured_exact_dequeue_and_carrier_proves_its_link_but_its_tasks_other_evidence_holds(tmp_path):
+    """The measured restoration whose status the reader cannot take: the task is invalid by its own evidence, so its
+    later notice, dequeued at the exact head with its one recorded carrier, is held as an unproved owner. The slot's
+    native link and exact task link stand, and the task's other evidence keeps it held: in the measured forms a
+    registered, exactly linked dequeued notice is held only so, which is why no such current positive can pass."""
+    record = restoration.saved(tmp_path, restoration.variant('nonempty-delta'), restoration.LAUNCHES)
+    proof = claude.ClaudeHarness().background_notice_turn(record)
+    assert proof is not None, claude.ClaudeHarness().background_notice_blocker(record)
+    assert any(item.proved for item in proof.items if item.kind == 'held')
+    assert any(task.phase == 'unknown' and not task.held_only for task in proof.tasks)
+
+
+def carrier_twice(tmp_path):
+    """A recorded notice carrier with no enqueue of its own, filed by its text, and the same carrier again later: one
+    ordinary hold (the first row), two raises."""
+    start, rows = hold_forms.dequeued()
+    carrier = rows[2]
+    again = dict(carrier, uuid='synthetic-second-carrier', parentUuid='synthetic-callback-end',
+                 timestamp=base_forms.row('user', 8.02)['timestamp'])
+    reply = hold_forms.reply(9, 'synthetic-second-reply', again['uuid'])
+    written = start + rows[2:] + [again, reply, base_forms.native_end(10, 'synthetic-second-end', reply['uuid'])]
+    path = callback_forms.seat_record(tmp_path, written)
+    callback_forms.launch(path, -1, 100)
+    return path, dict(at=callback_forms.stamp(100), pid=52345), written.index(again)
+
+
+@pytest.mark.parametrize('boundary', ['before-the-repeat', 'past-both'])
+def test_each_raise_of_one_hold_is_placed_on_its_own(walled, tmp_path, monkeypatch, boundary):
+    path, launch_fields, repeat = carrier_twice(tmp_path)
+    move = seated(walled, path, launch_fields)
+    prefix(monkeypatch, repeat if boundary == 'before-the-repeat' else ALL)  # line `repeat` is the row before it
+    monkeypatch.setattr(process_tree, 'sole_watch', lambda seat, launched: True)
+    hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
+    if boundary == 'before-the-repeat':
+        assert allowance is None and hold.reason.endswith(HELD + 'a current held item without its own native link')
+    else:
+        assert hold is None and allowance.startswith(f'{service.BACKGROUND_NOTICES}: prior held')
+
+
+def test_the_raising_enqueue_is_its_own_item_whatever_became_of_the_held_slot(tmp_path):
+    start, rows = hold_forms.dequeued()
+    second = base_forms.queue(5.005, 'enqueue', content=base_forms.notice_text('bash', task='synthetic-task-b',
+                                                                              call='synthetic-call-b'))
+    written = start + rows[:1] + [second] + rows[1:]
+    path = callback_forms.seat_record(tmp_path, written)
+    callback_forms.launch(path, -1, 100)
+    proof = claude.ClaudeHarness().background_notice_turn(path)
+    assert proof is not None, claude.ClaudeHarness().background_notice_blocker(path)
+    line = written.index(second) + 1
+    assert any(item.lines and line in item.lines and not item.proved for item in proof.items if item.kind == 'held')

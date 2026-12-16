@@ -36,8 +36,9 @@ PREVIOUS = AT + timedelta(seconds=-600)
 SECRET = 'synthetic private words that must never reach a notice'
 
 
-def task(call_line=12, ack_line=13, *, watch=False, phase='unknown', of_previous=False):
-    return claude.BackgroundTask(call_line, ack_line, watch, phase, AT + timedelta(seconds=-30), of_previous)
+def task(call_line=12, ack_line=13, *, watch=False, phase='unknown', of_previous=False, held_only=True):
+    return claude.BackgroundTask(call_line, ack_line, watch, phase, AT + timedelta(seconds=-30), of_previous,
+                                 held_only=held_only)
 
 
 def turn(started=-20, ended=-10):
@@ -173,6 +174,13 @@ def test_an_earlier_task_needs_its_own_launchs_teardown(monkeypatch):
         options = {key: value for key, value in change.items() if key != 'of_previous'}
         assert held(monkeypatch, items, [made], **options) == \
             "an earlier background task without its own launch's teardown"
+
+
+def test_a_current_task_invalidated_by_other_evidence_holds_and_a_prior_one_keeps_its_own_proof(monkeypatch):
+    items = [Item('stopped', (3,))]
+    assert held(monkeypatch, items, [task(12, 13, held_only=False)]) == 'a task invalidated by other evidence'
+    assert passes(monkeypatch, items, [task(2, 3, of_previous=True, held_only=False)]) == \
+        'prior background task 1, prior stopped 1', 'the ended launch\'s teardown ends it, whatever else it held'
 
 
 def test_no_task_needs_no_process_reading(monkeypatch):
