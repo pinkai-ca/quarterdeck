@@ -2036,8 +2036,8 @@ class Task:
     timeout_ack: BashAcknowledgement | None = None
     carrier: object = None  # the provisional carrier turn's slot its call was made in, if any
     compacted_bash: tuple[str, str] | None = None  # measured command and description for an ordinary background task
-    call_index: int | None = None  # the task ledger's ordinal of the row of its call, and of its acknowledgement:
-    ack_index: int | None = None  # where this record registered it (the wall move's placement alone, never identity)
+    call_index: int | None = field(default=None, compare=False)  # the task ledger's ordinal of the row of its call,
+    ack_index: int | None = field(default=None, compare=False)  # and of its acknowledgement: its place, never identity
 
 
 def ship_watch_commands(record: Path | None) -> frozenset[str]:
