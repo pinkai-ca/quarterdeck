@@ -50,6 +50,33 @@ def world(tmp_path):
     return staged_world(tmp_path / 'origin')
 
 
+def room_ledger(runtime, used, *, at=None, resets=None):
+    """A synthetic origin ledger: one complete reading of each named pool at AT (now by default), resetting at RESETS
+    (three days after AT by default). A pool's value is its ungrouped weekly window's used fraction, or the reading's
+    every window as (name, fraction, model group or None). No provider is read."""
+    from quarterdeck.harness.limits import Usage, Window
+    from quarterdeck.ledger import Ledger
+
+    at = at or datetime.now(timezone.utc)
+    with Ledger(runtime / 'ledger.sqlite') as book:
+        for pool, value in used.items():
+            windows = (('7d', value, None),) if isinstance(value, (int, float)) else value
+            book.record_usage(pool, Usage(tuple(Window(name, fraction, resets or at + timedelta(days=3), group=group)
+                                                for name, fraction, group in windows), at))
+
+
+@contextmanager
+def chosen_for(pool, record):
+    """The one recorded choice an attempt hands its private seat, as qualify publishes it, for a test that enters the
+    private seat directly."""
+    choice = qualification.Choice(pool, ((pool, qualification.ROOM),))
+    record.unlink(missing_ok=True)
+    record.write_bytes(choice.encoded())
+    record.chmod(0o400)
+    with qualification.chosen(choice, record):
+        yield choice
+
+
 def staged_world(folder):
     runtime = folder / 'runtime'
     programs = runtime / 'programs'
@@ -72,6 +99,7 @@ def staged_world(folder):
     pools = {'subscription': ship.Pool('subscription', 'anthropic', config_dir=folder / 'subscription-config')}
     origin = SimpleNamespace(name='origin', folder=folder, runtime=runtime, program_pins={forms.PROGRAM: pin},
                              release_sources=(forms.PROGRAM,), pools=pools)
+    room_ledger(runtime, {'subscription': 0.25})  # the origin's book: its one subscription read now, with room
     return SimpleNamespace(origin=origin, pin=pin, candidate=candidate, staged=staged, body=body,
                            folder=forms.location(runtime, candidate.sha256), now=1000, sweep=qualification.Sweep(False, 4000))
 
@@ -820,7 +848,8 @@ def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(wo
         def __new__(cls, *args):
             return resumed(*args)
     monkeypatch.setattr(seat, 'Seat', Resumed)
-    with release.verified_executable(origin.runtime, world.candidate) as stream:
+    with release.verified_executable(origin.runtime, world.candidate) as stream, \
+            chosen_for('subscription', tmp_path / qualification.SUBSCRIPTION):
         with qualification.private_seat(origin, world.candidate, stream, tmux=private, folder=tmp_path / 'disposable') as private_seat:
             pin = private_seat.candidate_pin
             selected.append(pin)

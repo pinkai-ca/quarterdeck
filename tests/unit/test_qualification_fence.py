@@ -27,7 +27,7 @@ from quarterdeck.harness import claude_qualification as qualification
 from quarterdeck.harness import claude_qualification_seat as collector
 from quarterdeck.harness import claude_release as release
 from quarterdeck.harness.claude import ClaudeHarness
-from tests.unit.test_claude_qualification import staged_world
+from tests.unit.test_claude_qualification import chosen_for, staged_world
 from tests.unit.test_disposable_lease import SAFETY, private_server, sleeper
 from tests.unit.test_pool_fence_carry import LEAF, T0, metadata_freshness, snapshot, write
 
@@ -142,7 +142,8 @@ def test_the_private_ship_of_a_fenced_origin_carries_a_renewal_to_the_live_sign_
     monkeypatch.setattr(check, "check_pool", lambda origin, adapter: (origin.pools["claude-x"], None))
     monkeypatch.setattr(seatmod, "temporary_seat", temporary)
     folder = private_folder(fenced)
-    with release.verified_executable(fenced.origin.runtime, fenced.world.candidate) as stream:
+    with release.verified_executable(fenced.origin.runtime, fenced.world.candidate) as stream, \
+            chosen_for("claude-x", folder.parent / qualification.SUBSCRIPTION):
         with qualification.private_seat(fenced.origin, fenced.world.candidate, stream, tmux=private, folder=folder):
             pass
     refusal, approved = seen["fence"]
@@ -218,7 +219,8 @@ def test_the_collector_keeps_a_held_private_renewal_with_its_binding(short_fence
             locks.callback(os.close, lock_live(f))
         try:
             with release.verified_executable(f.origin.runtime, f.world.candidate) as stream:
-                with collector.open_collector(f.origin, f.world.candidate, stream) as found:
+                with chosen_for("claude-x", f.tmp / qualification.SUBSCRIPTION), \
+                        collector.open_collector(f.origin, f.world.candidate, stream) as found:
                     seat = found.host.baseline
                     seen.update(folder=seat.ship.folder, home=seat.home)
                     seat.home.mkdir(parents=True, exist_ok=True)  # as its program would, with a renewal it made

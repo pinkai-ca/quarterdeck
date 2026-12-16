@@ -385,6 +385,48 @@ attempt. A publication of its evidence reads the same chain. It requires the
 same approval line, with the inventory recomputed and the mend the claim
 recorded.
 
+Every attempt, the service's own and each reviewed one, runs on one Claude
+subscription chosen from the origin's ledger. It reads every compatible
+subscription (one with a sign-in folder, never a key) in declaration order, in
+one read of the book, before the claim and again under the attempt lock just
+before it. A subscription is spent by the walls and refusals a running seat's
+move at a limit reads, under its model scope. It is unknown when its book holds
+no current, complete reading of an allowance that applies to it, when a refusal
+or a spent or unread model group cannot be placed for it, or when its stored
+timing is invalid. A model group read fresh with room walls no model and leaves
+nothing unknown. Any unknown subscription refuses the attempt, even where
+another has room (`a Claude subscription's allowance is unknown`). All spent
+refuses it too (`every Claude subscription is spent`). Neither claims anything,
+and the service's next pass tries again. Otherwise the first with room is taken.
+It is recorded after the claim, before any launch, as the attempt's
+`subscription.json`: the pool and, for each subscription in order, `room`,
+`spent` or `unknown`. The private seat runs on that one choice, handed to it in
+memory, and refuses to start when the record is missing or differs. A changed
+file never switches its subscription.
+
+One more reviewed retry, for one release only (the digest is named in code), is
+taken only by the declared first officer: a first attempt whose baseline held at
+a spent subscription. Its folder holds exactly the claim, the result (`held` at
+`baseline input`, first detail `baseline evidence unproved`, no admission,
+nothing answered), the baseline's start and input tickets and the input's
+`submitted` receipt (each the exact bytes this code writes, so no candidate
+stage), the socket, the shapes reading, the private home and at most the hold
+notices. The review's whole body is exactly this one line:
+
+    claude release retry approved after a spent subscription: digest DIGEST attempt 2 started STARTED result RESULT files INVENTORY pool POOL mend COMMIT contract N
+
+INVENTORY is the first attempt's folder by the recipe above, the retry's own
+folder left out. POOL is the subscription its declaration chose, the first
+compatible one. The code proves the wall itself from the ledger's retained
+weekly readings of POOL: one ungrouped weekly window read spent at or before the
+claim's file time and again at or after the result's, at most an hour apart,
+every reading of it between them spent, all with one reset after both. Those
+readings are kept for one day. The proof is recorded in the retry's claim
+(`retry.wall`), so a reviewed publication reads it there after they expire.
+Under the attempt lock everything is decided again: the files, their
+inventory and identities, the release, the pin, the review, the mend, the entry,
+the wall and the subscription. It has no third attempt.
+
 Each invocation of either attempt is recorded in
 `runtime/program-releases/claude/retry-callers.jsonl`, with its caller, its
 process (id and start), digest, attempt and review, before it acts; if that line

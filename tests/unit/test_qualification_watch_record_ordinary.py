@@ -25,6 +25,7 @@ from quarterdeck.harness import claude_qualification_seat as probe
 from quarterdeck.harness import claude_qualification_shapes as shapes
 from quarterdeck.harness.claude_record import OMIT_TYPE
 from quarterdeck.seat_command import watch_instruction
+from .test_claude_qualification import chosen_for
 from .test_temporary_seat import Sessions
 
 
@@ -235,8 +236,9 @@ def test_private_watch_delivers_and_large_native_record_matches(tmp_path, case, 
     collector = generated_collector(current=launch(artifact))
     collector.candidate = artifact
     folder = tmp_path / 'throwaway'
-    with qualification.private_seat(create_origin(tmp_path), artifact, io.BytesIO(candidate),
-                                    tmux=tmux, folder=folder) as private:
+    with chosen_for('probe', tmp_path / qualification.SUBSCRIPTION), \
+            qualification.private_seat(create_origin(tmp_path), artifact, io.BytesIO(candidate),
+                                       tmux=tmux, folder=folder) as private:
         seat = collector.seat = private.baseline
         assert seat.ship.session_of(seat.spec).human is False
         assert seat.name not in ship.load(folder).seats

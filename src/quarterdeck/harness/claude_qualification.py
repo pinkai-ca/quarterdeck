@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import fcntl
 import hashlib
@@ -82,6 +83,9 @@ BASELINE_RECORD_STOPS = ('baseline record file still missing', 'baseline record 
                          'baseline record tail still pending', 'baseline record session unproved',
                          'baseline record unreadable', 'baseline record oversized', 'baseline record malformed',
                          'baseline record contradictory')
+# The private seat's subscription: the attempt's one choice, or none (choose_subscription, chosen_pool).
+NO_CHOICE = 'no subscription was chosen for this attempt'
+CHOICE_CHANGED = "the attempt's recorded subscription is not its choice"
 SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
               UNRESERVED_OPENING, 'exact submission unconfirmed', 'baseline submit transport unconfirmed',
@@ -93,7 +97,7 @@ SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'resumed record identity changed', 'baseline prefix changed', 'private cleanup unconfirmed',
               'operator executable unavailable',
               'operator executable changed', 'qualification interrupted', WRAPPED_UNCONFIRMED,
-              PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD, PRIVATE_HOME_UNPROVED)
+              PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD, PRIVATE_HOME_UNPROVED, NO_CHOICE, CHOICE_CHANGED)
 MAX_CAPTURE = 256 * 1024
 # The cases whose saved evidence is the native record itself. Each replays on every row: one session on every row
 # for all of them, and per case the reserved input, the prefix digest, the turn's chain or the resumed prefix. A
@@ -667,9 +671,11 @@ def qualify(origin, *, digest: str, sweep, clock, transport, prior=None) -> Resu
             return Result('held', 'preflight', ('candidate must be newer than the baseline and have a different digest',))
         if os.path.lexists(forms.location(origin.runtime, digest) / 'started.json'):
             return Result('already attempted', 'preflight', ('consult the saved qualification',))
-        # Before the claim: a declaration whose form the private ship cannot carry spends no attempt.
+        # Before the claim: a declaration whose form the private ship cannot carry, or no subscription with room,
+        # spends no attempt.
         try:
             private_declaration(origin, candidate, forms.location(origin.runtime, digest) / 'private')
+            choose_subscription(origin)
         except PrivateForm as refusal:
             return Result('held', 'preflight', (str(refusal),))
         if reason := _blocked(sweep, clock):
@@ -689,9 +695,16 @@ def qualify(origin, *, digest: str, sweep, clock, transport, prior=None) -> Resu
                         with releases.verified_executable(origin.runtime, candidate) as executable:
                             if reason := _blocked(sweep, clock):
                                 return Result('deferred', 'preflight', (reason,))
+                            try:
+                                choice = choose_subscription(origin)  # read again at the claim itself
+                            except PrivateForm as refusal:
+                                return Result('held', 'preflight', (str(refusal),))
                             _publish(folder, 'started.json', forms.canonical(_entry(origin, candidate, baseline)))
-                            result = _measure(origin.runtime, folder, candidate, baseline, prior=prior, transport=transport,
-                                              executable=executable, sweep=sweep, clock=clock)
+                            _record_choice(folder, choice)
+                            with chosen(choice, folder.path / SUBSCRIPTION):
+                                result = _measure(origin.runtime, folder, candidate, baseline, prior=prior,
+                                                  transport=transport, executable=executable, sweep=sweep,
+                                                  clock=clock)
                             return _terminal(folder, result)
                 finally:
                     os.close(lock)
@@ -714,16 +727,14 @@ NO_PRIVATE_POOL = 'no Claude subscription pool with a sign-in folder declared'
 
 
 def private_declaration(origin, candidate, folder: Path):
-    """The private ship's baseline pin, the candidate's staging path and its pool, from the declaration alone.
+    """The private ship's baseline pin and the candidate's staging path, from the declaration alone.
 
     The baseline keeps the origin's own form, a flat file or a release-directory bundle, at the same path below
     runtime/programs. The private ship declares no admission and no candidate of the origin's: it runs the
-    baseline artifact, then the verified candidate staged flat beside it. Its pool is the first compatible
-    subscription with a sign-in folder. A form it cannot carry raises PrivateForm; qualify asks before the claim.
+    baseline artifact, then the verified candidate staged flat beside it. Its pool is the attempt's one recorded
+    choice (choose_subscription), never chosen here; a ship with no compatible subscription is refused here all
+    the same. A form it cannot carry raises PrivateForm; qualify asks before the claim.
     """
-    from .. import check
-    from .claude import ClaudeHarness
-
     baseline = origin.program_pins.get(forms.PROGRAM)
     if baseline is None:
         raise PrivateForm('no baseline program pin declared')
@@ -731,12 +742,171 @@ def private_declaration(origin, candidate, folder: Path):
     target = folder / 'runtime' / 'programs' / f'{forms.PROGRAM}-{candidate.version}'
     if target in (pin.path, pin.bundle):
         raise PrivateForm("baseline pin is declared at the candidate's staging path")
-    subscriptions = {name: pool for name, pool in getattr(origin, 'pools', {}).items()
-                     if pool.kind == 'subscription' and pool.config_dir is not None}
-    pool, _ = check.check_pool(SimpleNamespace(pools=subscriptions), ClaudeHarness())
-    if pool is None:
+    if not _subscriptions(origin):
         raise PrivateForm(NO_PRIVATE_POOL)
-    return pin, target, pool
+    return pin, target
+
+
+# ---- the subscription an attempt runs on --------------------------------------------------------------------------
+#
+# Every attempt, the service's own and each reviewed one, runs on one Claude subscription, chosen from the origin's
+# ledger before its claim and again under the attempt lock just before it: every compatible subscription in
+# declaration order is read, in one read of the book, by the predicate a running seat's move at a limit reads
+# (quota.current_walled: the pool's walls and the refusals charged to it, under the paying provider's model scope),
+# with room_known and a current reading of every window that could wall it besides (_pool_state). Any allowance that
+# cannot be known refuses, even where another has room; all spent refuses; neither claims anything. The first with
+# room is taken. Never a key.
+#
+# The choice is published after the claim, as subscription.json, so an interruption between the two publications
+# leaves a claim without it (an interrupted attempt, settled so) and never a side file before a claim. The choice
+# itself travels to the private seat in memory, once; the seat refuses to start when the published record is not
+# exactly that choice, so a changed or missing file stops the attempt and never switches its subscription.
+
+SUBSCRIPTION = 'subscription.json'
+ALL_SPENT = 'every Claude subscription is spent'
+ALLOWANCE_UNKNOWN = "a Claude subscription's allowance is unknown"
+LEDGER_UNREADABLE = 'the ledger cannot be read'
+ROOM, SPENT, UNKNOWN = 'room', 'spent', 'unknown'
+CHOICE_SEAT = 'release-check'  # the private seat's own name is drawn at its start; no refusal is charged to it
+
+
+class NoRoom(PrivateForm):
+    """No subscription may be chosen now: every one spent, one unknown, or the book unreadable. Nothing is claimed."""
+
+
+@dataclass(frozen=True)
+class Choice:
+    pool: str
+    considered: tuple[tuple[str, str], ...]  # every compatible subscription in declaration order, by a fixed word
+
+    def encoded(self) -> bytes:
+        return forms.canonical({'contract': forms.CONTRACT, 'pool': self.pool,
+                                'considered': [list(item) for item in self.considered]})
+
+
+def _subscriptions(origin) -> dict:
+    """The compatible Claude subscriptions, in declaration order: a sign-in folder, no key, accepted by the adapter."""
+    from .. import keyfile
+    from .claude import ClaudeHarness
+
+    harness = ClaudeHarness()
+    return {name: pool for name, pool in getattr(origin, 'pools', {}).items()
+            if pool.kind == 'subscription' and pool.config_dir is not None
+            and getattr(pool, 'paid_by_key', None) is False and keyfile.accepts(harness, pool) is None}
+
+
+def _scope(origin, name):
+    """The model scope quota.model_scope gives a seat on this pool whose declaration names no model, as the private
+    seat's does: the paying provider's adapter where it scopes its quota, else none."""
+    from .. import harness as harnesses, quota
+
+    reader = harnesses.native_for(origin.pools[name].provider)
+    if not (reader.model_scoped_usage or reader.model_scoped_quota):
+        return None
+    return quota.ModelScope(name, reader, None)
+
+
+def _window_unknown(reading, scope, name, now) -> bool:
+    """Whether one blocking usage window could wall this seat and the book cannot say: one that applies without a
+    current reading, or one whose model scope cannot be placed (a grouped window, the seat's model undeclared) that
+    reads spent or not current. A grouped window with room walls no model, so it leaves nothing unknown."""
+    from ..quota import window_applies
+
+    applies = window_applies(scope, name, reading.group)
+    if applies is False:
+        return False
+    current = reading.complete and reading.current(now)
+    if applies is True:
+        return not current
+    return not current or reading.used is None or reading.used >= 1.0
+
+
+def _pool_state(book, origin, name, now) -> str:
+    """'spent' by the walls and refusals a running seat's move reads (quota.current_walled: Ledger.walled and
+    Quotas.blocked under the pool's scope); else 'unknown' where no usage window that applies to it (a general
+    allowance) was read, a refusal's scope cannot be placed (room_known), a usage window could wall it unseen
+    (_window_unknown: an applicable one without a current, complete reading free of error, or a group of uncertain
+    applicability read spent or not fresh), or its stored timing is invalid. Only the check's own choice reads this:
+    no seat's policy, private model or production move changes."""
+    scope = _scope(origin, name)
+    if book.walled(name, origin, scope=scope) or book.quota.blocked(CHOICE_SEAT, name, scope=scope) is not None:
+        return SPENT
+    from ..quota import window_applies
+
+    readings = [reading for reading in book.usage.rows(name) if reading.blocks]
+    general = [reading for reading in readings if window_applies(scope, name, reading.group) is True]
+    if (not general or any(_window_unknown(reading, scope, name, now) for reading in readings)
+            or not book.quota.room_known(name, scope=scope) or book.quota.pacing_error(name, now=now) is not None):
+        return UNKNOWN  # no current, complete reading of an allowance that applies, or one that could wall it unseen
+    return ROOM
+
+
+def choose_subscription(origin) -> Choice:
+    """The first compatible subscription with room, every one read first in one read of the origin's ledger."""
+    import sqlite3
+    from datetime import UTC, datetime
+    from ..ledger import Ledger
+
+    names = list(_subscriptions(origin))
+    if not names:
+        raise PrivateForm(NO_PRIVATE_POOL)
+    try:
+        book = Ledger.reading(origin.runtime / 'ledger.sqlite')
+        if book is None:
+            raise NoRoom(LEDGER_UNREADABLE)
+        with book:
+            book.db.execute('BEGIN')  # one snapshot for every pool
+            try:
+                now = datetime.now(UTC)
+                states = tuple((name, _pool_state(book, origin, name, now)) for name in names)
+            finally:
+                book.db.rollback()
+    except NoRoom:
+        raise
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, ShipError):
+        raise NoRoom(LEDGER_UNREADABLE) from None
+    if any(state == UNKNOWN for _, state in states):
+        raise NoRoom(ALLOWANCE_UNKNOWN)
+    pool = next((name for name, state in states if state == ROOM), None)
+    if pool is None:
+        raise NoRoom(ALL_SPENT)
+    return Choice(pool, states)
+
+
+_CHOSEN = ContextVar('claude_qualification_choice', default=None)
+
+
+@contextmanager
+def chosen(choice: Choice, record: Path):
+    """The attempt's one choice, for its private seat, with the path of the record published for it."""
+    token = _CHOSEN.set((choice, record))
+    try:
+        yield
+    finally:
+        _CHOSEN.reset(token)
+
+
+def _record_choice(folder, choice):
+    """Published after the claim and before any launch (see above)."""
+    _publish(folder, SUBSCRIPTION, choice.encoded())
+
+
+def chosen_pool(origin):
+    """The declared pool of the attempt's choice, only when its published record is exactly that choice."""
+    held = _CHOSEN.get()
+    if held is None:
+        raise Stop(NO_CHOICE)
+    choice, record = held
+    try:
+        fd = releases._owned_file(record, releases.FILE_READ, 0o400)
+        with os.fdopen(fd, 'rb') as stream:
+            raw = stream.read(forms.METADATA_LIMIT + 1)
+    except (OSError, releases.Held, ValueError):
+        raise Stop(CHOICE_CHANGED) from None
+    pool = _subscriptions(origin).get(choice.pool)
+    if raw != choice.encoded() or pool is None:
+        raise Stop(CHOICE_CHANGED)
+    return pool
 
 
 @contextmanager
@@ -758,12 +928,13 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
             or within_origin and not folder.resolve().is_relative_to(private_runtime)):
         raise ValueError('qualification needs a creator-owned private server and a disposable folder')
     try:
-        pin, target, pool = private_declaration(origin, candidate, folder)
+        pin, target = private_declaration(origin, candidate, folder)
     except PrivateForm as refusal:
         # Only a declaration changed since qualify's check before the claim reaches here.
         if str(refusal) == NO_PRIVATE_POOL:
             raise Stop('sign-in required') from None
         raise
+    pool = chosen_pool(origin)  # the attempt's one choice, as recorded; never chosen again here
     folder.mkdir(mode=0o700)
     workspace = folder / 'workspace'
     workspace.mkdir(mode=0o700)
@@ -1291,12 +1462,13 @@ def _planned(steps, digest, baseline_digest):
     return expected, receipts, spent
 
 
-def _as_planned(folder, tickets, steps, digest, baseline_digest):
+def _as_planned(folder, tickets, steps, digest, baseline_digest, *, ceiling=True):
     """Whether the attempt's numbered files are exactly the plan's for STEPS: every ticket and every receipt saying
-    'submitted', each by its exact bytes, nothing else in that namespace, and the whole paid ceiling reserved."""
+    'submitted', each by its exact bytes, nothing else in that namespace, and (with CEILING) the whole paid ceiling
+    reserved."""
     expected, receipts, spent = _planned(steps, digest, baseline_digest)
     numbered = sorted(path.name for path in folder.iterdir() if path.name[:2].isdigit())
-    return (spent == LIMITS and tickets == sorted(expected)
+    return ((not ceiling or spent == LIMITS) and tickets == sorted(expected)
             and numbered == sorted((*expected, *receipts))
             and all(forms.canonical(_saved_metadata(folder / name)) == raw
                     for name, raw in (*expected.items(), *receipts.items())))
@@ -1346,7 +1518,8 @@ def _preparation_attempt(runtime, digest):
                                    else item.is_file(follow_symlinks=False)) for item in items}
     except OSError:
         raise RetryRefused('the first attempt cannot be read whole') from None
-    if not (PREPARATION_FILES <= entries.keys() <= PREPARATION_FILES | PREPARATION_NOTICES | {forms.RETRY_FOLDER}
+    if not (PREPARATION_FILES <= entries.keys()
+            <= PREPARATION_FILES | PREPARATION_NOTICES | {SUBSCRIPTION, forms.RETRY_FOLDER}
             and all(entries.values())):
         raise RetryRefused(FIRST_NOT_RETRIABLE)  # another shape, a missing or extra file: never read further
     try:
@@ -1379,9 +1552,181 @@ def _preparation_attempt(runtime, digest):
                 result=hashlib.sha256(raws['result.json']).hexdigest()), started
 
 
+# The fourth first-attempt shape a reviewed retry takes, for one release only: Claude Code 2.1.348's first attempt
+# (WALLED_DIGEST, the public release's own digest) ran on the first declared subscription while that subscription's
+# weekly window was spent, as the origin's ledger read it before and after. Its baseline started, its one input was
+# submitted and answered nothing, and it held at 'baseline input' before any candidate stage. Its folder holds exactly
+# the claim, the result, the baseline's two tickets and the input's receipt (each by the plan's exact bytes), the
+# socket, the shapes reading and the private home's verdicts, and at most the hold notices. One reviewed retry, by
+# the first officer, on the captain's line naming both files, the folder's whole inventory and the subscription. The
+# wall is proved here from the ledger's retained weekly readings, never taken from the line, and recorded in the
+# retry's own claim, so that a reviewed publication reads it there after those readings expire. No third attempt.
+WALLED_DIGEST = '4b9d91c439fe61367d06c797a894a59838b82b8b381425660361cf04cfcc5257'
+WALLED_STEPS = (Step.BASELINE_START, Step.BASELINE_INPUT)
+WALLED_DETAIL = 'baseline evidence unproved'
+WALLED_FILES = frozenset(('started.json', 'result.json', '00.json', '01.json', input_receipt_name(1), 'socket.json',
+                          RECORD_SHAPES, 'private-home.json'))  # claude_qualification_seat.PRIVATE_HOME
+WALLED_REVIEW = ('claude release retry approved after a spent subscription: digest {digest} attempt 2 started '
+                 '{started} result {result} files {files} pool {pool} mend {mend} contract {contract}')
+WALLED_CALLER = ('a retry of a first attempt held at a spent subscription is taken only by the declared first officer '
+                 'in its own seat')
+WALLED_NO_THIRD = 'a first attempt held at a spent subscription has one reviewed retry and no third attempt'
+WALLED_OTHER_DIGEST = 'a first attempt held at a spent subscription is retried for one release only'
+WALLED_CHANGED = 'the first attempt changed since its review'
+WALL_POOL = "no subscription is the one the first attempt's declaration chose"
+WALL_UNPROVED = 'the wall at the first attempt cannot be proved from the ledger'
+WALL_CHANGED = 'the wall at the first attempt changed since its review'
+WALL_UNRECORDED = 'the reviewed retry does not record the wall its review names'
+WALL_SPAN = timedelta(hours=1)  # the readings either side of the attempt, at most this far apart
+
+
+def _unanswered(usage):
+    return all(forms.canonical(usage[part]['answered_prompts']) == forms.canonical(0) for part in ('root', 'child'))
+
+
+def _marks(folder, names):
+    """Each file's identity, as the folder holds it: device, inode, size, modification time and mode."""
+    marks = {}
+    for name in sorted(names):
+        info = os.stat(folder / name, follow_symlinks=False)
+        marks[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode)
+    return marks
+
+
+def _walled_attempt(runtime, digest):
+    """The first attempt's two digests, its claim, its folder's inventory and its files' identities, only when it is
+    exactly the held baseline above, of WALLED_DIGEST. Read only; the identities are the same before and after."""
+    folder = forms.location(runtime, digest)
+    try:
+        with os.scandir(folder) as items:
+            entries = {item.name: (item.is_dir(follow_symlinks=False) if item.name == forms.RETRY_FOLDER
+                                   else item.is_file(follow_symlinks=False)) for item in items}
+    except OSError:
+        raise RetryRefused('the first attempt cannot be read whole') from None
+    if not (WALLED_FILES <= entries.keys() <= WALLED_FILES | PREPARATION_NOTICES | {forms.RETRY_FOLDER}
+            and all(entries.values())):
+        raise RetryRefused(FIRST_NOT_RETRIABLE)  # another shape, a missing or extra file: never read further
+    files = [name for name in entries if name != forms.RETRY_FOLDER]
+    try:
+        marks = _marks(folder, files)
+        raws, tickets = _attempt_files(folder)
+        started, result = (json.loads(raws[name], object_pairs_hook=releases._unique)
+                           for name in ('started.json', 'result.json'))  # duplicate fields refuse
+        exact = (isinstance(started, dict) and started.keys() == STARTED_KEYS
+                 and raws['started.json'] == forms.canonical(started)
+                 and isinstance(started['candidate'], dict) and isinstance(started['baseline'], dict)
+                 and started['candidate'].get('sha256') == digest
+                 and isinstance(result, dict) and result.keys() == RESULT_KEYS | {'usage'}
+                 and raws['result.json'] == forms.canonical(result)
+                 and forms.canonical([started['contract'], result['contract'], result['state'], result['stage'],
+                                      result['admission']])
+                 == forms.canonical([forms.CONTRACT, forms.CONTRACT, 'held', Step.BASELINE_INPUT.value, None])
+                 and isinstance(result['details'], list) and result['details'][:1] == [WALLED_DETAIL]
+                 and all(type(line) is str for line in result['details'])
+                 and meter.valid(result['usage']) and _unanswered(result['usage']))
+        if exact:  # the baseline's start and its one submitted input, nothing of the candidate's
+            exact = _as_planned(folder, tickets, WALLED_STEPS, digest, started['baseline']['sha256'], ceiling=False)
+        inventoried = inventory(folder, skip=forms.RETRY_FOLDER) if exact else None
+        if exact and _marks(folder, files) != marks:
+            raise ValueError('a file of the first attempt changed while it was read')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, releases.Held):
+        raise RetryRefused('the first attempt cannot be read whole') from None
+    if not exact:
+        raise RetryRefused(FIRST_NOT_RETRIABLE)
+    if digest != WALLED_DIGEST:
+        raise RetryRefused(WALLED_OTHER_DIGEST)
+    return (dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
+                 result=hashlib.sha256(raws['result.json']).hexdigest()), started, inventoried, marks)
+
+
+def _first_rule(origin):
+    """The subscription the first attempt's declaration took: the first compatible one, by the declaration alone."""
+    return next(iter(_subscriptions(origin)), None)
+
+
+def _wall(origin, pool, marks) -> dict:
+    """The first attempt's wall, from the origin ledger's retained weekly readings of POOL alone: one ungrouped weekly
+    window (so one that applies to every model) read spent at or before the claim was written and again at or after
+    the result was, at most WALL_SPAN apart, with one reset after both, and every reading of that window between them
+    spent with that same reset. Anything less, or a reading that cannot be read, refuses; nothing is inferred."""
+    import sqlite3
+    from datetime import UTC, datetime
+    from ..ledger import Ledger
+    from ..usage_cache import parse
+    from ..usage_forecast import same_reset, weekly
+
+    if pool is None or pool != _first_rule(origin):
+        raise RetryRefused(WALL_POOL)
+    began, ended = (datetime.fromtimestamp(marks[name][3] / 1e9, UTC) for name in ('started.json', 'result.json'))
+    try:
+        book = Ledger.reading(origin.runtime / 'ledger.sqlite')
+        if book is None:
+            raise RetryRefused(WALL_UNPROVED)
+        with book:
+            rows = book.db.execute('SELECT window, read_at, used, resets_at FROM usage_samples '
+                                   'WHERE pool=? AND group_name IS NULL', (pool,)).fetchall()
+    except RetryRefused:
+        raise
+    except (sqlite3.Error, OSError):
+        raise RetryRefused(WALL_UNPROVED) from None
+    for window in sorted({row[0] for row in rows if isinstance(row[0], str) and weekly(row[0])}):
+        series = []
+        for name, read_at, used, resets_at in rows:
+            if name == window:
+                at, reset = parse(read_at), parse(resets_at)
+                if at is None or reset is None:
+                    raise RetryRefused(WALL_UNPROVED)
+                series.append((at, read_at, used, reset))
+        series.sort(key=lambda item: item[0])
+        before = next((item for item in reversed(series) if item[0] <= began), None)
+        after = next((item for item in series if item[0] >= ended), None)
+        if before is None or after is None or after[0] - before[0] > WALL_SPAN:
+            continue
+        between = [item for item in series if before[0] <= item[0] <= after[0]]
+        if all(type(used) in (int, float) and used >= 1.0 and same_reset(reset, before[3]) and reset > after[0]
+               for _, _, used, reset in between):
+            return dict(pool=pool, window=window, before=before[1], after=after[1])
+    raise RetryRefused(WALL_UNPROVED)
+
+
+def walled_approval(digest, first, files, pool):
+    return lambda mend: WALLED_REVIEW.format(digest=digest, started=first['started'], result=first['result'],
+                                             files=files, pool=pool, mend=mend, contract=forms.CONTRACT)
+
+
+def _claimed_wall(runtime, digest):
+    """The wall the reviewed retry's own claim records, or None where it has no claim or records none."""
+    path = forms.location(runtime, digest, 2) / 'started.json'
+    if not os.path.lexists(path):
+        return None
+    try:
+        retry = _saved_metadata(path)['retry']
+        if not forms._retry(retry, 2):
+            raise ValueError('invalid retry links')
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, releases.Held):
+        raise RetryRefused('the reviewed retry cannot be read whole') from None
+    return retry.get('wall')
+
+
+def retry_approval(ship, digest, first, shape):
+    """Attempt 2's approval line, as a function of its mend, for a reviewed publication: the shape's own. The held
+    spent subscription's names the subscription and inventory its retry's claim recorded, read from that claim and
+    never from the ledger, whose readings expire; every other shape's retry records no wall."""
+    wall = _claimed_wall(ship.runtime, digest)
+    if shape != 'walled':
+        if wall is not None:
+            raise RetryRefused(WALL_UNRECORDED)
+        return lambda mend: _approval(digest, first, mend, attempt=2)
+    _, _, files, _ = _walled_attempt(ship.runtime, digest)
+    if wall is None or wall['files'] != files:
+        raise RetryRefused(WALL_UNRECORDED)
+    return walled_approval(digest, first, files, wall['pool'])
+
+
 def _retriable_first(runtime, digest):
     """The first attempt a reviewed retry may take, and which shape it is: the zero-input baseline launch, read
-    exactly as before, or else the one held same-version restart launch, or else the one held private preparation."""
+    exactly as before, or else the one held same-version restart launch, or else the one held private preparation, or
+    else the one baseline held at a spent subscription."""
     try:
         return (*_first_attempt(runtime, digest), 'baseline')
     except RetryRefused as refused:
@@ -1392,7 +1737,12 @@ def _retriable_first(runtime, digest):
     except RetryRefused as refused:
         if str(refused) != FIRST_NOT_RETRIABLE:
             raise
-    return (*_preparation_attempt(runtime, digest), 'preparation')
+    try:
+        return (*_preparation_attempt(runtime, digest), 'preparation')
+    except RetryRefused as refused:
+        if str(refused) != FIRST_NOT_RETRIABLE:
+            raise
+    return (*_walled_attempt(runtime, digest)[:2], 'walled')
 
 
 def _second_attempt(runtime, digest, claim):
@@ -1444,7 +1794,7 @@ INVENTORY_BYTES = 32 * 1024 * 1024  # and all of them together
 INVENTORY_CHUNK = 1024 * 1024  # read and hashed incrementally, never held whole
 
 
-def inventory(folder) -> str:
+def inventory(folder, *, skip=None) -> str:
     """The SHA-256 of an attempt folder's whole contents: forms.canonical of the sorted list of [name, SHA-256 of its
     raw bytes] for every entry, each a regular file opened without following a link and within its bound. Any other
     entry (a link, a folder, a device), an unreadable file, or more than the bound refuses; it is never skipped.
@@ -1455,6 +1805,8 @@ def inventory(folder) -> str:
     pairs, total = [], 0
     with os.scandir(folder) as entries:
         for entry in entries:
+            if entry.name == skip and entry.is_dir(follow_symlinks=False):
+                continue  # only the named attempt folder, as a real folder, stands outside the files it binds
             if len(pairs) >= INVENTORY_FILES or not entry.is_file(follow_symlinks=False):
                 raise ValueError('not an attempt folder of bounded regular files')
             descriptor = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1521,7 +1873,12 @@ def third_chain(runtime, digest):
             try:
                 _preparation_attempt(runtime, digest)
             except RetryRefused:
-                raise refused from None
+                try:
+                    _walled_attempt(runtime, digest)
+                except RetryRefused as walled:
+                    if str(walled) != WALLED_OTHER_DIGEST:
+                        raise refused from None
+                raise RetryRefused(WALLED_NO_THIRD) from None
             raise RetryRefused(PREPARATION_NO_THIRD) from None
         if not os.path.lexists(forms.location(runtime, digest, 2) / 'started.json'):
             raise RetryRefused(RESTART_NO_THIRD)  # no reviewed retry: as before
@@ -1704,12 +2061,18 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
         if saved is not None and saved.state == 'held':
             report_hold(ship, digest, saved, attempt=attempt)
         raise RetryRefused(spent_reason, spent=True)
-    files = approval = None
+    files = approval = wall = marks = pool = None
     if attempt == 2:
         first, claim, shape = _retriable_first(ship.runtime, digest)
         named = first  # attempt 2 is approved on the first attempt's own files
         if shape == 'preparation':
             _first_officer(ship, PREPARATION_CALLER)  # whoever enters, by the command or directly
+        elif shape == 'walled':
+            _first_officer(ship, WALLED_CALLER)  # whoever enters, by the command or directly
+            _, _, files, marks = _walled_attempt(ship.runtime, digest)
+            pool = _first_rule(ship)
+            wall = dict(files=files, **_wall(ship, pool, marks))  # proved here, from the ledger, before any review
+            approval = walled_approval(digest, first, files, pool)
     else:
         first, claim, named, shape, files = third_chain(ship.runtime, digest)
         if shape == 'restart':
@@ -1728,10 +2091,12 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     if dict(version=baseline.version, sha256=baseline.sha256) != claim.get('baseline'):
         raise RetryRefused('the baseline pin is not the one the first attempt ran')
     current_entry = lambda: hashlib.sha256(forms.canonical(_entry(ship, candidate, baseline))).hexdigest()
-    if (attempt == 3 and shape == 'restart' or shape == 'preparation') and current_entry() != first['started']:
+    if ((attempt == 3 and shape == 'restart' or shape in ('preparation', 'walled'))
+            and current_entry() != first['started']):
         raise RetryRefused(ENTRY_DIFFERS)  # the first attempt's whole claim, as this ship would write it now
     try:
         private_declaration(ship, candidate, retried / 'private')
+        choose_subscription(ship)  # no subscription with room, or one unknown: nothing is claimed
     except PrivateForm as refusal:
         raise RetryRefused(str(refusal)) from None
     third = at_claim = None
@@ -1794,6 +2159,44 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
             if not inside:
                 raise RetryRefused('the running code is no longer the reviewed mend')
             _newer(ship, digest, mend, descends)  # strictly newer than the retry's own code, again under the lock
+    elif shape == 'walled':
+        def third():
+            """Everything the retry of the held spent subscription stands on, decided again under the lock: the first
+            attempt's files, inventory and identities, the staged release and the baseline pin, the review and the
+            running mend, the claim as this ship's entry, and the wall, proved again from the ledger as it was."""
+            try:
+                again = _walled_attempt(ship.runtime, digest)
+            except RetryRefused:
+                raise RetryRefused(WALLED_CHANGED) from None
+            if (again[0], again[2], again[3]) != (first, files, marks):
+                raise RetryRefused(WALLED_CHANGED)
+            try:
+                staged = releases.staged_candidate(ship.runtime)
+                current = ship.program_pins.get(forms.PROGRAM)
+                active = forms.Artifact(releases._active_version(current), current.sha256)
+            except (OSError, releases.Held, ValueError, AttributeError):
+                raise RetryRefused('the verified pending release or the baseline pin cannot be read') from None
+            if staged is None or staged.receipt() != claim.get('candidate') or staged != candidate:
+                raise RetryRefused('the verified pending release changed since its review')
+            if active != baseline or current != pin:
+                raise RetryRefused('the baseline pin changed since its review')
+            again, mended, running_now = _reviewed(ship, review, digest, first, now=now, running=running,
+                                                   contains=contains, approval=approval)
+            if (again.body, mended, running_now) != (message.body, mend, commit):
+                raise RetryRefused('the review or the running mend changed since its review')
+            if current_entry() != first['started']:
+                raise RetryRefused(ENTRY_DIFFERS)
+            try:
+                proved = dict(files=files, **_wall(ship, _first_rule(ship), marks))
+            except RetryRefused:
+                raise RetryRefused(WALL_CHANGED) from None
+            if proved != wall:
+                raise RetryRefused(WALL_CHANGED)
+
+        def at_claim():
+            """At the claim itself, after the slow steps: the first attempt's claim still this ship's entry."""
+            if current_entry() != first['started']:
+                raise RetryRefused(ENTRY_DIFFERS)
     elif shape in ('restart', 'preparation'):
         def third():
             """Everything a retry of the held restart, or of the held private preparation, stands on, decided again
@@ -1826,8 +2229,9 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
         result = _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline,
                                transport=transport, sweep=sweep, clock=clock, fresh=lambda: _recent(message, now()),
                                attempt=attempt, second=named if attempt == 3 else None, third=third,
-                               reread={'restart': _restart_attempt, 'preparation': _preparation_attempt}.get(shape),
-                               at_claim=at_claim)
+                               reread={'restart': _restart_attempt, 'preparation': _preparation_attempt,
+                                       'walled': _walled_attempt}.get(shape),
+                               at_claim=at_claim, wall=wall)
     except RetryRefused:
         raise
     except (OSError, releases.Held, ValueError, ProgramPinError):
@@ -1841,7 +2245,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
 
 
 def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline, *, transport, sweep, clock,
-                  fresh, attempt=2, second=None, third=None, reread=None, at_claim=None):
+                  fresh, attempt=2, second=None, third=None, reread=None, at_claim=None, wall=None):
     folder_name = forms.RETRY_FOLDER if attempt == 2 else forms.THIRD_FOLDER
     spent_reason, running_reason = (RETRY_SPENT, RETRY_RUNNING) if attempt == 2 else (THIRD_SPENT, THIRD_RUNNING)
     with releases._directory(ship.runtime) as root, releases._state_folder(root) as source:
@@ -1871,14 +2275,21 @@ def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, bas
                             return Result('deferred', 'preflight', (reason,))
                         if at_claim is not None:
                             at_claim()  # after the slow steps above, nothing yet claimed
+                        try:
+                            choice = choose_subscription(ship)  # read again at the claim itself
+                        except PrivateForm as refusal:
+                            raise RetryRefused(str(refusal)) from None
                         entry = dict(_entry(ship, candidate, baseline), retry=dict(
                             attempt=attempt, review=review, mend=mend, running=commit, first=first,
-                            **({'second': second} if second is not None else {})))
+                            **({'second': second} if second is not None else {}),
+                            **({'wall': wall} if wall is not None else {})))
                         _publish(folder, 'started.json', forms.canonical(entry))  # consumed, before any launch
+                        _record_choice(folder, choice)
                         # The same private route, budget and witnesses as the service's own attempt.
                         prior = getattr(getattr(ship, 'release_qualification', None), 'witnesses', None)
-                        result = _measure(ship.runtime, folder, candidate, baseline, prior=prior, transport=transport,
-                                          executable=executable, sweep=sweep, clock=clock)
+                        with chosen(choice, folder.path / SUBSCRIPTION):
+                            result = _measure(ship.runtime, folder, candidate, baseline, prior=prior,
+                                              transport=transport, executable=executable, sweep=sweep, clock=clock)
                         return _terminal(folder, result)
             finally:
                 os.close(lock)

@@ -110,10 +110,11 @@ def _invocation(ship, digest, attempt, review) -> tuple[datetime, datetime]:
 def _approved_on(ship, digest, attempt):
     """The approval line the review of ATTEMPT must be, as a function of its mend, and whether that mend must be the
     claim's own: read as the retry read it, the first attempt's files for attempt 2, for attempt 3 the reviewed
-    retry's, and for the restart shape's third both attempts' files and the retry's inventory, with its mend."""
+    retry's, and for the restart shape's third both attempts' files and the retry's inventory, with its mend. A retry
+    of a first attempt held at a spent subscription names the subscription its own claim recorded (retry_approval)."""
     if attempt == 2:
-        first, _, _ = qualification._retriable_first(ship.runtime, digest)
-        return (lambda mend: qualification._approval(digest, first, mend, attempt=2)), False
+        first, _, shape = qualification._retriable_first(ship.runtime, digest)
+        return qualification.retry_approval(ship, digest, first, shape), False
     first, _, second, shape, files = qualification.third_chain(ship.runtime, digest)
     return qualification.third_approval(digest, first, second, shape, files), shape == 'restart'
 

@@ -7,6 +7,7 @@ PrivateSeat.start, Collector.started). Every server here is the collector's own,
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -24,6 +25,7 @@ from quarterdeck.harness import claude_qualification as qualification
 from quarterdeck.harness import claude_qualification_seat as collector_module
 from quarterdeck.harness import claude_qualification_evidence as evidence
 from quarterdeck.harness import claude_release as release
+from tests.unit.test_claude_qualification import chosen_for
 
 STAND_IN = '''#!/bin/sh
 case "$1" in --version) echo "{version} (Claude Code)"; exit 0;; esac
@@ -65,6 +67,14 @@ def origin():
     shutil.rmtree(base, ignore_errors=True)
 
 
+@contextmanager
+def opened(ship, candidate, body):
+    """The collector as an attempt opens it: with the attempt's one recorded subscription, the declared one."""
+    with chosen_for('subscription', ship.folder.parent / qualification.SUBSCRIPTION), \
+            collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        yield collector
+
+
 def candidate_of(ship):
     body = STAND_IN.format(version='2.1.333', foreign='', seen='').encode()
     candidate = release.Candidate('2.1.333', 'linux-x64', hashlib.sha256(body).hexdigest(), len(body), 'c' * 64)
@@ -86,7 +96,7 @@ def joined(seat):
 def test_a_fresh_baseline_start_passes_with_its_conversation_bound_and_its_record_joined(origin):
     ship = origin()
     candidate, body = candidate_of(ship)
-    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+    with opened(ship, candidate, body) as collector:
         seat = collector.host.start()
         saved = seat.launched()
         assert saved.argv[1] == '--session-id' and saved.argv[0] == str(seat.ship.program_pins['claude'].path)
@@ -120,7 +130,7 @@ def test_every_stage_runs_in_the_attempts_private_roots_and_a_personal_home_is_u
             monkeypatch.setenv(name, str(personal / name.lower()))
         ship = origin(seen='stand-in-home')
         candidate, body = candidate_of(ship)
-        with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        with opened(ship, candidate, body) as collector:
             seat = baseline_started(collector)
             scratch = seat.ship.folder.parent
             seen = (seat.home / 'stand-in-home').read_text().strip()
@@ -140,7 +150,7 @@ def test_a_record_of_another_conversation_is_contradictory(origin):
     ship = origin(foreign=FOREIGN)
     candidate, body = candidate_of(ship)
     with pytest.raises(qualification.Stop, match='baseline record contradictory'):
-        with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        with opened(ship, candidate, body) as collector:
             seat = collector.host.start()
             collector.started(seat, collector.baseline, resumed=False)
             assert collector.bound_session != FOREIGN
@@ -155,7 +165,7 @@ def test_an_unregistered_conversation_argument_fails_by_its_own_word(origin):
     from quarterdeck.harness import scratch
     shapes = forms.location(ship.runtime, candidate.sha256) / qualification.RECORD_SHAPES
     with pytest.raises(qualification.LaunchFailed) as failed:
-        with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        with opened(ship, candidate, body) as collector:
             seat = collector.host.start()
             session = UUID(seat.launched().argv[2])
             (seat.trusted / scratch.BINDINGS / session.hex).unlink()  # the seat no longer registers that binding
@@ -175,7 +185,7 @@ def test_a_held_session_keeps_its_geometry_when_its_seat_window_closes_for_a_res
     own down and up are its window's close and the next window's open, as the seat makes them."""
     ship = origin()
     candidate, body = candidate_of(ship)
-    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+    with opened(ship, candidate, body) as collector:
         seat = collector.host.start()
         before = seat.pane()
         assert (before.width, before.height) == evidence.GEOMETRY
@@ -191,7 +201,7 @@ def test_a_held_session_keeps_its_geometry_when_its_seat_window_closes_for_a_res
 def test_a_placeholder_is_closed_when_the_restart_fails_before_its_next_window(origin):
     ship = origin()
     candidate, body = candidate_of(ship)
-    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+    with opened(ship, candidate, body) as collector:
         seat = collector.host.start()
         before = seat.pane()
         with pytest.raises(RuntimeError, match='restart refused'):
@@ -232,7 +242,7 @@ def test_a_same_version_restart_that_carries_an_opening_passes_with_exactly_that
     arguments'. The expected arguments are the adapter's resume built with the opening the restart planned."""
     ship = origin()
     candidate, body = candidate_of(ship)
-    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+    with opened(ship, candidate, body) as collector:
         seat = baseline_started(collector)
         other_order(seat)
         restart(seat)
@@ -252,7 +262,7 @@ def test_the_restart_stage_settles_exactly_its_own_probes_and_resumes_bare(origi
     from quarterdeck import post
     ship = origin()
     candidate, body = candidate_of(ship)
-    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+    with opened(ship, candidate, body) as collector:
         seat = baseline_started(collector)
         collector.ship_message('first')
         collector.ship_message('second')
@@ -279,7 +289,7 @@ def test_the_restart_stage_settles_exactly_its_own_probes_and_resumes_bare(origi
 def test_another_open_message_stops_the_restart_stage_before_it_types_or_launches(origin):
     ship = origin()
     candidate, body = candidate_of(ship)
-    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+    with opened(ship, candidate, body) as collector:
         seat = baseline_started(collector)
         collector.ship_message('first')
         other = other_order(seat)
@@ -299,7 +309,7 @@ def test_an_opening_planned_after_the_preview_stops_the_launch_before_its_window
     so the program never receives an input no ticket reserved."""
     ship = origin()
     candidate, body = candidate_of(ship)
-    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+    with opened(ship, candidate, body) as collector:
         seat = baseline_started(collector)
         collector.require_no_opening()
         before = seat.launched()
@@ -323,7 +333,7 @@ def test_the_expected_opening_is_the_file_fallback_the_launch_finally_planned(or
     from quarterdeck import seat as seatmod
     ship = origin()
     candidate, body = candidate_of(ship)
-    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+    with opened(ship, candidate, body) as collector:
         seat = baseline_started(collector)
         other_order(seat)
         inline = seat.first_message(resume_id=seat.launched().argv[2])[0]
@@ -345,7 +355,7 @@ def test_the_expected_opening_is_the_file_fallback_the_launch_finally_planned(or
 def test_the_restart_stage_with_only_its_probes_open_passes_its_preview_and_reaches_its_waits(origin):
     ship = origin()
     candidate, body = candidate_of(ship)
-    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+    with opened(ship, candidate, body) as collector:
         seat = baseline_started(collector)
         collector.ship_message('first')
         reached = []

@@ -314,10 +314,24 @@ def _prior(link):
             and all(valid_digest(value) for value in link.values()))
 
 
+WALL_KEYS = frozenset(('files', 'pool', 'window', 'before', 'after'))
+
+
+def _wall(wall):
+    """A reviewed retry's recorded wall (claude_qualification._wall): the first attempt's inventory, the subscription
+    and the window, and the two readings' own stored times, each a short printable word."""
+    return (isinstance(wall, dict) and wall.keys() == WALL_KEYS and valid_digest(wall['files'])
+            and all(isinstance(wall[key], str) and 0 < len(wall[key]) <= 64 and wall[key].isprintable()
+                    for key in WALL_KEYS - {'files'}))
+
+
 def _retry(retry, attempt):
-    """Check the recorded links. Publication separately verifies the review and the files they name."""
+    """Check the recorded links. Publication separately verifies the review and the files they name. Only a retry
+    (attempt 2) of a first attempt held at a spent subscription records its wall besides."""
     prior = ('first',) if attempt == 2 else ('first', 'second')
-    return (isinstance(retry, dict) and retry.keys() == {'attempt', 'review', 'mend', 'running', *prior}
+    links = {'attempt', 'review', 'mend', 'running', *prior}
+    return (isinstance(retry, dict)
+            and (retry.keys() == links or attempt == 2 and retry.keys() == links | {'wall'} and _wall(retry['wall']))
             and type(retry['attempt']) is int and retry['attempt'] == attempt
             and re.fullmatch(r'(?:ans|ord|rep)-[0-9]{8}-[0-9]{4}-[A-Za-z0-9_.-]+-(?:[a-f0-9]{4}|[a-f0-9]{6})',
                              retry['review'])
