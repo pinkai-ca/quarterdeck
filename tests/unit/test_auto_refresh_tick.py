@@ -230,17 +230,42 @@ def test_pending_service_reads_ownership_again_before_accepting_an_answer(person
     assert not list((service.runtime / 'requests').glob('*.json'))
 
 
-def test_service_reask_waits_for_delivery_and_rechecks_attempts(person, pending_service):
+@pytest.fixture
+def refused_refresh(person, pending_service):
     service, asked = pending_service
-    person.store.new('report', 'office', post.SHIP, 'Handoff: ord-synthetic-handoff', re=asked.id)
+    report = person.store.new('report', 'office', post.SHIP, 'Handoff: ord-synthetic-handoff', re=asked.id)
     duty(service)
     [path] = (service.runtime / 'requests').glob('*.json')
+    assert request_queue.load(path)['order'] == asked.id
     request_queue.answer(path, 'refused: office: a synthetic check refused it; nothing was ended')
     request_queue.retire(path)
+    assert person.store.closing_report(asked) == report
+    return service, asked
+
+
+def test_service_reasks_immediately_when_the_seat_has_reported(person, refused_refresh):
+    service, asked = refused_refresh
+    attempts = post.Attempts(service.runtime)
+    assert attempts.undelivered(person.store, 'office') == []
+    assert not attempts.for_message(asked.id)
+    duty(service)
+    first, second = compaction.load(service.runtime, 'office')['auto']['requests']
+    assert first['id'] == asked.id and first['outcome'] == 'refused'
+    assert second['id'] != asked.id and second['filed'] is None
+    assert {m.id for m in ship_requests(person)} == {asked.id, second['id']}
+    assert not attempts.for_message(asked.id)
+
+
+def test_service_reask_waits_for_delivery_and_rechecks_attempts(person, refused_refresh):
+    service, asked = refused_refresh
+    waiting = person.store.new('question', post.SHIP, 'office', 'Synthetic unanswered question')
     duty(service)
     assert 'ship messages are waiting for delivery' in compaction.load(service.runtime, 'office')['reason']
     assert ship_requests(person) == [asked]
     attempts = post.Attempts(service.runtime)
-    attempts.close(attempts.open(asked, 'office', None, None, None), 'delivered')
+    assert person.store.is_open(waiting) and not attempts.for_message(waiting.id)
+    assert attempts.undelivered(person.store, 'office') == [waiting]
+    attempts.close(attempts.open(waiting, 'office', None, None, None), 'delivered')
     duty(service)
     assert len(ship_requests(person)) == 2
+    assert person.store.is_open(waiting) and attempts.latest('office')[waiting.id] == 'delivered'
