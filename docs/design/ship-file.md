@@ -448,13 +448,13 @@ identity. Anything else stays open. One `settled` line is appended and nothing
 is rewritten. A settled invocation is still not a recorded success for the
 reviewed publication.
 
-### A reviewed second Codex check after a scheduled hold
+### Reviewed Codex checks after a scheduled hold
 
 After review and installation, the First Officer can run
 `qd release-qualify-authorized codex TAG ARCHIVE_SHA256 --retry-proof FULL_MESSAGE_ID`
-once from the officer's own session for the scheduled `rust-v0.178.0` hold on
+from the officer's own session for the scheduled `rust-v0.178.0` hold on
 `x86_64-unknown-linux-musl`. The command requires the running installed copy.
-It refuses an operator shell, an initial download and a third check. While
+It refuses an operator shell and an initial download. Each review covers one attempt. While
 this entry is installed, daily discovery continues and skips automatic
 qualification of this exact artifact even across a change of contract.
 Newer releases follow the ordinary daily process.
@@ -488,6 +488,42 @@ under the release lock. This records the caller, review and binding.
 A stop after this spend consumes the opportunity, even before the new
 claim. The new fixed campaign uses the new contract and its own claim
 date. The command leaves the daily record and first campaign intact.
+
+#### One third check after the measured quiet hold
+
+For this exact package only, the same officer can use the same command
+with a new direct captain order or answer after the second spend. It must
+name the installed change that reads the measured quiet form. Use this
+entire line, with the same optional final newline and 24-hour window.
+
+```
+Approve Codex attempt 3 TAG TARGET archive=ARCHIVE bundle=BUNDLE daily=DAILY first=PRIOR fixed=FIXED failure=FAILURE reason=delivery-unconfirmed spent=SPENT review=REVIEW proof=PROOF second=SECOND held=HELD diagnostic=DIAGNOSTIC quiet=tools-unknown/skipped-version mend=MEND installed=COMMIT contract=CONTRACT
+```
+
+The first campaign and daily hashes are the same ones approved for the
+second check. SPENT hashes the exact consumed second authorization file.
+REVIEW is its original full message id and PROOF is the SHA-256 of that
+message in the post's canonical JSON encoding, including the final newline.
+SECOND is the second measurement contract. HELD and DIAGNOSTIC hash its
+fixed state and first failure files. MEND is the full commit of the reader
+change after the second installation. The new installed COMMIT must contain
+MEND. All three measurement contracts must differ.
+
+The second claim must show successful launch, startup record and screen
+observations, then a hold at quiet with teardown complete. All six probes
+passed, the turn ended and the queue was empty. The record left tools
+unknown and the version gate skipped the screen. The command verifies
+both campaigns and the original review again before spending. A changed
+daily claim, a newer declared or saved package, another claim or pass for
+this bundle, or missing evidence blocks the check. This does no new lookup
+at the publisher.
+
+The third authorization is spent in
+`authorized-retries/<tag>-<target>-attempt-3.json` before the new fixed
+claim. Its campaign stores `reviewed-attempt-3.json` under the new contract.
+Both earlier campaigns stay intact. An interruption after spend, a failed
+check or a successful check all leave this opportunity spent. There is no
+fourth check or automatic retry.
 
 ### Earlier Codex retries after an operator authorization
 

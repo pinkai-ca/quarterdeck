@@ -380,7 +380,8 @@ def _completed_extension(item):
 # The record versions whose completion forms were measured on the subscription: 0.172.0's AgentMessage carries a
 # content_token_count, as 0.177.1's does; 0.177.1's Reasoning carries its auto summary (one non-empty summary string per
 # completed reasoning, raw content empty). Measured structure-only on gpt-6.2-sol, 11 December 2026.
-COUNTED_VERSIONS = frozenset({'0.172.0', '0.177.1'})
+# 0.178.0 completed commentary and final answers with the same count. Its exec calls remain opaque.
+COUNTED_VERSIONS = frozenset({'0.172.0', '0.177.1', '0.178.0'})
 SUMMARY_VERSIONS = frozenset({'0.177.1'})
 
 
@@ -1341,6 +1342,13 @@ class FramedScreen(Screen):
     shown_model: str = ""
 
 
+@dataclass(frozen=True)
+class _PlainCapture(Screen):
+    """The width supplied by the door for a plain composer. No rule or row length establishes it."""
+
+    frame_width: int = 0
+
+
 UNFRAMED_FOOTER = "  ← for agents · ? for shortcuts"
 # While a turn runs with text in the box, 0.177.1 draws this hint where the footer stood (measured, unframed fast).
 QUEUE_HINT = "  tab to queue message"
@@ -1542,6 +1550,34 @@ def _background_177_steps(screen, lines: list[str]) -> tuple[tuple[tuple[str, in
         return (('terminal', int(found[1])),), 'passed'
     if lines[row] != '':
         return None, 'rest-row'  # only the measured blank rest row names nothing
+    return (), 'passed'
+
+
+def _background_178_steps(screen):
+    """Only the measured unframed zero. The live terminal occupied row 41 until process exit."""
+    lines = [row.rstrip(' ') for row in screen.text.removesuffix('\n').split('\n')]
+    if len(lines) != 50:
+        return None, 'height'
+    if not isinstance(screen, _PlainCapture) or screen.frame_width != 80:
+        return None, 'width'
+    if lines[44] != '› ' + PLACEHOLDER:
+        return None, 'placeholder'
+    if lines[49] != UNFRAMED_FOOTER:
+        return None, 'footer'
+    if any(COUNT_FRAGMENT.search(row) or 'background terminal' in row for row in lines):
+        return None, 'count'
+    if any('esc to interrupt' in row or ACTIVITY_ELAPSED.search(row) for row in lines):
+        return None, 'activity'
+    if any(lines[40:44]) or lines[45]:
+        return None, 'rest-gap'
+    if not STATUS_LINE.match(lines[46]):
+        return None, 'status'
+    status = lines[46:49]
+    if (any(_row_class(row, screen.frame_width) != 'indented-2' for row in status)
+            or not _status_wrapped(status, screen.frame_width)):
+        return None, 'continuation'
+    if screen.queued or screen.unknown or screen.interruption or screen.starting or screen.fresh:
+        return None, 'obstruction'
     return (), 'passed'
 
 
@@ -1788,6 +1824,10 @@ class CodexHarness(Harness):
         if isinstance(screen, FramedScreen) and screen.frame_width != width:
             return Screen(text, box=None, unknown=FRAME_UNMATCHED,
                           shows={**screen.shows, "model": screen.shown_model})
+        # Keep the door's actual width for the unframed resting composer. Preserve every reading field.
+        if (type(screen) is Screen and screen.box == '' and screen.working is False and type(width) is int
+                and width == 80 and text.removesuffix('\n').count('\n') == 49):
+            return _PlainCapture(**vars(screen), frame_width=width)
         return screen
 
     def screen(self, text: str) -> Screen:
@@ -1856,7 +1896,7 @@ class CodexHarness(Harness):
             return FramedScreen(text, **read, frame_width=frame[0], shown_model=frame[1]), tiered
         return Screen(text, **read), tiered
 
-    background_rest_versions = frozenset({'0.166.0', '0.177.1'})
+    background_rest_versions = frozenset({'0.166.0', '0.177.1', '0.178.0'})
     background_versions = background_rest_versions | {'0.172.0'}
 
     def background(self, screen: Screen, version: str | None) -> tuple[tuple[str, int], ...] | None:
@@ -1868,6 +1908,8 @@ class CodexHarness(Harness):
         """
         if version not in self.background_versions or screen.box != '' or screen.working is not False:
             return None
+        if version == '0.178.0':
+            return _background_178_steps(screen)[0]
         lines = [line.rstrip() for line in screen.text.rstrip().split('\n')]
         if version == '0.172.0':
             return self._background_172(lines)
@@ -1877,7 +1919,7 @@ class CodexHarness(Harness):
 
     @staticmethod
     def footer_shape(screen: Screen) -> dict:
-        """The footer-area shape the 0.177.1 rest reading judges, for diagnostics: classes and counts, no text."""
+        """The footer-area shape the wrapped status readings judge, for diagnostics: classes and counts, no text."""
         return _footer_shape(screen)
 
     def background_failure(self, screen: Screen | None, version: str | None) -> str:
@@ -1890,6 +1932,8 @@ class CodexHarness(Harness):
             return 'box'
         if screen.working is not False:
             return 'activity'
+        if version == '0.178.0':
+            return _background_178_steps(screen)[1]
         if version == '0.177.1':
             return _background_177_steps(screen, [line.rstrip() for line in screen.text.rstrip().split('\n')])[1]
         return 'passed' if self.background(screen, version) is not None else 'form'

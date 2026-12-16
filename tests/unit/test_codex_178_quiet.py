@@ -1,0 +1,146 @@
+"""Generated 0.178.0 completion shapes and independent tool lifetime evidence."""
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import idle
+from quarterdeck.door import Door
+from quarterdeck.harness import codex, codex_cases
+from .test_codex_background_177 import LONG, ONE, unread
+from .test_codex_completed_items_ordinary import ITEMS, completed, counted_message, row, summarized, versioned, write
+
+
+VERSION = '0.178.0'
+
+
+def test_both_measured_counts_are_metadata(tmp_path):
+    rows = versioned(VERSION, counted_message(count=0), counted_message(phase='final_answer'))
+    state = codex.state(write(tmp_path, rows))
+    assert state.turn_open is False and state.pending_tools == () and idle.check(state) is None
+
+
+@pytest.mark.parametrize('entry', [
+    counted_message(count=True), counted_message(count=-1), counted_message(count='1'),
+    counted_message(phase='other'), summarized(), summarized(raw=('generated',)),
+])
+def test_nearby_shapes_remain_unknown(tmp_path, entry):
+    assert codex.state(write(tmp_path, versioned(VERSION, entry))).pending_tools is None
+
+
+def test_count_requires_exact_shape_and_version(tmp_path):
+    assert codex.state(write(tmp_path, versioned('0.178.1', counted_message()))).pending_tools is None
+    for entry in (counted_message(), completed(ITEMS[3])):
+        if entry['payload']['item']['type'] == 'AgentMessage':
+            entry['payload']['extra'] = False
+        else:
+            entry['payload']['content_token_count'] = 4
+        assert codex.state(write(tmp_path, versioned(VERSION, entry))).pending_tools is None
+
+
+def test_independent_opaque_calls_hold_after_matched_returns(tmp_path):
+    middle = [counted_message()]
+    for index in range(4):
+        call = f'generated-{index}'
+        middle.extend([
+            row('response_item', dict(type='custom_tool_call', name='exec', call_id=call, input='void 0')),
+            completed(dict(ITEMS[3], id=f'command-{index}', status='completed' if index else 'failed',
+                           exit_code=0 if index else 1)),
+            row('response_item', dict(type='custom_tool_call_output', call_id=call,
+                                      output=[{'type': 'text', 'text': 'generated'}])),
+        ])
+    middle.append(counted_message(phase='final_answer'))
+    state, turns = codex.read(write(tmp_path, versioned(VERSION, *middle)))
+    assert len(turns) == 1 and len(turns[0].tools) == 4
+    assert all(tool.seconds is not None and tool.failed is False for tool in turns[0].tools)
+    assert state.turn_open is False and state.pending_tools is None
+    assert idle.check(state).dimension == 'tools-unknown'
+
+
+def rows():
+    return ['• Generated reply', *([''] * 43), '› Ask Codex to do anything', '', *LONG,
+            '  ← for agents · ? for shortcuts']
+
+
+def seat_with(lines, width=80, version=VERSION):
+    return SimpleNamespace(harness=codex.CodexHarness(), tmux=None,
+                           launched=lambda: SimpleNamespace(version=version),
+                           read_pane=lambda: (SimpleNamespace(width=width), '\n'.join(lines) + '\n'))
+
+
+def second(seat, **options):
+    events = {}
+    state = unread()
+    result = idle.second(seat, state, idle.check(state), observe=codex_cases._collect(events), **options)
+    return result, events
+
+
+@pytest.mark.parametrize('status', [LONG, (LONG[0].replace('~/', '~/abc/'),
+                                           LONG[1].replace('Generated', 'GeneratedTest'), LONG[2])])
+def test_door_reads_live_and_exited_frames_of_one_terminal(status):
+    lines = rows()
+    lines[46:49] = status
+    lines[41] = ONE
+    seat = seat_with(lines)
+    (state, hold, _), events = second(seat)
+    live = events['screen']['screen']
+    assert live.working is None and not idle.at_rest(live)
+    assert events['skip']['reason'] == 'not-at-rest' and 'background' not in events
+    assert state.pending_tools is None and hold.dimension == 'tools-unknown'
+    assert seat.harness.background_failure(live, VERSION) == 'activity'
+
+    lines[41] = ''
+    (state, hold, saw), events = second(seat)
+    plain = events['screen']['screen']
+    assert idle.at_rest(plain) and plain.frame_width == 80
+    assert events['background']['names'] == () and state.pending_tools == ()
+    assert hold is None and saw == 'nothing in the background'
+    assert seat.harness.background_failure(plain, VERSION) == 'passed'
+    assert second(seat, own_watch_only=True)[0][1].dimension == 'tools-unknown'
+    assert seat.harness.background(plain, '0.177.1') is None
+    assert seat.harness.background(seat.harness.screen(plain.text), VERSION) is None
+
+
+@pytest.mark.parametrize('width', [None, 79, 81])
+def test_door_requires_actual_pane_width(width):
+    seat = seat_with(rows(), width)
+    (state, hold, _), events = second(seat)
+    assert state.pending_tools is None and hold.dimension == 'tools-unknown'
+    assert events['skip']['reason'] == 'unmeasured-form'
+    assert seat.harness.background_failure(events['screen']['screen'], VERSION) == 'width'
+
+
+def test_unmeasured_launch_never_reads_the_frame():
+    (_, hold, _), events = second(seat_with(rows(), version='0.178.1'))
+    assert hold.dimension == 'tools-unknown' and events['skip']['reason'] == 'version'
+    assert 'screen' not in events
+
+
+@pytest.mark.parametrize('index,value', [
+    (40, 'text'), (41, '  2 background terminals running'), (42, ONE), (43, ONE), (45, '─' * 80),
+    (44, '› draft'), (44, '› '), (46, LONG[0].replace('high', 'high fast')),
+    (47, '  short'), (48, '   other'), (49, '  ? for shortcuts'), (39, '  1 background'),
+    (1, '• Working (3s • esc to interrupt)'), (48, '  running (5s)'), (39, '  background terminal running'),
+])
+def test_nearby_unframed_forms_hold(index, value):
+    lines = rows()
+    lines[index] = value
+    (state, hold, _), _ = second(seat_with(lines))
+    assert hold.dimension == 'tools-unknown' and state.pending_tools is None
+
+
+def test_exact_row_count_and_last_footer():
+    lines = rows()
+    for other in (lines[1:], [''] + lines, lines + ['']):
+        seat = seat_with(other)
+        assert second(seat)[0][1].dimension == 'tools-unknown'
+        assert seat.harness.background_failure(Door(seat).screen(), VERSION) == 'height'
+
+
+@pytest.mark.parametrize('change', [dict(queued=1), dict(unknown='unknown'), dict(interruption='question'),
+                                     dict(fresh='new'), dict(starting=True), dict(box='text'), dict(working=True)])
+def test_rest_cannot_override_other_screen_evidence(change):
+    seat = seat_with(rows())
+    screen = replace(Door(seat).screen(), **change)
+    assert seat.harness.background(screen, VERSION) is None
+    assert second(seat, screen=screen)[0][1].dimension == 'tools-unknown'

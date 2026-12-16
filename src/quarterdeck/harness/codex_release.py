@@ -718,12 +718,11 @@ class DailySecond:
 
 
 # The initial authorization for rust-v0.177.1 was spent and removed.
-AUTHORIZED: tuple[tuple[str, str, str] | DailySecond, ...] = (
-    DailySecond('rust-v0.178.0', 'x86_64-unknown-linux-musl',
-                '3da0545a06abce845d6d4fa13d1ef39e305abf243d0906f046b37771980c70e8',
-                '327657f575331de9a92ec1e01741b1a7f8a5a1ff63cb962abea917a932c1cd58',
-                'delivery-unconfirmed'),
-)
+QUIET_RELEASE = DailySecond('rust-v0.178.0', 'x86_64-unknown-linux-musl',
+                            '3da0545a06abce845d6d4fa13d1ef39e305abf243d0906f046b37771980c70e8',
+                            '327657f575331de9a92ec1e01741b1a7f8a5a1ff63cb962abea917a932c1cd58',
+                            'delivery-unconfirmed')
+AUTHORIZED: tuple[tuple[str, str, str] | DailySecond, ...] = (QUIET_RELEASE,)
 AUTHORIZATIONS = 'authorized'
 REVIEWED_RETRY = ('rust-v0.177.1', 'x86_64-unknown-linux-musl')
 RETRY_CUTOFF = datetime(2026, 12, 12, 15, tzinfo=UTC)
@@ -998,7 +997,7 @@ def _retry_evidence(ship, folder, records, name, review, tag, target, archive_sh
         raise Refused('the reviewed predecessor authorization and fixed state are unavailable or invalid') from None
 
 
-def _scheduled_hold(ship, folder, entry, prior_contract):
+def _scheduled_pair(ship, folder, entry, prior_contract):
     """Join the original daily claim to its one failed fixed campaign, without manufacturing an operator spend."""
     from .. import release_qualification as qualification
     from . import codex_cases
@@ -1029,19 +1028,32 @@ def _scheduled_hold(ship, folder, entry, prior_contract):
                 or failure['case'] != 'launch' or failure['phase'] != 'delivery' or failure['reason'] != entry.reason):
             raise Refused('the first failure differs from the reviewed delivery failure')
 
-    # A second state.json under a different contract also counts, even if its spend record was lost.
+    return batch, daily_sha256, state_sha256, digest
+
+
+def _exclusive_campaigns(folder, entry, batch, contracts):
+    """Account for every other state for this artifact, even if a spend was lost."""
+    from .. import release_qualification as qualification
+
+    expected = {qualification.FIXED_PREFIX + qualification._fixed_key(release(batch.candidate, contract))
+                for contract in contracts}
     for path in os.listdir(folder.path):
         if not path.startswith(qualification.FIXED_PREFIX):
             continue
         with _directory(folder.path / path, 0o700) as campaign:
             names = qualification._reviewed_states(campaign)
-            if path != qualification.FIXED_PREFIX + key:
+            if path not in expected:
                 names.append('state.json')
             for filename in names:
                 other = qualification._load_state(campaign, filename)
                 if other is not None and other.release['bundle_digest'] == entry.bundle_digest:
                     raise Refused('another fixed attempt already exists for this bundle')
-    return batch, daily_sha256, state_sha256, digest
+
+
+def _scheduled_hold(ship, folder, entry, prior_contract):
+    pair = _scheduled_pair(ship, folder, entry, prior_contract)
+    _exclusive_campaigns(folder, entry, pair[0], (prior_contract,))
+    return pair
 
 
 SECOND_APPROVAL = (
@@ -1088,34 +1100,172 @@ def _second_review(ship, review, officer):
     return message
 
 
+THIRD_APPROVAL = (
+    'Approve Codex attempt 3 {tag} {target} archive={archive_sha256} bundle={bundle_digest} '
+    'daily={daily_sha256} first={prior_contract} fixed={prior_state_sha256} failure={failure_sha256} '
+    'reason={reason} spent={second_spend_sha256} review={second_review} proof={second_review_sha256} '
+    'second={second_contract} held={second_state_sha256} diagnostic={second_failure_sha256} '
+    'quiet=tools-unknown/skipped-version mend={mend} installed={installed} contract={contract}'
+)
+
+
+def _quiet_failure(row, version):
+    """The reserved quiet case stopped at the version gate after all six successful probes."""
+    detail = row['detail']
+    record = detail['record']
+    gate = detail['version']
+    probes = ('launch', 'door', 'paste', 'report', 'file', 'record')
+    return (type(row['format']) is int and row['format'] == 1 and row['case'] == 'quiet'
+            and row['phase'] == 'fixed-case' and row['reason'] == 'case-unproved'
+            and [probe['name'] for probe in row['probes']] == list(probes)
+            and all(probe['passed'] is True for probe in row['probes'])
+            and detail['verdict']['state'] is True and detail['verdict']['hold'] == 'tools-unknown'
+            and record['turn_open'] is False and type(record['queued']) is int and record['queued'] == 0
+            and record['queue_error'] is False and record['pending'] == 'unknown'
+            and detail['record_hold'] == 'tools-unknown' and detail['left'] is None
+            and detail['first_failed'] == 'hold:tools-unknown' and detail['screen_path'] == 'skipped:version'
+            and gate['launched'] == version and gate['gate'] == 'reached'
+            and gate['measured'] is False and gate['rest'] is False)
+
+
+def _quiet_hold(ship, batch, contract, consumed):
+    from .. import release_qualification as qualification
+    from . import codex_cases
+
+    expected = release(batch.candidate, contract)
+    key = qualification._fixed_key(expected)
+    with qualification._campaign(ship.runtime, expected, key, fixed=True) as campaign:
+        fields, digest = _private_record(campaign, 'state.json')
+        state = qualification._checked_state(qualification.State(**fields), expected, codex_cases.CASES, contract, None)
+        cases = {case: qualification._evidence(json.dumps(
+            {'case': case, 'observation': 'ordinary-subscription-task'}, sort_keys=True).encode())
+                 for case in ('launch', 'startup-record', 'screen')}
+        if (state.result != 'held' or state.failures != 1 or fields['teardown_pending'] is not False
+                or state.used_date != consumed.astimezone(UTC).date().isoformat() or state.used_date < batch.used_date
+                or state.reserved != 'quiet' or state.reason != 'case outcome unknown'
+                or state.cases != cases or any(type(item['bytes']) is not int for item in state.cases.values())):
+            raise Refused('the second campaign did not hold at quiet after the three proved cases')
+        failure, failed = _private_record(campaign, 'first-failure.json')
+        if not _quiet_failure(failure, batch.version):
+            raise Refused('the second campaign lacks the measured quiet hold')
+    return digest, failed
+
+
+def _still_latest(ship, batch):
+    """Re-read the declaration and staged versions under the batch lock. No new publisher look."""
+    from .. import ship as shipmod
+
+    current = shipmod.load(ship.folder)
+    version = _version_parts(batch.version)
+    if (current.program_pins.get(PROGRAM) != ship.program_pins.get(PROGRAM)
+            or _version_parts(active_version(current.program_pins.get(PROGRAM))) >= version
+            or PROGRAM not in current.release_sources or current.tended_by is not None):
+        raise Refused('the declaration changed or no longer names an older pin')
+    candidate = current.program_candidates.get(PROGRAM)
+    if candidate and _version_parts(active_version(candidate)) > version:
+        raise Refused('a newer candidate is declared')
+    with _directory(ship.runtime / 'programs', 0o700) as programs:
+        for name in os.listdir(programs.path):
+            match = RELEASE_DIRECTORY.fullmatch(name)
+            if match and _version_parts(match[1]) > version:
+                raise Refused('a newer Codex artifact is already staged')
+
+
+def _contains_mend(ship, previous, mend, installed):
+    """Require a new mend after the consumed attempt, present in the running copy."""
+    import subprocess
+    from .. import install
+
+    if previous == mend or not all(re.fullmatch('[0-9a-f]{40}', s) for s in (previous, mend, installed)):
+        return False
+    repo = install.source_repo(ship)
+    for before, after in ((previous, mend), (mend, installed)):
+        try:
+            done = subprocess.run(['git', '--no-replace-objects', '-C', str(repo), 'merge-base',
+                                   '--is-ancestor', before, after], timeout=15, capture_output=True,
+                                  env={'PATH': os.defpath, 'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': ''})
+        except subprocess.TimeoutExpired:
+            return False
+        if done.returncode:
+            return False
+    return True
+
+
+def _third_binding(ship, folder, records, name, entry, contract, caller, message):
+    from . import codex
+
+    body = message.body.removesuffix('\n')
+    match = re.search(r' mend=([0-9a-f]{40}) ', body)
+    version = entry.tag.removeprefix('rust-v')
+    if (entry != QUIET_RELEASE or not match or version not in codex.COUNTED_VERSIONS
+            or version not in codex.CodexHarness.background_rest_versions):
+        raise Refused('the reviewed second attempt is already spent')
+    spent, spend_sha = _private_record(records, name)
+    first, second = spent['prior_contract'], spent['contract']
+    if len({first, second, contract}) != 3:
+        raise Refused('the three scheduled checks require distinct contracts')
+    batch, daily, fixed, failure = _scheduled_pair(ship, folder, entry, first)
+    _still_latest(ship, batch)
+    original = _second_review(ship, spent['review'], caller.seat)
+    consumed = datetime.fromisoformat(spent['consumed_at'])
+    old = dict(format=2, attempt=2, **asdict(entry), daily_sha256=daily, prior_contract=first,
+               prior_state_sha256=fixed, failure_sha256=failure, installed=spent['installed'], contract=second)
+    original_sha = hashlib.sha256(original.to_json().encode()).hexdigest()
+    expected = dict(**old, review=original.id, reviewer=original.sender, reviewed_at=original.at.isoformat(),
+                    review_sha256=original_sha, caller=spent['caller'], used_date=batch.used_date,
+                    candidate=batch.candidate, state='consumed', consumed_at=spent['consumed_at'], qualification='held')
+    if (type(spent['format']) is not int or type(spent['attempt']) is not int or spent != expected
+            or spent['caller']['seat'] != caller.seat or set(spent['caller']) != {'seat', 'how'}
+            or spent['caller']['how'] not in ('QD_SEAT and its session', 'its session, with QD_SEAT unset')
+            or original.body.removesuffix('\n') != SECOND_APPROVAL.format(**old)
+            or original.id == message.id or consumed.utcoffset() is None
+            or not consumed - timedelta(hours=24) <= original.at <= consumed < message.at):
+        raise Refused('the second spend differs from the original reviewed hold')
+    held, diagnostic = _quiet_hold(ship, batch, second, consumed)
+    _exclusive_campaigns(folder, entry, batch, (first, second))
+    installed = _installed(ship)
+    binding = dict(format=3, attempt=3, **asdict(entry), daily_sha256=daily, prior_contract=first,
+                   prior_state_sha256=fixed, failure_sha256=failure, second_spend_sha256=spend_sha,
+                   second_review=original.id, second_review_sha256=original_sha, second_contract=second,
+                   second_state_sha256=held, second_failure_sha256=diagnostic,
+                   mend=match[1], installed=installed, contract=contract)
+    if body != THIRD_APPROVAL.format(**binding) or not _contains_mend(ship, spent['installed'], match[1], installed):
+        raise Refused('the third review or installed mend differs from the measured hold')
+    return batch, binding
+
+
 def _scheduled_evidence(ship, folder, records, name, review, entry, contract, caller):
     from .. import release_qualification as qualification
 
     try:
-        if _retry_ordinals(records, name):
+        ordinals = _retry_ordinals(records, name)
+        if ordinals and (ordinals != [2] or entry != QUIET_RELEASE):
             raise Refused('the reviewed second attempt is already spent')
         with suppress(FileNotFoundError), _directory(folder.path / AUTHORIZATIONS, 0o700) as originals:
             if _private_record(originals, name) is not None:
                 raise Refused('an operator authorization conflicts with the scheduled attempt')
         message = _second_review(ship, review, caller.seat)
         body = message.body.removesuffix('\n')
-        match = re.search(r' prior=([0-9a-f]{64}) ', body)
-        if not match or match[1] == contract:
-            raise Refused('the scheduled retry needs a separate reviewed contract')
-        prior = match[1]
-        batch, daily_digest, state_digest, failure_digest = _scheduled_hold(ship, folder, entry, prior)
-        binding = dict(format=2, attempt=2, **asdict(entry), daily_sha256=daily_digest,
-                       prior_contract=prior, prior_state_sha256=state_digest, failure_sha256=failure_digest,
-                       installed=_installed(ship), contract=contract)
-        if body != SECOND_APPROVAL.format(**binding):
-            raise Refused('the review differs from the scheduled attempt or current contract')
+        if ordinals:
+            batch, binding = _third_binding(ship, folder, records, name, entry, contract, caller, message)
+        else:
+            match = re.search(r' prior=([0-9a-f]{64}) ', body)
+            if not match or match[1] == contract:
+                raise Refused('the scheduled retry needs a separate reviewed contract')
+            prior = match[1]
+            batch, daily_digest, state_digest, failure_digest = _scheduled_hold(ship, folder, entry, prior)
+            binding = dict(format=2, attempt=2, **asdict(entry), daily_sha256=daily_digest,
+                           prior_contract=prior, prior_state_sha256=state_digest, failure_sha256=failure_digest,
+                           installed=_installed(ship), contract=contract)
+            if body != SECOND_APPROVAL.format(**binding):
+                raise Refused('the review differs from the scheduled attempt or current contract')
         if message.at.utcoffset() is None:
             raise Refused('the review needs an unambiguous time')
         return batch.candidate, {**binding, 'review': review, 'reviewer': message.sender,
                                  'reviewed_at': message.at.isoformat(),
                                  'review_sha256': hashlib.sha256(message.to_json().encode()).hexdigest(),
                                  'caller': asdict(caller), 'used_date': batch.used_date}
-    except (qualification.Held, Held, ShipError, OSError, KeyError, ValueError, TypeError, AttributeError):
+    except (qualification.Held, Held, ShipError, OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError):
         raise Refused('the scheduled check or its review is unavailable or invalid') from None
 
 
@@ -1189,7 +1339,10 @@ def qualify_reviewed_retry(ship, tag: str, archive_sha256: str, review: str, *, 
                         raise Refused('the verified retry artifact changed before the claim')
                     if second and evidence(_officer(ship)) != (candidate, binding):
                         raise Refused('the scheduled retry evidence changed before the claim')
-                    spent = {**record, 'state': 'consumed', 'consumed_at': attempt_time().isoformat()}
+                    when = attempt_time()
+                    if second and ordinal == 3 and day != when.date().isoformat():
+                        raise Refused('the third claim crossed a date boundary')
+                    spent = {**record, 'state': 'consumed', 'consumed_at': when.isoformat()}
                     _record(records, spend_name, spent)
                     _sync(folder.fd)  # the new authorization directory must survive with the spent record
                     record = spent
