@@ -68,7 +68,7 @@ HANDED = re.compile(r'Handed on: (ord-[A-Za-z0-9-]+) to ([a-z0-9][a-z0-9-]*)')
 # and queued but unread are carried by the new start's own carriage, once, with a launch receipt, for every kind:
 # order, question, report and answer (tests/integration/test_refresh_waiting_messages.py). Every other result (none
 # yet, pending, typed, blind, uncertain, unacted, abandoned, not-in-closed-record, resend) is in flight or unproved.
-SETTLED = ('delivered', 'watch', 'launch', 'withheld', 'queued')
+SETTLED = ('delivered', 'watch', 'launch', 'withheld', 'queued', 'replied')
 PHASES = ('starting', 'failed', 'refused', 'done')
 UNSETTLED_AFTER = timedelta(minutes=10)  # longer than any stop and start: the act is over
 OWN_NOTICE_SHOWN = timedelta(minutes=30)  # how long the status line shows the desk's own start's latest line

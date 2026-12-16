@@ -4,6 +4,37 @@ A page of [the design](../DESIGN.md).
 
 ## 7. Post
 
+### A reply before the first delivery
+
+A seat can read an order or question with `qd thread` while it is working.
+Reading an obligation leaves it open. Once the addressee posts a report
+on that order or an answer to that question, the post itself proves
+receipt. The reply must name the exact parent and come from its addressee.
+It may go to another recipient, including `ship`. Another seat's answer
+can close a question without proving that the addressee received it.
+An acknowledgment only claims work.
+
+Automatic delivery checks for that reply when selecting mail for a door
+or a watch. Read-only views make the same selection without writing a
+receipt. A delivery owner records one finished `replied` attempt with
+the closing post's full id as its detail. It has no pane, process or launch.
+The owner checks the posts under the seat's admission and the active and
+retired attempts under the attempts lock. Earlier withheld or cancelled
+attempts stay in place. An attempt already in flight keeps its normal
+settlement and recovery. Accepted transport history stays intact.
+
+Publication of a referenced answer takes the same admissions as a
+referenced report. The sender and recipient are admitted in sorted order,
+once each, with one deadline. A watch selects under admission. Before
+opening a door attempt the service checks again under admission. It can
+reuse selection only for the same message with the unchanged store proof
+described below. This covers a reply filed between selection and delivery.
+
+Explicit resend, including reoffering mail to a watch, and launch carriage
+retain their own rules. A reply supplies no evidence of typing, a watch
+print, or input on a particular launch. A later turn still makes a handoff
+stale.
+
 ### Informational notices that have become history
 
 An exact plain report from ship asking a recipient to reread its brief is settled

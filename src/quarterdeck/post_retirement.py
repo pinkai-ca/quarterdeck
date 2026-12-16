@@ -27,7 +27,7 @@ from . import durable, post_dir, ship_locks
 from .ship import ShipError
 
 # These are finished outcomes, not a pending input or an unresolved receipt.
-FINISHED = frozenset({'delivered', 'watch', 'launch', 'withheld', 'cancelled', 'abandoned',
+FINISHED = frozenset({'delivered', 'watch', 'launch', 'withheld', 'cancelled', 'abandoned', 'replied',
                       'not-in-closed-record', 'unacted'})
 SETTLED = frozenset({'delivered', 'watch'})
 JOURNALS = frozenset({'delivered', 'cancelled', 'abandoned', 'unacted'})
@@ -512,6 +512,11 @@ class _Eligibility:
         if not group or message is None or message.obligation and identifier not in self.closed:
             return None
         latest = group[-1]
+        if latest.result == 'replied':
+            closing = self.strict_closed.get(identifier)
+            if closing is not None and latest.seat == message.to and latest.detail == closing.id:
+                return Proof('closing-' + closing.kind, closing.id)
+            return None
         if latest.result in SETTLED:
             return Proof('settled-delivery', latest.path.name)
         if _settled_latest(latest, message, identifier in self.reported):

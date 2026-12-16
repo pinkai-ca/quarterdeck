@@ -219,7 +219,9 @@ class Proof:
         proof = cls(path, {})
         history = (post.Attempts(seat.ship.runtime).for_message(attempt.message)
                    if attempt_history is None else attempt_history)
-        original = min([attempt.at, *(a.at for a in history if a.message == attempt.message)])
+        # An explicit resend can be the first transport after a closing reply.
+        earlier = (a.at for a in history if a.message == attempt.message and a.result != 'replied')
+        original = min([attempt.at, *earlier])
         from .shutdown import BEFORE_PASTE, prepare, prepared
         boundary = {"paste_boundary": BEFORE_PASTE} if before_paste else {}
         if before_paste:

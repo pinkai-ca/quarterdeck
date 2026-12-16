@@ -34,7 +34,7 @@ PHASES = ('prepared', 'pasting', 'submitting', 'submitted', 'cancelled', 'carrie
           'withheld', 'delivered', 'queued', 'abandoned', 'unacted', 'not-in-closed-record', 'uncertain')
 ATTEMPT_RESULTS = ('pending', 'typed', 'blind', 'withheld', 'cancelled', 'abandoned',
                    'queued', 'delivered', 'launch', 'watch', 'unacted', 'uncertain',
-                   'not-in-closed-record', 'unsettled')
+                   'not-in-closed-record', 'unsettled', 'replied')
 RECORD_KEYS = ('type', 'timestamp', 'message', 'content', 'operation', 'subtype', 'sessionId', 'parentUuid')
 RECORD_KINDS = ('user', 'assistant', 'system', 'queue-operation')
 SIMULATOR_EVENTS = ('submitted', 'accepted', 'consumed')

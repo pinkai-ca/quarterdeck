@@ -1,5 +1,6 @@
 """A crew candidate decision shares reads; every delivery/alarm action leaves that view."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 import json
@@ -358,6 +359,7 @@ def test_report_before_first_delivery_keeps_the_handoff_current(human_delivery, 
     w.record.tool_start('bash', f'qd thread {request.id}')
     w.record.tool_end(post_threads.render(thread), failed=False)
     assert request.id not in store.read_ids(seat.name)
+    assert attempts.undelivered(store, seat.name) == [request]
     handoff = store.new('order', seat.name, seat.name, 'Resume here', re=request)
     report = store.new('report', seat.name, post.SHIP,
                        f'Handoff: {handoff.id}\nProtected work: finished', re=request)
@@ -384,20 +386,25 @@ def test_report_before_first_delivery_keeps_the_handoff_current(human_delivery, 
     state, turns = seat.harness.read(w.record.path)
     assert not state.turn_open and not handoff_refresh.stale(state, turns, handoff.at, report.at)
 
+    assert attempts.undelivered(store, seat.name) == []
+    assert not attempts.for_message(request.id)  # a read-only selection cannot write a receipt
     w.svc.deliveries()
+    receipt, = attempts.for_message(request.id)
+    assert (receipt.result, receipt.seat, receipt.detail) == ('replied', seat.name, report.id)
+    assert not receipt.accepted and (receipt.pane, receipt.pid, receipt.launched_at) == (None, None, None)
+    assert receipt.result in handoff_refresh.SETTLED
+    assert not any(handoff_refresh._request_delivery(seat, seat.launched(), store, request, handoff.at, [receipt]))
+    w.svc.deliveries()
+    assert attempts.for_message(request.id) == [receipt]
+    assert w.terminal.typed == w.terminal.entered == []
+    assert seat.harness.read(w.record.path)[1] == turns
     for message in posts:  # law: post-is-files
         assert (store.dir / f'{message.id}.json').read_bytes() == message.to_json().encode()
-    if w.terminal.entered:
-        assert w.terminal.typed == w.terminal.entered == [post.typed([request])]
-        assert [a.result for a in attempts.for_message(request.id)] == ['delivered']
-        assert seat.harness.state(w.record.path).turn_open
-        w.record.end('Unexpected later turn.')
-        later, completed = seat.harness.read(w.record.path)
-        assert len(completed) == len(turns) + 1
-        assert handoff_refresh.stale(later, completed, handoff.at, report.at)
-        pytest.fail('First automatic typing after the closing report started a new turn and staled the handoff')
-    assert not w.terminal.typed
-    assert [a.result for a in attempts.for_message(request.id)] == ['replied']
+    w.record.begin('Genuine new work', 'synthetic', 'high')
+    w.record.end('Later turn.')
+    later, completed = seat.harness.read(w.record.path)
+    assert len(completed) == len(turns) + 1
+    assert handoff_refresh.stale(later, completed, handoff.at, report.at)
 
 
 @pytest.mark.parametrize('human_delivery', [False], indirect=True)
@@ -410,6 +417,187 @@ def test_another_seats_answer_cannot_suppress_first_delivery(human_delivery):
     w.svc.deliveries()
     assert w.terminal.typed == w.terminal.entered == [post.typed([question])]
     assert [a.result for a in w.svc.attempts.for_message(question.id)] == ['delivered']
+
+
+@pytest.mark.parametrize('human_delivery', [False], indirect=True)
+@pytest.mark.parametrize('kind,reply_kind', [('order', 'report'), ('question', 'answer')])
+def test_closing_post_between_selection_and_admission(human_delivery, monkeypatch, kind, reply_kind):
+    w = human_delivery
+    message = w.svc.store.new(kind, 'operator', w.seat.name, 'Still waiting')
+    other = post.Store(w.svc.runtime)
+    closing = other.prepare(reply_kind, message.to, post.SHIP, 'Finished', re=message)
+    admission = post.admission
+    filed = []
+
+    @contextmanager
+    def before_lock(runtime, name, **kwargs):
+        if name == message.to and not filed:
+            filed.append(closing)
+            assert not w.svc.attempts.for_message(message.id)
+            other.write(closing)
+        with admission(runtime, name, **kwargs):
+            yield
+
+    deliver = w.svc.deliver
+
+    def selected(seat, messages):
+        assert messages == [message] and not filed
+        with monkeypatch.context() as patch:
+            patch.setattr(post, 'admission', before_lock)
+            return deliver(seat, messages)
+
+    monkeypatch.setattr(w.svc, 'deliver', selected)
+    w.svc.deliveries()
+    assert filed == [closing]
+    receipt, = w.svc.attempts.for_message(message.id)
+    assert (receipt.result, receipt.detail) == ('replied', closing.id)
+    w.svc.deliveries()
+    assert not w.terminal.typed and not w.terminal.entered
+    assert w.svc.attempts.for_message(message.id) == [receipt]
+
+
+@pytest.mark.parametrize('drop', [False, True])
+def test_answer_publication_admits_both_parties_once_in_order(tmp_path, monkeypatch, drop):
+    runtime = tmp_path / 'runtime'
+    store = post.Store(runtime)
+    question = store.new('question', 'lead', 'builder', 'Finished?')
+    answer = store.prepare('answer', 'builder', 'lead', 'Yes', re=question)
+    assert post.parties(runtime, replace(answer, re=None)) == {'lead'}
+    assert post.parties(runtime, replace(answer, to='builder')) == {'builder'}
+    admission = post.admission
+    held, seen = [], []
+
+    @contextmanager
+    def observe(runtime, name, **kwargs):
+        with admission(runtime, name, **kwargs):
+            held.append(name)
+            try:
+                yield
+            finally:
+                held.pop()
+
+    publish = store._write_text
+
+    def write(message, text):
+        seen.append(tuple(held))
+        return publish(message, text)
+
+    monkeypatch.setattr(post, 'admission', observe)
+    monkeypatch.setattr(store, '_write_text', write)
+    if drop:
+        post.write_drop(runtime, answer)
+        assert post.file_drops(store) == []
+    else:
+        store.write(answer)
+    assert seen == [('builder', 'lead')] and not held
+    assert store.get(answer.id) == answer
+
+
+@pytest.mark.parametrize('route', ['watch', 'operator'])
+def test_watch_records_only_own_answer_and_preserves_explicit_reoffer(tmp_path, route):
+    runtime = tmp_path / 'runtime'
+    store, attempts = post.Store(runtime), post.Attempts(runtime)
+    question = store.new('question', 'worker', 'reader', 'Which one?')
+    first = store.new('answer', 'other', 'worker', 'Maybe', re=question)
+    own = store.new('answer', 'reader', 'worker', 'Yes', re=question)
+    assert store.closing(question) == first
+    assert attempts.undelivered(store, 'reader') == [] and not attempts.all()
+
+    def receive():
+        if route == 'operator':
+            return post.operator_ready(runtime, 'reader')
+        return post.wait_batch(runtime, 'reader', stop_after=0)
+
+    assert receive() is None and receive() is None
+    receipt, = attempts.for_message(question.id)
+    assert (receipt.result, receipt.detail) == ('replied', own.id)
+    assert attempts.undelivered(store, 'reader', for_launch=True) == [question]
+    attempts.close(attempts.open(question, 'reader', None, None, None), 'resend')
+    messages, opened, *_ = receive()
+    assert messages == [question]
+    post.printed(runtime, opened)
+    assert [a.result for a in attempts.for_message(question.id)] == ['replied', 'resend', 'watch']
+
+
+def test_open_order_with_ack_wrong_kind_wrong_sender_or_wrong_parent_still_delivers(tmp_path):
+    w = world(tmp_path)
+    store = w.svc.store
+    message = store.new('order', 'lead', w.seat.name, 'Still open')
+    unrelated = store.new('order', 'lead', 'other', 'Different work')
+    store.new('ack', message.to, 'lead', 'Started', re=message)
+    store.new('answer', message.to, 'lead', 'Wrong kind', re=message)
+    store.new('report', 'other', 'lead', 'Wrong sender', re=message)
+    store.new('report', message.to, 'lead', 'Wrong parent', re=unrelated)
+    assert store.is_open(message)
+    w.svc.deliveries()
+    assert w.delivered == [message.id]
+
+
+@pytest.mark.parametrize('prior', [None, 'pending', 'blind', 'queued', 'watch', 'launch', 'delivered',
+                                   'withheld', 'cancelled'])
+def test_reply_preserves_transport_history_and_open_attempt(tmp_path, prior):
+    w = world(tmp_path)
+    w.svc.runtime = w.seat.ship.runtime
+    store, attempts = w.svc.store, w.svc.attempts
+    message = store.new('order', 'lead', w.seat.name, 'In progress')
+    opened = attempts.open(message, w.seat.name, '%1', 123, w.seat.launched().at)
+    original = opened if prior is None else attempts.close(opened, prior)
+    before = original.path.read_bytes()
+    report = store.new('report', w.seat.name, 'lead', 'Complete', re=message)
+    w.svc.deliveries()
+    w.svc.deliveries()
+    assert not w.svc.seat_holds
+    assert original.path.read_bytes() == before and not w.delivered
+    history = attempts.for_message(message.id)
+    if prior in ('withheld', 'cancelled'):
+        assert [a.result for a in history] == [prior, 'replied']
+        assert history[-1].detail == report.id
+    else:
+        assert history == [original]
+    if prior is None:
+        assert attempts.close(opened, 'delivered').result == 'delivered'
+        w.svc.deliveries()
+        assert [a.result for a in attempts.for_message(message.id)] == ['delivered']
+
+
+@pytest.mark.parametrize('human_delivery', [False], indirect=True)
+def test_reply_leaves_an_explicit_resend_to_the_door(human_delivery):
+    from quarterdeck import pending
+
+    w = human_delivery
+    message = w.svc.store.new('order', 'operator', w.seat.name, 'Already read')
+    w.svc.store.new('report', message.to, 'operator', 'Done', re=message)
+    w.svc.deliveries()
+    assert not w.terminal.typed
+    w.svc.answer(dict(kind='resend', message=message.id))
+    assert w.terminal.typed == w.terminal.entered == [post.typed([message], second=(message.id,))]
+    receipt, delivery = w.svc.attempts.for_message(message.id)
+    assert (receipt.result, delivery.result) == ('replied', 'delivered')
+    proofs, errors = pending.journals(w.seat)
+    assert not errors and [p.data['at'] for p in proofs] == [delivery.at]
+
+
+@pytest.mark.parametrize('human_delivery', [False], indirect=True)
+def test_answer_while_a_delivery_is_in_flight_keeps_the_original_attempt(human_delivery, monkeypatch):
+    w = human_delivery
+    message = w.svc.store.new('question', 'operator', w.seat.name, 'In flight')
+    writer = post.Store(w.svc.runtime)
+    paste = w.terminal.paste
+    started = []
+
+    def answer_before_paste(identifier, text):
+        attempt, = post.Attempts(w.svc.runtime).for_message(message.id)
+        assert attempt.result is None
+        started.append(attempt.path)
+        writer.new('answer', w.seat.name, 'operator', 'Already seen', re=message)
+        paste(identifier, text)
+
+    monkeypatch.setattr(w.terminal, 'paste', answer_before_paste)
+    w.svc.deliveries()
+    w.svc.deliveries()
+    assert w.terminal.typed == w.terminal.entered == [post.typed([message])]
+    delivered, = w.svc.attempts.for_message(message.id)
+    assert delivered.result == 'delivered' and started == [delivered.path]
 
 
 @pytest.mark.parametrize('human_delivery', [False], indirect=True)

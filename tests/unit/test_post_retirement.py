@@ -206,6 +206,27 @@ def test_watch_pruning_replays_an_interrupted_retirement(tmp_path, monkeypatch, 
     assert retirement.run(fresh) == dict(attempts=0, journals=0)
 
 
+def test_closing_receipt_survives_retirement_without_transport_credit(tmp_path):
+    s = service(tmp_path / 'runtime')
+    question = s.store.new('question', 'lead', 'builder', 'Ready?')
+    s.store.new('answer', 'other', 'lead', 'Earlier answer', re=question)
+    own = s.store.new('answer', 'builder', 'lead', 'Ready', re=question)
+    with post.admission(s.runtime, question.to):
+        assert s.attempts.settle_replies(s.store, question.to, [question])
+    receipt, = s.attempts.all()
+    before = receipt.path.read_bytes()
+    assert s.attempts.close(receipt, 'delivered') == receipt
+    assert not s.attempts.abandon(question.to, 'ending')
+    assert retirement.run(s) == dict(attempts=1, journals=0)
+    assert not receipt.path.exists()
+    restarted = post.Attempts(s.runtime)
+    with post.admission(s.runtime, question.to):
+        assert restarted.settle_replies(s.store, question.to, [question])
+    archived, = restarted.all()
+    assert archived.path.read_bytes() == before
+    assert (archived.result, archived.detail, archived.accepted) == ('replied', own.id, False)
+
+
 def test_finished_settled_files_move_unchanged_and_history_still_delivers_once(tmp_path):
     s = service(tmp_path)
     message, attempt, journal = delivery(s)

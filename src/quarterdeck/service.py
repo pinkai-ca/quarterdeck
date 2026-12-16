@@ -1572,8 +1572,9 @@ class Service:
                                 results = candidates.results()
                                 if not self.attempts.inventory_complete():
                                     service_wait.defer(self)
-                            pending = [m for m in self.attempts.undelivered(self.store, seat.name, results=results)
-                                       if self._due(m, seat)]
+                            replied = []
+                            waiting = self.attempts.undelivered(self.store, seat.name, results=results, replied=replied)
+                            pending = [m for m in waiting if self._due(m, seat)]
                             observation = notices.observation_for_selection()
                     if launch_held:
                         service_wait.defer(self)
@@ -1608,9 +1609,12 @@ class Service:
                         Service.desk_watch_absence(self, seat)
                         Service.refused_fresh_clear(self, seat)
                         continue
+                    if replied:
+                        with post.suspend_reading(), post.admission(self.runtime, seat.name):
+                            self.attempts.settle_replies(self.store, seat.name, replied)
                     if pending and seat.is_up:
                         service_wait.defer(self)
-                        with notices.selected(observation):
+                        with notices.selected(observation, pending):
                             self.deliver(seat, pending)
                     elif getattr(self, 'batch_tried', None):
                         self.batch_tried.pop(seat.name, None)
@@ -2006,6 +2010,10 @@ class Service:
                     return f'{message.short} to {seat.name} · {held}'
                 if program_rollout.fresh_candidate_delivery_wait(seat, self.store, getattr(self, 'attempts', None), message):
                     return f'{message.short} to {seat.name} · waits: its order starts on the next program release'
+                if (message.obligation and not resend and not pending_delivery.retyping(seat.name, message.id)
+                        and not post_notices.still_selected(self.store, seat.name, message)
+                        and self.attempts.settle_replies(self.store, seat.name, [message])):
+                    return f'{message.short} to {seat.name} · already replied'
                 bound = pending_delivery.current_identity(seat)
                 if bound is None:
                     return f'{seat.name}: current pane/process/launch unproved; message waits unread'

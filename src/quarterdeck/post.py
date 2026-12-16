@@ -493,12 +493,12 @@ def as_read(imports: dict, identifier: str) -> dict:
 
 
 def parties(runtime: Path, message: Message) -> set[str]:
-    """The seats whose post admission a save of ``message`` takes (Store._admitted): its addressee, and a closing
-    report's sender, since a closing report is by the order's addressee, regardless of report recipient."""
+    """Admit a potential closing reply at its sender as well as its recipient. The sender may be the
+    addressee of the original order or question even when the reply goes to ship."""
     from .fleet_post import local_view
     viewed = local_view(runtime, message)
     names = {viewed.to}
-    if message.kind == 'report' and message.re:
+    if message.kind in ('report', 'answer') and message.re:
         names.add(viewed.sender)
     return names
 
@@ -1033,6 +1033,14 @@ class Store:
     def closing_report(self, order: Message) -> Message | None:
         """The report from the addressee that closes the order, if any."""
         return next((m for m in self.replies(order) if m.kind == "report" and m.sender == order.to), None)  # law: open-until-closed
+
+    def receipt_reply(self, message: Message, seat: str) -> Message | None:
+        """Only the addressee's own closing post proves receipt. Another answer can close a question."""
+        if message.to != seat or not message.obligation:
+            return None
+        kind = REPLY_VERB[message.kind]
+        return next((reply for reply in self.replies(message)
+                     if reply.re == message.id and reply.kind == kind and reply.sender == seat), None)
 
     def closing(self, message: Message) -> Message | None:
         """What closed a message, by the one rule of its kind (law: open-until-closed).
@@ -2159,16 +2167,18 @@ ACCEPTED = ("delivered", "queued", "launch", "watch")
 # next start carries it; uncertain could not tell, so it waits for a hand (law: one-door).
 UNSETTLED = ("unacted", "uncertain")
 # A message whose latest attempt reads one of these is never typed again by the service (law: one-door).
-HELD = (*ACCEPTED, "blind", None, "pending", "abandoned", "uncertain", "not-in-closed-record")
+HELD = (*ACCEPTED, "blind", None, "pending", "abandoned", "uncertain", "not-in-closed-record", "replied")
 
 
 def attempt_holds_delivery(result, *, for_launch=False):
+    if result == 'replied':
+        return not for_launch  # the launch applies its own closure and carriage rules
     return result in HELD or result == 'unacted' and not for_launch  # law: one-door
 
 
 @dataclass(frozen=True)
 class Attempt:
-    """One delivery attempt, written before the door types; its result written after."""
+    """A transport attempt opened before delivery, or a single finished receipt for a closing reply."""
 
     message: str
     seat: str
@@ -2218,6 +2228,47 @@ class Attempts:
                              wait=ship_locks.WAIT if wait is None else wait):
             yield
 
+    def _next_path(self, identifier, paths):
+        number = max((int(p.stem.rsplit('-', 1)[1]) for p in paths), default=0) + 1
+        return self.dir / f"{identifier}-{number}.json"
+
+    def settle_replies(self, store: Store, seat: str, messages, *, wait=None) -> bool:
+        """Under seat admission, check the selected posts again before recording any receipts.
+
+        A true result also stops a stale door candidate if transport or a previous receipt won the race.
+        Only the delivery owners call this. No transient opening, watch marker or shutdown claim is made.
+        """
+        if not messages:
+            return False
+        with reading_pass(store=store, fresh=True):
+            replies = {}
+            for message in messages:
+                if message.to != seat or store.get(message.id) != message:
+                    raise ShipError('delivery address or message changed during selection')
+                if reply := store.receipt_reply(message, seat):
+                    replies[message.id] = reply.id
+            if (post_dir.under_post(store.dir) and not store.inventory_complete()) or not reading_names_complete():
+                raise ShipError('incomplete post inventory at delivery admission')
+        if not replies:
+            return False
+        with self._locked(wait):
+            history = {identifier: [] for identifier in replies}
+            for attempt in self._all_current():
+                if attempt.message in history:
+                    history[attempt.message].append(attempt)
+            if not self.inventory_complete():
+                raise ShipError('incomplete attempt inventory at delivery admission')
+            for identifier, previous in history.items():
+                # Preserve every transport, including one opened since selection and an explicit watch reoffer.
+                if any(a.result not in ('withheld', 'cancelled') for a in previous):
+                    continue
+                path = self._next_path(identifier, (a.path for a in previous))
+                if post_dir.exists(path):
+                    raise ShipError('conflicting attempt filename at delivery admission')
+                self._write(Attempt(identifier, seat, now().isoformat(timespec='microseconds'),
+                                    result='replied', detail=replies[identifier], path=path))
+        return True
+
     def open(self, message: Message, seat: str, pane: str | None, pid: int | None, launched_at: str | None, *,
              wait: float | None = None, watch_generation: str | None = None) -> Attempt:
         with self._locked(wait):
@@ -2226,9 +2277,8 @@ class Attempts:
             history = [path for path in post_dir.json_paths(self.dir) if path.name.startswith(prefix)]
             history += [a.path for name, a in self._retired().items()
                         if name.startswith(prefix) and name.endswith('.json')]
-            number = max((int(p.stem.rsplit('-', 1)[1]) for p in history), default=0) + 1
             attempt = Attempt(message.id, seat, at.isoformat(timespec="microseconds"), pane, pid, launched_at,
-                              path=self.dir / f"{message.id}-{number}.json")
+                              path=self._next_path(message.id, history))
             data = {k: v for k, v in asdict(attempt).items() if k != "path"}
             if watch_generation is not None:
                 from . import inbox_watch
@@ -2248,7 +2298,7 @@ class Attempts:
             current = Attempt(**json.loads(post_dir.read_text(source)), path=source)
             if source.parent != self.dir:
                 return current  # retired finished evidence is immutable
-            if current.result in ("abandoned", "not-in-closed-record", *UNSETTLED):
+            if current.result in ("abandoned", "not-in-closed-record", "replied", *UNSETTLED):
                 return current  # terminal even if an old door/watch finishes after cleanup or a receipt
             done = replace(attempt, result=result, detail=detail)
             if done == current:
@@ -2278,7 +2328,7 @@ class Attempts:
     def settle_unresolved(self, expected: list[Attempt], detail: str) -> list[Attempt] | None:
         """Abandon matching unresolved attempts, preserving every terminal verdict."""
         unresolved = {None, 'pending', 'blind', 'typed', 'queued', 'withheld', 'cancelled'}
-        terminal = {'delivered', 'watch', 'launch', 'abandoned', 'not-in-closed-record', *UNSETTLED}
+        terminal = {'delivered', 'watch', 'launch', 'abandoned', 'not-in-closed-record', 'replied', *UNSETTLED}
         with self._locked():
             updated, writes = [], []
             for original in expected:
@@ -2321,7 +2371,7 @@ class Attempts:
                     if (current.message, current.seat, current.at, current.pane, current.pid, current.launched_at) != (
                             original.message, original.seat, original.at, original.pane, original.pid, original.launched_at):
                         return 'superseded'
-                    if current.result in {'delivered', 'withheld', 'cancelled', 'abandoned',
+                    if current.result in {'delivered', 'withheld', 'cancelled', 'abandoned', 'replied',
                                           'unacted', 'carried', 'launch', 'uncertain', 'unsettled'}:
                         return 'superseded'
                     return 'retry'  # still-unresolved progress made this snapshot stale
@@ -2345,16 +2395,17 @@ class Attempts:
     def abandon(self, seat: str, detail: str, *, attempts=None) -> list[Attempt]:
         """Plan from the supplied inventory, but read each candidate again under the write lock."""
         changed = []
+        terminal = ('delivered', 'launch', 'watch', 'abandoned', 'not-in-closed-record', 'replied')
         with self._locked():
             for attempt in self.all() if attempts is None else attempts:
-                if attempt.path.parent != self.dir or attempt.seat != seat or attempt.result in ("delivered", "launch", "watch", "abandoned", "not-in-closed-record"):
+                if attempt.path.parent != self.dir or attempt.seat != seat or attempt.result in terminal:
                     continue
                 if attempts is not None:
                     source = attempt_path(self.dir.parent.parent, attempt.path.name)
                     if source.parent != self.dir:
                         continue
                     attempt = Attempt(**json.loads(post_dir.read_text(source)), path=source)
-                    if attempt.seat != seat or attempt.result in ("delivered", "launch", "watch", "abandoned", "not-in-closed-record"):
+                    if attempt.seat != seat or attempt.result in terminal:
                         continue
                 done = replace(attempt, result="abandoned",
                                detail=f"{detail}; previous result: {attempt.result or 'unfinished'}")
@@ -2608,15 +2659,21 @@ class Attempts:
         """Attempts with no result: the service died between typing and confirming."""
         return [a for a in self.all() if a.result is None]
 
-    def undelivered(self, store: Store, seat: str, *, results=None, for_launch=False) -> list[Message]:
+    def undelivered(self, store: Store, seat: str, *, results=None, for_launch=False, replied=None) -> list[Message]:
         """What is addressed to the seat and never reached it, oldest first.
 
         A blind message waits for a hand, one with an attempt still open is being judged, so
         neither is sent again by the service (law: one-door); an acknowledgment claims and
-        never wakes, so it is never delivered at all (law: open-until-closed).
+        never wakes, so it is never delivered at all (law: open-until-closed). A delivery owner can collect
+        otherwise eligible messages with closing replies for settlement outside this read-only pass.
         """
         results = self.latest() if results is None else results
+        if for_launch:
+            return self._waiting(store, seat, results, for_launch, replied)
+        with reading_pass(store=store):
+            return self._waiting(store, seat, results, for_launch, replied)
 
+    def _waiting(self, store, seat, results, for_launch, replied):
         def skipped(identifier: str) -> bool:
             # No attempt and an unfinished attempt are distinct observations.
             return identifier in results and attempt_holds_delivery(results[identifier], for_launch=for_launch)
@@ -2643,6 +2700,17 @@ class Attempts:
             hold = delivery_hold.in_force(runtime, store, seat) if any(map(delivery_hold.ordinary, waiting)) else None
             if hold is not None:
                 waiting = [m for m in waiting if not delivery_hold.ordinary(m, hold)]
+
+            def needs_delivery(message):
+                if not message.obligation or results.get(message.id) == 'resend':
+                    return True
+                if store.receipt_reply(message, seat) is None:
+                    return True
+                if replied is not None:
+                    replied.append(message)
+                return False
+
+            waiting = [m for m in waiting if needs_delivery(m)]
         # Settlement can affect only informational ship reports still eligible
         # for delivery. Accepted history must not trigger another notice scan.
         if not any(m.sender == SHIP and m.kind == 'report' for m in waiting):
@@ -2863,10 +2931,16 @@ def watch_retirement_warning(path: Path, generation: str) -> None:
 def operator_ready(runtime: Path, operator: str) -> tuple[list[Message], list[Attempt], set[str]] | None:
     """Claim mail already waiting for a person's shell without arming a seat's watch."""
     store, attempts = Store(runtime), Attempts(runtime)
-    with admission(runtime, operator):
+    with admission(runtime, operator), suspend_reading():
         inventory = attempts.all()
         results = attempts.latest(operator, attempts=inventory)
-        messages = read_operator_inbox(store, lambda view: attempts.undelivered(view, operator, results=results))
+
+        def select(view):
+            replied = []
+            return attempts.undelivered(view, operator, results=results, replied=replied), replied
+
+        messages, replied = read_operator_inbox(store, select)
+        attempts.settle_replies(store, operator, replied)
         if not messages:
             return None
         # Count prior deliveries before this batch adds its own attempts.
@@ -2912,8 +2986,10 @@ def wait_batch(runtime: Path, seat: str, interval: float = 1.0, stop_after: floa
                 # Read under the admission, as before; the attempts are read in full only when they may have changed.
                 # One reading pass per check: imports and forwarded are listed once, after the store is loaded,
                 # not walked three times for every message the seat ever received. It ends before anything opens.
-                with reading_pass(store=store, attempts=attempts):
-                    waiting = attempts.undelivered(store, seat, results=look.latest())
+                replied = []
+                with reading_pass(store=store, attempts=attempts, fresh=True):
+                    waiting = attempts.undelivered(store, seat, results=look.latest(), replied=replied)
+                attempts.settle_replies(store, seat, replied)
                 if waiting:
                     if bind is not None:  # the seat's own waiter binds its live generation first (retain_offered)
                         try:

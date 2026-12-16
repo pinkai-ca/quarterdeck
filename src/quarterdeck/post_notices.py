@@ -332,14 +332,16 @@ class DeliveryPass:
             self.watch.close()
 
     @contextmanager
-    def selected(self, observation):
+    def selected(self, observation, pending=()):
         self.observation = observation
+        self.pending = {message.id: message for message in pending}
         token = _DELIVERY.set(self)
         try:
             yield
         finally:
             _DELIVERY.reset(token)
             self.observation = None
+            self.pending = {}
 
     def excludes(self, message, seat):
         if not self.observation:
@@ -366,6 +368,13 @@ class DeliveryPass:
                     and fleet_post.address(raw.sender, None)[0] == sender and self.generation() == before)
         except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
             return False
+
+
+def still_selected(store, seat, message):
+    """Reuse the negative reply check only for the exact candidate under an unchanged store watch."""
+    check = _DELIVERY.get()
+    return (check is not None and check.store is store and check.pending.get(message.id) is message
+            and check.excludes(message, seat))
 
 
 def delivery_settled(store, seat, message, *, resend=False):
