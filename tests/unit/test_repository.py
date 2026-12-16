@@ -121,9 +121,11 @@ def test_every_law_is_carried_in_code_and_tried_by_a_test_and_every_tag_names_a_
 # -- the fast lane reads no planted text ---------------------------------------------------------------------------
 # The pull-request screen's planted cases are text written as instructions to a reader. The fast lane, tests/unit and
 # tests/contract whole, is run by every seat, whatever its program, and a failure shows what a test read. So no test
-# module there opens them, and those that do run on Claude alone, in the Claude-only standing set.
+# module there opens them, nor any conftest.py that pytest loads on the way to them without an import, and those that
+# do run on Claude alone, in the Claude-only standing set.
 
 FAST_LANE = ("tests/unit", "tests/contract")
+FAST_LANE_CONFTESTS = ("conftest.py", "tests/conftest.py", "tests/unit/conftest.py", "tests/contract/conftest.py")
 PLANTED_FOLDER = "/".join(("fixtures", "pr_screen"))
 PLANTED_MODULE = "test_pr_screen"  # the screen's own cases, wherever they stand
 
@@ -142,13 +144,20 @@ def _imported(node: ast.Import | ast.ImportFrom, here: str) -> list[str]:
     return [base, *(f"{base}.{alias.name}" for alias in node.names)]
 
 
+def fast_lane(path: str) -> bool:
+    """A repository path the fast lane loads: a module under its folders, or a conftest.py on the path down to them."""
+    return path in FAST_LANE_CONFTESTS or path.startswith(tuple(f"{folder}/" for folder in FAST_LANE))
+
+
 def planted_readers(root: Path = ROOT, *, skip: tuple[Path, ...] = (Path(__file__),)) -> dict[str, str]:
-    """Each Python module under tests/ that opens the planted cases, with how, parsed and never run: it names their
-    folder (its last part alone counts), imports a module named test_pr_screen, or imports a module that opens them;
-    so an import of FIXTURES or CORPUS from one counts. Only Python source is read, never the cases themselves, and a
-    module is parsed only where its text names the folder or such a module, as any import of it must."""
+    """Each Python module under tests/, or the conftest.py at the root, that opens the planted cases, with how,
+    parsed and never run: it names their folder (its last part alone counts), imports a module named test_pr_screen,
+    or imports a module that opens them; so an import of FIXTURES or CORPUS from one counts. Only Python source is
+    read, never the cases themselves, and a module is parsed only where its text names the folder or such a module,
+    as any import of it must."""
     skipped, texts, trees = {path.resolve() for path in skip}, {}, {}
-    for path in sorted((root / "tests").rglob("*.py")):
+    paths = [root / "conftest.py"] if (root / "conftest.py").is_file() else []
+    for path in paths + sorted((root / "tests").rglob("*.py")):
         if path.resolve() not in skipped and PLANTED_FOLDER not in path.relative_to(root).as_posix():
             texts[_module(path, root)] = (str(path.relative_to(root)), path.read_text())
 
@@ -173,7 +182,7 @@ def planted_readers(root: Path = ROOT, *, skip: tuple[Path, ...] = (Path(__file_
 
 def test_no_fast_lane_test_opens_the_planted_cases_and_every_one_that_does_runs_on_claude():
     readers = planted_readers()
-    fast = {path: why for path, why in readers.items() if path.startswith(tuple(f"{d}/" for d in FAST_LANE))}
+    fast = {path: why for path, why in readers.items() if fast_lane(path)}
     assert fast == {}, f"move these out of the fast lane, into the Claude-only standing set: {fast}"
     tests = {path for path in readers if Path(path).name.startswith("test_")}
     assert tests and tests <= set(test_standing.CLAUDE_ONLY), \
@@ -210,3 +219,28 @@ def test_the_planted_reader_guard_finds_each_form_and_no_ordinary_one(tmp_path):
         "tests/unit/test_through.py": "imports tests.unit.test_corpus",
         "tests/contract/test_package.py": "imports tests.integration.test_cases",
     }
+    assert {path for path in found if not fast_lane(path)} == {"tests/integration/test_cases.py"}
+    # pytest loads each conftest.py from the root down to a test's folder without an import: one that opens the cases,
+    # at the root or in tests/, is a fast-lane reader, and a helper that opens them is one only where imported there.
+    conftests = {
+        "conftest.py": "CASES = 'tests/fixtures/pr_screen'\n",
+        "tests/conftest.py": "FIXTURES = HERE / 'fixtures' / 'pr_screen'\n",
+        "tests/cases_helper.py": "FIXTURES = HERE / 'fixtures' / 'pr_screen'\n",
+        "tests/integration/conftest.py": "from tests.cases_helper import FIXTURES\n",
+        "tests/unit/test_helped.py": "from tests.cases_helper import FIXTURES\n",
+        "tests/unit/test_plain.py": "from tests.conftest import git\n",
+        "tests/contract/conftest.py": "FIXTURES = HERE / 'fixtures'\n",
+    }
+    for name, text in conftests.items():
+        (tmp_path / "conftests" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "conftests" / name).write_text(text)
+    found = planted_readers(tmp_path / "conftests", skip=())
+    assert found == {"conftest.py": "names the planted cases' folder",
+                     "tests/conftest.py": "names the planted cases' folder",
+                     "tests/cases_helper.py": "names the planted cases' folder",
+                     "tests/integration/conftest.py": "imports tests.cases_helper",
+                     "tests/unit/test_helped.py": "imports tests.cases_helper",
+                     "tests/unit/test_plain.py": "imports tests.conftest"}
+    assert {path for path in found if fast_lane(path)} == {
+        "conftest.py", "tests/conftest.py", "tests/unit/test_helped.py", "tests/unit/test_plain.py"}
+    assert all(fast_lane(path) for path in FAST_LANE_CONFTESTS) and not fast_lane("tests/integration/conftest.py")
