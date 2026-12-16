@@ -7,9 +7,11 @@ proved prefix everything is current, and the move holds, naming why. Its notice 
 Each measured family is read by the production reader from generated records of its 2.1.331 form, and decided by the
 production wall reading: the ended launch's stopped notices (twice over, which closed history does not pass), a Bash
 relaunch broken before its stopped carrier, a watch completion left absorbed at its turn's end, and the task queue's
-held forms (enqueue-unproved, queue-disposition-unproved, intervening-turn, recorded-carrier-unmatched). The seat, its
-screen, the wall, the teardown record and the prefix proof are stand-ins; the prefix proof alone is set by each test,
-as the launch's companion would give it. No record of any seat, and no process, is read.
+held forms (enqueue-unproved, intervening-turn, recorded-carrier-unmatched). A popAll naming no queued item
+(queue-disposition-unproved) is a possible input of the person and holds by name wherever it lies. In the measured forms
+no current item passes: each task a current notice names carries other evidence beside its held notice. The seat, its
+screen, the wall, the teardown record and the prefix proof are stand-ins; the prefix proof alone is set by each test, as
+the launch's companion would give it. No record of any seat, and no process, is read.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ UNBOUND_EVENT = 'event_00000000-0000-4000-8000-0000000000f1'
 NOTICE = ('moved to pool pool-oak from synthetic at its wall; background notices that may not reach the new process, '
           'kept in the old conversation: ')
 HELD = 'background notices held: '
-QUEUE_FORMS = ('enqueue-unproved', 'queue-disposition-unproved', 'intervening-turn', 'recorded-carrier-unmatched')
+QUEUE_FORMS = ('enqueue-unproved', 'intervening-turn', 'recorded-carrier-unmatched')
 ALL = 10_000  # a proved prefix past every row of the generated record
 
 
@@ -107,8 +109,9 @@ def queue_form(tmp_path, form):
 def slug_absorbed(tmp_path, *, closed=True, slug=True, later=()):
     """The measured absorbed Bash completion (a thinking-start turn, its removal and its queued_command attachment),
     its attachment carrying the measured slug that the queue's absorption does not read and the ledger does: the
-    notice is held, its own task left unknown, and its slot natively linked. CLOSED: the turn ends dated, so the hold
-    is discharged; otherwise the provider's limit refusal ends the turn on the attachment, the last row of its chain.
+    notice is held (absorbed-carrier-unproved, never discharged), its slot natively linked, and its own task left
+    unknown by the held notice and by the notice's own unmeasured evidence. CLOSED: the turn ends dated; otherwise the
+    provider's limit refusal ends the turn on the attachment, the last row of its chain.
     One launch, before every row."""
     start, sequence, tail = base_forms.absorbed_bash_transcript()
     if slug:
@@ -280,35 +283,46 @@ def current(monkeypatch, sole=True):
     monkeypatch.setattr(process_tree, 'sole_watch', lambda seat, launched: sole)
 
 
-def test_a_closed_turn_moves_past_its_discharged_notice_and_that_notices_own_task(walled, tmp_path, monkeypatch):
+OTHER_EVIDENCE = f'{HELD}a task invalidated by other evidence'
+
+
+def slug_task_errors(path):
+    return sorted(claude._Reader(path).background.tasks[base_forms.SHELL_CALL].evidence_errors)
+
+
+def test_a_closed_turns_absorbed_notice_is_placed_and_linked_but_holds_on_its_tasks_other_evidence(walled, tmp_path,
+                                                                                                  monkeypatch):
     path, launch_fields = slug_absorbed(tmp_path)
-    harness = claude.ClaudeHarness()
-    proof = harness.background_notice_turn(path)
-    assert proof is not None and proof.reason is None, harness.background_notice_blocker(path)
-    assert [item.kind for item in proof.items] == ['consumed'] and all(item.proved for item in proof.items)
-    assert [task.phase for task in proof.tasks] == ['unknown']
+    proof = claude.ClaudeHarness().background_notice_turn(path)
+    assert proof is not None and proof.reason == 'task notification queue unresolved', 'the queue\'s own reading'
+    assert [(item.kind, item.proved, item.open) for item in proof.items] == [('held', True, False)]
+    assert all(type(line) is int and line > 1 for line in proof.items[0].lines), 'every row of it placed, past row 1'
+    assert [(task.phase, task.held_only) for task in proof.tasks] == [('unknown', False)]
+    assert slug_task_errors(path) == ['held-task-notification', 'unmeasured-or-conflicting-task-notification']
     move = seated(walled, path, launch_fields)
     current(monkeypatch)
     hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
-    assert hold is None and allowance == f'{service.BACKGROUND_NOTICES}: background task 1, consumed 1', hold
+    assert allowance is None and hold.dimension == 'queue-unknown' and hold.reason.endswith(OTHER_EVIDENCE), hold
     move.svc.failover()
-    assert move.moves == ['pool-oak'] and move.readies == ['pool-oak']
+    assert move.moves == [] and move.fresh == []
 
 
-def test_an_open_turn_moves_on_the_wall_only_refusal_candidate_and_its_full_proof(walled, tmp_path, monkeypatch):
+def test_an_open_turn_takes_the_wall_only_refusal_candidate_but_holds_on_its_tasks_other_evidence(walled, tmp_path,
+                                                                                                 monkeypatch):
     path, launch_fields = slug_absorbed(tmp_path, closed=False)
     harness = claude.ClaudeHarness()
     assert harness.limit_refused_turn(path) is None, 'the ordinary checked mark is unchanged: background work holds it'
     assert harness.wall_limit_refused_turn(path) is not None, harness.background_notice_blocker(path)
     proof = harness.background_notice_turn(path)
-    assert [item.proved for item in proof.items if item.kind == 'held'] and all(
-        item.proved for item in proof.items if item.kind == 'held')
+    assert [(item.kind, item.proved, item.open) for item in proof.items] == [('held', True, False)]
+    assert [(task.phase, task.held_only) for task in proof.tasks] == [('unknown', False)]
+    assert slug_task_errors(path) == ['held-task-notification', 'unmeasured-or-conflicting-task-notification']
     move = seated(walled, path, launch_fields)
     current(monkeypatch)
     hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
-    assert hold is None and allowance.startswith(f'{service.BACKGROUND_NOTICES}: background task 1'), hold
+    assert allowance is None and hold.dimension == 'turn-open' and hold.reason.endswith(OTHER_EVIDENCE), hold
     move.svc.failover()
-    assert move.moves == ['pool-oak'] and move.readies == ['pool-oak']
+    assert move.moves == [] and move.fresh == []
 
 
 @pytest.mark.parametrize('turn', ['closed', 'open'])
@@ -326,6 +340,23 @@ def test_the_native_link_positive_holds_on_every_other_doubt(walled, tmp_path, m
         prefix(monkeypatch, 0)
     hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
     assert hold is not None and allowance is None
+    move.svc.failover()
+    assert move.moves == [] and move.fresh == []
+
+
+def test_a_popall_naming_no_queued_item_holds_by_name_even_wholly_before_the_prefix(walled, tmp_path, monkeypatch):
+    """Which queued input a popAll returned to the draft is unknown: a possible input of the person, which holds
+    wherever it lies, the proved prefix past every row included."""
+    path, launch_fields = queue_form(tmp_path, 'queue-disposition-unproved')
+    harness = claude.ClaudeHarness()
+    assert harness.background_notice_turn(path) is None
+    assert harness.background_notice_blocker(path) == 'an unknown queue operation'
+    move = seated(walled, path, launch_fields)
+    prefix(monkeypatch, ALL)
+    monkeypatch.setattr(process_tree, 'sole_watch', lambda seat, launched: True)
+    hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
+    assert allowance is None and hold.dimension == 'queue-unknown'
+    assert hold.reason.endswith(f'{HELD}an unknown queue operation'), hold
     move.svc.failover()
     assert move.moves == [] and move.fresh == []
 
@@ -356,23 +387,26 @@ def test_a_task_invalidated_by_other_evidence_keeps_its_discharged_notice_from_p
 def test_a_repeated_opener_uuid_leaves_the_notice_unplaced_and_unproved(walled, tmp_path, monkeypatch):
     repeat = base_forms.row('system', 9, subtype='synthetic', uuid='synthetic-attachment')
     path, launch_fields = slug_absorbed(tmp_path, later=[repeat])
-    assert claude.ClaudeHarness().background_notice_turn(path) is None
+    proof = claude.ClaudeHarness().background_notice_turn(path)
+    assert [(item.kind, item.lines, item.proved) for item in proof.items] == [('held', None, False)]
     move = seated(walled, path, launch_fields)
     current(monkeypatch)
     hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
-    assert allowance is None and hold is not None
+    assert allowance is None and hold.reason.endswith(f'{HELD}a current held item without its own native link'), hold
 
 
-def test_a_measured_exact_dequeue_and_carrier_proves_its_link_but_its_tasks_other_evidence_holds(tmp_path):
+def test_the_measured_exact_dequeue_and_carrier_holds_before_any_link_on_unknown_tool_rows(tmp_path):
     """The measured restoration whose status the reader cannot take: the task is invalid by its own evidence, so its
-    later notice, dequeued at the exact head with its one recorded carrier, is held as an unproved owner. The slot's
-    native link and exact task link stand, and the task's other evidence keeps it held: in the measured forms a
+    later notice, dequeued at the exact head with its one recorded carrier, is held as an unproved owner; the reading's
+    tool rows are unknown besides, so the wall reader names that and judges no link: in the measured forms a
     registered, exactly linked dequeued notice is held only so, which is why no such current positive can pass."""
     record = restoration.saved(tmp_path, restoration.variant('nonempty-delta'), restoration.LAUNCHES)
-    proof = claude.ClaudeHarness().background_notice_turn(record)
-    assert proof is not None, claude.ClaudeHarness().background_notice_blocker(record)
-    assert any(item.proved for item in proof.items if item.kind == 'held')
-    assert any(task.phase == 'unknown' and not task.held_only for task in proof.tasks)
+    harness = claude.ClaudeHarness()
+    assert harness.background_notice_turn(record) is None
+    assert harness.background_notice_blocker(record) == 'unknown tool rows'
+    tasks = claude._Reader(record).background.tasks.values()
+    assert [sorted(task.evidence_errors) for task in tasks if task.phase == 'unknown'] == [
+        ['held-task-notification', 'unmeasured-or-conflicting-task-status']]
 
 
 def carrier_twice(tmp_path):

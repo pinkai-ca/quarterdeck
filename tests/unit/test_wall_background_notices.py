@@ -293,6 +293,29 @@ def test_the_wall_reading_names_the_allowance_or_what_holds_it(monkeypatch):
     assert Service._wall_move_reading(svc, seat) == (None, service.CLOSED_HISTORY), 'the earlier allowances first'
 
 
+@pytest.mark.parametrize('where', ['launch', 'reader', 'screen'])
+def test_any_unexpected_failure_of_the_proof_holds_in_one_fixed_reason(monkeypatch, where):
+    items = [Item('stopped', (3,))]
+    if where == 'screen':
+        monkeypatch.setattr(idle, 'at_rest', lambda shown: (_ for _ in ()).throw(LookupError('synthetic')))
+        assert held(monkeypatch, items) == 'a box not proved empty', 'the screen keeps its own fixed reason'
+        return
+    seat = SimpleNamespace(name='quill', session=SimpleNamespace(human=True), pool=SimpleNamespace(name='synthetic'),
+                           launched=lambda: SimpleNamespace(at=AT.isoformat(), pool='synthetic'),
+                           record=lambda: Path('/synthetic/record.jsonl'),
+                           harness=SimpleNamespace(background_notice_turn=lambda record: object()))
+    if where == 'launch':
+        seat.launched = lambda: (_ for _ in ()).throw(LookupError('synthetic'))  # raised inside the reading's try
+    svc = Service.__new__(Service)
+    svc.ledger = object()
+    monkeypatch.setattr(quota, 'current_walled', lambda *args: True)
+    monkeypatch.setattr(Service, '_wall_evidence', staticmethod(lambda *args: 'stable'))
+    monkeypatch.setattr(Service, '_proved_prefix_rows', staticmethod(lambda *args: 10))
+    monkeypatch.setattr(idle, 'move_reading', lambda target: (reading(), idle.Hold('queue-unknown', 'synthetic')))
+    # 'reader': a proof of no measured shape fails after the reading's try, where it reads the proof's reason
+    assert Service._background_notices_proved(svc, seat) == (None, 'the proof failed')
+
+
 def test_the_evidence_refuses_another_launch_and_names_a_missing_companion(tmp_path):
     from quarterdeck import trusted_files
     trusted = tmp_path / 'trusted'
