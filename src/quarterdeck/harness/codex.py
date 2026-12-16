@@ -1343,6 +1343,11 @@ class FramedScreen(Screen):
 
 
 @dataclass(frozen=True)
+class _FramedCapture(FramedScreen):
+    """The door also supplied the pane width and it matched both rules."""
+
+
+@dataclass(frozen=True)
 class _PlainCapture(Screen):
     """The width supplied by the door for a plain composer. No rule or row length establishes it."""
 
@@ -1554,11 +1559,16 @@ def _background_177_steps(screen, lines: list[str]) -> tuple[tuple[tuple[str, in
 
 
 def _background_178_steps(screen):
-    """Only the measured unframed zero. The live terminal occupied row 41 until process exit."""
+    """In both measured captures the live terminal occupied row 41 until process exit.
+
+    Only three status rows were measured in the frame. Shorter framed statuses must start at row 46
+    and leave only blanks below, or the hold remains. Counts, terminal text and activity always refuse
+    a framed rest reading. A plain status ends at row 48 and leaves any padding above.
+    """
     lines = [row.rstrip(' ') for row in screen.text.removesuffix('\n').split('\n')]
     if len(lines) != 50:
         return None, 'height'
-    if not isinstance(screen, _PlainCapture) or screen.frame_width != 80:
+    if not isinstance(screen, (_PlainCapture, _FramedCapture)) or screen.frame_width != 80:
         return None, 'width'
     if lines[44] != '› ' + PLACEHOLDER:
         return None, 'placeholder'
@@ -1568,11 +1578,23 @@ def _background_178_steps(screen):
         return None, 'count'
     if any('esc to interrupt' in row or ACTIVITY_ELAPSED.search(row) for row in lines):
         return None, 'activity'
-    if any(lines[40:44]) or lines[45]:
+    if any(lines[40:43]):
         return None, 'rest-gap'
-    # The status ends against the footer. Only leading blanks in its three rows are padding.
-    start = next((i for i in range(46, 49) if lines[i]), 49)
-    status = lines[start:49]
+    if isinstance(screen, _FramedCapture):
+        rules = [i for i, row in enumerate(lines) if COMPOSER_RULE.fullmatch(row.strip())]
+        if rules != [43, 45] or not lines[43] == lines[45] == '─' * screen.frame_width:
+            return None, 'rules'
+        if any(re.search(r'\bterminals?\b', row, re.IGNORECASE) for row in lines):
+            return None, 'count'
+        status = lines[46:49]
+        while status and not status[-1]:
+            status.pop()
+    else:
+        if lines[43] or lines[45]:
+            return None, 'rest-gap'
+        # Only the plain form permits padding before the status.
+        start = next((i for i in range(46, 49) if lines[i]), 49)
+        status = lines[start:49]
     if not status or not STATUS_LINE.match(status[0]):
         return None, 'status'
     if (any(_row_class(row, screen.frame_width) != 'indented-2' for row in status)
@@ -1826,10 +1848,13 @@ class CodexHarness(Harness):
         if isinstance(screen, FramedScreen) and screen.frame_width != width:
             return Screen(text, box=None, unknown=FRAME_UNMATCHED,
                           shows={**screen.shows, "model": screen.shown_model})
-        # Keep the door's actual width for the unframed resting composer. Preserve every reading field.
-        if (type(screen) is Screen and screen.box == '' and screen.working is False and type(width) is int
+        # Preserve the door's width witness separately from the rule length visible to screen(text).
+        if (screen.box == '' and screen.working is False and type(width) is int
                 and width == 80 and text.removesuffix('\n').count('\n') == 49):
-            return _PlainCapture(**vars(screen), frame_width=width)
+            if type(screen) is FramedScreen:
+                return _FramedCapture(**vars(screen))
+            if type(screen) is Screen:
+                return _PlainCapture(**vars(screen), frame_width=width)
         return screen
 
     def screen(self, text: str) -> Screen:

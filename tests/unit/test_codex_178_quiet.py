@@ -7,7 +7,7 @@ import pytest
 from quarterdeck import idle
 from quarterdeck.door import Door
 from quarterdeck.harness import codex, codex_cases
-from .test_codex_background_177 import LONG, ONE, unread
+from .test_codex_background_177 import LONG, ONE, RULE, TWO, unread
 from .test_codex_completed_items_ordinary import ITEMS, completed, counted_message, row, summarized, versioned, write
 
 
@@ -108,27 +108,123 @@ def test_door_reads_live_and_exited_frames_of_one_terminal(status, widths):
     assert seat.harness.background(seat.harness.screen(plain.text), VERSION) is None
 
 
-def test_matching_rules_with_three_status_rows_hold_at_width():
-    status = (THREE_ROWS[0], LONG[1].replace('Generated', 'GeneratedX'), '  descriptions')
-    lines = rows(status)
-    lines[43] = lines[45] = '─' * 80
+# Both frames use three status rows. The generated title changes the two continuation widths.
+EXITED = (THREE_ROWS[0], LONG[1].replace('Generated', 'GeneratedExtra'), '  example')
+QUALIFICATION = (THREE_ROWS[0], LONG[1].replace('Generated', 'GeneratedX'), '  descriptions')
+
+
+def framed_rows(status=EXITED):
+    lines = rows()
+    lines[43] = lines[45] = RULE
+    lines[46:49] = [*status, *([''] * (3 - len(status)))]
+    return lines
+
+
+@pytest.mark.parametrize(('status', 'widths'), [
+    (EXITED, (76, 80, 9)), (QUALIFICATION, (76, 76, 14)), (UNWRAPPED, (32,)), (TWO_ROWS, (76, 14)),
+])
+def test_framed_exit_requires_the_door_width(status, widths):
+    lines = framed_rows(status)
     seat = seat_with(lines)
-    (state, hold, _), events = second(seat)
+    (state, hold, saw), events = second(seat)
     frame = events['screen']['screen']
     assert isinstance(frame, codex.FramedScreen) and idle.at_rest(frame)
+    padding = 3 - len(widths)
+    assert lines[46:49] == [*status, *([''] * padding)]
     assert seat.harness.footer_shape(frame) == dict(
-        width=80, status=76, count=2,
-        rows=[dict(cls='indented-2', cells=76), dict(cls='indented-2', cells=14)])
-    assert codex._status_wrapped(lines[46:49], frame.frame_width)
-    assert seat.harness.background_failure(frame, VERSION) == 'width'
+        width=80, status=widths[0], count=2,
+        rows=[dict(cls='indented-2', cells=n) for n in widths[1:]] + [dict(cls='blank', cells=0)] * padding)
+    assert codex._status_wrapped(lines[46:49 - padding], frame.frame_width)
+    assert seat.harness.background_failure(frame, VERSION) == 'passed'
+    assert events['background']['names'] == () and state.pending_tools == ()
+    assert hold is None and saw == 'nothing in the background'
+    assert second(seat, own_watch_only=True)[0][1].dimension == 'tools-unknown'
+
+    bare = seat.harness.screen(frame.text)
+    assert isinstance(bare, codex.FramedScreen) and vars(bare) == vars(frame)
+    assert seat.harness.background_failure(bare, VERSION) == 'width'
+    (state, hold, _), events = second(seat, screen=bare)
     assert events['background']['names'] is None and events['skip']['reason'] == 'unmeasured-form'
     assert state.pending_tools is None and hold.dimension == 'tools-unknown'
 
 
-def assert_held(lines):
-    (state, hold, _), events = second(seat_with(lines))
+def test_live_framed_terminal_and_prior_version_readings():
+    lines = framed_rows()
+    seat = seat_with(lines)
+    for count, old in ((ONE, (('terminal', 1),)), (TWO, (('terminal', 2),)), ('', ())):
+        lines[41] = count
+        screen = Door(seat).screen()
+        assert isinstance(screen, codex.FramedScreen) and idle.at_rest(screen)
+        assert seat.harness.background(screen, '0.177.1') == old
+        assert seat.harness.background(seat.harness.screen(screen.text), '0.177.1') == old
+        for version in ('0.166.0', '0.172.0', '0.178.1'):
+            assert seat.harness.background(screen, version) is None
+        if count:
+            assert seat.harness.background_failure(screen, VERSION) == 'count'
+            for watch in (True, False):
+                (state, hold, _), events = second(seat, own_watch_only=watch)
+                assert events['skip']['reason'] == 'unmeasured-form' and events['background']['names'] is None
+                assert state.pending_tools is None and hold.dimension == 'tools-unknown'
+
+
+def assert_held(lines, width=80):
+    (state, hold, _), events = second(seat_with(lines, width))
     assert 'screen' in events and state.pending_tools is None
     assert hold.dimension == 'tools-unknown' and events.get('background', {}).get('names') is None
+
+
+@pytest.mark.parametrize('index,value', [
+    (40, '  extra'), (41, '  extra'), (42, '  extra'), (39, ONE), (42, TWO),
+    (41, TWO.replace('2', '0')), (41, ONE.replace('terminal', 'terminals')),
+    (41, ONE.replace('/ps to view', '/ps to see')), (1, '  1 background'), (1, '  background terminal'),
+    (1, '• Working (3s • esc to interrupt)'), (1, '  delayed (5s)'), (41, '  inbox watch'),
+    (1, RULE), (39, '  ' + RULE[:20]), (1, '  Terminal running'), (39, '  terminals'),
+    (43, ''), (45, ''), (43, RULE[:-1]), (45, ' ' + RULE), (43, '━' * 80),
+    (44, '› draft'), (44, '› '), (46, EXITED[0].replace('high', 'high fast')),
+    (47, '  short'), (47, ''), (48, '  • Working (5s)'), (48, '   example'), (48, ' example'),
+    (48, '  ' + 'x' * 79), (49, '  ? for shortcuts'),
+])
+def test_framed_near_misses_hold(index, value):
+    lines = framed_rows()
+    lines[index] = value
+    assert_held(lines)
+
+
+@pytest.mark.parametrize('status', [UNWRAPPED, TWO_ROWS, EXITED])
+@pytest.mark.parametrize('index,value', [(1, RULE), (41, ONE), (39, '  terminal'), (1, '  Working (5s)')])
+def test_framed_padding_cannot_mask_other_evidence(status, index, value):
+    lines = framed_rows(status)
+    lines[index] = value
+    assert_held(lines)
+
+
+def test_only_trailing_blanks_in_the_framed_status_area():
+    for status in ((), ('', *TWO_ROWS), ('', *UNWRAPPED), ('', '', *UNWRAPPED),
+                   (TWO_ROWS[0], '', TWO_ROWS[1]), (*UNWRAPPED, '', '  text'), (*TWO_ROWS, RULE)):
+        assert_held(framed_rows(status))
+    for status in (UNWRAPPED, TWO_ROWS):
+        assert_held(framed_rows(status), None)
+        plain = rows()
+        plain[46:49] = [*status, *([''] * (3 - len(status)))]
+        assert_held(plain)
+
+
+def test_only_the_measured_framed_placement():
+    lines = framed_rows()
+    for width in (None, 79, 81):
+        assert_held(lines, width)
+    for other in (lines[1:], [''] + lines, lines + [''], lines[:43] + [lines[44]] + lines[46:]):
+        assert_held(other)
+    # A ready composer one row lower with a valid two-row status still has the wrong geometry.
+    ready = lines[:43] + ['', RULE, lines[44], RULE, *TWO_ROWS, lines[49]]
+    assert len(ready) == 50 and idle.at_rest(Door(seat_with(ready)).screen())
+    assert_held(ready)
+    lines[39] = lines[41] = ONE
+    assert_held(lines)
+    lines = framed_rows()
+    lines[43] = lines[45] = RULE[:-1]
+    assert_held(lines, 79)
+    assert_held(lines)
 
 
 @pytest.mark.parametrize('status', [UNWRAPPED, TWO_ROWS, THREE_ROWS])
@@ -200,8 +296,9 @@ def test_exact_row_count_and_last_footer(status):
 
 @pytest.mark.parametrize('change', [dict(queued=1), dict(unknown='unknown'), dict(interruption='question'),
                                      dict(fresh='new'), dict(starting=True), dict(box='text'), dict(working=True)])
-def test_rest_cannot_override_other_screen_evidence(change):
-    seat = seat_with(rows())
+@pytest.mark.parametrize('layout', [rows, framed_rows])
+def test_rest_cannot_override_other_screen_evidence(change, layout):
+    seat = seat_with(layout())
     screen = replace(Door(seat).screen(), **change)
     assert seat.harness.background(screen, VERSION) is None
     assert second(seat, screen=screen)[0][1].dimension == 'tools-unknown'
