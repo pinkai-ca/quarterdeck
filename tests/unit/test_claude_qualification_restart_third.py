@@ -27,6 +27,7 @@ from .test_claude_qualification_retry import MEND, NOW, RUNNING, first_unchanged
 
 Step = forms.Step
 THIRD_MEND = '3' * 40
+RETRY_RUNNING = '6' * 40  # the code the reviewed retry ran: older than THIRD_MEND, which RUNNING contains
 OFFICER = SimpleNamespace(seat='una', how='the first officer in its own seat')
 REAL_ADMIT = retry_caller.admit
 
@@ -52,11 +53,15 @@ class ThirdTransport(Transport):
 
 
 def take(world, message, transport, *, attempt=2, mend=MEND, **options):
+    # Three distinct commits, in order: the reviewed retry ran RETRY_RUNNING, the third mend descends from it, and the
+    # code that runs the third attempt (RUNNING) contains that mend. Each attempt runs its own code, and only those
+    # directed edges hold.
+    current = RUNNING if attempt == 3 else RETRY_RUNNING
     options.setdefault('now', lambda: NOW)
-    options.setdefault('running', lambda: RUNNING)
-    options.setdefault('contains', lambda found, commit: (found, commit) == (mend, RUNNING))
+    options.setdefault('running', lambda: current)
+    options.setdefault('contains', lambda found, commit: (found, commit) == (mend, current))
     if attempt == 3:  # the third mend descends strictly from the code the reviewed retry ran
-        options.setdefault('descends', lambda previous, found: (previous, found) == (RUNNING, mend))
+        options.setdefault('descends', lambda previous, found: (previous, found) == (RETRY_RUNNING, mend))
     return qualification.retry(world.origin, world.candidate.sha256, message, attempt=attempt, transport=transport.open,
                                sweep=lambda: world.sweep, clock=lambda: world.now, **options)
 
@@ -467,17 +472,17 @@ def test_a_third_mend_must_descend_strictly_from_the_retrys_running_code(request
     def descends(previous, found):
         calls.append((previous, found))
         if when == 'lock' and len(calls) == 1:
-            return (previous, found) == (RUNNING, THIRD_MEND)  # the start passes; the lock sees the relation change
+            return (previous, found) == (RETRY_RUNNING, THIRD_MEND)  # the start passes; the lock sees it change
         if relation == 'uncertain':
             raise OSError('history cannot be read')
         return False  # older or unrelated: not a descendant
     if relation == 'equal':
-        mend_equal = RUNNING  # a mend equal to the retry's running code never descends strictly from it
+        mend_equal = RETRY_RUNNING  # a mend equal to the retry's running code never descends strictly from it
         with pytest.raises(qualification.RetryRefused, match=qualification.MEND_NOT_NEWER):
             take(world, third_review(world, mend=mend_equal), ThirdTransport(world), attempt=3, mend=mend_equal,
                  contains=lambda found, commit: True, descends=lambda previous, found: True)
     else:
         with pytest.raises(qualification.RetryRefused, match=qualification.MEND_NOT_NEWER):
             third(world, descends=descends)
-        assert calls and calls[0] == (RUNNING, THIRD_MEND)
+        assert calls and calls[0] == (RETRY_RUNNING, THIRD_MEND)
     assert not (world.folder / forms.THIRD_FOLDER / 'started.json').exists()

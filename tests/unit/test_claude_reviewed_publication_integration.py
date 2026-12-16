@@ -27,7 +27,7 @@ from quarterdeck.harness import claude_reviewed_publication as reviewed
 from tests.integration.test_claude_qualification_retry_installed import approve, declare
 from tests.unit.test_claude_qualification import DIRECT, run, staged_world, witnesses
 from tests.unit.test_claude_qualification_retry import FailingStart, RetryTransport
-from tests.unit.test_claude_qualification_third_attempt import THIRD_MEND, ResumeHold, ThirdTransport
+from tests.unit.test_claude_qualification_third_attempt import RETRY_RUNNING, THIRD_MEND, ResumeHold, ThirdTransport
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 MEND = '1' * 40
@@ -89,7 +89,8 @@ def prepare(tmp_path, monkeypatch, capsys, attempt, *, first_wave=False):
     assert run(world, FailingStart(world), prior=receipts).state == 'held'
     for name in [name for name in os.environ if name.startswith('QD_')]:
         monkeypatch.delenv(name)
-    monkeypatch.setattr(qualification, '_running_commit', lambda ship: RUNNING)
+    # With a third attempt to come, the reviewed retry runs its own earlier code (RETRY_RUNNING); otherwise RUNNING.
+    monkeypatch.setattr(qualification, '_running_commit', lambda ship: RETRY_RUNNING if attempt == 3 else RUNNING)
     monkeypatch.setattr(qualification, '_contains', lambda ship: lambda mend, commit: mend == MEND)
     monkeypatch.setattr(qualification, 'observe_sweep', lambda timer, clock: qualification.Sweep(False, None))
     transports = {2: RetryTransport if attempt == 2 else ResumeHold, 3: ThirdTransport}
@@ -100,10 +101,11 @@ def prepare(tmp_path, monkeypatch, capsys, attempt, *, first_wave=False):
     code, said, err = qd(world, capsys, 'release-qualify-claude-retry', world.digest, '--review', world.review)
     if attempt == 3:
         assert code == 1 and said.startswith('the reviewed retry held'), (said, err)
-        # One stubbed ancestry test serves both checks of the third attempt: the running code contains the third
-        # mend, and the third mend descends strictly from the code the reviewed retry ran (RUNNING, recorded in its
-        # started.json). Exactly these two ordered pairs hold.
-        ancestry = {(THIRD_MEND, RUNNING), (RUNNING, THIRD_MEND)}
+        # One stubbed ancestry test serves both checks of the third attempt, over three distinct commits in order:
+        # the reviewed retry ran RETRY_RUNNING (recorded in its started.json), the third mend descends from it, and
+        # the code that runs now (RUNNING) contains the third mend. Exactly these two directed edges hold.
+        monkeypatch.setattr(qualification, '_running_commit', lambda ship: RUNNING)
+        ancestry = {(RETRY_RUNNING, THIRD_MEND), (THIRD_MEND, RUNNING)}
         monkeypatch.setattr(qualification, '_contains', lambda ship: lambda ancestor, descendant:
                             (ancestor, descendant) in ancestry)
         world.review = third_review(world)
