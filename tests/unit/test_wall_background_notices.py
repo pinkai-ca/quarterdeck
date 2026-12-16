@@ -1,0 +1,278 @@
+"""A person's move at a wall past background notices (Service._background_notices_proved, process_tree).
+
+The rule, by parts, with stand-ins for the reader's proof, the seat and the process table:
+- an item every row of which lies in the launch's proved physical prefix is prior history and moves; a missing,
+  failed or changing prefix proof, or an item that cannot be placed, is current, and a current item moves only on
+  its own per-slot proof; an item still open always holds;
+- a prior background task needs qd's teardown record of the ended launch; a current one needs the final-boundary
+  process proof: no live descendant of the program but its one registered inbox watch and that watch's own shell;
+- the turn is closed, or open only in its proved limit refusal on this launch; queued typing, typing after the last
+  proved turn end and a box that is not empty each hold;
+- the move's notice names fixed kinds and counts, nothing else.
+Nothing here reads a real record or a real process.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import idle, launch_teardown, process_tree, quota, service
+from quarterdeck.harness import claude
+from quarterdeck.harness.types import State, Tokens, Turn
+from quarterdeck.service import BACKGROUND_NOTICES, Service
+
+AT = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+UNRESOLVED = 'task notification queue unresolved'
+Item, Task = claude.BackgroundItem, claude.BackgroundTask
+SECRET = 'synthetic private words that must never reach a notice'
+
+
+def turn(started=-20, ended=-10):
+    return Turn(index=0, started=AT + timedelta(seconds=started), ended=AT + timedelta(seconds=ended), input=SECRET,
+                reply=SECRET, model=None, tokens=Tokens())
+
+
+def reading(**changes):
+    values = dict(turn_open=False, queue_error=UNRESOLVED, queued=(), pending_tools=None, active_tools=(),
+                  last_input=SECRET, last_input_at=AT + timedelta(seconds=-15), completed_turns=(turn(),))
+    values.update(changes)
+    return State(**values)
+
+
+def screen(box=''):
+    return SimpleNamespace(box=box, working=False, queued=0, unknown=None, interruption=None, starting=False,
+                           fresh=None)
+
+
+def judged(monkeypatch, items=(), tasks=(), *, previous=None, refused=None, reason=UNRESOLVED, old=10, state=None,
+           dimension='queue-unknown', human=True, walled=True, box='', sole=True, teardown=True, launched_at=AT):
+    proof = claude.BackgroundNotices(tuple(items), tuple(tasks), previous, refused, reason)
+    launched = SimpleNamespace(at=(launched_at + timedelta(seconds=-60)).isoformat(), pool='synthetic', pid=101,
+                               start='77', pane='%1')
+    seat = SimpleNamespace(name='quill', session=SimpleNamespace(human=human), launched=lambda: launched,
+                           record=lambda: Path('/synthetic/record.jsonl'), pool=SimpleNamespace(name='synthetic'),
+                           trusted=Path('/synthetic/trusted'),
+                           harness=SimpleNamespace(background_notice_turn=lambda record: proof))
+    svc = Service.__new__(Service)
+    svc.ledger = object()
+    taken = state if state is not None else reading(queue_error=reason)
+    monkeypatch.setattr(quota, 'current_walled', lambda *args: walled)
+    monkeypatch.setattr(Service, '_proved_prefix_rows', staticmethod(lambda *args: old))
+    monkeypatch.setattr(idle, 'move_reading', lambda target: (taken, idle.Hold(dimension, 'synthetic hold')))
+    monkeypatch.setattr(service, 'Door', lambda target: SimpleNamespace(screen=lambda: screen(box)))
+    monkeypatch.setattr(process_tree, 'sole_watch', lambda target, launch: sole)
+    monkeypatch.setattr(launch_teardown, 'proved', lambda trusted, at: teardown and at == previous)
+    return Service._background_notices_proved(svc, seat)
+
+
+# -- the partition by the proved physical prefix ----------------------------------------------------------------
+
+def test_items_wholly_in_the_proved_prefix_are_prior_and_move(monkeypatch):
+    risk = judged(monkeypatch, [Item('stopped', (3,)), Item('held', (4, 5, 6)), Item('relaunch', (7, 8))], old=10)
+    assert risk == 'prior held 1, prior relaunch 1, prior stopped 1'
+
+
+@pytest.mark.parametrize('old', [0, 4], ids=['no-proved-prefix', 'prefix-ends-inside-the-item'])
+def test_an_item_not_wholly_in_a_proved_prefix_is_current_and_holds(monkeypatch, old):
+    assert judged(monkeypatch, [Item('held', (4, 5, 6))], old=old) is None
+
+
+def test_an_item_that_cannot_be_placed_is_current(monkeypatch):
+    assert judged(monkeypatch, [Item('stopped', None)], old=10) is None
+    assert judged(monkeypatch, [Item('stopped', ())], old=10) is None
+
+
+def test_a_current_item_moves_only_on_its_own_proof(monkeypatch):
+    assert judged(monkeypatch, [Item('held', (12, 13), proved=True)], old=10) == 'held 1'
+    assert judged(monkeypatch, [Item('held', (12, 13), proved=False)], old=10) is None
+    assert judged(monkeypatch, [Item('stopped', (3,)), Item('held', (12,), proved=True)], old=10) == \
+        'held 1, prior stopped 1'
+
+
+def test_an_open_item_holds_wherever_it_lies(monkeypatch):
+    assert judged(monkeypatch, [Item('pending', (3,), open=True)], old=10) is None
+    assert judged(monkeypatch, [Item('completion', None, proved=True, open=True)], old=10) is None
+
+
+# -- background tasks: teardown before the prefix, the process proof after it -----------------------------------
+
+def test_a_current_background_task_needs_the_final_boundary_process_proof(monkeypatch):
+    items = [Item('stopped', (3,))]
+    assert judged(monkeypatch, items, [Task(12, False)], sole=True) == 'background task 1, prior stopped 1'
+    assert judged(monkeypatch, items, [Task(12, False)], sole=False) is None
+    assert judged(monkeypatch, items, [Task(None, True)], sole=False) is None, 'an unplaced call is current'
+
+
+def test_a_prior_background_task_needs_the_ended_launchs_teardown(monkeypatch):
+    items, previous = [Item('stopped', (3,))], AT + timedelta(seconds=-600)
+    assert judged(monkeypatch, items, [Task(2, False)], previous=previous) == 'prior background task 1, prior stopped 1'
+    assert judged(monkeypatch, items, [Task(2, False)], previous=previous, teardown=False) is None
+    assert judged(monkeypatch, items, [Task(2, False)], previous=None) is None
+
+
+def test_no_task_needs_no_process_reading(monkeypatch):
+    assert judged(monkeypatch, [Item('stopped', (3,))], sole=False) == 'prior stopped 1'
+
+
+# -- the turn, a person's input and the box ----------------------------------------------------------------------
+
+def test_an_open_turn_moves_only_in_its_proved_refusal_on_this_launch(monkeypatch):
+    open_turn = reading(turn_open=True, completed_turns=(), last_input_at=AT + timedelta(seconds=-5))
+    refused = claude.LimitRefused(AT, 'limit:synthetic')
+    items = [Item('stopped', (3,))]
+    assert judged(monkeypatch, items, state=open_turn, dimension='turn-open') is None
+    assert judged(monkeypatch, items, state=open_turn, dimension='turn-open', refused=refused) == 'prior stopped 1'
+    early = claude.LimitRefused(AT + timedelta(seconds=-120), 'limit:synthetic')
+    assert judged(monkeypatch, items, state=open_turn, dimension='turn-open', refused=early) is None, \
+        'a refusal before this launch is another launch\'s'
+
+
+@pytest.mark.parametrize('form', ['queued-typing', 'typing-after-the-last-end', 'typing-after-the-refusal',
+                                  'unknown-turn', 'box-not-empty'])
+def test_every_possible_input_of_a_person_holds(monkeypatch, form):
+    items, refused = [Item('stopped', (3,))], claude.LimitRefused(AT, 'limit:synthetic')
+    if form == 'queued-typing':
+        assert judged(monkeypatch, items, state=reading(queued=('a typed line',))) is None
+    elif form == 'typing-after-the-last-end':
+        assert judged(monkeypatch, items, state=reading(last_input_at=AT + timedelta(seconds=-5))) is None
+    elif form == 'typing-after-the-refusal':
+        open_turn = reading(turn_open=True, completed_turns=(), last_input_at=AT + timedelta(seconds=5))
+        assert judged(monkeypatch, items, state=open_turn, dimension='turn-open', refused=refused) is None
+    elif form == 'unknown-turn':
+        assert judged(monkeypatch, items, state=reading(turn_open=None), dimension='turn-open') is None
+    else:
+        assert judged(monkeypatch, items, box='❯\xa0synthetic typing') is None
+
+
+@pytest.mark.parametrize('change', ['crew', 'not-walled', 'other-reason', 'other-dimension', 'no-proof'])
+def test_everything_else_holds(monkeypatch, change):
+    items = [Item('stopped', (3,))]
+    if change == 'crew':
+        assert judged(monkeypatch, items, human=False) is None
+    elif change == 'not-walled':
+        assert judged(monkeypatch, items, walled=False) is None
+    elif change == 'other-reason':
+        assert judged(monkeypatch, items, state=reading(queue_error='unknown queue operation')) is None
+    elif change == 'other-dimension':
+        assert judged(monkeypatch, items, dimension='tools-unknown') is None
+    else:
+        assert judged(monkeypatch, [], old=10) is None, 'no item: nothing for this allowance to pass'
+
+
+def test_the_wall_reading_names_the_allowance_after_the_two_it_already_had(monkeypatch):
+    seat = SimpleNamespace(name='quill')
+    svc = Service.__new__(Service)
+    monkeypatch.setattr(Service, '_wall_idle_hold', lambda self, target: idle.Hold('queue-unknown', 'synthetic'))
+    monkeypatch.setattr(Service, '_limit_refused_proved', lambda self, target: False)
+    monkeypatch.setattr(Service, '_closed_history_proved', lambda self, target: False)
+    monkeypatch.setattr(Service, '_background_notices_proved', lambda self, target: 'prior stopped 2')
+    assert Service._wall_move_reading(svc, seat) == (None, f'{BACKGROUND_NOTICES}: prior stopped 2')
+    monkeypatch.setattr(Service, '_background_notices_proved', lambda self, target: None)
+    assert Service._wall_move_reading(svc, seat)[0] == idle.Hold('queue-unknown', 'synthetic')
+    monkeypatch.setattr(Service, '_closed_history_proved', lambda self, target: True)
+    assert Service._wall_move_reading(svc, seat) == (None, service.CLOSED_HISTORY), 'the earlier allowances first'
+
+
+def test_the_notice_names_fixed_kinds_and_counts_alone(monkeypatch):
+    posts = []
+    svc = Service.__new__(Service)
+    svc.store = SimpleNamespace(new=lambda *args: posts.append(args))
+    svc.log = lambda *args, **kwargs: None
+    seat = SimpleNamespace(name='quill', launched=lambda: SimpleNamespace(resume='synthetic-session'))
+    svc._report_failover(seat, 'pool-oak', 'synthetic', 'synthetic proof', returning=False,
+                         allowance=f'{BACKGROUND_NOTICES}: background task 1, prior stopped 2')
+    (kind, sender, to, notice), = posts
+    assert notice == ('moved to pool pool-oak from synthetic at its wall; background notices that may not reach the '
+                      'new process, kept in the old conversation: background task 1, prior stopped 2')
+    svc._report_failover(seat, 'pool-oak', 'synthetic', 'synthetic proof', returning=False, allowance='limit-refused')
+    assert posts[-1][3] == 'moved to pool pool-oak from synthetic at its wall', 'every other move as before'
+
+
+# -- the process table -------------------------------------------------------------------------------------------
+
+def table(*entries):
+    return {pid: (parent, start) for pid, parent, start in entries}
+
+
+ROOT, SHELL, WATCH = 101, 202, 303
+
+
+@pytest.mark.parametrize(('entries', 'watch', 'expected'), [
+    ([(ROOT, 1, '77')], None, True),
+    ([(ROOT, 1, '77'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81')], (WATCH, '81'), True),
+    ([(ROOT, 1, '77'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81'), (404, ROOT, '82')], (WATCH, '81'), False),
+    ([(ROOT, 1, '77'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81'), (404, SHELL, '82')], (WATCH, '81'), False),
+    ([(ROOT, 1, '77'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81'), (404, WATCH, '82')], (WATCH, '81'), False),
+    ([(ROOT, 1, '77'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81')], (WATCH, '99'), False),
+    ([(ROOT, 1, '77'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81')], None, False),
+    ([(ROOT, 1, '77'), (WATCH, ROOT, '81')], (WATCH, '81'), False),
+    ([(ROOT, 1, '77'), (404, ROOT, '82')], None, False),
+], ids=['nothing-under-the-program', 'the-watch-and-its-shell', 'a-sibling-at-the-program-root',
+        'a-second-child-of-the-shell', 'a-child-of-the-watch', 'another-start', 'no-registration',
+        'the-watch-straight-under-the-program', 'other-work'])
+def test_only_the_registered_watch_and_its_shell_may_live_under_the_program(entries, watch, expected):
+    assert process_tree.allowed(table(*entries), ROOT, watch) is expected
+
+
+def stat(pid, parent, start, state='S'):
+    return f'{pid} (synthetic name) {state} {parent} ' + ' '.join(['0'] * 17) + f' {start} 0 0\n'
+
+
+def proc(tmp_path, entries, *, broken=None):
+    root = tmp_path / 'proc'
+    root.mkdir()
+    for pid, parent, start, state in entries:
+        (root / str(pid)).mkdir()
+        (root / str(pid) / 'stat').write_text(stat(pid, parent, start, state))
+    (root / 'self').mkdir()  # not a pid: passed over
+    if broken == 'gone':
+        (root / '999').mkdir()  # its stat has gone: the process ended between the listing and the read
+    elif broken == 'unreadable':
+        (root / '999').mkdir()
+        (root / '999' / 'stat').mkdir()  # cannot be read as a file
+    elif broken == 'garbled':
+        (root / '999').mkdir()
+        (root / '999' / 'stat').write_text('999 (cut short')
+    return root
+
+
+def test_the_table_reads_each_stat_alone_and_never_takes_unreadable_for_gone(tmp_path):
+    entries = [(ROOT, 1, '77', 'S'), (SHELL, ROOT, '80', 'S'), (WATCH, SHELL, '81', 'S'), (505, ROOT, '90', 'Z')]
+    assert process_tree.observe(proc(tmp_path / 'a', entries)) == table((ROOT, 1, '77'), (SHELL, ROOT, '80'),
+                                                                     (WATCH, SHELL, '81'))
+    assert process_tree.observe(proc(tmp_path / 'b', entries, broken='gone')) is not None
+    assert process_tree.observe(proc(tmp_path / 'c', entries, broken='unreadable')) is None
+    assert process_tree.observe(proc(tmp_path / 'd', entries, broken='garbled')) is None
+    assert process_tree.observe(tmp_path / 'missing') is None
+
+
+def seat_and_launch(live=True):
+    launched = SimpleNamespace(pid=ROOT, start='77', at=AT.isoformat(), pane='%1', pool='synthetic')
+    return SimpleNamespace(_launch_is_live=lambda launch: live, launched=lambda: launched), launched
+
+
+def test_two_agreeing_observations_and_an_unchanged_registration_prove_nothing_else_runs():
+    seat, launched = seat_and_launch()
+    good = table((ROOT, 1, '77'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81'), (9, 1, '5'))
+    assert process_tree.sole_watch(seat, launched, observe=lambda: good, registered=lambda s, l: (WATCH, '81'))
+
+
+@pytest.mark.parametrize('change', ['changed-between', 'unreadable', 'root-restarted', 'registration-moved',
+                                    'not-live', 'no-start', 'other-work'])
+def test_any_doubt_in_the_process_proof_holds(change):
+    seat, launched = seat_and_launch(live=change != 'not-live')
+    good = table((ROOT, 1, '77'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81'))
+    readings = iter({'changed-between': [good, table((ROOT, 1, '77'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81'),
+                                                     (404, ROOT, '82'))],
+                     'unreadable': [good, None],
+                     'root-restarted': [table((ROOT, 1, '78'), (SHELL, ROOT, '80'), (WATCH, SHELL, '81'))] * 2,
+                     'other-work': [table((ROOT, 1, '77'), (404, ROOT, '82'))] * 2}.get(change, [good, good]))
+    registrations = iter([(WATCH, '81'), (WATCH, '99')] if change == 'registration-moved' else [(WATCH, '81')] * 2)
+    if change == 'no-start':
+        launched.start = None
+    assert process_tree.sole_watch(seat, launched, observe=lambda: next(readings),
+                                   registered=lambda s, l: next(registrations)) is False
