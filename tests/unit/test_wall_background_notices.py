@@ -367,7 +367,7 @@ def stat(pid, parent, start, state='S'):
 
 def proc(tmp_path, entries, *, broken=None):
     root = tmp_path / 'proc'
-    root.mkdir()
+    root.mkdir(parents=True)
     for pid, parent, start, state in entries:
         (root / str(pid)).mkdir()
         (root / str(pid) / 'stat').write_text(stat(pid, parent, start, state))
