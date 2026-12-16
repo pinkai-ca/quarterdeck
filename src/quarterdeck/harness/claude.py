@@ -3086,7 +3086,7 @@ class _Reader(JsonLinesReader):
         # A link proves nothing where any row it rests on, its carrier included, cannot be placed uniquely.
         return BackgroundItem(kind, lines, lines is not None and self._native_link(slot))
 
-    def _wall_tasks(self, base, settled_calls, scope, uuid_lines):
+    def _wall_tasks(self, base, settled_calls, scope, placed):
         """Every tool the reading shows active, as the registered background Bash tasks of the record's own native
         phases (task_states' dated relaunch view is no end here), each matched to its active tool by identity; with
         the joined launches' previous launch time: (tasks, previous, active), or the name of what else holds."""
@@ -3103,8 +3103,7 @@ class _Reader(JsonLinesReader):
         joined = launch is not None and launch.get('resume') == self.record.stem and len(history) >= 2
         previous, start = (history[-2][0], history[-1][0]) if joined else (None, None)
         tasks = tuple(BackgroundTask(
-            uuid_lines.get(task.call_row) if task.call_row else None,
-            uuid_lines.get(task.ack_row) if task.ack_row else None,
+            (placed(task.call_index) or (None,))[0], (placed(task.ack_index) or (None,))[0],
             task.watch is not None, task.phase, task.called_at,
             previous is not None and task.called_at is not None and task.started is not None
             and previous <= task.called_at < start and previous <= task.started < start,
@@ -3161,7 +3160,7 @@ class _Reader(JsonLinesReader):
             items.append(BackgroundItem('completion', None, open=True))
         if not items:
             return 'no background-notice item'
-        found = self._wall_tasks(base, settled_calls, scope, uuid_lines)
+        found = self._wall_tasks(base, settled_calls, scope, placed)
         if isinstance(found, str):
             return found
         tasks, previous, _ = found
@@ -3179,7 +3178,7 @@ class _Reader(JsonLinesReader):
         q = self.task_queue
         if q.pending is not None or q.causes:
             return 'an unknown queue operation'
-        found = self._wall_tasks(base, settled_calls, scope, uuid_lines)
+        found = self._wall_tasks(base, settled_calls, scope, placed)
         if isinstance(found, str):
             return found
         tasks, previous, active = found
@@ -3357,8 +3356,10 @@ class _Reader(JsonLinesReader):
         if self.queued_compaction is not None and entry is not self.unterminated:
             self.observe_queued_compaction(entry, at)
         self.scheduled_text = None
+        self.background.ordinal = None  # a row the ledger does not count places no task
         if entry is not self.unterminated:
             self.task_queue.ledger.observe(entry, at, line=line)  # every complete row, before any reader takes it
+            self.background.ordinal = self.task_queue.ledger.count
             self.background.native_row(entry, at)  # its native terminal evidence alone, before the queue takes it
             head = next((slot.text for slot in self.queue_slots if slot.phase == 'queued'), None)
             self.scheduled_text = self.scheduled_fire.take(entry, head)

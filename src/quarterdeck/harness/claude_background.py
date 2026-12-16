@@ -2036,8 +2036,8 @@ class Task:
     timeout_ack: BashAcknowledgement | None = None
     carrier: object = None  # the provisional carrier turn's slot its call was made in, if any
     compacted_bash: tuple[str, str] | None = None  # measured command and description for an ordinary background task
-    call_row: str | None = None  # the uuid of the row of its call, and of its acknowledgement: where this record
-    ack_row: str | None = None  # registered it (the wall move's placement alone, never its identity)
+    call_index: int | None = None  # the task ledger's ordinal of the row of its call, and of its acknowledgement:
+    ack_index: int | None = None  # where this record registered it (the wall move's placement alone, never identity)
 
 
 def ship_watch_commands(record: Path | None) -> frozenset[str]:
@@ -2088,6 +2088,8 @@ class BackgroundBash:
         self.session = Path(record).stem if record is not None else None
         self.compact_at, self.compact_trigger, self.compact_version = None, None, None
         self.calls = {}
+        self.ordinal = None  # the task ledger's ordinal of the row being read, set by the reader; None where none
+        self.call_ordinals = {}  # call -> the ordinal of its row (the wall move's placement alone)
         self.bash_calls = []
         self.named_by_command = set()  # Bash calls with no description, named by their escaped command
         self.tasks = {}  # includes terminal identities so later duplicate carriers can be joined
@@ -2181,6 +2183,7 @@ class BackgroundBash:
             description = named  # read only in its completion notice (shell_notice_text)
             self.named_by_command.add(call)
         self.calls[call] = name, wanted, at, version, watch, linked, command, description, row_uuid
+        self.call_ordinals[call] = self.ordinal
         if self.carrier_of is not None and (carrier := self.carrier_of(row_uuid)) is not None:
             self.call_carriers[call] = carrier
         gate = 'watch' if watch else 'background-stop'
@@ -2200,6 +2203,7 @@ class BackgroundBash:
                 self.monitor_tasks.setdefault(task, call)
             return
         info = self.calls.pop(call, None)
+        call_index = self.call_ordinals.pop(call, None)
         if info is None:
             return
         name, wanted, called_at, version, watch, own_call, command, description, call_row = info
@@ -2258,8 +2262,7 @@ class BackgroundBash:
                                     acknowledged_at=at, inbox_watch_started=called_at if watch else None,
                                     watch=origin, bash_ack=ack, absorption_ack=absorption_ack, timeout_ack=timeout_ack,
                                     carrier=self.call_carriers.get(call), compacted_bash=compacted_bash,
-                                    call_row=call_row if isinstance(call_row, str) else None,
-                                    ack_row=entry.get('uuid') if isinstance(entry.get('uuid'), str) else None)
+                                    call_index=call_index, ack_index=self.ordinal)
             self.task_calls[task] = call
             for early in self.early.pop(call, ()):
                 self.notice(self.tasks[call], *early)

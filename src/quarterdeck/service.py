@@ -4581,8 +4581,8 @@ class Service:
             return None, None
         try:
             launched, record = seat.launched(), seat.record()
-            if launched is None or record is None or launched.pool != seat.pool.name:
-                return None, None
+            if launched is None or record is None or getattr(launched, 'pool', None) != seat.pool.name:
+                return None, None  # no launch of this pool to prove against: the ordinary hold stands as it is
             before = Service._wall_evidence(seat, launched, record)
             proof = reader(record)
             if proof is None:
