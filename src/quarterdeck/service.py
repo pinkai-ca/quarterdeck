@@ -4507,9 +4507,12 @@ class Service:
             return None, LIMIT_REFUSED
         if hold.dimension == 'queue-unknown' and Service._closed_history_proved(self, seat):
             return None, CLOSED_HISTORY
-        if (hold.dimension in ('turn-open', 'queue-unknown')
-                and (risk := Service._background_notices_proved(self, seat))):
-            return None, f'{BACKGROUND_NOTICES}: {risk}'
+        if hold.dimension in ('turn-open', 'queue-unknown'):
+            risk, reason = Service._background_notices_proved(self, seat)
+            if risk:
+                return None, f'{BACKGROUND_NOTICES}: {risk}'
+            if reason:  # the wall reading names what holds it, in fixed words, never only its queue's doubt
+                return idle.Hold(hold.dimension, f'{hold.reason}; background notices held: {reason}'), None
         return hold, None
 
     @staticmethod
@@ -4529,80 +4532,125 @@ class Service:
         except Exception:
             return 0
 
-    def _background_notices_proved(self, seat: Seat) -> str | None:
-        """The move of a person's seat at its wall past background notices: the fixed kinds and counts at risk, or None.
+    @staticmethod
+    def _wall_evidence(seat, launched, record):
+        """The identities of the record and the seat's trusted launch files (pointer, launch and journal), and the
+        launch itself: read before and after the whole background-notice proof, which holds where any differ or
+        cannot be read."""
+        from . import trusted_cache
+        try:
+            paths = (record, *(seat.trusted / name for name in (trusted_files.LAUNCH, trusted_files.RECORD,
+                                                                trusted_files.LAUNCHES)))
+            stamps = tuple(trusted_cache.link_stamp(path) for path in paths)
+            return None if None in stamps else (stamps, seat.launched() == launched)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _background_notices_proved(self, seat: Seat) -> tuple[str | None, str | None]:
+        """The move of a person's seat at its wall past background notices: (risk, None) where it passes, naming the
+        items and tasks at risk by fixed kind and count; (None, reason) where it holds, naming why in fixed words;
+        (None, None) where it does not apply (a crew seat, no wall, no queue in doubt).
 
         The harness proves every hold of its reading a placed background-notice item and every active tool a background
-        Bash this record registered (harness.background_notice_turn). The launch's proved physical prefix
-        (handoff_prefix, read under stable observations of its own files) places each: an item whose every row lies in
-        that prefix is prior history; a missing or failed prefix proof places everything current, and no date places
-        anything. A prior item needs nothing more; a current item needs its own per-slot proof (BackgroundItem.proved);
-        an item still open holds. A prior task needs qd's teardown record of the ended launch; a current task needs the
-        final-boundary process proof (process_tree.sole_watch). The turn is closed, or open only in its proved limit
-        refusal on this launch, and the reading with the queue and those tools set aside holds nothing else: no queued,
-        unrecorded or unbound input, no typing after the last proved turn end. The screen reads the box empty with
-        nothing queued, here and again at the last boundary (_move_at_break). Everything else holds by its name."""
+        Bash this record registered (harness.background_notice_turn), or names what else holds. The launch's proved
+        physical prefix (handoff_prefix) places each: wholly inside it is prior; a missing, failed or changing prefix
+        proof, or an unplaced row, is current; no date places anything. A prior item needs nothing more; a current
+        item needs its own native link (BackgroundItem.proved); an open item holds. A prior task needs the joined
+        launches to show it of the launch just before this one, and qd's teardown record of that launch. A current
+        task needs its call and acknowledgement inside this launch's proved part: live work by the record holds, a
+        watch must be this launch's registered one, and every such task needs the final-boundary process proof
+        (process_tree.sole_watch). The turn is closed, or open only in its proved limit refusal (the reader's own
+        checked mark, harness.limit_refused_turn) on this launch; with the queue and those tools set aside the reading
+        holds nothing else; and no input of the record (harness.person_inputs, every input row read as possibly the
+        person's) comes after the last proved turn end, or the refusal. The screen reads the box empty with nothing
+        queued, here and again at the last boundary (_move_at_break). The record and launch evidence read the same
+        around the whole proof."""
         from collections import Counter
-        from . import launch_teardown, process_tree
+        from . import inbox_watch, launch_teardown, process_tree
         reader = getattr(seat.harness, 'background_notice_turn', None)
         if (not callable(reader) or not getattr(getattr(seat, 'session', None), 'human', False)
                 or not quota.current_walled(seat, self.ledger)):
-            return None
+            return None, None
         try:
             launched, record = seat.launched(), seat.record()
             if launched is None or record is None or launched.pool != seat.pool.name:
-                return None
-            old = Service._proved_prefix_rows(seat, launched, record)
+                return None, None
+            before = Service._wall_evidence(seat, launched, record)
             proof = reader(record)
             if proof is None:
-                return None
+                blocker = getattr(seat.harness, 'background_notice_blocker', None)
+                return None, blocker(record) if callable(blocker) else None
+            if before is None:
+                return None, 'the record or launch evidence cannot be read'
+            old = Service._proved_prefix_rows(seat, launched, record)
             state, hold = idle.move_reading(seat)
         except (OSError, ValueError, TypeError, ShipError):
-            return None
+            return None, 'the reading cannot be read'
         if (state is None or hold is None or hold.dimension not in ('turn-open', 'queue-unknown')
                 or state.queue_error != proof.reason or not proof.items):
-            return None
+            return None, 'the reading changed'
 
         def prior(lines):
             return old > 0 and bool(lines) and all(type(line) is int and 0 < line <= old for line in lines)
 
+        def current(lines):
+            return old > 0 and bool(lines) and all(type(line) is int and line > old for line in lines)
+
         risk = Counter()
         for item in proof.items:
             if item.open:
-                return None
+                return None, f'a {item.kind} item still open'
             if prior(item.lines):
                 risk[f'prior {item.kind}'] += 1
             elif item.proved:
                 risk[item.kind] += 1
             else:
-                return None  # a current item with no proof of its own: possible input, held
-        current = 0
+                return None, f'a current {item.kind} item without its own native link'
+        live = False
         for task in proof.tasks:
-            if prior((task.call_line,)):
-                if proof.previous is None or not launch_teardown.proved(seat.trusted, proof.previous):
-                    return None
+            lines = (task.call_line, task.ack_line)
+            if prior(lines):
+                if not task.of_previous or proof.previous is None or not launch_teardown.proved(seat.trusted,
+                                                                                               proof.previous):
+                    return None, "an earlier background task without its own launch's teardown"
                 risk['prior background task'] += 1
-            else:
-                current += 1
+            elif current(lines):
+                if task.phase == 'pending' and not task.watch:
+                    return None, 'live background work'
+                if task.phase == 'pending' and not inbox_watch.current(seat, task.called_at):
+                    return None, "a watch that is not this launch's registered one"
+                live = True
                 risk['background task'] += 1
-        if current and not process_tree.sole_watch(seat, launched):
-            return None
-        refused = proof.refused
+            else:
+                return None, 'a background task without a proved place'
+        if live and not process_tree.sole_watch(seat, launched):
+            return None, 'live processes under the program'
+        refused = None
         if state.turn_open is True:
+            refused = getattr(seat.harness, 'limit_refused_turn', lambda record: None)(record)
             if refused is None or refused.at < datetime.fromisoformat(launched.at):
-                return None
+                return None, 'an open turn without its proved limit refusal'
         elif state.turn_open is not False:
-            return None
+            return None, 'an unknown turn'
         rest = idle.check(replace(state, turn_open=False, queue_error=None, pending_tools=(), active_tools=()))
-        if rest is not None and not (state.turn_open is True and rest.dimension == 'completion'
-                                     and state.last_input_at is not None and state.last_input_at <= refused.at):
-            return None
+        if rest is not None and not (refused is not None and rest.dimension == 'completion'):
+            return None, rest.reason
+        ends = [turn.ended for turn in state.completed_turns if turn.timed and turn.ended is not None]
+        end = refused.at if refused is not None else max(ends, default=None)
+        try:
+            inputs = seat.harness.person_inputs(record, ())
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None, 'the record\'s inputs cannot be read'
+        if inputs is None or any(end is None or at > end for at in inputs):
+            return None, 'input after the last proved turn end'
         try:
             if not idle.at_rest(Door(seat).screen()):  # a person's typing is never inferred from the record alone
-                return None
+                return None, 'a box not proved empty'
         except Exception:
-            return None
-        return ', '.join(f'{kind} {count}' for kind, count in sorted(risk.items()))
+            return None, 'a box not proved empty'
+        if Service._wall_evidence(seat, launched, record) != before:
+            return None, 'the record or launch changed during the proof'
+        return ', '.join(f'{kind} {count}' for kind, count in sorted(risk.items())), None
 
     def _closed_history_proved(self, seat: Seat) -> bool:
         from . import launch_teardown

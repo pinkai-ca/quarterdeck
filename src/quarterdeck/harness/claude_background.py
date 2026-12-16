@@ -606,6 +606,7 @@ class QueueSlot:
     position: str = 'queued'  # queued, dequeued, removed, disposed, uncertain, draft (returned) or abandoned (resume)
     moved_at: datetime | None = None  # its dequeue or removal
     moved_index: int | None = None  # ordinal of the exact textless dequeue
+    removed_index: int | None = None  # ordinal of the absorbed_mid_turn removal (the wall move's placement alone)
     removal: tuple[str, str] | None = None  # (command, delivery) of an absorbed_mid_turn removal
     through: 'QueueSlot | None' = None  # earlier bound attachment between this one and the tool result
     opened: int = 0  # carriers or bound attachments that opened its consuming turn
@@ -711,6 +712,11 @@ class QueueLedger:
     def unique(self, text):
         slots = self.by_text.get(text, ()) if isinstance(text, str) else ()
         return slots[0] if len(slots) == 1 else None
+
+    def slot_at(self, index):
+        """The slot of the enqueue read at ordinal INDEX, or None."""
+        found = [slot for slots in self.by_text.values() for slot in slots if slot.index == index]
+        return found[0] if len(found) == 1 else None
 
     def dequeued_slot(self, slot, dequeue_index):
         """Whether this textless dequeue could identify its sole recorded candidate."""
@@ -1083,6 +1089,7 @@ class QueueLedger:
                     and slot.turn is not None and native_task_id(command) and native_task_id(delivery)
                     and command != delivery):
                 slot.position, slot.moved_at, slot.removal = 'removed', at, (command, delivery)
+                slot.removed_index = self.count
             else:
                 slot.position = 'disposed'
         elif (operation == 'popAll' and dated and len(self.queue) == 1 and self.queue[0].exact
@@ -2025,6 +2032,8 @@ class Task:
     timeout_ack: BashAcknowledgement | None = None
     carrier: object = None  # the provisional carrier turn's slot its call was made in, if any
     compacted_bash: tuple[str, str] | None = None  # measured command and description for an ordinary background task
+    call_row: str | None = None  # the uuid of the row of its call, and of its acknowledgement: where this record
+    ack_row: str | None = None  # registered it (the wall move's placement alone, never its identity)
 
 
 def ship_watch_commands(record: Path | None) -> frozenset[str]:
@@ -2244,7 +2253,9 @@ class BackgroundBash:
             self.tasks[call] = Task(call, task, at, at, other_evidence_at=at, version=version, called_at=called_at,
                                     acknowledged_at=at, inbox_watch_started=called_at if watch else None,
                                     watch=origin, bash_ack=ack, absorption_ack=absorption_ack, timeout_ack=timeout_ack,
-                                    carrier=self.call_carriers.get(call), compacted_bash=compacted_bash)
+                                    carrier=self.call_carriers.get(call), compacted_bash=compacted_bash,
+                                    call_row=call_row if isinstance(call_row, str) else None,
+                                    ack_row=entry.get('uuid') if isinstance(entry.get('uuid'), str) else None)
             self.task_calls[task] = call
             for early in self.early.pop(call, ()):
                 self.notice(self.tasks[call], *early)
