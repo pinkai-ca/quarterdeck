@@ -4628,6 +4628,8 @@ class Service:
             elif current(lines):
                 if task.phase == 'pending' and not task.watch:
                     return None, 'live background work'
+                if task.phase == 'unknown' and not task.held_only:
+                    return None, 'a task invalidated by other evidence'
                 if task.phase == 'pending' and not inbox_watch.current(seat, task.called_at):
                     return None, "a watch that is not this launch's registered one"
                 live = True

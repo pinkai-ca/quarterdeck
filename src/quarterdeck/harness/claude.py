@@ -2037,6 +2037,8 @@ class BackgroundTask:
     of_previous: bool
     started: datetime | None = None  # with watch_started, its identity among the reading's active tools
     watch_started: datetime | None = None
+    held_only: bool = False  # its only invalidity is a held notice's (BackgroundBash.NATIVE_HELD), with no undated
+    # evidence and no resume stop: the one an unknown phase may carry into the process proof or a discharged notice
 
 
 def _tool_identity(tool):
@@ -2061,7 +2063,8 @@ BACKGROUND_BLOCKERS = (
     'a Monitor or launch-window doubt', 'an unread or unplaced row', 'unknown tool rows',
     'an unbound, early or unknown call', 'an open foreground tool', 'an open callback', 'no background-notice item',
     'another active tool', 'a tool that is no registered background Bash', "a child's work or doubt",
-    'no background task of unknown phase', 'a task no uniquely proved notice names')
+    'no background task of unknown phase', 'a task no uniquely proved notice names',
+    'a task invalidated by other evidence', 'a notice not uniquely placed')
 
 
 @dataclass(frozen=True)
@@ -3080,7 +3083,8 @@ class _Reader(JsonLinesReader):
                 lines = None if line is None else (*lines, line)
         if slot.opened and slot.opener is None:
             lines = None  # opened more than once: no one carrier to place
-        return BackgroundItem(kind, lines, self._native_link(slot))
+        # A link proves nothing where any row it rests on, its carrier included, cannot be placed uniquely.
+        return BackgroundItem(kind, lines, lines is not None and self._native_link(slot))
 
     def _wall_tasks(self, base, settled_calls, scope, uuid_lines):
         """Every tool the reading shows active, as the registered background Bash tasks of the record's own native
@@ -3104,7 +3108,9 @@ class _Reader(JsonLinesReader):
             task.watch is not None, task.phase, task.called_at,
             previous is not None and task.called_at is not None and task.started is not None
             and previous <= task.called_at < start and previous <= task.started < start,
-            task.started, task.inbox_watch_started) for task in active)
+            task.started, task.inbox_watch_started,
+            set(task.evidence_errors) == bg.NATIVE_HELD and not task.undated_evidence
+            and task.resume_stopped_at is None) for task in active)
         if not _tools_are_tasks(base, tasks):
             return 'another active tool'  # a child's work or a foreground call beside the background tasks
         return tasks, previous, active
@@ -3118,18 +3124,20 @@ class _Reader(JsonLinesReader):
             return basis
         placed, uuid_lines = basis
         q = self.task_queue
-        items = []
-        for hold in q.holds.values():
-            if hold.cause == 'stopped' or q.discharged(hold):
-                continue  # each stopped notice is its own item below; a discharged hold holds nothing here
-            slots = [slot for slot in (hold.slot, q.ledger.slot_at(hold.row)) if slot is not None]
-            if not slots:
-                items.append(BackgroundItem('held', placed(hold.row)))
-            distinct = []
-            for slot in slots:  # the held slot, and the raising enqueue's own, each judged on its own
-                if all(slot is not other for other in distinct):
-                    distinct.append(slot)
-                    items.append(self._slot_item(slot, hold.row, placed, uuid_lines))
+        items, seen = [], []
+        for cause, held, row in q.raises:  # every raise, repeats included: ordinary holds keep the first alone
+            if cause == 'stopped':
+                continue  # each stopped notice is its own item below
+            hold = q.holds.get((cause, held))
+            discharged = hold is not None and q.discharged(hold)
+            own = q.ledger.slot_at(row)  # the raising enqueue's own slot, judged even where the held one is discharged
+            candidates = [slot for slot in ((None if discharged else held), own) if slot is not None]
+            if not candidates and not discharged:
+                items.append(BackgroundItem('held', placed(row)))
+            for slot in candidates:
+                if not any(slot is other and row == at for other, at in seen):
+                    seen.append((slot, row))
+                    items.append(self._slot_item(slot, row, placed, uuid_lines))
         for (cause, notice), carrier in q.provisional_owners.items():
             if not q.ledger.proved(carrier):
                 items.append(BackgroundItem('held', placed(*(s.index for s in (notice, carrier) if s is not None))))
@@ -3190,6 +3198,10 @@ class _Reader(JsonLinesReader):
                                                                          'consumed'))
         if any(len(named.get(call, ())) != 1 for call in unknown):
             return 'a task no uniquely proved notice names'
+        if not all(task.held_only for task in tasks if task.phase == 'unknown'):
+            return 'a task invalidated by other evidence'
+        if not all(item.proved for call in unknown for item in named[call]):
+            return 'a notice not uniquely placed'
         return BackgroundNotices(tuple(item for call in sorted(unknown) for item in named[call]), tasks, previous,
                                  None)
 
@@ -3216,6 +3228,60 @@ class _Reader(JsonLinesReader):
         task = bg.tasks.get(notice.call) if linked and notice is not None and notice.call else None
         return (task is not None and task.task == notice.task and bg.task_calls.get(notice.task) == notice.call
                 and notice.call not in bg.unknown_calls)
+
+    def closed_history(self, notices, scope, boundary, settled, settled_calls, launched_at, reason
+                       ) -> ClosedHistory | None:
+        """Every stopped notice proved, one by one, to be history of the launch just before this one, and nothing else
+        held: a ClosedHistory, or None for anything missing, ambiguous, mixed or unread. Nothing live may stand beside
+        it (the caller's reading: no Bash relaunch, watch completion or Monitor doubt, no pending notice or callback).
+
+        A stopped notice the program wrote in this launch must name exactly one task: its native identity the
+        notice's, a Bash call, valid, dated, never unknown, still pending in the record, called and started in the
+        ended launch and unseen since. Where the record also ends it with that launch (task_states, on a version
+        whose process death is measured), nothing more is asked; otherwise ``teardown`` asks the move for qd's own
+        record that the ended launch's processes ended.
+
+        No other hold of the task queue passes. A notice it holds under any other cause leaves the task it names
+        unknown (held_notice), so no such hold can show an ended task: those, and every attribution, Monitor,
+        callback, crossing, launch or pending cause, stay held.
+
+        Every other task started before this launch must already be ended, or be a settled watch."""
+        if scope is None or boundary is None or (launched_at is not None and launched_at != boundary):
+            return None
+        launch, history = scope
+        queue = self.task_queue
+        if (len(history) < 2 or history[-1][0] != boundary or self.background.unbound or self.background.early
+                or queue.pending is not None or queue.callback is not None
+                or any(not queue.ledger.proved(carrier) for carrier in queue.provisional_owners.values())):
+            return None
+        previous = history[-2][0]
+        if queue.causes != {'stopped'}:
+            return None
+        pending = [notice for index, notice in enumerate(notices) if index not in settled]
+        calls = {call for _, call, _ in pending}
+        if not pending or len(calls) != len(pending) or calls & set(settled_calls):
+            return None
+        ended = {task.call: task.phase for task in self.background.task_states(boundary)}
+        teardown = False
+        for at, call, identity in pending:
+            task = self.background.tasks.get(call)
+            if (at is None or task is None or call in self.background.unknown_calls or task.task != identity
+                    or task.kind != 'Bash' or task.phase != 'pending' or task.invalid or task.undated_evidence
+                    or task.called_at is None or not previous <= task.called_at < boundary
+                    or not previous <= task.started < boundary or task.latest >= boundary or at < boundary
+                    or task.other_evidence_at is None or task.other_evidence_at >= boundary):
+                return None
+            teardown = teardown or ended.get(call) != 'ended-by-relaunch'
+        for task in self.background.task_states(boundary):
+            if (task.call not in calls and task.call not in settled_calls
+                    and task.started < boundary and task.phase not in ('ended', 'ended-by-relaunch')):
+                return None  # an earlier launch's work no notice names: unaccounted for
+        rest = self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
+                                     launched_at=boundary, settled_watches=set(settled_calls) | calls)
+        if rest.pending_tools is None:
+            return None
+        return ClosedHistory((boundary, launch['pid'], launch['pool']), previous, len(pending), teardown,
+                             tuple(rest.pending_tools), tuple(rest.active_tools), reason)
 
     def retire_consumed(self, state, scope):
         """Retire only the ordinary queue entries bound to a proved carrier turn or transcript transport.

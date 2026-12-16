@@ -1145,6 +1145,7 @@ class TaskNoticeQueue:
         background.carrier_of = self.carrier_of_row
         self.stopped = []  # (carrier time, call id, native task id), preserved across launch views
         self.stopped_rows = []  # each stopped notice's row, by its ordinal (QueueLedger.count): the wall move alone
+        self.raises = []  # (cause, slot, ordinal) of every hold raised, repeats included (holds keeps the first alone)
         self.earlier_calls = set()
         self.last_call = None  # the latest root assistant row that called tools: (its uuid, its calls still open)
         self.open_calls = {}  # every root assistant row of the turn with calls still open: its uuid -> those calls
@@ -1255,6 +1256,7 @@ class TaskNoticeQueue:
         slot = pending.slot if pending is not None else self.ledger.unique(text)
         if cause in self.NAMED:
             slot = None
+        self.raises.append((cause, slot, self.ledger.count))  # every raise, for the wall move alone
         if (cause, slot) not in self.holds:
             self.holds[cause, slot] = Hold(cause, slot, self.ledger.count)
             if cause not in self.NAMED:
