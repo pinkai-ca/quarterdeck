@@ -12,7 +12,7 @@ its shape in the process table, have their tests in test_idle_watch_claude_valid
 test_inbox_watch_alone.py; here each is a given, set by the test.
 """
 
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -534,7 +534,8 @@ def named_state(**changes):
     from quarterdeck.harness.claude import _ClaudeState
     held = changes.pop('input_hold', None)
     state = unread(**changes)
-    return _ClaudeState(**vars(state), input_hold=held) if held else state
+    return replace(_ClaudeState(**{f.name: getattr(state, f.name) for f in fields(state)}), input_hold=held) \
+        if held else state
 
 
 @pytest.mark.parametrize('named', sorted(NAMED_HOLDS))

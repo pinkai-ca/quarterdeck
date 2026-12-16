@@ -2,13 +2,14 @@
 and nowhere else. The real act on the fake program, on a private tmux server; no service process is started."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
 
 from quarterdeck import cli, handoff_refresh, post, request_queue, seat as seatmod, trusted_files
 from quarterdeck import service as svcmod
-from quarterdeck.harness.base import State, Turn
+from quarterdeck.harness.base import Turn
 from quarterdeck.ship import ShipError
 
 from .test_handoff_refresh import Case, case_seat, ship  # noqa: F401
@@ -111,7 +112,7 @@ def renew(case):
                             f'Handoff: {handoff.id}\nProtected work: none open\nHanded on: none', re=order.id)
     turn = Turn(index=2, started=order.at, ended=report.at + timedelta(milliseconds=50), input='synthetic', reply='',
                 model=None, tokens=None, timed=True)
-    case.state = State(**{**case.state.__dict__, 'completed_turns': (turn,), 'last_input_at': order.at})
+    case.state = replace(case.state, completed_turns=(turn,), last_input_at=order.at)
     case.order, case.handoff = order, handoff
     case.service.request_metadata = {'created_at': post.now().isoformat()}
 
@@ -220,7 +221,7 @@ def test_a_new_request_after_a_saved_refusal_can_start_it(ship, tmux, monkeypatc
 
 def test_a_refusal_before_the_use_is_saved_never_says_it_cannot_be_used_again(ship, tmux, monkeypatch):
     case = Case(ship, tmux, monkeypatch)
-    case.state = State(**{**case.state.__dict__, 'turn_open': True})
+    case.state = replace(case.state, turn_open=True)
     said = case.act()
     assert said.startswith('refused: ') and 'cannot be used again' not in said and USED_UP not in said
     assert case.uses() == []

@@ -11,7 +11,7 @@ A turn the record shows open still holds, however old.
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -179,7 +179,8 @@ def test_a_named_adapter_input_hold_is_never_lifted_by_the_screen(desk, monkeypa
     completed(desk)
     from quarterdeck.harness import claude
     state = desk.seat.harness.state(desk.record.path)
-    held = claude._ClaudeState(**{**vars(state), 'input_hold': claude.MIXED_REMOTE_INPUT})
+    held = replace(claude._ClaudeState(**{f.name: getattr(state, f.name) for f in fields(state)}),
+                   input_hold=claude.MIXED_REMOTE_INPUT)
     monkeypatch.setattr(desk.seat.harness, 'state', lambda record: held)
     desk.order()
     assert human_wake.run(desk.seat).startswith(HELD)  # the fake program declares no names to say

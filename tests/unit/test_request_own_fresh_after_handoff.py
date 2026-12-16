@@ -12,6 +12,7 @@ and the clock are stood in, as in test_request_human_claude_validation. Names ar
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -125,8 +126,7 @@ def test_classified_person_input_names_the_own_request_waiting_for_a_turn(desk, 
 @pytest.mark.parametrize('obstacle, dimension', [
     (lambda desk: setattr(desk, 'screen', Screen(text='', box='half a line', working=False)), 'box'),
     (lambda desk: setattr(desk, 'screen', None), 'box'),
-    (lambda desk: setattr(desk, 'state', state(open_=False, input_at=-40, turns=[turn(-40, 2)])
-                          .__class__(**{**desk.state.__dict__, 'queued': ('queued line',)})), 'queued'),
+    (lambda desk: setattr(desk, 'state', replace(desk.state, queued=('queued line',))), 'queued'),
     (lambda desk: setattr(desk, 'state', state(open_=False, input_at=-40, turns=[turn(-40, 2, timed=False)])),
      'turn-end'),
     (lambda desk: post.Attempts(desk.runtime).open(
