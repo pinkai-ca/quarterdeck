@@ -14,6 +14,14 @@ JOURNAL_LIMIT = 1 << 20  # same envelope as claude_watch.record_launch_times
 PROGRAM_REFERENCE = 'program_evidence'
 
 
+def before_start(ship, program, argv, target, pin, previous):
+    """After retirement and before the gate opens. The executable check runs exactly as on every launch."""
+    from . import admission_keys
+    can_prove = after_exit(program, target, previous)
+    evidence = admission_keys.launch_evidence(ship, program, argv, target, pin)
+    return evidence, capture(target, evidence) if can_prove else None
+
+
 def after_exit(program, target, previous):
     """Before either prefix read. A retired launch is removed only after its end has been proved."""
     if program != 'claude' or target is None:
@@ -168,3 +176,29 @@ def receipts_readable(seat, launched, record, inputs):
         return last <= _old_rows(seat, launched, record)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         return False
+
+
+def _observation(seat, launched, record):
+    """Stamp the actual names, including the companion even if a rewrite would leave equal values."""
+    if getattr(launched, 'handoff_prefix', None) is None:
+        return None
+    try:
+        paths = (record, provenance.launch_route_path(seat.trusted, launched),
+                 *(seat.trusted / name for name in (trusted_files.LAUNCH, trusted_files.PRICE,
+                                                  trusted_files.RECORD, trusted_files.LAUNCHES)))
+        stamps = tuple(trusted_cache.link_stamp(path) for path in paths)
+        return None if None in stamps else stamps
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def receipt_inputs(seat, launched, record):
+    """Only an exemption requires the extra evidence. Keep ordinary, unskipped receipt reads unchanged."""
+    before = _observation(seat, launched, record)
+    inputs = seat.harness.inputs(record)
+    if not receipts_readable(seat, launched, record, inputs):
+        return None
+    if any(item['line'] for item in getattr(inputs, 'skipped', ())):
+        if before is None or before != _observation(seat, launched, record):
+            return None
+    return inputs

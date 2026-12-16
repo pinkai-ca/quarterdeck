@@ -42,8 +42,14 @@ def launch_route_path(folder: Path, launch) -> Path:
     return folder / LAUNCH_ROUTES / (hashlib.sha256(identity).hexdigest() + '.json')
 
 
-def save_launch_route(folder: Path, launch) -> None:
+def save_launch_route(folder: Path, launch, *, at_gate=False) -> None:
     path = launch_route_path(folder, launch)
+    if not at_gate:
+        if getattr(launch, 'handoff_prefix', None) is not None:
+            return  # never republish a prefix from memory
+        if (getattr(launch, 'resume', None) and path.exists()
+                and getattr(load_launch_route(folder, launch), 'handoff_prefix', None) is not None):
+            return  # the same launch seen without its optional field cannot erase the original proof
     path.parent.mkdir(mode=0o700, exist_ok=True)
     evidence = {'identity': launch_route_binding(launch), 'provider_route': launch.provider_route}
     if (artifact := getattr(launch, 'release_artifact', None)) is not None:

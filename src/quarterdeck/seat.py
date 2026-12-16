@@ -175,7 +175,7 @@ class Launched:
     release_artifact: dict[str, str] | None = None
     handoff_prefix: dict | str | None = None  # optional resume boundary in the launch-route companion only
 
-    def write(self, path: Path) -> None:
+    def write(self, path: Path, *, at_gate=False) -> None:
         data = asdict(self)
         price = data.pop("price")
         if data['records_prefix'] is None:
@@ -199,8 +199,10 @@ class Launched:
         data.pop('provider_route')
         data.pop('route_unproved')
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)  # the seat's trusted folder (trusted_files)
+        # A proved companion is published once. An answer or opening notice rewrites the launch and
+        # price only. Never recreate a lost prefix from an old in-memory launch or move it to another.
         if self.provider_route is not None:
-            provenance.save_launch_route(path.parent, self)
+            provenance.save_launch_route(path.parent, self, at_gate=at_gate)
         durable.replace_file(path, json.dumps(data, indent=2) + "\n")
         if self.provider_route is not None or self.route_unproved:
             side = {'binding': price_binding(path), 'price': price, 'route_evidence': True}
@@ -2002,11 +2004,9 @@ class Seat:
         if scratch is not None:
             scratch.prepare(self.name)
             scratch_retention.prepared(self, scratch)
-        from .harness import admission_keys, handoff_prefix
-        can_prove = handoff_prefix.after_exit(self.harness.name, target, previous)
-        program_evidence = admission_keys.launch_evidence(
-            self.ship, self.harness.name, argv, target, pin)
-        prefix = handoff_prefix.capture(target, program_evidence) if can_prove else None
+        from .harness import handoff_prefix
+        program_evidence, prefix = handoff_prefix.before_start(
+            self.ship, self.harness.name, argv, target, pin, previous)
         at = datetime.now(timezone.utc).isoformat()  # before the program can write a record (law: one-record)
         route = provenance.provider_route(pool)
         # One certain start (start_attempt, start_gate): the window runs only the gate, which waits; the launch record
@@ -2531,9 +2531,9 @@ class Seat:
             finally:
                 # Even failed journal publication leaves the live pane owned,
                 # with a missing-journal hold rather than an unrecorded program.
-                launched.write(self.trusted / trusted_files.LAUNCH)
+                launched.write(self.trusted / trusted_files.LAUNCH, at_gate=True)
         else:
-            launched.write(self.trusted / trusted_files.LAUNCH)
+            launched.write(self.trusted / trusted_files.LAUNCH, at_gate=True)
         if getattr(pin, 'trial', None) is not None:
             from .harness.claude_trial_proof import note_launch
             note_launch(self, launched, pin)

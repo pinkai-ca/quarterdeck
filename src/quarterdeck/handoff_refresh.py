@@ -383,8 +383,8 @@ def _later_input(seat, launched, record, handoff_at, store, attempts, *, waiting
         return None
     try:
         from .harness import handoff_prefix
-        inputs = seat.harness.inputs(record)
-        if not handoff_prefix.receipts_readable(seat, launched, record, inputs):
+        inputs = handoff_prefix.receipt_inputs(seat, launched, record)
+        if inputs is None:
             return 'its ship delivery evidence cannot be read'
         for attempt in confirmed:
             forms = post.delivered_forms(messages[attempt.message])

@@ -32,7 +32,7 @@ def join(world, rows, *, admitted=False):
                       harness='claude', start='123', provider_route=dict(provider='synthetic', address='default'),
                       program_evidence=evidence, handoff_prefix=saved)
     path = seat.trusted / trusted_files.LAUNCH
-    launch.write(path)
+    launch.write(path, at_gate=True)
     assert 'handoff_prefix' not in json.loads(path.read_text())
     seat.launched = lambda: Seat._read_launched(seat)
     assert seat.launched() == launch
@@ -157,7 +157,7 @@ def test_exact_prefix_required(person, change, monkeypatch):
                      digest=dict(sha256='?'), boolean=dict(length=True))
         launch = replace(launch, handoff_prefix=dict(prefix, **edits[change]))
     if change in ('partial', 'record', 'session', 'boolean', 'device', 'digest', 'missing'):
-        launch.write(person.seat.trusted / trusted_files.LAUNCH)
+        launch.write(person.seat.trusted / trusted_files.LAUNCH, at_gate=True)
         assert person.seat.launched() == launch
     assert not boundary.receipts_readable(person.seat, launch, record, inputs)
 
@@ -232,7 +232,7 @@ def test_exact_serialized_sizes_and_unchanged_journal(tmp_path, resume, admitted
     original.write(path)
     saved = path.read_bytes()
     assert len(side.read_bytes()) == 205
-    current.write(path)
+    current.write(path, at_gate=True)
     assert path.read_bytes() == saved
     assert len(side.read_bytes()) == side_bytes
     expected = (json.dumps(provenance.launch_event(record, original)) + '\n').encode()
@@ -278,13 +278,12 @@ def test_first_current_row_holds_even_beside_seven_old_skips(person):
     assert claude.UNRECORDED in person.seat.harness.state(person.record).queued
 
 
-def test_legacy_admitted_prefix_without_the_after_exit_reference_holds(person):
+def test_same_launch_update_without_the_optional_field_preserves_the_original(person):
     launch = join(person, person.earlier, admitted=True)
-    assert readable(person, launch)
-    replace(launch, handoff_prefix=None).write(person.seat.trusted / trusted_files.LAUNCH)
-    old = person.seat.launched()
-    assert old.program_evidence == launch.program_evidence and old.handoff_prefix is None
-    assert not readable(person, old)
+    before = saved_files(person, launch)
+    replace(launch, handoff_prefix=None, notice='updated').write(person.seat.trusted / trusted_files.LAUNCH)
+    assert person.seat.launched() == replace(launch, notice='updated')
+    assert saved_files(person, launch) == before
 
 
 @pytest.mark.parametrize('tail', [b'{}\r\n', b'{"value":"\\u0000"}\xff\n', b'{}\npartial'])
@@ -292,3 +291,235 @@ def test_incomplete_or_ambiguous_physical_layout_is_not_captured(person, tail):
     with person.record.open('ab') as stream:
         stream.write(tail)
     assert boundary.capture(target(person.record), None) is None
+
+
+def saved_files(world, launch):
+    """The immutable route bytes and their file identity, plus the exact join and the original prefix."""
+    folder = world.seat.trusted
+    route = provenance.launch_route_path(folder, launch)
+    prefix = json.loads((folder / trusted_files.LAUNCH).read_text()).get('program_evidence')
+    return (route.read_bytes(), route.stat().st_ino, (folder / trusted_files.LAUNCHES).read_bytes(),
+            json.dumps(prefix).encode())
+
+
+@pytest.mark.parametrize('admitted', [False, True])
+@pytest.mark.parametrize('opening', [False, True])
+def test_initial_gate_writes_the_whole_pre_start_proof(person, monkeypatch, admitted, opening):
+    from quarterdeck import durable, launch_opening, seat as seat_module
+    from quarterdeck.harness.types import Launch
+
+    seat, record = person.seat, person.record
+    seat.spec.harness = 'claude'
+    seat.harness.program_pin = None
+    old = SimpleNamespace(pid=222, start='111')
+    events = []
+
+    def ended(identity):
+        assert identity == vars(old)
+        events.append('ended')
+        return True
+
+    def executable(ship, name, argv, resume, pin):
+        events.append('executable')
+        if admitted:
+            return dict(sha256='a' * 64, prefix=boundary.capture(resume, None))
+
+    measure = boundary._measure
+
+    def measured(*args):
+        events.append('measure')
+        return measure(*args)
+
+    monkeypatch.setattr(shutdown, 'process_gone', ended)
+    monkeypatch.setattr(admission_keys, 'launch_evidence', executable)
+    monkeypatch.setattr(boundary, '_measure', measured)
+    monkeypatch.setattr(seat_module, 'process_start', lambda pid: '123')
+    argv = ['claude']
+    evidence, prefix = boundary.before_start(seat.ship, 'claude', argv, target(record), None, old)
+    assert events == ['ended', 'executable', 'measure']
+    raw = record.read_bytes()
+    with record.open('ab') as stream:
+        stream.write(b'{}\n')  # publication cannot extend the pre-start boundary
+    current = seat.launched()
+    pane = SimpleNamespace(id=current.pane, pid=current.pid)
+    pool = SimpleNamespace(name=current.pool, paid_by_key=False)
+    plan = Launch(tuple(argv), price=dict(model='synthetic'), notice='initial',
+                  deferred_opening='synthetic opening' if opening else None)
+    original_replace = durable.os.replace
+
+    def observe(source, destination, *args, **kwargs):
+        if getattr(destination, 'parent', None) == seat.trusted / provenance.LAUNCH_ROUTES:
+            assert not destination.exists()
+            assert source.parent == destination.parent and json.loads(source.read_bytes())['handoff_prefix'] == prefix
+            events.append('atomic route')
+        return original_replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(durable.os, 'replace', observe)
+    launch = Seat._gated_launch(seat, pane, current.at, pool, record.stem, argv, current.version, [], plan,
+                                dict(provider='synthetic', address='default'), None, (), program_evidence=evidence,
+                                handoff_prefix=prefix)
+    assert events == ['ended', 'executable', 'measure', 'atomic route']
+    assert Seat._read_launched(seat) == launch
+    assert launch_opening.path_for(seat, launch).exists() is opening
+    proof = launch.program_evidence['prefix'] if admitted else launch.handoff_prefix
+    assert (proof['length'], proof['sha256']) == (len(raw), hashlib.sha256(raw).hexdigest())
+    assert (launch.handoff_prefix == boundary.PROGRAM_REFERENCE) is admitted
+    assert (launch.program_evidence is not None) is admitted
+
+
+@pytest.mark.parametrize('admitted', [False, True])
+@pytest.mark.parametrize('writer', ['answer', 'opening-notice', 'price', 'launch-price'])
+def test_each_same_launch_writer_preserves_exact_evidence(person, monkeypatch, admitted, writer):
+    from quarterdeck import door, launch_opening, pricing
+
+    seat = person.seat
+    launch = join(person, person.earlier, admitted=admitted)
+    path = seat.trusted / trusted_files.LAUNCH
+    before = saved_files(person, launch)
+    if writer == 'answer':
+        updated = Seat.record_answer(seat, launch, dict(question='synthetic', answer='yes'))
+        assert updated.answered == [dict(question='synthetic', answer='yes')]
+    elif writer == 'opening-notice':
+        seat.pane = lambda: SimpleNamespace(id=launch.pane, pid=launch.pid)
+        seat.home = person.record.parents[2]
+        launch_opening.prepare(seat, launch, 'synthetic opening')
+        monkeypatch.setattr(door.Door, 'deliver', lambda *args, **kwargs: SimpleNamespace(result='delivered'))
+        updated = launch_opening.deliver(seat, launch, readiness=lambda *_: (True, 'synthetic notice'))
+        assert updated.notice == 'synthetic notice' and launch_opening.delivered(seat, 'synthetic opening')
+    elif writer == 'price':
+        pricing.save_price(path, launch.price)
+        updated = launch
+    else:
+        updated = replace(launch, price=dict(model='new'))
+        updated.write(path)
+    assert seat.launched() == updated
+    assert saved_files(person, launch) == before
+    if writer == 'launch-price':
+        # Byte preservation is not authority for a price that disagrees with the existing journal.
+        assert not readable(person, updated)
+    else:
+        assert boundary.receipt_inputs(seat, updated, person.record) is not None
+
+
+@pytest.mark.parametrize('admitted', [False, True])
+def test_rewrite_during_receipt_collection_even_with_identical_bytes_holds(person, monkeypatch, admitted):
+    from quarterdeck import durable
+
+    seat = person.seat
+    launch = join(person, person.earlier, admitted=admitted)
+    path = provenance.launch_route_path(seat.trusted, launch)
+    read = seat.harness.inputs
+
+    def rewrite(record):
+        inputs = read(record)
+        durable.replace_file(path, path.read_text())
+        return inputs
+
+    monkeypatch.setattr(seat.harness, 'inputs', rewrite)
+    assert boundary.receipt_inputs(seat, launch, person.record) is None
+    assert seat.launched() == launch
+
+
+def test_same_launch_updates_cannot_restore_or_relabel_a_lost_prefix(person):
+    seat = person.seat
+    launch = join(person, person.earlier)
+    path = provenance.launch_route_path(seat.trusted, launch)
+    path.unlink()
+    for updated in (replace(launch, notice='updated'), replace(launch, start='other')):
+        updated.write(seat.trusted / trusted_files.LAUNCH)
+        assert not provenance.launch_route_path(seat.trusted, updated).exists()
+        assert seat.launched().handoff_prefix is None
+        assert boundary.receipt_inputs(seat, seat.launched(), person.record) is None
+
+
+@pytest.mark.parametrize('admitted', [False, True])
+@pytest.mark.parametrize('already_trusted', [False, True])
+def test_migration_preserves_existing_proof_and_never_creates_one(person, monkeypatch, admitted, already_trusted):
+    """The ordinary migration API on generated files, with and without a prior trusted join."""
+    from quarterdeck import seat as seat_module, seat_migration
+
+    seat = person.seat
+    launch = join(person, person.earlier, admitted=admitted)
+    before = saved_files(person, launch)
+    old = seat.ship.runtime / 'seats' / seat.name
+    files = (trusted_files.LAUNCH, trusted_files.PRICE, trusted_files.RECORD, trusted_files.LAUNCHES)
+    for name in files:
+        (old / name).write_bytes((seat.trusted / name).read_bytes())
+    # Only the ordinary legacy files move. A route companion is never adopted from the old folder.
+    provenance.save_launch_route(old, launch, at_gate=True)
+    if not already_trusted:
+        for name in files:
+            (seat.trusted / name).unlink()
+        provenance.launch_route_path(seat.trusted, launch).unlink()
+    spec = SimpleNamespace(name=seat.name, pools=[launch.pool], for_pool=lambda _: SimpleNamespace(harness='claude'))
+    seat.ship.pool = lambda _: SimpleNamespace(price=None)
+    command = 'sh ' + str(old / trusted_files.LAUNCH_SCRIPT)
+    tmux = SimpleNamespace(started_with=lambda: [(launch.pane, launch.pid, False, command)])
+    monkeypatch.setattr(seat_module, 'process_start', lambda pid: launch.start)
+    seat_migration.migrate(seat.ship, spec, tmux)
+    assert seat_migration.done(seat.ship.runtime, seat.name)
+    assert (seat.trusted / trusted_files.LAUNCHES).read_bytes() == before[2]
+    saved = seat.launched()
+    assert saved.program_evidence == launch.program_evidence
+    if already_trusted:
+        assert saved_files(person, launch) == before
+        assert saved == launch and readable(person, saved)
+    else:
+        assert not provenance.launch_route_path(seat.trusted, launch).exists()
+        assert saved.handoff_prefix is None and not readable(person, saved)
+
+
+@pytest.mark.parametrize('admitted', [False, True])
+def test_legacy_route_projection_and_rollback(person, admitted):
+    """Read the two fields and optional release artifact used by the old route loader."""
+    from quarterdeck import durable
+    from quarterdeck.seat import parse_launch
+
+    seat = person.seat
+    launch = join(person, person.earlier, admitted=admitted)
+    path = provenance.launch_route_path(seat.trusted, launch)
+    raw = (seat.trusted / trusted_files.LAUNCH).read_text()
+    data = parse_launch(raw, seat.name)
+    assert 'handoff_prefix' not in data
+    side = json.loads(path.read_text())
+    assert side['identity'] == provenance.launch_route_binding(Launched(**data))
+    assert side['provider_route'] == launch.provider_route and provenance.valid_provider_route(side['provider_route'])
+    assert side.get('release_artifact') == launch.release_artifact
+    # An old writer can replace the companion with its own shape. No reader can infer the missing field.
+    del side['handoff_prefix']
+    durable.replace_file(path, json.dumps(side) + '\n')
+    assert seat.launched() == replace(launch, handoff_prefix=None)
+    assert not readable(person, seat.launched())
+
+
+@pytest.mark.parametrize('admitted', [False, True])
+def test_cut_at_companion_rename_never_publishes_a_partial_proof(person, monkeypatch, admitted):
+    from quarterdeck import durable
+
+    seat = person.seat
+    launch = join(person, person.earlier, admitted=admitted)
+    before = saved_files(person, launch)
+    next_launch = replace(launch, at=forms.stamp(-1), pid=launch.pid + 1, start='124')
+    side = provenance.launch_route_path(seat.trusted, next_launch)
+    rename = durable.os.replace
+
+    def interrupt(source, destination, *args, **kwargs):
+        if destination == side:
+            assert json.loads(source.read_bytes())['handoff_prefix'] == next_launch.handoff_prefix
+            raise OSError('synthetic cut')
+        return rename(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(durable.os, 'replace', interrupt)
+    with pytest.raises(OSError, match='synthetic cut'):
+        next_launch.write(seat.trusted / trusted_files.LAUNCH, at_gate=True)
+    assert not side.exists() and seat.launched() == launch
+    assert saved_files(person, launch) == before
+
+
+def test_no_prior_exit_means_no_handoff_exception_even_for_an_executable_proof(person, monkeypatch):
+    evidence = dict(sha256='a' * 64, prefix=boundary.capture(target(person.record), None))
+    monkeypatch.setattr(shutdown, 'process_gone', lambda _: False)
+    monkeypatch.setattr(admission_keys, 'launch_evidence', lambda *_: evidence)
+    previous = SimpleNamespace(pid=222, start='111')
+    assert boundary.before_start(person.seat.ship, 'claude', ['claude'], target(person.record), None,
+                                 previous) == (evidence, None)
