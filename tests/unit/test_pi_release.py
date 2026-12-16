@@ -46,7 +46,10 @@ def _pack(version, *, executable=None, package=None, executable_mode=0o755, extr
         package = json.dumps({'name': pi_release.NPM_NAME, 'version': version}).encode()
     notice = f'synthetic notice {version}\n'.encode()
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+    # The gzip layer is written with a fixed time, so the same members always give the same bytes and digest: two
+    # calls a second apart must not differ. Both layers close before the bytes are taken.
+    with gzip.GzipFile(fileobj=buffer, mode='wb', mtime=0) as compressed, \
+            tarfile.open(fileobj=compressed, mode='w:') as archive:
         directory = tarfile.TarInfo('pi')
         directory.type = tarfile.DIRTYPE
         directory.mode = 0o755
@@ -195,7 +198,8 @@ def _rebound(version, body):
 
 def test_missing_or_unreadable_observations_do_not_raise_or_admit():
     without_entry = io.BytesIO()
-    with tarfile.open(fileobj=without_entry, mode='w:gz') as archive:
+    with gzip.GzipFile(fileobj=without_entry, mode='wb', mtime=0) as compressed, \
+            tarfile.open(fileobj=compressed, mode='w:') as archive:
         info = tarfile.TarInfo('pi/package.json')
         raw = b'{"name":"@earendil-works/pi-coding-agent","version":"1.7.0"}'
         info.size = len(raw)

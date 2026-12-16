@@ -67,6 +67,19 @@ def machine(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setattr(standing, "project_dir", lambda: templates)
+    real_git = ship._git
+
+    def git_without_maintenance(folder, *args):
+        """Each repository the test makes has Git's automatic maintenance off in its own configuration, set right
+        after its init and before anything is written there: a background run would add and remove files under
+        .git while tree() walks it. Set through the real Git, so a test's own wrapper of ship._git never sees it."""
+        result = real_git(folder, *args)
+        if args[:1] == ("init",):
+            real_git(folder, "config", "maintenance.auto", "false")
+            real_git(folder, "config", "gc.auto", "0")
+        return result
+
+    monkeypatch.setattr(ship, "_git", git_without_maintenance)
 
     state = SimpleNamespace(home=home, project=project, work=work, templates=templates, config=config,
                             models=["qwen3.8-27b"], available={"claude", "codex", "pi"},
