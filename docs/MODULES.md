@@ -417,6 +417,8 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `shared_install.py` | worker-local, immutable wheel and install fixtures; a test that changes an install clones its own |
 | `sender.py` | how a test posts from no seat's session: as the person at a terminal (the probe stood in, or a pseudo-terminal made a child's controlling terminal), or as a seat by its `QD_SEAT` |
 | `authentication_shapes.py` | a measured Claude API-error envelope, with invented text, paths and identities |
+| `screen_standins.py` | stand-in hands for the pull-request screen's tests, holding no planted case and no corpus, so a fast test may use them |
+| `integration/test_pr_screen.py`, `integration/test_hand_screen_records.py` | the pull-request screen and the hand-transcript retirement on the screen's planted cases, run on Claude alone (`standing.CLAUDE_ONLY`) |
 | `integration/waiting.py` | `wait_for`, a condition polled until its deadline, and `attached_client`, which owns a terminal client, keeps the client's whole output and retires the client's own command group |
 | `unit/test_attached_client_retirement.py` | real-process cases of retiring an attached client |
 | `unit/test_ci_lane_options.py` | CI selection, command and declared disk-layout cases |

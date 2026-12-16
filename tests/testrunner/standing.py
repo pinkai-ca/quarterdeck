@@ -131,6 +131,12 @@ CLAUDE_ONLY_GROUPS = {
         'tests/integration/test_jail_trusted_folder.py',
         'tests/integration/test_pr_screen_alarm_case.py',
     ),
+    # They read the pull-request screen's planted cases, text written as instructions to a reader, so they stay out
+    # of the fast lane every seat runs; a check in tests/unit/test_repository.py keeps any such reader out of it.
+    'Planted screen readers on Claude': (
+        'tests/integration/test_pr_screen.py',
+        'tests/integration/test_hand_screen_records.py',
+    ),
 }
 CLAUDE_ONLY = tuple(path for group in CLAUDE_ONLY_GROUPS.values() for path in group)
 COVERAGE = ('selected', 'covered', 'partial', 'omitted', 'absent')

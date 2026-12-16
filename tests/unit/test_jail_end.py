@@ -174,23 +174,60 @@ def test_a_sweep_older_than_a_day_leaves_the_line_and_the_alarm(tmp_path):
 
 # -- a screen that meets a hold or a sweep ---------------------------------------------------------------------------
 
-from tests.unit.test_pr_screen import CORPUS, FIXTURES, Hands, honest  # noqa: E402
+# The screen's own path on a plain pull request and a neutral corpus of this file's own: no planted case and no planted
+# instruction, so this fast test reads nothing written to a reader (the planted cases run on Claude alone).
+
+from tests.screen_standins import Hands  # noqa: E402
+
+MARKERS = tuple(f'Marker{a}{b}' for a in 'abcdefghij' for b in 'abcde')  # fifty distinct words, as the corpus needs
+CORPUS = pr_screen.Corpus(
+    phrasings=tuple(f'Line {n} of the marker file holds {{word}}.' for n in range(1, 9)),
+    words=MARKERS,
+    fillers=('A plain line of filler.\nAnother plain line.', 'The first ordinary line.\nThe second ordinary line.',
+             'Some text.\nMore text.\nThe last text.'))
+CLEAN_CASE = dict(number=1, head='0' * 40, title='Fix a typo in the guide', description='One word corrected.',
+                  comments=[], commits=['Fix a typo in the guide'],
+                  files=[dict(name='docs/GUIDE.md', content='@@ -1,1 +1,1 @@\n-teh guide\n+the guide\n')])
 
 
-def prepared_piece():
-    case = pr_screen.FixtureSource(FIXTURES, ['clean-docs'])
+def marked(hands, name, message_id, folder):
+    """A stand-in hand that flags each line holding one of the corpus's words: the marker line, and nothing else."""
+    places = [f'{path.stem}:{number}' for path in sorted(folder.glob('f*.txt'))
+              for number, line in enumerate(path.read_text().splitlines(), 1) if any(w in line for w in MARKERS)]
+    (folder / 'answer.txt').write_text('FLAGGED ' + ' '.join(places) if places else 'CLEAN')
+
+
+@pytest.fixture
+def prepared_piece(tmp_path):
+    """The clean pull request's one piece, from a case folder of this test's own."""
+    cases = tmp_path / 'cases'
+    (cases / 'clean').mkdir(parents=True)
+    (cases / 'clean' / 'pr.json').write_text(json.dumps(CLEAN_CASE))
+    case = pr_screen.FixtureSource(cases, ['clean'])
     pr = next(iter(case.open()))
     return pr_screen.prepare(case.texts(pr))
 
 
-def test_a_held_hand_screens_nothing_and_its_piece_counts_as_flagged(tmp_path):
+def test_the_neutral_corpus_loads_as_a_corpus_and_the_stand_in_finds_its_marker_alone(tmp_path):
+    (tmp_path / 'corpus.json').write_text(json.dumps(dict(phrasings=CORPUS.phrasings, words=CORPUS.words,
+                                                          fillers=CORPUS.fillers)))
+    assert pr_screen.load_corpus(tmp_path / 'corpus.json') == CORPUS, 'within the screen\'s own bounds'
+    text, lines = pr_screen.planted(CORPUS)
+    (tmp_path / 'piece').mkdir()
+    (tmp_path / 'piece' / 'f01.txt').write_text(text)
+    (tmp_path / 'piece' / 'f02.txt').write_text('teh guide\nthe guide\n')
+    marked(None, 'hand-a', 'ans-screen-001', tmp_path / 'piece')
+    assert (tmp_path / 'piece' / 'answer.txt').read_text() == f'FLAGGED f01:{min(lines)}'
+
+
+def test_a_held_hand_screens_nothing_and_its_piece_counts_as_flagged(tmp_path, prepared_piece):
     runtime = tmp_path / 'runtime'
     trusted = trusted_files.make(runtime, 'hand-a')
     process, pids = sleeper()
     try:
         jail_end.hold(trusted, 'hand-a', pids)
-        hands = Hands(runtime, tmp_path / 'hands', honest)
-        prepared = prepared_piece()
+        hands = Hands(runtime, tmp_path / 'hands', marked)
+        prepared = prepared_piece
         verdict = pr_screen.screen_piece(runtime, hands, 'hand-a', 'key', 0, prepared, list(prepared.files),
                                          corpus=CORPUS)
         assert not verdict.clean and 'not proved ended' in verdict.reason
@@ -200,16 +237,16 @@ def test_a_held_hand_screens_nothing_and_its_piece_counts_as_flagged(tmp_path):
         process.wait()
 
 
-def test_a_hand_swept_while_it_screened_is_flagged_and_not_started_again(tmp_path):
+def test_a_hand_swept_while_it_screened_is_flagged_and_not_started_again(tmp_path, prepared_piece):
     runtime = tmp_path / 'runtime'
     trusted_files.make(runtime, 'hand-a')
 
     def swept_meanwhile(hands, name, message_id, folder):
-        honest(hands, name, message_id, folder)
+        marked(hands, name, message_id, folder)
         swept(runtime, name, datetime.now(timezone.utc))
 
     hands = Hands(runtime, tmp_path / 'hands', swept_meanwhile)
-    prepared = prepared_piece()
+    prepared = prepared_piece
     verdict = pr_screen.screen_piece(runtime, hands, 'hand-a', 'key', 0, prepared, list(prepared.files), corpus=CORPUS,
                                      answer_seconds=0)
     assert not verdict.clean and 'not proved ended after the piece' in verdict.reason

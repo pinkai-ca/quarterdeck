@@ -40,8 +40,8 @@ def test_every_direct_caller_is_standing_in_exactly_one_set():
     found = callers()
     assert len(found) == 37
     every = standing.FILES + standing.SERVICE_CHANGED + standing.CLAUDE_ONLY
-    assert found <= set(every) and len(set(every)) == len(every) == 70  # each in exactly one set
-    assert len(standing.FILES) == 64 and len(standing.SERVICE_CHANGED) == 3 and len(standing.CLAUDE_ONLY) == 3
+    assert found <= set(every) and len(set(every)) == len(every) == 72  # each in exactly one set
+    assert len(standing.FILES) == 64 and len(standing.SERVICE_CHANGED) == 3 and len(standing.CLAUDE_ONLY) == 5
     assert set(HELPER_OR_ALIAS) <= set(standing.FILES) | set(standing.SERVICE_CHANGED)  # ordinary, not Claude-only
     callers_group = standing.GROUPS['Delivery callers']
     assert list(standing.GROUPS)[-1] == 'Delivery callers' and len(callers_group) == 28
@@ -65,7 +65,8 @@ def test_the_switch_adds_them_last_and_records_them_selected():
     assert standing.claude_line(record) == ('Claude-only standing files: selected by --claude-standing: '
                                             + ', '.join(standing.CLAUDE_ONLY))
     fast, record = select(claude=True, lane='fast')
-    assert fast['targets'][-3:] == list(standing.CLAUDE_ONLY) and standing.fast_selectors(fast['targets'])
+    assert fast['targets'][-len(standing.CLAUDE_ONLY):] == list(standing.CLAUDE_ONLY)
+    assert standing.fast_selectors(fast['targets'])
     assert record['selected'] == list(standing.CLAUDE_ONLY)
 
 
@@ -113,10 +114,10 @@ def test_a_target_with_only_the_claude_only_files_is_still_recorded(tmp_path):
     (tmp_path / other).touch()
     selected, record = select(other, top=tmp_path)
     assert selected['targets'] == [other] and record is not None
-    assert record['omitted'] == list(standing.CLAUDE_ONLY[:2]) and record['absent'] == [standing.CLAUDE_ONLY[2]]
+    assert record['omitted'] == list(standing.CLAUDE_ONLY[:2]) and record['absent'] == list(standing.CLAUDE_ONLY[2:])
     selected, record = select(other, top=tmp_path, claude=True)
     assert selected['targets'] == [other, *standing.CLAUDE_ONLY[:2]]  # what expand adds, the record names
-    assert record['selected'] == list(standing.CLAUDE_ONLY[:2]) and record['absent'] == [standing.CLAUDE_ONLY[2]]
+    assert record['selected'] == list(standing.CLAUDE_ONLY[:2]) and record['absent'] == list(standing.CLAUDE_ONLY[2:])
 
 
 def test_every_kind_is_named_with_its_paths_and_no_empty_kind_is_shown():
