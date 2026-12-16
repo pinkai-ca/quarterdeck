@@ -309,7 +309,7 @@ def protection_on(question: str) -> str | None:
     return found.group(0)
 
 
-# A dialog's own key hints, as OpenCode and pi draw theirs below a question ("↑↓ select  enter submit  esc dismiss"):
+# A dialog's own key hints, as a program draws them below a question ("↑↓ select  enter submit  esc dismiss"):
 # beside a box, any such row means a dialog is drawn, and the whole screen is read.
 DIALOG_HINT = re.compile(
     r"↑↓|\b(?:esc|enter|tab|space)\s+(?:to\s+)?(?:submit|dismiss|select|confirm|cancel|close|reject|allow|deny|approve|"
