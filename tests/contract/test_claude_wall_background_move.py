@@ -15,6 +15,7 @@ as the launch's companion would give it. No record of any seat, and no process, 
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,7 @@ from tests.contract.test_claude_331_bash_resume import before_restart, resume_ro
 from tests.contract.test_claude_spent_turn_move import TYPED_BOX, stopped_history, walled  # noqa: F401 (the fixture)
 from tests.contract.test_claude_watch_resume_binding import append, launch
 from tests.unit.test_idle_second_witness import NOTHING, case, text  # noqa: F401 (the case fixture)
+from tests.unit.test_spent_only_walls import terminal_refusal_rows
 
 UNBOUND_EVENT = 'event_00000000-0000-4000-8000-0000000000f1'
 NOTICE = ('moved to pool pool-oak from synthetic at its wall; background notices that may not reach the new process, '
@@ -98,6 +100,26 @@ def queue_form(tmp_path, form):
     trusted = trusted_files.folder(path.parents[5], 'quill')
     assert launch_teardown.record(trusted, SimpleNamespace(at=callback_forms.stamp(-1), pid=52344, start='4242'))
     return path, dict(at=callback_forms.stamp(100), pid=52345, teardown=None)
+
+
+def slug_absorbed(tmp_path, *, closed=True, slug=True, later=()):
+    """The measured absorbed Bash completion (a thinking-start turn, its removal and its queued_command attachment),
+    its attachment carrying the measured slug that the queue's absorption does not read and the ledger does: the
+    notice is held, its own task left unknown, and its slot natively linked. CLOSED: the turn ends dated, so the hold
+    is discharged; otherwise the provider's limit refusal ends the turn on the attachment, the last row of its chain.
+    One launch, before every row."""
+    start, sequence, tail = base_forms.absorbed_bash_transcript()
+    if slug:
+        sequence[-1]['slug'] = 'synthetic-slug'
+    if closed:
+        rows = start + sequence + tail
+    else:
+        refusal = terminal_refusal_rows(at=base_forms.AT + timedelta(seconds=10), session=base_forms.SESSION)[-1]
+        refusal.update(parentUuid=sequence[-1]['uuid'], version=base_forms.VERSION, uuid='synthetic-refusal')
+        rows = start + sequence + [refusal]
+    path = callback_forms.seat_record(tmp_path, rows + list(later))
+    callback_forms.launch(path, -1)
+    return path, dict(at=callback_forms.stamp(-1), pid=52345)
 
 
 FAMILIES = {'stopped': two_stops, 'relaunch': relaunch, 'completion': completion,
@@ -247,3 +269,68 @@ def test_the_closed_history_shape_keeps_its_own_allowance(walled, tmp_path, monk
     move = walled(path, human=True, at=current.at, pid=current.pid)
     prefix(monkeypatch, ALL)
     assert service.Service._wall_move_reading(move.svc, move.seat) == (None, service.CLOSED_HISTORY)
+
+
+# -- the real reader to the real wall decision: a current item proved by its own native link, closed and open ------
+
+def current(monkeypatch, sole=True):
+    prefix(monkeypatch, 1)  # a proved prefix of the first row alone: the notice and its task are this launch's
+    monkeypatch.setattr(process_tree, 'sole_watch', lambda seat, launched: sole)
+
+
+def test_a_closed_turn_moves_past_its_discharged_notice_and_that_notices_own_task(walled, tmp_path, monkeypatch):
+    path, launch_fields = slug_absorbed(tmp_path)
+    harness = claude.ClaudeHarness()
+    proof = harness.background_notice_turn(path)
+    assert proof is not None and proof.reason is None, harness.background_notice_blocker(path)
+    assert [item.kind for item in proof.items] == ['consumed'] and all(item.proved for item in proof.items)
+    assert [task.phase for task in proof.tasks] == ['unknown']
+    move = seated(walled, path, launch_fields)
+    current(monkeypatch)
+    hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
+    assert hold is None and allowance == f'{service.BACKGROUND_NOTICES}: background task 1, consumed 1', hold
+    move.svc.failover()
+    assert move.moves == ['pool-oak'] and move.readies == ['pool-oak']
+
+
+def test_an_open_turn_moves_on_the_wall_only_refusal_candidate_and_its_full_proof(walled, tmp_path, monkeypatch):
+    path, launch_fields = slug_absorbed(tmp_path, closed=False)
+    harness = claude.ClaudeHarness()
+    assert harness.limit_refused_turn(path) is None, 'the ordinary checked mark is unchanged: background work holds it'
+    assert harness.wall_limit_refused_turn(path) is not None, harness.background_notice_blocker(path)
+    proof = harness.background_notice_turn(path)
+    assert [item.proved for item in proof.items if item.kind == 'held'] and all(
+        item.proved for item in proof.items if item.kind == 'held')
+    move = seated(walled, path, launch_fields)
+    current(monkeypatch)
+    hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
+    assert hold is None and allowance.startswith(f'{service.BACKGROUND_NOTICES}: background task 1'), hold
+    move.svc.failover()
+    assert move.moves == ['pool-oak'] and move.readies == ['pool-oak']
+
+
+@pytest.mark.parametrize('turn', ['closed', 'open'])
+@pytest.mark.parametrize('control', ['live-processes', 'no-proved-prefix', 'typed-after', 'box-not-empty'])
+def test_the_native_link_positive_holds_on_every_other_doubt(walled, tmp_path, monkeypatch, turn, control):
+    later = [base_forms.row('user', 12, uuid='late-typed', promptId='late-prompt', turnPromptId='late-prompt',
+                            origin=dict(kind='human'), promptSource='typed', turnOrigin='human',
+                            message=dict(role='user', content='Synthetic late typing.'))] \
+        if control == 'typed-after' else []
+    path, launch_fields = slug_absorbed(tmp_path, closed=turn == 'closed', later=later)
+    move = seated(walled, path, launch_fields,
+                  shown=text(NOTHING, box=TYPED_BOX) if control == 'box-not-empty' else text(NOTHING))
+    current(monkeypatch, sole=control != 'live-processes')
+    if control == 'no-proved-prefix':
+        prefix(monkeypatch, 0)
+    hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
+    assert hold is not None and allowance is None
+    move.svc.failover()
+    assert move.moves == [] and move.fresh == []
+
+
+def test_without_the_slug_the_reader_settles_the_notice_and_the_seat_moves_as_ever(walled, tmp_path, monkeypatch):
+    path, launch_fields = slug_absorbed(tmp_path, slug=False)
+    assert claude.ClaudeHarness().background_notice_turn(path) is None
+    move = seated(walled, path, launch_fields)
+    current(monkeypatch)
+    assert service.Service._wall_move_reading(move.svc, move.seat) == (None, None)

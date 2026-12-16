@@ -57,10 +57,10 @@ def screen(box=''):
                            fresh=None)
 
 
-def judged(monkeypatch, items=(), tasks=(), *, previous=PREVIOUS, refused=None, reason=UNRESOLVED, old=10,
-           state=None, dimension='queue-unknown', human=True, walled=True, box='', sole=True, teardown=True,
-           inputs=(AT + timedelta(seconds=-15),), registered_watch=True, evidence=('stable', 'stable'),
-           blocker=None, proof=True):
+def judged(monkeypatch, items=(), tasks=(), *, previous=PREVIOUS, refused=None, wall_refused=None,
+           reason=UNRESOLVED, old=10, state=None, dimension='queue-unknown', human=True, walled=True, box='',
+           sole=True, teardown=True, inputs=(AT + timedelta(seconds=-15),), registered_watch=True,
+           evidence=('stable', 'stable'), blocker=None, proof=True):
     made = claude.BackgroundNotices(tuple(items), tuple(tasks), previous, reason) if proof else None
     launched = SimpleNamespace(at=(AT + timedelta(seconds=-60)).isoformat(), pool='synthetic', pid=101, start='77',
                                pane='%1')
@@ -72,13 +72,16 @@ def judged(monkeypatch, items=(), tasks=(), *, previous=PREVIOUS, refused=None, 
 
     harness = SimpleNamespace(background_notice_turn=lambda record: made,
                               background_notice_blocker=lambda record: blocker,
-                              limit_refused_turn=lambda record: refused, person_inputs=person_inputs)
+                              limit_refused_turn=lambda record: refused,
+                              wall_limit_refused_turn=lambda record: wall_refused, person_inputs=person_inputs)
     seat = SimpleNamespace(name='quill', session=SimpleNamespace(human=human), launched=lambda: launched,
                            record=lambda: Path('/synthetic/record.jsonl'), pool=SimpleNamespace(name='synthetic'),
                            trusted=Path('/synthetic/trusted'), harness=harness)
     svc = Service.__new__(Service)
     svc.ledger = object()
     taken = state if state is not None else reading(queue_error=reason)
+    if reason is None and state is None:
+        taken = reading(queue_error=None)
     stamps = iter(evidence)
     monkeypatch.setattr(quota, 'current_walled', lambda *args: walled)
     monkeypatch.setattr(Service, '_proved_prefix_rows', staticmethod(lambda *args: old))
@@ -176,7 +179,41 @@ def test_no_task_needs_no_process_reading(monkeypatch):
     assert passes(monkeypatch, [Item('stopped', (3,))], sole=False) == 'prior stopped 1'
 
 
+# -- the closed turn's tools: discharged notices and their own tasks alone ----------------------------------------
+
+def test_a_discharged_notice_of_proved_link_settles_its_own_task_of_unknown_phase(monkeypatch):
+    consumed = [Item('consumed', (12, 13, 14), proved=True)]
+    assert passes(monkeypatch, consumed, [task(12, 13)], reason=None, dimension='tools-unknown') == \
+        'background task 1, consumed 1'
+    assert held(monkeypatch, consumed, [task(12, 13)], reason=None, dimension='tools-unknown', sole=False) == \
+        'live processes under the program'
+
+
+@pytest.mark.parametrize('change', ['queue-dimension', 'no-task', 'tools-known', 'queue-reason'])
+def test_the_tools_reading_admits_only_its_own_shape(monkeypatch, change):
+    consumed, tasks = [Item('consumed', (12, 13), proved=True)], [task(12, 13)]
+    if change == 'queue-dimension':
+        assert held(monkeypatch, consumed, tasks, reason=None) == 'the reading changed'
+    elif change == 'no-task':
+        assert held(monkeypatch, consumed, [], reason=None, dimension='tools-unknown') == 'the reading changed'
+    elif change == 'tools-known':
+        assert held(monkeypatch, consumed, tasks, reason=None, dimension='tools-unknown',
+                    state=reading(queue_error=None, pending_tools=('Bash',))) == 'the reading changed'
+    else:
+        assert held(monkeypatch, consumed, tasks, reason=None, dimension='tools-unknown',
+                    state=reading(queue_error=UNRESOLVED)) == 'the reading changed'
+
+
 # -- the turn, a person's input, the box and the evidence --------------------------------------------------------
+
+def test_an_open_turn_takes_the_wall_only_candidate_as_it_takes_the_ordinary_mark(monkeypatch):
+    open_turn = reading(turn_open=True, completed_turns=(), last_input_at=AT + timedelta(seconds=-5))
+    items, refused = [Item('stopped', (3,))], claude.LimitRefused(AT, 'limit:synthetic')
+    assert passes(monkeypatch, items, state=open_turn, dimension='turn-open', wall_refused=refused,
+                  inputs=(AT + timedelta(seconds=-5),)) == 'prior stopped 1'
+    unread = reading(turn_open=True, completed_turns=(), last_input_at=None)
+    assert held(monkeypatch, items, state=unread, dimension='turn-open', wall_refused=refused, inputs=()), \
+        'the completion exception needs a last input at or before the refusal'
 
 def test_an_open_turn_moves_only_in_the_readers_checked_limit_refusal_on_this_launch(monkeypatch):
     open_turn = reading(turn_open=True, completed_turns=(), last_input_at=AT + timedelta(seconds=-5))
@@ -246,6 +283,33 @@ def test_the_wall_reading_names_the_allowance_or_what_holds_it(monkeypatch):
     assert Service._wall_move_reading(svc, seat) == (idle.Hold('queue-unknown', 'synthetic'), None)
     monkeypatch.setattr(Service, '_closed_history_proved', lambda self, target: True)
     assert Service._wall_move_reading(svc, seat) == (None, service.CLOSED_HISTORY), 'the earlier allowances first'
+
+
+def test_the_evidence_refuses_another_launch_and_names_a_missing_companion(tmp_path):
+    from quarterdeck import trusted_files
+    trusted = tmp_path / 'trusted'
+    trusted.mkdir()
+    for name in (trusted_files.LAUNCH, trusted_files.RECORD, trusted_files.LAUNCHES):
+        (trusted / name).write_text('synthetic')
+    record = tmp_path / 'record.jsonl'
+    record.write_text('{}\n')
+    launched = SimpleNamespace(pane='%1', pid=101, start='77', at=AT.isoformat(), harness='claude', pool='synthetic')
+    seat = SimpleNamespace(trusted=trusted, launched=lambda: launched)
+    stamps, companion = Service._wall_evidence(seat, launched, record)
+    assert companion == 'no companion' and len(stamps) == 4
+    other = SimpleNamespace(**{**vars(launched), 'pid': 102})
+    assert Service._wall_evidence(SimpleNamespace(trusted=trusted, launched=lambda: other), launched, record) is None
+    assert Service._wall_evidence(SimpleNamespace(trusted=trusted, launched=lambda: None), launched, record) is None
+
+
+def test_tools_are_compared_by_identity_never_by_count():
+    started, other = AT + timedelta(seconds=-30), AT + timedelta(seconds=-29)
+    from quarterdeck.harness.types import ActiveTool
+    made = claude.BackgroundTask(12, 13, False, 'unknown', started, False, started, None)
+    assert claude._tools_are_tasks(reading(active_tools=(ActiveTool('Bash', started),)), (made,))
+    assert not claude._tools_are_tasks(reading(active_tools=(ActiveTool('Bash', other),)), (made,))
+    assert not claude._tools_are_tasks(reading(active_tools=(ActiveTool('Agent', started),)), (made,))
+    assert not claude._tools_are_tasks(reading(active_tools=(ActiveTool('Bash', started),), pending_tools=()), (made,))
 
 
 def test_the_notice_names_fixed_kinds_and_counts_alone(monkeypatch):
