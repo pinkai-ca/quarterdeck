@@ -610,6 +610,7 @@ class QueueSlot:
     removal: tuple[str, str] | None = None  # (command, delivery) of an absorbed_mid_turn removal
     through: 'QueueSlot | None' = None  # earlier bound attachment between this one and the tool result
     opened: int = 0  # carriers or bound attachments that opened its consuming turn
+    opener: str | None = None  # the one that did, while it is the only one (chain grows with its whole turn)
     opened_at: datetime | None = None
     chain: set = field(default_factory=set)
     last: datetime | None = None  # its consuming turn's own end
@@ -966,6 +967,7 @@ class QueueLedger:
 
     def _open(self, slot, uuid, at):
         slot.opened += 1
+        slot.opener = uuid if slot.opened == 1 else None
         if slot.opened == 1:
             slot.chain, slot.opened_at = {uuid}, at
             self.following.append(slot)

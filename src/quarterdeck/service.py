@@ -4507,7 +4507,7 @@ class Service:
             return None, LIMIT_REFUSED
         if hold.dimension == 'queue-unknown' and Service._closed_history_proved(self, seat):
             return None, CLOSED_HISTORY
-        if hold.dimension in ('turn-open', 'queue-unknown'):
+        if hold.dimension in ('turn-open', 'queue-unknown', 'tools-unknown'):
             risk, reason = Service._background_notices_proved(self, seat)
             if risk:
                 return None, f'{BACKGROUND_NOTICES}: {risk}'
@@ -4537,12 +4537,20 @@ class Service:
         """The identities of the record and the seat's trusted launch files (pointer, launch and journal), and the
         launch itself: read before and after the whole background-notice proof, which holds where any differ or
         cannot be read."""
-        from . import trusted_cache
+        from . import provenance, trusted_cache
         try:
+            if seat.launched() != launched:
+                return None  # another launch: never equal to anything, so the proof holds
             paths = (record, *(seat.trusted / name for name in (trusted_files.LAUNCH, trusted_files.RECORD,
                                                                 trusted_files.LAUNCHES)))
             stamps = tuple(trusted_cache.link_stamp(path) for path in paths)
-            return None if None in stamps else (stamps, seat.launched() == launched)
+            if None in stamps:
+                return None
+            try:
+                companion = trusted_cache.link_stamp(provenance.launch_route_path(seat.trusted, launched))
+            except AttributeError:
+                companion = 'no route binding'  # a launch without the fields that name its companion
+            return stamps, companion or 'no companion'
         except (OSError, ValueError, TypeError, AttributeError):
             return None
 
@@ -4586,8 +4594,11 @@ class Service:
             state, hold = idle.move_reading(seat)
         except (OSError, ValueError, TypeError, ShipError):
             return None, 'the reading cannot be read'
-        if (state is None or hold is None or hold.dimension not in ('turn-open', 'queue-unknown')
-                or state.queue_error != proof.reason or not proof.items):
+        tools_variant = proof.reason is None  # discharged notices and their own tasks (_Reader.discharged_notices)
+        dimensions = ('turn-open', 'tools-unknown') if tools_variant else ('turn-open', 'queue-unknown')
+        if (state is None or hold is None or not proof.items or hold.dimension not in dimensions
+                or state.queue_error != proof.reason
+                or tools_variant and (not proof.tasks or state.pending_tools is not None)):
             return None, 'the reading changed'
 
         def prior(lines):
@@ -4627,13 +4638,17 @@ class Service:
             return None, 'live processes under the program'
         refused = None
         if state.turn_open is True:
-            refused = getattr(seat.harness, 'limit_refused_turn', lambda record: None)(record)
+            # The reader's own checked refusal: its ordinary mark, or the wall-only candidate that is the same check
+            # with its background clause stood in for by the proof judged above. Never a bare reader mark.
+            refused = (getattr(seat.harness, 'limit_refused_turn', lambda record: None)(record)
+                       or getattr(seat.harness, 'wall_limit_refused_turn', lambda record: None)(record))
             if refused is None or refused.at < datetime.fromisoformat(launched.at):
                 return None, 'an open turn without its proved limit refusal'
         elif state.turn_open is not False:
             return None, 'an unknown turn'
         rest = idle.check(replace(state, turn_open=False, queue_error=None, pending_tools=(), active_tools=()))
-        if rest is not None and not (refused is not None and rest.dimension == 'completion'):
+        if rest is not None and not (refused is not None and rest.dimension == 'completion'
+                                     and state.last_input_at is not None and state.last_input_at <= refused.at):
             return None, rest.reason
         ends = [turn.ended for turn in state.completed_turns if turn.timed and turn.ended is not None]
         end = refused.at if refused is not None else max(ends, default=None)

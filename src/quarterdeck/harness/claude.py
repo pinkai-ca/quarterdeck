@@ -2035,6 +2035,22 @@ class BackgroundTask:
     phase: str
     called_at: datetime | None
     of_previous: bool
+    started: datetime | None = None  # with watch_started, its identity among the reading's active tools
+    watch_started: datetime | None = None
+
+
+def _tool_identity(tool):
+    return tool.name, tool.started, tool.inbox_watch_started
+
+
+def _tools_are_tasks(state, tasks) -> bool:
+    """Every tool the reading shows active is one of TASKS, by identity (name, start and watch start), each once, and
+    its pending tools, where known, exactly theirs: no other tool, and no count standing in for an identity."""
+    from collections import Counter
+    shown = Counter(_tool_identity(tool) for tool in state.active_tools)
+    if shown != Counter(('Bash', task.started, task.watch_started) for task in tasks):
+        return False
+    return state.pending_tools is None or Counter(state.pending_tools) == Counter({'Bash': len(tasks)} if tasks else {})
 
 
 # What else holds a reading whose queue is in doubt, in the fixed words the wall reading names it by
@@ -2044,7 +2060,8 @@ BACKGROUND_BLOCKERS = (
     'unrecorded queued input', 'mixed Remote Control input', 'an unmeasured provider error',
     'a Monitor or launch-window doubt', 'an unread or unplaced row', 'unknown tool rows',
     'an unbound, early or unknown call', 'an open foreground tool', 'an open callback', 'no background-notice item',
-    'another active tool', 'a tool that is no registered background Bash')
+    'another active tool', 'a tool that is no registered background Bash', "a child's work or doubt",
+    'no background task of unknown phase', 'a task no uniquely proved notice names')
 
 
 @dataclass(frozen=True)
@@ -2775,6 +2792,12 @@ class _Reader(JsonLinesReader):
                 and not state.open_tool and not reader.live_tools):
             # Kept out of normal state serialization and comparisons, as the refresh close below.
             object.__setattr__(state, '_limit_refused', refused)
+        elif (refused is not None and state.turn_open is True and not state.open_tool and not reader.live_tools
+              and (notices := getattr(read, '_background_notices', None)) is not None
+              and _tools_are_tasks(state, notices.tasks)):
+            # For a person's wall move alone: the same checked refusal, its one clause on background work replaced
+            # by the full background-notice proof (BackgroundNotices), which the move completes or holds.
+            object.__setattr__(state, '_wall_limit_refused', refused)
         if reader.refresh_closed is not None and not reader.mixed_remote:
             turn, given, _ = reader.refresh_closed
             # Keep this evidence out of normal state serialization and comparisons.
@@ -2900,6 +2923,7 @@ class _Reader(JsonLinesReader):
         else:
             base, native = self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
                                                  launched_at=launched_at, settled_watches=settled_calls), None
+        child_doubt = self.children.added_doubt  # this projection's own, before any other projection runs
         state = replace(base, walls=tuple(self.walls), input_id=self.watch_input_id)
         base_pending, tools_held = state.pending_tools, False
         if self.refresh_history_note and not read_history_note:
@@ -2993,24 +3017,28 @@ class _Reader(JsonLinesReader):
                 and queue_holds == (f'stopped notice: carrier-unsettled ({closed.stops})',)):
             # Kept out of normal state serialization and comparisons, as the refresh close (read_snapshot).
             object.__setattr__(state, '_closed_history', closed)
-        if stopped or other_queue:
+        tools_doubt = state.pending_tools is None and state.queue_error is None and not (stopped or other_queue)
+        if stopped or other_queue or tools_doubt:
             blocker = next((name for name, holds in (
                 ('another tool reading holds', tools_other), ('an unknown queue operation', queue_error_before),
                 ('an unfinished row', not self.ends_newline), ('queued input', state.queued != ()),
                 ('unrecorded queued input', unrecorded), ('mixed Remote Control input', held is not None),
                 ('an unmeasured provider error', error_hold is not None),
-                ('a Monitor or launch-window doubt', monitor_held or owner_failed)) if holds), None)
-            background = (self.background_notices(state, base, settled, settled_calls, scope, launched_at, boundary)
-                          if blocker is None else blocker)
+                ('a Monitor or launch-window doubt', monitor_held or owner_failed),
+                ("a child's work or doubt", child_doubt)) if holds), None)
+            if blocker is not None:
+                background = blocker
+            elif tools_doubt:
+                background = self.discharged_notices(state, base, settled_calls, scope)
+            else:
+                background = self.background_notices(state, base, settled, settled_calls, scope, boundary)
             mark = '_background_blocker' if isinstance(background, str) else '_background_notices'
             object.__setattr__(state, mark, background)  # private, as the marks above
         return state
 
-    def background_notices(self, state, base, settled, settled_calls, scope, launched_at, boundary
-                           ) -> BackgroundNotices | str:
-        """Every hold of this reading as placed items and every active tool as a registered background Bash task, for
-        a person's wall move alone (BackgroundNotices); or, where anything else holds, its name (BACKGROUND_BLOCKERS).
-        Positions come from the snapshot this queue walked, by ordinal and by unique uuid, never from a time."""
+    def _wall_basis(self, state):
+        """The placement both wall-move proofs share: (placed, uuid lines) from the snapshot this queue walked, by
+        ordinal and by unique uuid, never a time; or the name of what else holds the reading."""
         q, bg = self.task_queue, self.background
         snapshot = q._snapshot() if q._snapshot is not None else None
         if (snapshot is None or snapshot.skipped or not snapshot.ends_newline
@@ -3035,20 +3063,61 @@ class _Reader(JsonLinesReader):
             uuid = row.get('uuid') if isinstance(row, dict) else None
             if isinstance(uuid, str):
                 uuid_lines[uuid] = None if uuid in uuid_lines else number  # a repeated uuid places nothing
+        return placed, uuid_lines
 
-        def slot_item(slot, raised):
-            ordinals = [raised, slot.index]
-            if slot.position == 'dequeued' and slot.moved_index is not None:
-                ordinals.append(slot.moved_index)
-            if slot.position == 'removed':
-                ordinals.append(slot.removed_index)
-            lines = placed(*ordinals)
-            for uuid in ((*slot.chain, slot.recorded_attachment) if slot.opened else ()):
-                if lines is not None and uuid is not None:
-                    line = uuid_lines.get(uuid)
-                    lines = None if line is None else (*lines, line)
-            return BackgroundItem('held', lines, self._native_link(slot))
+    def _slot_item(self, slot, raised, placed, uuid_lines, kind='held'):
+        """A held or discharged slot as an item: placed by its raising row, its enqueue, its dequeue or removal, its
+        native opener and its attachment (each row it stands on), and proved by its own native link alone."""
+        ordinals = [raised, slot.index]
+        if slot.position == 'dequeued' and slot.moved_index is not None:
+            ordinals.append(slot.moved_index)
+        if slot.position == 'removed':
+            ordinals.append(slot.removed_index)
+        lines = placed(*ordinals)
+        for uuid in (slot.opener, slot.recorded_attachment) if slot.opened else ():
+            if lines is not None and uuid is not None:
+                line = uuid_lines.get(uuid)
+                lines = None if line is None else (*lines, line)
+        if slot.opened and slot.opener is None:
+            lines = None  # opened more than once: no one carrier to place
+        return BackgroundItem(kind, lines, self._native_link(slot))
 
+    def _wall_tasks(self, base, settled_calls, scope, uuid_lines):
+        """Every tool the reading shows active, as the registered background Bash tasks of the record's own native
+        phases (task_states' dated relaunch view is no end here), each matched to its active tool by identity; with
+        the joined launches' previous launch time: (tasks, previous, active), or the name of what else holds."""
+        bg = self.background
+        active = [task for task in bg.tasks.values()
+                  if task.call not in settled_calls and task.phase not in ('ended', 'ended-by-relaunch')]
+        for task in active:
+            if task.kind != 'Bash' or task.phase not in ('pending', 'unknown'):
+                return 'a tool that is no registered background Bash'
+        if scope is None and active:  # the joined launches, read as the state reads them, where a task needs them
+            scope = (claude_watch.joined_launches(self.record, self.binding, 'bash-restart') if self.binding.key
+                     else claude_watch.joined_launches(self.record))
+        launch, history = scope if scope is not None else (None, ())
+        joined = launch is not None and launch.get('resume') == self.record.stem and len(history) >= 2
+        previous, start = (history[-2][0], history[-1][0]) if joined else (None, None)
+        tasks = tuple(BackgroundTask(
+            uuid_lines.get(task.call_row) if task.call_row else None,
+            uuid_lines.get(task.ack_row) if task.ack_row else None,
+            task.watch is not None, task.phase, task.called_at,
+            previous is not None and task.called_at is not None and task.started is not None
+            and previous <= task.called_at < start and previous <= task.started < start,
+            task.started, task.inbox_watch_started) for task in active)
+        if not _tools_are_tasks(base, tasks):
+            return 'another active tool'  # a child's work or a foreground call beside the background tasks
+        return tasks, previous, active
+
+    def background_notices(self, state, base, settled, settled_calls, scope, boundary) -> BackgroundNotices | str:
+        """Every hold of a reading whose queue is in doubt as placed items, and every active tool as a registered
+        background Bash task, for a person's wall move alone (BackgroundNotices); or the name of what else holds it
+        (BACKGROUND_BLOCKERS)."""
+        basis = self._wall_basis(state)
+        if isinstance(basis, str):
+            return basis
+        placed, uuid_lines = basis
+        q = self.task_queue
         items = []
         for hold in q.holds.values():
             if hold.cause == 'stopped' or q.discharged(hold):
@@ -3060,7 +3129,7 @@ class _Reader(JsonLinesReader):
             for slot in slots:  # the held slot, and the raising enqueue's own, each judged on its own
                 if all(slot is not other for other in distinct):
                     distinct.append(slot)
-                    items.append(slot_item(slot, hold.row))
+                    items.append(self._slot_item(slot, hold.row, placed, uuid_lines))
         for (cause, notice), carrier in q.provisional_owners.items():
             if not q.ledger.proved(carrier):
                 items.append(BackgroundItem('held', placed(*(s.index for s in (notice, carrier) if s is not None))))
@@ -3084,28 +3153,45 @@ class _Reader(JsonLinesReader):
             items.append(BackgroundItem('completion', None, open=True))
         if not items:
             return 'no background-notice item'
-        ended = ('ended', 'ended-by-relaunch', 'ended-by-relaunch-after-unreadable-evidence')
-        active = [task for task in bg.task_states(launched_at)
-                  if task.call not in settled_calls and task.phase not in ended]
-        if len(base.active_tools) != len(active):
-            return 'another active tool'  # a child's work or a foreground call beside the background tasks
-        if scope is None and active:  # the joined launches, read as the state reads them, where a task needs them
-            scope = (claude_watch.joined_launches(self.record, self.binding, 'bash-restart') if self.binding.key
-                     else claude_watch.joined_launches(self.record))
-        launch, history = scope if scope is not None else (None, ())
-        joined = launch is not None and launch.get('resume') == self.record.stem and len(history) >= 2
-        previous, start = (history[-2][0], history[-1][0]) if joined else (None, None)
-        tasks = []
-        for task in active:
-            if task.kind != 'Bash' or task.call not in bg.tasks or task.phase not in ('pending', 'unknown'):
-                return 'a tool that is no registered background Bash'
-            tasks.append(BackgroundTask(
-                uuid_lines.get(task.call_row) if task.call_row else None,
-                uuid_lines.get(task.ack_row) if task.ack_row else None,
-                task.watch is not None, task.phase, task.called_at,
-                previous is not None and task.called_at is not None and task.started is not None
-                and previous <= task.called_at < start and previous <= task.started < start))
-        return BackgroundNotices(tuple(items), tuple(tasks), previous, state.queue_error)
+        found = self._wall_tasks(base, settled_calls, scope, uuid_lines)
+        if isinstance(found, str):
+            return found
+        tasks, previous, _ = found
+        return BackgroundNotices(tuple(items), tasks, previous, state.queue_error)
+
+    def discharged_notices(self, state, base, settled_calls, scope) -> BackgroundNotices | str:
+        """A reading whose queue is certain and whose tools are unknown only by background Bash of unknown phase, each
+        named by exactly one discharged notice of proved native link (the slot's consumption proved, its native
+        opener, and its exact task link), for a person's wall move alone: those notices as items, kept for this
+        decision only, and every active tool as a task (BackgroundNotices, with no queue reason); or what else holds."""
+        basis = self._wall_basis(state)
+        if isinstance(basis, str):
+            return basis
+        placed, uuid_lines = basis
+        q = self.task_queue
+        if q.pending is not None or q.causes:
+            return 'an unknown queue operation'
+        found = self._wall_tasks(base, settled_calls, scope, uuid_lines)
+        if isinstance(found, str):
+            return found
+        tasks, previous, active = found
+        unknown = {task.call for task in active if task.phase == 'unknown'}
+        if not unknown:
+            return 'no background task of unknown phase'
+        named = {}
+        for hold in q.holds.values():
+            slot = hold.slot
+            if (slot is None or not q.discharged(hold) or hold.cause in q.NAMED | q.ATTRIBUTION
+                    or not self._native_link(slot)):
+                continue
+            notice = queued_task_notice(slot.text)
+            if notice is not None and notice.call in unknown:
+                named.setdefault(notice.call, []).append(self._slot_item(slot, hold.row, placed, uuid_lines,
+                                                                         'consumed'))
+        if any(len(named.get(call, ())) != 1 for call in unknown):
+            return 'a task no uniquely proved notice names'
+        return BackgroundNotices(tuple(item for call in sorted(unknown) for item in named[call]), tasks, previous,
+                                 None)
 
     def _native_link(self, slot) -> bool:
         """A held slot's own native link (BackgroundItem.proved): unique and exact (own session, dated, the measured
@@ -3117,8 +3203,8 @@ class _Reader(JsonLinesReader):
         phase."""
         ledger, bg = self.task_queue.ledger, self.background
         if (slot.invalid or not slot.exact or ledger.unique(slot.text) is not slot or slot.opened != 1
-                or len(slot.chain) != 1):
-            return False
+                or slot.opener is None):
+            return False  # one native opener, counted apart from the chain its turn grows
         if slot.position == 'dequeued':
             linked = ledger.dequeued_slot(slot, slot.moved_index)
         elif slot.position == 'removed':
@@ -4654,6 +4740,12 @@ class ClaudeHarness(Harness):
         every active tool one registered background Bash task, and nothing else held (BackgroundNotices); None
         wherever not so."""
         return getattr(self.state(record), '_background_notices', None)
+
+    def wall_limit_refused_turn(self, record) -> LimitRefused | None:
+        """For a person's wall move alone: the open turn's checked limit refusal where its background work stands only
+        as BackgroundNotices (the read path's own candidate, which the move completes with that full proof); None
+        wherever not so. The ordinary mark (limit_refused_turn) is unchanged."""
+        return getattr(self.state(record), '_wall_limit_refused', None)
 
     def background_notice_blocker(self, record) -> str | None:
         """Where the current reading holds its queue and names no BackgroundNotices: what else holds it, in fixed
