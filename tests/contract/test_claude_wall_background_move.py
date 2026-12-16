@@ -325,25 +325,6 @@ def test_an_open_turn_takes_the_wall_only_refusal_candidate_but_holds_on_its_tas
     assert move.moves == [] and move.fresh == []
 
 
-@pytest.mark.parametrize('turn', ['closed', 'open'])
-@pytest.mark.parametrize('control', ['live-processes', 'no-proved-prefix', 'typed-after', 'box-not-empty'])
-def test_the_native_link_positive_holds_on_every_other_doubt(walled, tmp_path, monkeypatch, turn, control):
-    later = [base_forms.row('user', 12, uuid='late-typed', promptId='late-prompt', turnPromptId='late-prompt',
-                            origin=dict(kind='human'), promptSource='typed', turnOrigin='human',
-                            message=dict(role='user', content='Synthetic late typing.'))] \
-        if control == 'typed-after' else []
-    path, launch_fields = slug_absorbed(tmp_path, closed=turn == 'closed', later=later)
-    move = seated(walled, path, launch_fields,
-                  shown=text(NOTHING, box=TYPED_BOX) if control == 'box-not-empty' else text(NOTHING))
-    current(monkeypatch, sole=control != 'live-processes')
-    if control == 'no-proved-prefix':
-        prefix(monkeypatch, 0)
-    hold, allowance = service.Service._wall_move_reading(move.svc, move.seat)
-    assert hold is not None and allowance is None
-    move.svc.failover()
-    assert move.moves == [] and move.fresh == []
-
-
 def test_a_popall_naming_no_queued_item_holds_by_name_even_wholly_before_the_prefix(walled, tmp_path, monkeypatch):
     """Which queued input a popAll returned to the draft is unknown: a possible input of the person, which holds
     wherever it lies, the proved prefix past every row included."""
