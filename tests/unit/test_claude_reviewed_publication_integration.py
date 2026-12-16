@@ -100,7 +100,12 @@ def prepare(tmp_path, monkeypatch, capsys, attempt, *, first_wave=False):
     code, said, err = qd(world, capsys, 'release-qualify-claude-retry', world.digest, '--review', world.review)
     if attempt == 3:
         assert code == 1 and said.startswith('the reviewed retry held'), (said, err)
-        monkeypatch.setattr(qualification, '_contains', lambda ship: lambda mend, commit: mend == THIRD_MEND)
+        # One stubbed ancestry test serves both checks of the third attempt: the running code contains the third
+        # mend, and the third mend descends strictly from the code the reviewed retry ran (RUNNING, recorded in its
+        # started.json). Exactly these two ordered pairs hold.
+        ancestry = {(THIRD_MEND, RUNNING), (RUNNING, THIRD_MEND)}
+        monkeypatch.setattr(qualification, '_contains', lambda ship: lambda ancestor, descendant:
+                            (ancestor, descendant) in ancestry)
         world.review = third_review(world)
         code, said, err = qd(world, capsys, 'release-qualify-claude-retry', world.digest, '--review', world.review,
                              '--attempt', '3')

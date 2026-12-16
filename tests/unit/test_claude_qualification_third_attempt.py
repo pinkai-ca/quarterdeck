@@ -352,7 +352,12 @@ def test_the_command_takes_the_third_attempt_only_when_it_is_named(tmp_path, mon
     transport.kind = ResumeHold
     code, said = verb('--review', approve(world, origin, MEND))
     assert code == 1 and said.startswith('the reviewed retry held at candidate resume'), said
-    monkeypatch.setattr(qualification, '_contains', lambda ship: lambda mend, commit: mend == THIRD_MEND)
+    # One stubbed ancestry test serves both checks of the third attempt: the running code (RUNNING, as cli_setup's
+    # _running_commit gives it) contains the third mend, and the third mend descends strictly from the code the
+    # reviewed retry ran (RUNNING, recorded in its started.json). Exactly these two ordered pairs hold.
+    ancestry = {(THIRD_MEND, RUNNING), (RUNNING, THIRD_MEND)}
+    monkeypatch.setattr(qualification, '_contains', lambda ship: lambda ancestor, descendant:
+                        (ancestor, descendant) in ancestry)
     monkeypatch.setattr(collector, 'open_collector',
                         lambda ship, candidate, executable, attempt=1: ThirdTransport(world).open(candidate, executable)
                         if attempt == 3 else pytest.fail('only attempt 3 opens now'))
