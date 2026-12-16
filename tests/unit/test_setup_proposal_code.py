@@ -63,23 +63,13 @@ def machine(tmp_path, monkeypatch, capsys):
         if key.startswith(("QD_", "GIT_")) or key in ("TMUX", "TMUX_PANE"):
             monkeypatch.delenv(key, raising=False)
     config = home / "gitconfig"
-    config.write_text("[user]\n\tname = Synthetic Example\n\temail = synthetic@example.invalid\n")
+    # Git's automatic maintenance is off for every Git process of the test: a background run adds and removes files
+    # under .git while tree() walks it. This is the test's own private global configuration (GIT_CONFIG_GLOBAL).
+    config.write_text("[user]\n\tname = Synthetic Example\n\temail = synthetic@example.invalid\n"
+                      "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setattr(standing, "project_dir", lambda: templates)
-    real_git = ship._git
-
-    def git_without_maintenance(folder, *args):
-        """Each repository the test makes has Git's automatic maintenance off in its own configuration, set right
-        after its init and before anything is written there: a background run would add and remove files under
-        .git while tree() walks it. Set through the real Git, so a test's own wrapper of ship._git never sees it."""
-        result = real_git(folder, *args)
-        if args[:1] == ("init",):
-            real_git(folder, "config", "maintenance.auto", "false")
-            real_git(folder, "config", "gc.auto", "0")
-        return result
-
-    monkeypatch.setattr(ship, "_git", git_without_maintenance)
 
     state = SimpleNamespace(home=home, project=project, work=work, templates=templates, config=config,
                             models=["qwen3.8-27b"], available={"claude", "codex", "pi"},
