@@ -15,7 +15,7 @@ also compares its generation, including when identical bytes were republished.
 
 import base64
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
 import os
@@ -287,7 +287,7 @@ def key_of(value):
 
 
 def save_state(place, name, record, *, new=False):
-    state = asdict(record)
+    state = record.saved() if isinstance(record, Window) else asdict(record)
     chain._durable(place, name, dict(state=state, digest=key_of(state)), exclusive=new)
 
 
@@ -357,7 +357,10 @@ class Pending:
 
 @dataclass
 class Window:
-    """One version's history, written under the watch lock. Only start grants test permission."""
+    """One version's history, written under the watch lock. Only start grants test permission.
+
+    An observing window names the owner of its comparison. Outside observing the
+    saved form carries no observer at all, exactly as before there was one."""
 
     binding: str
     phase: str = 'waiting'
@@ -367,10 +370,26 @@ class Window:
     recovery: dict | None = None
     started: str | None = None
     closed: dict | None = None
+    observer: dict | None = None
 
     @property
     def acquisition(self):
         return self.recovery or self.original
+
+    def saved(self):
+        state = asdict(self)
+        if state['observer'] is None:
+            del state['observer']
+        return state
+
+    def owner(self):
+        """'alive', 'gone' or 'unknown'. An observing window saved without an owner is unknown."""
+        if self.observer is None:
+            return 'unknown'
+        try:
+            return ownership(self.observer)
+        except OSError:
+            return 'unknown'  # this process cannot prove its own start
 
     def save(self, place, version, *, new=False):
         save_state(place, version + '.window', self, new=new)
@@ -380,9 +399,14 @@ class Window:
         saved = read_state(place, first.version + '.window')
         value = cls(**saved)
         due = instant(pending.due)
-        require(saved == asdict(value) and value.binding == key_of(asdict(pending)) and value.phase in
+        require(saved == value.saved() and value.binding == key_of(asdict(pending)) and value.phase in
                 ('waiting', 'observing', 'acquired', 'checking', 'ready', 'started'),
                 'invalid source window')
+        if value.observer is not None:
+            require(value.phase == 'observing' and set(value.observer) in ({'at', 'owner'}, {'at', 'owner', 'changed'})
+                    and value.observer.get('changed', MISSING) in (MISSING, CHANGED_BYTES, CHANGED_HEADERS)
+                    and chain._valid_owner(value.observer['owner'])
+                    and instant(value.observer['at']) >= instant(first.look), 'invalid source observer')
         if value.miss is not None:
             require(set(value.miss) == {'at', 'reason'} and instant(value.miss['at']) >= due + WINDOW
                     and value.miss['reason'] in ('no continuation recorded', 'late continuation',
@@ -423,6 +447,9 @@ class Window:
                 line += f', scheduled look {self.schedule["look"]}'
             if self.closed:
                 return line + f', closed at {self.closed["at"]} by {self.closed["version"]}'
+        if self.phase == 'observing':
+            changed = self.observer and self.observer.get('changed')
+            return f'{line}, observing, owner {self.owner()}' + (f', {changed}' if changed else '')
         return line if self.phase == 'waiting' else f'{line}, {self.phase}'
 
 
@@ -456,7 +483,7 @@ def confirmed_recovery(runtime, look, identity):
                     and stamp(look.at) == first.look and stamp(look.wait_until) == pending.due
                     and stamp(look.recovery_at) == window.schedule['look']
                     and pending.identity_digest == key_of(identity)
-                    and chain._read_json(place / (version + '.started')) == asdict(window))
+                    and chain._read_json(place / (version + '.started')) == window.saved())
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         return False
 
@@ -645,10 +672,13 @@ class Adapter:
         except Hold:
             return f'{reason}, alarm queued'
 
-    def _compare(self, claim, first, size, left, watch=None, *, waiting=False):
+    def _compare(self, claim, first, size, left, watch=None, *, waiting=False, changed=None):
         try:
             binary(self.transfer, first.version, size, left, expected=(first.seen, first.raw), waiting=waiting)
         except Changed as error:
+            # Marked before the notice is written: a failed notice is still a change.
+            if changed is not None:
+                changed.append(str(error))
             raise Hold(self._observed(claim, first.version, first.raw, str(error), watch)) from None
 
     def _recover(self, place, watch):
@@ -672,7 +702,7 @@ class Adapter:
         with chain._locked(self.runtime, 'grok-watch') as place:
             require(place is not None and place.identity == original.identity, 'release claim changed or busy')
             if isinstance(reservation, Window):
-                require(read_state(place, name) == asdict(reservation)
+                require(read_state(place, name) == reservation.saved()
                         and ownership(reservation.acquisition) == 'alive', 'source window changed')
                 if reservation.recovery:
                     require(chain._read_json(place / 'daily') == reservation.schedule, 'daily claim changed')
@@ -701,6 +731,48 @@ class Adapter:
         window.miss = dict(at=stamp(now), reason=reason)
         window.save(place, first.version)
 
+    def _settle(self, place, first, pending, window):
+        """Return an interrupted comparison to waiting, under the watch lock, only for the exact saved
+        owner proved ended and no observed change. A live, unknown or unrecorded owner stays observing."""
+        if window.phase != 'observing' or window.observer is None:
+            return
+        require(read_state(place, first.version + '.window') == window.saved(), 'source window changed')
+        changed = window.observer.get('changed')
+        if changed:
+            # A change whose notice was lost stays a change: record its notice, never wait again.
+            self._enqueue(place, first.version, first.raw, changed, None)
+            return
+        if window.owner() != 'gone':
+            return
+        try:
+            pending.check(place, first)
+        except Hold:
+            return  # an observed change keeps its hold and its notice
+        window.phase, window.observer = 'waiting', None
+        window.save(place, first.version)
+
+    def _observing(self, place, first, pending, window):
+        pending.check(place, first)
+        raise Hold(f'source comparison observing, owner {window.owner()}')
+
+    def _conclude(self, claim, first, observed, changed):
+        """End this owner's own comparison under the watch lock and the unchanged daily claim. No
+        observed change returns it to waiting; an observed change is kept on the window itself, so
+        that a notice that failed to publish cannot turn into waiting. Never masks the comparison's
+        own result: whatever is left here, the next entry settles."""
+        try:
+            with self._transition(claim) as place:
+                _, pending = Pending.read(place, first.version)
+                require(Window.read(place, first, pending) == observed, 'source window changed')
+                if changed:
+                    observer = dict(observed.observer, changed=changed[0])
+                    replace(observed, observer=observer).save(place, first.version)
+                    return
+                pending.check(place, first)
+                replace(observed, phase='waiting', observer=None).save(place, first.version)
+        except Exception:
+            pass
+
     def _windows(self, place):
         names = set(os.listdir(place))
         for name in sorted(names):
@@ -719,6 +791,7 @@ class Adapter:
         # interrupted discovery is not permission to substitute a later look.
         at = instant(reservation['look'])
         for first, pending, window in self._windows(place):
+            self._settle(place, first, pending, window)
             self._miss(place, first, pending, window, at)
             if window.miss and not window.schedule and at >= instant(window.miss['at']):
                 window.schedule = reservation
@@ -793,9 +866,10 @@ class Adapter:
             except FileNotFoundError:
                 require(not waiting and version + '.started' not in names, 'missing first reading')
                 first = None
-            window = None
+            window = observed = owner = None
             if waiting and version + '.started' not in names:
-                window = Window.read(place, first, Pending.read(place, version)[1])
+                pending = Pending.read(place, version)[1]
+                window = Window.read(place, first, pending)
                 require(not window.closed, 'source window closed')
                 if window.miss:
                     require(window.schedule == claim[2] and window.recovery is None,
@@ -803,23 +877,42 @@ class Adapter:
                 elif window.phase == 'checking' and ownership(window.acquisition) == 'gone':
                     window = None  # compare again for an alarm only, never another test
                 else:
+                    self._settle(place, first, pending, window)
+                    if window.phase == 'observing':
+                        self._observing(place, first, pending, window)
                     require(window.phase == 'waiting', 'source check active or unresolved')
-                    window.phase = 'observing'
-                    window.save(place, version)
+                    observer = dict(at=stamp(budget.wall), owner=chain._owned(chain.current_owner()))
+                    owner = observer['owner']
+                    window.phase, window.observer = 'observing', observer
+                    try:
+                        window.save(place, version)
+                    except BaseException:
+                        chain._release(owner['token'])  # whatever was written, its owner has ended
+                        raise
+                    observed = replace(window)
         if window and window.miss:
             return self._acquire(version, route, code, pool, daily=claim, budget=budget)
         if first is not None:
             watched = watch if watch and (not watch.published or watch.active(self.now())) else None
-            self._compare(claim, first, size, budget.attempt('verified'), watched, waiting=waiting)
-            budget.remaining('verified')
-            with self._transition(claim) as place:
-                if window:
-                    _, pending = Pending.read(place, version)
-                    pending.check(place, first)
-                    require(window == Window.read(place, first, pending), 'source window changed')
-                    window.phase = 'waiting'
-                    window.save(place, version)
-                    return pending.status(first)
+            changed = []
+            try:
+                self._compare(claim, first, size, budget.attempt('verified'), watched, waiting=waiting,
+                              changed=changed)
+                budget.remaining('verified')
+                with self._transition(claim) as place:
+                    if window:
+                        _, pending = Pending.read(place, version)
+                        pending.check(place, first)
+                        require(window == Window.read(place, first, pending), 'source window changed')
+                        window.phase, window.observer = 'waiting', None
+                        window.save(place, version)
+                        return pending.status(first)
+            finally:
+                if owner is not None:
+                    try:
+                        self._conclude(claim, first, observed, changed)
+                    finally:
+                        chain._release(owner['token'])
             reason = 'publication already attempted' if watch else 'previous attempt incomplete'
             raise Hold(f'{version} existing hold from {first.look}, identical source, {reason}')
 
@@ -881,9 +974,12 @@ class Adapter:
                 due, now = instant(pending.due), self.now()
                 require(now >= instant(first.look), 'future look')
                 pending.check(place, first)
+                self._settle(place, first, pending, window)
                 if daily is None:
                     self._miss(place, first, pending, window, now, late=True)
                     require(not window.miss, window.status(first, pending))
+                    if window.phase == 'observing':
+                        self._observing(place, first, pending, window)
                     require(window.phase == 'waiting', 'source acquisition active or unresolved')
                     if now < due:
                         return pending.status(first)
@@ -962,7 +1058,7 @@ class Adapter:
                 if testing:
                     window.phase = 'started'
                     window.started = stamp(budget.wall)
-                    chain._durable(place, version + '.started', asdict(window), exclusive=True)
+                    chain._durable(place, version + '.started', window.saved(), exclusive=True)
                     window.save(place, version)
                     budget.remaining('verified')
             return elapsed
@@ -999,7 +1095,7 @@ class Adapter:
         pair()
         with self._transition(claim) as place:
             pending.check(place, first)
-            require(chain._read_json(place / (version + '.started')) == asdict(window), 'test start changed')
+            require(chain._read_json(place / (version + '.started')) == window.saved(), 'test start changed')
             require(proof == key_of(vars(result)), 'ordinary proof changed')
             require(self.active() == old and remaining() > COMMIT_SECONDS, 'default changed or no commit margin')
             watch = Watch(prior, copy, first.seen, first.look, stamp(self.now()), proof)
@@ -1028,8 +1124,9 @@ class Adapter:
                             continue  # legacy reservation, never authority for recovery
                         window = Window.read(place, first, pending)
                         if version + '.started' not in present and version + '.watch' not in present:
+                            self._settle(place, first, pending, window)
                             self._miss(place, first, pending, window, self.now())
-                        if window.miss or window.phase == 'waiting':
+                        if window.miss or window.phase in ('waiting', 'observing'):
                             due = None if window.miss else pending.due
                             results.append((version, window.status(first, pending), due))
                     except (OSError, ValueError, TypeError, KeyError, OverflowError):

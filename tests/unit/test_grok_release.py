@@ -1129,3 +1129,233 @@ def test_uncertain_history_cannot_authorize_a_new_test(lab, monkeypatch, fault):
     with pytest.raises(release.Hold):
         lab.discover()
     assert not lab.actions and not lab.receipts and lab.current == lab.old
+
+
+# ---- an interrupted comparison during the wait -----------------------------------------------------------------
+
+def day_two(lab):
+    """The first look stages and waits; the next day's look compares the waiting source again."""
+    lab.discover()
+    lab.advance(50000)
+    assert lab.clock.date() > START.date() and lab.clock < DUE
+
+
+def on_binary(lab, act):
+    def modify(response):
+        if response.url == BINARY:
+            act(response)
+    lab.modify = modify
+
+
+def saved_window(lab):
+    return release.read_state(chain.folder(lab.runtime, 'grok-watch'), '1.0.10.window')
+
+
+def assert_waiting_again(lab):
+    """Entered through resume, which settles what an ended owner left."""
+    (version, line, due), = lab.resume()
+    window = window_of(lab)
+    assert version == '1.0.10' and due == DUE.isoformat() and 'observing' not in line
+    assert line == window.status(*release.Pending.read(chain.folder(lab.runtime, 'grok-watch'), '1.0.10'))
+    assert window.phase == 'waiting' and window.observer is None
+    assert 'observer' not in saved_window(lab)
+
+
+def publish_at_due(lab):
+    lab.modify = lambda response: None
+    lab.clock = DUE
+    assert 'published' in lab.finish()
+    assert lab.actions == ['prove', 'publish'] and lab.record.wait_until == DUE.isoformat()
+
+
+@pytest.mark.parametrize('fault', ['503', 'timeout', 'interrupted'])
+def test_a_failed_comparison_that_saw_no_change_waits_again(lab, fault):
+    class Interrupted(BaseException):
+        pass
+
+    day_two(lab)
+
+    def fail(response):
+        if fault == '503':
+            response.status = 503
+        elif fault == 'timeout':
+            lab.advance(601)
+        else:
+            raise Interrupted
+
+    on_binary(lab, fail)
+    expected = {'503': 'binary unavailable', 'timeout': 'expired|exhausted'}
+    with pytest.raises(Interrupted if fault == 'interrupted' else release.Hold) as held:
+        lab.discover()
+    if fault != 'interrupted':
+        assert held.match(expected[fault])
+    assert not lab.sent and not lab.actions
+    assert_waiting_again(lab)
+    publish_at_due(lab)
+
+
+def a_process(code):
+    import subprocess
+    import sys
+    return subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.PIPE)
+
+
+@pytest.mark.parametrize('owner', ['ended-here', 'vanished', 'restarted', 'live-here', 'live-elsewhere',
+                                   'unreadable', 'legacy'])
+def test_only_a_proved_ended_owner_of_a_dead_comparison_is_recovered(lab, monkeypatch, owner):
+    class Died(BaseException):
+        pass
+
+    def die(response):
+        raise Died
+
+    day_two(lab)
+    on_binary(lab, die)
+    with monkeypatch.context() as patch:
+        # The process dies: nothing after the comparison runs, not even its own conclusion.
+        patch.setattr(release.Adapter, '_conclude', lambda *args: None)
+        with pytest.raises(Died):
+            lab.discover()
+    lab.modify = lambda response: None
+    place = chain.folder(lab.runtime, 'grok-watch')
+    left = window_of(lab)
+    assert left.phase == 'observing' and set(left.observer) == {'at', 'owner'}
+    assert left.observer['owner']['pid'] == os.getpid() and left.owner() == 'gone'
+
+    child = token = None
+    identity = dict(left.observer['owner'])
+    if owner == 'vanished':
+        child = a_process('pass')
+        child.wait()
+        identity.update(pid=child.pid, start='0')
+    elif owner == 'restarted':
+        identity.update(start=identity['start'] + '0')
+    elif owner == 'live-here':
+        identity = chain._owned(chain.current_owner())
+        token = identity['token']
+    elif owner in ('live-elsewhere', 'unreadable'):
+        child = a_process('import sys; sys.stdin.read()')
+        for _ in range(500):
+            start = chain.process_start(child.pid)
+            if start is not None:
+                break
+        assert start is not None
+        identity.update(pid=child.pid, start=start)
+        if owner == 'unreadable':
+            real = chain.process_start
+            monkeypatch.setattr(chain, 'process_start', lambda pid: None if pid == child.pid else real(pid))
+    try:
+        if owner == 'legacy':
+            state = saved_window(lab)
+            del state['observer']
+            chain._durable(place, '1.0.10.window', dict(state=state, digest=release.key_of(state)))
+        elif identity != left.observer['owner']:
+            replace(left, observer=dict(left.observer, owner=identity)).save(place, '1.0.10')
+        stuck = saved_window(lab)
+        if owner == 'ended-here':
+            publish_at_due(lab)  # the continuation at the due time settles it itself
+            return
+        if owner in ('vanished', 'restarted'):
+            assert window_of(lab).owner() == 'gone'
+            assert_waiting_again(lab)
+            publish_at_due(lab)
+            return
+        state = {'live-here': 'alive', 'live-elsewhere': 'alive'}.get(owner, 'unknown')
+        (version, line, due), = lab.resume()
+        assert version == '1.0.10' and due == DUE.isoformat()
+        assert f'observing, owner {state}' in line and START.isoformat() in line and DUE.isoformat() in line
+        lab.clock = DUE
+        with pytest.raises(release.Hold, match=f'source comparison observing, owner {state}'):
+            lab.finish()
+        lab.advance(86400)
+        with pytest.raises(release.Hold, match=f'observing, owner {state}'):
+            lab.discover()
+        assert saved_window(lab) == stuck and not lab.actions and not lab.sent
+        assert lab.current == lab.old
+    finally:
+        if token:
+            chain._release(token)
+        if child and child.poll() is None:
+            child.stdin.close()
+            child.wait()
+
+
+@pytest.mark.parametrize('notice', ['published', 'lost'])
+def test_an_observed_change_never_waits_again(lab, monkeypatch, notice):
+    day_two(lab)
+
+    def change(response):
+        response.write(b'?')  # the same size and all the original metadata
+        response.seek(0)
+
+    on_binary(lab, change)
+    with monkeypatch.context() as patch:
+        if notice == 'lost':
+            def lost(*args, **kwargs):
+                raise OSError
+            patch.setattr(release.Adapter, '_enqueue', lost)
+        with pytest.raises(release.Hold, match='SHA-256 changed' if notice == 'published' else 'unavailable'):
+            lab.discover()
+    assert lab.roles() == (['security', 'desk'] if notice == 'published' else [])
+    window = window_of(lab)
+    assert window.phase == 'observing' and window.observer['changed'] == release.CHANGED_BYTES
+    assert window.owner() == 'gone'
+    line = lab.resume()[0][1]
+    assert 'observing, owner gone, published SHA-256 changed' in line
+    lab.modify = lambda response: None  # the host serves the original bytes again
+    lab.clock = DUE
+    with pytest.raises(release.Hold, match='previous source change'):
+        lab.finish()
+    assert window_of(lab) == window and not lab.actions
+    lab.resume()
+    assert lab.roles() == ['security', 'desk']
+    assert lab.current == lab.old
+
+
+def test_a_live_comparison_is_left_intact_and_shown_by_name(lab):
+    day_two(lab)
+    seen = []
+
+    def meanwhile(response):
+        (version, line, due), = lab.resume()
+        assert version == '1.0.10' and due == DUE.isoformat() and 'observing, owner alive' in line
+        with pytest.raises(release.Hold, match='source comparison observing, owner alive'):
+            lab.finish()
+        seen.append(saved_window(lab))
+
+    on_binary(lab, meanwhile)
+    assert 'waiting 24 hours' in lab.discover()
+    assert seen and seen[0]['phase'] == 'observing' and seen[0]['observer']['owner']['pid'] == os.getpid()
+    assert_waiting_again(lab)
+    publish_at_due(lab)
+
+
+@pytest.mark.parametrize('changed', ['owner', 'claim'])
+def test_conclusion_needs_the_exact_owner_and_unchanged_claim(lab, changed):
+    day_two(lab)
+    place = chain.folder(lab.runtime, 'grok-watch')
+    other = chain._owned(chain.current_owner())
+
+    def taken(response):
+        if changed == 'owner':
+            # Another owner's observation replaces this one's, the same in every field but the token.
+            window = window_of(lab)
+            replace(window, observer=dict(window.observer, owner=other)).save(place, '1.0.10')
+        else:
+            chain._durable(place, 'daily', dict(day='2099-01-01', failures=0))
+        response.status = 503
+
+    on_binary(lab, taken)
+    try:
+        with pytest.raises(release.Hold, match='binary unavailable'):
+            lab.discover()
+        window = window_of(lab)
+        assert window.phase == 'observing'
+        if changed == 'owner':
+            assert window.observer['owner'] == other and window.owner() == 'alive'
+            assert 'observing, owner alive' in lab.resume()[0][1]
+    finally:
+        chain._release(other['token'])
+    assert window_of(lab).owner() == 'gone'
+    assert_waiting_again(lab)
+    publish_at_due(lab)
