@@ -60,6 +60,7 @@ ACCOUNT_RETRY = 60.0  # unchanged transient source failures, never provider paci
 RELAUNCH_RETRY = 30.0  # transient automatic lifecycle failures, per seat and decision
 LIMIT_REFUSED = 'limit-refused'  # a wall move's allowance past an open turn (Service._wall_move_reading)
 CLOSED_HISTORY = 'closed-history'  # its allowance past the ended launch's queue history, each hold proved
+BACKGROUND_NOTICES = 'background-notices'  # a person's: past background-notice items, by place and proof (fixed counts)
 SCRATCH_REPORT_INTERVAL = 60 * 60
 REQUEST_BUSY = 'its post is busy for the moment, so nothing was ended; the request waits for the next pass'
 # The holder kind (post.holder) of each duty whose post admissions a long hold names; any other duty is 'other', and
@@ -4309,12 +4310,16 @@ class Service:
                     raise FreshMoveHeld()
                 proof = result.proof
         if proof is not None:
-            self._report_failover(seat, pool, source, proof, returning=returning, cause=cause)
+            self._report_failover(seat, pool, source, proof, returning=returning, cause=cause, allowance=allowance)
 
-    def _report_failover(self, seat, pool, source, proof, *, returning, cause=None):
+    def _report_failover(self, seat, pool, source, proof, *, returning, cause=None, allowance=None):
         notice = (f'moved back to pool {pool} from its key {source}: the subscription has room'
                   if returning else f'moved to pool {pool} from {source}: {cause}' if cause
                   else f'moved to pool {pool} from {source} at its wall')
+        if isinstance(allowance, str) and allowance.startswith(f'{BACKGROUND_NOTICES}: '):
+            # Fixed kinds and counts alone (_background_notices_proved): no text, id or position of any item.
+            notice += ('; background notices that may not reach the new process, kept in the old conversation: '
+                       + allowance.removeprefix(f'{BACKGROUND_NOTICES}: '))
         self.report_pool_move(seat, notice)
         self.log('failover', seat=seat.name, pool=pool, came_from=source, proof=proof)
 
@@ -4490,7 +4495,11 @@ class Service:
         stopped task ended with its program, qd's own teardown must have recorded that the ended launch's processes
         ended (launch_teardown). The proof was read against this very launch; the record shows the turn ended and
         nothing queued; the screen shows the box read and empty with nothing queued; and the same reading with those
-        notices set aside holds nothing else. Every other queue cause, mixed, missing or unread, holds."""
+        notices set aside holds nothing else. Every other queue cause, mixed, missing or unread, holds.
+
+        BACKGROUND_NOTICES, for a person's seat alone, past the program's background-notice items and the background
+        Bash it cannot end (_background_notices_proved). Its value names the items and tasks at risk by fixed kind and
+        count, so the last boundary must read the very same."""
         hold = self._wall_idle_hold(seat)
         if hold is None:
             return None, None
@@ -4498,7 +4507,102 @@ class Service:
             return None, LIMIT_REFUSED
         if hold.dimension == 'queue-unknown' and Service._closed_history_proved(self, seat):
             return None, CLOSED_HISTORY
+        if (hold.dimension in ('turn-open', 'queue-unknown')
+                and (risk := Service._background_notices_proved(self, seat))):
+            return None, f'{BACKGROUND_NOTICES}: {risk}'
         return hold, None
+
+    @staticmethod
+    def _proved_prefix_rows(seat, launched, record) -> int:
+        """The physical lines of the launch's proved pre-start prefix (handoff_prefix), read between two equal
+        observations of its record and launch files; 0 where the proof is missing, fails, changes or cannot be read,
+        so that every item reads as current. Never a date."""
+        from .harness import handoff_prefix
+        try:
+            before = handoff_prefix._observation(seat, launched, record)
+            if before is None:
+                return 0
+            rows = handoff_prefix._old_rows(seat, launched, record)
+            if handoff_prefix._observation(seat, launched, record) != before or type(rows) is not int or rows < 0:
+                return 0
+            return rows
+        except Exception:
+            return 0
+
+    def _background_notices_proved(self, seat: Seat) -> str | None:
+        """The move of a person's seat at its wall past background notices: the fixed kinds and counts at risk, or None.
+
+        The harness proves every hold of its reading a placed background-notice item and every active tool a background
+        Bash this record registered (harness.background_notice_turn). The launch's proved physical prefix
+        (handoff_prefix, read under stable observations of its own files) places each: an item whose every row lies in
+        that prefix is prior history; a missing or failed prefix proof places everything current, and no date places
+        anything. A prior item needs nothing more; a current item needs its own per-slot proof (BackgroundItem.proved);
+        an item still open holds. A prior task needs qd's teardown record of the ended launch; a current task needs the
+        final-boundary process proof (process_tree.sole_watch). The turn is closed, or open only in its proved limit
+        refusal on this launch, and the reading with the queue and those tools set aside holds nothing else: no queued,
+        unrecorded or unbound input, no typing after the last proved turn end. The screen reads the box empty with
+        nothing queued, here and again at the last boundary (_move_at_break). Everything else holds by its name."""
+        from collections import Counter
+        from . import launch_teardown, process_tree
+        reader = getattr(seat.harness, 'background_notice_turn', None)
+        if (not callable(reader) or not getattr(getattr(seat, 'session', None), 'human', False)
+                or not quota.current_walled(seat, self.ledger)):
+            return None
+        try:
+            launched, record = seat.launched(), seat.record()
+            if launched is None or record is None or launched.pool != seat.pool.name:
+                return None
+            old = Service._proved_prefix_rows(seat, launched, record)
+            proof = reader(record)
+            if proof is None:
+                return None
+            state, hold = idle.move_reading(seat)
+        except (OSError, ValueError, TypeError, ShipError):
+            return None
+        if (state is None or hold is None or hold.dimension not in ('turn-open', 'queue-unknown')
+                or state.queue_error != proof.reason or not proof.items):
+            return None
+
+        def prior(lines):
+            return old > 0 and bool(lines) and all(type(line) is int and 0 < line <= old for line in lines)
+
+        risk = Counter()
+        for item in proof.items:
+            if item.open:
+                return None
+            if prior(item.lines):
+                risk[f'prior {item.kind}'] += 1
+            elif item.proved:
+                risk[item.kind] += 1
+            else:
+                return None  # a current item with no proof of its own: possible input, held
+        current = 0
+        for task in proof.tasks:
+            if prior((task.call_line,)):
+                if proof.previous is None or not launch_teardown.proved(seat.trusted, proof.previous):
+                    return None
+                risk['prior background task'] += 1
+            else:
+                current += 1
+                risk['background task'] += 1
+        if current and not process_tree.sole_watch(seat, launched):
+            return None
+        refused = proof.refused
+        if state.turn_open is True:
+            if refused is None or refused.at < datetime.fromisoformat(launched.at):
+                return None
+        elif state.turn_open is not False:
+            return None
+        rest = idle.check(replace(state, turn_open=False, queue_error=None, pending_tools=(), active_tools=()))
+        if rest is not None and not (state.turn_open is True and rest.dimension == 'completion'
+                                     and state.last_input_at is not None and state.last_input_at <= refused.at):
+            return None
+        try:
+            if not idle.at_rest(Door(seat).screen()):  # a person's typing is never inferred from the record alone
+                return None
+        except Exception:
+            return None
+        return ', '.join(f'{kind} {count}' for kind, count in sorted(risk.items()))
 
     def _closed_history_proved(self, seat: Seat) -> bool:
         from . import launch_teardown

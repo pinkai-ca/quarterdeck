@@ -236,6 +236,7 @@ The modules that the framework table does not list, the module of each part amon
 | `operational_notices.py` | status notices from ship-local tools, with bounded data, expiry and writer identity checks |
 | `presentation.py` | published operational text and whole status, independent service liveness, local model start delays at display time, stale age and bounded fallback to current facts. Supplies no lifecycle, receipt or usage evidence |
 | `procstat.py` | the states `/proc` gives a process that has exited, each read as ended |
+| `process_tree.py` | the final-boundary proof, for a person's wall move alone, that no background work of a launch still runs: two whole stat-only observations of the process table, the program's only live descendants its registered inbox watch and that watch's shell |
 | `program_holds.py` | timed program holds, which keep a seat's automatic moves on its current program until a set time: their runtime records and their lines |
 | `program_rollout.py` | verified release selection, same-conversation moves and returns, canary continuation and review, participant and fresh-only readiness, promoted route approvals, closed-wave catch-up and reviewed recovery |
 | `program_use.py` | each program's current activity, and its last use bound to saved launch evidence |

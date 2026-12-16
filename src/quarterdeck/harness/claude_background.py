@@ -1107,6 +1107,7 @@ class OwnedDequeue:
 class Hold:
     cause: str
     slot: QueueSlot | None
+    row: int | None = None  # the ordinal (QueueLedger.count) of the row that raised it, for the wall move alone
 
 
 ABSORPTION_CONTEXT = frozenset({
@@ -1134,6 +1135,7 @@ class TaskNoticeQueue:
         self.provisional_owners = {}  # (cause, notice slot) -> carrier slot: a settlement resting on that turn
         background.carrier_of = self.carrier_of_row
         self.stopped = []  # (carrier time, call id, native task id), preserved across launch views
+        self.stopped_rows = []  # each stopped notice's row, by its ordinal (QueueLedger.count): the wall move alone
         self.earlier_calls = set()
         self.last_call = None  # the latest root assistant row that called tools: (its uuid, its calls still open)
         self.open_calls = {}  # every root assistant row of the turn with calls still open: its uuid -> those calls
@@ -1245,7 +1247,7 @@ class TaskNoticeQueue:
         if cause in self.NAMED:
             slot = None
         if (cause, slot) not in self.holds:
-            self.holds[cause, slot] = Hold(cause, slot)
+            self.holds[cause, slot] = Hold(cause, slot, self.ledger.count)
             if cause not in self.NAMED:
                 notice = pending.text if pending is not None else text
                 self.background.held_notice(notice if notice is not None else slot.text if slot else None)
@@ -1601,6 +1603,7 @@ class TaskNoticeQueue:
                        if pending is None else None)
             if stopped is not None:
                 self.stopped.append((dated_row(at, entry) if complete else None, *stopped))
+                self.stopped_rows.append(self.ledger.count)
             if stopped is not None:
                 self._unknown('stopped')
             elif recorded_monitor_callback(entry, self.session):
@@ -2829,6 +2832,7 @@ class WatchExit:
     parent: str
     saved_tools: bool = False
     upgrade_bridge: str | None = None
+    opened_row: int | None = None  # the ordinal of the row that opened it (BashRelaunchQueue.take): the wall move alone
 
 
 @dataclass
@@ -2883,6 +2887,8 @@ class BashRelaunchQueue:
         self.turn_end = None
         self.exit = None
         self.failures = []  # the interrupted sequence and the row which left it unresolved
+        self.failure_rows = []  # each failure's row, by its ordinal, beside failures (the wall move alone)
+        self.position = None  # the reader's current row ordinal (QueueLedger.count), where the reader gives one
         self.bridge_seen = False
         self.bridge = None
         self.bridge_events = set()
@@ -2953,6 +2959,8 @@ class BashRelaunchQueue:
         continued = self.remote_continuation(row)
         checkpoint = self.remote_checkpoint(row)
         private = continued or checkpoint or self._take(row, at, queue_empty=queue_empty)
+        if self.exit is not None and getattr(self.exit, 'opened_row', None) is None:
+            self.exit.opened_row = self.position() if self.position is not None else None
         self.remember(row)
         return private
 
@@ -3028,6 +3036,7 @@ class BashRelaunchQueue:
                 return private
             if self.pending:
                 self.failures.append((exit, dated_row(at, row)))
+                self.failure_rows.append(self.position() if self.position is not None else None)
             self.exit = None
         if kind in ('assistant', 'user') or row.get('subtype') == 'compact_boundary':
             self.turn_end = None
@@ -3119,7 +3128,8 @@ class BashRelaunchQueue:
         if upgraded and self.bridge_seen:
             if exit.upgrade_bridge is None or not exit.saved_tools or not self.remote_notice(exit, row):
                 return None
-            self.exit = RemoteWatchExit(task, 'remote', at, exit.parent, bridge=exit.upgrade_bridge, notice=row['uuid'])
+            self.exit = RemoteWatchExit(task, 'remote', at, exit.parent, bridge=exit.upgrade_bridge, notice=row['uuid'],
+                                        opened_row=exit.opened_row)
             return True
         if (upgraded or same_version) and self.stopped_notice(exit, row):
             self.settle(exit, at)
@@ -4002,6 +4012,7 @@ class WatchCompletion:
     earlier: tuple | None = None  # (call, row): a call of the turn dated before the enqueue, written after it
     enqueue_row: int | None = None
     remove_row: int | None = None
+    enqueue_index: int | None = None  # the enqueue's ordinal (QueueLedger.count): the wall move alone
 
 
 @dataclass(frozen=True)
@@ -4055,6 +4066,8 @@ class WatchCompletionQueue:
         self.pending = None
         self.unknown = False
         self.causes = set()
+        self.unproved = []  # (cause, completions, ordinal of the row that left them unproved): the wall move alone
+        self.position = None  # the reader's current row ordinal (QueueLedger.count), where the reader gives one
         self.absorbed = None
         self.absorbed_receipt = None  # task, turn and exact native absorption members for requested refresh
         self.received = None  # the latest callback's root and exact owned watch task
@@ -4101,10 +4114,12 @@ class WatchCompletionQueue:
                     return settled
             else:
                 self.causes.add(f'{self.pending.phase} unproved')
+                self.unproved.append((f'{self.pending.phase} unproved', (self.pending,), self._position()))
                 self.pending, self.unknown = None, True
         if self.absorbing and self.leaves_turn(row):
             # The turn ended, or another began, before a completion absorbed into it was proved.
             self.causes.add('absorbed unproved')
+            self.unproved.append(('absorbed unproved', tuple(self.absorbing), self._position()))
             self.absorbing, self.unknown = [], True
         self.track_turn(row, at)
         if not row.get('isSidechain') and 'version' in row:
@@ -4140,7 +4155,11 @@ class WatchCompletionQueue:
         if self.pending is None:
             return 'ordinary'
         self.pending.enqueue_row = id(row)
+        self.pending.enqueue_index = self._position()
         return 'private'
+
+    def _position(self):
+        return self.position() if self.position is not None else None
 
     def root(self, row):
         versions = self.background.binding.versions('root-turn', TYPED_PROMPT_VERSIONS)

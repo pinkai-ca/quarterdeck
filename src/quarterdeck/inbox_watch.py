@@ -603,6 +603,39 @@ def retain_offered(seat, registration):
     retain_binding(seat, waiter=(os.getpid(), own[1], registration['generation']))
 
 
+def registered_watch(seat, launched):
+    """This launch's current watch registration, for the wall move's process proof alone (process_tree.sole_watch):
+    (pid, kernel start) of the process that registered itself, bound by the proof companion to the current
+    generation and to this launch's own hash and identity (time, pane, pid and pool), and read twice unchanged. None
+    where any part is missing, differs or cannot be read. It reads no process: the caller compares the start it
+    observes with the one registered here."""
+    runtime, name = seat.ship.runtime, seat.name
+    path, companion = post.watch_file(runtime, name), proof_path(runtime, name)
+    token_path = generation_path(runtime, name)
+    try:
+        before, text = stamp(path), path.read_text()
+        proof_stamp, raw = stamp(companion), companion.read_text()
+        proof = json.loads(raw)
+        token_stamp, token = stamp(token_path), generation(runtime, name)
+        source = launch(runtime, name)
+        fields = text.split()
+        if (len(fields) != 2 or type(proof['version']) is not int or proof['version'] != 1
+                or proof['generation'] != token or proof['watch'] != text or proof['stamp'] != list(before)
+                or source is None or source[2] != proof['launch'] or not isinstance(proof['process_start'], str)
+                or any(source[3]['launch_' + key] != getattr(launched, key) for key in ('at', 'pane', 'pid', 'pool'))):
+            return None
+        pid, registered = int(fields[0]), datetime.fromisoformat(fields[1])
+        if pid <= 0 or registered.tzinfo is None or not source[1] <= registered <= post.now():
+            return None
+        stable = (stamp(path) == before and path.read_text() == text and stamp(companion) == proof_stamp
+                  and companion.read_text() == raw and stamp(token_path) == token_stamp
+                  and generation(runtime, name) == token and launch(runtime, name) == source)
+        return (pid, proof['process_start']) if stable else None
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, UnicodeError, RecursionError,
+            ShipError):
+        return None
+
+
 def _live(seat, admitted, shell_of_its_own=False, *, observe=None):
     path = post.watch_file(seat.ship.runtime, seat.name)
     companion = proof_path(seat.ship.runtime, seat.name)
