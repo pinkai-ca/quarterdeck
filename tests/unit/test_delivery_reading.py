@@ -421,7 +421,8 @@ def test_another_seats_answer_cannot_suppress_first_delivery(human_delivery):
 
 @pytest.mark.parametrize('human_delivery', [False], indirect=True)
 @pytest.mark.parametrize('kind,reply_kind', [('order', 'report'), ('question', 'answer')])
-def test_closing_post_between_selection_and_admission(human_delivery, monkeypatch, kind, reply_kind):
+@pytest.mark.parametrize('complete', [True, False])
+def test_closing_post_between_selection_and_admission(human_delivery, monkeypatch, kind, reply_kind, complete):
     w = human_delivery
     message = w.svc.store.new(kind, 'operator', w.seat.name, 'Still waiting')
     other = post.Store(w.svc.runtime)
@@ -435,6 +436,8 @@ def test_closing_post_between_selection_and_admission(human_delivery, monkeypatc
             filed.append(closing)
             assert not w.svc.attempts.for_message(message.id)
             other.write(closing)
+            if not complete:
+                (other.dir / 'other.json').write_text(w.message.to_json())
         with admission(runtime, name, **kwargs):
             yield
 
@@ -450,9 +453,12 @@ def test_closing_post_between_selection_and_admission(human_delivery, monkeypatc
     w.svc.deliveries()
     assert filed == [closing]
     receipt, = w.svc.attempts.for_message(message.id)
-    assert (receipt.result, receipt.detail) == ('replied', closing.id)
+    if complete:
+        assert (receipt.result, receipt.detail) == ('replied', closing.id)
+    else:
+        assert receipt.result == 'delivered'
     w.svc.deliveries()
-    assert not w.terminal.typed and not w.terminal.entered
+    assert w.terminal.typed == w.terminal.entered == ([] if complete else [post.typed([message])])
     assert w.svc.attempts.for_message(message.id) == [receipt]
 
 
@@ -519,42 +525,64 @@ def test_watch_records_only_own_answer_and_preserves_explicit_reoffer(tmp_path, 
     assert [a.result for a in attempts.for_message(question.id)] == ['replied', 'resend', 'watch']
 
 
-@pytest.mark.parametrize('evidence', [
-    'extra-copy', 'no-original', 'different-copy', 'misnamed-report', 'closed-with-copy',
-    'reply-slot', 'related-copy', 'lost-name', 'changed', 'unreadable',
-])
-def test_fresh_reply_check_with_an_unrelated_copy(tmp_path, monkeypatch, evidence):
+@pytest.mark.parametrize('human_delivery', [False], indirect=True)
+@pytest.mark.parametrize('route', ['door', 'watch', 'operator'])
+@pytest.mark.parametrize('state', ['open', 'visible', 'misnamed', 'incomplete-at-admission'])
+def test_incomplete_post_reading_keeps_normal_delivery(human_delivery, monkeypatch, route, state):
+    w = human_delivery
+    runtime, store, attempts = w.svc.runtime, w.svc.store, w.svc.attempts
+    order = store.new('order', 'operator', w.seat.name, 'Work for the reader')
+    extra = store.dir / 'other.json'
+    if state != 'open':
+        report = store.new('report', order.to, post.SHIP, 'Done', re=order)
+    if state == 'misnamed':
+        (store.dir / f'{report.id}.json').rename(extra)
+    elif state != 'incomplete-at-admission':
+        extra.write_text(w.message.to_json())
+
+    if state == 'incomplete-at-admission':
+        assert attempts.undelivered(store, order.to) == []
+        assert store.inventory_complete()
+        settle = post.Attempts.settle_replies
+
+        def lose_completeness(self, current, seat, messages, **kwargs):
+            if not extra.exists():
+                assert messages == [order]
+                extra.write_text(w.message.to_json())
+            return settle(self, current, seat, messages, **kwargs)
+
+        monkeypatch.setattr(post.Attempts, 'settle_replies', lose_completeness)
+    else:
+        assert attempts.undelivered(store, order.to) == [order]
+        assert not store.inventory_complete() and store.proved_inventory() is None
+    assert not attempts.for_message(order.id)
+
+    if route == 'door':
+        w.svc.deliveries()
+        assert w.terminal.typed == w.terminal.entered == [post.typed([order])]
+    else:
+        later = store.new('order', 'operator', order.to, 'Next in the batch')
+        batch = (post.wait_batch(runtime, order.to, stop_after=0) if route == 'watch'
+                 else post.operator_ready(runtime, order.to))
+        messages, opened, *_ = batch
+        assert messages == sorted([order, later], key=lambda m: (m.at, m.id))
+        assert [a.message for a in opened] == [m.id for m in messages]
+        post.printed(runtime, opened)
+        assert [a.result for a in attempts.for_message(later.id)] == ['watch']
+    assert extra.exists()
+    assert [a.result for a in attempts.for_message(order.id)] == ['delivered' if route == 'door' else 'watch']
+    assert not attempts.undelivered(store, order.to)
+
+
+@pytest.mark.parametrize('loss', ['lost-name', 'changed', 'unreadable'])
+def test_admission_needs_complete_evidence_only_for_a_receipt(tmp_path, monkeypatch, loss):
     runtime = tmp_path / 'runtime'
     store, attempts = post.Store(runtime), post.Attempts(runtime)
-    earlier = store.new('order', 'lead', 'worker', 'Earlier work')
-    order = store.new('order', 'lead', 'worker', 'Open work')
-    extra = store.dir / 'other.json'
-    extra.write_text(earlier.to_json())
-
-    def check():
-        with post.admission(runtime, order.to):
-            return attempts.settle_replies(store, order.to, [order])
-
-    assert check() is False  # the copy cannot turn an open order into a hold
-    assert not store.inventory_complete() and store.proved_inventory() is None
-    assert not attempts.for_message(order.id)
-    if evidence == 'extra-copy':
-        return
-    if evidence == 'no-original':
-        (store.dir / f'{earlier.id}.json').unlink()
-    elif evidence == 'different-copy':
-        extra.write_text(replace(earlier, body='Different work').to_json())
-    elif evidence == 'reply-slot':
-        report = store.prepare('report', order.to, order.sender, 'Done', re=order)
-        extra.rename(store.dir / f'{report.id}.json')
-    elif evidence == 'related-copy':
-        ack = store.new('ack', order.to, order.sender, 'Claimed', re=order)
-        extra.write_text(ack.to_json())
-    elif evidence in ('misnamed-report', 'closed-with-copy'):
-        report = store.new('report', order.to, order.sender, 'Done', re=order)
-        if evidence == 'misnamed-report':
-            (store.dir / f'{report.id}.json').rename(extra)
-    elif evidence == 'lost-name':
+    order = store.new('order', 'lead', 'worker', 'Work')
+    report = store.new('report', order.to, order.sender, 'Done', re=order)
+    assert not attempts.undelivered(store, order.to)
+    store = post.Store(runtime)  # force a body read whatever the filesystem clock
+    if loss == 'lost-name':
         listing = post.post_dir.list_children
 
         def missed(directory, **kwargs):
@@ -564,25 +592,25 @@ def test_fresh_reply_check_with_an_unrelated_copy(tmp_path, monkeypatch, evidenc
 
         monkeypatch.setattr(post.post_dir, 'list_children', missed)
     else:
-        store = post.Store(runtime)  # force a body read whatever the filesystem clock
         read = store._read_body
 
         def interrupted(path, reader):
-            if path == extra and evidence == 'unreadable':
-                raise PermissionError('synthetic read failure')
             data = read(path, reader)
-            if path.name == f'{earlier.id}.json' and evidence == 'changed':
+            if path.name == f'{report.id}.json':
+                if loss == 'unreadable':
+                    raise PermissionError('synthetic read failure')
                 path.write_text(data + ' ')
             return data
 
         monkeypatch.setattr(store, '_read_body', interrupted)
 
-    if evidence == 'unreadable':
-        with pytest.raises(PermissionError, match='synthetic read failure'):
-            check()
-    else:
-        with pytest.raises(post.ShipError, match='incomplete post inventory'):
-            check()
+    with post.admission(runtime, order.to):
+        if loss == 'unreadable':
+            with pytest.raises(PermissionError, match='synthetic read failure'):
+                attempts.settle_replies(store, order.to, [order])
+        else:
+            assert not attempts.settle_replies(store, order.to, [order])
+            assert not store.inventory_complete()
     assert not attempts.for_message(order.id)
 
 

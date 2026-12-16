@@ -372,7 +372,7 @@ def _run(service, seat) -> None:
         with post.reading_pass(store=service.store, attempts=service.attempts, fresh=True):
             waiting = service.attempts.undelivered(service.store, name, replied=replied)
         if replied:
-            service.attempts.settle_replies(service.store, name, replied, wait=WAIT)
+            waiting = service.attempts.after_replies(service.store, name, waiting, replied, wait=WAIT)
         if not waiting:
             return
         opened = [service.attempts.open(message, name, None, None, None, wait=WAIT,

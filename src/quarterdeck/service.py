@@ -1611,7 +1611,8 @@ class Service:
                         continue
                     if replied:
                         with post.suspend_reading(), post.admission(self.runtime, seat.name):
-                            self.attempts.settle_replies(self.store, seat.name, replied)
+                            pending = self.attempts.after_replies(self.store, seat.name, pending, replied)
+                        observation = None  # a candidate with a visible reply cannot reuse a negative check
                     if pending and seat.is_up:
                         service_wait.defer(self)
                         with notices.selected(observation, pending):

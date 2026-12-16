@@ -760,7 +760,7 @@ class Store:
             inventory.append((path, info, key, record, cached))
         if previous.keys() - {path.name for path, *_ in inventory}:
             reread = True
-        messages, validated, misnamed = [], {}, []
+        messages, validated = [], {}
         for path, info, key, record, cached in inventory:
             if cached is not None and cached[3] is not None and cached[3] <= started and not reread:
                 message = cached[2]
@@ -797,19 +797,10 @@ class Store:
                 else:
                     complete = False  # changed while read: never reused, and the listing stays untrusted
             if path.name != f'{message.id}.json':
-                misnamed.append((path.stem, message))
+                complete = False
             messages.append(message)
-        self._validated, self._validated_complete = validated, complete and not misnamed
-        # A stray copy invalidates reuse and every positive receipt. Only distinguish it from
-        # a lost file when the entire read succeeded and the canonical original agrees.
-        if not complete or not misnamed:
-            return messages, ()
-        for stem, message in misnamed:
-            original = validated.get(f'{message.id}.json')
-            # Never excuse a copy occupying a possible post's name. All post ids contain '-'.
-            if '-' in stem or original is None or original[2] != message:
-                return messages, ()
-        return messages, tuple(message for _, message in misnamed)
+        self._validated, self._validated_complete = validated, complete
+        return messages
 
     def _load_current(self) -> tuple[list[Message], dict[str, list[Message]]]:
         """Immutable messages and replies; recent directory listings stay untrusted."""
@@ -914,7 +905,7 @@ class Store:
                 except FileNotFoundError:
                     children = []
                     listed = False
-                messages, copies = self._refresh_messages(children, (stamp[0], stamp[1], stamp[4]), started)
+                messages = self._refresh_messages(children, (stamp[0], stamp[1], stamp[4]), started)
                 self._validated_complete = listed and self._validated_complete and reading_names_complete()
                 imports = self._imports
                 messages.sort(key=lambda m: (m.at, m.id))
@@ -939,11 +930,6 @@ class Store:
                             replies.setdefault(message.re, []).append(message)
                 self._cache = (stamp, messages, replies)
                 finished = time.time_ns()
-                if copies and listed and reading is not None and reading_names_complete():
-                    after = post_dir.metadata(self.dir)
-                    if (after and (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == stamp[:4]
-                            and projection_stamp(self.dir.parent.parent, canonical=True) == stamp[4]):
-                        reading.values['extra_copies', self.dir.absolute()] = copies
                 # Certify only a listing begun after the entire timestamp bucket.
                 # An unsafe listing must be refreshed even when its stamp has aged.
                 projection_times = (max(item[-2:]) for item in stamp[4] if item is not None)
@@ -985,6 +971,12 @@ class Store:
     def inventory_complete(self) -> bool:
         """Whether the last canonical store reading can establish negative evidence."""
         return self._validated_complete
+
+    def reply_inventory_complete(self):
+        """The reader supplying this pass must have seen the whole store to prove a receipt."""
+        reading = _READING.get()
+        reader = reading.stores.get(self.dir.absolute(), self) if reading is not None else self
+        return reading_names_complete() and (not post_dir.under_post(self.dir) or reader.inventory_complete())
 
     def delivery_inventory_watchable(self, messages):
         """Only the same complete, single-link inventory can be covered by a directory watch."""
@@ -2246,32 +2238,28 @@ class Attempts:
         number = max((int(p.stem.rsplit('-', 1)[1]) for p in paths), default=0) + 1
         return self.dir / f"{identifier}-{number}.json"
 
-    def settle_replies(self, store: Store, seat: str, messages, *, wait=None) -> bool:
+    def settle_replies(self, store: Store, seat: str, messages, *, wait=None) -> set[str]:
         """Under seat admission, check the selected posts again before recording any receipts.
 
-        A true result also stops a stale door candidate if transport or a previous receipt won the race.
+        Return the proved ids, including where transport or a previous receipt won the race.
         Only the delivery owners call this. No transient opening, watch marker or shutdown claim is made.
         """
         if not messages:
-            return False
+            return set()
         with reading_pass(store=store, fresh=True):
+            # A partial listing neither proves receipt nor adds a delivery hold. Read errors
+            # still propagate. Check completeness before looking up potentially ambiguous ids.
+            store._loaded()
+            if not store.reply_inventory_complete():
+                return set()
             replies = {}
             for message in messages:
                 if message.to != seat or store.get(message.id) != message:
                     raise ShipError('delivery address or message changed during selection')
                 if reply := store.receipt_reply(message, seat):
                     replies[message.id] = reply.id
-            if not reading_names_complete():
-                raise ShipError('incomplete post inventory at delivery admission')
-            if post_dir.under_post(store.dir) and not store.inventory_complete():
-                # This fresh pass alone can prove an open order despite an unrelated extra copy.
-                # Never let an incomplete inventory establish a receipt, or a copy stand for a reply.
-                copies = _READING.get().values.get(('extra_copies', store.dir.absolute()))
-                if replies or not copies or any(
-                        copy.id == m.id or copy.re == m.id for copy in copies for m in messages):
-                    raise ShipError('incomplete post inventory at delivery admission')
         if not replies:
-            return False
+            return set()
         with self._locked(wait):
             history = {identifier: [] for identifier in replies}
             for attempt in self._all_current():
@@ -2288,7 +2276,14 @@ class Attempts:
                     raise ShipError('conflicting attempt filename at delivery admission')
                 self._write(Attempt(identifier, seat, now().isoformat(timespec='microseconds'),
                                     result='replied', detail=replies[identifier], path=path))
-        return True
+        return set(replies)
+
+    def after_replies(self, store, seat, waiting, replied, *, wait=None):
+        """Keep the original batch order until admission proves which posts to remove."""
+        if not replied:
+            return waiting
+        proved = self.settle_replies(store, seat, replied, wait=wait)
+        return [m for m in waiting if m.id not in proved]
 
     def open(self, message: Message, seat: str, pane: str | None, pid: int | None, launched_at: str | None, *,
              wait: float | None = None, watch_generation: str | None = None) -> Attempt:
@@ -2686,7 +2681,8 @@ class Attempts:
         A blind message waits for a hand, one with an attempt still open is being judged, so
         neither is sent again by the service (law: one-door); an acknowledgment claims and
         never wakes, so it is never delivered at all (law: open-until-closed). A delivery owner can collect
-        otherwise eligible messages with closing replies for settlement outside this read-only pass.
+        otherwise eligible messages with closing replies. They stay in the batch until the owner
+        calls after_replies under admission outside this read-only pass.
         """
         results = self.latest() if results is None else results
         if for_launch:
@@ -2727,9 +2723,12 @@ class Attempts:
                     return True
                 if store.receipt_reply(message, seat) is None:
                     return True
-                if replied is not None:
+                if replied is None:
+                    return not store.reply_inventory_complete()
+                # The operator index can suggest a reply. Only the fresh canonical read can prove it.
+                if isinstance(store, _OperatorInboxStore) or store.reply_inventory_complete():
                     replied.append(message)
-                return False
+                return True
 
             waiting = [m for m in waiting if needs_delivery(m)]
         # Settlement can affect only informational ship reports still eligible
@@ -2961,7 +2960,7 @@ def operator_ready(runtime: Path, operator: str) -> tuple[list[Message], list[At
             return attempts.undelivered(view, operator, results=results, replied=replied), replied
 
         messages, replied = read_operator_inbox(store, select)
-        attempts.settle_replies(store, operator, replied)
+        messages = attempts.after_replies(store, operator, messages, replied)
         if not messages:
             return None
         # Count prior deliveries before this batch adds its own attempts.
@@ -3010,7 +3009,7 @@ def wait_batch(runtime: Path, seat: str, interval: float = 1.0, stop_after: floa
                 replied = []
                 with reading_pass(store=store, attempts=attempts, fresh=True):
                     waiting = attempts.undelivered(store, seat, results=look.latest(), replied=replied)
-                attempts.settle_replies(store, seat, replied)
+                waiting = attempts.after_replies(store, seat, waiting, replied)
                 if waiting:
                     if bind is not None:  # the seat's own waiter binds its live generation first (retain_offered)
                         try:

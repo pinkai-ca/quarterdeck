@@ -30,6 +30,11 @@ opening a door attempt the service checks again under admission. It can
 reuse selection only for the same message with the unchanged store proof
 described below. This covers a reply filed between selection and delivery.
 
+An incomplete post listing cannot prove receipt, even if a closing reply
+is visible. The original batch keeps its order and passes through the
+usual delivery checks. This also applies if the listing becomes incomplete
+between selection and admission. File read errors still propagate.
+
 Explicit resend, including reoffering mail to a watch, and launch carriage
 retain their own rules. A reply supplies no evidence of typing, a watch
 print, or input on a particular launch. A later turn still makes a handoff
