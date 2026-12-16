@@ -121,12 +121,18 @@ def test_a_walk_that_reaches_a_bound_reads_as_over(tmp_path):
 # -- the gate: fake writers in real jails ------------------------------------------------------------
 
 
+# A writer given a bound (argv[2]) marks the moment its own writes passed it with one empty file, 'crossed', whose
+# mtime is the crossing (crossing()); 'many' needs no mark, its files' own mtimes give it.
 WRITERS = {
     'streaming': """
 import sys, time
+bound = int(sys.argv[2]) if len(sys.argv) > 2 else None
 with open(sys.argv[1] + '/stream', 'wb') as out:
-    for _ in range(256):
+    for n in range(256):
         out.write(b'x' * (1 << 20))
+        if bound is not None and (n + 1) << 20 > bound:
+            open(sys.argv[1] + '/crossed', 'w').close()
+            bound = None
     out.flush()
     time.sleep(600)
 """,
@@ -139,11 +145,14 @@ time.sleep(600)
 """,
     'unlinked': """
 import os, sys, time
-out = open(sys.argv[1] + '/gone', 'wb')
+bound = int(sys.argv[2]) if len(sys.argv) > 2 else None
+out = open(sys.argv[1] + '/gone', 'wb', buffering=0)
 os.unlink(sys.argv[1] + '/gone')
-for _ in range(256):
+for n in range(256):
     out.write(b'x' * (1 << 20))
-out.flush()
+    if bound is not None and (n + 1) << 20 > bound:
+        open(sys.argv[1] + '/crossed', 'w').close()
+        bound = None
 time.sleep(600)
 """,
     'entries': """
@@ -154,7 +163,8 @@ time.sleep(600)
 """,
     'deep': """
 import os, sys, time
-fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+top = sys.argv[1]
+fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
 for _ in range(30):
     os.mkdir('d' * 200, dir_fd=fd)
     child = os.open('d' * 200, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
@@ -162,6 +172,8 @@ for _ in range(30):
     fd = child
 big = os.open('big', os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd)
 os.posix_fallocate(big, 0, 128 << 20)
+if len(sys.argv) > 2 and 128 << 20 > int(sys.argv[2]):
+    open(top + '/crossed', 'w').close()
 time.sleep(600)
 """,
     'linked': """
@@ -182,9 +194,10 @@ def jail_for(ship, workspace: Path):
     return sandbox.plan(ship, 'worker-1', own, own / 'home', workspace, '/usr/bin/python3', '/usr/bin', home=Path.home())
 
 
-def start(ship, workspace: Path, writer: str, target: Path | None = None):
+def start(ship, workspace: Path, writer: str, target: Path | None = None, bound: int | None = None):
     jail = jail_for(ship, workspace)
-    argv = sandbox.command(jail, ['/usr/bin/python3', '-c', WRITERS[writer], str(target or workspace)])
+    extra = [] if bound is None else [str(bound)]
+    argv = sandbox.command(jail, ['/usr/bin/python3', '-c', WRITERS[writer], str(target or workspace), *extra])
     return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
@@ -208,25 +221,66 @@ def small(monkeypatch):
     monkeypatch.setattr(write_bound, 'BOUNDS', dict(SMALL))
 
 
+def crossing(workspace: Path, writer: str, bound: int) -> float | None:
+    """When the writer's own writes took its group past ``bound``, by the mtime of the writer's file that did it: the
+    clock the hold's own mtime is on. 'many': the file whose bytes, with the folder's own and every file before it,
+    pass the bound (the folder's blocks as they are at the end, never fewer than at the crossing). The others: the
+    empty file each writes at once after the write that passed it. None when they never passed it."""
+    if writer == 'many':
+        total = workspace.stat().st_blocks * 512
+        for n in range(4096):
+            try:
+                info = (workspace / f'f{n}').stat()
+            except FileNotFoundError:
+                return None
+            total += info.st_blocks * 512
+            if total > bound:
+                return info.st_mtime
+        return None
+    try:
+        return (workspace / 'crossed').stat().st_mtime
+    except FileNotFoundError:
+        return None
+
+
 @jailed
 @pytest.mark.parametrize('writer', ['streaming', 'many', 'unlinked', 'deep'])
-def test_a_jailed_writer_past_its_bound_is_stopped_in_under_two_seconds(ship, tmp_path, small, writer, request):
+def test_a_jailed_writer_past_its_bound_is_stopped_in_under_two_seconds(ship, tmp_path, small, writer, request,
+                                                                        monkeypatch):
+    """The promise: a writer past its bound is stopped within two seconds of passing it. The stop is timed from the
+    crossing, read from the writer's own files, to the hold, by the hold file's own mtime on the same clock; the
+    alarm's period is unchanged, so a first look before the crossing is the slow runner's, not the stop's."""
     workspace = (request.getfixturevalue('deep_place') if writer == 'deep' else tmp_path) / 'work'
     workspace.mkdir()
+    bound = SMALL[write_bound.WORKSPACE]
+    looks = []
+    look = write_bound.look
+
+    def counted(*args, **kwargs):
+        stopped = look(*args, **kwargs)
+        looks.append(bool(stopped))
+        return stopped
+    monkeypatch.setattr(write_bound, 'look', counted)
     service = Service(ship)
-    jail = start(ship, workspace, writer)
-    began = time.monotonic()
+    began = time.time()
+    jail = start(ship, workspace, writer, bound=bound)
     alarm = write_bound.Alarm(service).start()
+    hold = write_bound.path(ship.runtime, 'worker-1')
     try:
-        held = until(lambda: write_bound.path(ship.runtime, 'worker-1').exists(), 5)
-        took = time.monotonic() - began
+        held = until(hold.exists, 10)
         jail.wait(timeout=5)
     finally:
         alarm.close(timeout=3)
         if jail.poll() is None:
             jail.kill()
             jail.wait()
-    assert held and took < 2.0, f'{writer}: stopped after {took:.2f} s'
+    crossed = crossing(workspace, writer, bound)
+    stopping = looks.index(True) + 1 if True in looks else None
+    assert crossed is not None, f'{writer}: the writer never passed its bound of {bound} bytes (looks {len(looks)})'
+    assert held, f'{writer}: no hold within 10 s; crossed at {crossed - began:.2f} s from the start, looks {len(looks)}'
+    took = hold.stat().st_mtime - crossed
+    assert took < 2.0, (f'{writer}: stopped {took:.2f} s after its crossing, by look {stopping}; '
+                        f'crossed at {crossed - began:.2f} s from the start')
     assert jail.returncode == -9, 'the jail was killed'
     assert write_bound.jails(ship) == {}, 'nothing of the jail is left'
     event, data = next(entry for entry in service.logs if entry[0] == 'write-bound')
