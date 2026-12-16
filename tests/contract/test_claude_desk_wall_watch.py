@@ -6,7 +6,7 @@ measured position, and every near form still held.
 2. That callback passes its deferred_tools_record, a silent_turn_reminder of exactly a type and a text, and the
    queued_command attachment on which the seat's own watch completion absorbed into it settles.
 3. The seat's own watch completion, absorbed after the turn's one direct Bash foreground call, passes the ordered,
-   untimed, versionless run and its exact pointer, then at once its own remove.
+   untimed, versionless run and its exact pointer, then at once its own remove, each on the next physical line.
 4. A turn whose work the provider's limit refusal ended, followed only by complete uuid-less queue rows, does not hide
    the tools from the seat's own watch completion delivered next.
 
@@ -53,9 +53,14 @@ def own_watch(tmp_path: Path) -> str:
     return qd_command(tmp_path, 'inbox', '--wait')
 
 
+def physical(entry) -> str:
+    """An entry's physical line: a row as JSON, or a raw line (a blank, an unreadable line) written as it is."""
+    return entry if isinstance(entry, str) else json.dumps(entry) + '\n'
+
+
 def write(path: Path, rows) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(''.join(json.dumps(entry) + '\n' for entry in rows))
+    path.write_text(''.join(physical(entry) for entry in rows))
     return path
 
 
@@ -64,7 +69,7 @@ def agree(path: Path, rows):
     write(path, rows[:1])
     for entry in rows[1:]:
         with path.open('a') as stream:
-            stream.write(json.dumps(entry) + '\n')
+            stream.write(physical(entry))
         claude.read(path)
         claude.inputs(path)
     warm, turns = claude.read(path)
@@ -335,6 +340,13 @@ def test_forms1_and_2_at_a_place_outside_the_seat_layout_the_absolute_command_is
 
 # -- form 3: the watch absorbed after its Bash foreground, through the run and its pointer ------------------------
 
+DATA_FLOW = dict(type='data-flow-records', v=1, sessionId=SESSION, records=[])  # no reader hands it to the queue
+UNREAD = '{"type": "last-prompt", \n'  # a complete line that is not JSON
+GAPS_IN_RUN = {'data-flow-in-run': DATA_FLOW, 'blank-in-run': '\n', 'unread-in-run': UNREAD}
+GAPS_BEFORE_REMOVE = {'data-flow-before-remove': DATA_FLOW, 'blank-before-remove': '\n',
+                      'unread-before-remove': UNREAD}
+
+
 def absorbed_watch(watch, *, near=None):
     """A typed turn arms the seat's own watch W and backgrounds X, and ends. X's completion, delivered, opens a notice
     turn; in it W's completion is enqueued, then the turn's thinking, its one direct Bash foreground call, the run and
@@ -360,7 +372,9 @@ def absorbed_watch(watch, *, near=None):
     elif near == 'foreign-run-row':
         run[2]['sessionId'] = 'synthetic-other-session'
     elif near == 'intervening-row':
-        run.insert(0, dict(type='data-flow-records', v=1, sessionId=SESSION, records=[]))
+        run.insert(0, DATA_FLOW)
+    elif near in GAPS_IN_RUN:
+        run.insert(3, GAPS_IN_RUN[near])
     pointer = {'inexact-pointer': bridge(noHistoryBackfill=True),
                'foreign-pointer': bridge(sessionId='synthetic-other-session')}.get(near, bridge())
     tail = [removal(13, words, 'w'), answered(13.5, 'fg-w-result', 'fg-w', 'toolu_fg_w', 'prompt-x'),
@@ -368,6 +382,8 @@ def absorbed_watch(watch, *, near=None):
             end(16, 'end-x', 'reply-x')]
     if near == 'second-pointer':
         tail.insert(0, bridge())
+    elif near in GAPS_BEFORE_REMOVE:
+        tail.insert(0, GAPS_BEFORE_REMOVE[near])
     elif near == 'missing-remove':
         tail[0], tail[1] = tail[1], tail[0]
     return rows + [queue(12, 'enqueue', content=words), thinking, call, *run, pointer, *tail]
@@ -384,13 +400,26 @@ def test_form3_the_watch_absorbed_through_its_run_and_pointer_settles(tmp_path, 
 
 @pytest.mark.parametrize('near', ['partial-prefix', 'wrong-order', 'timed-run-row', 'versioned-run-row',
                                   'foreign-run-row', 'intervening-row', 'inexact-pointer', 'foreign-pointer',
-                                  'other-foreground', 'no-direct-caller', 'second-pointer', 'missing-remove'])
+                                  'other-foreground', 'no-direct-caller', 'second-pointer', 'missing-remove',
+                                  'data-flow-in-run', 'data-flow-before-remove', 'blank-in-run',
+                                  'blank-before-remove'])
 def test_form3_a_near_form_holds_the_watch(tmp_path, journal, near):
     journal(-1)
     path = layout(tmp_path)
     rows = absorbed_watch(own_watch(tmp_path), near=near)
     state, _ = agree(path, rows)
     assert is_watch(path, 'w') and held(path, 'w') and state.queue_error == UNRESOLVED
+
+
+@pytest.mark.parametrize('near', ['unread-in-run', 'unread-before-remove'])
+def test_form3_an_unread_line_on_the_way_holds_the_watch(tmp_path, journal, near):
+    """The measured interval had no line between the foreground and the remove: an unreadable one, which no reader
+    hands to the queue, still takes its physical line, and the watch holds, in both walks."""
+    journal(-1)
+    path = layout(tmp_path)
+    state, receipts = agree(path, absorbed_watch(own_watch(tmp_path), near=near))
+    assert is_watch(path, 'w') and held(path, 'w') and state.queue_error is not None
+    assert receipts.skipped
 
 
 def test_form3_the_pointer_is_never_passed_inside_a_failed_callback(tmp_path, journal):
@@ -402,11 +431,12 @@ def test_form3_the_pointer_is_never_passed_inside_a_failed_callback(tmp_path, jo
     write(path, rows[:pointer_at])
     reader = claude._Reader(path)
     absorption = reader.task_queue.pending.completion
-    assert absorption.watch_owned() and absorption.run == len(RUN)
+    latch_line = pointer_at  # one row per line: the latch is on line pointer_at, the pointer would be the next
+    assert absorption.watch_owned() and absorption.run == len(RUN) and absorption.line == latch_line
     background_reader = reader.background
-    assert absorption.watch_pointer(rows[pointer_at], background_reader, True) is False
-    absorption.run = len(RUN)
-    assert absorption.watch_pointer(rows[pointer_at], background_reader, False) is True
+    assert absorption.watch_pointer(rows[pointer_at], background_reader, True, latch_line + 1) is False
+    absorption.run, absorption.line = len(RUN), latch_line  # the same candidate, outside the callback
+    assert absorption.watch_pointer(rows[pointer_at], background_reader, False, latch_line + 1) is True
 
 
 def test_form3_the_same_rows_for_an_ordinary_bash_completion_hold_as_before(tmp_path, journal):

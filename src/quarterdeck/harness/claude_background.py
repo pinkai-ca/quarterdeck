@@ -664,6 +664,7 @@ class QueueLedger:
         self.removal_ids = defaultdict(int)
         self.following = []  # slots whose consuming turn is being followed to its end
         self.current = None  # the slot of the enqueue row just observed
+        self.line = None  # the physical line of the row just observed, None where the walk gave none
         self.contest = None  # an open QueueContest, until the next prompt row or queue operation
         self.launches = None  # this record's launches from the ship's own journal (claude_watch.record_launch_times)
         self.legacy_queue = []  # the old reader's FIFO of the same slots (_legacy_operation)
@@ -761,6 +762,7 @@ class QueueLedger:
 
     def observe(self, row, at, *, line=None):
         self.current = None
+        self.line = line
         self.count += 1
         kind = row.get('type')
         origin = row.get('origin')
@@ -1489,7 +1491,7 @@ class TaskNoticeQueue:
             pending = None
         if pending is not None and pending.completion is not None:
             disposition = pending.completion.advance(entry, at, pending, self.background, complete=complete,
-                                                     in_callback=self.callback is not None)
+                                                     in_callback=self.callback is not None, line=self.ledger.line)
             if disposition == 'settled':
                 self.rests_on('removed-carrier-unproved', pending.completion.task, pending)
                 self.background.end(pending.completion.task, 'completed', pending.at)
@@ -1768,7 +1770,8 @@ class TaskNoticeQueue:
                                                 prior_call=pending.notice.call in self.earlier_calls,
                                                 remove_first=expected == 'private')
         if completion is None or completion.advance(entry, at, pending, self.background, complete=True,
-                                                    in_callback=self.callback is not None) != expected:
+                                                    in_callback=self.callback is not None,
+                                                    line=self.ledger.line) != expected:
             return False
         pending.completion = completion
         return True
@@ -3634,6 +3637,7 @@ class TaskNoticeAbsorption:
     remove_first: bool = False  # form R: opened on its remove; form A: on a row of the turn
     run: int | None = None  # the watch's metadata run so far, right after its Bash foreground (watch_pointer)
     pointer: bool = False  # the watch's pointer was passed: its own remove must be the very next row
+    line: int | None = None  # the physical line of the watch candidate's last step, from its foreground on
 
     @classmethod
     def start(cls, pending, background, last_call, turn, *, prior_call, remove_first):
@@ -3654,17 +3658,19 @@ class TaskNoticeAbsorption:
         source = shell or (task.watch if task is not None else None)
         return background.owns_completion(task, pending, source)
 
-    def advance(self, row, at, pending, background, *, complete, in_callback=False):
-        """'ordinary' for the turn's own rows, 'private' for the remove, 'settled' for the attachment, else None."""
+    def advance(self, row, at, pending, background, *, complete, in_callback=False, line=None):
+        """'ordinary' for the turn's own rows, 'private' for the remove, 'settled' for the attachment, else None.
+        LINE is the row's physical line in the record, as the queue's ledger observed it before any reader's skip."""
         if not complete or not self.owns(self.task, pending, background, self.shell):
             return None
         kind = row.get('type')
-        if self.pointer:  # the watch's pointer was passed: only its own remove may follow it
-            self.pointer = False
-            if kind != 'queue-operation' or self.removal is not None or absorbed_removal(
-                    row, at, pending, background.session) is None:
+        if self.pointer:  # the watch's pointer was passed: only its own remove, on the very next line, may follow it
+            self.pointer, last = False, self.line
+            self.line = None
+            if (kind != 'queue-operation' or self.removal is not None or last is None or line != last + 1
+                    or absorbed_removal(row, at, pending, background.session) is None):
                 return None
-        if self.watch_pointer(row, background, in_callback):
+        if self.watch_pointer(row, background, in_callback, line):
             self.pointer = True
             return 'ordinary'
         if kind == 'queue-operation':
@@ -3723,15 +3729,19 @@ class TaskNoticeAbsorption:
         return (self.shell is None and not self.late and task is not None and task.watch is not None
                 and task.phase == 'pending' and not task.invalid)
 
-    def watch_pointer(self, row, background, in_callback):
+    def watch_pointer(self, row, background, in_callback, line=None):
         """Measured once, at a person's wall on 2.1.331 (Dec 15, the recogniser bound to the record's place): the
         seat's own watch completion, absorbed mid-turn in form A outside any failed callback; the turn's one direct
         Bash foreground call (its one block's caller exactly {'type': 'direct'}); right after it, the session's metadata run in its order (METADATA_RUN), every row
         untimed, versionless and of this session; right after its latch, the exact bridge pointer of this session;
         right after that, the notice's own remove (advance). Follows the run row by row, and returns True only for
         that pointer. Any other row on the way, a part of the run missing or out of order, another foreground, a
-        second pointer or no remove after it holds, as before. Nothing of the absorption's own steps moves here."""
+        second pointer or no remove after it holds, as before. Nothing of the absorption's own steps moves here.
+        Every step lies on the physical line right after the last (LINE, as the queue's ledger observed it): the
+        measured interval had no other line, so a gap, whether a data-flow row, a blank or an unread line that no
+        reader hands to this queue, resets the candidate, and so does a step whose line the walk did not give."""
         kind = row.get('type')
+        last, self.line = self.line, None
         if (not self.watch_owned() or self.remove_first or in_callback or self.removal is not None
                 or row.get('isSidechain')):
             self.run = None
@@ -3739,15 +3749,22 @@ class TaskNoticeAbsorption:
         if kind == 'assistant':
             self.run = (0 if BashAbsorption.root(row, background.session, background.binding)
                         and foreground_bash(row, None) is not None
-                        and row['message']['content'][0].get('caller') == {'type': 'direct'} else None)
+                        and row['message']['content'][0].get('caller') == {'type': 'direct'}
+                        and line is not None else None)
+            self.line = line if self.run is not None else None
             return False
         run = self.run
         self.run = None
-        if (run is not None and run < len(METADATA_RUN) and kind == METADATA_RUN[run] and 'timestamp' not in row
-                and 'version' not in row and row.get('sessionId') == background.session):
-            self.run = run + 1
+        if run is None or last is None or line != last + 1:
             return False
-        return run == len(METADATA_RUN) and run_bridge(row, METADATA_RUN[-1], background.session)
+        if (run < len(METADATA_RUN) and kind == METADATA_RUN[run] and 'timestamp' not in row
+                and 'version' not in row and row.get('sessionId') == background.session):
+            self.run, self.line = run + 1, line
+            return False
+        if run == len(METADATA_RUN) and run_bridge(row, METADATA_RUN[-1], background.session):
+            self.line = line  # the remove must lie on the next line (advance)
+            return True
+        return False
 
     def settles(self, row, at, pending, background):
         """Whether advance would return 'settled' on ROW now, changing nothing: its gates for a queued_command
