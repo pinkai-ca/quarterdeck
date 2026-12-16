@@ -578,15 +578,15 @@ def test_tonights_case_with_its_ordinary_close_is_held_only_at_the_ships_deliver
     assert handoff_refresh.check(person.service, person.seat, order.id, person.store) == (None, DELIVERY_UNREAD)
 
 
-def test_tonights_case_on_the_fallback_proves_all_three_rows_and_is_held_only_by_its_unread_tools(person):
+def test_tonights_case_on_the_fallback_proves_all_three_rows_and_its_tools_at_rest(person):
     order = person.ask()
     assert order is not None, person.data.get('reason')
-    person.answer(order, ordinary=False)
+    handoff = person.answer(order, ordinary=False)
     actual, why = handoff_refresh.check(person.service, person.seat, order.id, person.store)
-    # The walk proves the three rows; the main reader still cannot read the older plain marked Read row, so its
-    # tools stay unproved and the start is not applied.
-    assert actual is None and WALK_REFUSAL not in why and 'unlinked physical row' not in why
-    assert 'The native fallback refused because its tools are open or cannot all be read' in why, why
+    # The walk proves the three rows. The main reader still cannot read the older plain marked Read row, but the
+    # fallback's own reread of execution knows it and its restatement (test_claude_marked_read_tools), so its tools
+    # are proved at rest.
+    assert (actual, why) == (handoff, None), why
 
 
 def without_marked_rows(person):

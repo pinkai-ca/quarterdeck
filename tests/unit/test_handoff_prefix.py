@@ -77,7 +77,9 @@ def test_seven_skips_at_two_compactions(person, admitted, prior):
         assert handoff_refresh.check(person.service, person.seat, order.id, person.store) == (None, DELIVERY_UNREAD)
 
 
-def test_fallback_still_needs_its_independent_tools_proof(person):
+def test_fallback_still_needs_its_independent_tools_proof(person, monkeypatch):
+    # The prefix never proves the tools: without the fallback's own reread of the marked rows they stay unproved.
+    monkeypatch.setattr(claude._MarkedReadExecution, 'marked_read_bookkeeping', lambda self, entry: False)
     join(person, person.earlier)
     order, _ = answer(person, ordinary=False)
     actual, why = handoff_refresh.check(person.service, person.seat, order.id, person.store)
