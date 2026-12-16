@@ -122,8 +122,9 @@ def explicit_proved(w, monkeypatch):
     return request, hand
 
 
-def ready(w):
-    request = threshold(w)
+def ready(w, *, request=None):
+    if request is None:
+        request = threshold(w)
     hand = handoff(w, request)
     w.source[0].call()
     act = compaction.prepare_ready(w.seat, request.id, hand.id)
@@ -371,13 +372,30 @@ def test_resume_cancel_disable_preserve_posts_and_count(world):
 def test_human_notice_and_readiness_never_automatically_relaunch(world):
     w = world
     w.seat.ship.sessions[w.seat.spec.session] = replace(w.seat.session, human=True)
-    request, hand, _ = ready(w)
+    store, attempts = w.svc.store, w.svc.attempts
+    request = threshold(w)
+
+    def eligible():
+        posts = store.all()
+        assert not attempts.all()
+        waiting = attempts.undelivered(store, w.seat.name)
+        assert not attempts.all() and store.all() == posts
+        return request in waiting
+
+    assert request.to == w.seat.name and store.is_open(request) and eligible()
+    _, hand, act = ready(w, request=request)
+    report = store.get(act['report'])
+    assert (report.id, report.kind, report.sender, report.to, report.re) == (
+        act['report'], 'report', request.to, request.sender, request.id)
+    assert report.body == compaction.ATTESTATION_BODY.format(request=request.id, handoff=hand.id)
+    assert report.to_json() == compaction.load(w.svc.runtime, w.seat.name)['attestation']['report']
+    assert store.closing_report(request) == report and not eligible()
     w.source[0].result()
     w.source[0].finish()
     for _ in range(3):
         compaction.tick(w.seat)
     assert not w.calls and w.svc.store.is_open(hand)
-    assert request in w.svc.attempts.undelivered(w.svc.store, w.seat.name)
+    assert not eligible()
     assert 'manual' in compaction.status(w.seat)
 
 
