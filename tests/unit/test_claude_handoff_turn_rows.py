@@ -13,6 +13,7 @@ reading and the receipt check are as before: a record whose receipt reader still
 the ship's delivery check, in its own words.
 """
 from contextlib import nullcontext
+import dataclasses
 from datetime import timedelta
 import json
 from types import SimpleNamespace
@@ -323,11 +324,70 @@ def after(uuid):
     return lambda rows: next(i for i, row in enumerate(rows) if row.get('uuid') == uuid) + 1
 
 
-def test_typed_input_in_the_turn_still_refuses(refresh):
+REQUEST_UNBOUND = ('The native fallback refused because the request is not proved taken on this launch '
+                   'before the handoff')
+TYPED_REFUSAL = 'The native fallback refused because non-tool-result user row in the handoff turn or its tail'
+
+
+@pytest.fixture
+def fallback(monkeypatch):
+    """The fallback's two steps, as refresh_handoff_turn takes them: the request root first, then the walk."""
+    seen = SimpleNamespace(roots=[], walks=[], find_root=claude._refresh_request_root)
+    walk = claude._refresh_native_turn
+
+    def root(*args):
+        seen.roots.append((args, result := seen.find_root(*args)))
+        return result
+
+    def walked(*args, **kwargs):
+        seen.walks.append(result := walk(*args, **kwargs))
+        return result
+
+    monkeypatch.setattr(claude, '_refresh_request_root', root)
+    monkeypatch.setattr(claude, '_refresh_native_turn', walked)
+    return seen
+
+
+def latest_root_input(snapshot, session, handoff_at):
+    """The row _refresh_request_root binds the request to: the latest dated root input at or before the handoff that
+    is not a tool's result (its own selection, by its own helpers)."""
+    return [row for _, row in snapshot.rows
+            if row.get('type') == 'user' and (at := claude._refresh_root_at(row, session)) is not None
+            and at <= handoff_at and row.get('isMeta', False) is False
+            and not any(block.get('type') == 'tool_result' for block in claude._refresh_blocks(row, 'user'))][-1]
+
+
+def test_typed_input_before_the_handoff_unbinds_the_request_before_any_row_is_walked(refresh, fallback):
+    # The fallback binds the request to the latest root input before the handoff, and walks only from a root so
+    # bound. Typing before the handoff is that latest root and is not the request, so the proof ends there, before
+    # the walk and its own typing hold are reached.
     typed = forms.row('user', 1.65, forms.NEW, uuid='typed-input', parentUuid='notesB-result',
                       message=dict(role='user', content='Synthetic typed input'))
     why = refused(refresh('closed', edit=with_tonight(typed, after('notesB-result'))))
-    assert 'non-tool-result user row' in why
+    assert why.endswith(REQUEST_UNBOUND), why
+    (args, result), = fallback.roots
+    snapshot, record, _, handoff_at = args[:4]
+    assert result is None and fallback.walks == []
+    assert latest_root_input(snapshot, record.stem, handoff_at)['uuid'] == 'typed-input'
+    # Everything else is valid: without that one row the same search binds the request to its own root.
+    rows = [(line, row) for line, row in snapshot.rows if row.get('uuid') != 'typed-input']
+    index, _ = fallback.find_root(dataclasses.replace(snapshot, rows=rows, readers={}, inputs={}), *args[1:])
+    assert rows[index][1]['uuid'] == 'prompt-refresh'
+
+
+def test_typed_input_after_the_handoff_is_the_walks_own_hold(refresh, fallback):
+    def edit(rows):
+        tonight(rows)
+        index = after('handoff-result')(rows)
+        rows[index]['parentUuid'] = 'typed-later'  # the report's call follows the typing: nothing else is out of place
+        rows.insert(index, forms.row('user', 4.5, forms.NEW, uuid='typed-later', parentUuid='handoff-result',
+                                     message=dict(role='user', content='Synthetic typed input')))
+
+    why = refused(refresh('closed', edit=edit))
+    assert why.endswith(TYPED_REFUSAL), why
+    (args, result), = fallback.roots
+    assert result is not None and args[0].rows[result[0]][1]['uuid'] == 'prompt-refresh'
+    assert fallback.walks == [(None, 'non-tool-result user row in the handoff turn or its tail')]
 
 
 @pytest.mark.parametrize('content', ['Synthetic queued input', None])
@@ -430,7 +490,26 @@ def person(tmp_path, monkeypatch):
                           source=dict(record=str(record), harness='claude', conversation=forms.SESSION), reason='')
         world.act = auto_refresh.step(seat, world.data, None, now=now, store=store)
         requests = world.data['auto']['requests']
-        return store.get(requests[-1]['id']) if requests else None
+        if not requests:
+            return None
+        order = store.get(requests[-1]['id'])
+        housekeeping(order)
+        return order
+
+    def housekeeping(order):
+        """The step saved its request as an intent and published it; until the journal's own housekeeping runs, that
+        intent holds a refresh. Then the duty's next pass under the seat's admission: load, recover, save."""
+        intent = order.to_json()
+        assert world.data['auto']['requests'][-1]['message'] == intent
+        assert compaction.load(runtime, name)['intents'] == [intent]
+        assert handoff_refresh.compaction_hold(runtime, name) == 'its compaction record holds unfinished work'
+        with post.admission(runtime, name):
+            journal = compaction.load(runtime, name)
+            compaction.recover(runtime, journal, name)
+            compaction.save(runtime, name, journal)
+        assert compaction.load(runtime, name)['intents'] == []
+        assert (store.dir / f'{order.id}.json').read_text() == intent  # the same immutable request, published once
+        assert handoff_refresh.compaction_hold(runtime, name) is None
 
     def answer(order, *, ordinary, edit=tonight):
         """The request delivered, the seat's handoff turn with the measured rows, its handoff and report."""
@@ -464,6 +543,7 @@ def person(tmp_path, monkeypatch):
         seat.newest_handoff = lambda *_: handoff
         if not ordinary:
             monkeypatch.setattr(seat.harness, 'closed_for_refresh', lambda *_: None)
+        assert handoff_refresh.compaction_hold(runtime, name) is None  # the handoff and report leave it clear
         return handoff
 
     def act(order):
