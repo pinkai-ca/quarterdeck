@@ -110,8 +110,9 @@ def chain(tmp_path, monkeypatch):
         folder=tmp_path, runtime=runtime, release_sources=('codex',), tended_by=None, program_candidates={},
         program_pins={'codex': ProgramPin('codex', previous_bundle / release.ENTRY, FIRST, previous_bundle)},
         seats={'captain': SimpleNamespace(role='captain'), OFFICER: SimpleNamespace(role='first-officer')})
+    staged_name = release.bundle_name(VERSION, ENTRY.target, ENTRY.bundle_digest)  # the receipt's form, as staged reads it
     candidate = dict(tag=ENTRY.tag, version=VERSION, target=ENTRY.target, archive_sha256=ENTRY.archive_sha256,
-                     path='runtime/programs/' + release.bundle_name(VERSION, ENTRY.target, ENTRY.bundle_digest),
+                     path=f'runtime/programs/{staged_name}/{release.ENTRY}',
                      release_identity='1' * 64, bundle_digest=ENTRY.bundle_digest,
                      signing_identity=release.signature.identity(VERSION), signing_issuer=release.signature.ISSUER)
     daily = root / 'state.json'
