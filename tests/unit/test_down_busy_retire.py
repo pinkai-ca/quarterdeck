@@ -289,7 +289,8 @@ def down_command(monkeypatch, *, seat=None, fail=None, carried=None):
     monkeypatch.setattr(seatmod, 'bring_down', bring_down)
     monkeypatch.setattr(cli.service, 'stop', stop)
     monkeypatch.setattr(recovery, 'retire_after_down', lambda ship, tmux: calls.append('retire'))
-    monkeypatch.setattr(cli, 'seat_of', lambda ship, name: SimpleNamespace(down=lambda **asked: calls.append('seat down')))
+    monkeypatch.setattr(cli, 'seat_of', lambda ship, name: SimpleNamespace(
+        down=lambda **asked: calls.append(f"seat down, intent cleared {asked.get('cleared_by')!r} under its claim")))
     monkeypatch.setattr(seatmod, 'is_leftover', lambda ship, name: False)
     monkeypatch.setattr(seatmod, 'is_check_scratch', lambda ship, name: False)
     return calls
@@ -312,7 +313,8 @@ def test_a_failed_whole_down_retires_nothing(monkeypatch, fail):
 def test_a_single_seats_down_retires_nothing(monkeypatch):
     calls = down_command(monkeypatch)
     cli.cmd_down(SimpleNamespace(seat='captain'))
-    assert calls == ['clear one', 'seat down']
+    # The intent is cleared inside the seat's down, under its claim and after its guard (Seat.down), never before.
+    assert calls == ["seat down, intent cleared 'qd down by synthetic' under its claim"]
 
 
 def test_a_carried_settlement_that_succeeds_retires_after_it(monkeypatch):
