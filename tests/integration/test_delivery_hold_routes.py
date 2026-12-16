@@ -58,10 +58,19 @@ def test_the_refresh_act_takes_it_over_and_carries_every_held_post_once(ship, tm
     assert attempted(case, later) == 'launch', 'never typed after'
 
 
+def answered_request(case):
+    # Case has already filed the desk's own closing report before the watch starts.
+    assert post.wait(case.ship.runtime, case.name, stop_after=0) is None
+    assert case.order.short not in case.service.tmux.capture(case.seat.pane().id, history=200)
+    receipt, = case.service.attempts.for_message(case.order.id)
+    assert (receipt.message, receipt.seat, receipt.result, receipt.detail) == (
+        case.order.id, case.name, 'replied', case.report.id)
+    assert not receipt.accepted and (receipt.pane, receipt.pid, receipt.launched_at) == (None, None, None)
+
+
 def test_a_persons_watch_prints_nothing_held_and_resumes_after_cancel(ship, tmux, monkeypatch):
     case = Case(ship, tmux, monkeypatch, name='desk')
-    text, opened = post.wait(ship.runtime, 'desk', interval=0.1, stop_after=2)
-    post.printed(ship.runtime, opened)  # the request itself reaches the person's seat as ever
+    answered_request(case)
     armed(case)
     later = case.store.new('order', 'synthetic-sender', 'desk', 'synthetic person work')
     assert post.wait(ship.runtime, 'desk', interval=0.1, stop_after=0.5) is None, 'the watch prints nothing held'
@@ -125,8 +134,7 @@ def test_a_refusal_leaves_other_or_running_delivery_holds_unchanged(ship, tmux, 
 
 def test_a_persons_watch_holds_a_routine_notice_prints_due_work_and_then_the_notice_once(ship, tmux, monkeypatch):
     case = Case(ship, tmux, monkeypatch, name='desk')
-    text, opened = post.wait(ship.runtime, 'desk', interval=0.1, stop_after=2)
-    post.printed(ship.runtime, opened)  # the request itself reaches the person's seat as ever
+    answered_request(case)
     data = armed(case)
     routine = case.store.new('report', post.SHIP, 'desk', handoff_refresh.before_line(
         'worker-1', 'ord-20991231-2359-worker-1-5a17c4e', at=post.now(), order_id='ord-20991231-2359-ship-5a17c3e'))

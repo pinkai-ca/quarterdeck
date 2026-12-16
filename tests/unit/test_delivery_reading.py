@@ -519,6 +519,73 @@ def test_watch_records_only_own_answer_and_preserves_explicit_reoffer(tmp_path, 
     assert [a.result for a in attempts.for_message(question.id)] == ['replied', 'resend', 'watch']
 
 
+@pytest.mark.parametrize('evidence', [
+    'extra-copy', 'no-original', 'different-copy', 'misnamed-report', 'closed-with-copy',
+    'reply-slot', 'related-copy', 'lost-name', 'changed', 'unreadable',
+])
+def test_fresh_reply_check_with_an_unrelated_copy(tmp_path, monkeypatch, evidence):
+    runtime = tmp_path / 'runtime'
+    store, attempts = post.Store(runtime), post.Attempts(runtime)
+    earlier = store.new('order', 'lead', 'worker', 'Earlier work')
+    order = store.new('order', 'lead', 'worker', 'Open work')
+    extra = store.dir / 'other.json'
+    extra.write_text(earlier.to_json())
+
+    def check():
+        with post.admission(runtime, order.to):
+            return attempts.settle_replies(store, order.to, [order])
+
+    assert check() is False  # the copy cannot turn an open order into a hold
+    assert not store.inventory_complete() and store.proved_inventory() is None
+    assert not attempts.for_message(order.id)
+    if evidence == 'extra-copy':
+        return
+    if evidence == 'no-original':
+        (store.dir / f'{earlier.id}.json').unlink()
+    elif evidence == 'different-copy':
+        extra.write_text(replace(earlier, body='Different work').to_json())
+    elif evidence == 'reply-slot':
+        report = store.prepare('report', order.to, order.sender, 'Done', re=order)
+        extra.rename(store.dir / f'{report.id}.json')
+    elif evidence == 'related-copy':
+        ack = store.new('ack', order.to, order.sender, 'Claimed', re=order)
+        extra.write_text(ack.to_json())
+    elif evidence in ('misnamed-report', 'closed-with-copy'):
+        report = store.new('report', order.to, order.sender, 'Done', re=order)
+        if evidence == 'misnamed-report':
+            (store.dir / f'{report.id}.json').rename(extra)
+    elif evidence == 'lost-name':
+        listing = post.post_dir.list_children
+
+        def missed(directory, **kwargs):
+            if directory == store.dir and kwargs.get('with_stat'):
+                kwargs['on_missing']('lost.json')
+            return listing(directory, **kwargs)
+
+        monkeypatch.setattr(post.post_dir, 'list_children', missed)
+    else:
+        store = post.Store(runtime)  # force a body read whatever the filesystem clock
+        read = store._read_body
+
+        def interrupted(path, reader):
+            if path == extra and evidence == 'unreadable':
+                raise PermissionError('synthetic read failure')
+            data = read(path, reader)
+            if path.name == f'{earlier.id}.json' and evidence == 'changed':
+                path.write_text(data + ' ')
+            return data
+
+        monkeypatch.setattr(store, '_read_body', interrupted)
+
+    if evidence == 'unreadable':
+        with pytest.raises(PermissionError, match='synthetic read failure'):
+            check()
+    else:
+        with pytest.raises(post.ShipError, match='incomplete post inventory'):
+            check()
+    assert not attempts.for_message(order.id)
+
+
 def test_open_order_with_ack_wrong_kind_wrong_sender_or_wrong_parent_still_delivers(tmp_path):
     w = world(tmp_path)
     store = w.svc.store
@@ -614,8 +681,8 @@ def test_walk_rechecks_deliveries_served_at_its_own_checkpoint(human_delivery, m
     select = svc.attempts.undelivered
     enter = w.terminal.keys
 
-    def selected(store, seat, *, results):
-        pending = select(store, seat, results=results)
+    def selected(store, seat, *, results, replied):
+        pending = select(store, seat, results=results, replied=replied)
         passes.append(post.delivery_attempt_pass(svc.runtime))
         events.append((seat, [m.id for m in pending], [results.get(m.id) for m in messages]))
         return pending

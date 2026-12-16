@@ -760,7 +760,7 @@ class Store:
             inventory.append((path, info, key, record, cached))
         if previous.keys() - {path.name for path, *_ in inventory}:
             reread = True
-        messages, validated = [], {}
+        messages, validated, misnamed = [], {}, []
         for path, info, key, record, cached in inventory:
             if cached is not None and cached[3] is not None and cached[3] <= started and not reread:
                 message = cached[2]
@@ -797,10 +797,19 @@ class Store:
                 else:
                     complete = False  # changed while read: never reused, and the listing stays untrusted
             if path.name != f'{message.id}.json':
-                complete = False
+                misnamed.append((path.stem, message))
             messages.append(message)
-        self._validated, self._validated_complete = validated, complete
-        return messages
+        self._validated, self._validated_complete = validated, complete and not misnamed
+        # A stray copy invalidates reuse and every positive receipt. Only distinguish it from
+        # a lost file when the entire read succeeded and the canonical original agrees.
+        if not complete or not misnamed:
+            return messages, ()
+        for stem, message in misnamed:
+            original = validated.get(f'{message.id}.json')
+            # Never excuse a copy occupying a possible post's name. All post ids contain '-'.
+            if '-' in stem or original is None or original[2] != message:
+                return messages, ()
+        return messages, tuple(message for _, message in misnamed)
 
     def _load_current(self) -> tuple[list[Message], dict[str, list[Message]]]:
         """Immutable messages and replies; recent directory listings stay untrusted."""
@@ -905,7 +914,7 @@ class Store:
                 except FileNotFoundError:
                     children = []
                     listed = False
-                messages = self._refresh_messages(children, (stamp[0], stamp[1], stamp[4]), started)
+                messages, copies = self._refresh_messages(children, (stamp[0], stamp[1], stamp[4]), started)
                 self._validated_complete = listed and self._validated_complete and reading_names_complete()
                 imports = self._imports
                 messages.sort(key=lambda m: (m.at, m.id))
@@ -930,6 +939,11 @@ class Store:
                             replies.setdefault(message.re, []).append(message)
                 self._cache = (stamp, messages, replies)
                 finished = time.time_ns()
+                if copies and listed and reading is not None and reading_names_complete():
+                    after = post_dir.metadata(self.dir)
+                    if (after and (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == stamp[:4]
+                            and projection_stamp(self.dir.parent.parent, canonical=True) == stamp[4]):
+                        reading.values['extra_copies', self.dir.absolute()] = copies
                 # Certify only a listing begun after the entire timestamp bucket.
                 # An unsafe listing must be refreshed even when its stamp has aged.
                 projection_times = (max(item[-2:]) for item in stamp[4] if item is not None)
@@ -2247,8 +2261,15 @@ class Attempts:
                     raise ShipError('delivery address or message changed during selection')
                 if reply := store.receipt_reply(message, seat):
                     replies[message.id] = reply.id
-            if (post_dir.under_post(store.dir) and not store.inventory_complete()) or not reading_names_complete():
+            if not reading_names_complete():
                 raise ShipError('incomplete post inventory at delivery admission')
+            if post_dir.under_post(store.dir) and not store.inventory_complete():
+                # This fresh pass alone can prove an open order despite an unrelated extra copy.
+                # Never let an incomplete inventory establish a receipt, or a copy stand for a reply.
+                copies = _READING.get().values.get(('extra_copies', store.dir.absolute()))
+                if replies or not copies or any(
+                        copy.id == m.id or copy.re == m.id for copy in copies for m in messages):
+                    raise ShipError('incomplete post inventory at delivery admission')
         if not replies:
             return False
         with self._locked(wait):
