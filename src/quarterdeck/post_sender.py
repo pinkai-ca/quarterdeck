@@ -30,7 +30,7 @@ A process in no seat's session is still not taken for the operator by default (`
 signs as the operator only where it has a controlling terminal: /dev/tty opens, as it does in a person's terminal
 window, an editor's terminal and ``ssh -t``, and in a script, a pipe into qd or a redirection run from one, since
 stdin is not what is read. A timer, a service, ``ssh`` without ``-t``, ``setsid`` and an AI program's tool shell have
-none (measured: Claude Code's Bash, inside a tmux pane), and are refused with one fixed line (NO_TERMINAL) that tells
+none (measured: an AI program's own tool shell, inside a tmux pane), and are refused with one fixed line (NO_TERMINAL) that tells
 a tool to name itself. Nor may ``--from`` claim, in any case, bare or as ``<name>@<ship>``, a declared seat, a group
 or a retired seat (retired-seats.toml) of the ship posted to or a peer: a seat posts only from its own session, and a
 test stands in for one by its QD_SEAT. ``--from <operator>``, in any case, signs as the operator, as the default
