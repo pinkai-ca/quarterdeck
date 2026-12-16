@@ -128,7 +128,7 @@ def claude_standing(args, top: Path, selected: dict) -> dict | None:
     else:
         requested = []
     return standing.claude_coverage(top, requested, included=bool(getattr(args, 'claude_standing', False)),
-                                    whole=selected['name'] == 'whole')
+                                    whole=selected['name'] in ('whole', 'map-baseline', 'map-measure'))
 
 
 class Runner:

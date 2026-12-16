@@ -72,6 +72,19 @@ def test_map_lanes_are_separate_from_all_normal_selections(tmp_path, action):
     assert maps.PROBE not in run.pytest_argv('python', tmp_path, 4, ['tests'])
 
 
+@pytest.mark.parametrize('action', ['baseline', 'measure'])
+def test_whole_map_receipt_covers_present_standing_files(tmp_path, monkeypatch, action):
+    present, absent = 'tests/test_present.py', 'tests/test_absent.py'
+    monkeypatch.setattr(standing, 'CLAUDE_ONLY', (present, absent))
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / present).touch()
+    args = cli.parser().parse_args(['map', action, '--whole', '-n', '4'])
+    selected = run.selection(args, tmp_path)
+    coverage = run.claude_standing(args, tmp_path, selected)
+    assert coverage == dict(included=False, covered=[present], absent=[absent], selected=[], partial=[], omitted=[])
+    assert selected['targets'] == ['tests']
+
+
 def test_eligible_pair_and_separate_raw_shared_unknown_additions():
     baseline, measured, first, second = pair()
     maps.verify_pair(baseline, measured, first, second)
@@ -197,18 +210,52 @@ def test_retention_reads_only_generated_worker_and_phase_evidence(tmp_path):
         os.close(before)
 
 
-def test_comparison_includes_finalization_and_rejects_overlap(monkeypatch):
+@pytest.mark.parametrize('index', [0, 1])
+def test_experimental_marker_excludes_either_arm_even_if_labelled_isolated(index):
+    comparison = pair()
+    comparison[index]['experimental'] = {'ci_ordered': True}
+    with pytest.raises(Refused, match='experimental'):
+        maps.verify_pair(*comparison)
+
+
+def timed_pair(monkeypatch):
     baseline, measured, _, data = pair()
     data['head'] = 'a'
     monkeypatch.setattr(maps, 'pair', lambda *args: (baseline, measured, data))
     times = {'baseline': {'started_ns': 1, 'ended_ns': 3, 'elapsed_ns': 2_000_000_000},
              'measure': {'started_ns': 4, 'ended_ns': 9, 'elapsed_ns': 5_000_000_000}}
     monkeypatch.setattr(review, 'clock', lambda project, result: times[result['run']])
-    args = SimpleNamespace(baseline='baseline', measured='measure')
+    return SimpleNamespace(baseline='baseline', measured='measure'), times
+
+
+def test_comparison_includes_finalization_and_rejects_overlap(monkeypatch):
+    args, times = timed_pair(monkeypatch)
     result, _ = review.comparison(None, args)
     assert result['wall_difference_seconds'] == 3
     assert result['measured']['pre_cleanup_seconds'] == 1
     assert result['measured']['wall_seconds'] == 5
     times['measure']['started_ns'] = 2
     with pytest.raises(Refused, match='overlap'):
+        review.comparison(None, args)
+
+
+def test_signing_timings_exclude_experimental_ci(monkeypatch):
+    args, _ = timed_pair(monkeypatch)
+    signing = receipt('baseline')
+    signing['run'] = '20260101-000000-aaaa'
+    signing['selection']['name'] = 'whole'
+    monkeypatch.setattr(review, 'read_receipt', lambda project, name: signing)
+    args.signing = [(signing['run'], '2')]
+    result, _ = review.comparison(None, args)
+    assert result['signing'] == [maps.timing(signing) | {'external_wall_seconds': 2}]
+    signing['mode'] = 'ci-layout'
+    with pytest.raises(Refused, match='layout'):
+        review.comparison(None, args)
+    signing['mode'] = 'isolated'
+    signing['experimental'] = {'ci_ordered': True}
+    with pytest.raises(Refused, match='experimental'):
+        review.comparison(None, args)
+    del signing['experimental']
+    signing['runner']['argv'] = ['tests/testrun.py', 'run', '--ci-layout', '--ci-ordered', '--whole']
+    with pytest.raises(Refused, match='experimental'):
         review.comparison(None, args)

@@ -156,6 +156,10 @@ def passing(result):
     require(found['complete'] is True and found['collection'] == 'complete' and found['expected'] > 0
             and found['terminal'] == found['expected'] and not found['deselected'] and not found['missing']
             and not found['collection_errors'] and not found['workers_lost'], 'incomplete or filtered run')
+    # Both map arms and any signing samples must be ordinary isolated runs.
+    # An experimental receipt cannot qualify by claiming an isolated layout.
+    require('experimental' not in result and '--ci-ordered' not in result['runner'].get('argv', ()),
+            'experimental CI timing cannot be used for comparison')
     require(result['mode'] == 'isolated' and result['runner']['matches_head'] is True, 'unmatched tool or layout')
 
 
