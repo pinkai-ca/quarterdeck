@@ -53,6 +53,24 @@ def test_the_measured_sequence_settles_the_failed_task_once(tmp_path, code):
     assert not reader.task_queue.holds
 
 
+@pytest.mark.parametrize('code', ['0', '-0'])
+def test_a_failed_notice_with_zero_exit_leaves_the_task_unknown(tmp_path, code):
+    start, sequence = ordinary()
+    start.append(native_end(5, 'synthetic-previous-end', start[-1]['uuid']))
+    rows = standalone_task_callback(failed_payload(sequence, code))
+    record = fixture(tmp_path, start)
+    for entry in rows:
+        write(record, [entry], 'a')
+        claude.state(record)
+        claude.inputs(record)
+    state, _ = assert_notice_readings_agree(tmp_path, record, start + rows)
+    background = claude._Reader(record).background
+    task = background.tasks[SHELL_CALL]
+    assert task.phase == 'unknown' and task.terminal is None
+    assert not background.native_ended(task)
+    assert state.pending_tools is None
+
+
 @pytest.mark.parametrize('fault', ['missing-ack', 'wrong-task', 'wrong-call', 'wrong-summary', 'wrong-output',
                                    'duplicate-notice', 'named-by-command', 'wrong-dequeue', 'carrier-mismatch',
                                    'wrong-parent', 'wrong-end-parent', 'undated-end', 'resume', 'competing-dequeue'])

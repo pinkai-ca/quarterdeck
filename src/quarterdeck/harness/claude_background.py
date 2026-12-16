@@ -178,7 +178,7 @@ AGENT_BODY = re.compile(r'\s*<note>([^<>]*)</note>\s*<result>.*?</result>\s*'
                         r'<usage><subagent_tokens>\d+</subagent_tokens><tool_uses>\d+</tool_uses>'
                         r'<duration_ms>\d+</duration_ms></usage>\s*', re.S)
 NOTICE_ENVELOPE = re.compile(r'\s*<task-notification>(.*?)<summary>.*?</summary>(.*)</task-notification>\s*', re.S)
-FAILED_BASH = re.compile(r'Background command "(.+)" failed with exit code (-?(?:0|[1-9][0-9]*))')
+FAILED_BASH = re.compile(r'Background command "(.+)" failed with exit code (-?[1-9][0-9]*)')
 # Measured on 2.1.331 (five witnesses): a Bash call with no description is named in its completion notice's summary
 # by its command, with & < > written as XML entities and quotes and line breaks kept as they are. No longer than the
 # longest witness, since a shortened form is not measured.
