@@ -1,6 +1,8 @@
 """Superseded inbox-watch markers leave the attempts folder only when no reader can consult them."""
 
+from collections import Counter
 from contextlib import contextmanager
+import functools
 import json
 import os
 from types import SimpleNamespace
@@ -12,6 +14,13 @@ from quarterdeck.service import Service
 
 
 SEAT = 'quill'
+
+
+@pytest.fixture(autouse=True)
+def still_clock(monkeypatch):
+    """A pass on the default budget reads a clock that never moves, so its result never depends on how long the
+    machine takes: a test that means a pass to run out of time hands it a budget of none, or a clock of its own."""
+    monkeypatch.setattr(sweep, 'run', functools.partial(sweep.run, clock=lambda: 0.0))
 
 
 def generation(index):
@@ -546,12 +555,21 @@ def test_a_held_lock_is_tried_once_without_waiting(ship, monkeypatch, lock):
     assert sweep.run(ship.service)['moved'] == 3  # held for one cycle, moved on the next
 
 
-def test_no_folder_is_listed_beneath_the_attempts_lock(ship, monkeypatch):
+def spent_after(moved, count):
+    """A clock that stands still until this pass has moved ``count`` markers, then reads far past any budget."""
+    start = sum(moved.values())
+    return lambda: 0.0 if sum(moved.values()) - start < count else float(10**9)
+
+
+@pytest.mark.parametrize('clock', ['spent-after-three-moves', 'monotonic'])
+def test_no_folder_is_listed_beneath_the_attempts_lock(ship, monkeypatch, clock):
     store(ship, 30, bound=(4,))
     for index in range(1, 400):  # the attempts folder's other files: delivery attempts
         (attempts(ship.runtime) / f'msg-{index}-a.json').write_text('{}\n')
-    locked, listed = [], []
+    expected = {f'.watch-{generation(i)}-{"offered" if i % 2 == 0 else "unoffered"}' for i in range(1, 31) if i != 4}
+    locked, listed, moved = [], [], Counter()
     real_lock, real_list, real_listdir = post.Attempts._locked, post_dir.list_children, os.listdir
+    real_move = sweep._move
 
     @contextmanager
     def watched(self, wait=None):
@@ -572,11 +590,32 @@ def test_no_folder_is_listed_beneath_the_attempts_lock(ship, monkeypatch):
             listed.append(path if isinstance(path, str) else 'descriptor')
         return real_listdir(path)
 
+    def move(runtime, marker):
+        done = real_move(runtime, marker)
+        if done:
+            moved[marker[0]] += 1
+        return done
+
     monkeypatch.setattr(post.Attempts, '_locked', watched)
     monkeypatch.setattr(post_dir, 'list_children', list_children)
     monkeypatch.setattr(sweep.os, 'listdir', listdir)
-    result = sweep.run(ship.service)
-    assert result['moved'] == 29 and result['held'] == {'cited': 1, 'current': 1}
+    monkeypatch.setattr(sweep, '_move', move)
+    # Passes on the production budget until a cycle ends; a pass that runs out of time resumes at its cursor.
+    results = []
+    for _ in range(100):
+        reading = spent_after(moved, 3) if clock == 'spent-after-three-moves' else sweep.time.monotonic
+        results.append(sweep.run(ship.service, clock=reading))
+        if not results[-1]['paused']:
+            break
+    else:
+        raise AssertionError('no cycle end')
+    if clock == 'spent-after-three-moves':  # every pass but the last runs out of time after its third move
+        assert [r['moved'] for r in results] == [3] * 9 + [2]
+        assert [r['paused'] for r in results] == [True] * 9 + [False]
+        assert [r['held'] for r in results] == [{'cited': 1, 'current': 1}] + [{'current': 1}] * 9
+    assert sum(r['moved'] for r in results) == 29
+    assert moved == Counter(expected)  # every finished marker moved once, none twice
+    assert set(archived(ship.runtime)) == expected and ship.service.watch_marker_cursor == ''
     # Beneath the lock: the trusted folders' seat and record folders, and the offers, one file a seat; never the
     # attempts folder, the archive or the evidence folder.
     assert not any(path.endswith(('attempts', 'watch-markers', 'watch-evidence')) for path in listed)
