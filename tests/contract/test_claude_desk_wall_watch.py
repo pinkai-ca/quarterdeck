@@ -346,6 +346,8 @@ def absorbed_watch(watch, *, near=None):
     words = watch_done('w')
     thinking = model(12.5, 'thinking-w', 'carrier-x', dict(type='thinking', thinking=''))
     call = foreground(12.6, 'fg-w', 'thinking-w', 'toolu_fg_w', *(('Write',) if near == 'other-foreground' else ()))
+    if near == 'no-direct-caller':
+        del call['message']['content'][0]['caller']
     run = metadata_run()
     if near == 'partial-prefix':
         del run[1]
@@ -382,7 +384,7 @@ def test_form3_the_watch_absorbed_through_its_run_and_pointer_settles(tmp_path, 
 
 @pytest.mark.parametrize('near', ['partial-prefix', 'wrong-order', 'timed-run-row', 'versioned-run-row',
                                   'foreign-run-row', 'intervening-row', 'inexact-pointer', 'foreign-pointer',
-                                  'other-foreground', 'second-pointer', 'missing-remove'])
+                                  'other-foreground', 'no-direct-caller', 'second-pointer', 'missing-remove'])
 def test_form3_a_near_form_holds_the_watch(tmp_path, journal, near):
     journal(-1)
     path = layout(tmp_path)

@@ -3726,7 +3726,7 @@ class TaskNoticeAbsorption:
     def watch_pointer(self, row, background, in_callback):
         """Measured once, at a person's wall on 2.1.331 (Dec 15, the recogniser bound to the record's place): the
         seat's own watch completion, absorbed mid-turn in form A outside any failed callback; the turn's one direct
-        Bash foreground call; right after it, the session's metadata run in its order (METADATA_RUN), every row
+        Bash foreground call (its one block's caller exactly {'type': 'direct'}); right after it, the session's metadata run in its order (METADATA_RUN), every row
         untimed, versionless and of this session; right after its latch, the exact bridge pointer of this session;
         right after that, the notice's own remove (advance). Follows the run row by row, and returns True only for
         that pointer. Any other row on the way, a part of the run missing or out of order, another foreground, a
@@ -3738,7 +3738,8 @@ class TaskNoticeAbsorption:
             return False
         if kind == 'assistant':
             self.run = (0 if BashAbsorption.root(row, background.session, background.binding)
-                        and foreground_bash(row, None) is not None else None)
+                        and foreground_bash(row, None) is not None
+                        and row['message']['content'][0].get('caller') == {'type': 'direct'} else None)
             return False
         run = self.run
         self.run = None
