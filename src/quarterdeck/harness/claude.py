@@ -2661,6 +2661,7 @@ class _Reader(JsonLinesReader):
         self.notice_input = None  # accounting candidate only: a notice cannot open a turn
         self.chain_tip = None  # (uuid, time) of the last complete main-chain row of this session, where proved
         self.chain_parent = None  # the chain tip before the row being taken
+        self.after_refusal = None  # the row being taken follows a proved refusal through uuid-less queue rows alone
         self.notice_unanswered, self.notice_at = False, None  # a notice no assistant row has followed, and its time
         self.watch_input_id = None  # input identity is distinct from a person's prompt or a receipt
         self.refresh_watch_receipt = None  # exact callback root, its native task, and the completion enqueue
@@ -2911,8 +2912,17 @@ class _Reader(JsonLinesReader):
         row, after_dequeue = entry, self.after_dequeue  # a textless dequeue counted before this row, if any
         if entry.get('type') == 'queue-operation' and not entry.get('isSidechain'):
             self.count_row(entry)  # before any reader, the ordinary queue or a private one, takes it
+        self.after_refusal = None
         if self.open is not None:
-            self.open.pop('limit_refused', None)  # any later row, of any kind, even unfinished: no longer the last
+            # Any later row, of any kind, even unfinished: the refusal is no longer the last.
+            refused = self.open.pop('limit_refused', None)
+            # The refusal that ended this turn's work, seen through complete uuid-less queue rows alone
+            # (start_notice_turn).
+            kept = self.open.pop('refused_end', None)
+            self.after_refusal = refused or kept
+            if (self.after_refusal is not None and entry is not self.unterminated and 'uuid' not in entry
+                    and entry.get('type') == 'queue-operation' and not entry.get('isSidechain')):
+                self.open['refused_end'] = self.after_refusal
         self.chain_parent = self.chain_tip  # the row a refusal here must continue (_limit_refused_mid_turn)
         self.chain_tip = self._chain_step(entry)
         watch_turn = self.open.get('watch_turn') if self.open is not None else None
@@ -2999,7 +3009,8 @@ class _Reader(JsonLinesReader):
                     if kind == 'user':
                         if evidence.watch and (task := self.background.tasks.get(notice.call)) is not None:
                             self.refresh_watch_receipt = entry.get('uuid'), task, enqueued_at
-                        self.start_notice_turn(at, watch=entry if evidence.watch else None, refresh_input=entry)
+                        self.start_notice_turn(at, watch=entry if evidence.watch else None, refresh_input=entry,
+                                               delivered=evidence.watch)
                     else:
                         carrier = entry.get('version')  # the carrier's own: the admitted release where child binds
                         self.background.delivered_to_child(
@@ -3080,7 +3091,7 @@ class _Reader(JsonLinesReader):
         elif kind not in ('system', *INPUT_IGNORED):
             self.tools_known = False
 
-    def start_notice_turn(self, at, *, watch=None, task_callback=False, refresh_input=None):
+    def start_notice_turn(self, at, *, watch=None, task_callback=False, refresh_input=None, delivered=False):
         if self.open is None:
             self.start_turn(dict(started=at, input='', usage={}, tools=[],
                                  reply='', model=None, subagents=self.subagent_turns))
@@ -3098,8 +3109,14 @@ class _Reader(JsonLinesReader):
                 self.open['watch_notice'] = watch['uuid']
             elif self.watch_input_id is not None:
                 self.last_input_at = self.watch_input_id = None
-        else:
-            self.tools_known = False  # this native notice belongs to a separate root turn
+        elif not delivered or self.after_refusal is None or self.live_tools:
+            # This native notice belongs to a separate root turn. Measured once, at a person's wall on 2.1.331, for the
+            # DELIVERED notice row of the seat's own watch completion at this Bash delivery site (DELIVERED): the
+            # provider's limit refusal (the mark, _limit_refused_mid_turn) ended the open turn's work, no tool was live
+            # and only complete uuid-less queue rows came between, so that turn has no work the notice could hide.
+            # Every other notice, an ordinary Bash completion's included, reads as before. Nothing here restores a
+            # tool state already unknown or clears another hold.
+            self.tools_known = False
 
     def refresh_root(self, row, at, *, meta=False) -> bool:
         version = self.binding.measured('root-turn', row.get('version'))

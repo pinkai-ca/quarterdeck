@@ -489,13 +489,19 @@ class FailedBashCallback:
     answered: bool = False
     calls: dict[str, str] = field(default_factory=dict)
     rows: set[str] = field(default_factory=set)
+    previous: str | None = None  # the kind of the row read just before this one
 
-    def advance(self, row, at, session, *, metadata):
+    def advance(self, row, at, session, *, metadata, nested=False):
         kind = row.get('type')
+        previous, self.previous = self.previous, kind
         if kind not in ('user', 'assistant', 'system'):
             if kind in ('queue-operation', 'file-history-delta'):
                 return 'open' if row.get('sessionId', session) == session and not row.get('isSidechain') else None
-            if kind in WATCH_METADATA and TaskNoticeAbsorption.bookkeeping(row, session) or metadata:
+            if (kind in WATCH_METADATA and TaskNoticeAbsorption.bookkeeping(row, session) or metadata
+                    or run_bridge(row, previous, session)):
+                return 'open'
+            if kind == 'attachment' and self.pending.notice.kind == 'failed-bash' and self.attachment(row, at, session,
+                                                                                                    nested):
                 return 'open'
             return None
         uuid, parent = row.get('uuid'), row.get('parentUuid')
@@ -533,6 +539,28 @@ class FailedBashCallback:
         self.rows.add(self.parent)
         self.parent, self.latest = uuid, at
         return 'open'
+
+    def attachment(self, row, at, session, nested):
+        """An attachment of a failed callback's own turn, as measured at a person's wall on 2.1.331 (Dec 15, the
+        recogniser bound to the record's place): its deferred_tools_record, a silent_turn_reminder of exactly a type
+        and a text, or the queued_command attachment on which the seat's own watch completion absorbed into this turn
+        settles (NESTED: that absorption's own final step, TaskNoticeAbsorption.settles). Each continues the
+        callback's chain as a dated root row of this session; its time, an attachment's own, may be earlier than the
+        chain's and is not taken as its latest. Any other attachment ends the callback's proof, as before."""
+        value, uuid = row.get('attachment'), row.get('uuid')
+        if (not isinstance(value, dict) or not BashAbsorption.root(row, session) or dated_row(at, row) is None
+                or row.get('parentUuid') != self.parent or not native_task_id(uuid) or uuid in self.rows
+                or uuid == self.parent):
+            return False
+        kind = value.get('type')
+        if not (nested and kind == 'queued_command'
+                or kind == 'deferred_tools_record' and TaskNoticeAbsorption.bookkeeping(row, session)
+                or kind == 'silent_turn_reminder' and value.keys() == {'type', 'text'}
+                and isinstance(value['text'], str)):
+            return False
+        self.rows.add(self.parent)
+        self.parent = uuid
+        return True
 
 
 @dataclass(frozen=True)
@@ -1158,7 +1186,10 @@ class TaskNoticeQueue:
             self.callback = None
             self.hold(UNPROVED_MONITOR_LAUNCH)  # the callback's own evidence now spans a resume
             return False
-        step = callback.advance(row, at, self.session, metadata=metadata)
+        absorbed = self.pending.completion if self.pending is not None else None
+        nested = (not monitor and row.get('type') == 'attachment' and isinstance(absorbed, TaskNoticeAbsorption)
+                  and absorbed.watch_owned() and absorbed.settles(row, at, self.pending, self.background))
+        step = callback.advance(row, at, self.session, metadata=metadata, nested=nested)
         if step == 'open':
             return False
         self.callback = None
@@ -1441,7 +1472,8 @@ class TaskNoticeQueue:
             self._unknown('absorbed-carrier-unproved')
             pending = None
         if pending is not None and pending.completion is not None:
-            disposition = pending.completion.advance(entry, at, pending, self.background, complete=complete)
+            disposition = pending.completion.advance(entry, at, pending, self.background, complete=complete,
+                                                     in_callback=self.callback is not None)
             if disposition == 'settled':
                 self.rests_on('removed-carrier-unproved', pending.completion.task, pending)
                 self.background.end(pending.completion.task, 'completed', pending.at)
@@ -1719,7 +1751,8 @@ class TaskNoticeQueue:
         completion = TaskNoticeAbsorption.start(pending, self.background, self.last_call, self.turn,
                                                 prior_call=pending.notice.call in self.earlier_calls,
                                                 remove_first=expected == 'private')
-        if completion is None or completion.advance(entry, at, pending, self.background, complete=True) != expected:
+        if completion is None or completion.advance(entry, at, pending, self.background, complete=True,
+                                                    in_callback=self.callback is not None) != expected:
             return False
         pending.completion = completion
         return True
@@ -2708,6 +2741,18 @@ def bridge_pointer(row):
                     for key in ('bridgeSessionId', 'ownerAccountUuid', 'ownerOrganizationUuid')))
 
 
+# The session's metadata run as measured within turns on 2.1.331, in its order; its last row is the bridge pointer.
+METADATA_RUN = ('last-prompt', 'custom-title', 'agent-name', 'mode', 'permission-mode', 'session-owner', 'atis-latch')
+
+
+def run_bridge(row, previous, session):
+    """The bridge pointer as the last row of the session's metadata run (METADATA_RUN, then this), measured within
+    turns at a person's wall on 2.1.331: its exact pointer form, of this session, right after the run's atis-latch
+    (PREVIOUS, the kind of the row before it). Read only where the run's other rows already pass as bookkeeping."""
+    return (previous == METADATA_RUN[-1] and session is not None and row.get('type') == 'bridge-session'
+            and row.get('sessionId') == session and bridge_pointer(row))
+
+
 def bridge_status(row, parent, versions=(LINKED_VERSION,)):
     return row.get('version') in versions and bridge_status_shape(row, parent)
 
@@ -3570,6 +3615,9 @@ class TaskNoticeAbsorption:
     assistant: tuple[str, str] | None = None  # row and request reference of the last model block
     companion: tuple[str, tuple[str, str]] | None = None  # an input removed just before the notice: text and ids
     companion_attached: bool = False
+    remove_first: bool = False  # form R: opened on its remove; form A: on a row of the turn
+    run: int | None = None  # the watch's metadata run so far, right after its Bash foreground (watch_pointer)
+    pointer: bool = False  # the watch's pointer was passed: its own remove must be the very next row
 
     @classmethod
     def start(cls, pending, background, last_call, turn, *, prior_call, remove_first):
@@ -3583,18 +3631,26 @@ class TaskNoticeAbsorption:
                                   or task.called_at < turn.started):
             return None
         if cls.owns(task, pending, background, shell):
-            return cls(task, dict([last_call]) if last_call else {}, shell=shell)
+            return cls(task, dict([last_call]) if last_call else {}, shell=shell, remove_first=remove_first)
 
     @staticmethod
     def owns(task, pending, background, shell=None):
         source = shell or (task.watch if task is not None else None)
         return background.owns_completion(task, pending, source)
 
-    def advance(self, row, at, pending, background, *, complete):
+    def advance(self, row, at, pending, background, *, complete, in_callback=False):
         """'ordinary' for the turn's own rows, 'private' for the remove, 'settled' for the attachment, else None."""
         if not complete or not self.owns(self.task, pending, background, self.shell):
             return None
         kind = row.get('type')
+        if self.pointer:  # the watch's pointer was passed: only its own remove may follow it
+            self.pointer = False
+            if kind != 'queue-operation' or self.removal is not None or absorbed_removal(
+                    row, at, pending, background.session) is None:
+                return None
+        if self.watch_pointer(row, background, in_callback):
+            self.pointer = True
+            return 'ordinary'
         if kind == 'queue-operation':
             removal = absorbed_removal(row, at, pending, background.session)
             if self.removal is None and removal is not None:
@@ -3640,8 +3696,53 @@ class TaskNoticeAbsorption:
                     self.companion_attached, self.result = True, row['uuid']
                     return 'ordinary'
                 return None
+            # The final step, which settles() shares.
             return 'settled' if self.attachment(row, at, pending, background.session, background.binding) else None
         return None  # any other row is not a measured form: the turn ended, a prompt came, or it is unread
+
+    def watch_owned(self):
+        """The seat's own watch's completion, owned by its watch and no shell acknowledgement, still pending and
+        valid; never the late-bound form, which keeps its own rows."""
+        task = self.task
+        return (self.shell is None and not self.late and task is not None and task.watch is not None
+                and task.phase == 'pending' and not task.invalid)
+
+    def watch_pointer(self, row, background, in_callback):
+        """Measured once, at a person's wall on 2.1.331 (Dec 15, the recogniser bound to the record's place): the
+        seat's own watch completion, absorbed mid-turn in form A outside any failed callback; the turn's one direct
+        Bash foreground call; right after it, the session's metadata run in its order (METADATA_RUN), every row
+        untimed, versionless and of this session; right after its latch, the exact bridge pointer of this session;
+        right after that, the notice's own remove (advance). Follows the run row by row, and returns True only for
+        that pointer. Any other row on the way, a part of the run missing or out of order, another foreground, a
+        second pointer or no remove after it holds, as before. Nothing of the absorption's own steps moves here."""
+        kind = row.get('type')
+        if (not self.watch_owned() or self.remove_first or in_callback or self.removal is not None
+                or row.get('isSidechain')):
+            self.run = None
+            return False
+        if kind == 'assistant':
+            self.run = (0 if BashAbsorption.root(row, background.session, background.binding)
+                        and foreground_bash(row, None) is not None else None)
+            return False
+        run = self.run
+        self.run = None
+        if (run is not None and run < len(METADATA_RUN) and kind == METADATA_RUN[run] and 'timestamp' not in row
+                and 'version' not in row and row.get('sessionId') == background.session):
+            self.run = run + 1
+            return False
+        return run == len(METADATA_RUN) and run_bridge(row, METADATA_RUN[-1], background.session)
+
+    def settles(self, row, at, pending, background):
+        """Whether advance would return 'settled' on ROW now, changing nothing: its gates for a queued_command
+        attachment (owned, not bookkeeping, a main-chain row, any companion input already attached, no pointer still
+        awaiting its remove), then that final step itself, attachment."""
+        value = row.get('attachment')
+        return (row.get('type') == 'attachment' and isinstance(value, dict) and value.get('type') == 'queued_command'
+                and not self.pointer and self.owns(self.task, pending, background, self.shell)
+                and not self.bookkeeping(row, background.session, background.binding)
+                and not (self.late and self.removal is None and late_bookkeeping(row, background.session))
+                and row.get('isSidechain') is False and (self.companion is None or self.companion_attached)
+                and self.attachment(row, at, pending, background.session, background.binding))
 
     @staticmethod
     def bookkeeping(row, session, binding=UNBOUND):
