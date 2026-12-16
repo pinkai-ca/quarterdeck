@@ -1570,9 +1570,11 @@ def _background_178_steps(screen):
         return None, 'activity'
     if any(lines[40:44]) or lines[45]:
         return None, 'rest-gap'
-    if not STATUS_LINE.match(lines[46]):
+    # The status ends against the footer. Only leading blanks in its three rows are padding.
+    start = next((i for i in range(46, 49) if lines[i]), 49)
+    status = lines[start:49]
+    if not status or not STATUS_LINE.match(status[0]):
         return None, 'status'
-    status = lines[46:49]
     if (any(_row_class(row, screen.frame_width) != 'indented-2' for row in status)
             or not _status_wrapped(status, screen.frame_width)):
         return None, 'continuation'

@@ -57,9 +57,15 @@ def test_independent_opaque_calls_hold_after_matched_returns(tmp_path):
     assert idle.check(state).dimension == 'tools-unknown'
 
 
-def rows():
-    return ['• Generated reply', *([''] * 43), '› Ask Codex to do anything', '', *LONG,
-            '  ← for agents · ? for shortcuts']
+# Rebuild both measured wraps with generated status fields. The shorter form fits on one row.
+UNWRAPPED = ('  GPT-6.2-Sol high · ~/workspace',)
+THREE_ROWS = (LONG[0].replace('~/', '~/abc/'), LONG[1].replace('Generated', 'GeneratedTest'), LONG[2])
+TWO_ROWS = (THREE_ROWS[0], '  descriptions')
+
+
+def rows(status=LONG):
+    return ['• Generated reply', *([''] * 43), '› Ask Codex to do anything', *([''] * (4 - len(status))),
+            *status, '  ← for agents · ? for shortcuts']
 
 
 def seat_with(lines, width=80, version=VERSION):
@@ -75,11 +81,12 @@ def second(seat, **options):
     return result, events
 
 
-@pytest.mark.parametrize('status', [LONG, (LONG[0].replace('~/', '~/abc/'),
-                                           LONG[1].replace('Generated', 'GeneratedTest'), LONG[2])])
-def test_door_reads_live_and_exited_frames_of_one_terminal(status):
-    lines = rows()
-    lines[46:49] = status
+@pytest.mark.parametrize(('status', 'widths'), [
+    (UNWRAPPED, (32,)), (TWO_ROWS, (76, 14)), (THREE_ROWS, (76, 79, 10)), (LONG, (72, 75, 10)),
+])
+def test_door_reads_live_and_exited_frames_of_one_terminal(status, widths):
+    assert tuple(map(codex._cells, status)) == widths
+    lines = rows(status)
     lines[41] = ONE
     seat = seat_with(lines)
     (state, hold, _), events = second(seat)
@@ -101,9 +108,62 @@ def test_door_reads_live_and_exited_frames_of_one_terminal(status):
     assert seat.harness.background(seat.harness.screen(plain.text), VERSION) is None
 
 
+def test_matching_rules_with_three_status_rows_hold_at_width():
+    status = (THREE_ROWS[0], LONG[1].replace('Generated', 'GeneratedX'), '  descriptions')
+    lines = rows(status)
+    lines[43] = lines[45] = '─' * 80
+    seat = seat_with(lines)
+    (state, hold, _), events = second(seat)
+    frame = events['screen']['screen']
+    assert isinstance(frame, codex.FramedScreen) and idle.at_rest(frame)
+    assert seat.harness.footer_shape(frame) == dict(
+        width=80, status=76, count=2,
+        rows=[dict(cls='indented-2', cells=76), dict(cls='indented-2', cells=14)])
+    assert codex._status_wrapped(lines[46:49], frame.frame_width)
+    assert seat.harness.background_failure(frame, VERSION) == 'width'
+    assert events['background']['names'] is None and events['skip']['reason'] == 'unmeasured-form'
+    assert state.pending_tools is None and hold.dimension == 'tools-unknown'
+
+
+def assert_held(lines):
+    (state, hold, _), events = second(seat_with(lines))
+    assert 'screen' in events and state.pending_tools is None
+    assert hold.dimension == 'tools-unknown' and events.get('background', {}).get('names') is None
+
+
+@pytest.mark.parametrize('status', [UNWRAPPED, TWO_ROWS, THREE_ROWS])
+@pytest.mark.parametrize('index,value', [
+    (39, '  2 background terminals running'), (1, '• Working (3s • esc to interrupt)'),
+    (40, '  text'), (45, '  extra'), (49, '  ? for shortcuts'),
+])
+def test_each_height_preserves_all_other_holds(status, index, value):
+    lines = rows(status)
+    lines[index] = value
+    assert_held(lines)
+
+
+@pytest.mark.parametrize('status', [TWO_ROWS, THREE_ROWS])
+@pytest.mark.parametrize('replacement', ['  x', '   descriptions', ' descriptions', '', '  • Working (5s)'])
+def test_continuations_must_be_the_status_wrap(status, replacement):
+    lines = rows(status)
+    start = 49 - len(status)
+    lines[start + 1] = replacement
+    assert_held(lines)
+
+
+@pytest.mark.parametrize('status', [
+    (), ('  GPT-6.2-Sol high · nowhere',), ('  GPT-6.2-Sol high fast · ~/workspace',),
+    ('  unrelated', *TWO_ROWS), (*TWO_ROWS, ''), (THREE_ROWS[0], '', THREE_ROWS[2]),
+    (*THREE_ROWS, '  fourth row'),
+])
+def test_only_one_complete_standard_status_against_the_footer(status):
+    assert_held(rows(status))
+
+
+@pytest.mark.parametrize('status', [UNWRAPPED, TWO_ROWS, THREE_ROWS])
 @pytest.mark.parametrize('width', [None, 79, 81])
-def test_door_requires_actual_pane_width(width):
-    seat = seat_with(rows(), width)
+def test_door_requires_actual_pane_width(status, width):
+    seat = seat_with(rows(status), width)
     (state, hold, _), events = second(seat)
     assert state.pending_tools is None and hold.dimension == 'tools-unknown'
     assert events['skip']['reason'] == 'unmeasured-form'
@@ -129,8 +189,9 @@ def test_nearby_unframed_forms_hold(index, value):
     assert hold.dimension == 'tools-unknown' and state.pending_tools is None
 
 
-def test_exact_row_count_and_last_footer():
-    lines = rows()
+@pytest.mark.parametrize('status', [UNWRAPPED, TWO_ROWS, THREE_ROWS])
+def test_exact_row_count_and_last_footer(status):
+    lines = rows(status)
     for other in (lines[1:], [''] + lines, lines + ['']):
         seat = seat_with(other)
         assert second(seat)[0][1].dimension == 'tools-unknown'
