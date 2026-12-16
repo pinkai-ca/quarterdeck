@@ -130,16 +130,18 @@ class Filing:
 
     def _migrate(self):
         """Once only, look beyond even a present marker for a filed but unmarked legacy post."""
+        first = date.fromisoformat(self.previous["day"]) if self.previous else None
         reports = {}
         for message in self.store.all():
             if (message.kind, message.sender, message.to, message.subject) != ("report", post.SHIP, self.desk, SUBJECT):
                 continue
             day = _day(message, self.desk)
+            if first is not None and day < first:
+                continue  # The covered day sets the boundary even for a post filed late.
             _require(day not in reports, "multiple reports for one day")
             reports[day] = message
         _require(self.store.inventory_complete(), "incomplete post inventory")
-        if self.previous:
-            first = date.fromisoformat(self.previous["day"])
+        if first is not None:
             _require(first in reports and reports[first].id == self.previous["report"], "missing predecessor report")
         elif reports:
             first = max(reports)

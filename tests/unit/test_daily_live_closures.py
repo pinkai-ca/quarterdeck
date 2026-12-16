@@ -108,6 +108,31 @@ def test_legacy_exact_filed_suffix_and_repair_before_checks(origin, marker, monk
     assert "expired:" not in run(origin, 3)
 
 
+def test_legacy_repeat_before_marker_day_cannot_block_later_filing(origin):
+    earlier = NOW - timedelta(days=1)
+    legacy(origin, earlier, mark=False)
+    shown = close(origin, "a", NOW)
+    legacy(origin, NOW, shown)
+    legacy(origin, earlier, mark=False)  # Filed later, but covers the earlier day.
+    late = close(origin, "b", NOW + timedelta(minutes=1))
+    following = run(origin, 1)
+    assert shown not in following and following.count(late) == 1
+    assert run(origin, 1) is None
+
+
+@pytest.mark.parametrize("offset", [0, 1], ids=["marker-day", "later-day"])
+def test_legacy_repeat_from_marker_day_stops_migration(origin, offset):
+    legacy(origin, NOW)
+    legacy(origin, NOW + timedelta(days=1), mark=False)
+    legacy(origin, NOW + timedelta(days=offset), mark=False)
+    marker = origin.runtime / daily_live.REPORTED
+    before = marker.read_bytes()
+    with pytest.raises(ShipError, match="multiple reports for one day"):
+        run(origin, 2)
+    assert marker.read_bytes() == before and not (origin.runtime / daily_report.FILING).exists()
+    assert len(post.Store(origin.runtime).all()) == 3
+
+
 @pytest.mark.parametrize("reason", ["ambiguous", "missing", "short", "duplicate", "wrong-day", "unmatched"])
 def test_legacy_evidence_must_be_unique_and_exact(origin, reason):
     line = close(origin, "a", NOW)
