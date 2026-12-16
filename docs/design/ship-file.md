@@ -130,16 +130,25 @@ archives. It ends at evidence collection. Both the generic fixed qualifier
 and the disposable launcher still refuse a discovered candidate combined
 with a named pool. A manual qualification cannot supply staged evidence.
 
-The worker binds the original first sight and authorized UTC look, exact
-npm package, wrapper and GitHub tag metadata hashes, verified publisher
-proofs, executable and bundle, prior pin and generation, installed instance,
-commit, tree, package hash and current contracts. It checks two declared
-keyless loopback pools with different listener ports and a single declared
-OpenCode model on each. It verifies the exact sources and local scope around
-each measurement and retained reading. The normal hour applies, including
+The worker binds the original first sight and authorized UTC look, stable
+publisher metadata, verified proofs, executable and bundle, prior pin and
+generation, installed instance, commit, tree, package hash and current
+contracts. It checks two declared keyless loopback pools with different
+listener ports and a single declared OpenCode model on each. It verifies
+the exact sources and local scope around each measurement and retained
+reading. The normal hour applies, including
 after a restart or a change of date. Verification is due by minute 10,
 both rehearsals with cleanup and reports by 30, both fixed results by 50,
 independent checking by 58 and the final exact comparison by 60.
+
+Each tag reread compares the tag name, release ID, HTML URL and every
+asset's name, size and digest, including repeated entries. Asset order,
+download counts and update times can change. The selected download URL,
+release status and attestation checks still apply. The npm wrapper hash
+and native package metadata must match, with one exception. The registry
+may add verified signatures within the four-signature limit. Every
+original signature must remain with its original multiplicity or more,
+including when a deferred look resumes. A count alone cannot establish this.
 
 Under `runtime/program-releases/opencode/staged-<bundle>`, the worker
 saves the binding, then each claim before work and its outcome after

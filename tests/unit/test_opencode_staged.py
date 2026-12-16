@@ -10,7 +10,8 @@ import pytest
 from quarterdeck import daily_live, release_qualification as qualification
 from quarterdeck.harness import opencode_cases, opencode_digest as source, opencode_rollout, opencode_staged as staged
 from quarterdeck.ship import Pool, ProgramPin, SeatSpec, Ship, ShipError
-from tests.unit.test_opencode_digest import ASSET, EXACT, KEY, LATEST, NPM, START, TAG, TARBALL, V, World, digest
+from tests.unit.test_opencode_digest import (ASSET, EXACT, KEY, LATEST, NPM, START, TAG, TARBALL, V, World,
+                                             digest, registry_signatures)
 
 
 class Local(World):
@@ -88,7 +89,9 @@ def test_first_batch_retains_every_route_and_never_enters_manual_admission(local
     pin = local.calls[0].trial.candidate
     saved = json.loads((local.directory / 'binding').read_bytes())
     assert saved['candidate']['executable'] == pin.executable and saved['candidate']['bundle'] == pin.bundle
-    assert saved['publisher']['native']['signatures'] == 1 and saved['publisher']['github']['attested'] is True
+    signature, = local.responses[NPM]['dist']['signatures']
+    assert saved['publisher']['native']['signatures'] == [digest(staged._encode(signature))]
+    assert saved['publisher']['github']['attested'] is True
     assert saved['declaration']['routes'] == [qualification.route_scope(p) for p in local.pool_data.values()]
     urls = [url for url, _ in local.urls]
     assert urls.count(LATEST) == urls.count(ASSET) == urls.count(TARBALL) == 1
@@ -236,6 +239,120 @@ def test_fresh_readback_cannot_use_partial_conflicting_or_stale_receipts(local, 
     elif change == 'retained':
         local.results[local.calls[0]] = local.results[local.calls[-1]]
     assert local.readback() == 'held' and local.collect() == 'spent' and len(local.calls) == 4
+
+
+@pytest.mark.parametrize('field', ['download_count', 'updated_at', 'order'])
+def test_tag_activity_preserves_staged_evidence_and_exact_transport_log(local, field):
+    tag = local.responses[TAG]
+    asset, = tag['assets']
+    tag['assets'].append(dict(name='other', size=7, digest='sha256:' + 'a' * 64))
+    tag['updated_at'] = '2030-01-01T00:00:00Z'
+    asset['download_count'] = 1
+    observed = []
+    success = local.success
+
+    def record(origin, status, size, sha):
+        if origin == 'api.github.com':
+            observed.append(sha)
+        success(origin, status, size, sha)
+
+    def change(receipt):
+        if field == 'download_count':
+            asset[field] += 1
+        elif field == 'updated_at':
+            tag[field] = asset[field] = '2030-01-01T00:01:00Z'
+        else:
+            tag['assets'].reverse()
+        return receipt
+
+    local.success, local.change = record, change
+    original = digest(json.dumps(tag).encode())
+    assert local.collect() == 'evidence'
+    change(None)
+    assert local.readback() == 'evidence'
+    assert observed[0] == original and observed[-1] == digest(json.dumps(tag).encode()) != original
+    assert len(local.calls) == 4 and not local.messages
+
+
+@pytest.mark.parametrize('target, field, value', [
+    ('tag', 'tag_name', 'v1.1.1'), ('tag', 'html_url', 'https://example.invalid/'), ('tag', 'id', 78),
+    ('selected', 'size', 1), ('selected', 'digest', 'sha256:' + 'b' * 64),
+    ('other', 'name', 'renamed'), ('other', 'size', 8), ('other', 'digest', 'sha256:' + 'b' * 64),
+    ('assets', 'duplicate', None), ('assets', 'removed', None),
+])
+def test_tag_identity_and_the_entire_asset_inventory_stay_bound(local, target, field, value):
+    tag = local.responses[TAG]
+    selected, = tag['assets']
+    other = dict(name='other', size=7, digest='sha256:' + 'a' * 64)
+    tag['assets'].append(other)
+    assert local.collect() == 'evidence'
+    if field == 'duplicate':
+        tag['assets'].append(other)
+    elif field == 'removed':
+        tag['assets'].remove(other)
+    else:
+        rows = dict(tag=tag, selected=selected, other=other)
+        rows[target][field] = value
+    assert local.readback() == 'held'
+    assert sorted(local.messages.values()) == [('office', 'changed'), ('reviewer', 'changed')]
+    assert len(local.calls) == 4
+
+
+@pytest.mark.parametrize('bad', ['missing-size', 'missing-digest', 'invalid-size', 'no-signatures'])
+def test_unproved_inventory_or_signatures_stop_before_another_measurement(local, bad):
+    other = dict(name='other', size=7, digest='sha256:' + 'a' * 64)
+    local.responses[TAG]['assets'].append(other)
+
+    def damage(receipt):
+        if bad == 'no-signatures':
+            local.responses[NPM]['dist']['signatures'].clear()
+        elif bad == 'invalid-size':
+            other['size'] = True
+        else:
+            del other[bad.removeprefix('missing-')]
+        return receipt
+
+    local.change = damage
+    assert local.collect() == 'unreachable' and len(local.calls) == 1
+    assert not (local.directory / '1.claim').exists() and local.readback() == 'held'
+
+
+@pytest.mark.parametrize('current, result', [
+    ((b'second', b'first', b'third', b'first'), 'evidence'),
+    ((b'first', b'second'), 'changed'),
+    ((b'first', b'second', b'third'), 'changed'),
+    ((b'first', b'first', b'third'), 'changed'),
+    ((b'first', b'first', b'second', b'invalid'), 'unreachable'),
+])
+def test_staged_signatures_keep_original_multiplicity_after_restart(local, current, result):
+    seen, update = registry_signatures(local, b'first', b'second', b'first')
+    assert local.collect() == 'evidence'
+    binding = (local.directory / 'binding').read_bytes()
+    seen.clear()
+    update(*current)
+    assert local.readback() == ('evidence' if result == 'evidence' else 'held')
+    assert seen[:len(current)] == list(current)
+    assert (local.directory / 'binding').read_bytes() == binding and len(local.calls) == 4
+    if result == 'changed':
+        assert sorted(local.messages.values()) == [('office', 'changed'), ('reviewer', 'changed')]
+    else:
+        assert not local.messages
+
+
+def test_a_verified_addition_during_collection_cannot_replace_the_original_binding(local):
+    seen, update = registry_signatures(local, b'first')
+
+    def add(receipt):
+        update(b'second', b'first')
+        return receipt
+
+    local.change = add
+    assert local.collect() == 'evidence' and b'second' in seen
+    update(b'first')
+    assert local.readback() == 'evidence'
+    update(b'second')
+    assert local.readback() == 'held' and len(local.calls) == 4
+    assert sorted(local.messages.values()) == [('office', 'changed'), ('reviewer', 'changed')]
 
 
 @pytest.mark.parametrize('when', ['measurement', 'retained', 'settlement'])

@@ -37,6 +37,24 @@ def digest(value):
     return hashlib.sha256(value).hexdigest()
 
 
+def registry_signatures(world, *originals):
+    """Generate distinct signatures on the same payload and record each verification."""
+    seen = []
+
+    def verify(key, payload, signature, *, remaining):
+        assert key == route.KEY and payload == world.signed and remaining > 0
+        seen.append(signature)
+        return signature in (b'first', b'second', b'third')
+
+    def set_entries(*entries):
+        world.responses[NPM]['dist']['signatures'] = [
+            dict(keyid=route.KEY, sig=base64.b64encode(value).decode()) for value in entries]
+
+    world.signature = verify
+    set_entries(*originals)
+    return seen, set_entries
+
+
 def archive(items):
     buf = BytesIO()
     with tarfile.open(fileobj=buf, mode='w:gz') as tar:
@@ -1075,6 +1093,43 @@ def test_changed_partial_identity_on_a_new_look_is_an_alarm(world, mutate):
     assert next_day(world) == 'changed'
     assert sorted(world.messages.values()) == [('office', 'changed'), ('reviewer', 'changed')]
     assert not world.measures
+
+
+@pytest.mark.parametrize('current, result', [
+    ((b'second', b'third', b'first'), 'published'),
+    ((b'first',), 'changed'),
+    ((b'first', b'third'), 'changed'),
+    ((b'first', b'first', b'third'), 'changed'),
+])
+def test_resuming_a_partial_proof_requires_every_verified_signature(world, current, result):
+    seen, update = registry_signatures(world, b'first', b'second')
+    original = world.responses[TAG]
+    world.responses[TAG] = 503
+    assert world.open().daily(START) == 'source-outage'
+    saved = world.open().journal.read('daily', KEY)
+    assert saved[2].confirmed(world) and seen == [b'first', b'second']
+    world.responses[TAG] = original
+    update(*current)
+    assert next_day(world) == result
+    assert seen[2:2 + len(current)] == list(current)
+    assert world.open().journal.read('daily', KEY) == saved
+    if result == 'changed':
+        assert not world.measures
+        assert sorted(world.messages.values()) == [('office', 'changed'), ('reviewer', 'changed')]
+
+
+@pytest.mark.parametrize('missing', [1, (), ('bad',), (None,)])
+def test_unproved_original_signatures_cannot_authorize_a_deferred_attempt(world, missing):
+    original = world.responses[TAG]
+    world.responses[TAG] = 503
+    assert world.open().daily(START) == 'source-outage'
+    journal = world.open().journal
+    look, result, proof = journal.read('daily', KEY)
+    damaged = replace(proof, native=replace(proof.native, signatures=missing))
+    assert not damaged.confirmed(world)
+    journal.save('daily', KEY, (look, result, damaged))
+    world.responses[TAG] = original
+    assert next_day(world) == 'expired' and not world.measures
 
 
 def test_repeated_outages_keep_every_target_and_the_earlier_partial_proof(world):

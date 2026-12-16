@@ -7,6 +7,7 @@ measurements and the host publication ports. Only an exact-version read can be u
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -74,6 +75,22 @@ def _object(raw):
                        parse_constant=lambda _: require(False))
     require(type(value) is dict)
     return value
+
+
+def _fingerprint(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _tag_digest(data):
+    """Compare the whole asset inventory, independent of order and download activity."""
+    assets = []
+    for row in data['assets']:
+        name, size, digest = row['name'], row['size'], row['digest']
+        require(isinstance(name, str) and name and type(size) is int and size >= 0
+                and isinstance(digest, str) and digest)
+        assets.append((name, size, digest))
+    return _fingerprint([data['tag_name'], data['id'], data['html_url'], sorted(assets)])
 
 
 def _time(now):
@@ -209,7 +226,17 @@ class NativeProof:
     npm_sha512: str
     npm_shasum: str
     unpacked: int
-    signatures: int
+    signatures: tuple[str, ...]
+
+    def has_signatures(self):
+        return (type(self.signatures) is tuple and 1 <= len(self.signatures) <= 4
+                and all(type(item) is str and SHA.fullmatch(item) for item in self.signatures))
+
+    def retains(self, prior):
+        """An extra verified signature cannot substitute for a missing original."""
+        return (isinstance(prior, NativeProof) and prior.has_signatures()
+                and replace(self, signatures=prior.signatures) == prior
+                and Counter(self.signatures) >= Counter(prior.signatures))
 
 
 @dataclass(frozen=True)
@@ -222,7 +249,7 @@ class HostProof:
 
 @dataclass(frozen=True)
 class Publisher:
-    """Proofs and exact metadata SHA-256s from the same successful three reads."""
+    """Verified proofs and stable metadata hashes from the same successful three reads."""
 
     native: NativeProof
     github: HostProof
@@ -257,7 +284,7 @@ class Deferral:
                 and self.missed_target == self.look + HOUR and type(self.require_attestation) is bool
                 and bool(endpoints & {'native', 'github'})
                 and (self.native is None and 'native' in endpoints or isinstance(self.native, NativeProof)
-                     and 1 <= self.native.signatures <= 4 and 0 < self.native.unpacked <= LIMIT + META
+                     and self.native.has_signatures() and 0 < self.native.unpacked <= LIMIT + META
                      and re.fullmatch('[a-f0-9]{128}', self.native.npm_sha512)
                      and re.fullmatch('[a-f0-9]{40}', self.native.npm_shasum))
                 and (self.github is None and 'github' in endpoints or isinstance(self.github, HostProof)
@@ -426,13 +453,14 @@ class Sources:
         asset = upstream._publisher_asset(json.dumps(data), NATIVE)
         if expected:
             require((asset.digest, asset.size) == (expected.github_sha256, expected.github_size), 'changed')
+        tag = _tag_digest(data) if staged else None
         proof = self.attest(asset, data, remaining=_left(budget))
         require(proof in ('absent', 'verified'))
         require(proof == 'verified' or not (require_attestation or expected and expected.attested
                                             or 'attestations' in data),
                 'changed' if (self.discovering or staged) and expected and expected.attested else 'unproved')
         self.ledger.success(*log)
-        return asset, number, proof == 'verified', log[3]
+        return asset, number, proof == 'verified', tag
 
     def _native(self, v, expected, budget):
         data, _, log = self._metadata(f'{REGISTRY}/{PACKAGE}/{v}', budget, confirm=expected is not None)
@@ -458,14 +486,12 @@ class Sources:
             require(entry['keyid'] == KEY and type(entry['sig']) is str and len(entry['sig']) <= 1024)
             sig = base64.b64decode(entry['sig'], validate=True)
             require(sig and self.signature(KEY, payload, sig, remaining=_left(budget)) is True)
-        # The registry signature is an integrity check only.
-        return sri, shasum, dist, log
-
-    @staticmethod
-    def _native_proof(sri, shasum, dist):
         unpacked = dist['unpackedSize']
         require(type(unpacked) is int and 0 < unpacked <= LIMIT + META)
-        return NativeProof(sri, shasum, unpacked, len(dist['signatures']))
+        # Compare verified signatures separately. All other native metadata stays bound.
+        native = NativeProof(sri, shasum, unpacked, tuple(sorted(map(_fingerprint, signatures))))
+        package = _fingerprint({**data, 'dist': {**dist, 'signatures': []}})
+        return native, package, log
 
     def _wrapper(self, v, expected, budget):
         root, _, root_log = self._metadata(f'{ROOT}/{v}', budget)
@@ -477,12 +503,11 @@ class Sources:
         return root_log
 
     def _npm(self, v, expected, budget):
-        sri, shasum, dist, log = self._native(v, expected, budget)
+        native, package, log = self._native(v, expected, budget)
         root_log = self._wrapper(v, expected, budget)
-        native = self._native_proof(sri, shasum, dist)
         self.ledger.success(*log)
         self.ledger.success(*root_log)
-        return native, log[3], root_log[3]
+        return native, package, root_log[3]
 
     def discover(self, v, budget, *, look, prior, require_attestation, retain=None):
         """Read all three exact endpoints once. Only a complete account of the outcomes can grant another look."""
@@ -495,18 +520,17 @@ class Sources:
             try:
                 if endpoint == 'native':
                     old = prior.native if prior else None
-                    sri, shasum, dist, log = reader._native(v, old, budget)
-                    native = self._native_proof(sri, shasum, dist)
+                    native, package, log = reader._native(v, old, budget)
                     if old:
-                        require(native.unpacked == old.unpacked, 'changed')
-                        require(native.signatures >= old.signatures, 'changed')
+                        require(native.retains(old), 'changed')
                     self.ledger.success(*log)
                 elif endpoint == 'wrapper':
                     wrapper = reader._wrapper(v, prior, budget)
                     self.ledger.success(*wrapper)
                 else:
                     old = prior.github if prior else None
-                    asset, number, verified, tag = reader._github(v, old, budget, require_attestation)
+                    asset, number, verified, tag = reader._github(v, old, budget, require_attestation,
+                                                                  staged=retain is not None)
                     github = HostProof(asset.digest, asset.size, number, verified)
             except Temporary as error:
                 fact = Failure(ORIGINS[endpoint], endpoint, v, look, error.cause)
@@ -536,7 +560,7 @@ class Sources:
         identity = Identity(v, NATIVE, github.github_sha256, github.github_size, github.release_id,
                             native.npm_sha512, native.npm_shasum, native.unpacked, github.attested)
         if retain is not None:
-            retain(Publisher(native, github, log[3], wrapper[3], tag))
+            retain(Publisher(native, github, package, wrapper[3], tag))
         return identity
 
     def identify(self, v, budget, expected=None, *, require_attestation=False, publisher=None):
@@ -562,7 +586,9 @@ class Sources:
         (native, package, wrapper), (asset, number, attested, tag) = results
         if publisher is not None:
             github = HostProof(asset.digest, asset.size, number, attested)
-            require(Publisher(native, github, package, wrapper, tag) == publisher, 'changed')
+            require(native.retains(publisher.native) and github == publisher.github
+                    and package == publisher.package_digest and wrapper == publisher.wrapper_digest
+                    and tag == publisher.tag_digest, 'changed')
         return Identity(v, NATIVE, asset.digest, asset.size, number,
                         native.npm_sha512, native.npm_shasum, native.unpacked, attested)
 
