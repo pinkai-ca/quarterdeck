@@ -329,7 +329,7 @@ def downed(monkeypatch, steps, ship):
     monkeypatch.setattr(cli.seatmod, "is_check_scratch", lambda ship, name: False)
     monkeypatch.setattr(cli.service, "stop", lambda runtime: steps.append("stop service") or "service stopped")
     monkeypatch.setattr(cli, "seat_of", lambda ship, name: SimpleNamespace(
-        down=lambda: steps.append(f"end {name}") or f"{name} down"))
+        down=lambda **asked: steps.append(f"end {name}") or f"{name} down"))  # qd down passes its caller's words
 
 
 def test_qd_down_of_a_throwaway_carries_and_says_it_may_be_removed(shared, monkeypatch, order):
