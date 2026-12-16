@@ -13,12 +13,12 @@ from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refu
                      prompt_text,
                      reactive_auto_boundary_shape, terminal_api_error_shape, typed_paste_shape, unwrap,
                      usage_refusal_attachment_shape, usage_tokens)
-from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, WATCH
+from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, TASK_SEARCH, WATCH
 from .claude_background import (ABSORBED_LEAD, BRIDGE_EVENT_ID, LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS,
                                 WatchOrigin, absorbed_input_attachment, absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
                                 bridge_status_shape, cost_checkpoint, late_bookkeeping, linked_notice_origin, linked_root,
                                 linked_user_notice_shape, mid_turn_removal, native_task_id, root_tool_result, shell_notice_text,
-                                _recorded_task_notice_text_shape)
+                                valid_request_hash, _recorded_task_notice_text_shape)
 from .claude_record import file_history_checkpoint
 from .claude_children import blocks
 from .claude_eligibility import Binding
@@ -331,14 +331,60 @@ def _absorption(record, index, root_index, launch, session):
     return enqueues[0], removals[0], enqueued_at - lead
 
 
-def _unique_result(record, start, ack):
+# Claude Code 2.1.348 repeats tool blocks of its transcript in api-request-blob rows (measured 16 Dec 2026 on two
+# disposable 2.1.348 sessions, structure and equality only): every copy was the whole block, identical to its one
+# transcript original, after it, once, in a well-formed blob of the same session whose role was the original row's.
+# Only such a copy is that block again, not a second one. Every other repetition still counts.
+REQUEST_COPY_VERSIONS = frozenset({'2.1.348'})
+REQUEST_BLOB_KEYS = frozenset({'type', 'sessionId', 'hash', 'message'})
+REQUEST_COPY_ITEMS = frozenset({'text', 'thinking', 'tool_use', 'tool_result'})  # the blob items measured beside copies
+
+
+def _same(one, other):
+    """Whole equality that also requires the same type at every level: True is not 1, and 1 is not 1.0."""
+    if type(one) is not type(other):
+        return False
+    if isinstance(one, dict):
+        return one.keys() == other.keys() and all(_same(one[key], other[key]) for key in one)
+    if isinstance(one, list):
+        return len(one) == len(other) and all(_same(a, b) for a, b in zip(one, other))
+    return one == other
+
+
+def _request_copy(record, index, block, original):
+    """Whether BLOCK in RECORD[INDEX] is the measured request copy of the block it names in RECORD[ORIGINAL]."""
+    row, source = record[index], record[original]
+    message, own = row.get('message'), source.get('message')
+    if not (original < index and row.get('type') == 'api-request-blob' and row.keys() == REQUEST_BLOB_KEYS
+            and valid_request_hash(row['hash']) and row['sessionId'] == source.get('sessionId')
+            and source.get('type') in ('user', 'assistant') and isinstance(message, dict) and isinstance(own, dict)
+            and message.get('role') == own.get('role') == source['type']
+            and isinstance(content := message.get('content'), list)
+            and all(isinstance(item, dict) and item.get('type') in REQUEST_COPY_ITEMS for item in content)):
+        return False
+    kind = block.get('type')
+    key = 'id' if kind == 'tool_use' else 'tool_use_id'
+    originals = [item for item in blocks(source, kind) if item.get(key) == block.get(key)]
+    return len(originals) == 1 and _same(originals[0], block)
+
+
+def _unique_result(record, start, ack, version=None):
+    """The call at START and its result at ACK are the only blocks of that call id in the record. On a version in
+    REQUEST_COPY_VERSIONS, each may also have at most one measured request copy (_request_copy)."""
     result = root_tool_result(record[ack])
     if result is None or not native_task_id(call := result.get('tool_use_id')):
         return False
-    return ([i for i, row in enumerate(record) for tool in blocks(row, 'tool_use')
-             if tool.get('id') == call] == [start]
-            and [i for i, row in enumerate(record) for block in blocks(row, 'tool_result')
-                 if block.get('tool_use_id') == call] == [ack])
+    copies = version in REQUEST_COPY_VERSIONS
+    for kind, key, original in (('tool_use', 'id', start), ('tool_result', 'tool_use_id', ack)):
+        # Each matching block counts on its own, never by its row: two blocks in one row are two occurrences.
+        found = [(i, block) for i, row in enumerate(record) for block in blocks(row, kind) if block.get(key) == call]
+        own = [block for i, block in found if i == original]
+        others = [(i, block) for i, block in found if i != original]
+        if len(own) != 1:
+            return False
+        if others and not (copies and len(others) == 1 and _request_copy(record, *others[0], original)):
+            return False
+    return True
 
 
 def _paired_input(record, index, root_index, launch, session, chain, typed):
@@ -384,7 +430,7 @@ def _paired_input(record, index, root_index, launch, session, chain, typed):
     call, ack = starts[0]
     if (not root_index < call < ack < watch[0] or not _fresh(record[ack], launch, session)
             or when(record[ack]['timestamp']) > when(record[watch[0]]['timestamp'])
-            or not _unique_result(record, call, ack)
+            or not _unique_result(record, call, ack, launch['version'])
             or not all(any(row is record[n] for row in chain) for n in (call, ack))):
         return False
     # A result-shaped user row alone cannot carry this pair. It must close the probe's own foreground call.
@@ -392,7 +438,7 @@ def _paired_input(record, index, root_index, launch, session, chain, typed):
     if block is None or not native_task_id(block.get('tool_use_id')):
         return False
     return any(end is result and result.get('parentUuid') == start.get('uuid')
-               and _unique_result(record, record.index(start), index - 2)
+               and _unique_result(record, record.index(start), index - 2, launch['version'])
                and when(start['timestamp']) < when(result['timestamp'])
                and result.get('sourceToolAssistantUUID', start['uuid']) == start['uuid']
                and tool['id'] == block['tool_use_id'] and tool.get('input', {}).get('command') == FOREGROUND
@@ -650,15 +696,56 @@ def _timed_shell(chain, judge=PLAIN):
             and judge.need('timed bash', when(shells[0][0]['timestamp']) < when(shells[0][2]['timestamp'])))
 
 
-def _stopped_task(chain, judge=PLAIN):
+# The releases on which TaskStop is offered only deferred and the task step makes the one measured search for it
+# (claude_qualification_hook.TASK_SEARCH; measured 16 Dec 2026 on two disposable 2.1.348 sessions, whose transcripts
+# put the search after the job's acknowledgement, in a row of its own). On every other release the task chain reads as
+# before.
+TASK_SEARCH_VERSIONS = frozenset({'2.1.348'})
+
+
+def _searched_stop(chain, job, started, stop, version):
+    """On TASK_SEARCH_VERSIONS: no ToolSearch call in the task chain (the direct stop), or exactly the measured search
+    in the measured transcript order: the job's call row (JOB), then its acknowledgement (STARTED), then the search's own
+    call row, then its one result, not an error, then the TaskStop call row (STOP). One call block and one result block
+    of the search's id; its arguments exactly {query: TASK_SEARCH}. No other order, batching or form is read."""
+    if version not in TASK_SEARCH_VERSIONS:
+        return True
+    calls = [(row, block) for row in chain for block in blocks(row, 'tool_use') if block.get('name') == 'ToolSearch']
+    if not calls:
+        return True
+    if len(calls) != 1:
+        return False
+    row, call = calls[0]
+    ident = call.get('id')
+    if not (native_task_id(ident) and call.get('input') == {'query': TASK_SEARCH}
+            and sum(block.get('id') == ident for item in chain for block in blocks(item, 'tool_use')) == 1
+            and len(blocks(row, 'tool_use')) == 1):
+        return False
+    results = [(item, block) for item in chain for block in blocks(item, 'tool_result')
+               if block.get('tool_use_id') == ident]
+    if len(results) != 1 or results[0][1].get('is_error', False) is not False:
+        return False
+    result = results[0][0]
+    position = {id(item): n for n, item in enumerate(chain)}
+    ordered = (job, started, row, result, stop)
+    if not all(id(item) in position for item in ordered):
+        return False
+    places = [position[id(item)] for item in ordered]
+    times = [when(item['timestamp']) for item in ordered]
+    return places == sorted(set(places)) and len(set(places)) == 5 and times == sorted(times)
+
+
+def _stopped_task(chain, judge=PLAIN, version=None):
     judge.saw(chain)
-    shells = [(call, result) for _, call, result in _tool_pairs(chain, 'Bash')
+    shells = [(row, call, result) for row, call, result in _tool_pairs(chain, 'Bash')
               if call.get('input', {}).get('command') == BACKGROUND and call['input'].get('run_in_background') is True]
     stops = _tool_pairs(chain, 'TaskStop')
     if not judge.need('one background bash and stop', len(shells) == 1 and len(stops) == 1):
         return False
-    _, started = shells[0]
+    job, _, started = shells[0]
     at, call, result = stops[0]
+    if not judge.need('task search', _searched_stop(chain, job, started, at, version)):
+        return False
     task = started.get('toolUseResult', {}).get('backgroundTaskId')
     mirror = result.get('toolUseResult', {})
     return judge.need('stopped task', bool(
@@ -693,10 +780,13 @@ def _child(chain, data, launch, rows, judge=PLAIN):
             len(endings) != 1 or endings[0] is None or endings[0] < when(start['timestamp'])
             or any(row.get('sessionId') != data['session'] or row.get('agentId') != child for row in members))):
         return False
-    judge.saw(row for row in rows if row.get('type') == 'user' and linked_user_notice_shape(row) is not None)
+    version = launch['version']
+    judge.saw(row for row in rows if row.get('type') == 'user'
+              and linked_user_notice_shape(row, version=version) is not None)
+    # A finished notice that names a call (FINISHED_CALL_VERSIONS) names exactly this Agent call.
     return judge.need('finished notice', any(
         _fresh(row, launch, data['session'])
-        and (notice := linked_user_notice_shape(row)) is not None and notice.kind == 'finished'
+        and (notice := linked_user_notice_shape(row, version=version)) is not None and notice.kind == 'finished'
         and (notice.task, notice.output) == (child, output) and notice.call in (None, call['id'])
         and when(row['timestamp']) >= max(endings[0], when(result['timestamp'])) for row in rows))
 
@@ -1347,7 +1437,7 @@ def _paired_callback(rows, launch, session, starts, j):
     """Only the proven paired absorption can retire the first watch without its own dequeue."""
     if not j.need('three distinct watches', len(starts) == 3
                   and all(len({start[n] for start in starts}) == 3 for n in (2, 3, 4))
-                  and all(_fresh(rows[ack], launch, session) and _unique_result(rows, call, ack)
+                  and all(_fresh(rows[ack], launch, session) and _unique_result(rows, call, ack, launch['version'])
                           for call, ack, *_ in starts)):
         return False
     first, second, third = starts
@@ -1739,7 +1829,8 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
         chain = _chain(rows, launch, data['session'], TASK, j=j)
         if not j.need('task chain', bool(chain)):
             return False
-        return _stopped_task(chain, j) if name == 'background-stop' else _child(chain, data, launch, rows, j)
+        return (_stopped_task(chain, j, launch['version']) if name == 'background-stop'
+                else _child(chain, data, launch, rows, j))
     if name in ('manual-compact', 'reactive-compact'):
         return _compact(rows, data, launch, reactive=name == 'reactive-compact', judge=j)
     if name in ('terminal-overload', 'usage-refusal'):

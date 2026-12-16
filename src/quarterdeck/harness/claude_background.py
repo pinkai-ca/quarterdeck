@@ -202,8 +202,16 @@ class TaskNotice:
     output: str
 
 
-def linked_notice(text):
-    """Only the measured completion envelopes. Descriptions and result text supply no evidence."""
+# Claude Code 2.1.348 writes a finished agent's notice with the Agent call's id in its header too (measured 16 Dec 2026
+# on two disposable 2.1.348 sessions, names and equality only: task-id, tool-use-id, output-file and status, the
+# tool-use-id equal to the Agent call's id). Read so only for a caller that names one of these releases and binds that
+# id to its own Agent call; the body keeps every requirement of the 2.1.331 finished form.
+FINISHED_CALL_VERSIONS = frozenset({'2.1.348'})
+
+
+def linked_notice(text, version=None):
+    """Only the measured completion envelopes. Descriptions and result text supply no evidence. VERSION, where the
+    caller names it, admits that release's measured finished form (FINISHED_CALL_VERSIONS)."""
     envelope = NOTICE_ENVELOPE.fullmatch(text) if isinstance(text, str) else None
     if envelope is None:
         return None
@@ -220,6 +228,9 @@ def linked_notice(text):
             return TaskNotice('interim', fields['task-id'], call, fields['output-file'])
         if body[1] == FINISHED and set(fields) == base:
             return TaskNotice('finished', fields['task-id'], None, fields['output-file'])
+        if (version in FINISHED_CALL_VERSIONS and body[1] == FINISHED and set(fields) == base | {'tool-use-id'}
+                and native_task_id(call)):
+            return TaskNotice('finished', fields['task-id'], call, fields['output-file'])
     return None
 
 
@@ -304,13 +315,15 @@ def _recorded_task_notice_text_shape(entry, *, task_only=False):
 
 
 def linked_user_notice(entry, *, own_shell=False, versions=(LINKED_VERSION,)):
+    """A notice row of an admitted version (VERSIONS), read in its own version's measured form. A row of a release in
+    FINISHED_CALL_VERSIONS reaches here only where a binding admits that release; until one does, it never does."""
     if entry.get('version') not in versions:
         return None
-    return linked_user_notice_shape(entry, own_shell=own_shell)
+    return linked_user_notice_shape(entry, own_shell=own_shell, version=entry.get('version'))
 
 
-def linked_user_notice_shape(entry, *, own_shell=False):
-    notice = linked_notice(_recorded_task_notice_text_shape(entry))
+def linked_user_notice_shape(entry, *, own_shell=False, version=None):
+    notice = linked_notice(_recorded_task_notice_text_shape(entry), version)
     return notice if notice is not None and (notice.kind != 'bash' or own_shell) else None
 
 

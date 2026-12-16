@@ -11,6 +11,13 @@ BACKGROUND = 'sleep 45'
 WATCH = 'qd inbox --wait'  # the bare inbox watch the reader recognizes on any ship
 WATCH_ARMS = 3  # the wrapped input's arm, the re-arm after its absorbed completion, the callback's re-arm
 RESTART = 'sleep 90'  # the restart probe's background Bash, still running when the candidate is stopped
+# The one search Claude Code 2.1.348 makes for TaskStop, which it offers only deferred (measured 16 Dec 2026 on two
+# disposable 2.1.348 sessions, names and equality only): the arguments exactly {query: TASK_SEARCH}. A form with a
+# further argument was seen once, its name unmeasured, and stays refused. Admitted only while the check's task step runs
+# on a release whose search was measured (TASK_SEARCH_MARK, which the collector writes for those releases alone), and
+# once.
+TASK_SEARCH = 'select:TaskStop'
+TASK_SEARCH_MARK = '.qualification-task-search'
 
 
 def claim(workspace, suffix):
@@ -29,14 +36,15 @@ def claim(workspace, suffix):
 DECISIONS = '.qualification-decisions.jsonl'
 DECISION_LIMIT = 256
 KNOWN_TOOLS = ('Bash', 'TaskStop', 'Agent', 'Task')
-ALLOWED_CODES = ('foreground', 'background', 'watch', 'restart', 'task-stop', 'child')
+ALLOWED_CODES = ('foreground', 'background', 'watch', 'restart', 'task-stop', 'child', 'task-search')
 REFUSED_CODES = ('event-unreadable', 'not-pre-tool-use', 'arguments-not-object',
                  'foreground-closed', 'foreground-mode', 'foreground-claimed',
                  'background-closed', 'background-mode', 'background-claimed',
                  'watch-closed', 'watch-mode', 'watch-claimed',
                  'restart-closed', 'restart-mode', 'restart-claimed', 'bash-command',
                  'task-stop-closed', 'task-stop-mode', 'task-stop-claimed',
-                 'child-closed', 'child-prompt', 'child-mode', 'child-claimed', 'tool-not-admitted')
+                 'child-closed', 'child-prompt', 'child-mode', 'child-claimed', 'tool-not-admitted',
+                 'task-search-closed', 'task-search-mode', 'task-search-claimed')
 
 
 def _gate(marker, mode, claimed, code):
@@ -60,6 +68,11 @@ def child_background(arguments):
         return True
     value = arguments['run_in_background']
     return value is True or type(value) is str and value == 'true'
+
+
+def task_search(arguments):
+    """Exactly the measured arguments of the TaskStop search: {query: TASK_SEARCH}, and nothing else."""
+    return arguments == {'query': TASK_SEARCH}
 
 
 def decide(workspace, event, watch=None):
@@ -96,6 +109,9 @@ def decide(workspace, event, watch=None):
         return _gate(True, child_background(arguments), lambda: claim(workspace, 'child'), 'child')
     if name in ('Agent', 'Task'):
         return False, 'child-closed'
+    if name == 'ToolSearch' and (workspace / TASK_SEARCH_MARK).is_file():
+        return _gate((workspace / '.qualification-task').is_file(), task_search(arguments),
+                     lambda: claim(workspace, 'task-searched'), 'task-search')
     return False, 'tool-not-admitted'
 
 
