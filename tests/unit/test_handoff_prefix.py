@@ -22,6 +22,8 @@ def target(record):
 def join(world, rows, *, admitted=False):
     """Save the launch and its actual companion before the suffix, then use the ordinary launch reader."""
     seat = world.seat
+    seat.folder = seat.ship.runtime / 'seats' / seat.name
+    seat.folder.mkdir(parents=True, exist_ok=True)
     record = forms.record(world.tmp_path, rows)
     current = seat.launched()
     prefix = boundary.capture(target(record), None)
@@ -309,6 +311,7 @@ def test_initial_gate_writes_the_whole_pre_start_proof(person, monkeypatch, admi
     from quarterdeck.harness.types import Launch
 
     seat, record = person.seat, person.record
+    seat.folder = seat.ship.runtime / 'seats' / seat.name
     seat.spec.harness = 'claude'
     seat.harness.program_pin = None
     old = SimpleNamespace(pid=222, start='111')
