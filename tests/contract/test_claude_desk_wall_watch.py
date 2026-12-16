@@ -248,6 +248,14 @@ def callback(watch, *, near=None):
         run = [bridge()]
     elif near == 'pointer-out-of-place':
         run = run[:-3] + [run[-1]]
+    elif near == 'lone-latch':  # the latch alone, then the pointer: no run before it
+        run = [run[-2], run[-1]]
+    elif near == 'missing-run-row':
+        del run[1]
+    elif near == 'out-of-order-run':
+        run[2], run[3] = run[3], run[2]
+    elif near == 'timed-run-row':
+        run[2] = dict(run[2], timestamp=stamp(11.5))
     words = watch_done('w')
     late = absorbed(12, words, 'w', 'absorbed-w', 'fg-b-result')
     if near == 'unsettled-attachment':
@@ -289,14 +297,33 @@ def test_forms1_and_2_the_watch_nested_in_a_failed_callback_settles_both(tmp_pat
 
 
 @pytest.mark.parametrize('near', ['inexact-pointer', 'foreign-pointer', 'bare-pointer', 'pointer-out-of-place',
+                                  'lone-latch', 'missing-run-row', 'out-of-order-run', 'timed-run-row',
                                   'reminder-extra-key', 'unsettled-attachment', 'unlinked', 'other-session',
                                   'other-context', 'ordinary-nested'])
 def test_forms1_and_2_a_near_form_holds_the_failed_callback(tmp_path, journal, near):
     journal(-1)
     path = layout(tmp_path)
-    write(path, callback(own_watch(tmp_path), near=near))
-    assert held(path, 'b') and claude.state(path).queue_error == UNRESOLVED
+    state, _ = agree(path, callback(own_watch(tmp_path), near=near))
+    assert held(path, 'b') and state.queue_error == UNRESOLVED
     assert 'task-callback-end-unproved' in {cause for cause, _ in claude._Reader(path).task_queue.holds}
+
+
+def test_form1_a_monitors_callback_never_passes_the_pointer(tmp_path):
+    """A standalone Monitor event's callback, the same native branch as a failed notice's: the run and its pointer in
+    its turn keep the callback's end unproved, as before."""
+    start, _, _ = bash.absorbed_bash_transcript()
+    monitor = bash.tool(4, bash.MONITOR_CALL, 'Monitor', command='synthetic', timeout_ms=300000)
+    monitor.update(uuid='synthetic-monitor-start', parentUuid=start[-1]['uuid'])
+    acknowledgement = bash.result(4.5, bash.MONITOR_CALL, f'Monitor started: {bash.MONITOR_TASK}',
+                                  persistent=False, timeoutMs=300000, taskId=bash.MONITOR_TASK)
+    acknowledgement.update(uuid='synthetic-monitor-ack', parentUuid=monitor['uuid'],
+                           sourceToolAssistantUUID=monitor['uuid'], promptId='synthetic-prompt')
+    start.extend([monitor, acknowledgement, bash.native_end(5, 'synthetic-previous-end', acknowledgement['uuid'])])
+    rows = bash.standalone_task_callback(bash.monitor_payload())
+    rows[3:3] = metadata_run() + [bridge()]  # after the callback's own row, before its reply
+    record = bash.fixture(tmp_path, start + rows)
+    bash.assert_notice_readings_agree(tmp_path, record, start + rows)
+    assert 'monitor-callback-end-unproved' in {cause for cause, _ in claude._Reader(record).task_queue.holds}
 
 
 def test_forms1_and_2_at_a_place_outside_the_seat_layout_the_absolute_command_is_no_watch(tmp_path, journal):
@@ -429,7 +456,8 @@ def two_refusals(watch, *, near=None, running=False):
 
 
 def test_form4_the_second_refusal_is_proved_with_the_tools_known(tmp_path):
-    path = write(layout(tmp_path), two_refusals(own_watch(tmp_path)))
+    path = layout(tmp_path)
+    agree(path, two_refusals(own_watch(tmp_path)))
     state = claude.state(path)
     assert is_watch(path, 'w') and settled(path, 'w', 'completed') and settled(path, 'x', 'completed')
     assert state.turn_open is True and state.pending_tools == () and state.active_tools == ()
@@ -439,13 +467,16 @@ def test_form4_the_second_refusal_is_proved_with_the_tools_known(tmp_path):
 
 @pytest.mark.parametrize('near', ['ordinary', 'uuid-row', 'live-tool', 'unchained', 'unproved', 'sidechain-queue-row'])
 def test_form4_a_near_form_hides_the_tools_as_before(tmp_path, near):
-    path = write(layout(tmp_path), two_refusals(own_watch(tmp_path), near=near))
+    path = layout(tmp_path)
+    agree(path, two_refusals(own_watch(tmp_path), near=near))
     state = claude.state(path)
     assert state.pending_tools is None and getattr(state, '_limit_refused', None) is None
 
 
 def test_form4_a_call_still_running_keeps_the_fact_away(tmp_path):
-    state = claude.state(write(layout(tmp_path), two_refusals(own_watch(tmp_path), running=True)))
+    path = layout(tmp_path)
+    agree(path, two_refusals(own_watch(tmp_path), running=True))
+    state = claude.state(path)
     assert [tool.name for tool in state.active_tools] == ['Bash']
     assert getattr(state, '_limit_refused', None) is None
 

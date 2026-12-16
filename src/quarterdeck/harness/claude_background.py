@@ -489,16 +489,16 @@ class FailedBashCallback:
     answered: bool = False
     calls: dict[str, str] = field(default_factory=dict)
     rows: set[str] = field(default_factory=set)
-    previous: str | None = None  # the kind of the row read just before this one
+    run: int | None = None  # the session's metadata run read so far, in its order (failed Bash callbacks alone)
 
     def advance(self, row, at, session, *, metadata, nested=False):
         kind = row.get('type')
-        previous, self.previous = self.previous, kind
+        run = self.follow_run(row, session)
         if kind not in ('user', 'assistant', 'system'):
             if kind in ('queue-operation', 'file-history-delta'):
                 return 'open' if row.get('sessionId', session) == session and not row.get('isSidechain') else None
             if (kind in WATCH_METADATA and TaskNoticeAbsorption.bookkeeping(row, session) or metadata
-                    or run_bridge(row, previous, session)):
+                    or run == len(METADATA_RUN) and run_bridge(row, METADATA_RUN[-1], session)):
                 return 'open'
             if kind == 'attachment' and self.pending.notice.kind == 'failed-bash' and self.attachment(row, at, session,
                                                                                                     nested):
@@ -539,6 +539,22 @@ class FailedBashCallback:
         self.rows.add(self.parent)
         self.parent, self.latest = uuid, at
         return 'open'
+
+    def follow_run(self, row, session):
+        """The run read before ROW, and ROW taken into it: in a failed Bash notice's callback alone, the session's
+        metadata run (METADATA_RUN) in its order, every row untimed, versionless and of this session, as measured at a
+        person's wall on 2.1.331. Its pointer passes only right after the whole run (advance); a latch alone, a part
+        missing or out of order, or any other row on the way leaves the pointer held, as before. A Monitor's callback
+        never follows it. The existing metadata passes are unchanged."""
+        run, self.run = self.run, None
+        kind = row.get('type')
+        if (self.pending.notice.kind != 'failed-bash' or kind not in METADATA_RUN or 'timestamp' in row
+                or 'version' in row or row.get('isSidechain') or row.get('sessionId') != session):
+            return run
+        place = METADATA_RUN.index(kind)
+        if place == 0 or run == place:
+            self.run = place + 1
+        return run
 
     def attachment(self, row, at, session, nested):
         """An attachment of a failed callback's own turn, as measured at a person's wall on 2.1.331 (Dec 15, the
