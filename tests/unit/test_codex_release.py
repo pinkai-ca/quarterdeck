@@ -766,6 +766,24 @@ def test_the_next_day_reuses_the_verified_candidate_and_qualifies_once(origin):
     assert state(origin)['result'] == 'unchanged' and second[0][1] == first[0][1]
 
 
+def test_only_the_reviewed_artifact_stays_manual_across_contracts(origin, monkeypatch):
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+    _, first = poll(origin, publisher, TOMORROW, qualify=lambda *a: 'held')
+    row, pin, _ = first[0]
+    entry = codex.DailySecond(row['tag'], row['target'], row['archive_sha256'], pin.sha256, 'delivery-unconfirmed')
+    monkeypatch.setattr(codex, 'AUTHORIZED', (entry,))
+    monkeypatch.setattr(codex_cases, 'contract', lambda: 'b' * 64)
+    publisher.seen.clear()
+    _, calls = poll(origin, publisher, TOMORROW + timedelta(days=1))
+    assert publisher.seen == [codex.LATEST] and calls == []
+    saved = state(origin)
+    assert saved['candidate'] == row and saved['result'] == 'unchanged' and saved['qualification'] == 'held'
+    publisher.set('0.179.0')
+    _, calls = poll(origin, publisher, TOMORROW + timedelta(days=2))
+    assert len(calls) == 1 and calls[0][0]['version'] == '0.179.0'
+
+
 def test_an_interrupted_batch_holds_and_is_never_claimed_twice_in_a_day(origin, tmp_path):
     publisher = Publisher()
     poll(origin, publisher, TODAY)
@@ -1562,5 +1580,10 @@ def test_the_operator_command_names_what_happened(monkeypatch, outcome, code, wo
         cli.cmd_release_qualify_authorized(args)
 
 
-def test_the_spent_authorization_is_removed_and_none_is_left():
-    assert codex.AUTHORIZED == ()
+def test_the_spent_authorization_is_removed_and_only_a_daily_second_remains(monkeypatch):
+    entry, = codex.AUTHORIZED
+    assert isinstance(entry, codex.DailySecond)
+    assert (entry.tag, entry.target, entry.reason) == ('rust-v0.178.0', TARGET, 'delivery-unconfirmed')
+    monkeypatch.setattr(codex, '_target', lambda: entry.target)
+    with pytest.raises(codex.Refused, match='no reviewed authorization'):
+        codex.qualify_authorized(SimpleNamespace(tended_by=None), entry.tag, entry.archive_sha256)

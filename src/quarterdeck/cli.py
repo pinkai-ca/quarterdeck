@@ -361,7 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('program')
     p.add_argument('tag', help="the publisher's exact tag")
     p.add_argument('archive_sha256', help="the published archive's SHA-256")
-    p.add_argument('--retry-proof', metavar='REVIEW', help='use the next reviewed qualification of the exact retained artifact')
+    p.add_argument('--retry-proof', metavar='REVIEW', help='review name, or full captain message id for a scheduled retry')
     from .harness import release_sources
     release_sources.register_reviewed_retry(verb, cmd_release_qualify_retry)
     release_sources.register_reviewed_publication(verb, cmd_release_publish_reviewed, cmd_release_revert_publication)
@@ -1008,12 +1008,14 @@ def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:
     from .harness import release_sources
 
     ship = load_ship(args)
-    retry_caller.operator_only(ship, 'an authorized release is qualified from an operator shell')
     source = release_sources.authorized(args.program)
+    review = getattr(args, 'retry_proof', None)
+    if source is None or review is None or not source.daily_second(args.tag, args.archive_sha256, review):
+        retry_caller.operator_only(ship, 'an authorized release is qualified from an operator shell')
     if source is None:
         raise ShipError(f'no reviewed one-use release authorization exists for {args.program}')
     try:
-        if (review := getattr(args, 'retry_proof', None)) is not None:
+        if review is not None:
             result = source.qualify_reviewed_retry(ship, args.tag, args.archive_sha256, review)
         else:
             result = source.qualify_authorized(ship, args.tag, args.archive_sha256)

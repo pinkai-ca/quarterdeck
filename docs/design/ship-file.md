@@ -257,10 +257,10 @@ contract, at most one a day. A case it stopped in stays reserved for review.
 A passed receipt proves the exact candidate for an explicitly chosen throwaway
 launch. The declared pin stays in use until a reviewed declaration changes it.
 The operator entry uses a reviewed, one-use authorization. The code names each
-authorization by its exact official tag, target and published archive SHA-256;
-today there is none. The one for `rust-v0.177.1` on `x86_64-unknown-linux-musl`
+initial authorization by its exact official tag, target and published archive SHA-256.
+There are no active initial authorizations. The one for `rust-v0.177.1` on `x86_64-unknown-linux-musl`
 was spent on 12 December 2026, and its row was then removed, so a lost runtime
-record can never allow a second take; an empty list refuses every tag.
+record can never allow a second take. Only initial entries permit downloads.
 From an operator shell, `qd release-qualify-authorized codex TAG ARCHIVE_SHA256`
 takes the same lock as the daily batch and reads that tag's release by name,
 never the latest listing. It downloads, verifies, unpacks and publishes through the same
@@ -448,7 +448,50 @@ identity. Anything else stays open. One `settled` line is appended and nothing
 is rewritten. A settled invocation is still not a recorded success for the
 reviewed publication.
 
-For the next reviewed attempt on this exact artifact, use
+### A reviewed second Codex check after a scheduled hold
+
+After review and installation, the First Officer can run
+`qd release-qualify-authorized codex TAG ARCHIVE_SHA256 --retry-proof FULL_MESSAGE_ID`
+once from the officer's own session for the scheduled `rust-v0.178.0` hold on
+`x86_64-unknown-linux-musl`. The command requires the running installed copy.
+It refuses an operator shell, an initial download and a third check. While
+this entry is installed, daily discovery continues and skips automatic
+qualification of this exact artifact even across a change of contract.
+Newer releases follow the ordinary daily process.
+
+The captain posts a local order or answer directly to that officer. The
+entire body is one line in this format, with a final newline allowed.
+Replace each uppercase value with its exact value. All digests are lowercase
+SHA-256 and COMMIT is the full installed commit.
+
+```
+Approve Codex attempt 2 TAG TARGET archive=ARCHIVE bundle=BUNDLE daily=DAILY prior=PRIOR fixed=FIXED failure=FAILURE reason=delivery-unconfirmed installed=COMMIT contract=CONTRACT
+```
+
+TAG, TARGET, ARCHIVE and BUNDLE name the exact reviewed entry.
+Under `runtime/program-releases/codex/`, DAILY hashes the original daily
+`state.json`. PRIOR is the original fixed campaign's measurement contract.
+FIXED and FAILURE hash that campaign's `state.json` and `first-failure.json`
+respectively. Hash each file's exact bytes. Keep these values private.
+CONTRACT is the new installed `harness.codex_cases.contract()`.
+
+The daily record and original campaign must agree on the original day and
+artifact. The first check must have stopped in `launch` with one delivery
+failure, no completed cases and completed teardown. The next daily claim
+replaces the daily record before discovery, so this opportunity ends then
+even if discovery fails or finds the same artifact.
+
+The review must be at most 24 hours old and never future dated. The command
+checks the officer, review, installation, artifact and original evidence
+again before writing and synchronizing `authorized-retries/<tag>-<target>.json`
+under the release lock. This records the caller, review and binding.
+A stop after this spend consumes the opportunity, even before the new
+claim. The new fixed campaign uses the new contract and its own claim
+date. The command leaves the daily record and first campaign intact.
+
+### Earlier Codex retries after an operator authorization
+
+For a reviewed successor to an operator-authorized attempt, use
 `qd release-qualify-authorized codex TAG ARCHIVE_SHA256 --retry-proof REVIEW`
 from an operator shell. It reads the staged, verified bundle saved by the
 first authorization. The reviewed window ends at 2026-12-12 15:00 UTC.

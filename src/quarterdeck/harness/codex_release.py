@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 import hashlib
 import json
@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 from .. import post_dir, program_bundle, release_discovery as discovery, write_bound
 from ..release_discovery import DAY, RETRY
-from ..ship import ProgramPin, ProgramPinError
+from ..ship import ProgramPin, ProgramPinError, ShipError
 from . import claude_release as transport, codex_signature as signature
 
 PROGRAM = SOURCE = 'codex'
@@ -692,7 +692,10 @@ def _poll(ship, root, folder, clock, fetcher, run, qualify) -> datetime:
         found = replace(found, used_date=claimed.used_date, qualification=None)
         _write(folder, replace(found, result='attempting'))  # the qualification still belongs to this batch
         outcome = None
-        if pin is not None:
+        if pin is not None and _manual_second(found.candidate, pin):
+            # A new code contract must not turn this reviewed hold into another automatic check.
+            outcome = 'held'
+        elif pin is not None:
             try:
                 outcome = qualify(ship, found.candidate, pin, claimed.used_date)
             except Exception:
@@ -704,16 +707,49 @@ def _poll(ship, root, folder, clock, fetcher, run, qualify) -> datetime:
 
 # ---- one reviewed, one-use operator qualification ---------------------------------------------------------------
 
-# Each row is one reviewed authorization: an exact official tag, target and published archive SHA-256. It is spent
-# once, durably, before its native attempt, and never again. The daily batch, its claim and its state are untouched.
-# Each reviewed one-use authorization by exact tag, target and archive SHA-256. Empty: the one for rust-v0.177.1 was
-# spent on 12 December 2026 and its row removed, so a lost runtime record can never allow a second take.
-AUTHORIZED: tuple[tuple[str, str, str], ...] = ()
+@dataclass(frozen=True)
+class DailySecond:
+    """A second check of one scheduled hold. Only triples authorize an initial download."""
+    tag: str
+    target: str
+    archive_sha256: str
+    bundle_digest: str
+    reason: str
+
+
+# The initial authorization for rust-v0.177.1 was spent and removed.
+AUTHORIZED: tuple[tuple[str, str, str] | DailySecond, ...] = (
+    DailySecond('rust-v0.178.0', 'x86_64-unknown-linux-musl',
+                '3da0545a06abce845d6d4fa13d1ef39e305abf243d0906f046b37771980c70e8',
+                '327657f575331de9a92ec1e01741b1a7f8a5a1ff63cb962abea917a932c1cd58',
+                'delivery-unconfirmed'),
+)
 AUTHORIZATIONS = 'authorized'
 REVIEWED_RETRY = ('rust-v0.177.1', 'x86_64-unknown-linux-musl')
 RETRY_CUTOFF = datetime(2026, 12, 12, 15, tzinfo=UTC)
 RETRY_REVIEWS = 'retry-reviews'
 RETRY_AUTHORIZATIONS = 'authorized-retries'
+
+
+def daily_second(tag, archive_sha256, review):
+    """Dispatch only this host's scheduled exception, named by a full captain message id."""
+    from .. import post
+
+    if not isinstance(review, str) or not review.startswith(('ord-', 'ans-')) or not post.id_sender(review):
+        return None
+    for row in AUTHORIZED:
+        if isinstance(row, DailySecond) and (tag, archive_sha256) == (row.tag, row.archive_sha256):
+            try:
+                return row if _target() == row.target else None
+            except Held:
+                return None
+    return None
+
+
+def _manual_second(candidate, pin):
+    return any(isinstance(row, DailySecond)
+               and (candidate.get('tag'), candidate.get('target'), candidate.get('archive_sha256'), pin.sha256)
+               == (row.tag, row.target, row.archive_sha256, row.bundle_digest) for row in AUTHORIZED)
 
 
 class Refused(Exception):
@@ -962,6 +998,127 @@ def _retry_evidence(ship, folder, records, name, review, tag, target, archive_sh
         raise Refused('the reviewed predecessor authorization and fixed state are unavailable or invalid') from None
 
 
+def _scheduled_hold(ship, folder, entry, prior_contract):
+    """Join the original daily claim to its one failed fixed campaign, without manufacturing an operator spend."""
+    from .. import release_qualification as qualification
+    from . import codex_cases
+
+    raw, daily_sha256 = _private_record(folder, 'state.json')
+    batch = State(**raw)
+    candidate = batch.candidate
+    version = entry.tag.removeprefix('rust-v')
+    if (batch.result not in ('staged', 'duplicate', 'unchanged') or batch.qualification != 'held'
+            or batch.version != version or batch.error is not None or batch.failures != 0 or not batch.used_date
+            or candidate['version'] != version or candidate['tag'] != entry.tag or candidate['target'] != entry.target
+            or candidate['archive_sha256'] != entry.archive_sha256 or candidate['bundle_digest'] != entry.bundle_digest
+            or candidate['signing_identity'] != signature.identity(version) or candidate['signing_issuer'] != signature.ISSUER):
+        raise Refused('the scheduled batch does not prove the reviewed candidate and hold')
+
+    prior = release(candidate, prior_contract)
+    key = qualification._fixed_key(prior)
+    with qualification._campaign(ship.runtime, prior, key, fixed=True) as first:
+        fields, state_sha256 = _private_record(first, 'state.json')
+        state = qualification._checked_state(qualification.State(**fields), prior, codex_cases.CASES,
+                                             prior_contract, None)
+        if (state.result != 'held' or state.failures != 1 or state.used_date != batch.used_date
+                or state.reserved != 'launch' or state.reason != 'case outcome unknown'
+                or fields['cases'] != {} or fields['teardown_pending'] is not False):
+            raise Refused('the scheduled campaign does not prove one held launch and completed teardown')
+        failure, digest = _private_record(first, 'first-failure.json')
+        if (type(failure['format']) is not int or failure['format'] != 1
+                or failure['case'] != 'launch' or failure['phase'] != 'delivery' or failure['reason'] != entry.reason):
+            raise Refused('the first failure differs from the reviewed delivery failure')
+
+    # A second state.json under a different contract also counts, even if its spend record was lost.
+    for path in os.listdir(folder.path):
+        if not path.startswith(qualification.FIXED_PREFIX):
+            continue
+        with _directory(folder.path / path, 0o700) as campaign:
+            names = qualification._reviewed_states(campaign)
+            if path != qualification.FIXED_PREFIX + key:
+                names.append('state.json')
+            for filename in names:
+                other = qualification._load_state(campaign, filename)
+                if other is not None and other.release['bundle_digest'] == entry.bundle_digest:
+                    raise Refused('another fixed attempt already exists for this bundle')
+    return batch, daily_sha256, state_sha256, digest
+
+
+SECOND_APPROVAL = (
+    'Approve Codex attempt 2 {tag} {target} archive={archive_sha256} bundle={bundle_digest} '
+    'daily={daily_sha256} prior={prior_contract} fixed={prior_state_sha256} failure={failure_sha256} '
+    'reason={reason} installed={installed} contract={contract}'
+)
+
+
+def _officer(ship):
+    from .. import retry_caller
+
+    try:
+        caller = retry_caller.admit(ship)
+    except ShipError:
+        caller = None
+    if not caller or not caller.seat:
+        raise Refused("the scheduled retry requires the first officer's own session")
+    return caller
+
+
+def _installed(ship):
+    from .. import copy_state, install
+
+    selected = copy_state.select(ship.folder)
+    if (selected.checkout or selected.qd is None or selected.warning is not None or selected.fact is None
+            or not install.running_from(selected.qd.parent) or not re.fullmatch('[0-9a-f]{40}', selected.fact['commit'])):
+        raise Refused("the scheduled retry requires the ship's installed copy")
+    return selected.fact['commit']
+
+
+def _second_review(ship, review, officer):
+    from .. import fleet_post, forward_post, post
+
+    # A presentation can retain an earlier reading or project a forwarded destination.
+    with post.suspend_reading():
+        message = post.Store(ship.runtime).get(review)
+        if (message.id != review or message.kind not in ('answer', 'order')
+                or not review.startswith(message.kind[:3] + '-') or post.id_sender(review) != message.sender
+                or message.to != officer or getattr(ship.seats.get(message.sender), 'role', None) != 'captain'
+                or fleet_post.provenance(ship.runtime, review) is not None
+                or forward_post.recorded(ship.runtime, review) is not None):
+            raise Refused('the captain must approve the second check for this first officer')
+    return message
+
+
+def _scheduled_evidence(ship, folder, records, name, review, entry, contract, caller):
+    from .. import release_qualification as qualification
+
+    try:
+        if _retry_ordinals(records, name):
+            raise Refused('the reviewed second attempt is already spent')
+        with suppress(FileNotFoundError), _directory(folder.path / AUTHORIZATIONS, 0o700) as originals:
+            if _private_record(originals, name) is not None:
+                raise Refused('an operator authorization conflicts with the scheduled attempt')
+        message = _second_review(ship, review, caller.seat)
+        body = message.body.removesuffix('\n')
+        match = re.search(r' prior=([0-9a-f]{64}) ', body)
+        if not match or match[1] == contract:
+            raise Refused('the scheduled retry needs a separate reviewed contract')
+        prior = match[1]
+        batch, daily_digest, state_digest, failure_digest = _scheduled_hold(ship, folder, entry, prior)
+        binding = dict(format=2, attempt=2, **asdict(entry), daily_sha256=daily_digest,
+                       prior_contract=prior, prior_state_sha256=state_digest, failure_sha256=failure_digest,
+                       installed=_installed(ship), contract=contract)
+        if body != SECOND_APPROVAL.format(**binding):
+            raise Refused('the review differs from the scheduled attempt or current contract')
+        if message.at.utcoffset() is None:
+            raise Refused('the review needs an unambiguous time')
+        return batch.candidate, {**binding, 'review': review, 'reviewer': message.sender,
+                                 'reviewed_at': message.at.isoformat(),
+                                 'review_sha256': hashlib.sha256(message.to_json().encode()).hexdigest(),
+                                 'caller': asdict(caller), 'used_date': batch.used_date}
+    except (qualification.Held, Held, ShipError, OSError, KeyError, ValueError, TypeError, AttributeError):
+        raise Refused('the scheduled check or its review is unavailable or invalid') from None
+
+
 def _retry_time(clock):
     now = clock().astimezone(UTC)
     if now >= RETRY_CUTOFF:
@@ -975,11 +1132,17 @@ def qualify_reviewed_retry(ship, tag: str, archive_sha256: str, review: str, *, 
     from . import codex_cases
 
     clock = clock or (lambda: datetime.now(UTC))
-    _retry_time(clock)
+    second = daily_second(tag, archive_sha256, review)
+    if second is None:
+        _retry_time(clock)
+    officer = _officer(ship) if second else None
     if getattr(ship, 'tended_by', None) is not None:
         raise Refused('a tended ship takes no release')
     target = _target()
-    if (tag, target) != REVIEWED_RETRY or (tag, target, archive_sha256) not in AUTHORIZED:
+    if second is not None:
+        if target != second.target:
+            raise Refused('the scheduled retry names a different target')
+    elif (tag, target) != REVIEWED_RETRY or (tag, target, archive_sha256) not in AUTHORIZED:
         raise Refused('no reviewed retry names this tag, target and archive')
     if not isinstance(review, str) or not qualification.LABEL.fullmatch(review):
         raise Refused('the retry review name is invalid')
@@ -993,22 +1156,40 @@ def qualify_reviewed_retry(ship, tag: str, archive_sha256: str, review: str, *, 
                 raise Refused('the Codex release lock is held')
             with _directory(folder.path / RETRY_AUTHORIZATIONS, 0o700, create=True) as records:
                 contract = codex_cases.contract()
-                args = (ship, folder, records, name, review, tag, target, archive_sha256, contract)
-                candidate, binding = _retry_evidence(*args)
+
+                def evidence(caller):
+                    if second is None:
+                        return _retry_evidence(ship, folder, records, name, review, tag, target, archive_sha256, contract)
+                    if second != daily_second(tag, archive_sha256, review) or codex_cases.contract() != contract:
+                        raise Refused('the scheduled retry authorization or contract changed')
+                    return _scheduled_evidence(ship, folder, records, name, review, second, contract, caller)
+
+                candidate, binding = evidence(officer)
                 pin = staged(ship.runtime, candidate)
                 ordinal = binding['attempt']
                 spend_name = _retry_name(name, ordinal)
                 record = {**binding, 'candidate': candidate, 'state': 'verified', 'consumed_at': None,
                           'qualification': None}
-                day = _retry_time(clock).date().isoformat()
+
+                def attempt_time():
+                    if second is None:
+                        return _retry_time(clock)
+                    now = clock().astimezone(UTC)
+                    if not now - timedelta(hours=24) <= datetime.fromisoformat(binding['reviewed_at']) <= now:
+                        raise Refused('the review must be from the last 24 hours')
+                    return now
+
+                day = attempt_time().date().isoformat()
 
                 def consume():
                     nonlocal record
-                    if _retry_evidence(*args) != (candidate, binding):
+                    if second is None and evidence(None) != (candidate, binding):
                         raise Refused('the reviewed retry evidence changed before the claim')
                     if staged(ship.runtime, candidate) != pin:
                         raise Refused('the verified retry artifact changed before the claim')
-                    spent = {**record, 'state': 'consumed', 'consumed_at': _retry_time(clock).isoformat()}
+                    if second and evidence(_officer(ship)) != (candidate, binding):
+                        raise Refused('the scheduled retry evidence changed before the claim')
+                    spent = {**record, 'state': 'consumed', 'consumed_at': attempt_time().isoformat()}
                     _record(records, spend_name, spent)
                     _sync(folder.fd)  # the new authorization directory must survive with the spent record
                     record = spent

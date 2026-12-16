@@ -261,8 +261,8 @@ def test_no_bwrap_means_no_start(tmp_path, programs):
 # ---- item 4: the spent authorization ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('tag', ['rust-v0.177.1', 'rust-v0.178.0', 'rust-v0.166.0', 'rust-v1.0.0'])
-def test_an_empty_authorization_list_refuses_every_tag(tag):
-    assert codex.AUTHORIZED == ()
+def test_no_initial_or_operator_retry_authorization_remains(tag):
+    assert all(isinstance(row, codex.DailySecond) for row in codex.AUTHORIZED)
     ship = SimpleNamespace(tended_by=None)
     archive = '1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587'
     with pytest.raises(codex.Refused, match='no reviewed authorization'):
