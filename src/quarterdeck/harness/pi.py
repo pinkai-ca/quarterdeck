@@ -394,6 +394,12 @@ CLIPPED_OFF_FOOTER = re.compile(
 RULE_80 = "─" * 80
 
 
+# The releases whose editor frame typing_rows was measured on: the typing guard reads the frame alone only on these
+# (composer_frames.typing_frame). A new release is added once its frame, and its permission question refused under
+# it, are measured.
+TYPING_FRAME_VERSIONS = ("0.74.2", "0.79.0")
+
+
 def typing_rows(lines: list[str]) -> list[int] | None:
     """The rows of the editor's own frame that the systems seat's typing guard reads, as 0.74.2 and 0.79.0 draw it: its
     two rules and the rows between them. The frame is those, the working directory and the model footer (FOOTER) on

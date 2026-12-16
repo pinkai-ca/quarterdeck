@@ -158,6 +158,12 @@ def _bar(line: str) -> str | None:
 SESSION_FOOTER = re.compile(r"^\s+~?/\S*\s{2,}\d+(?:\.\d+)?[KM]? \(\d{1,3}%\)\s{2}ctrl\+p commands\s*$")
 
 
+# The releases whose input frame typing_rows was measured on: the typing guard reads the frame alone only on these
+# (composer_frames.typing_frame). A new release is added once its frame, and its permission question refused under
+# it, are measured.
+TYPING_FRAME_VERSIONS = ("1.19.5",)
+
+
 def typing_rows(lines: list[str]) -> list[int] | None:
     """The rows of the composer's own frame that the systems seat's typing guard reads, on the session layout as
     1.19.5 draws it: the box (the bar block straight above the status row) and its status row ('Build auto · <model>

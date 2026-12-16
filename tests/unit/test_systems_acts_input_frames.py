@@ -24,6 +24,7 @@ LINE = ("Your last reply stopped at its output limit. Continue from exactly wher
         "keeping the rest short.")
 WORDS = "I will write the file, run the command, then edit the tool settings."
 PERMISSION_LINE = "Allow it to write and run the command."
+MEASURED = {"opencode": "1.19.5", "pi": "0.79.0"}  # the launched version each fixture was measured on
 
 
 def opencode(text: str = OPENCODE, *, reply: str = WORDS) -> str:
@@ -41,14 +42,14 @@ def pi(text: str = PI, *, reply: str = WORDS) -> str:
 def above_box(text: str, dialog: list[str], program: str) -> str:
     """TEXT with DIALOG drawn a blank row above the program's box, so the box is still read and empty."""
     rows = text.rstrip("\n").split("\n")
-    frame = composer_frames.typing_frame(program, rows)
+    frame = composer_frames.typing_frame(program, rows, MEASURED[program])
     rows[frame[0]:frame[0]] = dialog + [""]
     return "\n".join(rows) + "\n"
 
 
-def guarded(text: str, program: str, line: str = LINE):
+def guarded(text: str, program: str, line: str = LINE, version: str | None = None):
     harness = OpenCodeHarness() if program == "opencode" else PiHarness()
-    return acts.guard(harness.screen(text), line=line, program=program)
+    return acts.guard(harness.screen(text), line=line, program=program, version=version or MEASURED[program])
 
 
 # -- OpenCode 1.19.5 ----------------------------------------------------------------------------------------------
@@ -58,7 +59,7 @@ def test_an_idle_opencode_box_under_the_models_common_words_takes_the_line():
     shown = OpenCodeHarness().screen(text)
     assert shown.box == "" and shown.working is False and shown.queued == 0
     rows = shown.text.rstrip("\n").split("\n")
-    frame = composer_frames.typing_frame("opencode", rows)
+    frame = composer_frames.typing_frame("opencode", rows, "1.19.5")
     assert [rows[y].strip()[:1] for y in frame] == ["┃"] * len(frame), "the box's bars and its status row alone"
     assert "Build auto" in rows[frame[-1]] and WORDS not in "\n".join(rows[y] for y in frame)
     assert acts._kind(text) is not None, "the whole screen still reads as a permission"
@@ -88,7 +89,7 @@ def test_a_dialog_drawn_above_an_idle_opencode_box_is_read_and_refused(dialog):
     text = above_box(opencode(reply="Done."), dialog, "opencode")
     shown = OpenCodeHarness().screen(text)
     assert shown.box == "", "the box is still read, and empty"
-    assert acts.typing_frame(shown, "opencode") is None
+    assert acts.typing_frame(shown, "opencode", "1.19.5") is None
     reason = guarded(text, "opencode")
     assert reason is not None and "its screen reads as a question that grants a permission" in reason
     assert "the program's own input frame" not in reason
@@ -106,11 +107,11 @@ def test_an_opencode_screen_whose_frame_is_not_read_as_measured_reads_whole_as_b
             else (FIXTURES / "opencode/1.19.5/working.txt").read_text()
     else:
         rows = opencode().rstrip("\n").split("\n")
-        frame = composer_frames.typing_frame("opencode", rows)
+        frame = composer_frames.typing_frame("opencode", rows, "1.19.5")
         rows[frame[1]] = rows[frame[1]].replace("┃", "┃  a draft line", 1)
         text = "\n".join(rows) + "\n"
     shown = OpenCodeHarness().screen(text)
-    assert acts.typing_frame(shown, "opencode") is None
+    assert acts.typing_frame(shown, "opencode", "1.19.5") is None
     reason = guarded(text, "opencode")
     assert reason is not None and "the whole screen says" in reason
 
@@ -127,21 +128,21 @@ def test_an_idle_pi_box_under_the_models_common_words_takes_the_line():
     shown = PiHarness().screen(text)
     assert shown.box == "" and shown.working is False
     rows = shown.text.rstrip("\n").split("\n")
-    frame = composer_frames.typing_frame("pi", rows)
+    frame = composer_frames.typing_frame("pi", rows, "0.79.0")
     assert rows[frame[0]].startswith("─") and rows[frame[-1]].startswith("─"), "its two rules and the rows between"
     assert acts._kind(text) is not None and guarded(text, "pi") is None
 
 
 @pytest.mark.parametrize("fixture", ["0.79.0/idle-256.txt", "0.74.2/idle.txt", "0.74.2/idle-long-transcript.txt"])
 def test_every_measured_idle_pi_screen_takes_the_line(fixture):
-    assert guarded((FIXTURES / "pi" / fixture).read_text(), "pi") is None
+    assert guarded((FIXTURES / "pi" / fixture).read_text(), "pi", version=fixture.split("/")[0]) is None
 
 
 def test_a_dialog_drawn_above_an_idle_pi_box_is_read_and_refused():
     text = above_box(pi(reply="Done."), [" Allow the tool to write the file?", " ↑↓ select  enter confirm  esc cancel"],
                      "pi")
     shown = PiHarness().screen(text)
-    assert shown.box == "" and acts.typing_frame(shown, "pi") is None
+    assert shown.box == "" and acts.typing_frame(shown, "pi", "0.79.0") is None
     reason = guarded(text, "pi")
     assert reason is not None and "the whole screen says" in reason
 
@@ -151,7 +152,7 @@ def test_a_pi_screen_whose_frame_is_not_drawn_as_measured_reads_whole_as_before(
     footer = max(y for y, row in enumerate(rows) if row.strip())
     del rows[footer - 1]  # no working directory between the bottom rule and the footer
     text = "\n".join(rows) + "\n"
-    assert composer_frames.typing_frame("pi", text.rstrip("\n").split("\n")) is None
+    assert composer_frames.typing_frame("pi", text.rstrip("\n").split("\n"), "0.79.0") is None
     reason = guarded(text, "pi")
     assert reason is not None and "the whole screen says" in reason
 
@@ -166,4 +167,5 @@ def test_a_line_that_itself_grants_a_permission_is_refused_into_an_idle_pi_box()
 @pytest.mark.parametrize("program", [None, "claude", "codex", "grok", "antigravity", "muse", "fake"])
 def test_no_other_program_names_an_input_frame(program):
     for text in (opencode(), pi()):
-        assert composer_frames.typing_frame(program, text.rstrip("\n").split("\n")) is None
+        for version in ("1.19.5", "0.74.2", "0.79.0", None):
+            assert composer_frames.typing_frame(program, text.rstrip("\n").split("\n"), version) is None

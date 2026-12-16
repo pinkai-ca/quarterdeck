@@ -7,7 +7,10 @@ Only Grok draws its composer so; every other program names none.
 A typed line goes into a box, not a dialog. OpenCode and pi draw their box with no frame the guard takes for a
 dialog's top, so the guard read their whole screen, the model's own earlier words included. Their adapters name the
 rows of their own input frame instead (typing_frame), which the guard reads alone on an idle screen whose box is read
-and empty with no dialog drawn.
+and empty with no dialog drawn. A frame is matched by its layout, and a later release could draw the same layout with
+a question above it that the measured one never showed; so the frame is named only for a launched version whose frame
+was measured (each adapter's TYPING_FRAME_VERSIONS). Adopting a new release means measuring its frame, and its
+permission question still refused under the frame, then adding its version there.
 """
 from __future__ import annotations
 
@@ -20,14 +23,16 @@ def own_composer(program: str | None, rows: list[str]) -> tuple[int, int] | None
     return None
 
 
-def typing_frame(program: str | None, rows: list[str]) -> list[int] | None:
+def typing_frame(program: str | None, rows: list[str], version: str | None) -> list[int] | None:
     """The rows of the program's own input frame that the typing guard reads, as its adapter's screen reader names
-    them: OpenCode's and pi's measured frames; None for every other program, and wherever the frame is not drawn as
-    measured."""
+    them: OpenCode's and pi's measured frames, on a launched VERSION whose frame was measured; None for every other
+    program, for a version unmeasured, unknown or unreadable, and wherever the frame is not drawn as measured."""
     if program == "opencode":
-        from . import opencode
-        return opencode.typing_rows(rows)
-    if program == "pi":
-        from . import pi
-        return pi.typing_rows(rows)
-    return None
+        from . import opencode as adapter
+    elif program == "pi":
+        from . import pi as adapter
+    else:
+        return None
+    if not isinstance(version, str) or version not in adapter.TYPING_FRAME_VERSIONS:
+        return None
+    return adapter.typing_rows(rows)

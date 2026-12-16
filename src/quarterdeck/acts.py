@@ -316,8 +316,8 @@ DIALOG_HINT = re.compile(
     r"accept|choose)\b", re.I)
 
 
-def typing_frame(screen, program: str | None) -> list[str] | None:
-    """The rows a typed line is read under where the program's own input frame is measured
+def typing_frame(screen, program: str | None, version: str | None) -> list[str] | None:
+    """The rows a typed line is read under where the program's own input frame is measured on its launched VERSION
     (composer_frames.typing_frame) and the screen is idle: the box read and empty, not working, nothing queued, no
     interruption or unknown layout, and no dialog drawn anywhere (no dialog's top frame, no dialog's key hint). None
     otherwise: the whole screen, or the dialog's frame, is read as before."""
@@ -326,7 +326,7 @@ def typing_frame(screen, program: str | None) -> list[str] | None:
             or screen.unknown or screen.starting or screen.fresh):
         return None
     rows = screen.text.rstrip("\n").split("\n")
-    frame = frame_of(program, rows)
+    frame = frame_of(program, rows, version)
     if not frame:
         return None
     if any(TOP_FRAME.match(row) or DIALOG_HINT.search(normalised(row)) or HINT.search(normalised(row))
@@ -335,10 +335,20 @@ def typing_frame(screen, program: str | None) -> list[str] | None:
     return [rows[y] for y in frame]
 
 
-def _read(screen, choice: str | None, program: str | None) -> tuple[list[str], str]:
-    """The dialog's rows the guard reads, and where they start (region). A typed line on an idle screen with a
-    measured input frame is read under that frame alone (typing_frame)."""
-    if choice is None and (frame := typing_frame(screen, program)) is not None:
+def launched_version(seat, launched) -> str | None:
+    """The program version the seat's own launch recorded, where that launch is read as the seat's program's own
+    (record_owner.launch_reader); None where it is not, or records none."""
+    from . import record_owner
+    if launched is None or record_owner.launch_reader(launched) != seat.harness.name:
+        return None
+    version = getattr(launched, "version", None)
+    return version if isinstance(version, str) else None
+
+
+def _read(screen, choice: str | None, program: str | None, version: str | None = None) -> tuple[list[str], str]:
+    """The dialog's rows the guard reads, and where they start (region). A typed line on an idle screen with an
+    input frame measured on the launched version is read under that frame alone (typing_frame)."""
+    if choice is None and (frame := typing_frame(screen, program, version)) is not None:
         return frame, "the program's own input frame"
     rows = screen.text.rstrip("\n").split("\n")
     at = next((y for y, row in enumerate(rows) if choice and choice in row), None) if choice else None
@@ -359,9 +369,11 @@ def accepts_terms(screen, choice: str, program: str | None) -> tuple[str, str | 
     return None
 
 
-def guard(screen, choice: str | None = None, line: str | None = None, program: str | None = None) -> str | None:
+def guard(screen, choice: str | None = None, line: str | None = None, program: str | None = None,
+          version: str | None = None) -> str | None:
     """Why this act is not a systems seat's, or None: by the screen's measured form, then the choice or the line
-    itself, then the dialog's words. A screen that cannot be classified is refused."""
+    itself, then the dialog's words. A screen that cannot be classified is refused. VERSION is the program's launched
+    version, which names a measured input frame for a typed line (typing_frame); None reads as unknown."""
     from .harness.types import ControlInterruption, _cells
     known = screen.interruption
     if known is not None:
@@ -389,7 +401,7 @@ def guard(screen, choice: str | None = None, line: str | None = None, program: s
             return "the line holds the shape of a key or token: it types a password"
         if found := _kind(line):
             return f"the line {line!r} {found[0]} ({found[1]!r})"
-    read, where = _read(screen, choice, program)
+    read, where = _read(screen, choice, program, version)
     if not any(row.strip() for row in read) or any(_cells(row) is None for row in read):
         return "its screen cannot be classified (blank, or characters the reader cannot measure)"
     if choice is None:
@@ -836,7 +848,7 @@ def type_line(service, seat, line: str, caller: str | None) -> str:
         box_text = masked_box(screen.box)  # masked first, so that the cut cannot leave part of a key unmatched
         shown = box_text if len(box_text) <= 80 else box_text[:77] + "..."
         return f"refused: {seat.name}'s box is not empty, it shows {shown!r}; nothing is typed"
-    if reason := guard(screen, line=line, program=seat.harness.name):
+    if reason := guard(screen, line=line, program=seat.harness.name, version=launched_version(seat, launched)):
         told, owner = tell(service, seat, launched, caller, f"type {line!r}", reason, screen)
         return _refusal(reason, owner, "typed", told)
     pane, screen = _settled(door, screen)
