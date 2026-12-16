@@ -3090,7 +3090,8 @@ class _Reader(JsonLinesReader):
                 self.task_queue.observe_lineage(entry)
             if private_relaunch or remote_disposition == 'event':
                 return
-            if not data_flow_metadata(entry) or self.metadata_session not in (None, entry['sessionId']):
+            if (not (data_flow_metadata(entry) or self.marked_read_bookkeeping(entry))
+                    or self.metadata_session not in (None, entry['sessionId'])):
                 self.tools_known = False
                 if mixed_remote_input(entry) and entry['sessionId'] == self.remote_input.session:
                     self.mixed_remote = True
@@ -3941,6 +3942,50 @@ class _Reader(JsonLinesReader):
                         True if native_end and turn.get('normal_output') else None),
         )
 
+    def marked_read_bookkeeping(self, entry) -> bool:
+        """The ordinary reading knows no marked Read row: every reader but the one below keeps it tools-unknown."""
+        return False
+
+
+class _MarkedReadExecution(_Reader):
+    """For a requested refresh's fallback alone (ClaudeHarness.refresh_tools_at_rest): a separate, uncached reread of
+    execution that knows two measured 2.1.331 bookkeeping rows of the record's own session, which the quiet reader
+    already proves. One is the plain row holding one native Read event marked no_message, alone
+    (_marked_bookkeeping). The other is a compaction snapshot restating only such Reads already read so, earlier
+    (_marked_read_restated; a Remote Control input in it is never counted here, so it stays unknown). Each still passes
+    every other observer; nothing is dropped, and an unknown already set stays set. Every other data-flow form, another
+    session or another writer stays tools-unknown, and data_flow_metadata, the receipt reader, the queues and the
+    callbacks read these rows as before."""
+
+    def __init__(self, record: Path, snapshot=None, binding=UNBOUND):
+        self.root_version = None  # the last explicit version of a root row of the record's own session
+        self.marked_reads = set()  # the marked Read events read alone in a plain row
+        self.marked_rows = 0  # the rows this reading knew that the ordinary reading does not
+        super().__init__(record, snapshot, binding)
+
+    def take(self, entry: dict, *, line=None) -> None:
+        if (isinstance(entry, dict) and linked_root(entry, self.record.stem)
+                and isinstance(entry.get('version'), str) and entry['version']):
+            self.root_version = entry['version']
+        super().take(entry, line=line)
+
+    def marked_read_bookkeeping(self, entry) -> bool:
+        session = self.record.stem
+        if (entry is self.unterminated or entry.get('sessionId') != session
+                or self.binding.measured('remote-wake', self.root_version) != LINKED_VERSION):
+            return False
+        flagged = _marked_bookkeeping(entry, session)
+        if flagged is not None and 'snapshot' not in entry and data_flow_metadata(flagged):
+            reads = _marked_reads(entry, flagged)
+            if not reads:
+                return False  # a marked SendMessage row: not this reading's form
+            self.marked_reads |= reads
+        elif not _marked_read_restated(entry, session, self.marked_reads, set()):
+            return False
+        self.marked_rows += 1
+        return True
+
+
 state = _Reader.read_state
 turns = _Reader.read_turns
 read = _Reader.read
@@ -4470,18 +4515,26 @@ class ClaudeHarness(Harness):
 
     @staticmethod
     def refresh_tools_at_rest(record, launch, *, snapshot=None) -> bool:
-        """Reread execution evidence, including the measured history note."""
+        """Reread execution evidence, including the measured history note. Where the ordinary reading cannot prove
+        rest, a separate uncached reread that knows the measured marked Read rows (_MarkedReadExecution) may, with or
+        without a history note, but only where it knew at least one of them and proves the same rest on its own."""
         if launch.version != LINKED_VERSION:
             return False
+
+        def at_rest(state):
+            return state.turn_open is False and state.pending_tools == () and not state.active_tools
+
         with json_record._read_lock:
             projected = snapshot is not None
             if not projected:
                 snapshot = claude_record.parse(record)
-            reader = _Reader.for_snapshot(record, snapshot)
-            if not snapshot.ends_newline or not (projected or reader.refresh_history_note):
+            if not snapshot.ends_newline:
                 return False
-            state = reader.state(read_history_note=True)
-            return state.turn_open is False and state.pending_tools == () and not state.active_tools
+            reader = _Reader.for_snapshot(record, snapshot)
+            if (projected or reader.refresh_history_note) and at_rest(reader.state(read_history_note=True)):
+                return True
+            reread = _MarkedReadExecution(record, snapshot)
+            return reread.marked_rows > 0 and at_rest(reread.state(read_history_note=True))
 
     @staticmethod
     def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest,
