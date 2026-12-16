@@ -4555,6 +4555,14 @@ class Service:
             return None
 
     def _background_notices_proved(self, seat: Seat) -> tuple[str | None, str | None]:
+        """_background_notices_reading, failing closed: any exception it did not expect holds the move in one fixed
+        reason and never reaches the move itself."""
+        try:
+            return Service._background_notices_reading(self, seat)
+        except Exception:
+            return None, 'the proof failed'
+
+    def _background_notices_reading(self, seat: Seat) -> tuple[str | None, str | None]:
         """The move of a person's seat at its wall past background notices: (risk, None) where it passes, naming the
         items and tasks at risk by fixed kind and count; (None, reason) where it holds, naming why in fixed words;
         (None, None) where it does not apply (a crew seat, no wall, no queue in doubt).
