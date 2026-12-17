@@ -32,7 +32,7 @@ def receipt(selection):
 
 
 def test_canonical_groups_are_whole_existing_files_and_already_expanded_lists_are_stable():
-    assert len(set(standing.FILES)) == len(standing.FILES) == 66  # the 37 before (the callers' audit among them), then 29 delivery callers
+    assert len(set(standing.FILES)) == len(standing.FILES) == 67  # the 37 before (the callers' audit among them), then 30 delivery callers
     assert all(name.startswith('tests/') and name.endswith('.py') and (TOP / name).is_file()
                for name in standing.FILES)
     usual = standing.ordinary(TOP)  # FILES, and the slow callers where this checkout's service may have changed
