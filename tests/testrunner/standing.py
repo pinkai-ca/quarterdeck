@@ -10,6 +10,9 @@ GROUPS = {
         'tests/unit/test_adapter_boundary.py',
         'tests/unit/test_storage_writes.py',
         'tests/unit/test_alarm_recipients.py',
+        # The audit that keeps the delivery callers below whole: standing itself, so that a change adding a caller
+        # in a new test file meets it in its own focused run.
+        'tests/unit/test_standing_delivery_callers.py',
     ),
     'CLI size': (
         'tests/unit/test_installed_copy_protocol.py',
@@ -76,6 +79,7 @@ GROUPS = {
         'tests/integration/test_marked_handoff_carriage.py',
         'tests/integration/test_refresh_handoff_held.py',
         'tests/integration/test_seat_exit_orders.py',
+        'tests/integration/test_self_replies.py',
         'tests/integration/test_structure_outcome.py',
         'tests/integration/test_upgrade_rebrief.py',
         'tests/unit/test_codex_fast_draft_delivery.py',

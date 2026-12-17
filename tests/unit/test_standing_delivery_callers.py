@@ -38,15 +38,25 @@ def select(*items, top=TOP, lane=None, claude=False):
 
 def test_every_direct_caller_is_standing_in_exactly_one_set():
     found = callers()
-    assert len(found) == 37
+    assert len(found) == 38
     every = standing.FILES + standing.SERVICE_CHANGED + standing.CLAUDE_ONLY
-    assert found <= set(every) and len(set(every)) == len(every) == 72  # each in exactly one set
-    assert len(standing.FILES) == 64 and len(standing.SERVICE_CHANGED) == 3 and len(standing.CLAUDE_ONLY) == 5
+    assert found <= set(every) and len(set(every)) == len(every) == 74  # each in exactly one set
+    assert len(standing.FILES) == 66 and len(standing.SERVICE_CHANGED) == 3 and len(standing.CLAUDE_ONLY) == 5
     assert set(HELPER_OR_ALIAS) <= set(standing.FILES) | set(standing.SERVICE_CHANGED)  # ordinary, not Claude-only
     callers_group = standing.GROUPS['Delivery callers']
-    assert list(standing.GROUPS)[-1] == 'Delivery callers' and len(callers_group) == 28
+    assert list(standing.GROUPS)[-1] == 'Delivery callers' and len(callers_group) == 29
     assert callers_group[0] == 'tests/unit/test_stop_wake_composition.py'
     assert all((TOP / name).is_file() for name in every)
+
+
+def test_the_audit_itself_is_ordinary_standing_and_leaves_the_three_laws_first():
+    """Run in every focused selection, so a caller added in a new test file fails its own change's run."""
+    audit = str(Path(__file__).resolve().relative_to(TOP))
+    assert audit in standing.GROUPS['Repository checks'] and audit in standing.ordinary(TOP)
+    assert audit not in standing.CLAUDE_ONLY and audit not in standing.SERVICE_CHANGED
+    assert standing.FILES[:3] == ('tests/unit/test_repository.py', 'tests/unit/test_adapter_boundary.py',
+                                  'tests/unit/test_storage_writes.py')  # the preview's laws
+    assert audit in select(OTHER)[0]['targets']
 
 
 def test_by_default_the_claude_only_files_are_never_added_and_are_recorded_as_omitted():
