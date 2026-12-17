@@ -1349,7 +1349,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         elif remote_disposition == 'unbound':
             found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
         queue_empty = not any(phase in ('queued', 'pending') for _, phase in queued)
-        private_relaunch = bash_relaunch.take(row, at, queue_empty=queue_empty)
+        private_relaunch = bash_relaunch.take(row, at, queue_empty=queue_empty, line=line if complete else None)
         if startup.take(row):
             continue
         watch_disposition = watch_completion.take(row, at, queue_empty=queue_empty,
@@ -3419,7 +3419,8 @@ class _Reader(JsonLinesReader):
         remote_disposition = self.remote_input.take(entry, at)
         if remote_disposition == 'unbound':
             self.tools_known = False
-        private_relaunch = self.bash_relaunch.take(entry, at, queue_empty=not self.queued and self.open is None)
+        private_relaunch = self.bash_relaunch.take(entry, at, queue_empty=not self.queued and self.open is None,
+                                                   line=line if entry is not self.unterminated else None)
         if self.remote_control_startup.take(entry):
             return  # bridge status already joins this metadata to the root before its first turn
         watch_disposition = self.watch_completion.take(entry, at, queue_empty=not self.queued,

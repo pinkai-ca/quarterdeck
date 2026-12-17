@@ -2849,6 +2849,21 @@ def bridge_pointer(row):
 
 # The session's metadata run as measured within turns on 2.1.331, in its order; its last row is the bridge pointer.
 METADATA_RUN = ('last-prompt', 'custom-title', 'agent-name', 'mode', 'permission-mode', 'session-owner', 'atis-latch')
+# Each run row's own fields beside its type and session, as measured between a bridged 2.1.331 seat's last-prompt and
+# cost-state before qd restarted it (RESTART_RUN): a non-empty string each, but the latch's, which is empty.
+RESTART_RUN_FIELDS = (('custom-title', ('customTitle',)), ('agent-name', ('agentName',)), ('mode', ('mode',)),
+                      ('permission-mode', ('permissionMode',)), ('session-owner', ('accountUuid', 'organizationUuid')),
+                      ('atis-latch', ('atis',)))
+
+
+def restart_run_row(row, place, session):
+    """Whether ROW is the run's row at PLACE (RESTART_RUN_FIELDS) of SESSION, in its exact measured form."""
+    kind, fields = RESTART_RUN_FIELDS[place]
+    if row.get('type') != kind or row.keys() != {'type', 'sessionId', *fields} or row['sessionId'] != session:
+        return False
+    if kind == 'atis-latch':
+        return row['atis'] == ''
+    return all(isinstance(row[key], str) and row[key] for key in fields)
 
 
 def run_bridge(row, previous, session):
@@ -2959,6 +2974,8 @@ class RemoteWatchExit(WatchExit):
     notice: str = ''
     status: str = ''
     bash_tools: bool = False  # its tools-used was exactly ['Bash'] of this session: read by the restart fork alone
+    metadata_run: bool = False  # opened past the restart metadata run: only the kill pair, tools-used and the restart
+    # fork continue it; the remote resume's lineage arm never does (advance_remote)
 
     @property
     def steps(self):
@@ -3004,6 +3021,9 @@ class BashRelaunchQueue:
         self.bridge = None
         self.bridge_events = set()
         self.checkpoint = None
+        self.run = None  # (place, line, turn end, owner pair) while the restart metadata run is read (remember)
+        self.pointer = None  # the last exact bridge pointer row of this session, whole (the restart run's own repeats it)
+        self.line = None  # the physical line of the row being taken, where the walk gives it
         self.after_link = None
         self.after_status = None
         self.undated_remote_input = False
@@ -3090,8 +3110,10 @@ class BashRelaunchQueue:
         return self.exit is not None and (
             self.exit.phase not in ('exited', 'between-launches') or self.exit.upgrade_bridge is not None)
 
-    def take(self, row, at, *, queue_empty):
-        """Consume only a proved native carrier, leaving every other queue operation to its reader."""
+    def take(self, row, at, *, queue_empty, line=None):
+        """Consume only a proved native carrier, leaving every other queue operation to its reader. LINE is the row's
+        physical line, where the walk gives one: only the restart metadata run reads it (remember)."""
+        self.line = line
         self.undated_remote_input = False
         continued = self.remote_continuation(row)
         checkpoint = self.remote_checkpoint(row)
@@ -3144,20 +3166,58 @@ class BashRelaunchQueue:
 
     def remember(self, row):
         previous, self.checkpoint = self.checkpoint, None
+        run, self.run = self.run, None
         if row.get('sessionId') != self.session:
             return
         kind = row.get('type')
+        if self.restart_run(row, previous, run):
+            return
         if kind == 'bridge-session':
             self.bridge_seen = True
             self.bridge = row['bridgeSessionId'] if bridge_pointer(row) else None
+            self.pointer = dict(row) if bridge_pointer(row) else None
         elif kind == 'system' and row.get('subtype') == 'bridge_status':
             self.bridge_seen = True
         elif kind == 'data-flow-records' and (event := bridge_link_event(row, snapshot='snapshot' in row)):
             self.bridge_events.add(event)
         elif self.turn_end is not None and self.last_prompt(row, self.turn_end[1]):
             self.checkpoint = 'last-prompt'
+            if self.line is not None:
+                self.run = 0, self.line, self.turn_end, None
         elif previous == 'last-prompt' and cost_checkpoint(row):
             self.checkpoint = 'cost-state'
+
+    def restart_run(self, row, previous, run):
+        """Measured on a bridged 2.1.331 seat that qd restarted (its sixth proof run): between the dying launch's
+        last-prompt and cost-state, the session's metadata run (RESTART_RUN_FIELDS, then the bridge pointer it already
+        holds, repeated whole, whose owner pair is the session-owner's), each row in its exact form on the physical line
+        right after the last, under the same timed turn end.
+        The cost-state right after it is the checkpoint 'cost-state-run', which only a 2.1.331 watch's remote exit
+        reads, and only qd's restart fork continues (restart_checkpoint). A row out of place, a gap of a line, a blank
+        or unread line or a line the walk did not give, ends the run, and the checkpoint is not made."""
+        if run is None or self.line is None or self.line != run[1] + 1 or self.turn_end != run[2]:
+            return False
+        place, _, turn_end, owner = run
+        if place < len(RESTART_RUN_FIELDS):
+            if not restart_run_row(row, place, self.session):
+                return False
+            if row['type'] == 'session-owner':
+                owner = row['accountUuid'], row['organizationUuid']
+            self.run = place + 1, self.line, turn_end, owner
+            return True
+        if place == len(RESTART_RUN_FIELDS):
+            # The pointer repeats the last one whole, and names the run's own owner pair.
+            if not (bridge_pointer(row) and row['sessionId'] == self.session and self.pointer is not None
+                    and row == self.pointer and self.bridge == row['bridgeSessionId']
+                    and owner == (row['ownerAccountUuid'], row['ownerOrganizationUuid'])):
+                return False
+            self.bridge_seen = True
+            self.run = place + 1, self.line, turn_end, owner
+            return True
+        if cost_checkpoint(row):
+            self.checkpoint = 'cost-state-run'
+            return True
+        return False
 
     def _linked(self, version):
         """LINKED_VERSION, or the reading's admitted release where the bash-restart gate admits it."""
@@ -3204,12 +3264,15 @@ class BashRelaunchQueue:
             return True
         if task.watch is None or text != shell_notice_text(task, 'killed'):
             return False
-        bridge = self.bridge if self.checkpoint == 'cost-state' else None
+        run = self.checkpoint == 'cost-state-run'  # the restart metadata run's checkpoint (restart_run)
+        bridge = self.bridge if self.checkpoint == 'cost-state' or run else None
+        if run and self.version != LINKED_VERSION:
+            return False
         if self.version == VERSION:
             # The older launch's exit is shared with its native same-version resume.
             self.exit = WatchExit(task, 'killed-enqueued', at, self.turn_end[1], upgrade_bridge=bridge)
         elif bridge is not None and self.version == LINKED_VERSION:  # the remote exit: measured on it alone
-            self.exit = RemoteWatchExit(task, 'remote', at, self.turn_end[1], bridge=bridge)
+            self.exit = RemoteWatchExit(task, 'remote', at, self.turn_end[1], bridge=bridge, metadata_run=run)
         else:
             return False
         return True
@@ -3397,6 +3460,8 @@ class BashRelaunchQueue:
         step = steps[exit.position]
         if task.invalid or task.call in self.background.unknown_calls:
             return None
+        if exit.metadata_run and step not in ('kill-dequeue', 'tools-used'):
+            return None  # past the restart metadata run only qd's restart fork continues (restart_checkpoint)
         timed = step in ('kill-dequeue', 'stop-enqueue', 'stop-dequeue', 'notice', 'bridge-status')
         if timed and (at is None or at <= exit.at):
             return None
