@@ -1,5 +1,5 @@
-"""Dormant Antigravity release route, with the measured archive layout. No transport, launcher, scheduler or default
-writer.
+"""Dormant Antigravity release route, with the measured archive layout and its bounded fresh transfer. No launcher,
+scheduler or default writer, and nothing builds the adapter.
 
 Shaped as the Grok route is (grok_release), for the other unsigned, single-source program: the daily dispatcher owns
 the original Look; daily discovery stages a new version and, at the fixed wait end, the caller supplies the saved
@@ -20,7 +20,10 @@ not proven. So:
   (a lower latest or an unreadable manifest holds), and the archive is read again in full. Another storage
   generation or MD5 at the same URL is a change (a replacement), and so is a complete read of the recorded length
   whose SHA-512 differs; the same metadata proves nothing. A known version's changed entry is checked before any other
-  shortcut. Every change alarms Security and the desk and holds;
+  shortcut. Every change alarms Security and the desk and holds. A direct 403, 404 or 410 for the archive suspends
+  progress and decides nothing by itself: once, at least a minute later and within the same budget, the whole
+  comparison runs again, the manifest first. Meeting the absence again is a change (the archive missing); a fully
+  verified recovery passes; anything else holds without an alarm. No absence outlives its comparison;
 - the watch, for a day after the move, hourly: the listing, then a full fresh read of the archive with its SHA-512,
   revalidated past every cache. Once a newer one is latest, 'object only, not listed', with both manifests kept as
   data. A changed entry, a valid lower latest or, after a supersession, an equal one (a publisher rollback), another
@@ -36,18 +39,24 @@ nothing else, which LAYOUT ships as the adapter's default; no redirect on either
 404; the listings tried were refused. A transfer supplies a closing response with status, url, raw header pairs and
 read(n); it must enforce the supplied limits (including the deadline on blocking I/O), verify TLS, follow no
 redirect, expose unmodified bytes and, asked to revalidate, have every cache on the way revalidate with the origin.
+Transfer is that transfer: the Claude and Codex routes' own curl transport (claude_release), confined to the two
+fixed URL forms, with no-cache request directives, its pipes bounded and drained, and its process ended and reaped
+on every exit.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import gzip
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+from selectors import DefaultSelector, EVENT_READ
 import stat
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -57,6 +66,7 @@ import zlib
 from .. import program_bundle, release_chain as chain, release_discovery as discovery, write_bound
 from ..post_dir import _rename_noreplace
 from ..ship import ProgramPin, ShipError
+from . import claude_release as transport
 from .release_sources import wait_end
 
 
@@ -77,7 +87,8 @@ HOUR = timedelta(hours=1)
 DAY = 24 * HOUR
 WINDOW = timedelta(minutes=chain.DEADLINES['verified'])
 RECIPIENTS = ('security', 'desk')  # roles, resolved by the supplied alarm sender
-MISSING = 'archive missing on reread'
+MISSING = 'archive missing on reread'  # a direct absence met again by a whole comparison a minute later
+ABSENT = 'archive absent on reread, unconfirmed'  # one direct absence: progress suspended, nothing decided
 REPLACED = 'archive object replaced'  # another storage generation or MD5 at the same URL
 CHANGED_BYTES = 'published SHA-512 changed'
 CHANGED_MANIFEST = 'published manifest changed'
@@ -90,6 +101,10 @@ GONE = (403, 404, 410)  # a direct answer at the allowed origin that the object 
 LOWER = 'latest lower than this version'
 LISTED, UNAVAILABLE, HIGHER = 'listed', 'manifest unavailable', 'latest higher'  # the publisher's listing, as read
 NOT_LISTED = 'object only, not listed'  # the evidence class of a published version after a newer one is latest
+RETRY_SECONDS = discovery.RETRY.total_seconds()
+TRANSFER_FLOOR = 0.01  # curl's --max-time is written to the millisecond, and a zero there would mean no limit
+EARLY_BYTES = transport.BLOCK  # body bytes held while the final header block is still incomplete
+REVALIDATE = {'Cache-Control': 'no-cache', 'Pragma': 'no-cache'}  # every cache on the way revalidates with the origin
 
 
 class Hold(ValueError):
@@ -102,6 +117,15 @@ class Changed(Hold):
 
 class Unconfirmed(Hold):
     """No proof either way: wrong length, an interrupted read, a redirect, TLS or server failure."""
+
+
+class Absent(Hold):
+    """One direct 403, 404 or 410 at the recorded URL: no decision until a whole comparison a minute later meets it
+    again (Adapter._compare), or the hour's confirmation does (Adapter._tick)."""
+
+
+class Unreachable(OSError):
+    """A transport failure, by a fixed reason. It proves nothing about the source."""
 
 
 def require(ok, reason):
@@ -271,6 +295,157 @@ def chunks(response, limit, left):
         yield block
 
 
+def allowed(url):
+    """Only the two fixed forms: the manifest's one URL, and an archive URL on the measured host and path."""
+    return isinstance(url, str) and (url == MANIFEST or ARCHIVE.fullmatch(url) is not None)
+
+
+def _seconds(remaining):
+    seconds = remaining()
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+        raise Unreachable('transfer expired')
+    return seconds
+
+
+def _final(raw):
+    """The end of the first complete header block that is not interim (1xx), or None while there is none."""
+    end = 0
+    while (cut := raw.find(b'\r\n\r\n', end)) >= 0:
+        found = re.match(rb'HTTP/1\.[01] ([1-5][0-9]{2})(?:[ \r]|\Z)', raw[end:cut])
+        if found is None:
+            raise Unreachable('malformed response headers')
+        end = cut + 4
+        if not found[1].startswith(b'1'):
+            return end
+    return None
+
+
+class _Response:
+    """One curl transfer's response: both pipes drained under the supplied deadline, the headers (interim blocks
+    and trailers included) within their bound, the body within its limit, and the body's end a success only once
+    curl has exited cleanly."""
+
+    def __init__(self, process, header_fd, url, limit, header_limit, remaining):
+        self.process, self.header_fd, self.body_fd = process, header_fd, process.stdout.fileno()
+        self.url, self.limit, self.header_limit, self.remaining = url, limit, header_limit, remaining
+        self.raw, self.early, self.count, self.ended = bytearray(), bytearray(), 0, False
+        self.status = self.headers = None
+        self.streams = DefaultSelector()
+        self.streams.register(header_fd, EVENT_READ)
+        self.streams.register(self.body_fd, EVENT_READ)
+
+    def _open(self, fd):
+        return fd in self.streams.get_map()
+
+    def _pump(self):
+        ready = self.streams.select(_seconds(self.remaining))
+        if not ready:
+            raise Unreachable('transfer expired')
+        for key, _ in ready:
+            if key.fd == self.header_fd:
+                room = self.header_limit - len(self.raw)
+                chunk = os.read(key.fd, room + 1)
+                if len(chunk) > room:
+                    raise Unreachable('response headers exceeded their bound')
+                self.raw += chunk
+            else:
+                chunk = os.read(key.fd, transport.BLOCK)
+                self.count += len(chunk)
+                if self.count > self.limit:
+                    raise Unreachable('response exceeded its bound')
+                self.early += chunk
+            if not chunk:
+                self.streams.unregister(key.fd)
+
+    def start(self):
+        while (end := _final(self.raw)) is None:
+            if not self._open(self.header_fd):
+                raise Unreachable('response headers incomplete')
+            self._pump()
+            if len(self.early) > EARLY_BYTES:
+                raise Unreachable('body before its headers exceeded its bound')
+        try:
+            status, message = transport._response(bytes(self.raw[:end]))
+        except transport.Held:
+            raise Unreachable('malformed response headers') from None
+        if status is None:
+            raise Unreachable('malformed response headers')
+        self.status, self.headers = status, list(message.items())
+
+    def read(self, n=-1):
+        if n == 0:
+            return b''
+        size = transport.BLOCK if n is None or n < 0 else min(n, transport.BLOCK)
+        while not self.early and self._open(self.body_fd):
+            self._pump()
+        if self.early:
+            block = bytes(self.early[:size])
+            del self.early[:size]
+            return block
+        self._end()
+        return b''
+
+    def _end(self):
+        if self.ended:
+            return
+        while self._open(self.header_fd):
+            self._pump()
+        try:
+            code = self.process.wait(timeout=_seconds(self.remaining))
+        except subprocess.TimeoutExpired:
+            raise Unreachable('transfer expired') from None
+        if code == 28:
+            raise Unreachable('transfer expired')
+        if code == 63:
+            raise Unreachable('response exceeded its bound')
+        if code:
+            raise Unreachable('transfer failed')
+        self.ended = True
+
+    def close(self):
+        """Never wait on a child that may still be writing: end it first, so curl's own exit reaps at once."""
+        try:
+            if self.process.poll() is None:
+                self.process.kill()
+        finally:
+            self.streams.close()
+
+
+class Transfer:
+    """The bounded fresh transfer for this route, the Claude and Codex routes' own curl transport (claude_release._curl
+    and its header parser, unchanged): curl's configuration file off, no proxy for any host, HTTPS only, HTTP/1.1,
+    TLS verified by curl's default, no redirect followed (a 3xx is returned as its status), no credential or cookie,
+    no content decoding asked for, and the request directives no-cache. HOME is a fresh empty folder in the runtime,
+    removed afterwards. Only GET, the two fixed URL forms and positive finite bounds are accepted, before anything
+    starts. Every failure of the transport is Unreachable."""
+
+    def __init__(self, runtime, *, curl=None):
+        self.runtime = Path(runtime)
+        self.curl = curl or transport._curl
+
+    @contextmanager
+    def __call__(self, method, url, *, limit, remaining, redirects, proxies, credentials, header_limit, revalidate):
+        require(method == 'GET' and allowed(url) and redirects is False and proxies is False
+                and credentials is False and revalidate is True and callable(remaining)
+                and type(limit) is int and 0 < limit <= discovery.PROGRAM_BYTES
+                and type(header_limit) is int and 0 < header_limit <= discovery.METADATA_BYTES, 'transfer refused')
+        seconds = _seconds(remaining)
+        if seconds < TRANSFER_FLOOR:
+            raise Unreachable('transfer expired')
+        seconds = min(seconds, discovery.ATTEMPT_SECONDS)
+        with ExitStack() as stack:
+            home = stack.enter_context(tempfile.TemporaryDirectory(dir=self.runtime, prefix='.antigravity-transfer-'))
+            stage = stack.enter_context(discovery.directory(Path(home), 0o700))
+            try:
+                process, header_fd = stack.enter_context(self.curl(stage, url, dict(REVALIDATE), limit, seconds))
+            except transport.Held:
+                raise Unreachable('transfer unavailable') from None
+            response = _Response(process, header_fd, url, limit, header_limit, remaining)
+            stack.callback(response.close)  # runs before curl's own exit, which then reaps at once
+            response.start()
+            yield response
+
+
 def manifest(transfer, left):
     """The latest entry and the manifest's own bounded bytes, kept as data (text), never trusted beyond the entry."""
     with request(transfer, 'GET', MANIFEST, discovery.METADATA_BYTES, left) as response:
@@ -333,11 +508,11 @@ def archive(transfer, release, left, output=None, expected=None, *, waiting=Fals
     metadata and SHA-256): another storage generation or MD5 is a replacement, decided before the bytes are read; a
     complete read of the recorded length whose SHA-512 differs is a change of bytes; the same metadata proves nothing;
     every other failure is Unconfirmed: a wrong length, an interrupted or expired read, a redirect, TLS or server
-    failure. WAITING: a direct 403, 404 or 410 at the recorded URL is MISSING."""
+    failure. WAITING: a direct 403, 404 or 410 at the recorded URL is Absent, which decides nothing by itself."""
     try:
         with request(transfer, 'GET', release.url, discovery.PROGRAM_BYTES, left) as response:
             return _archive(response, release, left, output, expected, waiting)
-    except (Changed, Unconfirmed):
+    except (Changed, Unconfirmed, Absent):
         raise
     except Hold as error:
         if expected:
@@ -351,7 +526,7 @@ def archive(transfer, release, left, output=None, expected=None, *, waiting=Fals
 
 def _archive(response, release, left, output, expected, waiting):
     if waiting and response.url == release.url and response.status in GONE:
-        raise Changed(MISSING)
+        raise Absent(ABSENT)
     require(response.url == release.url and response.status == 200, 'archive unavailable')
     seen = headers(response)
     if expected and seen.replaced(expected[0]):
@@ -955,6 +1130,7 @@ class Adapter:
     now: Callable
     monotonic: Callable = time.monotonic
     layout: Layout | None = LAYOUT
+    sleep: Callable = time.sleep  # the one wait before a whole comparison confirms or clears a direct absence
 
     @property
     def programs(self):
@@ -1021,19 +1197,40 @@ class Adapter:
         unchanged: a higher latest supersedes it (newest wins), a lower latest or an unreadable manifest holds. Then
         the archive is read in full: another generation or MD5 is a replacement, and a complete read of the recorded
         length with another SHA-512 a change of bytes; anything unconfirmed holds without an alarm. A proved change
-        alarms and holds."""
+        alarms and holds.
+
+        WAITING, a direct 403, 404 or 410 for the archive suspends progress and decides nothing by itself. Once, after
+        a single wait of at least a minute and inside the same attempt (its phase end and reserve), the whole
+        comparison runs again, the manifest first, so that a higher latest still wins and a changed entry is still a
+        change. Meeting the absence again confirms it (MISSING, a change); a fully verified recovery passes; anything
+        else holds without an alarm. No absence outlives this comparison: none is carried to another pass, version or
+        object, nor past a recovery, and no early or repeated wait confirms one."""
         try:
-            listed, current, text = listing(self.transfer, first.release, left)
-            if listed == HIGHER:  # newest wins, at every check before promotion, even after testing starts
-                raise Hold(self._superseded(claim, first, current, text))
-            require(listed != UNAVAILABLE, 'manifest unavailable')
-            require(listed != LOWER, f'{LOWER}, held; no withdrawal inferred')
-            archive(self.transfer, first.release, left, expected=(first.seen, first.raw), waiting=waiting)
+            try:
+                return self._listed_object(claim, first, left, waiting)
+            except Absent:
+                absent, tick = self.now(), self.monotonic()
+                require(left() > RETRY_SECONDS, f'{ABSENT}, no time left to confirm')
+                self.sleep(RETRY_SECONDS)
+                require(self.now() - absent >= discovery.RETRY and self.monotonic() - tick >= RETRY_SECONDS,
+                        f'{ABSENT}, confirmation came early')
+            try:
+                return self._listed_object(claim, first, left, waiting)
+            except Absent:
+                raise Changed(MISSING) from None
         except Changed as error:
             # Marked before the notice is written: a failed notice is still a change.
             if changed is not None:
                 changed.append(str(error))
             raise Hold(self._observed(claim, first.version, first.raw, str(error), watch)) from None
+
+    def _listed_object(self, claim, first, left, waiting):
+        listed, current, text = listing(self.transfer, first.release, left)
+        if listed == HIGHER:  # newest wins, at every check before promotion, even after testing starts
+            raise Hold(self._superseded(claim, first, current, text))
+        require(listed != UNAVAILABLE, 'manifest unavailable')
+        require(listed != LOWER, f'{LOWER}, held; no withdrawal inferred')
+        archive(self.transfer, first.release, left, expected=(first.seen, first.raw), waiting=waiting)
         return listed
 
     def _superseded(self, claim, first, newer, text):
@@ -1667,10 +1864,10 @@ class Adapter:
         try:
             archive(self.transfer, watch.release, rehash, expected=(watch.seen, watch.candidate.raw), waiting=True)
             found = 'present'
-        except Changed as error:
-            if str(error) != MISSING:
-                return self._decided(place, watch, str(error))
+        except Absent:
             found = 'missing'
+        except Changed as error:
+            return self._decided(place, watch, str(error))
         except (OSError, ValueError):
             found = 'unconfirmed'
         if found == 'present' and not confirm:

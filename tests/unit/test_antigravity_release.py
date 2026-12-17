@@ -1,4 +1,5 @@
-"""Generated Antigravity releases, simulated proof and pin changes. No program, transport or network runs.
+"""Generated Antigravity releases, simulated proof and pin changes. No program or network runs: the transfer is
+exercised against generated header and body bytes through local pipes, with curl itself never started.
 
 Every manifest, archive and copy here is generated. The manifest URL, its three fields, the SHA-512 encoding and
 the archive host and path are Security's reading of 24 November 2026; the archive's single executable at its root is
@@ -12,14 +13,17 @@ import base64
 import hashlib
 from io import BytesIO
 import json
+import math
 import os
+import re
 import stat
+import subprocess
 import tarfile
 
 import pytest
 
 from quarterdeck import program_bundle, release_chain as chain
-from quarterdeck.harness import antigravity_release as release
+from quarterdeck.harness import antigravity_release as release, claude_release
 from quarterdeck.harness import release_sources
 from quarterdeck.ship import ProgramPin
 
@@ -129,6 +133,17 @@ class Lab:
         self.fail = set()
         self.cut_alarm = False
         self.layout = LAYOUT
+        self.slept = []
+        self.on_sleep = lambda: None
+        self.sleep_moves = ('wall', 'monotonic')  # which clocks the generated minute moves
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        if 'wall' in self.sleep_moves:
+            self.clock += timedelta(seconds=seconds)
+        if 'monotonic' in self.sleep_moves:
+            self.elapsed += seconds
+        self.on_sleep()
 
     def archive(self, members, url=URL, version='1.5.16'):
         self.archives[url] = tarball(members)
@@ -196,7 +211,7 @@ class Lab:
         given = {} if self.layout is DEFAULT else dict(layout=self.layout)
         return release.Adapter(self.runtime, self.transfer, self.sync, lambda: self.current, self.prove,
                                self.publish, self.receipts.get, self.rollback, self.alarm,
-                               lambda: self.clock, lambda: self.elapsed, **given)
+                               lambda: self.clock, lambda: self.elapsed, sleep=self.sleep, **given)
 
     def discover(self, at=None):
         return self.adapter().daily(chain.Look(at or self.clock), ROUTE, CODE, 'generated')
@@ -1128,3 +1143,434 @@ def test_an_expirys_alarm_survives_a_cut_and_is_sent_by_a_later_pass(lab):
     lab.cut_alarm = False
     assert ('1.5.16', 'watch expired, unresolved: check never ran', None) in lab.resume()
     assert lab.roles() == ['security', 'desk'] and lab.sent[0][3] == release.UNABLE
+
+
+# -- a direct absence before promotion: confirmed only by a whole comparison a minute later ---------------------------
+
+PLACES = ['during-wait', 'before-test', 'before-move']
+
+
+def barred(lab, version='1.5.16'):
+    return version + '.changed' in os.listdir(chain.folder(lab.runtime, 'antigravity-watch'))
+
+
+def absent_once(lab, code, then=None):
+    """The next archive read answers CODE directly; THEN runs during the one generated minute."""
+    state = dict(left=1)
+
+    def modify(response):
+        if response.url == URL and state['left']:
+            state['left'] -= 1
+            state['at'] = len(lab.calls)
+            response.status = code
+    lab.modify = modify
+    if then is not None:
+        lab.on_sleep = then
+    return state
+
+
+def absent_always(lab, code):
+    lab.modify = lambda response: response.url == URL and setattr(response, 'status', code)
+
+
+def arrange(lab, where, apply):
+    """Bring the route to WHERE and apply there: a daily look's comparison in the wait, or either reread."""
+    lab.discover()
+    if where == 'during-wait':
+        lab.advance(50000)  # the next UTC day, inside the wait
+        apply()
+        return lab.discover
+    lab.advance(86400)
+    if where == 'before-test':
+        apply()
+    else:
+        lab.after_proof = apply
+    return lab.finish
+
+
+def newer(lab):
+    lab.archives[NEXT] = tarball(MEMBERS + [('share/new', 'file', 0o644, b'new')])
+    lab.manifest = manifest('1.5.17', NEXT, lab.archives[NEXT])
+
+
+@pytest.mark.parametrize('code', [403, 404, 410])
+@pytest.mark.parametrize('where', PLACES)
+def test_one_direct_absence_decides_nothing_and_a_verified_recovery_passes(lab, where, code):
+    armed = []
+    run = arrange(lab, where, lambda: armed.append(absent_once(lab, code)))
+    lab.calls.clear()
+    status = run()
+    assert ('waiting 24 hours' if where == 'during-wait' else 'published') in status
+    assert lab.slept == [release.RETRY_SECONDS] and not lab.sent and not barred(lab)
+    # The absence, then the whole comparison again: the manifest first, then the archive in full.
+    at = armed[0]['at']
+    assert lab.calls[at - 1][:2] == ('GET', URL)
+    assert [call[:2] for call in lab.calls[at:at + 2]] == [('GET', release.MANIFEST), ('GET', URL)]
+
+
+@pytest.mark.parametrize('code', [403, 404, 410])
+@pytest.mark.parametrize('where', PLACES)
+def test_an_absence_met_again_a_minute_later_is_missing_alarmed_and_barred(lab, where, code):
+    run = arrange(lab, where, lambda: absent_always(lab, code))
+    with pytest.raises(release.Hold, match='missing on reread'):
+        run()
+    assert lab.slept == [release.RETRY_SECONDS]  # one wait, never a loop
+    assert [call[:2] for call in lab.calls[-4:]] == [('GET', release.MANIFEST), ('GET', URL)] * 2
+    assert lab.roles() == ['security', 'desk'] and barred(lab) and lab.current == lab.old
+
+
+@pytest.mark.parametrize('where', PLACES)
+def test_a_higher_latest_during_the_minute_still_wins(lab, where):
+    run = arrange(lab, where, lambda: absent_once(lab, 404, then=lambda: newer(lab)))
+    with pytest.raises(release.Hold, match='superseded'):
+        run()
+    assert window_of(lab).superseded['version'] == '1.5.17'
+    assert lab.calls[-1][:2] == ('GET', release.MANIFEST)  # nothing more is read for the superseded version
+    assert lab.slept == [release.RETRY_SECONDS] and not lab.sent and not barred(lab) and lab.current == lab.old
+
+
+@pytest.mark.parametrize('where', PLACES)
+def test_a_changed_entry_during_the_minute_is_decisive(lab, where):
+    def change():
+        lab.manifest = manifest('1.5.16', URL, b'different')
+    run = arrange(lab, where, lambda: absent_once(lab, 404, then=change))
+    with pytest.raises(release.Hold, match='manifest changed'):
+        run()
+    assert lab.roles() == ['security', 'desk'] and barred(lab) and lab.current == lab.old
+
+
+@pytest.mark.parametrize('latest', ['lower', 'unreadable'])
+@pytest.mark.parametrize('where', PLACES)
+def test_a_lower_or_unreadable_manifest_during_the_minute_holds_without_a_decision(lab, where, latest):
+    def change():
+        lab.manifest = (manifest('1.5.15', BASE + '1.5.15-1/linux-x64/cli_linux_x64.tar.gz', b'old')
+                        if latest == 'lower' else b'not json')
+    run = arrange(lab, where, lambda: absent_once(lab, 404, then=change))
+    with pytest.raises(release.Hold, match='latest lower' if latest == 'lower' else 'manifest unavailable'):
+        run()
+    assert not lab.sent and not barred(lab) and lab.current == lab.old
+
+
+@pytest.mark.parametrize('mutation', ['replaced', 'bytes'])
+@pytest.mark.parametrize('where', PLACES)
+def test_a_real_mutation_after_the_absence_stays_decisive(lab, where, mutation):
+    def change():
+        if mutation == 'bytes':
+            flip(lab)
+        else:
+            lab.modify = lambda response: response.url == URL and response.headers.__setitem__(
+                4, ('x-goog-generation', '1797392992988362'))
+    run = arrange(lab, where, lambda: absent_once(lab, 410, then=change))
+    with pytest.raises(release.Hold, match='replaced' if mutation == 'replaced' else 'SHA-512 changed'):
+        run()
+    assert lab.roles() == ['security', 'desk'] and barred(lab) and lab.current == lab.old
+
+
+@pytest.mark.parametrize('issue', [503, 302, 'tls'])
+@pytest.mark.parametrize('where', PLACES)
+def test_an_unconfirmed_read_after_the_absence_holds_without_a_decision(lab, where, issue):
+    def change():
+        def modify(response):
+            if response.url != URL:
+                return
+            if issue == 'tls':
+                raise OSError
+            response.status = issue
+        lab.modify = modify
+    run = arrange(lab, where, lambda: absent_once(lab, 404, then=change))
+    with pytest.raises(release.Hold, match='archive un'):
+        run()
+    assert not lab.sent and not barred(lab) and lab.current == lab.old
+
+
+def test_no_time_left_for_the_minute_holds_without_waiting_or_a_decision(lab):
+    lab.discover()
+    lab.advance(86400 + 570)  # thirty seconds of the check's ten minutes remain
+    absent_always(lab, 404)
+    with pytest.raises(release.Hold, match='no time left to confirm'):
+        lab.finish()
+    assert not lab.slept and not lab.sent and not barred(lab) and lab.current == lab.old
+
+
+@pytest.mark.parametrize('moves', [(), ('wall',), ('monotonic',)])
+def test_a_minute_not_passed_on_both_clocks_confirms_nothing(lab, moves):
+    lab.discover()
+    lab.advance(86400)
+    lab.sleep_moves = moves
+    absent_always(lab, 404)
+    lab.calls.clear()
+    with pytest.raises(release.Hold, match='confirmation came early'):
+        lab.finish()
+    assert [call[:2] for call in lab.calls] == [('GET', release.MANIFEST), ('GET', URL)]  # no second comparison
+    assert lab.slept == [release.RETRY_SECONDS] and not lab.sent and not barred(lab)
+
+
+def test_no_absence_is_carried_to_another_pass(lab):
+    lab.discover()
+    lab.advance(50000)
+    absent_always(lab, 404)
+    lab.sleep_moves = ()
+    with pytest.raises(release.Hold, match='confirmation came early'):
+        lab.discover()  # the daily comparison in the wait: one absence, never confirmed
+    lab.sleep_moves = ('wall', 'monotonic')
+    lab.advance(36400)
+    absent_once(lab, 404)  # a single absence in a later pass is its own, and recovers
+    assert 'published' in lab.finish()
+    assert lab.slept == [release.RETRY_SECONDS] * 2 and not lab.sent and not barred(lab)
+
+
+def test_a_recovery_is_never_bridged_to_a_later_absence(lab):
+    lab.discover()
+    lab.advance(86400)
+    absent_once(lab, 404)
+    lab.after_proof = lambda: absent_once(lab, 410)
+    assert 'published' in lab.finish()
+    assert lab.slept == [release.RETRY_SECONDS] * 2 and not lab.sent and not barred(lab)
+
+
+# -- the transfer, on generated bytes through local pipes; curl itself never starts -------------------------------
+
+def head(status=200, pairs=(('Content-Length', '4'),), interim=False):
+    return ((b'HTTP/1.1 100 Continue\r\n\r\n' if interim else b'') + f'HTTP/1.1 {status} X\r\n'.encode()
+            + b''.join(f'{name}: {value}\r\n'.encode() for name, value in pairs) + b'\r\n')
+
+
+class Process:
+    """A stand-in child: CODE is its exit status, None while it is still writing."""
+
+    def __init__(self, code):
+        read, self.body = os.pipe()
+        self.stdout = os.fdopen(read, 'rb', buffering=0)
+        self.code, self.returncode, self.killed, self.waits = code, None, False, []
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        if self.returncode is None:
+            self.returncode = -9
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.returncode is None:
+            if self.code is None:
+                raise subprocess.TimeoutExpired('curl', timeout)
+            self.returncode = self.code
+        return self.returncode
+
+
+class Curl:
+    """A generated stand-in for claude_release._curl: the given header and body bytes through real pipes, ended
+    (both pipes closed) or still open."""
+
+    def __init__(self, headers=b'', body=b'', code=0, ended=True):
+        self.headers, self.body, self.code, self.ended = headers, body, code, ended
+        self.calls, self.process = [], None
+
+    @contextmanager
+    def __call__(self, stage, url, request_headers, limit, seconds):
+        assert os.listdir(stage.path) == []  # a fresh, empty home
+        self.calls.append((url, request_headers, limit, seconds))
+        reader, writer = os.pipe()
+        self.process = process = Process(self.code)
+        try:
+            os.write(writer, self.headers)
+            os.write(process.body, self.body)
+            if self.ended:
+                os.close(writer)
+                os.close(process.body)
+                writer = process.body = None
+            try:
+                yield process, reader
+            except BaseException:
+                process.kill()
+                raise
+            assert process.returncode is not None  # its own exit reaps at once: never a child still writing
+        finally:
+            for fd in (reader, writer, process.body):
+                if fd is not None:
+                    os.close(fd)
+            process.stdout.close()
+
+
+def ask(transfer, url=URL, *, method='GET', limit=4, remaining=lambda: 30.0, **change):
+    flags = dict(redirects=False, proxies=False, credentials=False, header_limit=65536, revalidate=True) | change
+    return transfer(method, url, limit=limit, remaining=remaining, **flags)
+
+
+def test_the_transfer_reads_a_generated_response_whole_and_leaves_nothing(tmp_path):
+    curl = Curl(head(pairs=[('Content-Length', '4'), ('x-goog-hash', 'crc32c=abcd'), ('x-goog-hash', 'md5=xyz')],
+                     interim=True), b'data')
+    with ask(release.Transfer(tmp_path, curl=curl)) as response:
+        assert (response.status, response.url) == (200, URL)
+        hashes = [value for name, value in response.headers if name.lower() == 'x-goog-hash']
+        assert hashes == ['crc32c=abcd', 'md5=xyz']
+        assert response.read(2) + response.read(10) == b'data' and response.read(10) == b''
+    assert curl.calls == [(URL, {'Cache-Control': 'no-cache', 'Pragma': 'no-cache'}, 4, 30.0)]
+    assert curl.process.returncode == 0 and not curl.process.killed and os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize('code, reason', [(56, 'transfer failed'), (35, 'transfer failed'), (28, 'transfer expired'),
+                                          (63, 'exceeded its bound')])
+def test_the_bodys_end_is_a_success_only_after_a_clean_exit(tmp_path, code, reason):
+    curl = Curl(head(pairs=[('Content-Length', '8')]), b'data', code=code)
+    with pytest.raises(release.Unreachable, match=reason):
+        with ask(release.Transfer(tmp_path, curl=curl), limit=8) as response:
+            assert response.read(10) == b'data'
+            response.read(10)  # a short body never reads as complete
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize('case', ['overflow', 'interim-overflow', 'incomplete', 'malformed', 'too-many', 'early-body',
+                                  'oversized'])
+def test_both_pipes_are_bounded(tmp_path, monkeypatch, case):
+    limit, header_limit, curl = 4, 128, None
+    if case == 'overflow':
+        curl = Curl(head(pairs=[('X-Long', 'x' * 200)]), b'data')
+    elif case == 'interim-overflow':
+        curl = Curl(b'HTTP/1.1 100 Continue\r\n\r\n' * 10, ended=False, code=None)
+    elif case == 'incomplete':
+        curl = Curl(b'HTTP/1.1 200 X\r\nContent-Length: 4\r\n', b'data')
+    elif case == 'malformed':
+        curl = Curl(b'HTTP/2 200\r\n\r\n', b'data')
+    elif case == 'too-many':
+        header_limit = 65536
+        curl = Curl(head(pairs=[(f'X-{n}', 'v') for n in range(101)]), b'data')
+    elif case == 'early-body':
+        monkeypatch.setattr(release, 'EARLY_BYTES', 3)
+        curl = Curl(b'', b'data', ended=False, code=None)
+    else:
+        limit = 3
+        curl = Curl(head(), b'data')
+    reason = {'overflow': 'headers exceeded', 'interim-overflow': 'headers exceeded',
+              'incomplete': 'headers incomplete', 'malformed': 'malformed', 'too-many': 'malformed',
+              'early-body': 'body before its headers', 'oversized': 'response exceeded its bound'}[case]
+    with pytest.raises(release.Unreachable, match=reason):
+        with ask(release.Transfer(tmp_path, curl=curl), limit=limit, header_limit=header_limit) as response:
+            while response.read(10):
+                pass
+    assert curl.process.returncode is not None and os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize('stage', ['headers', 'body'])
+def test_every_blocking_read_keeps_the_deadline_and_the_child_is_ended(tmp_path, stage):
+    curl = (Curl(ended=False, code=None) if stage == 'headers'
+            else Curl(head(pairs=[('Content-Length', '8')]), b'da', ended=False, code=None))
+    with pytest.raises(release.Unreachable, match='transfer expired'):
+        with ask(release.Transfer(tmp_path, curl=curl), limit=8, remaining=lambda: 0.02) as response:
+            while response.read(10):  # a slow drip: what came, then nothing before the deadline
+                pass
+    assert curl.process.killed and os.listdir(tmp_path) == []
+
+
+def test_leaving_early_never_waits_on_a_child_still_writing(tmp_path):
+    curl = Curl(head(pairs=[('Content-Length', '8')]), b'da', ended=False, code=None)
+    with ask(release.Transfer(tmp_path, curl=curl), limit=8) as response:
+        assert response.status == 200  # left without reading the body
+    assert curl.process.killed and curl.process.waits == [] and os.listdir(tmp_path) == []
+
+
+def test_a_redirect_is_returned_as_its_status_and_never_followed(tmp_path):
+    curl = Curl(head(302, [('Location', 'https://elsewhere.example/'), ('Content-Length', '0')]))
+    with ask(release.Transfer(tmp_path, curl=curl)) as response:
+        assert (response.status, response.url) == (302, URL) and response.read(10) == b''
+    assert len(curl.calls) == 1
+
+
+@pytest.mark.parametrize('change', [
+    dict(method='HEAD'), dict(method='POST'), dict(url=URL.replace('https', 'http')),
+    dict(url=release.MANIFEST + '?x=1'),
+    dict(url=URL.replace('storage.googleapis.com', 'storage.example.com')),
+    dict(url=BASE + '1.5.16-1/linux-x64/other.tar.gz'), dict(url=None), dict(redirects=True), dict(proxies=True),
+    dict(credentials=True), dict(revalidate=False), dict(limit=0), dict(limit=release.discovery.PROGRAM_BYTES + 1),
+    dict(limit=4.0), dict(header_limit=0), dict(header_limit=release.discovery.METADATA_BYTES + 1),
+    dict(remaining=None)])
+def test_the_transfer_is_refused_outside_its_fixed_forms_before_anything_starts(tmp_path, change):
+    curl = Curl(head(), b'data')
+    args = dict(method='GET', url=URL, limit=4, remaining=lambda: 30.0, redirects=False, proxies=False,
+                credentials=False, header_limit=65536, revalidate=True) | change
+    method, url = args.pop('method'), args.pop('url')
+    with pytest.raises(release.Hold, match='transfer refused'):
+        with release.Transfer(tmp_path, curl=curl)(method, url, **args):
+            pass
+    assert not curl.calls and os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize('seconds', [0, -1, 0.005, math.nan, math.inf, '30', None])
+def test_the_deadline_is_positive_finite_and_never_rounds_to_no_limit(tmp_path, seconds):
+    curl = Curl(head(), b'data')
+    with pytest.raises(release.Unreachable, match='transfer expired'):
+        with ask(release.Transfer(tmp_path, curl=curl), remaining=lambda: seconds):
+            pass
+    assert not curl.calls and os.listdir(tmp_path) == []
+
+
+def test_a_transport_hold_becomes_unreachable(tmp_path):
+    def unavailable(*args):
+        raise claude_release.Held(claude_release.Reason.STORAGE)
+    with pytest.raises(release.Unreachable, match='transfer unavailable'):
+        with ask(release.Transfer(tmp_path, curl=unavailable)):
+            pass
+    assert os.listdir(tmp_path) == []
+
+
+def test_the_reused_curl_transport_is_asked_for_exactly_the_contract(tmp_path, monkeypatch):
+    seen = {}
+
+    class Popen:
+        def __init__(self, args, env, pass_fds, stdin, stdout, stderr):
+            seen.update(args=args, env=env)
+            dump = re.fullmatch(r'/proc/self/fd/([0-9]+)', args[args.index('--dump-header') + 1])
+            os.write(int(dump[1]), head())
+            read, write = os.pipe()
+            os.write(write, b'data')
+            os.close(write)
+            self.stdout = os.fdopen(read, 'rb', buffering=0)
+            self.returncode = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.stdout.close()
+            self.wait()
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9 if self.returncode is None else self.returncode
+
+        def wait(self, timeout=None):
+            self.returncode = 0 if self.returncode is None else self.returncode
+            return self.returncode
+
+    monkeypatch.setattr(claude_release, 'subprocess', type('Subprocess', (), dict(
+        Popen=Popen, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE)))
+    monkeypatch.setattr(claude_release, '_tool', lambda name: '/usr/bin/' + name)
+    with ask(release.Transfer(tmp_path), remaining=lambda: 0.0104) as response:  # the floor, never '0.000'
+        assert response.status == 200 and response.read(10) == b'data' and response.read(10) == b''
+    args, env = seen['args'], seen['env']
+    assert args[:2] == ['/usr/bin/curl', '--disable'] and args[-2:] == ['--', URL] and '--http1.1' in args
+    pairs = set(zip(args, args[1:]))
+    assert {('--noproxy', '*'), ('--proto', '=https'), ('--max-time', '0.010'), ('--max-filesize', '4'),
+            ('--output', '-'), ('--header', 'Cache-Control: no-cache'), ('--header', 'Pragma: no-cache')} <= pairs
+    assert not {'-L', '--location', '-k', '--insecure', '--compressed', '--raw', '-b', '--cookie', '-c',
+                '--cookie-jar', '-u', '--user', '--netrc', '-x', '--proxy', '--proxy-user'} & set(args)
+    assert set(env) == {'HOME', 'LC_ALL', 'PATH'} and env['LC_ALL'] == 'C' and env['PATH'] == os.defpath
+    assert env['HOME'].startswith('/proc/self/fd/') and os.listdir(tmp_path) == []
+
+
+def test_the_route_reads_through_the_transfer_and_keeps_a_direct_absence(tmp_path):
+    data = manifest('1.5.16', URL, b'archive')
+    curl = Curl(head(pairs=[('Content-Length', str(len(data)))]), data)
+    found, text = release.manifest(release.Transfer(tmp_path, curl=curl), lambda: 30.0)
+    assert found.url == URL and text == data.decode() and curl.calls[0][0] == release.MANIFEST
+    failed = Curl(head(pairs=[('Content-Length', '8')]), b'', code=7)
+    assert release.listing(release.Transfer(tmp_path, curl=failed), found, lambda: 30.0)[0] == release.UNAVAILABLE
+    gone = Curl(head(404, [('Content-Length', '0')]))
+    with pytest.raises(release.Absent):
+        release.archive(release.Transfer(tmp_path, curl=gone), found, lambda: 30.0,
+                        expected=(release.Stored(8), 'a' * 64), waiting=True)
+    assert os.listdir(tmp_path) == []
