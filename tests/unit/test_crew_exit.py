@@ -35,7 +35,7 @@ class Server:
     def answer(self):
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(self.socket)
-        self.listener.listen(1)
+        self.listener.listen(128)  # never accepts: room for each probe of one test (each pass, each claim)
 
     def close(self):
         if self.listener:
