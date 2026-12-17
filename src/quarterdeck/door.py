@@ -37,7 +37,7 @@ from . import durable, ledger as ledgermod, pending, input_receipt, quota, pane_
 from .harness.base import Harness, Screen, record_fingerprint
 from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rule, complete_box_wrap_slack,
                                    held_box_wrap_rule, known_holds, persistent_screen_queue, provider_wait_reader,
-                                   screen_forms)
+                                   screen_forms, startup_animation_reader)
 from .harness.types import _cells, held_box_matches
 from .quota import reset_text, stamp
 from .seat import Seat
@@ -249,6 +249,11 @@ class Door:
             read_control = getattr(self.seat, 'read_control_frame', None)
             if read_control is not None and forms.empty_box(screen, pane, read_launch, read_control):
                 return replace(screen, box="")
+        animation = startup_animation_reader(self.harness.name)
+        if animation is not None and animation(screen) and self.starting_up():
+            # A new launch's empty composer under its start-up animation: starting, never a writable box, until a
+            # clean frame. Past the start-up bound the frame reads as before, so a lasting one still raises its alarm.
+            return replace(screen, box=None, starting=True)
         return screen
 
     def padded(self, screen: Screen | None) -> Screen | None:

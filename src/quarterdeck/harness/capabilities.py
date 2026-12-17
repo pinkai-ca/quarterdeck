@@ -24,6 +24,14 @@ def provider_wait_reader(harness: str):
     return None
 
 
+def startup_animation_reader(harness: str):
+    """Optional control-side reading of a new launch's start-up animation over its empty composer."""
+    if harness == "codex":
+        from .codex_screen_forms import startup_animation
+        return startup_animation
+    return None
+
+
 def supports_program_pin(adapter) -> bool:
     return adapter.name in ('opencode', 'codex') or hasattr(adapter, 'with_program_pin')
 
