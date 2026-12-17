@@ -556,7 +556,8 @@ def test_two_restart_openings_on_one_record_are_each_bound_by_their_own_launch(t
                       launch(tmp_path)])
     path = forms.record(tmp_path, rows)
     lines = [number for number, entry in enumerate(rows, 1) if entry.get('type') == 'data-flow-records'
-             and entry['records'][0].get('tool_name') == 'RemoteControlInput']
+             and any(item.get('tool_name') == 'RemoteControlInput' for item in entry.get('records', ()))]
+    assert len(lines) == 2, 'one event for each opening'
     assert claude.restart_opening_verdicts(path) == [(LAUNCH_AT.isoformat(), 'bound', lines[0]),
                                                       (second_at.isoformat(), 'bound', lines[1])]
     assert claude.restart_opening_verdict(path) == ('bound', lines[1])
