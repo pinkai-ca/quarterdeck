@@ -65,6 +65,33 @@ class PrefixProof:
 
 
 @dataclass(frozen=True)
+class Size:
+    """One completed boundary in record order. Only measured model names and fixed sources may be retained."""
+
+    source: str
+    model: str | None = None
+    tokens: int | None = None
+    window: int | None = None
+    version: str | None = None
+    epoch: int = 0
+    window_key: str | None = None
+
+    @property
+    def verdict(self):
+        if self.model is None:
+            return 'unknown model'
+        if type(self.window) is not int or self.window <= 0:
+            return 'unknown window'
+        if type(self.tokens) is not int or self.tokens < 0:
+            return 'unknown size'
+        return 'small' if 2 * self.tokens < self.window else 'large'
+
+    def receipt(self):
+        return dict(source=self.source, version=self.version, model=self.model, epoch=self.epoch,
+                    tokens=self.tokens, window=self.window, window_key=self.window_key, verdict=self.verdict)
+
+
+@dataclass(frozen=True)
 class Compactions:
     conversation: str | None = None
     count: int | None = None
@@ -78,6 +105,8 @@ class Compactions:
     origin: datetime | None = None
     prefix: PrefixProof | None = field(default=None, repr=False, compare=False)
     state: State | None = field(default=None, repr=False)
+    sizes: tuple[Size, ...] = ()
+    context: tuple | None = None  # Claude writer, model and ordinal of the current uninterrupted model selection
 
     def matches_prefix(self, extent, expected) -> bool:
         if self.prefix is None:
@@ -88,12 +117,18 @@ class Compactions:
 class History:
     def __init__(self):
         self.conversation = None
-        self.count = 0
+        self.sizes = []
+        self.context = None
         self.frontier = []
         self.turn = None
         self.complete = False
         self.last_call = None
         self.origin = None
+
+    @property
+    def count(self):
+        # Raw count still binds readiness and proves the existence of a boundary for the Claude trial.
+        return len(self.sizes)
 
     def work(self, row, *, turn=False, call=None):
         key = identity(row)
@@ -141,7 +176,8 @@ def read(record: Path, interpreter, reader, *, parse=_parsed, bound=None) -> Com
             state, _ = reader.read_snapshot(record, parsed)
             found = Compactions(history.conversation, history.count, None, extent, checksum,
                                 digest(''.join(history.frontier).encode()), history.turn,
-                                history.complete, history.last_call, history.origin, prefix, state)
+                                history.complete, history.last_call, history.origin, prefix, state, tuple(history.sizes),
+                                history.context)
             parsed.compactions[reader] = found
             return found
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

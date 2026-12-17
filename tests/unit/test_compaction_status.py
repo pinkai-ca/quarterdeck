@@ -182,7 +182,7 @@ def test_a_resumed_launch_keeps_the_same_conversations_observed_count(ship_view)
     seat.pane().pid = resumed.pid
     resumed.write(seat.trusted / 'launch.json')
     before = compaction.path(ship.runtime, seat.name).read_bytes()
-    assert compaction.status(seat) == expected == 'compactions 1/2: below compaction threshold'
+    assert compaction.status(seat) == expected == 'compactions 1/2: below compaction threshold · 1 counted with unknown model'
     assert compaction.path(ship.runtime, seat.name).read_bytes() == before
 
 

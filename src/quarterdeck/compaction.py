@@ -10,6 +10,7 @@ use, with its second witness. What that proof cannot settle stays ready for manu
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 import hashlib
 import json
 import re
@@ -400,7 +401,6 @@ def current(seat):
     reading = seat.harness.compactions(joined.record)
     if reading.reason or reading.count is None or reading.state is None:
         raise ShipError(reading.reason or 'compaction count unknown')
-    from dataclasses import replace
     from . import idle
     reading = replace(reading, state=idle.execution(seat, reading.state))
     if launched and launched.resume and launched.resume != reading.conversation:
@@ -412,6 +412,63 @@ def current(seat):
 
 class _PrefixUnproved(ShipError):
     """The observed prefix could not be checked against the same native bytes."""
+
+
+def _measured(reading, saved, armed=None):
+    """Reuse an earlier event's own measurement only on the same native sequence. A window armed at
+    the preceding observation applies strictly after that prefix and only within its model selection."""
+    sizes = getattr(reading, 'sizes', ())
+    for index, size in enumerate(sizes):
+        if size.source == 'claude preTokens' and size.model:
+            if index < len(saved):
+                prior = saved[index]
+                if (isinstance(prior, dict) and type(window := prior.get('window')) is int and window > 0
+                        and isinstance(key := prior.get('window_key'), str) and re.fullmatch('[0-9a-f]{64}', key)):
+                    candidate = replace(size, window=window, window_key=key)
+                    if candidate.receipt() == prior:
+                        size = candidate
+            elif armed and armed['context'] == [size.version, size.model, size.epoch]:
+                size = replace(size, window=armed['window'], window_key=armed['key'])
+        yield size
+
+
+def fresh_count(reading, data=None):
+    """The threshold discounts only proved small events. Readiness still binds every native boundary."""
+    sizes = getattr(reading, 'sizes', ())
+    if reading.count != len(sizes):
+        return reading.count  # unsupported, or an earlier reader with no measurements
+    saved = (data or {}).get('sizes')
+    return sum(size.verdict != 'small' for size in _measured(reading, saved if isinstance(saved, list) else []))
+
+
+def _windows(seat, data, record, reading, launched, saved):
+    """Match the ordinary footer's numeric observation outside the raw reader caches. A new sample
+    may arm the next observation, never an event already in the snapshot the footer saw."""
+    from .harness import claude_statusline as footer
+
+    previous = data.pop('context_window', None)
+    try:
+        version, model, epoch = reading.context
+        if version != launched.version:
+            return None
+        sample = footer.window_sample(seat.ship.runtime, seat.name)
+        window = sample.get('window')
+        if type(window) is not int or not 0 < window <= 2**63 - 1:
+            return None
+        key = footer.window_key(seat.name, launched.pid, launched.start, launched.at, launched.pool, version,
+                                reading.conversation, record, model, window)
+        if sample.get('key') != key:
+            return None
+        current = dict(key=key, window=window, context=[version, model, epoch])
+        # A changed launch, changed model (even away and back), changed capacity or missing observation
+        # cannot supply the old interval. Only the exact file stamp can start a new interval.
+        same = (previous == current and data.get('source_launch') == key_for(launched)
+                and len(saved) <= reading.count)
+        if same or sample.get('stamp') == list(reading.prefix.stamp):
+            data['context_window'] = current
+        return current if same else None
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return None
 
 
 def observe(seat, data, record, reading, launched):
@@ -457,7 +514,12 @@ def observe(seat, data, record, reading, launched):
             raise ShipError(data['error'])
     if prior == source and data.get('transition'):
         raise ShipError('fresh transition claimed; successor not yet proved')
-    data.update(source=source, count=reading.count, extent=reading.extent, digest=reading.digest,
+    saved = data.get('sizes')
+    if not isinstance(saved, list):
+        saved = []
+    armed = _windows(seat, data, record, reading, launched, saved) if seat.spec.harness == 'claude' else None
+    data['sizes'] = [size.receipt() for size in _measured(reading, saved, armed)]
+    data.update(source=source, count=fresh_count(reading, data), extent=reading.extent, digest=reading.digest,
                 source_launch=key or data['source_launch'], disabled=False, reading_unknown=False)
 
 
@@ -561,7 +623,7 @@ def prepare_ready(seat, request_ref, handoff_ref):
             raise ShipError('current live launch identity not proved')
         record, reading, launched = current(seat)
         observe(seat, data, record, reading, launched)
-        if reading.count < seat.spec.fresh_after_compactions:
+        if data['count'] < seat.spec.fresh_after_compactions:
             raise ShipError('current conversation is below its compaction threshold')
         store = post.Store(runtime)
         request, handoff = store.get(request_ref), store.get(handoff_ref)
@@ -763,7 +825,6 @@ def obstruction(seat, data, record, reading):
         # A queue can mask a second hold. Recheck the same execution state without that one dimension.
         hold = idle.check(proved.state, ignore_waiting=True)
         if hold is not None and hold.dimension == 'tools-unknown':
-            from dataclasses import replace
             rest = replace(proved.state, queued=(), queue_error=None)
             _, hold, _ = idle.second(seat, rest, hold)
             if hold is None:
@@ -803,7 +864,6 @@ def manual_ready_refusal(seat, data, store, selected, screen):
     the decision and everything it reads are unchanged; the label only names which one refused. A label is a fixed
     word and never carries screen, record, handoff or message data.
     """
-    from dataclasses import replace
     from . import handoff_refresh, idle
 
     order, handoff, evidence = selected
@@ -850,9 +910,10 @@ def manual_ready_refusal(seat, data, store, selected, screen):
         return 'reading-no-turn'
     if not reading.state.last_input_at:
         return 'reading-no-input'
-    if reading.count < seat.spec.fresh_after_compactions:
+    count = fresh_count(reading, data)
+    if count < seat.spec.fresh_after_compactions:
         return 'count-below-threshold'
-    if reading.count != data['count']:
+    if count != data['count']:
         return 'count-changed'
     if data['source_launch'] != key_for(launched):
         return 'source-launch'
@@ -1218,7 +1279,8 @@ def tick(seat, *, store=None):
             _, reading, _ = proved_observation(data, observation)
             recover(runtime, data, seat.name)
             automatic = auto_refresh.eligible(seat)
-            if reading.count >= seat.spec.fresh_after_compactions:
+            at_threshold = data['count'] >= seat.spec.fresh_after_compactions
+            if at_threshold:
                 if automatic:  # a person's seat set for refresh: the ship asks for its handoff (auto_refresh)
                     auto_act = auto_refresh.step(seat, data, reading, store=store)
                 else:
@@ -1228,8 +1290,7 @@ def tick(seat, *, store=None):
             prepared = data.get('ready') or (data.get('attestation') or {}).get('binding')
             if prepared and not valid_binding(seat, data, reading, prepared):
                 release(data, 'readiness stale; prepare a new handoff and renew readiness')
-            manual = (manual_reading(seat, data) if reading.count >= seat.spec.fresh_after_compactions
-                      and not automatic else None)
+            manual = manual_reading(seat, data) if at_threshold and not automatic else None
             data['manual'] = manual
             save(runtime, seat.name, data)
             if automatic:
@@ -1240,8 +1301,7 @@ def tick(seat, *, store=None):
         if auto_act is not None and auto_act[0] == 'tell':  # after the admission: the desk's post takes its own
             auto_refresh.tell(seat, auto_act[1])
             return
-        if (reading.count < seat.spec.fresh_after_compactions or seat.session.human
-                or not data.get('ready')):
+        if not at_threshold or seat.session.human or not data.get('ready'):
             return
         lifecycle_taken = True
         with _automatic_claim(seat), seat._transition():
@@ -1254,13 +1314,18 @@ def tick(seat, *, store=None):
             with post.admission(runtime, seat.name):  # the owner's: admitted at once
                 data = load(runtime, seat.name)
                 record, reading, launched = proved_observation(data, current(seat))
+                if data['count'] < seat.spec.fresh_after_compactions:
+                    data['reason'] = 'below compaction threshold'
+                    save(runtime, seat.name, data)
+                    return
                 reason = obstruction(seat, data, record, reading)
                 if reason:
                     data['reason'] = reason
                     save(runtime, seat.name, data)
                     return
                 latest_record, latest_reading, latest_launch = current(seat)
-                if (latest_record, latest_reading.digest, latest_launch) != (record, reading.digest, launched):
+                if ((latest_record, latest_reading.digest, latest_launch) != (record, reading.digest, launched)
+                        or fresh_count(latest_reading, data) != data['count']):
                     data['reason'] = 'record changed during fresh check; waiting for stable proof'
                     save(runtime, seat.name, data)
                     return
@@ -1441,4 +1506,11 @@ def status(seat, *, alerts_only=False, summary=False):
         return None
     else:
         detail = 'below compaction threshold'
+    if not alerts_only and isinstance(data.get('sizes'), list):
+        verdicts = [item.get('verdict') for item in data['sizes'] if isinstance(item, dict)]
+        if small := verdicts.count('small'):
+            detail += f' · {small} small skipped'
+        for reason in ('unknown model', 'unknown window', 'unknown size'):
+            if unknown := verdicts.count(reason):
+                detail += f' · {unknown} counted with {reason}'
     return f'compactions {count}/{threshold}: {detail}'

@@ -98,6 +98,90 @@ def compactions(record: Path):
     return read(record, _interpreter, _Reader)
 
 
+# Measured together on rollouts: task_started.model_context_window (also reported by token_count),
+# turn_context.model and the compaction response's own usage, repeated in the checkpoint. 0.166.0
+# names the model in the checkpoint's saved turn settings, 0.177.1 also names it in the usage record.
+_COMPACTION_WINDOWS = {
+    ('0.166.0', 'gpt-6.1-sol'): 475000,
+    ('0.166.0', 'gpt-6.2-sol'): 475000,
+    ('0.166.0', 'gpt-6-astra'): 258400,
+    ('0.177.1', 'gpt-6.3-astra'): 258400,
+}
+
+
+class _CompactionUsage:
+    """Keep just the current turn's structural joins and the preceding usage row's fingerprint."""
+
+    def __init__(self):
+        self.version = self.turn = self.root = self.window = self.model = self.previous = None
+
+    def take(self, row, history):
+        from .compactions import identity
+
+        kind, payload = row['type'], row['payload']
+        previous = self.previous
+        self.previous = None
+        if kind == 'session_meta':
+            self.version = payload.get('cli_version')
+        elif kind == 'event_msg':
+            event = payload.get('type')
+            if event == 'task_started':
+                self.turn, self.root = payload.get('turn_id'), payload.get('root_turn_id')
+                self.model = None
+                self.window = payload.get('model_context_window')
+            elif event == 'token_count':
+                info = payload.get('info')
+                if isinstance(info, dict) and 'model_context_window' in info:
+                    window = info['model_context_window']
+                    if type(window) is not int or window != self.window:
+                        self.window = None
+            elif event in ('task_complete', 'turn_aborted', 'model_reroute', 'thread_settings_applied'):
+                self.turn = self.model = self.window = None
+        elif kind == 'turn_context':
+            model = payload.get('model')
+            if (not self.same_turn(payload) or not isinstance(model, str) or not isinstance(self.version, str)
+                    or (self.version, model) not in _COMPACTION_WINDOWS or self.model not in (None, model)):
+                self.turn = self.model = self.window = None
+            else:
+                self.model = model
+        elif kind == 'token_usage_record':
+            self.previous = identity(payload)
+        elif kind == 'compacted':
+            history.sizes.append(self.size(row, previous, history.conversation))
+
+    def same_turn(self, item):
+        return (isinstance(self.turn, str) and self.turn and self.turn == item.get('turn_id')
+                and isinstance(self.root, str) and self.root and self.root == item.get('root_turn_id'))
+
+    def size(self, row, previous, conversation):
+        from .compactions import Size, identity
+
+        source = 'codex compaction input'
+        if self.model is None or not _compacted_row(row):
+            return Size(source)
+        payload = row['payload']
+        latest = payload['latest_token_usage_record']
+        resume = payload['resume_metadata']
+        settings = resume.get('previous_turn_settings')
+        if (not self.same_turn(latest) or latest.get('session_id') != conversation
+                or latest.get('thread_id') != conversation or resume.get('last_started_turn_id') != self.turn
+                or not isinstance(settings, dict) or settings.get('model') != self.model
+                or latest.get('model', self.model if self.version == '0.166.0' else None) != self.model):
+            return Size(source)
+        window = _COMPACTION_WINDOWS[self.version, self.model]
+        if type(self.window) is not int or self.window != window:
+            window = None
+        # Input includes cached tokens. Output is the new summary. Neither the preceding turn's total
+        # nor the cumulative account of responses measures what this compaction request received.
+        usage = latest.get('usage')
+        tokens = None
+        if (previous == identity(latest) and latest.get('response_id') == payload['compaction_response_id']
+                and isinstance(usage, dict) and {'input_tokens', 'output_tokens', 'total_tokens'} <= usage.keys()
+                and usage_tokens(usage).complete):
+            tokens = usage['input_tokens']
+        return Size(source, self.model, tokens, window, self.version)
+
+
 def _interpreter():
     from .compactions import History, identity
 
@@ -107,6 +191,7 @@ def _interpreter():
 
         def __init__(self):
             self.history, self.checkpoints, self.native_turn, self.index = History(), set(), None, 0
+            self.usage = _CompactionUsage()
 
         def feed(self, rows):
             for row in rows:
@@ -130,7 +215,6 @@ def _interpreter():
                     if not isinstance(payload.get('message'), str) or key in self.checkpoints:
                         raise ValueError('ambiguous checkpoint')
                     self.checkpoints.add(key)
-                    self.history.count += 1
                     self.history.work(row)
                 elif kind == 'event_msg' and sub == 'task_started':
                     self.history.work(row, turn=True)
@@ -145,6 +229,7 @@ def _interpreter():
                     self.history.work(row)
                 elif kind not in ('response_item', 'event_msg', 'turn_context', *INPUT_IGNORED):
                     raise ValueError('unknown native history')
+                self.usage.take(row, self.history)
 
     return Interpret()
 
@@ -848,7 +933,7 @@ class _Projection:
             prefix = PrefixProof(record, source, stamp, previous, bound=self.offset)
             compacted = Compactions(history.conversation, history.count, None, self.offset, self.digest.hexdigest(),
                                     digest(''.join(history.frontier).encode()), history.turn, history.complete,
-                                    history.last_call, history.origin, prefix, state)
+                                    history.last_call, history.origin, prefix, state, tuple(history.sizes))
         return _Reading(stamp, self.digest.hexdigest(), self.first, self.session, state,
                         tuple(self.reader.turns), tuple(self.inputs),
                         tuple(self.rates), compacted)

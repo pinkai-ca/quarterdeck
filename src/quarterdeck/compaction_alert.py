@@ -82,7 +82,7 @@ def observation(seat):
     if (not compaction.live_identity(seat) or data['source'] != source
             or data['source_launch'] != compaction.key_for(launched)
             or (data['count'], data.get('extent'), data.get('digest')) !=
-               (reading.count, reading.extent, reading.digest)):
+               (compaction.fresh_count(reading, data), reading.extent, reading.digest)):
         return UNKNOWN, data
     manual = (data.get('manual') or '').startswith('ready for manual fresh:')
     released = not data.get('ready') and not data.get('attestation') and data['reason'] in RELEASED

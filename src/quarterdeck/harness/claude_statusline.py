@@ -3,11 +3,12 @@
 Reads ship.toml, Claude's stdin facts, the ship's ordinary JSON readings,
 read-only launch-pool metadata and usage-commit marker from its Ledger, and its own
 seat's committed launch record for the subscription it marks as its own.
-Only its disposable cache is written, under runtime/statusline. Provider knowledge
+Its disposable cache and a numeric context observation are written under runtime/statusline. Provider knowledge
 stays with the ledger: no provider requests or model/window-name inference here.
 """
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -134,27 +135,19 @@ def _take(lock, wait: float) -> bool:
             time.sleep(.02)
 
 
-def launch_pool(ship_dir: Path, seat: str) -> str | None:
-    """The subscription of this seat's committed launch, or None when that is not proved.
-
-    The record is runtime/trusted/<seat>/launch.json, written whole by the seat's launch. It is read only when the same
-    regular file, unchanged, is at its name before the read, while it is open and after it, and only up to
-    LAUNCH_LIMIT bytes, and it must name a Claude launch and its pool. A missing, unreadable, oversized, malformed or
-    replaced record gives None."""
-    if not seat or seat in (".", "..") or "/" in seat or "\0" in seat:
-        return None
-    path = ship_dir / "runtime" / "trusted" / seat / "launch.json"
+def _stable_bytes(path, limit):
+    """Require the same bounded regular file before, during and after the read."""
     identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     try:
         before = os.lstat(path)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > LAUNCH_LIMIT:
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
             return None
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
             opened = os.fstat(descriptor)
             chunks, size = [], 0
-            while size <= LAUNCH_LIMIT:
-                chunk = os.read(descriptor, LAUNCH_LIMIT + 1 - size)
+            while size <= limit:
+                chunk = os.read(descriptor, limit + 1 - size)
                 if not chunk:
                     break
                 chunks.append(chunk)
@@ -168,14 +161,84 @@ def launch_pool(ship_dir: Path, seat: str) -> str | None:
     data = b"".join(chunks)
     if not identity(before) == identity(opened) == identity(during) == identity(after) or len(data) != before.st_size:
         return None
+    return data
+
+
+def _stable_json(path, limit):
     try:
-        record = json.loads(data)
-    except ValueError:
+        value = json.loads(_stable_bytes(path, limit) or b'{}')
+        return value if isinstance(value, dict) else {}
+    except (ValueError, RecursionError):
+        return {}
+
+
+def _launch(ship_dir: Path, seat: str) -> dict | None:
+    if not seat or seat in (".", "..") or "/" in seat or "\0" in seat:
         return None
+    record = _stable_json(ship_dir / "runtime" / "trusted" / seat / "launch.json", LAUNCH_LIMIT)
     if not isinstance(record, dict) or record.get("harness") != "claude":
         return None
+    return record
+
+
+def launch_pool(ship_dir: Path, seat: str) -> str | None:
+    record = _launch(ship_dir, seat) or {}
     pool = record.get("pool")
     return pool if isinstance(pool, str) and pool else None
+
+
+def _descends(pid, start):
+    """The callback, possibly through a shell, belongs to this exact running process."""
+    parent = os.getppid()
+    for _ in range(16):
+        if parent <= 1:
+            break
+        fields = Path(f'/proc/{parent}/stat').read_text().rsplit(')', 1)[1].split()
+        if parent == pid:
+            return fields[0] not in ('Z', 'X', 'x') and fields[19] == start
+        parent = int(fields[1])
+    return False
+
+
+def window_key(seat, pid, start, at, pool, version, conversation, record, model, window):
+    fields = [seat, pid, start, at, pool, version, conversation, str(record), model, window]
+    return hashlib.sha256(json.dumps(fields, separators=(',', ':')).encode()).hexdigest()
+
+
+def window_sample(runtime, seat):
+    return _stable_json(runtime / 'statusline' / f'context-{seat}.json', 1024)
+
+
+def record_window(ship_dir, seat, session):
+    """Observe only a real launch's ordinary callback. Never save the callback, a path or a native id."""
+    try:
+        window = session['context_window']['context_window_size']
+        model = session['model']['id']
+        version, conversation = session['version'], session['session_id']
+        if (type(window) is not int or not 0 < window <= 2**63 - 1
+                or not all(isinstance(item, str) and item for item in (model, version, conversation))):
+            return
+        launch = _launch(ship_dir, seat)
+        if (not launch or not named_pool() or launch['pool'] != named_pool() or launch['version'] != version
+                or not _descends(launch['pid'], launch['start'])):
+            return
+        trusted = ship_dir / 'runtime' / 'trusted' / seat
+        record = Path(session['transcript_path'])
+        if (not record.is_absolute() or record.name != conversation + '.jsonl'
+                or str(record).encode() != (_stable_bytes(trusted / 'record', 4096) or b'').strip()):
+            return
+        info = record.lstat()
+        if not stat.S_ISREG(info.st_mode) or _launch(ship_dir, seat) != launch:
+            return
+        key = window_key(seat, launch['pid'], launch['start'], launch['at'], launch['pool'], version,
+                         conversation, record, model, window)
+        sample = dict(key=key, window=window, stamp=[info.st_dev, info.st_ino, info.st_size,
+                                                     info.st_mtime_ns, info.st_ctime_ns])
+        path = ship_dir / 'runtime' / 'statusline' / f'context-{seat}.json'
+        if window_sample(ship_dir / 'runtime', seat) != sample:
+            write_json(path, sample)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError, OverflowError):
+        pass  # An unavailable measurement never changes what the footer renders.
 
 
 def named_pool() -> str | None:
@@ -505,6 +568,8 @@ def main() -> None:
     if "--refresh" in sys.argv:
         refresh(ship_dir, path)
         return
+    if "--show" not in sys.argv and os.environ.get("QD_SEAT") and name in (ship.get("seats") or {}):
+        record_window(ship_dir, name, session)
     cache = read_json(path)
     marker = usage_marker(ship_dir) if "--show" not in sys.argv else None
     if marker is not None and marker != cache.get("usage_marker") and retry_due(cache, marker):

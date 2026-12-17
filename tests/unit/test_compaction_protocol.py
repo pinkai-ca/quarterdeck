@@ -1115,7 +1115,7 @@ def test_compacted_twice_record_unknown_and_screen_showing_work_stays_held_with_
     assert not w.calls and data['ready'] is not None and data['reserved'] == hand.id
     assert data['manual'] is None, 'the screen settled the tool state: work, not unknown'
     assert compaction.status(w.seat) == ('compactions 2/2: tools pending: its screen shows 1 shell and 1 monitor '
-                                         'in the background; automatic fresh held')
+                                         'in the background; automatic fresh held · 2 counted with unknown model')
     shown[0] = 'rest-nothing-running.txt'  # the work ends; the same readiness goes at the next gate
     compaction.tick(w.seat)
     assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]

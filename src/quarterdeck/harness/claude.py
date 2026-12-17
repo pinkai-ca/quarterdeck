@@ -1345,7 +1345,7 @@ def _count_data_flow_envelope(row) -> bool:
 
 
 def compactions(record: Path, binding=UNBOUND):
-    from .compactions import History, read
+    from .compactions import History, Size, read
 
     class Interpret:
         """The compaction history, fed rows in turn and kept with the record, so an append feeds only its new
@@ -1362,6 +1362,35 @@ def compactions(record: Path, binding=UNBOUND):
             # 2.1.351's versionless bookkeeping (route rows, its session-owner form), proved by the versioned rows
             # around it; one followed by a row of another release refuses the history.
             self.ordinary = OrdinaryBookkeeping(Path(record).stem)
+            self.model = self.model_row = self.model_version = None
+            self.epoch = 0
+
+        def measure(self, row, key, parent):
+            """Only a linked root assistant supplies a model. Never cross a new prompt or a previous boundary."""
+            kind, version = row['type'], row.get('version')
+            if parent != self.model_row or version != self.model_version:
+                self.model = None
+            if kind == 'assistant':
+                message = row.get('message')
+                model = message.get('model') if isinstance(message, dict) else None
+                self.model = (model if isinstance(model, str) and model in MODEL_IDENTITIES
+                              and not row.get('isCompactSummary') and not row.get('isApiErrorMessage')
+                              and isinstance(version, str) and re.fullmatch(r'2\.1\.[0-9]{1,6}', version) else None)
+                self.model_version = version
+                if self.model is None or (self.model_version, self.model) != (self.history.context or ())[:2]:
+                    self.epoch += 1
+                self.history.context = (version, self.model, self.epoch) if self.model else None
+            elif kind == 'user':
+                # Tool results can link the compaction to the assistant. A command can switch the model.
+                message = row.get('message')
+                blocks = message.get('content') if isinstance(message, dict) else None
+                if not (isinstance(blocks, list) and blocks and all(
+                        isinstance(block, dict) and block.get('type') == 'tool_result' for block in blocks)):
+                    self.model = None
+            elif kind == 'system' and row.get('subtype') == 'local_command':
+                self.model = None
+                self.history.context = None
+            self.model_row = key
 
         def work(self, row, *, turn=False):
             self.history.work(row, turn=turn)
@@ -1450,6 +1479,7 @@ def compactions(record: Path, binding=UNBOUND):
                 if row.get('sessionId') != self.history.conversation:
                     raise ValueError('mixed native conversation')
                 self.seen[key] = parent
+                self.measure(row, key, parent)
                 if isinstance(version, str) and version:
                     self.version = version
             elif kind in ('user', 'assistant') or row.get('subtype') == 'compact_boundary':
@@ -1470,7 +1500,13 @@ def compactions(record: Path, binding=UNBOUND):
                     elif not _auto_boundary_measured(own):
                         # A later release's automatic boundary was never measured: the count is not guessed.
                         raise ValueError('unknown automatic compaction boundary (program version)')
-                self.history.count += 1
+                tokens = metadata.get('preTokens')
+                # The external numeric window belongs to a specific prior observation of this record.
+                # Never cache it in a record interpreter or substitute a binding's measured version.
+                self.history.sizes.append(Size('claude preTokens', self.model,
+                                               tokens if type(tokens) is int and 0 <= tokens <= 2**63 - 1 else None,
+                                               version=version if self.model else None, epoch=self.epoch))
+                self.model = None
                 self.work(row)
             elif kind == 'system' and row.get('subtype') == 'turn_duration':
                 ancestor = key
