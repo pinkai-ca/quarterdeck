@@ -157,31 +157,67 @@ def test_a_path_the_gate_command_removes_is_searched_as_os_defpath(route, monkey
     assert launch_stages._gate_path({}, dict(PATH='/elsewhere')) == '/elsewhere'
 
 
-def test_a_pane_still_its_servers_fork_is_waited_for_until_its_gate_with_the_gates_own_path(route, tmp_path):
+GATE = r"""
+#include <unistd.h>
+
+int main(void) {  /* a stand-in gate under any name: it waits for one byte, or end of input, on its stdin */
+    char byte;
+    return read(0, &byte, 1) < 0;
+}
+"""
+
+
+def test_a_pane_still_its_servers_fork_is_waited_for_until_its_gate_with_the_gates_own_path(route, tmp_path,
+                                                                                          monkeypatch):
     """The pane first runs something the route does not know (here this test's own interpreter, standing in for the
     server's fork), with one PATH, then execs its gate with another. The route is taken from the gate once it is
-    there, its environment read afresh: the earlier executable is never a stage, and the earlier PATH is never used."""
+    there, its environment read afresh: the earlier executable is never a stage, and the earlier PATH is never used.
+
+    Every step is an event, never a time: the precursor execs the gate only once the record has read its early PATH
+    (the first byte on its stdin), and the gate, a program of the test's own that runs under any name, ends only once
+    the record has returned (the second byte, or end of input)."""
     early, late = tmp_path / 'early', tmp_path / 'late'
     for folder in (early, late):
         folder.mkdir()
         shutil.copy2(os.path.realpath(shutil.which('env')), folder / 'env')
         shutil.copy2(route.shell, folder / 'sh')
     gate = tmp_path / 'gate'
-    shutil.copy2(os.path.realpath(shutil.which('sleep')), gate)  # the launch's own gate word, a file of its own
-    program = (f'import os, time\ntime.sleep(0.3)\n'
-               f'os.execve({str(gate)!r}, [{str(gate)!r}, "30"], dict(PATH={str(late)!r}))')
-    process = subprocess.Popen([sys.executable, '-I', '-c', program], cwd=tmp_path, env=dict(PATH=str(early)))
+    subprocess.run(['cc', '-x', 'c', '-o', gate, '-'], input=GATE, text=True, check=True, capture_output=True)
+    program = (f'import os\nos.read(0, 1)\n'
+               f'os.execve({str(gate)!r}, [{str(gate)!r}], dict(PATH={str(late)!r}))')
+    process = subprocess.Popen([sys.executable, '-I', '-c', program], cwd=tmp_path, env=dict(PATH=str(early)),
+                               stdin=subprocess.PIPE)
+    observed, real = [], launch_stages._environment
+
+    def environment(pid):
+        found = real(pid)
+        if pid == process.pid and found.get('PATH') == str(early) and not observed:
+            observed.append(found['PATH'])
+            process.stdin.write(b'x')  # the record has read the early PATH: now the precursor execs its gate
+            process.stdin.flush()
+        return found
+
+    monkeypatch.setattr(launch_stages, '_environment', environment)
     try:
         pane = SimpleNamespace(pid=process.pid)
         launch = launched(pane)
         data = launch_stages.record(route.seat, pane, launch, str(gate), route.command(['env', '/generated/program']))
+        assert observed == [str(early)], 'the record read the precursor with its early PATH first'
         roles = {stage['role']: stage['file'] for stage in data['stages']}
         assert roles == dict(shell=identity(late / 'sh'), gate=identity(gate), env=identity(late / 'env'))
         assert identity(sys.executable) not in roles.values(), 'the earlier executable is never a stage'
         assert identity(early / 'env') not in roles.values(), 'nor its earlier PATH'
+        assert process.poll() is None, 'the gate was still running when the record returned'
     finally:
-        process.kill()
-        process.wait()
+        try:
+            process.stdin.close()  # end of input: a gate still waiting ends now
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def test_another_process_under_the_pid_is_never_classified(route, monkeypatch):
