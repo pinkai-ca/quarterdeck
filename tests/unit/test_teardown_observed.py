@@ -121,3 +121,38 @@ def test_a_retry_whose_survivors_are_unchanged_leaves_the_hold_as_written(tmp_pa
     assert jail_end.retry(tmp_path) is False
     assert (tmp_path / trusted_files.JAIL_HELD).read_bytes() == before
     assert json.loads(before)['pids'] == {'100': 's100'}
+
+
+# -- qd's record of an ended launch, written by this teardown as format 2 ------------------------------------------
+
+def _journal(trusted, at):
+    (trusted / trusted_files.LAUNCHES).write_text(json.dumps(dict(
+        record='/synthetic/record.jsonl', at=at.isoformat(), pool='synthetic', harness='claude')) + '\n')
+
+
+def test_the_teardown_that_checks_every_observed_child_writes_format_two(tmp_path):
+    from datetime import datetime, timezone
+    from quarterdeck import launch_teardown
+    at = datetime(2031, 1, 1, tzinfo=timezone.utc)
+    launched = SimpleNamespace(at=at.isoformat(), pid=52344, start=4242)
+    assert launch_teardown.record(tmp_path, launched)
+    assert json.loads((tmp_path / trusted_files.ENDED_LAUNCH).read_text()) == {
+        'format': 2, 'launch': at.isoformat(), 'pid': 52344, 'start': '4242'}
+    _journal(tmp_path, at)
+    assert launch_teardown.proved(tmp_path, at) and launch_teardown.ended_pid(tmp_path, at) == 52344
+    assert launch_teardown.ended_pid(tmp_path, at, launch_teardown.STRENGTHENED) == 52344
+
+
+@pytest.mark.parametrize(('written', 'ordinary', 'strengthened'), [(1, True, False), (2, True, True),
+                                                                   (3, False, False), (True, False, False)])
+def test_every_reader_takes_one_or_two_and_only_the_strengthened_reader_asks_for_two(tmp_path, written, ordinary,
+                                                                                    strengthened):
+    from datetime import datetime, timezone
+    from quarterdeck import launch_teardown
+    at = datetime(2031, 1, 1, tzinfo=timezone.utc)
+    (tmp_path / trusted_files.ENDED_LAUNCH).write_text(json.dumps(dict(
+        format=written, launch=at.isoformat(), pid=52344, start='4242')) + '\n')
+    _journal(tmp_path, at)
+    assert launch_teardown.proved(tmp_path, at) is ordinary
+    assert (launch_teardown.ended_pid(tmp_path, at) == 52344) is ordinary
+    assert launch_teardown.proved(tmp_path, at, launch_teardown.STRENGTHENED) is strengthened

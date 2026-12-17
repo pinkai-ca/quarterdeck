@@ -11,6 +11,11 @@ the task ended with its program (Service._closed_history_proved), and a seat rea
 launch's registered watch stopped by a restart (harness.claude_watch.restart_watches), read again at every reading. A record that is missing, unreadable, out of form or
 of another launch proves nothing there and holds that move; it changes no down, restart, fresh start or other move.
 It is prospective: a launch ended before this record existed has none.
+
+Its format says which teardown wrote it. Format 2 is written by the teardown that checks every process it observed
+while ending the tree, the late children included (jail_end._ended), and only once that check found none left;
+format 1 was written by the teardown before it. Every reader accepts either, unchanged in meaning (FORMATS), save a
+reader that rests on that stronger check, which asks for format 2 alone (STRENGTHENED).
 """
 
 from __future__ import annotations
@@ -22,6 +27,9 @@ from pathlib import Path
 from . import durable, trusted_files
 
 BOUND = 512  # the record's own size bound: more is out of form
+FORMAT = 2  # written by the teardown that checks every observed process (jail_end._ended)
+FORMATS = (1, 2)  # what every reader accepts, unchanged in meaning
+STRENGTHENED = (2,)  # for a reader that rests on every observed process having been checked
 JOURNAL_BOUND = 1 << 20  # the launch journal's bound, as its other readers keep it (claude_watch.joined_launches)
 
 
@@ -29,26 +37,26 @@ def record(trusted: Path, launched) -> bool:
     """Write the record for LAUNCHED, whose teardown has just ended every process of its tree. False where it could
     not be written: the teardown itself stands, and the move it serves holds."""
     try:
-        data = dict(format=1, launch=launched.at, pid=launched.pid, start=str(launched.start))
+        data = dict(format=FORMAT, launch=launched.at, pid=launched.pid, start=str(launched.start))
         durable.replace_file(trusted / trusted_files.ENDED_LAUNCH, json.dumps(data, sort_keys=True) + '\n')
         return True
     except (OSError, TypeError, ValueError, AttributeError):
         return False
 
 
-def proved(trusted: Path, launched_at: datetime) -> bool:
+def proved(trusted: Path, launched_at: datetime, formats=FORMATS) -> bool:
     """Whether qd's own teardown recorded that the launch started at LAUNCHED_AT ended with every process of its
     tree. Anything missing, unreadable or out of form is not proved.
 
     A time names one launch only where the seat's own launch journal holds exactly one launch at it, whatever record
     it joined: two at one time, one launch joined to two records, a journal missing, over its bound or with a line
     out of form, and the record cannot say which launch it ended, so nothing is proved."""
-    return ended_pid(trusted, launched_at) is not None
+    return ended_pid(trusted, launched_at, formats) is not None
 
 
-def ended_pid(trusted: Path, launched_at: datetime) -> int | None:
+def ended_pid(trusted: Path, launched_at: datetime, formats=FORMATS) -> int | None:
     """The pid of the launch at LAUNCHED_AT, from one read of the record fully checked as proved() checks it (its
-    one reader); None wherever that launch is not proved."""
+    one reader), in one of FORMATS; None wherever that launch is not proved."""
     if not _one_launch_at(trusted, launched_at):
         return None
     try:
@@ -59,7 +67,7 @@ def ended_pid(trusted: Path, launched_at: datetime) -> int | None:
         data = json.loads(raw.decode('utf-8'))
         at = datetime.fromisoformat(data['launch'])
         if (set(data) == {'format', 'launch', 'pid', 'start'} and type(data['format']) is int
-                and data['format'] == 1 and type(data['pid']) is int and data['pid'] > 0
+                and data['format'] in formats and type(data['pid']) is int and data['pid'] > 0
                 and isinstance(data['start'], str) and data['start'].isdigit()
                 and at.utcoffset() is not None and at == launched_at):
             return data['pid']

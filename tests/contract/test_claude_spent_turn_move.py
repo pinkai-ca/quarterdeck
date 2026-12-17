@@ -751,7 +751,7 @@ def test_the_teardown_record_names_one_launch_with_nothing_else(tmp_path):
     assert launch_teardown.record(tmp_path, launched)
     journal(tmp_path, ('/synthetic/record.jsonl', PREVIOUS), ('/synthetic/record.jsonl', AT + timedelta(seconds=5)))
     written = (tmp_path / 'ended-launch.json').read_text()
-    assert json.loads(written) == {'format': 1, 'launch': PREVIOUS.isoformat(), 'pid': 52344, 'start': '4242'}
+    assert json.loads(written) == {'format': 2, 'launch': PREVIOUS.isoformat(), 'pid': 52344, 'start': '4242'}
     assert len(written) <= launch_teardown.BOUND
     assert launch_teardown.proved(tmp_path, PREVIOUS)
     assert not launch_teardown.proved(tmp_path, PREVIOUS + timedelta(microseconds=1)), 'another launch'
