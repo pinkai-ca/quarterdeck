@@ -161,9 +161,8 @@ def pytest_sessionstart(session):
         config._qd_memory_roots_before = memory_roots()
     monitor = getattr(config, '_qd_scratch_monitor', None)
     if monitor is not None and not hasattr(config, 'workerinput'):
-        config._qd_scratch_observer = scratch.PlainMonitor(
-            monitor.paths[0], [path for path in monitor.paths[1:] if path not in monitor.deferred],
-            [path for path in monitor.paths[1:] if path in monitor.deferred])
+        # The roots as given, not as merged: the observer keeps every root's own check, and merges as this one did.
+        config._qd_scratch_observer = scratch.PlainMonitor(monitor.path, monitor.extra, monitor.requested)
 
 
 @pytest.hookimpl(trylast=True)

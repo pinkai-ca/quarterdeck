@@ -423,16 +423,47 @@ def test_a_deferred_root_that_is_or_holds_a_strict_root_is_strict(tmp_path, over
         monitor.check(force=True)  # nothing was made: the strict root's absence refuses, before any sample
 
 
-def test_a_deferred_root_inside_the_primary_is_measured_by_the_primary_walk(tmp_path):
+def test_a_deferred_root_inside_the_primary_is_counted_once_and_refuses_once_seen_and_gone(tmp_path):
     primary = tmp_path / 'primary'
     primary.mkdir()
-    monitor = scratch.Monitor(primary, deferred=[primary / 'child-tmp'])
-    assert monitor.paths == [primary]
-    monitor.check(force=True)  # the walk of the strict primary: a child not yet made is simply not there
-    (primary / 'child-tmp').mkdir()
-    (primary / 'child-tmp' / 'working-file').write_text('synthetic contents')
+    basetemp = primary / 'child-tmp'
+    monitor = scratch.Monitor(primary, deferred=(root for root in [basetemp]))  # an iterable read once
+    assert monitor.paths == [primary] and monitor.deferred == {basetemp}
+    monitor.check(force=True)  # not made yet: nothing, no refusal
+    basetemp.mkdir()
+    (basetemp / 'working-file').write_text('synthetic contents')
     monitor.check(force=True)
-    assert monitor.peak['files'] == 1
+    assert monitor.peak['files'] == 1 and basetemp in monitor.seen  # by the primary's walk alone: counted once
+    (basetemp / 'working-file').unlink()
+    basetemp.rmdir()
+    with pytest.raises(scratch.Refused, match=r'child-tmp: FileNotFoundError'):
+        monitor.check(force=True)  # seen, then gone: not silent for being inside the primary
+
+
+@pytest.mark.parametrize('holder', ['a strict extra', 'a deferred root made strict'])
+def test_a_strict_root_inside_another_keeps_its_own_check_and_is_counted_once(tmp_path, holder):
+    root, primary = tmp_path / 'root', tmp_path / 'root' / 'primary'
+    primary.mkdir(parents=True)
+    (primary / 'working-file').write_text('synthetic contents')
+    options = dict(extra=[root]) if holder == 'a strict extra' else dict(deferred=[root])
+    monitor = scratch.Monitor(primary, **options)
+    assert monitor.paths == [root] and monitor.required == [primary]
+    monitor.check(force=True)
+    assert monitor.peak['files'] == 1  # the enclosing walk counts it; its own check adds nothing
+    (primary / 'working-file').unlink()
+    primary.rmdir()
+    with pytest.raises(scratch.Refused, match=r'primary: FileNotFoundError'):
+        monitor.check(force=True)  # the enclosing root is there, the strict one is gone
+
+
+def test_the_observer_process_is_handed_the_roots_as_given_and_keeps_each_check(tmp_path):
+    root, primary = tmp_path / 'root', tmp_path / 'root' / 'primary'
+    primary.mkdir(parents=True)
+    monitor = scratch.Monitor(primary, extra=[root])
+    observer = scratch.PlainMonitor(monitor.path, monitor.extra, monitor.requested)  # as conftest hands it
+    primary.rmdir()
+    report = observer.finish()
+    assert 'primary: FileNotFoundError' in report['refusal']
 
 
 def test_the_observer_process_reads_a_deferred_basetemp_made_late_and_one_never_made(tmp_path):

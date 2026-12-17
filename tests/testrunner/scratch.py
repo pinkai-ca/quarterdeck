@@ -454,16 +454,20 @@ class Monitor:
     is read as nothing yet; once it has opened, it is held to the rule of every root, and its absence refuses."""
     def __init__(self, path, *, bound=BOUND, extra=(), deferred=()):
         self.path, self.bound = Path(path), bound
+        self.extra, self.requested = [Path(root) for root in extra], [Path(root) for root in deferred]
         self.paths = [self.path]
-        strict = [self.path, *map(Path, extra)]
+        strict = [self.path, *self.extra]
         # A root is deferred only where no strict root is it or lies within it: a deferred root never stands in for
         # a strict one, so the session's own folder and every extra keep refusing their absence.
-        self.deferred = {root for root in map(Path, deferred)
+        self.deferred = {root for root in self.requested
                          if not any(other == root or other.is_relative_to(root) for other in strict)}
         self.seen = set()
-        for other in [*strict[1:], *map(Path, deferred)]:
+        for other in [*self.extra, *self.requested]:
             if not any(other == root or other.is_relative_to(root) for root in self.paths):
                 self.paths = [root for root in self.paths if not root.is_relative_to(other)] + [other]
+        # Every root keeps its own presence check, even where an enclosing root's walk measures its files (counted
+        # once): a strict root, or a deferred one once it has opened, that is gone refuses.
+        self.required = [root for root in dict.fromkeys([*strict, *self.requested]) if root not in self.paths]
         self.peak = dict.fromkeys(('bytes', 'file_bytes', 'allocated_bytes', 'metadata_allowance_bytes', 'files', 'dirs'), 0)
         self.next = 0.0
         self.exceeded = False
@@ -484,6 +488,18 @@ class Monitor:
             incomplete = incomplete or unreadable
             for key, value in measured.items():
                 current[key] += value
+        for root in self.required:
+            try:
+                os.close(os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
+            except FileNotFoundError as error:
+                if root in self.deferred and root not in self.seen:
+                    continue  # a deferred --basetemp pytest has not made yet: nothing yet
+                raise RootAbsent(f'cannot measure working files at {root}: {type(error).__name__}: {error}; '
+                                 'run stopped') from None
+            except OSError as error:
+                raise Refused(f'cannot measure working files at {root}: {type(error).__name__}: {error}; '
+                              'run stopped') from None
+            self.seen.add(root)
         self.peak = {key: max(value, self.peak[key]) for key, value in current.items()}
         sampled_at = time.monotonic()
         self.next = sampled_at + INTERVAL
