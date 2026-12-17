@@ -514,6 +514,13 @@ def marked_handoff(runtime: Path, message: Message) -> bool:
             and forward_post.recorded(runtime, message.id, imported=None) is None)
 
 
+def self_reply(message: Message) -> bool:
+    """A report or answer a local seat sent to itself: filed and readable in its thread, never typed into its pane,
+    since nothing in it is for the seat to act on. A seat of another ship keeps its qualified address, so the same
+    name on two ships is two seats."""
+    return message.kind in ('report', 'answer') and message.sender == message.to and '@' not in message.to
+
+
 def successor_only(runtime: Path, store, message: Message) -> bool:
     """Identify the seat's own handoff independently of any current reservation or delivery window."""
     if message.kind != 'order' or message.sender != message.to:
@@ -2743,7 +2750,8 @@ class Attempts:
                 return []
         # Only the seat's own messages are judged, never every message's latest result.
         waiting = [m for m in store.for_seat(seat)
-                   if m.id not in reserved and m.id not in read and not skipped(m.id) and m.kind != "ack"]  # law: open-until-closed
+                   if m.id not in reserved and m.id not in read and not skipped(m.id) and m.kind != "ack"
+                   and not self_reply(m)]  # law: open-until-closed; a seat's reply to itself stays filed, untyped
         if not for_launch:  # handoffs held from the current conversation still belong to the next opening
             runtime = store.dir.parent.parent
             waiting = [m for m in waiting if not successor_only(runtime, store, m)]

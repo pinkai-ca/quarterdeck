@@ -859,6 +859,7 @@ class Facts:
     write_bounds: list[str] = field(default_factory=list)  # a jailed seat stopped at its write bound (write_bound)
     jail_sweeps: list[str] = field(default_factory=list)  # a stray sandbox the sweep ended, within the day (jail_end)
     record_bounds: list[str] = field(default_factory=list)  # records and launch journals approaching a read bound
+    record_sizes: list[str] = field(default_factory=list)  # large records with no current growth forecast: detailed only
     retirement: str | None = None
     accounting: str | None = None
     operational_notices: list[str] = field(default_factory=list)
@@ -1728,8 +1729,49 @@ def _launch_journal_bounds(ship: Ship) -> list[str]:
 
 
 def _record_bounds(ship, seats):
-    from . import human_wake
+    return _record_reading(ship, seats)[0]
+
+
+def _growth_gate(seats, observation, now=None):
+    """(alerts, information): below its first bound a record asks for a fresh start only on the service's own
+    current forecast (record_growth). At or past its bound, or with an exhausted read, its alerts are as they were."""
+    import time
+    from . import human_wake, record_growth
     from .harness import record_file
+
+    alerts, information, now = [], [], int(time.time()) if now is None else now
+    for seat in seats:
+        try:
+            human = seat.session.human
+        except (AttributeError, KeyError, ValueError):
+            human = getattr(getattr(seat, 'spec', None), 'human_session', False)
+        try:
+            if human:
+                record = human_wake.owned_record(seat)
+            elif callable(getattr(seat, 'lookup_record', None)):
+                record = seat.lookup_record()
+            else:
+                continue
+            pressure = None if record is None else record_file.pressure(seat, record, observation)
+        except (OSError, ValueError):
+            continue  # the seat's own reading says why its record cannot be named
+        if pressure is None:
+            continue
+        if pressure.exhausted is not None or pressure.size >= pressure.first_bound:
+            alerts += record_file.alarms([seat], owned=human_wake.owned_record, observation=observation)
+            continue
+        try:
+            forecast, unreadable = record_growth.current(seat, record, pressure, now), False
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ShipError):
+            forecast, unreadable = None, True  # an unreadable journal says so; it never takes status down
+        alert, line = record_growth.status_line(seat.name, pressure, forecast, unreadable)
+        if line is not None:
+            (alerts if alert else information).append(line)
+    return alerts, information
+
+
+def _record_reading(ship, seats):
+    from . import human_wake
 
     ordinary, lines = [], []
     for seat in seats:
@@ -1746,10 +1788,12 @@ def _record_bounds(ship, seats):
     try:
         if (book := ledger.Ledger.reading(ship.runtime / 'ledger.sqlite')) is not None:
             with book:
-                return lines + record_file.alarms(ordinary, owned=human_wake.owned_record, observation=book.projection_usage)
+                alerts, information = _growth_gate(ordinary, book.projection_usage)
+                return lines + alerts, information
     except (OSError, sqlite3.Error):
         pass  # estimate with the dense shape when no scalar observation can be read
-    return lines + record_file.alarms(ordinary, owned=human_wake.owned_record)
+    alerts, information = _growth_gate(ordinary, None)
+    return lines + alerts, information
 
 
 def _pane_exits(reading: Collection, panes: dict[str, Pane | None]) -> dict[str, tuple[datetime | None, int | None]]:
@@ -1860,7 +1904,8 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         write_bounds=write_bound.status(ship),
         local_engines=local_engines.status(ship),
         jail_sweeps=jail_end.status(ship),
-        record_bounds=_record_bounds(ship, readable) + _launch_journal_bounds(ship),
+        record_bounds=(bounds := _record_reading(ship, readable))[0] + _launch_journal_bounds(ship),
+        record_sizes=bounds[1],
         screening=pr_screen.status(ship.runtime),
         brief_git=brief_change.status(ship.runtime),
         model_mismatches=model_mismatch.unrouted(ship, readable, pending_model=request_queue.pending_model),

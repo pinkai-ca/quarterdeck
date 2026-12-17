@@ -63,6 +63,7 @@ CLOSED_HISTORY = 'closed-history'  # its allowance past the ended launch's queue
 BACKGROUND_NOTICES = 'background-notices'  # a person's: past background-notice items, by place and proof (fixed counts)
 SCRATCH_REPORT_INTERVAL = 60 * 60
 REQUEST_BUSY = 'its post is busy for the moment, so nothing was ended; the request waits for the next pass'
+SELF_REPLY = 'its own report or answer to itself; filed in its thread, not typed'
 # The holder kind (post.holder) of each duty whose post admissions a long hold names; any other duty is 'other', and
 # a fresh start inside a duty names its own (Service.relaunch, handoff_refresh.act).
 # The drains between duties name their own (drain_drops, drain_deliveries) wherever they are entered; anything else a
@@ -1997,6 +1998,8 @@ class Service:
                     return f'{seat.name}: handoff waits for the next conversation'
                 if post.successor_only(self.runtime, self.store, message):
                     return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
+                if post.self_reply(message):
+                    return f'{message.short} to {seat.name} · {SELF_REPLY}'
                 reserved, transitioning = compaction.withheld(self.runtime, seat.name)
                 if transitioning or message.id in reserved:
                     return f"{seat.name}: compaction handoff/transition reserved; held for successor"
@@ -2563,6 +2566,8 @@ class Service:
                     return f'{seat.name}: handoff waits for the next conversation'
                 if post.successor_only(self.runtime, self.store, message):
                     return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
+                if post.self_reply(message):
+                    return f'{message.short} to {seat.name} · {SELF_REPLY}'
                 reserved, transitioning = compaction.withheld(self.runtime, seat.name)
                 if transitioning or message.id in reserved:
                     return f"{message.short}: held for the compaction successor"

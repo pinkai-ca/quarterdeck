@@ -272,6 +272,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(server, 'server recovery alerts', singular='server recovery alert'),
         _named(forecasts, 'pool forecasts', singular='pool forecast'),
         _named(near, 'near read bound'),
+        _named(getattr(facts, 'record_sizes', ()) if detailed else (), 'large records', singular='large record'),
         _named(facts.move_holds, 'move alerts', singular='move alert'),
         _named(facts.turn_errors, 'turn errors', singular='turn error'),
         _named(facts.model_mismatches, 'model differences', singular='model difference'),

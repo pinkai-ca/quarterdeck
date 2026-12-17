@@ -129,8 +129,9 @@ def inputs(ship):
     is listed, not stamped: a file added or removed changes the listing, while a rename of a file the
     service rewrites leaves it as it was. Never an input: what the service writes itself (SERVICE_WRITTEN,
     its heartbeat and its accounting snapshot) and a working seat's native record, which grows on every
-    turn. The trusted record-growth journal only serves forecasting, whose published posts are watched
-    separately. Native records, screens, expiring grants, disk space and changes outside these hints are
+    turn. Nor the trusted record-growth journal, rewritten on every sample: the status line's forecast reads
+    it with the native record's size, on the periodic refresh, and its published posts are watched separately.
+    Native records, screens, expiring grants, disk space and changes outside these hints are
     read by the periodic refresh (the ship's status_refresh, 30 s by default). Every alert the line
     carries is either in a file kept here or as slow as a screen.
     """
