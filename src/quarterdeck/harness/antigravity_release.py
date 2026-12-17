@@ -32,7 +32,13 @@ not proven. So:
   a restore; an hour left unchecked or unconfirmed at the day's end is alarmed and stays shown;
 - the archive: its SHA-512 checked before it is unpacked; unpacked as regular files and folders alone, bounded, into a
   fresh folder whose tree must equal what was unpacked, then renamed once into a read-only folder by version and
-  digest, never over another.
+  digest, never over another;
+- a local baseline: a previous copy may also be the installed bytes already in use, retained unchanged as the sole
+  member of `local-antigravity-<version>-<member SHA-256>`, which the archive form cannot be read as. It is verified
+  only together with its immutable receipt beside the route's state (LocalReceipt): the member's SHA-256, the version
+  its own bytes state, the pin and the receipt, at the daily look and again before a restore. It is a prior alone:
+  saved priors are tagged by their origin (prior_of), a local candidate is refused (candidate_of), and it lowers no
+  wait. Placing one, and its receipt, is a separate activation's.
 
 The archive, as measured on 17 December 2026 (linux_amd64): one regular executable, `antigravity`, at its root and
 nothing else, which LAYOUT ships as the adapter's default; no redirect on either host, and a missing object answered
@@ -45,7 +51,7 @@ on every exit.
 """
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 import gzip
 import hashlib
@@ -101,6 +107,11 @@ GONE = (403, 404, 410)  # a direct answer at the allowed origin that the object 
 LOWER = 'latest lower than this version'
 LISTED, UNAVAILABLE, HIGHER = 'listed', 'manifest unavailable', 'latest higher'  # the publisher's listing, as read
 NOT_LISTED = 'object only, not listed'  # the evidence class of a published version after a newer one is latest
+LOCAL = 'local-installed'  # the evidence class of a local baseline: bytes already in use here, no publisher archive
+LOCAL_FOLDER = re.compile(r'local-antigravity-(?P<version>[0-9.]{5,29})-(?P<member>[a-f0-9]{64})')
+VERSION_BYTES = b'0123456789.'  # a stated version is delimited by neither
+ROUTE_STATE = 'antigravity-watch'  # the route's state folder in the release chain, where a local receipt stands
+RECEIPT = '.baseline'
 RETRY_SECONDS = discovery.RETRY.total_seconds()
 TRANSFER_FLOOR = 0.01  # curl's --max-time is written to the millisecond, and a zero there would mean no limit
 EARLY_BYTES = transport.BLOCK  # body bytes held while the final header block is still incomplete
@@ -488,12 +499,169 @@ class Copy:
     def artifact(self):
         return chain.Artifact(self.version, self.bundle)
 
+    @property
+    def mark(self):
+        """The digest a notice about this copy names: its archive's SHA-256."""
+        return self.raw
+
+
+@dataclass(frozen=True)
+class LocalReceipt:
+    """What placing a local baseline measured, kept immutable beside the route's state and never in the repository:
+    the local-installed origin, the version, the SHA-256 of the installed executable and of the member retained from
+    it (the same bytes: a local baseline is only ever bytes already in use), the retained bundle's digest, its sole
+    entry, where the member's own bytes state the version, and the references of the proofs run on it. It names no
+    archive, build, URL, publisher digest or manifest, and no path outside the route; there is none behind it."""
+
+    origin: str
+    version: str
+    installed: str
+    retained: str
+    bundle: str
+    entry: str
+    version_at: int  # the byte offset at which the member's own bytes state the version, delimited
+    proofs: list  # the SHA-256 references of the proofs run on the retained member, sorted
+
+    def __post_init__(self):
+        version_of(self.version)
+        require(self.origin == LOCAL and self.entry == LAYOUT.entry
+                and all(isinstance(value, str) and chain.DIGEST.fullmatch(value)
+                        for value in (self.installed, self.retained, self.bundle))
+                and self.installed == self.retained
+                and type(self.version_at) is int and 0 < self.version_at <= discovery.PROGRAM_BYTES
+                and isinstance(self.proofs, list) and 0 < len(self.proofs) <= 16
+                and all(isinstance(value, str) and chain.DIGEST.fullmatch(value) for value in self.proofs)
+                and self.proofs == sorted(set(self.proofs)), 'invalid local baseline receipt')
+
+    @property
+    def name(self):
+        return f'local-antigravity-{self.version}-{self.retained}'
+
+    def save(self, runtime):
+        """Exclusive: a receipt is never rewritten. The same receipt again is no change; any other is refused."""
+        with chain._locked(runtime, ROUTE_STATE) as place:
+            require(place is not None, 'Antigravity route busy')
+            try:
+                save_state(place, self.name + RECEIPT, self, new=True)
+            except FileExistsError:
+                require(LocalReceipt.read(runtime, self.name) == self, 'a different local baseline receipt stands')
+
+    @classmethod
+    def read(cls, runtime, name):
+        """Read without the route's lock, which a restore already holds: the receipt is written once, whole."""
+        place = Path(runtime) / chain.FOLDER / ROUTE_STATE
+        try:
+            chain._check_directory(place.parent)
+            chain._check_directory(place)
+            data = read_state(place, name + RECEIPT)
+        except FileNotFoundError:
+            raise Hold('local baseline receipt missing') from None
+        except (OSError, ValueError):
+            raise Hold('local baseline receipt unreadable') from None
+        require(set(data) == {item.name for item in fields(cls)}, 'invalid local baseline receipt')
+        receipt = cls(**data)
+        require(receipt.name == name, 'local baseline receipt names another copy')
+        return receipt
+
+
+@dataclass(frozen=True)
+class LocalBaseline:
+    """A verified previous copy of local origin: the installed bytes retained unchanged in a bundle of their own,
+    bound to its receipt. Only ever a prior, the copy a restore returns to; never a candidate, never staged."""
+
+    origin: str
+    version: str
+    member: str  # the retained member's SHA-256, the same as the installed executable's
+    bundle: str
+    entry: str
+    receipt: str  # the digest of its receipt, as saved
+
+    def __post_init__(self):
+        version_of(self.version)
+        require(self.origin == LOCAL and self.entry == LAYOUT.entry
+                and all(isinstance(value, str) and chain.DIGEST.fullmatch(value)
+                        for value in (self.member, self.bundle, self.receipt)), 'invalid local baseline')
+
+    def pin(self, programs):
+        root = programs / f'local-antigravity-{self.version}-{self.member}'
+        return ProgramPin(PROGRAM, root / self.entry, self.bundle, root)
+
+    @property
+    def artifact(self):
+        return chain.Artifact(self.version, self.bundle)
+
+    @property
+    def mark(self):
+        """The digest a notice about this copy names: its own identity, origin included, never an archive's."""
+        return key_of(asdict(self))
+
+
+def prior_of(data):
+    """A saved previous copy: tagged by its origin when local, the archive form when untagged, as every record
+    written before local baselines existed is."""
+    require(isinstance(data, dict), 'invalid previous copy')
+    kind = LocalBaseline if 'origin' in data else Copy
+    require(set(data) == {item.name for item in fields(kind)}, 'invalid previous copy')
+    return kind(**data)
+
+
+def candidate_of(data):
+    """A saved candidate: the archive form alone. A local copy is never a candidate."""
+    require(isinstance(data, dict) and 'origin' not in data, 'a local copy is never a candidate')
+    require(set(data) == {item.name for item in fields(Copy)}, 'invalid candidate copy')
+    return Copy(**data)
+
+
+def _local(pin, programs, found):
+    """The local baseline a pin names, verified together with its receipt: the folder's name, the pin, the receipt,
+    the sole owned read-only member's SHA-256 and the version its own bytes state. Nothing is taken from the name
+    alone, and anything missing, malformed or mixed holds."""
+    require(pin.bundle.parent == programs, 'unexpected default identity')
+    version_of(found['version'])
+    receipt = LocalReceipt.read(programs.parent, pin.bundle.name)
+    copy = LocalBaseline(LOCAL, receipt.version, receipt.retained, receipt.bundle, receipt.entry,
+                         key_of(asdict(receipt)))
+    require(copy.pin(programs) == pin, 'local baseline differs from its receipt')
+    try:
+        fd = os.open(pin.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise Hold('local baseline member unreadable') from None
+    with os.fdopen(fd, 'rb') as member:
+        def held():
+            folder, entry, now = pin.bundle.lstat(), pin.path.lstat(), os.fstat(fd)
+            return (folder.st_ino, folder.st_ctime_ns, entry.st_ino, now.st_ino, now.st_ctime_ns, now.st_size)
+
+        try:
+            before = held()
+            folder, info = pin.bundle.lstat(), os.fstat(fd)
+            require(stat.S_ISDIR(folder.st_mode) and folder.st_uid == os.getuid()
+                    and stat.S_IMODE(folder.st_mode) == 0o500 and os.listdir(pin.bundle) == [receipt.entry]
+                    and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o500 and info.st_nlink == 1
+                    and before[2] == before[3], 'local baseline is not one owned read-only member of its own')
+            require(hashlib.file_digest(member, 'sha256').hexdigest() == receipt.retained,
+                    'local baseline member differs from its receipt')
+            text = receipt.version.encode()
+            seen = os.pread(fd, len(text) + 2, receipt.version_at - 1)
+            require(len(seen) == len(text) + 2 and seen[1:-1] == text
+                    and seen[0] not in VERSION_BYTES and seen[-1] not in VERSION_BYTES,
+                    'local baseline member does not state its version')
+            pin.verified()
+            require(held() == before, 'local baseline changed while it was verified')
+        except OSError:
+            raise Hold('local baseline member unreadable') from None
+    return copy
+
 
 def describe(pin, programs):
-    """The verified copy a pin names. Only this route's own bundle form: a previous copy that is not one is no
-    previous copy, and the route holds (the initial baseline is a separate activation's)."""
+    """The verified copy a pin names. Only this route's own bundle forms: the archive's, or a local baseline with its
+    receipt (_local). A previous copy that is neither is no previous copy, and the route holds (the initial baseline
+    is a separate activation's)."""
     require(isinstance(pin, ProgramPin) and pin.name == PROGRAM and pin.bundle is not None,
             'no verified previous Antigravity copy')
+    local = LOCAL_FOLDER.fullmatch(pin.bundle.name)
+    if local is not None:
+        return _local(pin, programs, local)
     found = re.fullmatch(r'antigravity-(.+)-([a-f0-9]{64})', pin.bundle.name)
     require(found is not None and pin.bundle.parent == programs, 'unexpected default identity')
     version_of(found[1])
@@ -728,7 +896,7 @@ class FirstReading:
     release: Release
     raw: str
     seen: Stored
-    prior: Copy
+    prior: Copy | LocalBaseline  # tagged by its origin when local (prior_of)
     look: str  # first sight: the daily look, or an earlier reread that saw it (Sighting)
     manifest: str  # the manifest's own bounded bytes as read, data only
 
@@ -739,7 +907,7 @@ class FirstReading:
     def read(cls, place, version):
         data = read_state(place, version + '.first')
         first = cls(release=Release(**data.pop('release')), seen=Stored(**data.pop('seen')),
-                    prior=Copy(**data.pop('prior')), **data)
+                    prior=prior_of(data.pop('prior')), **data)
         require(first.version == version == first.release.version and first.target == TARGET
                 and chain.DIGEST.fullmatch(first.raw) and isinstance(first.manifest, str)
                 and len(first.manifest.encode()) <= discovery.METADATA_BYTES
@@ -971,7 +1139,7 @@ class Receipt:
 class Watch:
     """Written before the publisher is called. A missing receipt never authorizes a second call."""
 
-    prior: Copy
+    prior: Copy | LocalBaseline
     candidate: Copy
     release: Release
     seen: Stored
@@ -1002,7 +1170,7 @@ class Watch:
     def read(cls, place, version):
         version_of(version)
         data = read_state(place, version + '.watch')
-        watch = cls(Copy(**data.pop('prior')), Copy(**data.pop('candidate')), Release(**data.pop('release')),
+        watch = cls(prior_of(data.pop('prior')), candidate_of(data.pop('candidate')), Release(**data.pop('release')),
                     Stored(**data.pop('seen')), **data)
         first = FirstReading.read(place, version)
         require((first.release, first.raw, first.seen, first.prior, first.look)
@@ -1273,7 +1441,7 @@ class Adapter:
         else:
             if watch.candidate == prior and (not watch.published or watch.active(self.now())):
                 watched = watch
-        return self._observed(claim, prior.version, prior.raw, PUBLISHER_ROLLBACK, watched)
+        return self._observed(claim, prior.version, prior.mark, PUBLISHER_ROLLBACK, watched)
 
     @contextmanager
     def _transition(self, claim):
@@ -1473,7 +1641,7 @@ class Adapter:
                 self._newest(place, release)
         if version == prior.version:  # equal after a known supersession: a publisher rollback
             live = default if not default.published or default.active(self.now()) else None
-            return f'{version} ' + self._observed(claim, prior.version, prior.raw, PUBLISHER_ROLLBACK, live)
+            return f'{version} ' + self._observed(claim, prior.version, prior.mark, PUBLISHER_ROLLBACK, live)
         with self._transition(claim) as place:
             names = os.listdir(place)
             watch = Watch.read(place, version) if version + '.watch' in names else None

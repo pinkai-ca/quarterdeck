@@ -7,7 +7,7 @@ the measurement of 17 December 2026, which ships as the adapter's default and is
 give a broader generated two-file layout explicitly."""
 
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime, timedelta
 import base64
 import hashlib
@@ -1574,3 +1574,285 @@ def test_the_route_reads_through_the_transfer_and_keeps_a_direct_absence(tmp_pat
         release.archive(release.Transfer(tmp_path, curl=gone), found, lambda: 30.0,
                         expected=(release.Stored(8), 'a' * 64), waiting=True)
     assert os.listdir(tmp_path) == []
+
+
+# -- a local baseline: the installed bytes already in use, retained as the verified previous copy --------------------
+# Every member, receipt and proof reference below is generated; none is a measurement of the real program.
+
+LOCAL_MEMBER = b'\x7fELF generated local program\x00LINUX\x001.5.15\x00generated tail'
+
+
+def local_copy(lab, version='1.5.15', data=LOCAL_MEMBER, *, receipt=True):
+    """A generated local baseline, made the lab's default: the sole 0500 member of its own 0500 folder, and its
+    receipt beside the route's state."""
+    member = sha(data)
+    root = lab.programs / f'local-antigravity-{version}-{member}'
+    root.mkdir(mode=0o700)
+    (root / 'antigravity').write_bytes(data)
+    (root / 'antigravity').chmod(0o500)
+    root.chmod(0o500)
+    digest = program_bundle.bundle_digest(root, 'antigravity')
+    evidence = release.LocalReceipt(release.LOCAL, version, member, member, digest, 'antigravity',
+                                    data.index(b'\0' + version.encode() + b'\0') + 1, [sha(b'generated proof')])
+    if receipt:
+        evidence.save(lab.runtime)
+    lab.old = lab.current = ProgramPin('antigravity', root / 'antigravity', digest, root)
+    return evidence
+
+
+def route_state(lab):
+    return chain.folder(lab.runtime, 'antigravity-watch')
+
+
+def write_state(lab, name, state, *, digest=None):
+    with chain._locked(lab.runtime, 'antigravity-watch') as place:
+        chain._durable(place, name, dict(state=state, digest=digest or release.key_of(state)))
+
+
+def saved(lab, name):
+    return json.loads((route_state(lab) / name).read_text())['state']
+
+
+def test_the_local_form_cannot_be_read_as_the_archive_form_or_back():
+    local = 'local-antigravity-1.5.15-' + 'd' * 64
+    assert re.fullmatch(r'antigravity-(.+)-([a-f0-9]{64})', local) is None
+    assert release.LOCAL_FOLDER.fullmatch('antigravity-1.5.15-' + 'd' * 64) is None
+    assert release.LOCAL_FOLDER.fullmatch(local)['version'] == '1.5.15'
+    assert [item.name for item in fields(release.Copy)] == ['version', 'raw', 'bundle', 'entry']
+
+
+def test_a_local_baseline_is_admitted_only_with_its_receipt(lab):
+    evidence = local_copy(lab)
+    copy = release.describe(lab.current, lab.programs)
+    assert isinstance(copy, release.LocalBaseline) and copy.origin == 'local-installed'
+    assert (copy.version, copy.member, copy.bundle) == ('1.5.15', evidence.retained, lab.current.sha256)
+    assert copy.receipt == release.key_of(asdict(evidence)) and copy.pin(lab.programs) == lab.current
+    assert copy.artifact == chain.Artifact('1.5.15', lab.current.sha256)
+    assert copy.mark not in (copy.member, copy.bundle) and release.LocalReceipt.read(lab.runtime, evidence.name) == evidence
+    evidence.save(lab.runtime)  # the same receipt again is no change
+    with pytest.raises(release.Hold, match='different local baseline receipt'):
+        replace(evidence, proofs=[sha(b'another proof')]).save(lab.runtime)
+    assert not hasattr(copy, 'raw')  # no archive is claimed for it
+
+
+def unequal(lab, evidence):
+    write_state(lab, evidence.name + '.baseline', dict(asdict(evidence), installed='e' * 64))
+
+
+def mixed(lab, evidence):
+    write_state(lab, evidence.name + '.baseline', dict(asdict(evidence), raw='e' * 64, url=URL))
+
+
+def tampered(lab, evidence):
+    state = asdict(evidence)
+    write_state(lab, evidence.name + '.baseline', dict(state, version_at=state['version_at'] + 1),
+                digest=release.key_of(state))
+
+
+def unstated(lab, evidence):
+    write_state(lab, evidence.name + '.baseline', dict(asdict(evidence), version_at=evidence.version_at + 1))
+
+
+def other_bundle(lab, evidence):
+    write_state(lab, evidence.name + '.baseline', dict(asdict(evidence), bundle='e' * 64))
+
+
+def no_receipt(lab, evidence):
+    (route_state(lab) / (evidence.name + '.baseline')).unlink()
+
+
+def changed_member(lab, evidence):
+    member = lab.current.path
+    lab.current.bundle.chmod(0o700)
+    member.chmod(0o700)
+    member.write_bytes(LOCAL_MEMBER.replace(b'tail', b'TAIL'))
+    member.chmod(0o500)
+    lab.current.bundle.chmod(0o500)
+
+
+def pin_digest(lab, evidence):
+    lab.current = replace(lab.current, sha256='e' * 64)
+
+
+def writable(lab, evidence):
+    lab.current.bundle.chmod(0o700)
+
+
+def beside(lab, evidence):
+    lab.current.bundle.chmod(0o700)
+    (lab.current.bundle / 'extra').write_bytes(b'x')
+    lab.current.bundle.chmod(0o500)
+
+
+def linked(lab, evidence):
+    os.link(lab.current.path, lab.runtime / 'shared')  # the installed file, say, sharing the member's bytes
+
+
+def loose(lab, evidence):
+    lab.current.bundle.chmod(0o700)
+    lab.current.path.chmod(0o700)
+    lab.current.bundle.chmod(0o500)
+
+
+@pytest.mark.parametrize('fault, reason', [
+    (no_receipt, 'receipt missing'),
+    (tampered, 'receipt unreadable'),
+    (unequal, 'invalid local baseline receipt'),
+    (mixed, 'invalid local baseline receipt'),
+    (other_bundle, 'differs from its receipt'),
+    (pin_digest, 'differs from its receipt'),
+    (unstated, 'does not state its version'),
+    (changed_member, 'member differs from its receipt'),
+    (writable, 'one owned read-only member'),
+    (beside, 'one owned read-only member'),
+    (linked, 'one owned read-only member'),
+    (loose, 'one owned read-only member'),
+])
+def test_missing_malformed_mixed_or_conflicting_local_evidence_holds_before_any_request(lab, fault, reason):
+    fault(lab, local_copy(lab))
+    with pytest.raises(release.Hold, match=reason):
+        release.describe(lab.current, lab.programs)
+    with pytest.raises(release.Hold, match='daily release unavailable|' + reason):
+        lab.discover()
+    assert not lab.calls and not lab.actions
+
+
+def test_a_local_folder_is_never_accepted_by_its_name_alone(lab):
+    local_copy(lab, receipt=False)
+    with pytest.raises(release.Hold, match='receipt missing'):
+        release.describe(lab.current, lab.programs)
+
+
+def test_a_local_baseline_keeps_the_full_day_for_the_new_release(lab):
+    local_copy(lab)
+    status = lab.discover()
+    assert START.isoformat() in status and DUE.isoformat() in status
+    lab.advance(86399)
+    assert 'waiting 24 hours' in lab.finish() and not lab.actions
+    lab.advance(1)
+    assert 'published' in lab.finish()
+    assert lab.record.look_at == START.isoformat() and lab.record.wait_until == DUE.isoformat()
+
+
+def test_the_local_version_itself_is_only_equal_to_default(lab):
+    local_copy(lab)
+    lab.manifest = manifest('1.5.15', BASE + '1.5.15-1/linux-x64/cli_linux_x64.tar.gz', b'x')
+    assert 'equal to default' in lab.discover()
+    assert lab.calls == [('GET', release.MANIFEST, release.discovery.METADATA_BYTES)] and not lab.sent
+
+
+def test_a_local_prior_round_trips_tagged_and_survives_a_restart(lab):
+    evidence = local_copy(lab)
+    published(lab)
+    prior = release.describe(lab.old, lab.programs)
+    first = release.FirstReading.read(route_state(lab), '1.5.16')
+    watch = release.Watch.read(route_state(lab), '1.5.16')
+    assert first.prior == watch.prior == prior and isinstance(watch.candidate, release.Copy)
+    assert saved(lab, '1.5.16.first')['prior'] == asdict(prior) and asdict(prior)['origin'] == 'local-installed'
+    assert lab.receipts[watch.key].prior == lab.old  # the publication compared the local pin
+    as_archive = release.Copy(prior.version, prior.member, prior.bundle, prior.entry)
+    assert watch.key != replace(watch, prior=as_archive).key  # the local identity is kept in the key
+    assert release.Adapter(**vars(lab.adapter())).resume()[0][1] == 'unchanged'  # a fresh adapter: state on disk
+    assert release.LocalReceipt.read(lab.runtime, evidence.name) == evidence
+
+
+def test_a_change_during_the_watch_restores_the_retained_local_bundle(lab):
+    local_copy(lab)
+    published(lab)
+    lab.manifest = manifest('1.5.16', URL, b'different')
+    assert 'restored' in lab.resume()[0][1]
+    assert lab.current == lab.old and lab.current.bundle.name.startswith('local-antigravity-1.5.15-')
+    assert lab.roles() == ['security', 'desk'] and lab.actions.count('rollback') == 1
+
+
+@pytest.mark.parametrize('loss', ['folder', 'receipt', 'member'])
+def test_an_unavailable_local_bundle_alarms_and_keeps_the_restore_pending(lab, loss):
+    evidence = local_copy(lab)
+    published(lab)
+    receipt = route_state(lab) / (evidence.name + '.baseline')
+    aside = lab.runtime / 'aside'
+    if loss == 'folder':
+        lab.old.bundle.chmod(0o700)
+    elif loss == 'receipt':
+        receipt.rename(aside)
+    else:
+        lab.old.bundle.chmod(0o700)
+        lab.old.path.rename(aside)
+    lab.manifest = manifest('1.5.16', URL, b'different')
+    status = lab.resume()[0][1]
+    assert 'rollback pending' in status and lab.current != lab.old and lab.roles() == ['security', 'desk']
+    assert 'rollback pending' in lab.resume()[0][1] and lab.current != lab.old  # still pending, never elsewhere
+    if loss == 'folder':
+        lab.old.bundle.chmod(0o500)
+    elif loss == 'receipt':
+        aside.rename(receipt)
+    else:
+        aside.rename(lab.old.path)
+        lab.old.bundle.chmod(0o500)
+    lab.resume()
+    assert lab.current == lab.old and lab.roles() == ['security', 'desk']
+
+
+def test_a_publisher_rollback_below_a_local_default_names_its_local_identity(lab):
+    local_copy(lab)
+    prior = release.describe(lab.current, lab.programs)
+    lab.manifest = manifest('1.5.14', BASE + '1.5.14-1/linux-x64/cli_linux_x64.tar.gz', b'x')
+    assert 'publisher rollback' in lab.discover()
+    alarms = [name for name in os.listdir(route_state(lab)) if name.endswith('.alarm')]
+    assert len(alarms) == 1 and lab.roles() == ['security', 'desk'] and not lab.actions
+    notice = release.Notice.read(route_state(lab), alarms[0])
+    assert notice.digest == prior.mark and notice.version == '1.5.15'
+
+
+def test_a_local_copy_is_never_a_candidate(lab):
+    local_copy(lab)
+    published(lab)
+    state = saved(lab, '1.5.16.watch')
+    local = asdict(release.describe(lab.old, lab.programs))
+    write_state(lab, '1.5.16.watch', dict(state, candidate=dict(local, version='1.5.16')))
+    with pytest.raises(release.Hold, match='never a candidate'):
+        release.Watch.read(route_state(lab), '1.5.16')
+    assert lab.resume() == [(None, 'watch unavailable', None)]
+
+
+@pytest.mark.parametrize('prior', [
+    dict(version='1.5.15', raw='d' * 64, bundle='e' * 64, entry='bin/agy', origin='local-installed'),
+    dict(version='1.5.15', raw='d' * 64, bundle='e' * 64),
+    dict(origin='local-installed', version='1.5.15', member='d' * 64, bundle='e' * 64, entry='antigravity'),
+    dict(origin='archive', version='1.5.15', member='d' * 64, bundle='e' * 64, entry='antigravity',
+         receipt='f' * 64),
+])
+def test_a_saved_prior_of_mixed_or_unknown_form_is_refused(prior):
+    with pytest.raises(release.Hold):
+        release.prior_of(prior)
+
+
+def test_old_archive_records_read_untagged_with_their_keys(lab):
+    published(lab)  # an archive prior, as every record before local baselines
+    state = saved(lab, '1.5.16.first')
+    assert set(state['prior']) == {'version', 'raw', 'bundle', 'entry'}
+    watch = release.Watch.read(route_state(lab), '1.5.16')
+    assert type(watch.prior) is release.Copy and watch.prior.mark == watch.prior.raw
+    assert watch.key == release.key_of([asdict(watch.prior), asdict(watch.candidate), asdict(watch.release),
+                                        asdict(watch.seen), watch.look, watch.prepared, watch.proof])
+
+
+def test_a_later_archive_to_archive_move_leaves_the_local_baseline_behind(lab):
+    evidence = local_copy(lab)
+    local = lab.current
+    published(lab)
+    assert through_the_day(lab) == 'watch expired'
+    lab.old = lab.current  # the published 1.5.16 archive copy is now the default and the previous copy
+    archive = release.describe(lab.current, lab.programs)
+    lab.archives[NEXT] = tarball(MEMBERS + [('share/new', 'file', 0o644, b'new')])
+    lab.manifest = manifest('1.5.17', NEXT, lab.archives[NEXT])
+    assert '1.5.17 waiting 24 hours' in lab.discover()  # a later day's look: the first sight of 1.5.17
+    lab.advance(86400)
+    assert 'published' in lab.finish('1.5.17')
+    first = release.FirstReading.read(route_state(lab), '1.5.17')
+    assert first.prior == archive and 'origin' not in saved(lab, '1.5.17.first')['prior']
+    assert 'origin' not in saved(lab, '1.5.17.watch')['prior']
+    lab.advance(3600)
+    lab.manifest = manifest('1.5.17', NEXT, b'different')
+    assert 'restored' in lab.resume()[0][1] and lab.current == archive.pin(lab.programs)
+    assert release.describe(local, lab.programs).receipt == release.key_of(asdict(evidence))  # untouched
