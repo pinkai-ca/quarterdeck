@@ -167,7 +167,9 @@ def test_the_hold_message_names_each_launchs_evidence_from_a_new_line(posting):
     for body in bodies.values():
         assert (f' remote-resume: {CONTRADICTORY}, baseline unproved (no proved connection),'
                 f' resume contradictory (native pointer mismatched).') in body
-        assert 'Evidence is still needed for remote-resume.' in body
+        # A newly generated report never asks for phone evidence to release, even of an older observation.
+        assert ' Advisory, never holding: remote-resume.' in body
+        assert 'Evidence is still needed for remote-resume.' not in body
 
 
 def test_a_saved_earlier_result_still_reports_its_remote_hold(posting):
