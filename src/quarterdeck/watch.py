@@ -1831,9 +1831,30 @@ def _pane_exits(reading: Collection, panes: dict[str, Pane | None]) -> dict[str,
                 when = when if when is not None else seen_at
                 status = status if status is not None else seen_status
             elif pane is None:
-                continue  # missing evidence cannot establish a death
+                if (seen := _unplanned_exit(seat, launch)) is None:
+                    continue  # missing evidence cannot establish a death
+                when, status = seen  # a vanished window: the seat's own observation of this exact launch's loss
         known[seat.name] = (when, status)
     return known
+
+
+def _unplanned_exit(seat, launch) -> tuple[datetime | None, int | None] | None:
+    """Positive evidence of an unplanned loss where the window itself is gone: for a crew seat crew_exit serves,
+    seat_exit's recorded observation of this exact launch, not intentional, with nothing planned behind it. Every other
+    seat is as before. Anything else, unreadable included, is None: one seat's reading never affects another's."""
+    from . import crew_exit, seat_exit
+    try:
+        if not crew_exit.scope(seat):
+            return None
+        row = seat_exit._saved(seat)
+        if (row is None or row['intentional'] or row['identity'] != seat_exit._identity(launch)
+                or seat_exit._planned(seat, launch) is not False):
+            return None
+        died = datetime.fromisoformat(row['died']) if isinstance(row.get('died'), str) else None
+        status = row['status'] if type(row.get('status')) is int else None
+        return died, status
+    except Exception:
+        return None
 
 
 @post.reading_pass()

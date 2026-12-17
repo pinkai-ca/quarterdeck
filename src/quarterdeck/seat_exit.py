@@ -1,4 +1,7 @@
-"""A launch's observed end and the separate, reversible alarm for its open work."""
+"""A launch's observed end and the separate, reversible alarm for it.
+
+A crew seat declared up (crew_exit.scope) gets one alarm per launch identity for an unplanned end, whether or not an
+order is open: its words come from crew_exit, which relaunches it once. Every other seat keeps the open-order alarm."""
 
 from datetime import datetime, timezone
 import json
@@ -109,7 +112,7 @@ def _open(store, name):
     return any(message.kind == 'order' and message.to == name for message in store.open_for(name))
 
 
-def _notify(service, seat, key):
+def _notify(service, seat, key, words=None):
     name = seat.name
     previous = alarms.load(seat.ship.runtime, name, CHANNEL)['key']
     if key is None and previous is None:
@@ -117,8 +120,19 @@ def _notify(service, seat, key):
     if previous != key:
         service.source_status_changed()  # even an in-flight pre-exit collection is obsolete
     with post.suspend_reading():
-        alarms.notify(service, name, seat.session.human, key, _words(seat) if key else None,
+        alarms.notify(service, name, seat.session.human, key, (words or _words(seat)) if key else None,
                       channel=CHANNEL, recover_initial=False)
+
+
+def _crew_words(seat, row):
+    """The crew alarm's words, from durable evidence alone: the same on every pass for one identity. An unreadable
+    recovery journal still alarms, with the first-loss words; crew_exit holds on it."""
+    from . import crew_exit
+    try:
+        journal = crew_exit.read(seat.ship.runtime, seat.name)
+    except ShipError:
+        journal = None
+    return crew_exit.words(seat, row, journal)
 
 
 def observe(service, seat):
@@ -164,6 +178,13 @@ def observe(service, seat):
                 return
             if planned is None:
                 service_wait.defer(service)
+                return
+            from . import crew_exit
+            if crew_exit.scope(seat) and (alarms.load(runtime, seat.name, CHANNEL)['key'] == row['identity']
+                                          or crew_exit.server_owns(service) is None):
+                # One alarm bound to this launch's identity, with or without an open order: never a second one, and
+                # kept once raised. A whole server's loss keeps the open-order route below: server_recovery says it.
+                _notify(service, seat, row['identity'], _crew_words(seat, row))
                 return
             with post.reading_pass(store=service.store, delivery_candidates=True):
                 open_order = _open(service.store, seat.name)

@@ -6,7 +6,7 @@ import signal
 
 import pytest
 
-from quarterdeck import alarms, seat as seatmod, seat_exit, service, ship as shipmod, shutdown, watch
+from quarterdeck import alarms, crew_exit, seat as seatmod, seat_exit, service, ship as shipmod, shutdown, watch
 from quarterdeck.harness.synthetic_control import Rendezvous
 from .waiting import wait_for
 
@@ -100,26 +100,35 @@ def test_killed_during_order_alarms_on_first_pass_until_report(crew, name, kind,
         kill_fake(seat, window=window)
     svc.deliveries()
     message = f'{kind} {name} is down with an open order'
-    assert reports(svc) == [message]
+    # A crew seat declared up has one alarm bound to its launch, in crew_exit's words, open order or not; the
+    # status line still names its open order. Every other seat keeps the open-order alarm.
+    alarm = (f'seat {name} ended unexpectedly with no qd act; the ship relaunches it once unless a hold stands'
+             if crew_exit.scope(seat) else message)
+    assert reports(svc) == [alarm]
     assert alarms.load(svc.runtime, name, seat_exit.CHANNEL)['key'] is not None
     assert len(ends(svc, name)) == 1 and 'fictional work' not in str(ends(svc, name))
     facts, cache = watch.collect(svc.ship, svc.tmux, alerts_only=True)
     assert message in facts.line()
     svc.deliveries()
-    assert reports(svc) == [message] and len(ends(svc, name)) == 1
+    assert reports(svc) == [alarm] and len(ends(svc, name)) == 1
     svc.store.new('report', name, 'captain', 'Filed', re=order.id)
     refreshed = watch.refresh_post(cache)
     assert refreshed is not None and message not in refreshed.line()
     assert not watch.facts(svc.ship, svc.tmux, alerts_only=True).unattended_orders
     svc.deliveries()
-    assert alarms.load(svc.runtime, name, seat_exit.CHANNEL)['key'] is None
-    assert reports(svc) == [message] and len(ends(svc, name)) == 1
+    assert (alarms.load(svc.runtime, name, seat_exit.CHANNEL)['key'] is None) is not crew_exit.scope(seat), \
+        "a crew seat's alarm is its launch's, not its order's: a report does not clear it"
+    assert reports(svc) == [alarm] and len(ends(svc, name)) == 1
 
 
 @pytest.mark.parametrize('known', [False, True])
-def test_no_order_logs_without_alarm_and_zero_is_a_known_status(crew, known):
+@pytest.mark.parametrize('name', ['worker-1', 'helper'])
+def test_no_order_alarms_a_crew_seat_once_and_leaves_others_silent(crew, known, name):
+    """Changed on purpose: an unplanned loss of a crew seat declared up alarms Systems once, bound to
+    its launch, whether or not an order is open, since the ship relaunches it and someone must know. A hand keeps the
+    open-order rule and stays silent without one. Zero is still a known exit status."""
     svc = crew
-    seat = svc.seat('worker-1')
+    seat = svc.seat(name)
     seat.up(resume=False)
     if known:
         svc.tmux.keys(seat.launched().pane, 'C-c')
@@ -130,7 +139,13 @@ def test_no_order_logs_without_alarm_and_zero_is_a_known_status(crew, known):
     event, = ends(svc, seat.name)
     if known:
         assert event['status'] == 0
-    assert not reports(svc)
+    if crew_exit.scope(seat):
+        assert reports(svc) == [crew_exit.words(seat, seat_exit._saved(seat), None)]
+        assert alarms.load(svc.runtime, name, seat_exit.CHANNEL)['key'] == seat_exit._identity(seat.launched())
+        svc.deliveries()
+        assert len(reports(svc)) == 1, 'one alarm for the identity'
+    else:
+        assert not reports(svc)
     assert not watch.facts(svc.ship, svc.tmux, alerts_only=True).unattended_orders
 
 
@@ -153,7 +168,58 @@ def test_intentional_exit_with_open_order_does_not_page_systems(crew, action, na
     else:
         assert seat.launched() != launch and seat.is_up
     svc.deliveries()
+    svc.crew_exits()  # a deliberate end is never this rule's: nothing is relaunched
     assert svc.store.is_open(order)
     assert len(ends(svc, seat.name)) == 1
     assert not reports(svc)
     assert not watch.facts(svc.ship, svc.tmux, alerts_only=True).unattended_orders
+    assert crew_exit.read(svc.runtime, seat.name) is None
+    if action == 'down':
+        assert seat.launched() is None
+
+
+def test_a_crew_seat_is_relaunched_once_then_stopped_on_a_second_loss_and_a_down_stays_down(crew):
+    """A real private server and fake program, through the service's own steps: deliveries raise the one alarm,
+    crew_exits relaunches once, the successor's loss within ten minutes stops it across passes, and a deliberate down
+    afterwards stays down."""
+    svc = crew
+    seat = svc.seat('worker-1')
+    assert crew_exit.scope(seat)
+    seat.up(resume=False)
+    first = seat.launched()
+    kill_fake(seat)
+    svc.deliveries()
+    first_alarm = crew_exit.words(seat, seat_exit._saved(seat), None)
+    assert reports(svc) == [first_alarm]
+    svc.crew_exits()
+    wait_for(lambda: seat.is_up)
+    successor = seat.launched()
+    assert seat_exit._identity(successor) != seat_exit._identity(first)
+    journal = crew_exit.read(svc.runtime, seat.name)
+    assert journal['state'] == crew_exit.RELAUNCHED and journal['dead'] == seat_exit._identity(first)
+    assert journal['successor'] == seat_exit._identity(successor)
+    relaunched = [body for body in reports(svc) if 'relaunched it once' in body]
+    assert len(relaunched) == 1
+    svc.deliveries()  # the living successor resolves the first alarm
+    assert alarms.load(svc.runtime, seat.name, seat_exit.CHANNEL)['key'] is None
+    svc.crew_exits()
+    assert seat.launched() == successor, 'one attempt: nothing more while the successor lives'
+
+    kill_fake(seat)
+    svc.deliveries()
+    assert alarms.load(svc.runtime, seat.name, seat_exit.CHANNEL)['key'] == seat_exit._identity(successor)
+    assert any('ended again within ten minutes' in body for body in reports(svc))
+    svc.crew_exits()
+    assert crew_exit.read(svc.runtime, seat.name)['stopped'] == seat_exit._identity(successor)
+    count = len(reports(svc))
+    for _ in range(2):
+        svc.deliveries()
+        svc.crew_exits()
+    assert seat.launched() == successor and not seat.is_up, 'stopped: left down for Systems'
+    assert len(reports(svc)) == count, 'no second alarm, no further report'
+
+    seat.down()  # a deliberate down of the stopped seat
+    for _ in range(2):
+        svc.deliveries()
+        svc.crew_exits()
+    assert seat.launched() is None and len(reports(svc)) == count

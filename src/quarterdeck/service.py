@@ -574,7 +574,7 @@ class Service:
         self.loop_stamp('drain')
         self._drain_between_duties()
         follow_windows = (self.update_follow_windows,) if self.__dict__.get('follow_windows') is not None else ()
-        for step in (self.server_recovery, self.relaunch_intents, self.reconcile, self.file_drops, self.groups, self.fleet_post, self.inboxes, self.views, self.recoveries, self.refusals, self.set_asides, self.answers, self.looks, self.jailed_watches, self.write_bound_floor, self.launch_openings, self.deliveries, self.follow, self.requests, *follow_windows, self.fresh_handoffs, self.compactions, self.output_limits, self.person_quiet, self.fresh_after_order,
+        for step in (self.server_recovery, self.relaunch_intents, self.reconcile, self.file_drops, self.groups, self.fleet_post, self.inboxes, self.views, self.recoveries, self.refusals, self.set_asides, self.answers, self.looks, self.jailed_watches, self.write_bound_floor, self.launch_openings, self.deliveries, self.crew_exits, self.follow, self.requests, *follow_windows, self.fresh_handoffs, self.compactions, self.output_limits, self.person_quiet, self.fresh_after_order,
                      self.rebrief, self.push_reminders, self.credentials, self.authentications, self.model_differences, self.failover, self.retire_hand_transcripts, self.account, self.refresh_usage, self.pool_forecasts, self.record_growth, self.retire_post,
                      self.retire_watch_markers, self.retire_scratch):
             self.loop_stamp(step.__name__)  # a slow duty reads as busy, then stuck, never as ok; the beat thread
@@ -1415,6 +1415,22 @@ class Service:
             service_wait.defer(self)
             if not done.startswith('unknown'):
                 self.log('server-recovery', outcome=done)
+
+    def crew_exits(self) -> None:
+        """A crew seat whose program ended with no act of the ship: relaunched once, after the delivery pass recorded
+        the end and raised its one alarm, outside every lifecycle claim (crew_exit)."""
+        from . import crew_exit
+        seats = [seat for seat in self.resolved_seats() if crew_exit.scope(seat)]
+        if not seats:
+            return
+        with post.ordinary_waits():  # its attempt is charged before any start, as server_recovery's is
+            done = crew_exit.pass_once(self, seats)
+        said = self.__dict__.setdefault('crew_exit_said', set())
+        for outcome in done:
+            if outcome not in said:  # a standing line (an unreadable journal, say) is logged once, not every pass
+                self.log('crew-exit', outcome=outcome)
+        said.clear()
+        said.update(done)
 
     def relaunch_intents(self) -> None:
         """A relaunch a stopped service left between its down and its up: finished once, here, before anything else

@@ -131,7 +131,7 @@ def usage_dispatch(service):
     """Run the real duty dispatcher with only the usage refresh enabled."""
     other_duties = (
         'server_recovery relaunch_intents reconcile file_drops groups fleet_post inboxes views recoveries refusals '
-        'set_asides answers looks jailed_watches write_bound_floor launch_openings deliveries follow requests '
+        'set_asides answers looks jailed_watches write_bound_floor launch_openings deliveries crew_exits follow requests '
         'fresh_handoffs compactions output_limits person_quiet fresh_after_order rebrief push_reminders credentials '
         'authentications model_differences failover retire_hand_transcripts account pool_forecasts record_growth '
         'retire_post retire_watch_markers retire_scratch _drain_between_duties status_due'

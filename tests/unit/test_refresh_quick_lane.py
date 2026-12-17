@@ -24,7 +24,7 @@ LONG, LONG_SECONDS, SHORT_SECONDS = 'deliveries', 41.0, 0.25  # 41 s: the longes
 # The pass's duties in their order (Service._tick_steps); 'requests', the full request step, runs for real.
 STEPS = ('server_recovery', 'relaunch_intents', 'reconcile', 'file_drops', 'groups', 'fleet_post', 'inboxes', 'views',
          'recoveries', 'refusals', 'set_asides', 'answers', 'looks', 'jailed_watches', 'write_bound_floor',
-         'launch_openings', 'deliveries', 'follow', 'fresh_handoffs', 'compactions', 'output_limits', 'person_quiet',
+         'launch_openings', 'deliveries', 'crew_exits', 'follow', 'fresh_handoffs', 'compactions', 'output_limits', 'person_quiet',
          'fresh_after_order', 'rebrief', 'push_reminders', 'credentials', 'authentications', 'model_differences',
          'failover', 'retire_hand_transcripts', 'account', 'refresh_usage', 'pool_forecasts', 'record_growth',
          'retire_post')
