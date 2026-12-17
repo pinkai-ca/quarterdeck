@@ -117,11 +117,20 @@ def settled(tmp_path, record, rows, status):
     assert not reader.task_queue.causes
 
 
-def held(tmp_path, record, rows):
-    state, _, receipts = agree(tmp_path, record, rows, (-1,))
-    assert state.queue_error and idle.check(state) is not None
-    assert reasons(receipts)
-    return claude._Reader(record)
+def held(tmp_path, record, rows, launches=(-1,)):
+    """Never idle, never settled: the queue stays unresolved; or, where the record proves the notice's consumption
+    inside the saved launch (a failed callback whose turn or end is unproved, as every such callback reads today), its
+    hold is discharged and the task stays unended, its call active."""
+    state, _, receipts = agree(tmp_path, record, rows, launches)
+    reader = claude._Reader(record)
+    task = reader.background.tasks.get(SHELL_CALL)
+    assert idle.check(state) is not None
+    if state.queue_error:
+        assert reasons(receipts)
+    else:
+        assert task is None or task.terminal is None
+        assert any(tool.name == 'Bash' for tool in state.active_tools)
+    return reader
 
 
 # -- each measured form settles at its whole consumption, never before --------------------------------------------
@@ -248,7 +257,7 @@ def test_a_reading_outside_its_launch_holds(tmp_path):
         start, rows = measured(form)
         record = seat_record(tmp_path / form, start + rows)
         launch(record, 8)  # a launch inside the consumption span: its evidence does not lie within one launch
-        held(tmp_path / form, record, start + rows)
+        held(tmp_path / form, record, start + rows, (8,))
 
 
 @pytest.mark.parametrize('case', ['other-keys', 'changes-null', 'changes-of-text', 'snapshot-list', 'other-version'])
@@ -283,7 +292,7 @@ def test_an_environment_attachment_holds_in_the_plain_failed_callback(tmp_path):
     launch(record, -1)
     reader = held(tmp_path, record, start + rows)
     assert reader.background.tasks[SHELL_CALL].terminal is None
-    assert 'task-callback-end-unproved' in reader.task_queue.causes
+    assert any(hold.cause == 'task-callback-end-unproved' for hold in reader.task_queue.holds.values())
 
 
 def test_the_plain_failed_form_without_an_attachment_settles_as_before(tmp_path):
