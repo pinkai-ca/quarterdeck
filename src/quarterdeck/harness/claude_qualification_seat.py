@@ -31,7 +31,7 @@ from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, PRIVATE_PATH_
                                    PRIVATE_RENEWAL_HELD, RECORD_SHAPES, REMOTE_CONTRADICTORY, REMOTE_DISCONNECTED,
                                    CANDIDATE_COMPOSER_UNPROVED, RESTART_COMPOSER_UNPROVED, RESTART_UNACKNOWLEDGED,
                                    RESTART_UNCLOSED, STATUSLINE_FAILED,
-                                   PRIVATE_HOME_UNPROVED, REMOTE_TEARDOWN, REMOTE_UNREADABLE, SAFE_STOPS, Stop,
+                                   PRIVATE_HOME_UNPROVED, REMOTE_UNREADABLE, SAFE_STOPS, Stop,
                                    WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, capture_bound, private_seat
 from . import claude_qualification as qualification
@@ -496,7 +496,7 @@ class Collector:
         for cause, wrong in ((qualification.CAUSE_VERSION, saved.version != artifact.version),
                              (qualification.CAUSE_PIN, pin.sha256 != artifact.sha256),
                              (qualification.CAUSE_HARNESS, saved.harness != forms.PROGRAM),
-                             (qualification.CAUSE_REMOTE_CONTROL, not seat.spec.remote_control),
+                             (qualification.CAUSE_REMOTE_CONTROL, seat.spec.remote_control is not False),
                              (qualification.CAUSE_RESUME, (saved.resume is not None) != resumed)):
             if wrong:
                 raise failed(cause)
@@ -967,7 +967,6 @@ class Collector:
         if before[0] != self.prefix and self.capture('baseline-turn', before[1] | {'submission': self.baseline_submission}) is None:
             raise Stop('baseline evidence unproved')
         self.remote_prefix = before[0]
-        old_remote, _, old_reason = self.remote_observation(before)
         self.started(self.host.resume(), self.candidate, resumed=True)
         # Readiness is the evidence's own, on a frame captured at each poll: a frame it would reject never ends the
         # wait, and a wait that never sees one fails by name.
@@ -992,37 +991,8 @@ class Collector:
         if not self.same_prefix(self.resume_record, self.prefix):
             raise Stop('baseline prefix changed')
         yield self.capture('candidate-pin', {'launch': self.launch})
-
-        reason = REMOTE_DISCONNECTED
-
-        def observe_remote():
-            nonlocal reason
-            self.inspect()
-            current = self.record()
-            remote, _, reason = self.remote_observation(current)
-            return current[1] | {'remote': remote} if remote is not None else None
-
-        resumed = self.wait(ticket, observe_remote)
-        if resumed is None or old_remote is None:
-            # Contradictory or unreadable evidence must survive an absent connection on the other launch.
-            reasons = (old_reason, reason)
-            yield CaseHold('remote-resume', next(item for item in (
-                REMOTE_CONTRADICTORY, REMOTE_UNREADABLE, REMOTE_DISCONNECTED) if item in reasons),
-                self.remote_branches(('baseline', 'baseline'), ('resume', 'candidate resume')))
-        else:
-            resumed.update(baseline_remote=dict(launch=self.baseline_launch, remote=old_remote),
-                           prefix=evidence.record_boundary(self.remote_prefix[3]))
-            if proof := self.capture('remote-resume', resumed):
-                self.remote_history = evidence.resume_history(resumed)
-                yield proof
-                return
-            yield CaseHold('remote-resume', REMOTE_CONTRADICTORY,
-                           self.remote_branches(('baseline', 'baseline'), ('resume', 'candidate resume')))
-
-    def remote_branches(self, *labels):
-        """Each named launch's remote branch word, as its last remote observation kept it (self.remote)."""
-        return tuple((launch, self.remote[label]['branch']) for launch, label in labels
-                     if label in self.remote and self.remote[label].get('branch') in qualification.REMOTE_BRANCHES)
+        # No phone link is started, so nothing waits for one: remote-resume is recorded as advisory by
+        # the attempt (forms.ADVISORY), never observed and never passed here.
 
     def remote_observation(self, found, *, stage=None):
         label = stage or ('baseline' if self.launch is None or self.launch['resume'] is None else 'candidate resume')
@@ -1449,24 +1419,12 @@ class Collector:
         return reached is not None and order.index(reached) >= order.index(step)
 
     def closed(self, ticket):
-        found = self.record()
-        remote, event, reason = self.remote_observation(found, stage='candidate cleanup')
         self.close()
         launch = self.launch
-        if remote is None:
-            yield CaseHold('remote-cleanup', reason, self.remote_branches(('cleanup', 'candidate cleanup')))
-        elif self.restart_binding is None:
-            yield CaseHold('remote-cleanup', REMOTE_CONTRADICTORY)
-        elif process_alive(launch['pid'], launch['start']) or self.seat.home.exists():
-            yield CaseHold('remote-cleanup', REMOTE_TEARDOWN)
-        else:
-            teardown = dict(pane=launch['pane'], pid=launch['pid'], start=launch['start'],
-                            sessionId=remote['sessionId'], bridgeSessionId=remote['bridgeSessionId'], event=event,
-                            seat_retired=True, server_removed=True)
-            proof = self.capture('remote-cleanup', found[1] | dict(
-                remote=remote, closed=teardown, history=self.remote_history, restart_prefix=self.restart_binding[2]))
-            yield proof if proof is not None else CaseHold('remote-cleanup', REMOTE_CONTRADICTORY,
-                                                           self.remote_branches(('cleanup', 'candidate cleanup')))
+        # The real teardown is proved as before: the last launch's process ended and the private seat's home gone.
+        # With no phone link, remote-cleanup is advisory (forms.ADVISORY); an unproved teardown stops the attempt.
+        if launch is None or process_alive(launch['pid'], launch['start']) or self.seat.home.exists():
+            raise Stop('private cleanup unconfirmed')
         self.check_operator()
         yield self.capture('operator-program', {'operator': [self.operator_before, self.operator_after]})
 

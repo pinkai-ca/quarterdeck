@@ -20,11 +20,12 @@ from quarterdeck.ship import ShipError
 
 MARKER = 'private-exception-marker /home/someone/.claude/.credentials.json'
 PIN_DIGEST = 'a' * 64
-ADAPTER = ('--setting-sources', 'user', '--append-system-prompt-file', 'brief.md', '--name', 'release-check-x',
-           '--remote-control', 'release-check-x')
+ADAPTER = ('--setting-sources', 'user', '--append-system-prompt-file', 'brief.md', '--name', 'release-check-x')
+# The release check starts no phone link: its throwaway's spec asks for none, and the launch check
+# requires that.
 
 
-def stand_in(tmp_path, *, argv=None, resume=None, version='2.1.331', harness='claude', remote=True, bound=True,
+def stand_in(tmp_path, *, argv=None, resume=None, version='2.1.331', harness='claude', remote=False, bound=True,
              launched=True, opening=None):
     pin = tmp_path / 'runtime' / 'programs' / 'claude-2.1.331'
     session = uuid4()
@@ -88,7 +89,8 @@ def test_a_resume_keeps_the_adapters_exact_arguments(tmp_path, collector):
     (dict(launched=False), qualification.CAUSE_NO_RECORD),
     (dict(version='2.1.332'), qualification.CAUSE_VERSION),
     (dict(harness='codex'), qualification.CAUSE_HARNESS),
-    (dict(remote=False), qualification.CAUSE_REMOTE_CONTROL),
+    (dict(remote=True), qualification.CAUSE_REMOTE_CONTROL),  # a phone link asked for: never the check's own
+    (dict(remote=None), qualification.CAUSE_REMOTE_CONTROL),  # not proved off
     (dict(resume='unexpected-resume'), qualification.CAUSE_RESUME),
     (dict(argv=['/usr/bin/claude', *ADAPTER]), qualification.CAUSE_PROGRAM),
     (dict(bound=False), qualification.CAUSE_SCRATCH),

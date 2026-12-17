@@ -370,6 +370,7 @@ class Attempt:
         self.errors = {}
         self.holds = {}
         self.hold_branches = {}
+        self.advisories = {}  # a phone case's own hold or rejection: kept as its advisory word, never a hold
         self.baseline_launch = self.candidate_launch = None
         self.remote_history = self.restart_binding = None
         self.private = None
@@ -439,8 +440,11 @@ class Attempt:
                 isinstance(item, tuple) and len(item) == 2 and item[0] in REMOTE_LAUNCHES and item[1] in REMOTE_BRANCHES
                 for item in branches))
             if (case is None or case.step != step or not named or not fixed or case.name in self.observed
-                    or case.name in self.holds):
+                    or case.name in self.holds or case.name in self.advisories):
                 raise Stop('malformed observation')
+            if case.name in forms.ADVISORY:
+                self.advisories[case.name] = capture.reason  # a phone check, failed or unproved, never holds
+                return
             self.holds[case.name] = capture.reason
             self.hold_branches[case.name] = branches
             return
@@ -452,28 +456,38 @@ class Attempt:
         case = forms.BY_NAME.get(item.name)
         if case is None:
             raise Stop('undeclared observation case')
-        if item.name in self.observed or item.name in self.errors or item.name in self.holds:
-            self.errors[item.name] = 'duplicate observation'
+        if (item.name in self.observed or item.name in self.errors or item.name in self.holds
+                or item.name in self.advisories):
+            if item.name in forms.ADVISORY:
+                self.observed.pop(item.name, None)  # a phone case seen twice is never passed
+            self.reject(item.name, 'duplicate observation')
             return
         if item.source == forms.NATIVE and step != case.step:
-            self.errors[item.name] = 'native observation arrived in the wrong stage'
+            self.reject(item.name, 'native observation arrived in the wrong stage')
             return
         if item.source != forms.NATIVE:
-            self.errors[item.name] = 'prior evidence must be supplied before launch'
+            self.reject(item.name, 'prior evidence must be supplied before launch')
             return
         artifact = self.baseline if case.step in forms.BASELINE_STEPS else self.candidate
         if reason := forms.difference(case, item, artifact):
-            self.errors[item.name] = reason
+            self.reject(item.name, reason)
         elif (not isinstance(capture.evidence, bytes) or not 0 < len(capture.evidence) <= capture_bound(item.name)
               or hashlib.sha256(capture.evidence).hexdigest() != item.evidence):
-            self.errors[item.name] = 'evidence bytes do not match the reported digest'
+            self.reject(item.name, 'evidence bytes do not match the reported digest')
         elif not matches(case, artifact, capture.evidence, baseline=self.baseline):
-            self.errors[item.name] = 'native evidence differs from the contract'
+            self.reject(item.name, 'native evidence differs from the contract')
         elif not self.bound(case, capture.evidence, ticket):
-            self.errors[item.name] = 'native evidence is not bound to the accepted launch and reservation'
+            self.reject(item.name, 'native evidence is not bound to the accepted launch and reservation')
         else:
             self.observed[item.name] = forms.Observation(case.name, artifact.version, artifact.sha256,
                                                         forms.NATIVE, case.form, item.evidence)
+
+    def reject(self, name, reason):
+        """A case's rejected evidence. A phone case's stays its advisory word (forms.ADVISORY): it never holds."""
+        if name in forms.ADVISORY:
+            self.advisories.setdefault(name, reason)
+        else:
+            self.errors[name] = reason
 
     def bound(self, case, raw, ticket):
         launch_bound = ('candidate-pin', 'remote-resume', 'remote-cleanup', 'bash-restart')
@@ -546,6 +560,9 @@ class Attempt:
         for name in forms.EXCLUSIONS:
             if name not in self.observed and name not in self.errors and name not in self.holds:
                 self.observed[name] = forms.excluded(name, self.candidate)
+        for name in forms.ADVISORY:  # recorded as advisory where nothing observed it natively: never as passed
+            if name not in self.observed:
+                self.observed[name] = forms.advised(name, self.candidate)
 
     def missing(self):
         """Cases still unproved, in contract order. An error, then an explicit hold, is that reason. An unobserved
@@ -558,6 +575,9 @@ class Attempt:
                 return self.holds[name], self.hold_branches.get(name, ())
             if name in forms.EXCLUSIONS:
                 return forms.EXCLUDED, ()
+            if name in forms.ADVISORY:  # never missing evidence: recorded as advisory once the attempt ends
+                failed = self.advisories.get(name)
+                return (forms.ADVISED if failed is None else f'{forms.ADVISED}: {advisory_reason(failed)}'), ()
             return 'missing observation', ()
 
         return tuple(case_line(case.name, *reason(case.name))
@@ -583,10 +603,40 @@ def _terminal(folder, result):
     return result
 
 
+ADVISORY_RECORD = 'advisory.json'
+ADVISORY_FAILED = 'failed'  # a phone case's failure whose reason is none of the fixed words below
+# The fixed words a phone case's failure is kept and reported by: the remote holds, and the attempt's own rejections
+# of evidence (Attempt.observe, forms.difference). Nothing else a capture or a record carries is ever kept or posted.
+ADVISORY_REASONS = frozenset((
+    *REMOTE_HOLDS, 'duplicate observation', 'native observation arrived in the wrong stage',
+    'prior evidence must be supplied before launch', 'evidence bytes do not match the reported digest',
+    'native evidence differs from the contract', 'native evidence is not bound to the accepted launch and reservation',
+    'executable identity differs', 'evidence source is not allowed', 'observed form differs',
+    'evidence digest is missing or invalid', 'advisory record is not approved for this case',
+    'advisory record differs from the contract'))
+
+
+def advisory_reason(reason) -> str:
+    """A phone case's failure in fixed words alone: the reason itself where it is one of ADVISORY_REASONS."""
+    return reason if isinstance(reason, str) and reason in ADVISORY_REASONS else ADVISORY_FAILED
+
+
+def advisory_record(advisories) -> bytes | None:
+    """What an attempt keeps of its phone cases' failures: each failed case by its fixed reason (advisory_reason), or
+    None where none failed. Its absence says only that no failure was recorded, never that no check was attempted:
+    the file is written only for a failure, and a write that fails is not retried. A file that is never written
+    changes no earlier folder, shape or replay."""
+    failed = {name: advisory_reason(reason) for name, reason in advisories.items() if name in forms.ADVISORY}
+    return forms.canonical({'contract': forms.CONTRACT, 'failed': failed}) if failed else None
+
+
 def _measure(runtime, folder, candidate, baseline, *, prior, transport, executable, sweep, clock):
     artifact = forms.Artifact(candidate.version, candidate.sha256)
     state = Attempt(folder, artifact, baseline, sweep, clock)
     result = _collect(state, runtime, candidate, baseline, prior, transport, executable)
+    if (raw := advisory_record(state.advisories)) is not None:
+        with suppress(OSError, releases.Held):  # a record that cannot be written changes no outcome
+            _publish(folder, ADVISORY_RECORD, raw)
     # The close step or the context's unwind has now sampled the disposable seat.
     try:
         usage = state.private.usage
@@ -975,7 +1025,7 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
                      *ordinary_statusline(pool.name)])}}
     spec = shipmod.SeatSpec(f'release-check-{token}', f'qd-release-check-{token}', 'worker',
                             forms.PROGRAM, (pool.name,), persona=f'qd-release-check-{token}', cwd=workspace,
-                            remote_control=True, settings=settings)
+                            remote_control=False, settings=settings)  # no phone link
     # Qualification uses the normal crew door and its own temporary watch.
     with temporary_seat(copied, tmux, spec, [], 'release qualification', check_inbox=True, check_watch=True) as seat:
         if geometry is not None:
@@ -1228,7 +1278,10 @@ def report_hold(ship, digest, result, *, attempt=1):
             # An unobserved exclusion is labeled from forms.EXCLUSIONS. It is not missing evidence. An error or an
             # explicit hold on that case keeps its own line and stays with the other gaps.
             labeled = [name for name in forms.EXCLUSIONS if case_line(name, forms.EXCLUDED) in result.details]
-            names = [name for name in forms.BY_NAME if name not in labeled
+            # A phone case recorded as advisory (forms.ADVISORY) is never missing evidence either: named apart.
+            advisory = [name for name in forms.ADVISORY
+                        if any(line.startswith(f'{name}: {forms.ADVISED}') for line in result.details)]
+            names = [name for name in forms.BY_NAME if name not in labeled and name not in advisory
                      and any(line.startswith(name + ':') for line in result.details)]
             reason = next((line for line in result.details if line in SAFE_STOPS), None)
             details = f' The reason was {reason}.' if reason else ''
@@ -1239,6 +1292,19 @@ def report_hold(ship, digest, result, *, attempt=1):
                 details += f' Evidence is still needed for {", ".join(names)}.'
             if labeled:
                 details += f' Contract exclusions: {", ".join(labeled)}.'
+            if advisory:
+                # A phone case with a failure recorded keeps a fixed word beside its name, never a stored line's own
+                # text: one of ADVISORY_REASONS where the line is exactly that reason's, otherwise 'failed'.
+                failed = {}
+                for name in advisory:
+                    for reason in (*sorted(ADVISORY_REASONS), ADVISORY_FAILED):
+                        if case_line(name, f'{forms.ADVISED}: {reason}') in result.details:
+                            failed[name] = reason
+                    if name not in failed and any(line.startswith(f'{name}: {forms.ADVISED}: ')
+                                                  for line in result.details):
+                        failed[name] = ADVISORY_FAILED
+                details += ' Advisory, never holding: ' + ', '.join(
+                    f'{name} (failed: {failed[name]})' if name in failed else name for name in advisory) + '.'
             try:
                 totals = spend(folder.path)
             except ValueError:

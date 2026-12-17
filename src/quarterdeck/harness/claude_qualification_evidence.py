@@ -334,8 +334,10 @@ def _absorption(record, index, root_index, launch, session):
 # Claude Code 2.1.348 repeats tool blocks of its transcript in api-request-blob rows (measured 16 Dec 2026 on two
 # disposable 2.1.348 sessions, structure and equality only): every copy was the whole block, identical to its one
 # transcript original, after it, once, in a well-formed blob of the same session whose role was the original row's.
-# Only such a copy is that block again, not a second one. Every other repetition still counts.
-REQUEST_COPY_VERSIONS = frozenset({'2.1.348'})
+# Only such a copy is that block again, not a second one. Every other repetition still counts. Claude Code 2.1.351
+# writes the same form (measured 17 Dec 2026 on one disposable 2.1.351 session, by the same reading, structure and
+# equality only: every copy whole, identical to its one earlier original, once, of the same session and role).
+REQUEST_COPY_VERSIONS = frozenset({'2.1.348', '2.1.351'})
 REQUEST_BLOB_KEYS = frozenset({'type', 'sessionId', 'hash', 'message'})
 REQUEST_COPY_ITEMS = frozenset({'text', 'thinking', 'tool_use', 'tool_result'})  # the blob items measured beside copies
 

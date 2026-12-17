@@ -205,8 +205,10 @@ class TaskNotice:
 # Claude Code 2.1.348 writes a finished agent's notice with the Agent call's id in its header too (measured 16 Dec 2026
 # on two disposable 2.1.348 sessions, names and equality only: task-id, tool-use-id, output-file and status, the
 # tool-use-id equal to the Agent call's id). Read so only for a caller that names one of these releases and binds that
-# id to its own Agent call; the body keeps every requirement of the 2.1.331 finished form.
-FINISHED_CALL_VERSIONS = frozenset({'2.1.348'})
+# id to its own Agent call; the body keeps every requirement of the 2.1.331 finished form. Claude Code 2.1.351 writes
+# the same header (measured 17 Dec 2026 on one disposable 2.1.351 session, names and equality only: the same tags in
+# the same order, status completed, task-id, tool-use-id and output-file each equal to its Agent call's own).
+FINISHED_CALL_VERSIONS = frozenset({'2.1.348', '2.1.351'})
 
 
 def linked_notice(text, version=None):

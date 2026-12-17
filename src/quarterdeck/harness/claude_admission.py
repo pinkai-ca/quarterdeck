@@ -22,6 +22,7 @@ WITNESS = 'same-digest witness'
 EMITTER = 'exact emitter'
 FIXTURE = 'sanctioned fixture'
 EXCLUDED = 'contract exclusion'
+ADVISED = 'advisory'
 # The four forms no step of an attempt can produce, excluded from admission by name, each with the visible hold the
 # ship shows instead where the form appears unmeasured. No other case is ever excluded.
 EXCLUSIONS = {
@@ -33,6 +34,17 @@ EXCLUSIONS = {
                           "'api error form unmeasured'"),
     'usage-refusal': ("a walled seat is read from its pool's allowance, not the refusal row; an unmeasured error form "
                       "holds the seat as 'api error form unmeasured'"),
+}
+
+# The phone link's cases: a check of the link, failed or unproved, never holds a release, and the release
+# check no longer starts the link. Each is recorded as advisory, never as passed: an admission carries it in place of
+# an observation, its reader gate stays unbound (claude_eligibility), and every unmeasured remote form keeps the hold
+# the reader gives it. A native observation, were one ever made, stands as itself.
+ADVISORY = {
+    'remote-resume': ('the release check starts no phone link; an unmeasured Remote Control form is refused by the '
+                      'reader and holds the seat'),
+    'remote-cleanup': ("the release check starts no phone link; the private seat's and server's teardown is proved by "
+                       "the check's own cleanup, which stops the attempt where it is unconfirmed"),
 }
 
 
@@ -142,9 +154,27 @@ def excluded(name: str, artifact: Artifact) -> Observation:
     return Observation(name, artifact.version, artifact.sha256, EXCLUDED, BY_NAME[name].form, exclusion_digest(name))
 
 
+def advisory_digest(name: str) -> str:
+    """The record of an advisory case: its contract, its case and the words the ship shows for it."""
+    return hashlib.sha256(canonical({'contract': CONTRACT, 'case': name, 'advisory': ADVISORY[name]})).hexdigest()
+
+
+def advised(name: str, artifact: Artifact) -> Observation:
+    """An advisory case as the admission carries it, in place of an observation. Only ADVISORY's names."""
+    if name not in ADVISORY:
+        raise ValueError('not an advisory case')
+    return Observation(name, artifact.version, artifact.sha256, ADVISED, BY_NAME[name].form, advisory_digest(name))
+
+
 def difference(case: Case, item: Observation, artifact: Artifact) -> str | None:
     if (item.version, item.sha256) != (artifact.version, artifact.sha256):
         return 'executable identity differs'
+    if item.source == ADVISED:
+        if case.name not in ADVISORY:
+            return 'advisory record is not approved for this case'
+        if item.form != case.form or item.evidence != advisory_digest(case.name):
+            return 'advisory record differs from the contract'
+        return None
     if item.source == EXCLUDED:
         if case.name not in EXCLUSIONS:
             return 'exclusion is not approved for this case'
@@ -174,7 +204,8 @@ class Admission:
             raise ValueError('incomplete admission')
         for case, item in zip(CASES, self.observations, strict=True):
             artifact = self.baseline if case.step in BASELINE_STEPS else self.candidate
-            if item.source not in (NATIVE, WITNESS, EXCLUDED) or difference(case, item, artifact) is not None:
+            if (item.source not in (NATIVE, WITNESS, EXCLUDED, ADVISED)
+                    or difference(case, item, artifact) is not None):
                 raise ValueError('mismatched admission evidence')
 
     def encoded(self) -> bytes:

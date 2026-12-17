@@ -89,10 +89,10 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `antigravity_quota.py` | the Antigravity record's quota facts |
 | `antigravity_record.py` | the Antigravity record decoded from its snapshot |
 | `antigravity_wire.py` | the Antigravity record's wire format |
-| `claude_admission.py` | the Claude Code case and result contracts, per-attempt admission reads and lookup of a unique complete admission by both pin digests |
+| `claude_admission.py` | the Claude Code case and result contracts, the approved exclusions and the phone link's advisory cases, per-attempt admission reads and lookup of a unique complete admission by both pin digests |
 | `handoff_prefix.py` | the pre-start Claude record prefix and its exact launch join for confirmed handoff deliveries |
 | `claude_eligibility.py` | the central all-gates check over an admission, and the binding that lets a reading of launches proved by their journal read the admitted release as the measured forms, gate by gate |
-| `claude_default_eligibility.py` | the decision that a complete Claude admission is eligible to become the default, from admitted_gates; reactive compaction blocks while unbound, usage refusal does not, and status names each nonblocking hold as a release limitation of the launch that proved the one complete admission |
+| `claude_default_eligibility.py` | the decision that a complete Claude admission is eligible to become the default, from admitted_gates; reactive compaction blocks while unbound, usage refusal and the advisory phone link do not, and status names each nonblocking hold as a release limitation of the launch that proved the one complete admission |
 | `claude_worker_compaction_trial.py` | the declared worker, generation, attempt and exact release for a compaction trial, selection of the verified pin and return to the default |
 | `claude_trial_proof.py` | the worker's launch identity, measured automatic boundary and the proof retained in a publication claim |
 | `claude_publication.py` | the one-use default publication, declaration commit and readback, rollback, status and desk notification |

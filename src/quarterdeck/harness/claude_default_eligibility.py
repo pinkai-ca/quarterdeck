@@ -21,16 +21,19 @@ from . import claude_eligibility as eligibility
 BOUND = 'bound'
 HELD = 'held'
 EXCLUDED = 'excluded'
+ADVISORY = 'advisory'  # a phone case (forms.ADVISORY): unbound, its reader holds stay, and it never blocks
 ACCOUNTING = 'accounting'
 ACCOUNTING_HOLD = 'synthetic measured-form accounting not proved'
 NO_ADMISSION_HOLD = 'partial admission: no admission'
 MEASURED_HOLD = 'partial admission: candidate version is the measured release'
 
 # Ordinary crew reading blocks while these are not bound. Remote wake, terminal overload, the two controls and
-# usage refusal stay on their holds and do not block. Usage refusal stays off this set because a proved allowance
+# usage refusal stay on their holds and do not block, nor does the phone link's remote resume
+# (forms.ADVISORY). Usage refusal stays off this set because a proved allowance
 # move, not the refusal row, takes a walled seat to its next subscription, and an unrecognized refusal is named
 # for a person by the status line.
-_ORDINARY = frozenset(eligibility.GATES) - frozenset(forms.EXCLUSIONS) - frozenset(eligibility.HELD_GATES)
+_ORDINARY = (frozenset(eligibility.GATES) - frozenset(forms.EXCLUSIONS) - frozenset(forms.ADVISORY)
+             - frozenset(eligibility.HELD_GATES))
 _BLOCKING = _ORDINARY | {'reactive-compact'}
 
 
@@ -135,6 +138,8 @@ def _admitted(name: str, admitted: frozenset) -> Gate:
         return Gate(name, HELD, eligibility.HELD_GATES[name])
     if name in forms.EXCLUSIONS:
         return Gate(name, EXCLUDED, forms.EXCLUSIONS[name])
+    if name in forms.ADVISORY:
+        return Gate(name, ADVISORY, forms.ADVISORY[name])
     return Gate(name, HELD, f'partial admission: {name}: not admitted')
 
 
@@ -142,6 +147,8 @@ def _unbound(admission, name: str, reason: str) -> Gate:
     cases = eligibility.GATES[name]
     if all(case in forms.EXCLUSIONS for case in cases) and _intact(admission, cases, {forms.EXCLUDED}):
         return Gate(name, EXCLUDED, forms.EXCLUSIONS[name])
+    if all(case in forms.ADVISORY for case in cases) and _intact(admission, cases, {forms.ADVISED}):
+        return Gate(name, ADVISORY, forms.ADVISORY[name])
     if name in eligibility.HELD_GATES and _intact(admission, cases, eligibility.SOURCES):
         return Gate(name, HELD, eligibility.HELD_GATES[name])
     return Gate(name, HELD, reason)
@@ -187,6 +194,8 @@ def _case_fault(admission) -> str:
         if sources <= eligibility.SOURCES:
             continue
         if sources == {forms.EXCLUDED} and all(name in forms.EXCLUSIONS for name in cases):
+            continue
+        if sources == {forms.ADVISED} and all(name in forms.ADVISORY for name in cases):
             continue
         for name in cases:
             source = observed[name].source

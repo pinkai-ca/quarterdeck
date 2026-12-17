@@ -820,7 +820,7 @@ def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(wo
     @contextmanager
     def temporary(copied, tmux, spec, orders, purpose, *, check_inbox=False, check_watch=False):
         assert check_inbox and check_watch  # the private seat registers its own inbox and its watch
-        assert tmux is private and spec.remote_control and spec.pools == ('subscription',)
+        assert tmux is private and spec.remote_control is False and spec.pools == ('subscription',)  # no phone link
         assert copied.folder != origin.folder and copied.workspace.is_relative_to(copied.folder)
         # The same artifact in the origin's own form, verified as staged; no admission or candidate comes with it.
         staged, declared = copied.program_pins[forms.PROGRAM], pins[forms.PROGRAM]
@@ -1370,7 +1370,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     def temporary(copied, tmux, spec, orders, purpose, *, check_inbox=False, check_watch=False):
         assert check_inbox and check_watch
         assert tmux is private
-        assert spec.remote_control and spec.pools == ('subscription',)
+        assert spec.remote_control is False and spec.pools == ('subscription',)  # no phone link
         assert 'PreToolUse' in spec.settings['hooks']
         assert copied.workspace.is_relative_to(world.folder) and not orders
         spec = replace(spec, temporary=True)
@@ -1739,8 +1739,14 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                                       'tail-completes', 'undated-record', 'tail-before-enter',
                                       'record-advances-during-poll', 'partial-first-row',
                                       'dated-tail-without-newline', 'startup-measured-undated',
-                                      'startup-measured-dated', 'startup-attachments-early')
+                                      'startup-measured-dated', 'startup-attachments-early', *REMOTE_CASES)
+    # The phone link is never started and never read: what the record or the bridge files say of it
+    # holds nothing, and the two phone cases are recorded as advisory.
     assert (state.cleaned, state.result.state) == (1, 'held' if held else EVIDENCE_STATE), state.result.details
+    if not held:
+        admitted = forms.read(origin.runtime, world.candidate.sha256, state.result.admission)
+        assert {item.name: item.source for item in admitted.observations
+                if item.name in forms.ADVISORY} == dict.fromkeys(forms.ADVISORY, forms.ADVISED)
     first_result = state.result
     Service.stage_program_releases(service)
     assert state.cleaned == 1
@@ -1770,27 +1776,6 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             reason = 'wrapped-paste'
             assert state.result.details[0] == qualification.WRAPPED_UNCONFIRMED
             assert state.result.stage == forms.Step.CANDIDATE_INPUT
-        elif missing in REMOTE_CASES:
-            reason = REMOTE_CASES[missing]
-            remote = [name for name in ('remote-resume', 'remote-cleanup') if
-                      any(line.startswith(f'{name}: {reason}') for line in state.result.details)]
-            assert remote == (['remote-resume'] if missing == 'remote-baseline-absent'
-                              else ['remote-resume', 'remote-cleanup'])
-            # Each launch's evidence by its fixed class and branch word, the form as expected, never as observed.
-            words = {'remote-baseline-absent': '; baseline missing: disconnected; resume observed: connected',
-                     'remote-candidate-absent': '; baseline observed: connected; resume missing: disconnected',
-                     'remote-candidate-unreadable': ('; baseline observed: connected;'
-                                                     ' resume unreadable: native pointer unreadable'),
-                     'remote-candidate-contradictory': ('; baseline observed: connected;'
-                                                        ' resume contradictory: native pointer mismatched')}[missing]
-            line = next(line for line in state.result.details if line.startswith('remote-resume:'))
-            assert line == (f'remote-resume: {reason}{words} (expected: {forms.BY_NAME["remote-resume"].form})')
-            assert all(f'remote-resume: {reason}' in message.body and 'baseline ' in message.body
-                       for message in reports)
-            assert all(item.endswith(')') and ' (expected: ' in item for item in state.result.details
-                       if item.split(':')[0] in forms.BY_NAME)
-            assert state.result.stage == 'evidence'
-            assert not any(line.startswith('remote-wake:') for line in state.result.details)
         else:
             reason = 'manual-compact'
             assert state.result.details[0].startswith(f'{reason}:')
@@ -1825,18 +1810,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             assert shapes['frames']['baseline ready']['last'][-1]['ready']
         if missing == 'manual-compact':
             assert shapes['failures']['manual-compact']['predicate'] == 'compact boundary'
-        if missing in REMOTE_CASES:
-            branches = {'remote-baseline-absent': ('baseline', 'disconnected'),
-                        'remote-candidate-absent': ('candidate resume', 'disconnected'),
-                        'remote-candidate-unreadable': ('candidate resume', 'native pointer unreadable'),
-                        'remote-candidate-contradictory': ('candidate resume', 'native pointer mismatched')}
-            stage, branch = branches[missing]
-            assert shapes['remote'][stage]['branch'] == branch
-            if missing != 'remote-baseline-absent':
-                connected = shapes['remote']['baseline']
-                assert connected['branch'] == 'connected' and connected['triples']
-                assert all(part['measured_pointer'] and part['status'] and part['event']
-                           for part in connected['triples'])
+        assert shapes['remote'] == {}, 'no phone link is read, whatever the record or the bridge files say'
         if missing in LAUNCH_CAUSES:
             assert shapes['launch_failure']['cause'] == LAUNCH_CAUSES[missing]
             assert shapes['launch_failure']['error_class'] is None
@@ -2063,10 +2037,14 @@ def test_only_a_record_case_is_accepted_past_max_capture(name):
         raw = b'x' * size
         item = forms.Observation(name, artifact.version, artifact.sha256, forms.NATIVE, case.form,
                                  sha256(raw).hexdigest())
-        attempt = SimpleNamespace(observed={}, errors={}, holds={}, hold_branches={}, **ARTIFACTS)
+        attempt = SimpleNamespace(observed={}, errors={}, holds={}, hold_branches={}, advisories={}, **ARTIFACTS)
+        attempt.reject = lambda name, reason, attempt=attempt: qualification.Attempt.reject(attempt, name, reason)
         qualification.Attempt.observe(attempt, qualification.Capture(item, raw), SimpleNamespace(step=case.step))
-        assert attempt.errors == {name: 'native evidence differs from the contract' if reaches
-                                  else 'evidence bytes do not match the reported digest'}
+        reason = ('native evidence differs from the contract' if reaches
+                  else 'evidence bytes do not match the reported digest')
+        # A phone case's rejected evidence stays advisory (forms.ADVISORY): never an error that holds.
+        assert (attempt.errors, attempt.advisories) == (({}, {name: reason}) if name in forms.ADVISORY
+                                                        else ({name: reason}, {}))
 
 
 # -- a failing case names its first failing check and the rows its checks read (the failure trace) ------------------
@@ -2212,7 +2190,7 @@ def test_a_transport_failure_labels_the_same_unobserved_exclusions(world):
     assert result.details[0] == 'private transport failed'
     for name in forms.EXCLUSIONS:
         assert qualification.case_line(name, forms.EXCLUDED) in result.details
-    assert qualification.case_line('remote-resume', 'missing observation') in result.details
+    assert qualification.case_line('remote-resume', forms.ADVISED) in result.details  # advisory, never missing
 
 
 def test_a_witnessed_exclusion_stays_unlabeled_on_a_held_stop(world):

@@ -5,7 +5,8 @@ reader binding, and it does so only where every part is proved:
 
 - the admission is complete under its contract, every case at its own executable identity;
 - each gate's cases were observed natively or by a same-digest witness; a gate whose case is one of the four
-  contract exclusions stays unbound and keeps the hold the exclusion names;
+  contract exclusions stays unbound and keeps the hold the exclusion names, and so does a gate whose case is an
+  advisory phone case (forms.ADVISORY): never a pass, never a hold on the release;
 - the reading's launch ran the admitted executable (its launch evidence names the digest the pin verified) at the
   admitted native version;
 - every row of that version in the record lies in the launch's own suffix, after the prefix proved before it started.
@@ -95,8 +96,8 @@ UNBOUND = Binding()
 def admitted_gates(admission: forms.Admission | None) -> frozenset | None:
     """The central check: the gates a complete admission binds, or None for any partial or mixed set.
 
-    An exclusion leaves its gate unbound; any other source, a missing case or an identity that differs refuses the
-    whole admission, so no gate binds from a partial set.
+    An exclusion or an advisory case leaves its gate unbound; any other source, a missing case or an identity that
+    differs refuses the whole admission, so no gate binds from a partial set.
     """
     if admission is None or admission.candidate.version == MEASURED:
         return None
@@ -112,7 +113,8 @@ def admitted_gates(admission: forms.Admission | None) -> frozenset | None:
         sources = {observed[name].source for name in cases}
         if sources <= SOURCES:
             gates.add(gate)
-        elif not (sources == {forms.EXCLUDED} and all(name in forms.EXCLUSIONS for name in cases)):
+        elif not (sources == {forms.EXCLUDED} and all(name in forms.EXCLUSIONS for name in cases)
+                  or sources == {forms.ADVISED} and all(name in forms.ADVISORY for name in cases)):
             return None
     return frozenset(gates - HELD_GATES.keys())
 
