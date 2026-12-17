@@ -30,14 +30,13 @@ def test_ci_named_targets_keep_their_identity_and_worker_override(tmp_path):
 
 
 @pytest.mark.parametrize('workers', [0, 2, 8, 16])
-def test_ci_pytest_command_uses_workflow_distribution_and_no_forced_basetemp(workers):
+def test_ci_pytest_command_uses_the_workflows_shared_queue_and_no_forced_basetemp(workers):
     python, folder = Path('example-python'), Path('example-scratch')
     command = run.pytest_argv(python, folder, workers, ['tests'], ci_layout=True)
     expected = [python, '-m', 'pytest', '-q', '-rs', '-p', 'qd_testrun_evidence']
     if workers:
-        expected += ['-n', str(workers)]
+        expected += ['-n', str(workers), '-p', 'qd_testrun_order', '--dist', 'load', '--maxschedchunk', '1']
     assert command == expected + ['tests']
-    assert '--dist' not in command
     assert not any(str(item).startswith('--basetemp') for item in command)
 
 

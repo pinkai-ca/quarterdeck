@@ -131,7 +131,6 @@ class Runner:
     def __init__(self, args, runner_files: list[Path]):
         self.args = args
         self.ci_layout = getattr(args, 'ci_layout', False)
-        self.ci_ordered = self.ci_layout and getattr(args, 'ci_ordered', False)  # measurement only (arm B)
         self.selection = None  # resolve only once the run's target project is known
         self.claude_standing = None  # the Claude-only standing files' record, with the selection
         self.runner_files = runner_files
@@ -344,8 +343,6 @@ class Runner:
                 self.selection = selection(args, target.top)
                 self.claude_standing = claude_standing(args, target.top, self.selection)
                 args.workers = self.selection['workers']
-                if self.ci_ordered and not args.workers:
-                    raise Refused('--ci-ordered orders the tests its workers take: it needs at least one worker')
                 print('testrun: ' + report.selection_label(self.selection), flush=True)
                 if self.selection.get('standing_absent'):
                     print('testrun: standing files absent from target: ' +
@@ -437,12 +434,8 @@ class Runner:
         result = {'run': run, 'change': change, 'selection': self.selection,
                   **({'standing_claude_only': self.claude_standing} if self.claude_standing is not None else {}),
                   'mode': 'ci-layout' if self.ci_layout else 'isolated',
-                  'ci_full_invocation': bool(self.ci_layout and not self.ci_ordered and self.selection is not None
+                  'ci_full_invocation': bool(self.ci_layout and self.selection is not None
                                              and self.selection['name'] == 'whole' and args.workers == 8),
-                  **({'experimental': {'ci_ordered': True, 'distribution': schedule.ARGS[2:],
-                                       'note': 'measurement only: the CI layout with the shared queue, not ci.yml\'s '
-                                               'distribution; not a full CI invocation and not a signing run'}}
-                     if self.ci_ordered else {}),
                   'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
                   'target': {'top': str(target.top), 'project': str(target.project), 'head': target.head,
                              'tree': target.tree, 'branch': target.branch},
@@ -781,8 +774,8 @@ class Runner:
         plugin = Path(__file__).with_name('evidence_plugin.py')
         shutil.copyfile(plugin, purelib / 'qd_testrun_evidence.py')
         result['tools']['evidence_plugin'] = {'source': str(plugin), 'blob': gitops.blob_sha(plugin.read_bytes())}
-        if self.args.workers and (not self.ci_layout or self.ci_ordered):
-            result['tools']['schedule'] = schedule.install(purelib)  # one shared queue, longest known groups first
+        if self.args.workers:  # one shared queue, longest known groups first; ci.yml installs the same (install-order)
+            result['tools']['schedule'] = schedule.install(purelib)
         if self.ci_layout:
             support = purelib / '_qd_testrun_ci_support'
             support.mkdir()
@@ -803,8 +796,7 @@ class Runner:
         result['checkout']['readonly_package_dirs'] = readonly
         tracked, extra = self.read_checkout_manifest(checkout, target.head)
         self.checkout_before = {'tracked': tracked, 'extra': extra}
-        argv = pytest_argv(vpython, scratch, self.args.workers, targets, ci_layout=self.ci_layout,
-                           ci_ordered=self.ci_ordered)
+        argv = pytest_argv(vpython, scratch, self.args.workers, targets, ci_layout=self.ci_layout)
         result['argv'] = [str(part) for part in argv]
         if self.ci_layout:
             result['ci_layout'] = {'pytest_cwd': str(checkout), 'testruns_run_present': 'TESTRUNS_RUN' in env,
@@ -863,21 +855,16 @@ class Runner:
                 index.unlink()
 
 
-def pytest_argv(vpython: Path, scratch: Path, workers: int, targets: list[str], *, ci_layout: bool = False,
-                ci_ordered: bool = False) -> list:
-    """The runner owns pytest's scheduling and forwards each selected target unchanged. CI_ORDERED (measurement only,
-    with CI_LAYOUT) adds the shared queue's distribution to the CI layout's command and changes nothing else."""
-    if ci_ordered and not (ci_layout and workers):
-        raise Refused('the ordered CI layout needs the CI layout and at least one worker')
-    argv = [vpython, '-m', 'pytest', '-q', '-rs', '-p', 'qd_testrun_evidence', '-p', 'no:cacheprovider',
-            f'--basetemp={scratch / "tmp" / "b"}']
+def pytest_argv(vpython: Path, scratch: Path, workers: int, targets: list[str], *, ci_layout: bool = False) -> list:
+    """The runner owns pytest's scheduling and forwards each selected target unchanged, in its order. With workers,
+    both layouts hand out the tests from the shared queue; the CI layout's command is ci.yml's own, plus the
+    evidence plugin and the targets (tests/unit/test_ci_workflow_command.py holds the two together)."""
     if ci_layout:
         argv = [vpython, '-m', 'pytest', '-q', '-rs', '-p', 'qd_testrun_evidence']
-        if workers:
-            argv += ['-n', str(workers)]  # as ci.yml distributes its workers
-            if ci_ordered:
-                argv += schedule.ARGS  # arm B: the shared queue, longest known files first
-    elif workers:
+    else:
+        argv = [vpython, '-m', 'pytest', '-q', '-rs', '-p', 'qd_testrun_evidence', '-p', 'no:cacheprovider',
+                f'--basetemp={scratch / "tmp" / "b"}']
+    if workers:
         argv += ['-n', str(workers), *schedule.ARGS]
     return argv + targets
 

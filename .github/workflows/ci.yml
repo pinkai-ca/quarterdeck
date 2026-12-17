@@ -75,6 +75,9 @@ jobs:
           QD_CI_DRILL_EVIDENCE: ${{ runner.temp }}/qd-failed-drill-tests
         run: |
           . .venv/bin/activate
+          # The shared queue, longest known test files first: the checkout's own order plugin and catalogue, checked,
+          # into this .venv. A catalogue that cannot be read fails the step here, before pytest.
+          python -I tests/testrun.py install-order
           # Keep the existing socket-length guard independent of the checkout path.
           ci_socket_anchor="$(mktemp -d "${RUNNER_TEMP:?}/qs.XXXXXXXX")"
           exec {ci_socket_fd}<"$ci_socket_anchor"
@@ -93,7 +96,7 @@ jobs:
           }
           trap cleanup_ci_socket_anchor EXIT
           export TMUX_TMPDIR="$ci_socket_anchor"
-          env -u QD_SHIP -u QD_SEAT python -m pytest -q -rs -n 8
+          env -u QD_SHIP -u QD_SEAT python -m pytest -q -rs -n 8 -p qd_testrun_order --dist load --maxschedchunk 1
       - name: Collect failed drill-backed test scratch
         id: test_drill_evidence
         if: failure() && steps.pytest.outcome == 'failure'

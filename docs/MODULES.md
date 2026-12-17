@@ -409,7 +409,7 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `testrunner/scratch.py` | a run's working storage; durable evidence stays in `.testruns/results` |
 | `testrunner/clean.py` | a change's registration, a run's retirement and recovery, `clean`, `keep` and `release` |
 | `testrunner/evidence_plugin.py`, `testrunner/evidence.py`, `testrunner/report.py` | the events and session layout a run records, what the events prove, including collection intervals and setup, call and teardown totals taken from events already recorded, and the result and report a run leaves |
-| `testrunner/schedule.py`, `testrunner/order_plugin.py`, `testrunner/durations.json` | how a run hands its tests to its workers: one shared queue, the longest known files first, then those the catalogue does not know; the order plugin a run installs, and the catalogue of seconds per test file it orders by |
+| `testrunner/schedule.py`, `testrunner/order_plugin.py`, `testrunner/durations.json` | how a run hands its tests to its workers: one shared queue, the longest known files first, then those the catalogue does not know; the order plugin a run installs (and ci.yml, through `install-order`, into its own `.venv`), and the catalogue of seconds per test file it orders by |
 | `testrunner/sessions.py`, `testrunner/servers.py` | the records of a run's session containers and private tmux servers, and the servers' bounded shutdown |
 | `testrunner/usersite.py` | the ordinary interpreter's user site, made visible to the run's environment, nested CI runs included |
 | `testrunner/jail.py` | `run --jail`: every step that runs the target's code runs inside bubblewrap, a jail built by listing what goes in |
@@ -424,7 +424,9 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `integration/waiting.py` | `wait_for`, a condition polled until its deadline, and `attached_client`, which owns a terminal client, keeps the client's whole output and retires the client's own command group |
 | `unit/test_attached_client_retirement.py` | real-process cases of retiring an attached client |
 | `unit/test_ci_lane_options.py` | CI selection, command and declared disk-layout cases |
-| `unit/test_testrun_shared_queue.py` | the shared queue's pytest arguments, the order it gives the tests, the catalogue's checks and building, and the timing a result records |
+| `unit/test_testrun_shared_queue.py` | the shared queue's pytest arguments, the order it gives the tests, the catalogue's checks and building, its install and `install-order`, and the timing a result records |
+| `unit/test_ci_workflow_command.py` | ci.yml's pytest command against the CI layout's argv, equal once the local executable, the evidence plugin and the targets are set aside, with each kind of difference caught; the step's install before pytest |
+| `unit/test_testrun_ci_ordered.py` | the retired `--ci-ordered`: its refusal, and the CI layout ordering by itself with nothing experimental left |
 | `integration/test_testrun_shared_queue.py` | real runs of the shared queue on generated tests: a failed item, an unstarted item, a worker whose collection order differs, and a malformed catalogue |
 | `unit/test_fast_lane_selection.py`, `unit/test_fast_lane_slots.py` | lane selection and its presentation, and scheduling on private slot files |
 | `integration/ci_layout_probe.py`, `integration/ci_layout_ordinary_probe.py` | real-checkout probes that only the CI-layout mode selects |

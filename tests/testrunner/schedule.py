@@ -12,7 +12,9 @@ run's result. It holds data alone: its format, the workers it was measured with 
 from (the run, its commit and tree) stays in ``.testruns/catalogues``, under the catalogue's blob. It is one of the
 runner's own files, so a run records its blob.
 
-The CI layout keeps the distribution ci.yml uses (pytest_argv), since it reproduces the hosted run.
+ci.yml hands out its tests the same way: its test step runs ``install-order`` (``install_here``) in its own venv,
+then pytest with ``-n 8`` and ``ARGS``. The CI layout reproduces that command (pytest_argv) and installs the same two
+files with ``install``.
 """
 from __future__ import annotations
 
@@ -20,7 +22,8 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
-import shutil
+import sys
+import sysconfig
 
 from . import gitops
 from .layout import Refused, Root, run_name, write_json
@@ -64,15 +67,40 @@ def load(path: Path = CATALOGUE) -> dict:
 
 
 def install(purelib: Path, path: Path = CATALOGUE) -> dict:
-    """Put the order plugin and the checked catalogue into the run venv; what was installed, for the result."""
-    data = load(path)
-    raw = path.read_bytes()
-    shutil.copyfile(PLUGIN, purelib / 'qd_testrun_order.py')
+    """Put the order plugin and the checked catalogue into the run venv; what was installed, for the result.
+    The catalogue is read once and checked before anything is written, and the bytes written are read back."""
+    try:
+        raw = path.read_bytes()
+        data = check(json.loads(raw.decode('utf-8')), path)
+    except (OSError, ValueError) as error:
+        raise Refused(f'{path}: the duration catalogue cannot be read ({error})') from None
+    plugin = PLUGIN.read_bytes()
+    (purelib / 'qd_testrun_order.py').write_bytes(plugin)
     (purelib / 'qd_testrun_order.json').write_bytes(raw)
-    return {'plugin': {'source': str(PLUGIN), 'blob': gitops.blob_sha(PLUGIN.read_bytes())},
+    if ((purelib / 'qd_testrun_order.py').read_bytes() != plugin
+            or (purelib / 'qd_testrun_order.json').read_bytes() != raw):
+        raise Refused(f'{purelib}: the installed order plugin or catalogue differs from what was written')
+    return {'plugin': {'source': str(PLUGIN), 'blob': gitops.blob_sha(plugin)},
             'catalogue': {'source': str(path), 'blob': gitops.blob_sha(raw), 'groups': len(data['groups']),
                           'workers': data['workers']},
             'distribution': ARGS[2:]}
+
+
+def install_here() -> int:
+    """``install-order``: install into the checkout's own ``.venv``, run by that venv's python, as ci.yml's test step
+    does. The checkout is the one this tool lies in; any other interpreter or venv is refused before anything is read."""
+    venv = Path(__file__).resolve().parents[2] / '.venv'
+    if sys.prefix == sys.base_prefix or Path(sys.prefix).resolve() != venv.resolve():
+        raise Refused(f'install-order installs into this checkout\'s own venv {venv}: run it with {venv}/bin/python')
+    purelib = Path(sysconfig.get_path('purelib'))
+    if not purelib.is_dir() or purelib.is_symlink() or not purelib.resolve().is_relative_to(venv.resolve()):
+        raise Refused(f'{purelib} is not the site-packages of the checkout\'s own venv {venv}')
+    installed = install(purelib)
+    catalogue = installed['catalogue']
+    print(f'testrun: order plugin (blob {installed["plugin"]["blob"]}) and catalogue of {catalogue["groups"]} '
+          f'groups measured at {catalogue["workers"]} workers (blob {catalogue["blob"]}) installed in {purelib}, '
+          f'for {" ".join(ARGS)}', flush=True)
+    return 0
 
 
 def build(result: dict) -> dict:

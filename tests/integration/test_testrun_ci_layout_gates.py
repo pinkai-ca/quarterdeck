@@ -102,6 +102,10 @@ def test_a_ci_layout_run_tests_the_target_in_an_independent_repository_and_touch
     assert found['ci_layout']['session_verified'] is True and found['ci_layout']['testruns_run_present'] is False
     assert {item['role'] for item in found['evidence']['session_layouts']} == {'main', 'gw0', 'gw1'}
     assert not any(part.startswith('--basetemp') or part == 'no:cacheprovider' for part in found['argv'])
+    start = found['argv'].index('-n')  # ci.yml's shared queue, from the plugin and catalogue installed in .venv
+    assert found['argv'][start:] == ['-n', '2', '-p', 'qd_testrun_order', '--dist', 'load', '--maxschedchunk', '1',
+                                     *found['selection']['targets']]
+    assert found['tools']['schedule']['catalogue']['blob'] in found['runner']['files'].values()
     fixed = found['environment']['fixed']
     assert 'TESTRUNS_RUN' not in fixed and fixed['PIP_CONFIG_FILE'] == '/dev/null'
     assert fixed['VIRTUAL_ENV'] == str(Path(checkout['path']) / '.venv')

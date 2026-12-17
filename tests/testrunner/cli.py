@@ -11,6 +11,10 @@ from . import clean, gitops, resources, run, schedule, selection_check, socket_r
 from .layout import Refused, Root
 
 
+RETIRED_CI_ORDERED = ('--ci-ordered is retired: --ci-layout now hands out its tests from the shared queue by itself, '
+                      'as ci.yml does; run --ci-layout without it')
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog='tests/testrun.py', description=__doc__)
     verbs = top.add_subparsers(dest='verb', required=True)
@@ -32,11 +36,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--target', help='the worktree to test (default: the one the current directory is in)')
     p.add_argument('--ci-layout', action='store_true',
                    help='use an independent owned repository and CI pytest/disk layout inside required memory storage (local tools only)')
-    p.add_argument('--ci-ordered', action='store_true',
-                   help='measurement only, experimental: with --ci-layout, hand the workers their tests through the '
-                        'ordinary shared queue (longest known files first, --maxschedchunk 1) instead of ci.yml\'s '
-                        'distribution; everything else of the CI layout is unchanged, and the result marks the run '
-                        'experimental and no full CI invocation')
+    p.add_argument('--ci-ordered', action='store_true', help=argparse.SUPPRESS)  # retired: refused with its reason
     p.add_argument('-n', dest='workers', type=int, default=None,
                    help='xdist workers: fast defaults to 16, at most 16; whole/named default to 8, at most 8 (0: none)')
     p.add_argument('--timeout', type=float, default=3600.0,
@@ -72,6 +72,13 @@ def parser() -> argparse.ArgumentParser:
                                     'know start before them, in collection order.')
     p.add_argument('run', help='the exact saved run id')
     p.add_argument('--output', required=True, help='where to write it (the tool\'s own: tests/testrunner/durations.json)')
+    verbs.add_parser('install-order', help='put the order plugin and this tool\'s checked catalogue into this '
+                                           'checkout\'s own .venv, as ci.yml does before its tests',
+                     description='Run by the python of the .venv in the checkout this tool lies in, and refused by any '
+                                 'other: checks tests/testrunner/durations.json beside this tool and refuses, writing '
+                                 'nothing, if it cannot be read; then writes it and order_plugin.py into that venv\'s '
+                                 'site-packages for pytest\'s -p qd_testrun_order, and reads both back. Nothing is '
+                                 'fetched.')
     verbs.add_parser('reservations', help='list outstanding memory reservations and why each is held or releasable')
     p = verbs.add_parser('clean', help='retire a registered change that is merged, or deliberately dropped')
     p.add_argument('--change', required=True, help='the change: its branch name')
@@ -103,15 +110,17 @@ def main(argv: list[str] | None, runner_files: list[Path]) -> int:
             print(json.dumps(result, indent=2, sort_keys=True))
             return 2 if any(entry['reason'] != 'project-present' for entry in result['kept']) else 0
         if args.verb == 'run':
+            if args.ci_ordered:
+                raise Refused(RETIRED_CI_ORDERED)
             if args.jail and args.ci_layout:
                 raise Refused('choose either --jail or --ci-layout. Jailed runs lack the markers needed to verify the CI layout')
-            if args.ci_ordered and not args.ci_layout:
-                raise Refused('--ci-ordered measures the CI layout with the shared queue: it requires --ci-layout')
             if not math.isfinite(args.timeout) or args.timeout <= 0:
                 raise Refused('--timeout must be finite and greater than zero')
             return run.Runner(args, runner_files).main()
         if args.verb == 'catalogue':
             return schedule.write(args.run, args.output)
+        if args.verb == 'install-order':
+            return schedule.install_here()
         if args.verb == 'select':
             from . import selection_preview
 

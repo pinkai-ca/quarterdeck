@@ -74,6 +74,83 @@ def test_install_puts_the_plugin_and_the_exact_checked_catalogue_into_the_run_ve
     assert installed['distribution'] == ['--dist', 'load', '--maxschedchunk', '1']
 
 
+STALE = {'qd_testrun_order.py': b'# a stale plugin\n', 'qd_testrun_order.json': b'{"format": 1}\n'}
+
+
+@pytest.mark.parametrize('catalogue', [None, b'not json', b'\xff\xfe', b'{"format": 2, "workers": 8, "groups": {}}',
+                                       b'{"format": 1, "workers": 8, "groups": {"tests/a.py": -1}}'])
+def test_install_refuses_a_bad_catalogue_before_writing_and_leaves_a_stale_pair_as_it_was(tmp_path, catalogue):
+    source = tmp_path / 'durations.json'
+    if catalogue is not None:
+        source.write_bytes(catalogue)
+    purelib = tmp_path / 'site'
+    purelib.mkdir()
+    for name, data in STALE.items():
+        (purelib / name).write_bytes(data)
+    with pytest.raises(Refused, match='durations.json'):
+        schedule.install(purelib, source)
+    assert {path.name: path.read_bytes() for path in purelib.iterdir()} == STALE
+
+
+def test_install_replaces_a_stale_pair_with_the_exact_checked_bytes(tmp_path):
+    source = tmp_path / 'durations.json'
+    source.write_bytes(b'{"format": 1, "groups": {"tests/unit/test_a.py": 2}, "workers": 4}\n')
+    purelib = tmp_path / 'site'
+    purelib.mkdir()
+    for name, data in STALE.items():
+        (purelib / name).write_bytes(data)
+    installed = schedule.install(purelib, source)
+    assert (purelib / 'qd_testrun_order.json').read_bytes() == source.read_bytes()
+    assert (purelib / 'qd_testrun_order.py').read_bytes() == schedule.PLUGIN.read_bytes()
+    assert installed['catalogue']['workers'] == 4 and installed['catalogue']['source'] == str(source)
+
+
+def site_packages(monkeypatch, purelib):
+    monkeypatch.setattr(schedule, 'sysconfig',
+                        SimpleNamespace(get_path=lambda name: str(purelib) if name == 'purelib' else None))
+
+
+def synthetic_checkout(tmp_path, monkeypatch, *, prefix=None, base_prefix='/synthetic/base'):
+    """schedule as if it lay in a checkout under tmp_path, run by that checkout's own .venv (or by PREFIX)."""
+    top = tmp_path / 'checkout'
+    venv = top / '.venv'
+    purelib = venv / 'lib' / 'site-packages'
+    purelib.mkdir(parents=True)
+    monkeypatch.setattr(schedule, '__file__', str(top / 'tests' / 'testrunner' / 'schedule.py'))
+    monkeypatch.setattr(schedule, 'sys', SimpleNamespace(prefix=str(prefix or venv), base_prefix=base_prefix))
+    site_packages(monkeypatch, purelib)
+    return venv, purelib
+
+
+def test_install_order_installs_into_the_checkouts_own_venv(tmp_path, monkeypatch, capsys):
+    venv, purelib = synthetic_checkout(tmp_path, monkeypatch)
+    assert schedule.install_here() == 0
+    assert (purelib / 'qd_testrun_order.json').read_bytes() == schedule.CATALOGUE.read_bytes()
+    assert (purelib / 'qd_testrun_order.py').read_bytes() == schedule.PLUGIN.read_bytes()
+    out = capsys.readouterr().out
+    assert f'installed in {purelib}' in out and '-p qd_testrun_order --dist load --maxschedchunk 1' in out
+
+
+@pytest.mark.parametrize('other', ['another-venv', 'not-a-venv'])
+def test_install_order_refuses_any_interpreter_but_the_checkouts_own_venv(tmp_path, monkeypatch, other):
+    prefix = tmp_path / 'elsewhere'
+    options = {'prefix': prefix} if other == 'another-venv' else {'prefix': prefix, 'base_prefix': str(prefix)}
+    venv, purelib = synthetic_checkout(tmp_path, monkeypatch, **options)
+    with pytest.raises(Refused, match='own venv'):
+        schedule.install_here()
+    assert list(purelib.iterdir()) == []
+
+
+def test_install_order_refuses_a_site_packages_outside_the_checkouts_venv(tmp_path, monkeypatch):
+    venv, purelib = synthetic_checkout(tmp_path, monkeypatch)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    site_packages(monkeypatch, outside)
+    with pytest.raises(Refused, match='is not the site-packages'):
+        schedule.install_here()
+    assert list(outside.iterdir()) == [] and list(purelib.iterdir()) == []
+
+
 @pytest.mark.parametrize('data', [
     [], {'format': 2, 'workers': 8, 'groups': {}}, {'format': 1, 'groups': {}},
     {'format': 1, 'workers': 8, 'groups': {}, 'run': '20261206-120000-abcd'},
