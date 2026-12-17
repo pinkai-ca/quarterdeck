@@ -8,8 +8,11 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 from pathlib import Path
 import stat
+import sys
+import time
 from types import SimpleNamespace
 
 from . import durable, idle, input_receipt, ledger, person_quiet, post, record_owner, relaunch_intent
@@ -28,6 +31,8 @@ _DIRECTIONS = {
     'stable-to-candidate': ('stable', 'candidate'),
     'candidate-to-stable': ('candidate', 'stable'),
 }
+EXEC_SECONDS = 30.0  # the bound for a launched pane to exec its program after its start gate's 'go'
+EXEC_POLL = 0.02  # between two readings of a just-started process's executable
 _IN_HAND = ContextVar('release_move_in_hand', default=None)
 _DESTINATION = ContextVar('release_move_destination', default=None)
 
@@ -560,9 +565,26 @@ def _pair(seat, proof, *, returning=None, wave=None, check_bytes=True):
 def _launch(seat, pin, version):
     from .seat import process_start
 
+    # Only the launch this move's own _restart just started may still be on its way to its program's exec, and only
+    # for its one destination proof: the mark is taken first, so no later check on this seat waits again.
+    started, seat._release_started = getattr(seat, '_release_started', None), None
     launch = seat.launched()
     if launch is None:
         raise Held('launch identity unavailable')
+    _require_launch_fields(seat, launch, pin, version)
+    fresh = started is not None and started == _identity(launch)
+    exact = executed(launch, pin, seat=seat, wait=fresh)
+    if exact is not True:
+        raise Held(f'launched executable identity is unproved ({exact})')
+    _require_launch_fields(seat, launch, pin, version)  # the pane and the launch again, after any wait
+    if process_start(launch.pid) != launch.start or seat.launched() != launch:
+        raise Held('launched executable identity is unproved (its process or launch changed while it was read)')
+    return launch
+
+
+def _require_launch_fields(seat, launch, pin, version):
+    from .seat import process_start
+
     pane = seat._lifecycle_pane(launch)
     if (pane is None or pane.dead or pane.in_mode or not launch.start
             or (pane.id, pane.pid) != (launch.pane, launch.pid)
@@ -570,13 +592,79 @@ def _launch(seat, pin, version):
             or launch.harness != pin.name or launch.pool != seat.pool.name or launch.version != version
             or not tended_sync.runs_pin(launch, pin)):
         raise Held('pane, process or launched release differs from its proof')
+
+
+def _file_identity(path):
+    """A file's device and inode, following links (a process's /proc/<pid>/exe among them); None where unreadable."""
     try:
-        exact = os.path.samefile(f'/proc/{launch.pid}/exe', pin.path)
+        info = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _launch_stages():
+    """The executables a pane's process runs before its program, by identity: the launch script's shell, the
+    interpreter of the start gate and of a key launcher, and env."""
+    return {found for found in map(_file_identity, (shutil.which('sh'), shutil.which('env'), sys.executable))
+            if found is not None}
+
+
+def launch_stage(pid, expected=None, stages=None):
+    """One reading of that process's executable, classified: 'pin' (the expected identity), 'stage' (still one of its
+    launch stages), 'other', or None where it cannot be read (it ended, or it is not this user's)."""
+    seen = _file_identity(f'/proc/{pid}/exe')
+    if seen is None:
+        return None
+    if expected is not None and seen == expected:
+        return 'pin'
+    return 'stage' if seen in (_launch_stages() if stages is None else stages) else 'other'
+
+
+def executed(launch, pin, *, seat=None, wait=False):
+    """True once the launched process is seen to run the pin's executable; otherwise the reason it is unproved.
+
+    A pane's program starts behind its launch stages on the same pid and start (launch.sh's shell, the start gate, env):
+    each is an exec, and only the last runs the program. Each observation is one reading of the process's executable,
+    classified against the pin and the stages together. With ``wait`` (a launch just started by this move) a stage is
+    waited out, within EXEC_SECONDS, while the process and, with a seat, its launch on file stay the same; without it,
+    or for anything else it runs, the reading stands. A wait ends with the identity checked again and the pin proved by
+    samefile; nothing it did not see is proved."""
+    from .seat import process_start
+
+    expected = _file_identity(pin.path)
+    if expected is None:
+        return 'the pin cannot be read'
+    deadline = time.monotonic() + EXEC_SECONDS
+    readings = int(EXEC_SECONDS / EXEC_POLL) + 2  # a bound in readings too, however late each one is scheduled
+    stages = None
+    waited = False
+    while True:
+        readings -= 1
+        stages = _launch_stages() if stages is None else stages
+        seen = launch_stage(launch.pid, expected, stages)
+        if seen == 'pin':
+            break
+        if seen is None:
+            return 'its executable cannot be read'
+        if seen == 'other':
+            return 'it runs another executable than the pin'
+        if not wait:
+            return 'it still runs a launch stage, not its program'
+        if process_start(launch.pid) != launch.start or seat is not None and seat.launched() != launch:
+            return 'its process or launch changed before its program started'
+        if time.monotonic() >= deadline or readings <= 0:
+            return f'its program did not start within {EXEC_SECONDS:g} s'
+        waited = True
+        time.sleep(EXEC_POLL)
+    if waited and (process_start(launch.pid) != launch.start or seat is not None and seat.launched() != launch):
+        return 'its process or launch changed while its program started'
+    try:
+        if not os.path.samefile(f'/proc/{launch.pid}/exe', pin.path):
+            return 'it runs another executable than the pin'
     except OSError:
-        exact = False
-    if not exact or process_start(launch.pid) != launch.start or seat.launched() != launch:
-        raise Held('launched executable identity is unproved')
-    return launch
+        return 'its executable cannot be read'
+    return True
 
 
 def _identity(launch):
@@ -1259,7 +1347,12 @@ def _preflight(seat, pin, version, target):
 def _restart(seat, pin, version, target):
     with _destination_reader(seat, pin):
         observation = _check_destination(seat, pin, version, target)
-        return seat._up(resume=target is not None, observation=observation, target=target)
+        seat._release_started = None
+        started = seat._up(resume=target is not None, observation=observation, target=target)
+        launch = seat.launched()
+        # the launch this restart started, by identity: the one _launch may wait on for its program's exec
+        seat._release_started = None if launch is None else _identity(launch)
+        return started
 
 
 def _return_scope(side, destination, observation):

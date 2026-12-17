@@ -645,6 +645,19 @@ selection survives relaunches of that seat until it returns. Other seats
 use stable. The return frees the candidate for another explicitly named
 seat.
 
+A seat's pane reaches its program through launch stages on one process:
+the launch script's shell, the start gate, which waits for its 'go', then
+`env`. Each stage is an exec, so a start can return while the pane still
+runs a stage. For the destination launch that the move has just started
+itself, and only for its one proof, the service waits up to 30 seconds for
+that exec. Each look reads the process's executable once, by device and
+inode, against the pin and the stages together. The pin is then proved by
+`samefile`, the process start and the launch on file are checked again,
+and the pane and launch fields are checked again. Any other executable, an
+ended process, a changed launch, or a stage past the bound is refused with
+its reason, and nothing it did not see is proved. Every other check of a
+running seat reads once and never waits.
+
 The Codex pair uses the completed fixed `codex-release` qualification for
 the exact publisher-verified candidate. Its installed baseline release
 entry names the stable bundle digest as both `manifest_digest` and

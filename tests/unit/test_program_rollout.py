@@ -270,6 +270,14 @@ sandbox = false
         return samefile(left, right)
 
     monkeypatch.setattr(rollout.os.path, 'samefile', match_exe)
+
+    def exe_identity(path):  # one reading of a stand-in process's executable, or of a file, by its name
+        if str(path).startswith('/proc/'):
+            pid = int(str(path).split('/')[2])
+            return ('file', str(by_pid[pid])) if pid in by_pid else None
+        return None if path is None else ('file', str(path))
+
+    monkeypatch.setattr(rollout, '_file_identity', exe_identity)
     monkeypatch.setattr(seats, 'process_start', lambda pid: str(pid) if pid in by_pid else None)
     monkeypatch.setattr(record_owner, 'pinned_reader', lambda seat, record: PROGRAM if seat.path == record else None)
     monkeypatch.setattr(opencode_rollout, 'joined', lambda launch, target: launch.argv[-2:] == ['--session', target.id])
