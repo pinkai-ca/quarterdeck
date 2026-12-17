@@ -50,7 +50,7 @@ def test_the_hold_lifts_only_when_none_of_it_runs_and_never_by_age(tmp_path, mon
         data = json.loads((tmp_path / trusted_files.JAIL_HELD).read_text())
         data['at'] = '2000-01-01T00:00:00+00:00'  # old: age lifts nothing
         (tmp_path / trusted_files.JAIL_HELD).write_text(json.dumps(data))
-        monkeypatch.setattr(write_bound, 'kill', lambda pids, rounds=10: [])  # the kill fails to end it
+        monkeypatch.setattr(write_bound, 'kill', lambda pids, rounds=10, **_: [])  # the kill fails to end it
         assert jail_end.retry(tmp_path) is False and jail_end.held(tmp_path)['pids'] == pids
         assert '(1 process still running)' in jail_end.words('seat-fern', jail_end.held(tmp_path))
         monkeypatch.undo()

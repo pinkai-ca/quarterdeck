@@ -280,9 +280,25 @@ def stopping_now(trusted: Path) -> bool:
     return found is not None and found[1] == data.get('start') and found[2] not in ('Z', 'X')
 
 
+def _ended(pids: dict[int, str]) -> dict[int, str]:
+    """Kill PIDS and every child the kill observes at any of its rounds, then what of all of them still runs, by pid
+    and start. A child first seen during the shutdown is in the survivor check as much as one read before it; a pid
+    the system gave to another process since (another start) is never counted as the same, and nothing is ever
+    signalled by its pid alone. PIDS itself is never changed: the observed identities are kept apart from it."""
+    observed = dict(pids)
+
+    def observe(known):
+        for pid, start in known.items():
+            observed.setdefault(pid, start)  # each pid keeps the start it was first seen with
+
+    write_bound.kill(dict(pids), observe=observe)
+    return write_bound.alive(observed)
+
+
 def end(seat, tree: dict[int, str]) -> dict[int, str]:
     """End the seat's old sandbox: the tree read before the window kill, and every orphan of the seat, each with its
-    tree. Returns what still runs after the write bound's kill, by pid and start; empty when all is gone."""
+    tree. Returns what still runs after the write bound's kill, by pid and start, among those and every child the
+    kill observed on the way; empty when all is gone."""
     pids = dict(tree)
     roots = live_roots(seat.ship.runtime, seat.tmux, seat.ship)
     if roots is not None:
@@ -291,8 +307,7 @@ def end(seat, tree: dict[int, str]) -> dict[int, str]:
             pids.update(write_bound.tree(pid, start))
     if not pids:
         return {}
-    write_bound.kill(pids)
-    return write_bound.alive(pids)
+    return _ended(pids)
 
 
 def hold(trusted: Path, seat: str, left: dict[int, str]) -> None:
@@ -335,8 +350,7 @@ def retry(trusted: Path) -> bool | None:
         return None
     if data['pids'] is None:
         return False
-    write_bound.kill(data['pids'])
-    left = write_bound.alive(data['pids'])
+    left = _ended(data['pids'])  # the held identities, and every child the kill observes now, kept apart from them
     if left:
         if left != data['pids']:
             durable.replace_file(trusted / trusted_files.JAIL_HELD, json.dumps(dict(

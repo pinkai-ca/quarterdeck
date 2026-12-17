@@ -72,7 +72,7 @@ def test_a_stop_whose_sandbox_does_not_end_holds_the_seat_on_every_path_until_it
         assert not w.seat.is_up and w.seat.launched() == launched
         facts = watch.facts(w.ship, w.seat.tmux)
         assert words in facts.ending and words in facts.line()
-        monkeypatch.setattr(write_bound, 'kill', lambda pids, rounds=10: [])
+        monkeypatch.setattr(write_bound, 'kill', lambda pids, rounds=10, **_: [])
         assert w.seat.finish_retirement() is None and jail_end.held(w.seat.trusted) is not None, 'held while it runs'
         monkeypatch.undo()
         monkeypatch.setattr(credential, 'reseed', lambda ship, seats, **bounds: [])
@@ -634,7 +634,7 @@ def test_the_tick_lifts_a_held_seats_hold_once_its_processes_are_gone_though_not
         assert w.seat.retiring() is None, 'the program ended: nothing is retiring'
         assert jail_end.held(w.seat.trusted) is not None and w.seat.launched() is not None
         svc = service.Service(w.ship, w.seat.tmux)
-        monkeypatch.setattr(write_bound, 'kill', lambda pids, rounds=10: [])  # one still runs
+        monkeypatch.setattr(write_bound, 'kill', lambda pids, rounds=10, **_: [])  # one still runs
         svc.credentials()
         assert jail_end.held(w.seat.trusted) is not None, 'held while one of its processes runs'
         held = w.seat.trusted / trusted_files.JAIL_HELD

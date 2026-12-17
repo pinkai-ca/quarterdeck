@@ -311,7 +311,7 @@ def test_native_retirement_ends_before_deferred_cleanup_finishes(world, monkeypa
         monkeypatch.setattr(jail_end, 'end', end)
         monkeypatch.setattr(Path, 'unlink', check_handoff)
         retries = []
-        monkeypatch.setattr(write_bound, 'kill', retries.append)
+        monkeypatch.setattr(write_bound, 'kill', lambda pids, **_: retries.append(pids))
         monkeypatch.setattr(write_bound, 'alive', lambda held: held)
         words = jail_end.words(w.seat.name, {'pids': pids})
 
