@@ -19,7 +19,9 @@ CASES = ('launch', 'startup-record', 'quiet', 'queued-input', 'tool', 'turn',
          'receipt', 'limit', 'refusal', 'record-read', 'attribution')
 FILES = ('harness/opencode_cases.py', 'harness/opencode_program.py', 'harness/opencode_release.py',
          'release_qualification.py', 'daily_live.py', 'check.py', 'seat.py', 'door.py', 'idle.py',
-         'ledger.py', 'order_attribution.py', 'sandbox.py', 'key_launch.py', 'endpoint_relay.py')
+         'ledger.py', 'order_attribution.py', 'sandbox.py', 'key_launch.py', 'endpoint_relay.py',
+         # The door reads OpenCode's known holds through capabilities; its screen reading is otherwise its reader's.
+         'harness/capabilities.py')
 
 
 @dataclass(frozen=True)

@@ -36,8 +36,8 @@ from pathlib import Path
 from . import durable, ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
 from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rule, complete_box_wrap_slack,
-                                   held_box_wrap_rule, known_holds, persistent_screen_queue, provider_wait_reader,
-                                   screen_forms, startup_animation_reader)
+                                   held_box_wrap_rule, known_holds, persistent_screen_queue,
+                                   plain_capture_reader, provider_wait_reader, screen_forms, startup_animation_reader)
 from .harness.types import _cells, held_box_matches
 from .quota import reset_text, stamp
 from .seat import Seat
@@ -242,6 +242,9 @@ class Door:
         width = getattr(pane, 'width', None)
         screen = (at_width(text, width) if at_width is not None and type(width) is int and width > 0
                   else self.harness.screen(text))
+        if read_launch is not None and (witness := plain_capture_reader(self.harness.name)):
+            # This pane's own geometry and launch, bound to the plain composer read from it (no width is inferred).
+            screen = witness(screen, pane, read_launch) or screen
         forms = screen_forms(self.harness.name)
         if forms is not None and read_launch is not None:
             if question := forms.interruption(screen, pane, read_launch):

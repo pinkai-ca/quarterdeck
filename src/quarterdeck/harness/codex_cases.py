@@ -29,7 +29,10 @@ CASES = ('launch', 'startup-record', 'screen', 'quiet', 'queued-input', 'tool', 
 FILES = ('harness/codex_cases.py', 'harness/codex_program.py', 'harness/codex_release.py',
          'harness/codex_qualification_diagnostics.py',
          'harness/codex_signature.py', 'release_qualification.py', 'daily_live.py', 'check.py', 'seat.py',
-         'door.py', 'idle.py', 'ledger.py', 'order_attribution.py', 'sandbox.py', 'key_launch.py')
+         'door.py', 'idle.py', 'ledger.py', 'order_attribution.py', 'sandbox.py', 'key_launch.py',
+         # The screen helpers the door and idle reach for Codex through capabilities: its launch-bound forms (the
+         # provider wait, the start-up animation, the plain rest's capture and reading) and its box-wrap match.
+         'harness/capabilities.py', 'harness/codex_screen_forms.py', 'harness/codex_editor.py')
 
 
 @dataclass(frozen=True)

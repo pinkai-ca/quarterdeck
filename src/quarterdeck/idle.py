@@ -236,6 +236,13 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
         return unknown('its screen is not the composer at rest')
     names = seat.harness.background(screen, version)
     _tell(observe, 'background', names=names)
+    if names is None and left is None:
+        # A measured plain, empty rest the adapter reads only with the record beside it (capabilities), never from
+        # the screen alone: the record must show everything else at rest, its last input completed included.
+        from .harness.capabilities import plain_rest_reader
+        if (plain := plain_rest_reader(getattr(seat.harness, 'name', None))) is not None:
+            names = plain(screen, state, version, launched)
+            _tell(observe, 'plain-rest', names=names)
     if names is None:
         _tell(observe, 'skip', reason='unmeasured-form')
         return unknown("its screen's bottom line is not a measured form")

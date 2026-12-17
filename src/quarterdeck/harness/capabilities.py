@@ -32,6 +32,22 @@ def startup_animation_reader(harness: str):
     return None
 
 
+def plain_capture_reader(harness: str):
+    """Optional Door-side witness of a measured plain composer's geometry, bound to its launch (codex_screen_forms)."""
+    if harness == "codex":
+        from .codex_screen_forms import plain_capture
+        return plain_capture
+    return None
+
+
+def plain_rest_reader(harness: str):
+    """Optional reading of a measured plain, empty rest that settles a record's unknown tool state (idle.second)."""
+    if harness == "codex":
+        from .codex_screen_forms import plain_rest
+        return plain_rest
+    return None
+
+
 def supports_program_pin(adapter) -> bool:
     return adapter.name in ('opencode', 'codex', 'antigravity') or hasattr(adapter, 'with_program_pin')
 
