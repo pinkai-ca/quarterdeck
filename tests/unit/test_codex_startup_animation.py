@@ -104,7 +104,16 @@ def test_past_the_start_up_bound_the_frame_raises_its_alarm_as_before(observed):
     frame(PLACEHOLDER + '      ⠈', below=('  synthetic second line ⠂',)),  # text on the row below
     frame(PLACEHOLDER + '      ⠈', above='  synthetic row above ⠁'),  # text on the row above
     frame(PLACEHOLDER + '      ⠈', above='─' * 40, below=('─' * 40,)),  # a frame's rules
-], ids=['draft', 'word', 'full-cell', 'below', 'above', 'rules'])
+    frame(PLACEHOLDER + '      ⠈', above=''),  # no mark on the row above
+    frame(PLACEHOLDER + '      ', below=('      ⠠        ⠂',)),  # no mark after the placeholder
+    frame(PLACEHOLDER + '      ⠈', below=('',)),  # no mark on the row below
+    frame(PLACEHOLDER + '      ⠈', below=('      ⠠', '   ⠂')),  # an extra row before the status line
+    frame(PLACEHOLDER + '      ⠈', below=()),  # the status line right below the composer
+    frame(PLACEHOLDER + '      ⠈', status='  gpt-synthetic max fast · ~/synthetic'),  # a fast status
+    frame(PLACEHOLDER + '      ⠈', status='  gpt-synthetic ultra · ~/synthetic'),  # an ultra status
+    ANIMATED + '  gpt-synthetic max fast · ~/synthetic\n',  # a fast status after the standard one
+], ids=['draft', 'word', 'full-cell', 'below', 'above', 'rules', 'no-mark-above', 'no-mark-composer',
+        'no-mark-below', 'extra-row', 'no-row-below', 'fast', 'ultra', 'fast-after'])
 def test_any_other_mark_keeps_text_in_the_box(observed, text):
     screen, read = reading(observed, text)
     assert not screen.starting
@@ -112,6 +121,15 @@ def test_any_other_mark_keeps_text_in_the_box(observed, text):
     if screen.box is not None:
         assert read.reason == BOX and read.clears == 'needs a human'
         assert Door(observed.seat).human_obstruction()[1] == BOX
+
+
+def test_only_the_box_the_reader_read_from_that_composer_matches():
+    from quarterdeck.harness.codex import CodexHarness
+    screen = CodexHarness().screen(ANIMATED)
+    assert startup_animation(screen)
+    assert not startup_animation(replace(screen, box=screen.box.split('\n')[0]))  # a box without the row below
+    assert not startup_animation(replace(screen, box=screen.box + '\n   ⠁'))  # a box with another row
+    assert not startup_animation(replace(screen, box='Synthetic other box'))
 
 
 def test_other_programs_are_not_read_by_the_codex_shape():

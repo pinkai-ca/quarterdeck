@@ -44,27 +44,33 @@ def _sparkle_only(row):
 def startup_animation(screen):
     """A new launch's empty composer under its start-up animation: never a writable box.
 
-    Measured on new launches of the crew's Codex, some seconds after a fresh start: the empty composer's placeholder,
-    with scattered single-dot Braille cells on its own row and on the rows next to it, above the status line. The
-    door read those cells as text in the box. Only this shape matches: the placeholder first on the composer's row
-    (the program draws it only over an empty composer), then nothing but spaces and single-dot cells there, on the
-    row above and on every row down to the status line. Any other mark, a typed word, a fuller Braille cell or a
-    frame's rule, is read as before. The door applies it only within the launch's start-up bound (Door.read_frame).
+    Measured on new launches of the crew's Codex, some seconds after a fresh start, in four frames: the empty
+    composer's placeholder with scattered single-dot Braille cells after it, on the row just above it and on the one
+    row just below it, and the standard status line (no fast tier, not ultra) exactly two rows below the composer. The
+    door read those cells as text in the box. Only that shape matches, and only on the box the reader itself read
+    from that composer: the placeholder first on the composer's row (the program draws it only over an empty
+    composer); each of the three rows holding at least one single-dot cell and nothing but those cells and spaces.
+    Any other mark, row count, status form or box is read as before. The door applies it only within the launch's
+    start-up bound (Door.read_frame).
     """
-    from .codex import BOX_START, FAST_STATUS_LINE, PLACEHOLDER, STATUS_LINE
+    from .base import trimmed
+    from .codex import FAST_STATUS_LINE, FramedScreen, PLACEHOLDER, STATUS_LINE
 
-    if (screen.box is None or not screen.box.strip() or screen.unknown or screen.interruption
-            or screen.starting or screen.fresh is not None):
+    if (type(screen) is FramedScreen or screen.box is None or not screen.box.strip() or screen.unknown
+            or screen.interruption or screen.starting or screen.fresh is not None):
         return False
     lines = screen.text.rstrip('\n').split('\n')
     status_at = next((at for at in range(len(lines) - 1, -1, -1)
                       if STATUS_LINE.match(lines[at]) or FAST_STATUS_LINE.match(lines[at])), None)
-    if status_at is None:
+    status = STATUS_LINE.match(lines[status_at]) if status_at is not None else None
+    if status is None or status.group(2) == 'ultra' or status_at < 3:
+        return False  # no standard status line last: a fast or ultra reading is never inferred
+    above, composer, below = lines[status_at - 3:status_at]
+    head = '› ' + PLACEHOLDER
+    if not composer.startswith(head):
         return False
-    start_at = next((at for at in range(status_at - 1, -1, -1) if BOX_START.match(lines[at])), None)
-    if not start_at:  # no composer, or one on the first row with no row above it to read
+    marked = (above, composer[len(head):], below)
+    if not all(_sparkle_only(row) and any(cell in SPARKLE for cell in row) for row in marked):
         return False
-    composer, head = lines[start_at], '› ' + PLACEHOLDER
-    near = (composer[len(head):], lines[start_at - 1], *lines[start_at + 1:status_at])
-    return (composer.startswith(head) and all(_sparkle_only(row) for row in near)
-            and any(cell in SPARKLE for row in near for cell in row))
+    # The box the reader read from this composer and its one row below, and no other.
+    return screen.box == '\n'.join(trimmed([composer[2:], below[2:] if below.startswith('  ') else below]))
