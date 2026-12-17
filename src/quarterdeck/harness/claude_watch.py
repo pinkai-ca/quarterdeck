@@ -235,9 +235,10 @@ def record_launch_times(record):
     return None
 
 
-def joined_launches(record, binding=None, gate=None):
+def joined_launches(record, binding=None, gate=None, *, entries=False):
     """Read the exact saved launch and its retained joins to this record, newest last. A GATE of BINDING lets the
-    admitted release's launch count as its measured one."""
+    admitted release's launch count as its measured one. With ENTRIES, a third value: each join's journal line by its
+    time, read in the same pass (every other caller keeps the two values)."""
     from .claude_background import CALL_VERSIONS
     from .claude_children import launch_folder
     from .. import trusted_files
@@ -257,7 +258,7 @@ def joined_launches(record, binding=None, gate=None):
                 or _metadata(folder / trusted_files.RECORD).strip() != str(record)):
             return None
         at = _timestamp(launch['at'])
-        history = {}
+        history, lines = {}, {}
         journal = _metadata(folder / trusted_files.LAUNCHES, 1 << 20)
         for line in journal.splitlines():
             if not line.strip():
@@ -270,11 +271,12 @@ def joined_launches(record, binding=None, gate=None):
                     or not isinstance(entry['pool'], str) or not entry['pool']):
                 return None
             history[stamp] = entry['pool']
+            lines[stamp] = entry
         if (history and max(history) == at and history[at] == launch['pool']
                 and _metadata(folder / trusted_files.LAUNCHES, 1 << 20) == journal
                 and _metadata(folder / trusted_files.LAUNCH, LAUNCH_BOUND) == raw
                 and _metadata(folder / trusted_files.RECORD).strip() == str(record)):
-            return launch, sorted(history.items())
+            return (launch, sorted(history.items()), lines) if entries else (launch, sorted(history.items()))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         pass
     return None

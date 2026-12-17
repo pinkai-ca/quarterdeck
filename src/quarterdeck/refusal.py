@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 from . import trusted_files
 from . import durable, harness, input_receipt, lifecycle, post, provenance, record_owner, recovery
 from . import relaunch_intent, resting_failover, ship_locks, start_attempt, trusted_cache
+from .harness import claude_opening
 from .seat import TransitionBusy
 from .ship import ShipError
 from .tmux import TmuxError
@@ -481,7 +482,8 @@ def _later_completion(seat: Seat, launched, joins: dict[datetime, list[dict]],
         if len(entries) == 1:
             [join] = entries
             if (when != current or (seat.lookup_record() == Path(join['record'])
-                                    and provenance.launch_event(Path(join['record']), launched) == join)):
+                                    and claude_opening.same_launch(
+                                        provenance.launch_event(Path(join['record']), launched), join))):
                 try:
                     if completion := _completion(seat, join, when, before):
                         return completion

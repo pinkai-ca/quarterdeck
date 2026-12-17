@@ -8,7 +8,7 @@ import json
 import os
 
 from .. import provenance, trusted_cache, trusted_files
-from . import record_file
+from . import claude_opening, record_file
 
 JOURNAL_LIMIT = 1 << 20  # same envelope as claude_watch.record_launch_times
 PROGRAM_REFERENCE = 'program_evidence'
@@ -118,7 +118,8 @@ def _joined(raw, launched, record):
         if at.utcoffset() is None or at > start:
             return False
         if at == start:
-            if found or not _same(event, provenance.launch_event(record, launched)):
+            # Strict types as ever; a line joined before the restart-opening field existed is read without it.
+            if found or not _same(event, claude_opening.expected(provenance.launch_event(record, launched), event)):
                 return False
             found = True
     return found

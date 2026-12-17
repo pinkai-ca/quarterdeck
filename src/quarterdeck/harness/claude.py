@@ -516,32 +516,43 @@ class _RemoteTypedInput:
         return all(digest in hashes for digest in self.blobs)
 
 
-def restart_opening(record: Path, binding=UNBOUND) -> tuple[str, datetime, datetime] | None:
-    """The ship's own opening of this record's current launch, where that launch is a restart of this same record:
-    (the opening's text, the launch's start, the start of the launch joined before it). It is the launch's last
-    argument in qd's trusted launch evidence, read through the record's own joined launches, written as the adapter
-    writes it (ClaudeHarness.launch): '--resume', this record's session, then the opening. None for anything else: a
-    fresh launch, no opening, another layout, a launch on any version but 2.1.331 itself (whatever a binding admits
-    elsewhere), a launch that cannot be joined to this record, or one with no earlier launch of this record before
-    it."""
-    scope = (claude_watch.joined_launches(record, binding, 'remote-wake') if binding.key
-             else claude_watch.joined_launches(record))
+def restart_windows(record: Path, binding=UNBOUND) -> list[dict] | None:
+    """Each launch of this record whose restart opening qd's trusted launch journal proves, oldest first: its start,
+    the start of the launch joined before it, the start of the next (None for the current launch), and the opening's
+    digest and literal version as the journal keeps them (claude_opening). A launch is a window only where it was
+    joined after an earlier launch of this same record and its journal line carries the field in its exact form; the
+    current launch also only where its own saved words still end in '--resume', this record's session and an opening
+    of that digest, on that same version. A line without the field proves nothing, and nothing is inferred for it.
+    None where the journal cannot be joined to this record at all."""
+    from . import claude_opening
+
+    scope = (claude_watch.joined_launches(record, binding, 'remote-wake', entries=True) if binding.key
+             else claude_watch.joined_launches(record, entries=True))
     if scope is None:
         return None
-    launch, history = scope
-    argv = launch.get('argv')
-    if (len(history) < 2 or launch.get('version') != LINKED_VERSION
-            or launch.get('resume') != record.stem or not isinstance(argv, list) or len(argv) < 4
-            or argv[-3:-1] != ['--resume', record.stem] or not isinstance(argv[-1], str) or not argv[-1].strip()
-            or not all(isinstance(item, str) for item in argv)):
-        return None
-    return argv[-1], history[-1][0], history[-2][0]
+    launch, history, lines = scope
+    windows = []
+    for index in range(1, len(history)):
+        start = history[index][0]
+        field = claude_opening.journaled(lines[start])
+        if field is None:
+            continue
+        current = index == len(history) - 1
+        if current:
+            opening = claude_opening.argv_opening(launch.get('argv'), record.stem, launch.get('version'))
+            if (launch.get('resume') != record.stem or opening is None or launch.get('version') != field['version']
+                    or claude_opening.digest(opening) != field['sha256']):
+                continue
+        windows.append(dict(start=start, previous=history[index - 1][0],
+                            end=None if current else history[index + 1][0], current=current,
+                            sha256=field['sha256'], version=field['version']))
+    return windows
 
 
 class _RestartOpeningInput:
     """The record's half of a restart opening's own Remote Control input, on 2.1.331 itself (each row's own literal
     version, whatever a binding admits elsewhere), read in the cached walk from the record alone;
-    restart_opening_verdict adds the launch's half at every reading.
+    restart_opening_verdicts adds the launch's half at every reading.
 
     It records each CANDIDATE: a user root of this session on 2.1.331, with text (prompt_text, list form included), a
     native id and no meta, summary or agent mark, whatever its origin or prompt source (a root the full typed join
@@ -568,6 +579,7 @@ class _RestartOpeningInput:
 
     def _reset(self):
         self.root, self.chain, self.kinds, self.at, self.blobs, self.event_line = None, [], -1, None, {}, None
+        self.version = None  # the root's own literal version, which every row of its proof carries
         self.user_blob, self.foreign = None, False
 
     @property
@@ -575,9 +587,10 @@ class _RestartOpeningInput:
         return self.phase == 'continuation'
 
     def _root(self, row, at):
+        from .claude_opening import VERSIONS
         message = row.get('message')
         text = prompt_text(row, self.binding)
-        return (row.get('type') == 'user' and linked_root(row, self.session) and row.get('version') == LINKED_VERSION
+        return (row.get('type') == 'user' and linked_root(row, self.session) and row.get('version') in VERSIONS
                 and at is not None and native_task_id(row.get('uuid'))
                 and not row.keys() & {'isMeta', 'isCompactSummary', 'agentId'}
                 and isinstance(message, dict) and message.get('role') == 'user'
@@ -587,7 +600,7 @@ class _RestartOpeningInput:
     def _attachment(self, row, at):
         detail = row.get('attachment')
         if not (row.get('type') == 'attachment' and linked_root(row, self.session) and 'agentId' not in row
-                and row.get('version') == LINKED_VERSION and row.get('dataFlowOn') is True
+                and row.get('version') == self.version and row.get('dataFlowOn') is True
                 and row.get('parentUuid') == self.chain[-1]
                 and native_task_id(row.get('uuid')) and row['uuid'] not in self.chain
                 and at is not None and at >= self.at and isinstance(detail, dict)
@@ -615,7 +628,7 @@ class _RestartOpeningInput:
 
     def _request(self, row, at):
         if (at is None or at < self.at or self.foreign or self.user_blob is None
-                or not main_thread_request(row, self.session, (LINKED_VERSION,))):
+                or not main_thread_request(row, self.session, (self.version,))):
             return False
         tail = row['tail']
         hashes = iter(tail)
@@ -651,7 +664,7 @@ class _RestartOpeningInput:
 
     def take(self, line, row, at):
         """One complete row in record order, by its physical line. It never changes the walk: a candidate's event is
-        read as before, until restart_opening_verdict proves it."""
+        read as before, until restart_opening_verdicts proves it."""
         if line != self.last_line + 1:
             self.note_gap(self.last_line + 1)
         self.last_line = line
@@ -677,14 +690,14 @@ class _RestartOpeningInput:
                 return None
             root_line, root_at, text = self.root
             if self._request(row, at):
-                self.candidates.append(dict(root_line=root_line, root_at=root_at, text=text,
+                self.candidates.append(dict(root_line=root_line, root_at=root_at, text=text, version=self.version,
                                             event_line=self.event_line, request_line=line))
             self.phase = 'idle'
             self._reset()
         if self.phase == 'idle' and self._root(row, at):
             self._reset()
             self.phase, self.root = 'chain', (line, at, row['message']['content'])
-            self.chain, self.at = [row['uuid']], at
+            self.chain, self.at, self.version = [row['uuid']], at, row['version']
 
 
 def _activity(entry):
@@ -692,33 +705,20 @@ def _activity(entry):
     return entry if len(entry) == 5 else (*entry, False)
 
 
-def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[str, int | None]:
-    """The launch's half of a restart opening's own Remote Control input, read fresh at every reading: ('bound', the
-    event's line) only where the record's one candidate (_RestartOpeningInput) is this launch's proved opening, else
-    (a fixed reason, None). FOUND is the record's input walk, read here when not given.
+def _window_verdict(window, candidates, entries) -> tuple[str, int | None]:
+    """One launch window's proof (restart_opening_verdicts)."""
+    from .claude_opening import digest
 
-    The launch's place in the record is after the last activity dated by its own row before the launch. Nothing
-    physically before that place may be dated at or after the launch, by its own time or, undated, by the last dated
-    row before it; and from the previous launch's place through the request, every activity dated by its own row is
-    in time order: a row with a stale time cannot carry an input of this launch behind it. Since that place: no gap;
-    exactly one candidate root, and exactly one root (by its prompt text, list form included), carries the launch's
-    opening, no earlier than the launch; nothing comes before that root but the opening's own passage through the queue
-    (its one enqueue of this session whose content equals it, then one plain dequeue of this session, in that order);
-    nothing comes between it and its event; and that event is the first Remote Control input since the launch."""
-    if found is None:
-        found = _recorded_inputs(record, claude_record.parse(record), binding)
-    candidates, activity = found.opening
-    if not candidates:
-        return 'no candidate', None
-    opening = restart_opening(record, binding)
-    if opening is None:
-        return 'no restart opening', None
-    text, start, previous = opening
-    matching = [item for item in candidates if item['text'] == text and item['root_at'] >= start]
+    start, end, previous, sha = window['start'], window['end'], window['previous'], window['sha256']
+
+    def opening(text):
+        return isinstance(text, str) and digest(text) == sha
+
+    matching = [item for item in candidates if opening(item['text']) and item['version'] == window['version']
+                and item['root_at'] >= start and (end is None or item['root_at'] < end)]
     if len(matching) != 1:
-        return 'opening not unique' if matching else 'no candidate for the opening', None
+        return ('opening not unique' if matching else 'no candidate for the opening'), None
     candidate = matching[0]
-    entries = [_activity(entry) for entry in activity]
     cut = max((line for line, at, _, _, dated in entries if dated and at < start), default=0)
     if any(line <= cut and at is not None and at >= start for line, at, _, _, _ in entries):
         return 'activity out of order at the launch', None
@@ -728,16 +728,22 @@ def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[
     times = [at for line, at, _, _, dated in entries if dated and low < line <= candidate['request_line']]
     if any(later < earlier for earlier, later in zip(times, times[1:])):
         return 'activity out of order at the launch', None
-    since = [entry for entry in entries if entry[0] > cut]
+    # The next launch's place, where there is one: what follows it is that launch's.
+    top = (max((line for line, at, _, _, dated in entries if dated and at < end), default=0) if end is not None
+           else None)
+    since = [entry for entry in entries if entry[0] > cut and (top is None or entry[0] <= top)]
+    if top is not None and candidate['request_line'] > top:
+        return 'activity out of order at the launch', None
     if any(kind == 'gap' and line <= candidate['request_line'] for line, _, kind, _, _ in since):
         return 'unread row since the launch', None
-    if sum(1 for _, _, kind, content, _ in since if kind == 'root' and content == text) != 1:
+    if sum(1 for _, _, kind, content, _ in since if kind == 'root' and opening(content)) != 1:
         return 'opening not unique', None
     queued = None
     for line, _, kind, detail, _ in since:
         if line >= candidate['root_line']:
             break
-        if kind == 'queue' and queued is None and detail == ('enqueue', 'content', text, True):
+        if (kind == 'queue' and queued is None and detail[:2] == ('enqueue', 'content') and opening(detail[2])
+                and detail[3] is True):
             queued = 'enqueued'
         elif kind == 'queue' and queued == 'enqueued' and detail == ('dequeue', 'plain', None, True):
             queued = 'dequeued'
@@ -752,6 +758,51 @@ def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[
     if any(line < candidate['event_line'] for line, _, _, _, _ in later):
         return 'activity before the event', None
     return 'bound', candidate['event_line']
+
+
+def restart_opening_verdicts(record: Path, found=None, binding=UNBOUND) -> list[tuple[str, str, int | None]]:
+    """The launch's half of each restart opening's own Remote Control input, read fresh at every reading, one per
+    launch window that the trusted journal proves (restart_windows), oldest first: (the launch's start, 'bound' or a
+    fixed reason, the event's line where bound). FOUND is the record's input walk, read here when not given.
+
+    In each window: the launch's place in the record is after the last activity dated by its own row before the
+    launch, and the next launch's place bounds it. Nothing physically before that place may be dated at or after the
+    launch; from the previous launch's place through the request, every activity dated by its own row is in time
+    order, so a row with a stale time cannot carry an input of this launch behind the cut. Since that place: no gap
+    through the request; exactly one candidate root, and exactly one root by its prompt text (list form included),
+    carries the window's opening (by digest, on its literal version), no earlier than the launch and before the next;
+    nothing comes before that root but the opening's own passage through the queue (its one enqueue of this session
+    whose content is the opening, then one plain dequeue of this session, in that order); nothing comes between it and
+    its event; and that event is the first Remote Control input since the launch."""
+    if found is None:
+        found = _recorded_inputs(record, claude_record.parse(record), binding)
+    candidates, activity = found.opening
+    if not candidates:
+        return []
+    windows = restart_windows(record, binding) or []
+    entries = [_activity(entry) for entry in activity]
+    return [(window['start'].isoformat(), *_window_verdict(window, candidates, entries)) for window in windows]
+
+
+def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[str, int | None]:
+    """The current launch's own verdict (restart_opening_verdicts): ('bound', the event's line) or (a fixed reason,
+    None): 'no candidate' where the record has none, 'no restart opening' where the current launch proves none."""
+    if found is None:
+        found = _recorded_inputs(record, claude_record.parse(record), binding)
+    if not found.opening[0]:
+        return 'no candidate', None
+    windows = restart_windows(record, binding) or []
+    current = [window for window in windows if window['current']]
+    if not current:
+        return 'no restart opening', None
+    entries = [_activity(entry) for entry in found.opening[1]]
+    return _window_verdict(current[0], found.opening[0], entries)
+
+
+def restart_opening_lines(record: Path, found=None, binding=UNBOUND) -> frozenset[int]:
+    """Every event line some window binds as its restart opening's own input (restart_opening_verdicts)."""
+    verdicts = restart_opening_verdicts(record, found, binding)
+    return frozenset(line for _, verdict, line in verdicts if verdict == 'bound')
 
 
 def _carries_remote_input(row):
@@ -1498,7 +1549,7 @@ class _ClaudeInputs(Inputs):
         self.queue_holds: tuple[str, ...] = ()
         self.monitor = None  # (launch hold, open callback, evidence and expiry spans, causes) when only Monitor waits
         self.restart = ()  # restart watch facts, when only they wait: proved again by inputs(), never by this walk
-        self.opening = ((), ())  # restart-opening candidates and activity, proved by restart_opening_verdict alone
+        self.opening = ((), ())  # restart-opening candidates and activity, proved by restart_opening_verdicts alone
 
     def unskip(self, line, kind, reason):
         """Withdraw one skip of LINE that a later proof settles (its example too, where one is kept)."""
@@ -1743,12 +1794,12 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
 
 def inputs(record: Path, binding=UNBOUND) -> list[Input]:
     """The receipts, with any Monitor callback's launch proof read fresh from the saved launch beside the record, and a
-    restart opening's own Remote Control input proved against the saved launch (restart_opening_verdict)."""
+    restart opening's own Remote Control input proved against the trusted launch journal (restart_opening_verdicts)."""
     found = bound_recorded_inputs(record, binding) if binding.key else recorded_inputs(record)
-    verdict, line = restart_opening_verdict(record, found, binding) if found.opening[0] else (None, None)
-    if verdict == 'bound' and found.remote_events.get(line) is None:
-        found.unskip(line, 'data-flow-records', 'unknown native data-flow metadata')
-        found.remote_events[line] = False  # the opening's own input: no input of a person
+    for line in sorted(restart_opening_lines(record, found, binding) if found.opening[0] else ()):
+        if found.remote_events.get(line) is None:
+            found.unskip(line, 'data-flow-records', 'unknown native data-flow metadata')
+            found.remote_events[line] = False  # a restart opening's own input: no input of a person
     if found.monitor is not None:
         named, active, spans, expired, causes = found.monitor
         scope = monitor_launch_scope(record) if spans or expired else None
@@ -1881,9 +1932,8 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
                 # Use the receipt reader's exact same row and task joins on this observation.
                 walk = _recorded_inputs(record, snapshot, binding)
                 remote_events = walk.remote_events
-                verdict, opened = restart_opening_verdict(record, walk, binding) if walk.opening[0] else (None, None)
-                if verdict == 'bound':
-                    remote_events.setdefault(opened, False)  # the opening's own input: no input of a person
+                for opened in restart_opening_lines(record, walk, binding) if walk.opening[0] else ():
+                    remote_events.setdefault(opened, False)  # a restart opening's own input: no input of a person
             if line not in remote_events:
                 if binding.measured('remote-wake', version) == LINKED_VERSION:
                     event = _remote_input_event(row, session)
@@ -3168,7 +3218,7 @@ class _Reader(JsonLinesReader):
         self.remote_control_startup = _RemoteControlStartup(record.stem, binding)
         self.remote_input = _RemoteTypedInput(record.stem, binding)
         # A restart opening's own Remote Control input: its event rows, unknown tools until the launch proves them at a
-        # reading (restart_opening_verdict); the record's half is walked here, the launch's is read at every state().
+        # reading (restart_opening_verdicts); the record's half is walked here, the launch's is read at every state().
         self.opening = _RestartOpeningInput(record.stem, binding)
         self.opening_events = set()
         self.mixed_remote = False  # the measured mixed Remote Control input row: a named hold for the record's life
@@ -3207,13 +3257,12 @@ class _Reader(JsonLinesReader):
         return True
 
     def state(self, *, launched_at=None, read_history_note=False):
-        """The state, where an event held for a restart opening's proof reads as unknown tools unless this launch
-        proves it the opening's own (restart_opening_verdict), read fresh at each reading."""
+        """The state, where an event held for a restart opening's proof reads as unknown tools unless its launch
+        window proves it the opening's own (restart_opening_verdicts), read fresh at each reading."""
         held = self.tools_known and bool(self.opening_events)
         if held:
             found = SimpleNamespace(opening=(tuple(self.opening.candidates), tuple(self.opening.activity)))
-            verdict, line = restart_opening_verdict(self.record, found, self.binding)
-            held = not (verdict == 'bound' and self.opening_events == {line})
+            held = not self.opening_events <= restart_opening_lines(self.record, found, self.binding)
         if not held:
             return self._state(launched_at=launched_at, read_history_note=read_history_note)
         self.tools_known = False

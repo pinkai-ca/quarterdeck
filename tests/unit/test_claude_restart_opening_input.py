@@ -21,8 +21,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import idle, trusted_files
-from quarterdeck.harness import claude
+from quarterdeck import idle, provenance, trusted_files
+from quarterdeck.harness import claude, claude_opening
+from quarterdeck.seat import Launched
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.ship import Pool, SeatSpec
 
@@ -41,35 +42,41 @@ def prefix():
 
 
 def opening_rows(seconds=9, *, text=OPENING, kinds=('skill_listing', 'session_context'), typed=False,
-                 user_texts=None, extra_blob=False):
+                 user_texts=None, extra_blob=False, tag='opening', event_id=forms.TYPED_EVENT, hashes='0123',
+                 answer=False):
     """The opening's root (not in the typed form unless TYPED), a parent-linked run of KINDS, the event, then its
-    request write: a user blob holding USER_TEXTS (the opening alone by default) and a system blob."""
-    root = forms.row('user', seconds, forms.NEW, uuid='opening-root', parentUuid=None, promptId='opening-prompt',
+    request write: a user blob holding USER_TEXTS (the opening alone by default) and a system blob; and, with ANSWER,
+    the opening turn's reply. TAG, EVENT_ID and HASHES tell a second opening's rows apart."""
+    prior, user, system, digest = (digit * 64 for digit in hashes)
+    root = forms.row('user', seconds, forms.NEW, uuid=f'{tag}-root', parentUuid=None, promptId=f'{tag}-prompt',
                      dataFlowOn=True, message=dict(role='user', content=text))
     if typed:
-        root.update(turnPromptId='opening-prompt', turnOrigin='human', promptSource='typed',
+        root.update(turnPromptId=f'{tag}-prompt', turnOrigin='human', promptSource='typed',
                     origin=dict(kind='human'))
     chain = [root]
     for kind in kinds:
-        chain.append(forms.row('attachment', seconds, forms.NEW, uuid=f'opening-{kind}', parentUuid=chain[-1]['uuid'],
+        chain.append(forms.row('attachment', seconds, forms.NEW, uuid=f'{tag}-{kind}', parentUuid=chain[-1]['uuid'],
                                dataFlowOn=True, attachment={'type': kind}))
         if kind == 'session_context':
             chain[-1]['session_id'] = forms.SESSION
-    event = forms.flow('data-flow-records', records=[dict(tool_name='RemoteControlInput', event_id=forms.TYPED_EVENT)])
-    texts = [OPENING if text is None else text] if user_texts is None else user_texts
-    blobs = [dict(type='api-request-blob', sessionId=forms.SESSION, hash='1' * 64,
+    event = forms.flow('data-flow-records', records=[dict(tool_name='RemoteControlInput', event_id=event_id)])
+    texts = [text] if user_texts is None else user_texts
+    blobs = [dict(type='api-request-blob', sessionId=forms.SESSION, hash=user,
                   message={'role': 'user', 'content': [{'type': 'text', 'text': item} for item in texts]}),
-             dict(type='api-request-blob', sessionId=forms.SESSION, hash='2' * 64,
+             dict(type='api-request-blob', sessionId=forms.SESSION, hash=system,
                   message={'role': 'system', 'content': [{'type': 'text', 'text': 'Synthetic context.'}]})]
-    tail = ['0' * 64, '1' * 64, '2' * 64]
+    tail = [prior, user, system]
     if extra_blob:
         blobs.append(dict(type='api-request-blob', sessionId=forms.SESSION, hash='5' * 64,
                           message={'role': 'user', 'content': [{'type': 'text', 'text': 'Another input.'}]}))
         tail.append('5' * 64)
-    request = dict(type='api-request', sessionId=forms.SESSION, id='opening-request',
+    request = dict(type='api-request', sessionId=forms.SESSION, id=f'{tag}-request',
                    timestamp=forms.stamp(seconds + 1), version=forms.NEW, querySource='repl_main_thread',
-                   shapeHash='3' * 64, params={}, keep=0, tail=tail, cacheControl=[], requestDigest='4' * 64)
-    return [*chain, event, *blobs, request]
+                   shapeHash='3' * 64, params={}, keep=0, tail=tail, cacheControl=[], requestDigest=digest)
+    reply = ([forms.row('assistant', seconds + 2, forms.NEW, uuid=f'{tag}-reply', parentUuid=chain[-1]['uuid'],
+                        message=dict(role='assistant', stop_reason='end_turn',
+                                     content=[dict(type='text', text='Read.')]))] if answer else [])
+    return [*chain, event, *blobs, request, *reply]
 
 
 def adapter_argv(tmp_path, *, resume=forms.SESSION, first=OPENING):
@@ -80,18 +87,33 @@ def adapter_argv(tmp_path, *, resume=forms.SESSION, first=OPENING):
     return ['/synthetic/sandbox', '--', *words]
 
 
-def launched(tmp_path, *, argv=None, version=forms.NEW, earlier=True, resume=forms.SESSION, at=LAUNCH_AT):
-    """The seat's trusted launch evidence, joined to the record, as qd writes it at a restart."""
+def launch(tmp_path, at=LAUNCH_AT, *, argv=None, version=forms.NEW, resume=forms.SESSION, pool='pool-elm'):
+    """One launch as qd saves it (seat.Launched): the adapter's own words by default."""
+    return Launched('%7', 4242, at.isoformat(), pool, resume, adapter_argv(tmp_path) if argv is None else argv,
+                    version, 'claude')
+
+
+def launched(tmp_path, *, argv=None, version=forms.NEW, earlier=True, resume=forms.SESSION, at=LAUNCH_AT,
+             history=None, journal=True):
+    """The seat's trusted launch evidence, joined to the record, as qd writes it at a restart: launch.json is the
+    current launch, and the journal holds each join as provenance.launch_event writes it (the restart opening's
+    field included, where the adapter's hook gives one; without it where JOURNAL is false). HISTORY, where given,
+    is the earlier launches in place of the one EARLIER launch."""
     path = forms.record_path(tmp_path)
     folder = tmp_path / 'runtime' / 'trusted' / 'quill'
     folder.mkdir(parents=True, exist_ok=True)
+    current = launch(tmp_path, at, argv=argv, version=version, resume=resume)
     (folder / trusted_files.LAUNCH).write_text(json.dumps(dict(
-        pane='%7', pid=4242, at=at.isoformat(), pool='pool-elm', resume=resume,
-        argv=adapter_argv(tmp_path) if argv is None else argv, version=version, harness='claude')))
+        pane=current.pane, pid=current.pid, at=current.at, pool=current.pool, resume=current.resume,
+        argv=current.argv, version=current.version, harness='claude')))
     (folder / trusted_files.RECORD).write_text(f'{path}\n')
-    joins = ([EARLIER_AT] if earlier else []) + [at]
-    (folder / trusted_files.LAUNCHES).write_text(''.join(json.dumps(dict(
-        record=str(path), at=stamp.isoformat(), harness='claude', pool='pool-elm')) + '\n' for stamp in joins))
+    earlier_launches = (history if history is not None
+                        else [launch(tmp_path, EARLIER_AT, argv=adapter_argv(tmp_path, resume=None, first=None),
+                                     resume=None)] if earlier else [])
+    events = [provenance.launch_event(path, item) for item in (*earlier_launches, current)]
+    if not journal:
+        events[-1].pop(claude_opening.FIELD, None)
+    (folder / trusted_files.LAUNCHES).write_text(''.join(json.dumps(event) + '\n' for event in events))
     return folder
 
 
@@ -454,3 +476,117 @@ def test_the_tail_may_carry_earlier_history_before_the_opening_and_its_own_conte
     rows = prefix() + opening_rows()
     rows[-1]['tail'] = ['8' * 64, '0' * 64, '1' * 64, '2' * 64]
     assert_bound(tmp_path, rows)
+
+
+# -- the journal keeps each restart's opening: proved after the launch file is replaced --------------------------
+
+def test_the_journal_keeps_a_measured_restarts_opening_digest_and_version_and_nothing_else(tmp_path):
+    record = forms.record_path(tmp_path)
+    event = provenance.launch_event(record, launch(tmp_path))
+    assert event[claude_opening.FIELD] == {'sha256': claude_opening.digest(OPENING), 'version': '2.1.331'}
+    assert OPENING not in json.dumps(event), 'never the text'
+    for other in (launch(tmp_path, version='2.1.351'),
+                  launch(tmp_path, resume=None, argv=adapter_argv(tmp_path, resume=None)),
+                  launch(tmp_path, argv=adapter_argv(tmp_path, first=None)),
+                  replace(launch(tmp_path), harness='codex')):
+        assert claude_opening.FIELD not in provenance.launch_event(record, other)
+
+
+def test_a_line_joined_before_the_field_is_the_same_launch_and_is_not_written_again(tmp_path):
+    folder = tmp_path / 'runtime' / 'trusted' / 'quill'
+    folder.mkdir(parents=True)
+    record, current = forms.record_path(tmp_path), launch(tmp_path)
+    fresh = provenance.launch_event(record, current)
+    older = {key: value for key, value in fresh.items() if key != claude_opening.FIELD}
+    (folder / trusted_files.LAUNCHES).write_text(json.dumps(older) + '\n')
+    assert provenance.retained_launch(folder, record, current)
+    provenance.remember_launch(folder, record, current)
+    assert (folder / trusted_files.LAUNCHES).read_text().count('\n') == 1
+    assert claude_opening.same_launch(fresh, older) and claude_opening.expected(fresh, older) == older
+    assert claude_opening.expected(fresh, fresh) == fresh
+    other = dict(fresh, **{claude_opening.FIELD: {'sha256': '0' * 64, 'version': '2.1.331'}})
+    assert not claude_opening.same_launch(fresh, other), 'a different opening is another launch'
+    assert not claude_opening.same_launch(older, fresh), 'a line with the field is never matched without it'
+    assert not claude_opening.same_launch(fresh, dict(older, pool='pool-oak')), 'nothing else is relaxed'
+
+
+def test_a_journal_line_without_the_field_proves_no_opening(tmp_path):
+    launched(tmp_path, journal=False)
+    assert_held(tmp_path, prefix() + opening_rows(), verdict='no restart opening')
+
+
+def test_the_current_launch_must_still_say_the_journaled_opening(tmp_path):
+    folder = launched(tmp_path)
+    saved = json.loads((folder / trusted_files.LAUNCH).read_text())
+    other = adapter_argv(tmp_path, first='qd > other.')
+    (folder / trusted_files.LAUNCH).write_text(json.dumps(dict(saved, argv=other)))
+    assert_held(tmp_path, prefix() + opening_rows(), verdict='no restart opening')
+
+
+def test_after_a_move_the_earlier_restarts_opening_is_still_bound_by_its_journal_line(tmp_path):
+    rows = prefix() + opening_rows(answer=True)
+    restart = launch(tmp_path)
+    moved_at = forms.AT + timedelta(seconds=20)
+    launched(tmp_path, at=moved_at, argv=adapter_argv(tmp_path, first='qd > moved; your open messages follow.'),
+             history=[launch(tmp_path, EARLIER_AT, argv=adapter_argv(tmp_path, resume=None, first=None), resume=None),
+                      restart])
+    path = forms.record(tmp_path, rows)
+    line = event_line(rows)
+    assert claude.restart_opening_verdicts(path) == [(LAUNCH_AT.isoformat(), 'bound', line),
+                                                      (moved_at.isoformat(), 'no candidate for the opening', None)]
+    assert claude.restart_opening_verdict(path) == ('no candidate for the opening', None), 'the current launch\'s own'
+    found = claude.inputs(path)
+    assert found.skip_counts[UNKNOWN] == 0 and found.remote_events[line] is False
+    assert claude.state(path).pending_tools == ()
+
+
+def test_two_restart_openings_on_one_record_are_each_bound_by_their_own_launch(tmp_path):
+    second_text = 'qd > restarted again; your open messages follow.'
+    second_at = forms.AT + timedelta(seconds=20)
+    first = opening_rows(answer=True)
+    second = opening_rows(21, text=second_text, tag='second', hashes='6789',
+                          event_id='event_00000000-0000-4000-8000-000000000063', answer=True)
+    rows = prefix() + first + second
+    launched(tmp_path, at=second_at, argv=adapter_argv(tmp_path, first=second_text),
+             history=[launch(tmp_path, EARLIER_AT, argv=adapter_argv(tmp_path, resume=None, first=None), resume=None),
+                      launch(tmp_path)])
+    path = forms.record(tmp_path, rows)
+    lines = [number for number, entry in enumerate(rows, 1) if entry.get('type') == 'data-flow-records'
+             and entry['records'][0].get('tool_name') == 'RemoteControlInput']
+    assert claude.restart_opening_verdicts(path) == [(LAUNCH_AT.isoformat(), 'bound', lines[0]),
+                                                      (second_at.isoformat(), 'bound', lines[1])]
+    assert claude.restart_opening_verdict(path) == ('bound', lines[1])
+    found = claude.inputs(path)
+    assert found.skip_counts[UNKNOWN] == 0 and all(found.remote_events[line] is False for line in lines)
+    assert claude.person_inputs(path, ()) == [forms.AT, forms.AT + timedelta(seconds=9),
+                                              forms.AT + timedelta(seconds=21)]
+    assert claude.state(path).pending_tools == ()
+
+
+def test_an_opening_in_another_launchs_window_is_not_bound_by_it(tmp_path):
+    rows = prefix() + opening_rows(answer=True)
+    later = forms.AT + timedelta(seconds=9.5)  # the next launch starts before the opening's root is answered for
+    launched(tmp_path, at=later, argv=adapter_argv(tmp_path, first='qd > other.'),
+             history=[launch(tmp_path, EARLIER_AT, argv=adapter_argv(tmp_path, resume=None, first=None), resume=None),
+                      launch(tmp_path)])
+    path = forms.record(tmp_path, rows)
+    assert all(verdict != 'bound' for _, verdict, _ in claude.restart_opening_verdicts(path))
+    assert claude.inputs(path).skip_counts[UNKNOWN] == 1 and claude.state(path).pending_tools is None
+
+
+# -- a generated positive for a live proof's driver ---------------------------------------------------------------
+
+def write_bound_restart(folder: Path) -> Path:
+    """A generated record whose restart opening the reader binds, with its trusted launch files, under FOLDER (as a
+    ship's runtime would hold them: runtime/seats/quill/... and runtime/trusted/quill/...). Returns the record's path.
+    Generated data only; nothing is launched."""
+    folder = Path(folder)
+    launched(folder)
+    return forms.record(folder, prefix() + opening_rows())
+
+
+def test_the_drivers_generated_positive_is_bound(tmp_path):
+    path = write_bound_restart(tmp_path)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert claude.restart_opening_verdict(path) == ('bound', event_line(rows))
+    assert claude.state(path).pending_tools == ()

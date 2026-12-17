@@ -112,6 +112,9 @@ def launch_event(record: Path, launched) -> dict:
     from .harness import admission_keys
     if (evidence := admission_keys.journal_evidence(launched)) is not None:  # only an admitted pin's launch has any
         event[admission_keys.journal_field()] = evidence
+    from .harness import claude_opening
+    if (opening := claude_opening.journal_opening(launched)) is not None:  # a measured Claude restart's opening only
+        event[claude_opening.FIELD] = opening
     return event
 
 
@@ -178,10 +181,22 @@ def retained_launch(folder: Path, record: Path, launched) -> bool:
     events = [json.loads(line) for line in text.splitlines() if line.strip()]
     if event in events:
         return True
-    # A join journaled before launches kept their executable evidence names the same launch without it.
+    # A join journaled before launches kept their executable evidence, or a restart's opening, names the same launch
+    # without it.
+    return any(older in events for older in _older_forms(event))
+
+
+def _older_forms(event: dict) -> list[dict]:
+    """EVENT as a line journaled before one of its optional fields existed would hold it: without the executable
+    evidence, without the restart opening, or without both; never EVENT itself, and nothing else relaxed."""
     from .harness.admission_keys import journal_field
-    older = {key: value for key, value in event.items() if key != journal_field()}
-    return older != event and older in events
+    from .harness.claude_opening import FIELD
+    forms = []
+    for left_out in ({journal_field()}, {FIELD}, {journal_field(), FIELD}):
+        older = {key: value for key, value in event.items() if key not in left_out}
+        if older != event and older not in forms:
+            forms.append(older)
+    return forms
 
 
 def remember_launch(folder: Path, record: Path, launched) -> None:
@@ -200,9 +215,8 @@ def remember_launch(folder: Path, record: Path, launched) -> None:
             seat_files.open_append(folder / trusted_files.LAUNCHES, "a+") as stream:  # never through a link
         stream.seek(0)
         events = [json.loads(line) for line in stream if line.strip()]
-        from .harness.admission_keys import journal_field
-        older = {key: value for key, value in event.items() if key != journal_field()}
-        if event not in events and older not in events:  # one line per launch, in the form it was first joined
+        # One line per launch, in the form it was first joined.
+        if event not in events and not any(older in events for older in _older_forms(event)):
             stream.write(json.dumps(event) + "\n")
 
 

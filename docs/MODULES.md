@@ -322,6 +322,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `check_evidence.py` | bounded tool evidence from a check's own pinned record, never a receipt |
 | `claude_background.py` | Claude Code's Bash background tasks, private task notices and measured restart sequences |
 | `claude_children.py` | Claude Code's measured subagent records and task notices joined to their root Agent call |
+| `claude_opening.py` | a measured Claude restart's opening as the launch journal keeps it (its digest and literal version, never its text), and the one relaxation of a fresh launch event against an older line without it |
 | `claude_held_box.py` | Claude's exact-edge word-wrap rules for complete and held drafts |
 | `claude_prompt.py` | Claude's permission prompt read twice by the door: the one auto-block countdown row that may tick between the two reads |
 | `claude_limits.py` | Claude's native allowance fields, model families and safe shape diagnostics |
