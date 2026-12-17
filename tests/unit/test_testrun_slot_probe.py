@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.conftest import git
 from tests.testrunner import cli, layout, run, scratch
 from tests.testrunner.layout import RESULTS, ROOT_NAME, Refused
 from .test_run_slots_ordinary import root_at
@@ -114,10 +115,13 @@ def setup_run(tmp_path, monkeypatch):
     socket preflight and, per test, registration or storage are invented."""
     declare_suite(tmp_path)
     (tmp_path / 'tests/unit').mkdir(exist_ok=True)
-    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True, capture_output=True)
+    (tmp_path / 'tests/unit/test_example.py').touch()
+    git(tmp_path, 'init', '-q', '-b', 'change')
     (tmp_path / '.gitignore').write_text('.testruns/\n')  # the tool's own folder is ignored, as in any project
-    target = SimpleNamespace(top=tmp_path, project=tmp_path, branch='change', main_checkout=False, head='0' * 40,
-                             tree='0' * 40)
+    git(tmp_path, 'add', '.gitignore', 'tests')
+    git(tmp_path, 'commit', '-qm', 'Synthetic slot probe suite')
+    target = SimpleNamespace(top=tmp_path, project=tmp_path, branch='change', main_checkout=False,
+                             head=git(tmp_path, 'rev-parse', 'HEAD'), tree=git(tmp_path, 'rev-parse', 'HEAD^{tree}'))
     monkeypatch.setattr(run.gitops, 'resolve', lambda path: target)
     monkeypatch.setattr(run.gitops, 'dirty', lambda path: [])
     monkeypatch.setattr(run, 'check_target', lambda top, item: item)
