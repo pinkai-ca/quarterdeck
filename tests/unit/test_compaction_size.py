@@ -98,6 +98,15 @@ def test_unproved_small_input_counts(tmp_path, fault):
     assert result.sizes[0].verdict.startswith('unknown ')
 
 
+def test_native_window_cannot_be_replaced_by_a_saved_sample(tmp_path):
+    native = Native(tmp_path / 'rollout-synthetic.jsonl', 'codex')
+    checkpoint(native, 129200)
+    result = codex.compactions(native.path)
+    other = Size('codex compaction input', ASTRA, 129200, 475000, '0.177.1', window_key='a' * 64)
+    assert other.verdict == 'small'
+    assert compaction.fresh_count(result, {'sizes': [other.receipt()]}) == 1
+
+
 def test_earlier_model_change_append_and_stream(tmp_path, monkeypatch):
     native = Native(tmp_path / 'rollout-synthetic.jsonl', 'codex')
     checkpoint(native, 237499, model='gpt-6.2-sol', window=475000, version='0.166.0')
@@ -152,6 +161,7 @@ def callback(tmp_path, monkeypatch):
                              harness='claude', pane='%2', pool='pool', resume=None, records_before=[],
                              when=claude.when('2030-01-01T00:00:00+00:00'))
     seat = SimpleNamespace(name='demo', ship=SimpleNamespace(runtime=runtime), launched=lambda: launch,
+                           harness=claude.ClaudeHarness(),
                            spec=SimpleNamespace(harness='claude'))
     (trusted / 'launch.json').write_text(json.dumps({k: v for k, v in vars(launch).items() if k != 'when'}))
     (trusted / 'record').write_text(str(native.path))
@@ -214,6 +224,22 @@ def test_callback_cannot_reprice_the_past_or_span_a_swap(callback, tmp_path):
     boundary(native, 1)
     observe()
     assert journal['count'] == 2 and journal['sizes'][-1]['verdict'] == 'small'
+
+
+def test_missing_sample_disarms_only_future_boundaries(callback, tmp_path):
+    native, sample, observe, journal = callback
+    assistant(native)
+    sample(200)
+    observe()
+    boundary(native, 10)
+    observe()
+    assert journal['count'] == 0
+    (tmp_path / 'runtime/statusline/context-demo.json').unlink()
+    boundary(native, 20)
+    observe()
+    assert 'context_window' not in journal
+    assert journal['count'] == 1
+    assert [entry['verdict'] for entry in journal['sizes']] == ['small', 'unknown window']
 
 
 def test_ordinary_draw_only_and_no_change_to_rendering(callback, tmp_path, monkeypatch, capsys):

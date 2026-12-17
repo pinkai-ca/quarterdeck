@@ -75,6 +75,7 @@ class Size:
     version: str | None = None
     epoch: int = 0
     window_key: str | None = None
+    external_window: bool = False  # Only the reader can opt an event into a separate measurement.
 
     @property
     def verdict(self):

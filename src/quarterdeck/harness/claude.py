@@ -1505,7 +1505,8 @@ def compactions(record: Path, binding=UNBOUND):
                 # Never cache it in a record interpreter or substitute a binding's measured version.
                 self.history.sizes.append(Size('claude preTokens', self.model,
                                                tokens if type(tokens) is int and 0 <= tokens <= 2**63 - 1 else None,
-                                               version=version if self.model else None, epoch=self.epoch))
+                                               version=version if self.model else None, epoch=self.epoch,
+                                               external_window=bool(self.model)))
                 self.model = None
                 self.work(row)
             elif kind == 'system' and row.get('subtype') == 'turn_duration':
@@ -5307,6 +5308,23 @@ class ClaudeHarness(Harness):
     @_Reading
     def compactions(cls, record, binding):
         return compactions(Path(record), binding)
+
+    def compaction_window(self, runtime, name, record, reading, launched):
+        """Join the ordinary footer's sample to the current launch and model outside the reader cache."""
+        from . import claude_statusline as footer
+
+        version, model, _ = reading.context
+        if version != launched.version:
+            return None
+        sample = footer.window_sample(runtime, name)
+        window = sample.get('window')
+        if type(window) is not int or not 0 < window <= 2**63 - 1:
+            return None
+        key = footer.window_key(name, launched.pid, launched.start, launched.at, launched.pool, version,
+                                reading.conversation, record, model, window)
+        if sample.get('key') == key:
+            return key, window, sample.get('stamp')
+        return None
 
     def selected_program(self) -> Path | None:
         """The verified runtime copy, if declared. Otherwise Claude resolves through PATH."""

@@ -270,6 +270,10 @@ class Harness(ABC):
         from .compactions import Compactions
         return Compactions()
 
+    def compaction_window(self, runtime, name, record, reading, launched):
+        """Return a verified external window's key, capacity and record stamp, if supported."""
+        return None
+
     def waiting_for_human(self, state: State) -> bool:
         """A complete nonempty question-only set; a displayed first tool proves no exclusivity."""
         return (state.turn_open is True and bool(state.pending_tools)

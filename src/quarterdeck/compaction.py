@@ -419,7 +419,7 @@ def _measured(reading, saved, armed=None):
     the preceding observation applies strictly after that prefix and only within its model selection."""
     sizes = getattr(reading, 'sizes', ())
     for index, size in enumerate(sizes):
-        if size.source == 'claude preTokens' and size.model:
+        if size.external_window:
             if index < len(saved):
                 prior = saved[index]
                 if (isinstance(prior, dict) and type(window := prior.get('window')) is int and window > 0
@@ -443,31 +443,23 @@ def fresh_count(reading, data=None):
 
 
 def _windows(seat, data, record, reading, launched, saved):
-    """Match the ordinary footer's numeric observation outside the raw reader caches. A new sample
-    may arm the next observation, never an event already in the snapshot the footer saw."""
-    from .harness import claude_statusline as footer
-
+    """An adapter's sample can arm only events after the snapshot it measured."""
     previous = data.pop('context_window', None)
+    if not getattr(reading, 'context', None):
+        return None
     try:
-        version, model, epoch = reading.context
-        if version != launched.version:
+        sample = seat.harness.compaction_window(seat.ship.runtime, seat.name, record, reading, launched)
+        if sample is None:
             return None
-        sample = footer.window_sample(seat.ship.runtime, seat.name)
-        window = sample.get('window')
-        if type(window) is not int or not 0 < window <= 2**63 - 1:
-            return None
-        key = footer.window_key(seat.name, launched.pid, launched.start, launched.at, launched.pool, version,
-                                reading.conversation, record, model, window)
-        if sample.get('key') != key:
-            return None
-        current = dict(key=key, window=window, context=[version, model, epoch])
+        key, window, stamp = sample
+        current = dict(key=key, window=window, context=list(reading.context))
         # A changed launch, changed model (even away and back), changed capacity or missing observation
         # cannot supply the old interval. Only the exact file stamp can start a new interval.
         # Missing receipts never move the start of the interval into the proved prefix.
         bound = previous.get('raw_count') if isinstance(previous, dict) else None
         same = (type(bound) is int and len(saved) <= bound <= reading.count
                 and previous == dict(current, raw_count=bound) and data.get('source_launch') == key_for(launched))
-        if same or sample.get('stamp') == list(reading.prefix.stamp):
+        if same or stamp == list(reading.prefix.stamp):
             data['context_window'] = dict(current, raw_count=reading.count)
         return previous if same else None
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
@@ -520,7 +512,7 @@ def observe(seat, data, record, reading, launched):
     saved = data.get('sizes')
     if not isinstance(saved, list):
         saved = []
-    armed = _windows(seat, data, record, reading, launched, saved) if seat.spec.harness == 'claude' else None
+    armed = _windows(seat, data, record, reading, launched, saved)
     data['sizes'] = [size.receipt() for size in _measured(reading, saved, armed)]
     data.update(source=source, count=fresh_count(reading, data), extent=reading.extent, digest=reading.digest,
                 source_launch=key or data['source_launch'], disabled=False, reading_unknown=False)
