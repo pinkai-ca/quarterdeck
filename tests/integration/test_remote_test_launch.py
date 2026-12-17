@@ -73,6 +73,7 @@ def test_a_real_seat_keeps_its_declared_link_byte_for_byte_and_writes_nothing(sh
 def test_a_temporary_seat_on_a_real_ship_starts_without_the_link(ship, tmux, synthetic_link):
     spec = replace(ship.seat('captain'), name='check-remote', session='qd-check-remote', remote_control=True)
     with seatmod.temporary_seat(ship, tmux, spec, [], 'synthetic check') as seat:
+        seat.up(resume=False)  # the caller starts what temporary_seat owns, as qd check does
         assert synthetic_link['check-remote'] and all(remote_test.FLAG not in argv
                                                       for argv in synthetic_link['check-remote'])
         assert json.loads((seat.folder / remote_test.RECORD).read_text())['withheld'] == 'a temporary seat'
