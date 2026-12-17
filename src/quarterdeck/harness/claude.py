@@ -691,7 +691,7 @@ class _RestartOpeningInput:
             root_line, root_at, text = self.root
             if self._request(row, at):
                 self.candidates.append(dict(root_line=root_line, root_at=root_at, text=text, version=self.version,
-                                            event_line=self.event_line, request_line=line))
+                                            event_line=self.event_line, request_line=line, request_at=at))
             self.phase = 'idle'
             self._reset()
         if self.phase == 'idle' and self._root(row, at):
@@ -715,25 +715,32 @@ def _window_verdict(window, candidates, entries) -> tuple[str, int | None]:
         return isinstance(text, str) and digest(text) == sha
 
     matching = [item for item in candidates if opening(item['text']) and item['version'] == window['version']
-                and item['root_at'] >= start and (end is None or item['root_at'] < end)]
+                and item['root_at'] >= start and (end is None or item['request_at'] < end)]
     if len(matching) != 1:
         return ('opening not unique' if matching else 'no candidate for the opening'), None
     candidate = matching[0]
     cut = max((line for line, at, _, _, dated in entries if dated and at < start), default=0)
     if any(line <= cut and at is not None and at >= start for line, at, _, _, _ in entries):
         return 'activity out of order at the launch', None
-    # From the previous launch's place through the request, every activity dated by its own row is in time order:
-    # a later row with a stale time would otherwise carry an undated input of this launch behind the cut.
+    # From the previous launch's place through the request, every activity dated by its own row, and the request
+    # itself, is in time order: a later row with a stale time would otherwise carry an undated input of this launch
+    # behind the cut.
     low = max((line for line, at, _, _, dated in entries if dated and at < previous), default=0)
     times = [at for line, at, _, _, dated in entries if dated and low < line <= candidate['request_line']]
+    times.append(candidate['request_at'])
     if any(later < earlier for earlier, later in zip(times, times[1:])):
         return 'activity out of order at the launch', None
-    # The next launch's place, where there is one: what follows it is that launch's.
-    top = (max((line for line, at, _, _, dated in entries if dated and at < end), default=0) if end is not None
-           else None)
-    since = [entry for entry in entries if entry[0] > cut and (top is None or entry[0] <= top)]
-    if top is not None and candidate['request_line'] > top:
-        return 'activity out of order at the launch', None
+    # The next launch's place, where there is one: its first activity dated by its own row at or after its start.
+    # Nothing after that place may be dated before it, so no stale row lets crossed evidence of the two launches
+    # interleave; the whole proof, through the request, lies before it.
+    top = None
+    if end is not None:
+        top = min((line for line, at, _, _, dated in entries if dated and at >= end), default=None)
+        if top is not None and any(line > top and dated and at < end for line, at, _, _, dated in entries):
+            return 'activity out of order at the launch', None
+        if top is not None and candidate['request_line'] > top:
+            return 'activity out of order at the launch', None
+    since = [entry for entry in entries if entry[0] > cut and (top is None or entry[0] < top)]
     if any(kind == 'gap' and line <= candidate['request_line'] for line, _, kind, _, _ in since):
         return 'unread row since the launch', None
     if sum(1 for _, _, kind, content, _ in since if kind == 'root' and opening(content)) != 1:
@@ -5762,6 +5769,10 @@ class ClaudeHarness(Harness):
             state.setdefault("projects", {}).setdefault(cwd, {})["hasTrustDialogAccepted"] = True
         durable.replace_file(state_file, json.dumps(state, indent=2) + "\n")
         return credential(pool, home / self.credential_file, "ANTHROPIC_API_KEY", adapter=self)
+
+    def restart_opening(self, launched, record: Path) -> dict | None:
+        from . import claude_opening
+        return claude_opening.journal_opening(launched, record)
 
     def launch(self, seat: SeatSpec, pool: Pool, home: Path, brief: Path, resume: str | None, first: str | None) -> Launch:
         program = self.selected_program() or self.program

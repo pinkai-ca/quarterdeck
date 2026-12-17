@@ -112,9 +112,27 @@ def launch_event(record: Path, launched) -> dict:
     from .harness import admission_keys
     if (evidence := admission_keys.journal_evidence(launched)) is not None:  # only an admitted pin's launch has any
         event[admission_keys.journal_field()] = evidence
-    from .harness import claude_opening
-    if (opening := claude_opening.journal_opening(launched)) is not None:  # a measured Claude restart's opening only
-        event[claude_opening.FIELD] = opening
+    from . import harness
+    from .harness.base import RESTART_OPENING
+    if event['harness'] is not None and (opening := harness.get(event['harness']).restart_opening(
+            launched, record)) is not None:  # only an adapter that keeps a restart's opening has one
+        event[RESTART_OPENING] = opening
+    return event
+
+
+def same_launch(event: dict, line: dict) -> bool:
+    """A fresh launch event against its journal line: exact, or exact without the restart opening where the line,
+    joined before that field existed, has none. Nothing else is relaxed."""
+    from .harness.base import RESTART_OPENING
+    return event == line or (RESTART_OPENING in event and isinstance(line, dict) and RESTART_OPENING not in line
+                             and expected_line(event, line) == line)
+
+
+def expected_line(event: dict, line: dict) -> dict:
+    """EVENT as LINE should hold it: without the restart opening where LINE, joined before it existed, has none."""
+    from .harness.base import RESTART_OPENING
+    if RESTART_OPENING in event and isinstance(line, dict) and RESTART_OPENING not in line:
+        return {key: value for key, value in event.items() if key != RESTART_OPENING}
     return event
 
 
@@ -190,7 +208,7 @@ def _older_forms(event: dict) -> list[dict]:
     """EVENT as a line journaled before one of its optional fields existed would hold it: without the executable
     evidence, without the restart opening, or without both; never EVENT itself, and nothing else relaxed."""
     from .harness.admission_keys import journal_field
-    from .harness.claude_opening import FIELD
+    from .harness.base import RESTART_OPENING as FIELD
     forms = []
     for left_out in ({journal_field()}, {FIELD}, {journal_field(), FIELD}):
         older = {key: value for key, value in event.items() if key not in left_out}

@@ -137,6 +137,11 @@ def inside_home(path: Path, home: Path) -> bool:
     except (OSError, RuntimeError):
         return False
 
+# The launch journal's optional field for a restart's own opening (Harness.restart_opening): absent from every line
+# joined before it existed, and from every launch whose adapter keeps none.
+RESTART_OPENING = 'restart_opening'
+
+
 class Harness(ABC):
     """One agent program, as the framework knows it."""
 
@@ -515,6 +520,11 @@ class Harness(ABC):
     def attribution_inputs(self, record: Path) -> list[Input]:
         """Recorded message consumption for attribution; never broadens delivery receipts."""
         return self.inputs(record)
+
+    def restart_opening(self, launched, record: Path) -> dict | None:
+        """What the launch journal keeps of a restart's own opening (provenance.launch_event, under RESTART_OPENING),
+        for a later reading that can no longer see the launch's words; None where this adapter keeps nothing."""
+        return None
 
     def person_inputs(self, record: Path, excluded: tuple[str, ...]) -> list[datetime] | None:
         """When the person typed into a human seat, from its record; None where this adapter declares

@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 
 from .. import seat_files, ship as ships, trusted_cache, trusted_files
-from . import claude_admission as forms, claude_eligibility as eligibility, claude_opening, record_file
+from . import claude_admission as forms, claude_eligibility as eligibility, record_file
 from .claude_release import Held
 from .claude_worker_compaction_trial import GATE, PROGRAM, active
 
@@ -91,7 +91,7 @@ def _measure(seat, live, record, admission):
         return None
     events = _entries(trusted / trusted_files.LAUNCHES)
     joined = [e for e in events if e['at'] == live.at]
-    if (len(joined) != 1 or not claude_opening.same_launch(provenance.launch_event(record, live), joined[0])
+    if (len(joined) != 1 or not provenance.same_launch(provenance.launch_event(record, live), joined[0])
             or not events or events[-1]['at'] != live.at):
         return None
     prefix = live.program_evidence['prefix']

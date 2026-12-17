@@ -490,6 +490,9 @@ def test_the_journal_keeps_a_measured_restarts_opening_digest_and_version_and_no
                   launch(tmp_path, argv=adapter_argv(tmp_path, first=None)),
                   replace(launch(tmp_path), harness='codex')):
         assert claude_opening.FIELD not in provenance.launch_event(record, other)
+    elsewhere = record.with_name('another-session.jsonl')
+    assert claude_opening.FIELD not in provenance.launch_event(elsewhere, launch(tmp_path)), \
+        'only a resume of the joined record\'s own session: no later reading can check it again'
 
 
 def test_a_line_joined_before_the_field_is_the_same_launch_and_is_not_written_again(tmp_path):
@@ -502,12 +505,12 @@ def test_a_line_joined_before_the_field_is_the_same_launch_and_is_not_written_ag
     assert provenance.retained_launch(folder, record, current)
     provenance.remember_launch(folder, record, current)
     assert (folder / trusted_files.LAUNCHES).read_text().count('\n') == 1
-    assert claude_opening.same_launch(fresh, older) and claude_opening.expected(fresh, older) == older
-    assert claude_opening.expected(fresh, fresh) == fresh
+    assert provenance.same_launch(fresh, older) and provenance.expected_line(fresh, older) == older
+    assert provenance.expected_line(fresh, fresh) == fresh
     other = dict(fresh, **{claude_opening.FIELD: {'sha256': '0' * 64, 'version': '2.1.331'}})
-    assert not claude_opening.same_launch(fresh, other), 'a different opening is another launch'
-    assert not claude_opening.same_launch(older, fresh), 'a line with the field is never matched without it'
-    assert not claude_opening.same_launch(fresh, dict(older, pool='pool-oak')), 'nothing else is relaxed'
+    assert not provenance.same_launch(fresh, other), 'a different opening is another launch'
+    assert not provenance.same_launch(older, fresh), 'a line with the field is never matched without it'
+    assert not provenance.same_launch(fresh, dict(older, pool='pool-oak')), 'nothing else is relaxed'
 
 
 def test_a_journal_line_without_the_field_proves_no_opening(tmp_path):
@@ -523,8 +526,9 @@ def test_the_current_launch_must_still_say_the_journaled_opening(tmp_path):
     assert_held(tmp_path, prefix() + opening_rows(), verdict='no restart opening')
 
 
-def test_after_a_move_the_earlier_restarts_opening_is_still_bound_by_its_journal_line(tmp_path):
-    rows = prefix() + opening_rows(answer=True)
+@pytest.mark.parametrize('answer', [True, False])
+def test_after_a_move_the_earlier_restarts_opening_is_still_bound_by_its_journal_line(tmp_path, answer):
+    rows = prefix() + opening_rows(answer=answer)
     restart = launch(tmp_path)
     moved_at = forms.AT + timedelta(seconds=20)
     launched(tmp_path, at=moved_at, argv=adapter_argv(tmp_path, first='qd > moved; your open messages follow.'),
@@ -590,3 +594,43 @@ def test_the_drivers_generated_positive_is_bound(tmp_path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert claude.restart_opening_verdict(path) == ('bound', event_line(rows))
     assert claude.state(path).pending_tools == ()
+
+
+@pytest.mark.parametrize('seconds', [10, 9.95])
+def test_a_request_at_or_after_the_next_launch_is_not_this_windows(tmp_path, seconds):
+    rows = prefix() + opening_rows()
+    launched(tmp_path, at=forms.AT + timedelta(seconds=seconds), argv=adapter_argv(tmp_path, first='qd > other.'),
+             history=[launch(tmp_path, EARLIER_AT, argv=adapter_argv(tmp_path, resume=None, first=None), resume=None),
+                      launch(tmp_path)])
+    path = forms.record(tmp_path, rows)
+    assert all(verdict != 'bound' for _, verdict, _ in claude.restart_opening_verdicts(path))
+    assert claude.state(path).pending_tools is None
+
+
+def test_crossed_evidence_of_two_launches_holds_both_even_behind_a_stale_row(tmp_path):
+    second_text = 'qd > restarted again; your open messages follow.'
+    second_at = forms.AT + timedelta(seconds=20)
+    stale = forms.row('assistant', 15, forms.NEW, uuid='stale-reply',
+                      message=dict(role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Late.')]))
+    second = opening_rows(21, text=second_text, tag='second', hashes='6789',
+                          event_id='event_00000000-0000-4000-8000-000000000063')
+    rows = prefix() + opening_rows(answer=True) + second + [stale]
+    launched(tmp_path, at=second_at, argv=adapter_argv(tmp_path, first=second_text),
+             history=[launch(tmp_path, EARLIER_AT, argv=adapter_argv(tmp_path, resume=None, first=None), resume=None),
+                      launch(tmp_path)])
+    path = forms.record(tmp_path, rows)
+    assert [verdict for _, verdict, _ in claude.restart_opening_verdicts(path)] == [
+        'activity out of order at the launch', 'activity out of order at the launch']
+    assert claude.state(path).pending_tools is None
+
+
+def test_common_modules_reach_the_restart_opening_through_the_adapter_alone():
+    import ast
+    import quarterdeck
+    root = Path(quarterdeck.__file__).parent
+    for name in ('provenance.py', 'refusal.py'):
+        tree = ast.parse((root / name).read_text())
+        named = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+                 for alias in node.names} | {node.module or '' for node in ast.walk(tree)
+                                             if isinstance(node, ast.ImportFrom)}
+        assert not any('claude' in item for item in named), name

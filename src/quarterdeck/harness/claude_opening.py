@@ -2,17 +2,22 @@
 the launch file has been replaced (a move, another restart): the opening's digest and the launch's literal version,
 never its text.
 
-Only a resumed Claude launch on a release whose restart-opening forms are measured (VERSIONS), with its words as the
-adapter writes them (ClaudeHarness.launch: '--resume', the session, then the opening), carries the field. Every other
-launch's journal line is unchanged. A line without the field proves no opening.
+Only a resumed Claude launch of the record's own session, on a release whose restart-opening forms are measured
+(VERSIONS), with its words as the adapter writes them (ClaudeHarness.launch: '--resume', the session, then the
+opening), carries the field. Every other launch's journal line is unchanged. A line without the field proves no
+opening.
 """
 
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 import re
 
-FIELD = 'restart_opening'
+from .base import RESTART_OPENING as FIELD
+
+__all__ = ['FIELD', 'VERSIONS', 'argv_opening', 'digest', 'journal_opening', 'journaled']
+
 VERSIONS = frozenset({'2.1.331'})  # a later release is added only once its restart opening is measured
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 
@@ -31,15 +36,14 @@ def argv_opening(argv, session, version, versions=VERSIONS) -> str | None:
     return argv[-1]
 
 
-def journal_opening(launched, versions=VERSIONS) -> dict | None:
-    """The journal field of one launch (provenance.launch_event), or None for any launch that has none."""
-    from ..record_owner import launch_reader
-
-    version = getattr(launched, 'version', None)
-    opening = argv_opening(getattr(launched, 'argv', None), getattr(launched, 'resume', None), version, versions)
-    if launch_reader(launched) != 'claude' or opening is None:
+def journal_opening(launched, record, versions=VERSIONS) -> dict | None:
+    """The journal field of one Claude launch joined to RECORD (ClaudeHarness.restart_opening), or None for any
+    launch that has none: only a resume of RECORD's own session, since no later reading can check that again."""
+    version, resume = getattr(launched, 'version', None), getattr(launched, 'resume', None)
+    if record is None or resume != Path(record).stem:
         return None
-    return {'sha256': digest(opening), 'version': version}
+    opening = argv_opening(getattr(launched, 'argv', None), resume, version, versions)
+    return None if opening is None else {'sha256': digest(opening), 'version': version}
 
 
 def journaled(entry, versions=VERSIONS) -> dict | None:
@@ -50,18 +54,3 @@ def journaled(entry, versions=VERSIONS) -> dict | None:
             or not isinstance(value['version'], str) or value['version'] not in versions):
         return None
     return value
-
-
-def same_launch(event: dict, line: dict) -> bool:
-    """A fresh launch event against its journal line: exact, or exact without this field where the line, joined
-    before the field existed, has none. Nothing else is relaxed."""
-    if event == line:
-        return True
-    return FIELD in event and FIELD not in line and {k: v for k, v in event.items() if k != FIELD} == line
-
-
-def expected(event: dict, line: dict) -> dict:
-    """The event as LINE should hold it: without this field where LINE has none (a line joined before it existed)."""
-    if FIELD in event and isinstance(line, dict) and FIELD not in line:
-        return {k: v for k, v in event.items() if k != FIELD}
-    return event
