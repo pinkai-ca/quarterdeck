@@ -406,6 +406,7 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `hand_evaluation_scores.py` | reads bounded report formats and compares complete answers with expected values and order |
 | `testrunner/selection_check.py` | compares saved run selectors with reviewer-supplied test files |
 | `testrunner/selection_imports.py` | traces local import dependencies across both revisions without loading their code |
+| `testrunner/selection_inspect.py` | identifies whole test files that read changed source through `inspect.getsource` without executing the tests |
 | `testrunner/selection_preview.py` | compares supplied lists against likely affected tests and writes the advisory `select` outputs |
 | `testrunner/source_map_plugin.py` | disposable observer installed in a measurement environment only, recording source paths per test and phase |
 | `testrunner/source_map.py` | relates observations to ordinary collection and terminal reports and validates measurement pairs |

@@ -77,8 +77,8 @@ class FinalizationTimeout(BaseException):
     """Escape cleanup error handlers; the remaining scratch and first result must stay."""
 
 
-def selection(args, top: Path) -> dict:
-    """Resolve a lane against the target project, without starting a test or changing files."""
+def selection(args, top: Path, *, head: str | None = None) -> dict:
+    """Resolve a lane, including source readers when given the target's committed revision."""
     targets = list(args.targets)
     lane = getattr(args, 'lane', None)
     claude = bool(getattr(args, 'claude_standing', False))
@@ -102,8 +102,12 @@ def selection(args, top: Path) -> dict:
     if not 0 <= workers <= maximum:
         raise Refused(f'-n takes 0 to {maximum} workers for {name}')
     absent = []
+    inspected = None
     if name != 'whole':
-        targets, absent = standing.expand(top, targets, claude=claude)
+        if head:
+            from .selection_preview import focused_readers
+            inspected = focused_readers(top, head)
+        targets, absent = standing.expand(top, targets, claude=claude, inspected=inspected['files'] if inspected else ())
     if getattr(args, 'verb', None) == 'map':
         if args.action not in ('baseline', 'measure') or targets != ['tests'] or lane != 'whole':
             raise Refused('a source comparison needs an explicit whole run')
@@ -111,6 +115,8 @@ def selection(args, top: Path) -> dict:
     selected = {'name': name, 'targets': targets, 'workers': workers, 'slots': 2 if name == 'fast' else 1}
     if absent:
         selected['standing_absent'] = absent
+    if inspected and (inspected['files'] or inspected['warnings']):
+        selected['inspected'] = inspected
     if reason:
         selected['reason'] = reason
     return selected
@@ -344,10 +350,13 @@ class Runner:
         try:
             with self.time_limit():
                 target = gitops.resolve(Path(args.target) if args.target else Path.cwd())
-                self.selection = selection(args, target.top)
+                self.selection = selection(args, target.top, head=getattr(target, 'head', None))
                 self.claude_standing = claude_standing(args, target.top, self.selection)
                 args.workers = self.selection['workers']
                 print('testrun: ' + report.selection_label(self.selection), flush=True)
+                if readers := self.selection.get('inspected'):
+                    print(f"testrun: {len(readers['files'])} required source readers "
+                          f"({readers['reason'] or readers['base']}), {len(readers['warnings'])} warnings", flush=True)
                 if self.selection.get('standing_absent'):
                     print('testrun: standing files absent from target: ' +
                           ', '.join(self.selection['standing_absent']), flush=True)

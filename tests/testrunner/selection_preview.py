@@ -12,12 +12,13 @@ from tempfile import NamedTemporaryFile
 from . import gitops, standing
 from .layout import Refused, git_environment
 from .selection_imports import Graph, is_test, parse
+from .selection_inspect import inspected
 
 
-def git(*args: str, data: bytes | None = None) -> bytes:
+def git(*args: str, data: bytes | None = None, top: Path | None = None) -> bytes:
     env = git_environment() | {'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': ''}
     result = subprocess.run(['git', *gitops.PINNED_CONFIG, '--no-replace-objects', *args],
-                            env=env, input=data, capture_output=True)
+                            env=env, input=data, capture_output=True, cwd=top)
     if result.returncode:
         raise Refused(f'cannot read local Git history ({args[0]}): {result.stderr.decode(errors="replace").strip()}')
     return result.stdout
@@ -30,9 +31,9 @@ def revision(side: str, value: str) -> str:
         raise Refused(f'unavailable {side} revision {value!r}: {error}') from None
 
 
-def snapshot(commit: str) -> dict[str, tuple[str, str]]:
+def snapshot(commit: str, *, top: Path | None = None) -> dict[str, tuple[str, str]]:
     entries = {}
-    for record in git('ls-tree', '--full-tree', '-rz', commit).split(b'\0'):
+    for record in git('ls-tree', '--full-tree', '-rz', commit, top=top).split(b'\0'):
         if record:
             header, name = record.decode().split('\t', 1)
             if '\n' in name or '\r' in name:
@@ -42,17 +43,17 @@ def snapshot(commit: str) -> dict[str, tuple[str, str]]:
     return entries
 
 
-def sources(entries, cache, warnings):
+def sources(entries, cache, warnings, candidates, *, focused=False, top=None):
     wanted = {}
     for name, (mode, blob) in entries.items():
-        if name.endswith('.py'):
+        if name.endswith('.py') and (not focused or is_test(name)):
             if mode.startswith('100'):
                 wanted[name] = blob
             else:
                 warnings.add(f'non-regular Python path not parsed: {name}')
     missing = sorted(set(wanted.values()) - cache.keys())
     if missing:
-        stream = BytesIO(git('cat-file', '--batch', data=''.join(blob + '\n' for blob in missing).encode()))
+        stream = BytesIO(git('cat-file', '--batch', top=top, data=''.join(blob + '\n' for blob in missing).encode()))
         for blob in missing:
             header = stream.readline().split()
             if len(header) != 3 or header[:2] != [blob.encode(), b'blob'] or not header[2].isdigit():
@@ -60,19 +61,44 @@ def sources(entries, cache, warnings):
             data = stream.read(int(header[2]))
             if stream.read(1) != b'\n':
                 raise Refused(f'incomplete Python blob {blob}')
-            cache[blob] = parse(data)
+            if b'getsource' in data:
+                candidates[blob] = data
+            cache[blob] = None if focused else parse(data)
     return {name: cache[blob] for name, blob in wanted.items()}
+
+
+def differences(before, after):
+    # Comparing both path maps retains both sides of renames, independent
+    # of Git rename detection, and includes deletions and mode changes.
+    return {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+
+
+def focused_readers(top: Path, head: str):
+    """Match the target's own committed tests. Only parse blobs that can name getsource."""
+    try:
+        bases = git('merge-base', '--all', gitops.MAIN, head, top=top).decode().splitlines()
+        base = bases[0] if len(bases) == 1 else None
+    except Refused:
+        base = None
+    reason = None
+    if not base or base == head:
+        reason = 'target at or behind main' if base else 'no reliable merge base with main'
+        base = None
+    before, after = snapshot(base, top=top) if base else {}, snapshot(head, top=top)
+    warnings, cache, candidates = set(), {}, {}
+    for entries in (before, after):
+        sources(entries, cache, warnings, candidates, focused=True, top=top)
+    found, issues = inspected(before, after, differences(before, after), candidates, all_readers=base is None)
+    return dict(files=sorted(found), base=base, reason=reason, warnings=sorted(warnings | issues))
 
 
 def analyse(base: str, tip: str):
     before, after = snapshot(base), snapshot(tip)
-    # Comparing both path maps retains both sides of renames, independent
-    # of Git rename detection, and includes deletions and mode changes.
-    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    changed = differences(before, after)
     graph = Graph({path for path in changed if path.endswith('.py')})
-    cache = {}
-    graph.add('base', sources(before, cache, graph.warnings))
-    files = sources(after, cache, graph.warnings)
+    cache, candidates = {}, {}
+    graph.add('base', sources(before, cache, graph.warnings, candidates))
+    files = sources(after, cache, graph.warnings, candidates)
     graph.add('tip', files)
     tests = {path for path in files if is_test(path)}
     imported = graph.selection(tests)
@@ -82,7 +108,8 @@ def analyse(base: str, tip: str):
         graph.warnings.add(f'changed non-Python path outside the import graph: {path}')
     for path in helpers:
         graph.warnings.add(f'changed Python helper reached only through dependencies: {path}')
-    return tests, imported, changed & tests, production, graph.warnings
+    readers, issues = inspected(before, after, changed, candidates)
+    return tests, imported, changed & tests, production, graph.warnings | issues, readers & tests
 
 
 def read_lists(lists: list[Path]):
@@ -106,9 +133,9 @@ def read_lists(lists: list[Path]):
 def compare(args):
     base, tip = revision('base', args.base), revision('tip', args.tip)
     files, nodes = read_lists(args.lists)
-    tests, imported, changed, production, warnings = analyse(base, tip)
+    tests, imported, changed, production, warnings, readers = analyse(base, tip)
     checks = tests.intersection(standing.FILES)
-    required = imported | changed | checks
+    required = imported | changed | checks | readers
     named = files | set(nodes)
     missing = named - tests
     additions = named - required - missing
@@ -122,12 +149,13 @@ def compare(args):
         warnings.add(f'{len(missing)} listed paths are not test files at the tip')
 
     outputs = {'required': required, 'omitted': omitted, 'node-only': node_only,
+               'inspected': readers, 'inspected-omitted': readers - files,
                'additions': additions, 'missing': missing}
     counts = dict(imported=len(imported), changed_tests=len(changed), standing=len(checks),
                   laws=len(tests.intersection(standing.FILES[:3])), required=len(required),
                   builder_files=len(files), builder_node_files=len(nodes), builder_nodes=sum(map(len, nodes.values())),
                   omitted=len(omitted), node_only=len(node_only), additions=len(additions), missing=len(missing),
-                  covered=len(required & files))
+                  covered=len(required & files), inspected=len(readers), inspected_omitted=len(readers - files))
     summary = dict(name=args.name, base=base, tip=tip, lists=list(map(str, args.lists)),
                    measure='testrunner.selection_imports', tip_test_files=len(tests), counts=counts,
                    changed_prod=sorted(production), changed_tests=sorted(changed), standing=sorted(checks),
@@ -159,6 +187,8 @@ def preview(args) -> int:
         raise Refused(f'cannot prepare selection preview: {error}') from None
     counts = summary['counts']
     print(f"Advisory selection {summary['base']}..{summary['tip']}")
+    print(f"{counts['inspected']} required source readers, {counts['inspected_omitted']} omitted "
+          f"({args.out / 'inspected-omitted.txt'})")
     print(f"{counts['required']} required, {counts['covered']} covered, {counts['omitted']} omitted, "
           f"{counts['node_only']} node-only, {counts['additions']} additions, {counts['missing']} missing")
     print(f"{len(summary['unresolved_coverage'])} coverage warnings in {args.out / 'summary.json'}")

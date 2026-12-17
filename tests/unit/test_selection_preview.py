@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import git
-from tests.testrunner import cli, standing
+from tests.testrunner import cli, run, selection_check, standing
 
 
 @pytest.fixture
@@ -170,3 +170,107 @@ def test_shared_blob_resolves_relative_dynamic_import_in_its_own_package(project
     })
     tip = commit(project, {'src/left/worker.py': 'a = 2'})
     assert preview(base, tip)['omitted'] == ['tests/test_left.py']
+
+
+def focused(project, head, *targets):
+    args = cli.parser().parse_args(['run', *targets])
+    return run.selection(args, project, head=head)
+
+
+def test_source_readers_are_required_separately_from_ordinary_imports(project):
+    source = 'src/pkg/changed.py'
+    readers = {
+        'tests/test_method.py': 'import inspect\nfrom pkg import changed\ninspect.getsource(changed.Reader.state)',
+        'tests/test_alias.py': 'import inspect as i\nimport pkg.changed as m\nread = i.getsource\nread(m)',
+        'tests/test_import.py': ('from inspect import getsource as read\nfrom pkg.changed import Reader as R\n'
+                                 'def check():\n    read(object=R.state)'),
+        'tests/test_direct.py': 'from inspect import getsource\nimport pkg.changed\ngetsource(pkg.changed.fn)',
+        'tests/test_loop.py': ('import inspect\nfrom pkg import changed, other\n'
+                               'for n, obj in [(1, changed), (2, other)]: inspect.getsource(obj)'),
+        'tests/test_pin.py': ('import inspect\nfrom pkg import changed\n'
+                              'def digest(fn): return inspect.getsource(fn)'),
+    }
+    ordinary = 'tests/test_import_only.py'
+    base = commit(project, {
+        source: 'raise RuntimeError("never load")', 'src/pkg/other.py': '',
+        **{p: 'raise RuntimeError("never execute")\n' + text for p, text in readers.items()},
+        ordinary: 'import pkg.changed',
+        'tests/test_string.py': 'import pkg.changed\n"inspect.getsource(pkg.changed)"',
+        'tests/test_else.py': ('import inspect\nfrom pkg import other as m\n'
+                               'def a():\n    from pkg import changed as m\n'
+                               'def b(): return inspect.getsource(m)'),
+        'tests/test_fake.py': 'from pkg import other as inspect, changed\ninspect.getsource(changed)',
+    })
+    git(project, 'branch', '-M', 'main')
+    git(project, 'checkout', '-qb', 'topic')
+    commit(project, {source: 'raise RuntimeError("still never load")'})
+    tip = commit(project, {'readme': 'unrelated later commit'})
+    proposed = [ordinary, 'tests/test_alias.py', 'tests/test_import.py::test_one']
+    result = preview(base, tip, proposed)
+    assert ordinary in result['required']
+    assert Path('preview/inspected.txt').read_text().splitlines() == sorted(readers)
+    assert Path('preview/inspected-omitted.txt').read_text().splitlines() == sorted(set(readers) - {proposed[1]})
+    assert any('test_pin.py' in w and 'unresolved inspect.getsource' in w for w in result['unresolved_coverage'])
+    selected = focused(project, tip, *proposed)
+    assert selected['inspected']['base'] == base
+    assert selected['targets'] == [ordinary, proposed[1], 'tests/test_import.py',
+                                   *sorted(set(readers) - {proposed[1], 'tests/test_import.py'})]
+    assert focused(project, tip, 'tests', *proposed)['targets'] == ['tests']
+    assert not list(project.rglob('__pycache__'))
+
+
+def test_focused_preflight_promotes_readers_in_committed_target_before_setup(project, monkeypatch):
+    reader = 'tests/contract/test_terminal.py'
+    base = commit(project, {'src/pkg/reader.py': '', 'tests/test_other.py': '',
+                            reader: 'import inspect\nfrom pkg import reader\ninspect.getsource(reader.Reader.state)'})
+    git(project, 'branch', '-M', 'main')
+    git(project, 'checkout', '-qb', 'change')
+    tip = commit(project, {'src/pkg/reader.py': 'changed = True'})
+    (project / reader).write_text('')  # the scan reads the committed version
+    monkeypatch.chdir(project.parent)
+    monkeypatch.setattr(run.resources, 'apply_open_files', lambda: None)
+
+    def stop(top):
+        raise RuntimeError('stop before setup')
+
+    monkeypatch.setattr(run.gitops, 'dirty', stop)
+    args = cli.parser().parse_args(['run', '--target', str(project), 'tests/test_other.py'])
+    runner = run.Runner(args, [])
+    with pytest.raises(RuntimeError, match='stop before setup'):
+        runner.main()
+    assert runner.selection['targets'] == ['tests/test_other.py', reader]
+    assert runner.selection['inspected'] == dict(base=base, files=[reader], warnings=[], reason=None)
+    assert focused(project, tip, '--whole')['targets'] == ['tests']
+
+
+def test_fast_reader_receipt_and_no_base_fallback_keep_separate_standing_files(project):
+    extra = 'tests/integration/test_source.py'
+    separate = standing.CLAUDE_ONLY[0]
+    code = 'import inspect\nfrom pkg import mod\ninspect.getsource(mod)'
+    head = commit(project, {'src/pkg/mod.py': '', 'tests/unit/test_a.py': '', extra: code, separate: code})
+    git(project, 'branch', '-M', 'topic')
+    selected = focused(project, head)
+    assert selected['targets'] == ['tests/unit', extra]
+    assert selected['inspected']['reason'] == 'no reliable merge base with main'
+    assert selected['inspected']['files'] == sorted([extra, separate])
+    assert focused(project, head, '--claude-standing')['targets'] == ['tests/unit', separate, extra]
+    saved = {'selection': selected, 'argv': ['python', '-m', 'pytest', *selected['targets']],
+             'outcome': {'wrapper_exit': 0}}
+    assert selection_check.recorded_selectors(saved)[0] == {Path('tests/unit'), Path(extra)}
+    assert not standing.fast_selectors(selected['targets'])
+    assert not standing.fast_selectors(selected['targets'], {'files': [extra, extra]})
+    git(project, 'branch', 'main')
+    assert focused(project, head)['inspected']['reason'] == 'target at or behind main'
+    tip = commit(project, {'src/pkg/other.py': ''})
+    assert focused(project, tip)['targets'] == ['tests/unit']
+    git(project, 'branch', '-f', 'main', tip)
+    assert focused(project, head)['targets'] == ['tests/unit', extra]
+
+
+def test_relative_reader_removal_and_deleted_test(project):
+    code = 'from inspect import getsource\nfrom . import helper\ngetsource(helper.fn)'
+    base = commit(project, {'tests/helper.py': '', 'tests/test_a.py': code, 'tests/test_removed.py': code})
+    tip = commit(project, {'tests/helper.py': None, 'tests/test_a.py': '', 'tests/test_removed.py': None})
+    result = preview(base, tip)
+    assert result['counts']['inspected'] == 1
+    assert Path('preview/inspected.txt').read_text().splitlines() == ['tests/test_a.py']

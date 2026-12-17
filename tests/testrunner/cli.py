@@ -23,7 +23,8 @@ def parser() -> argparse.ArgumentParser:
                                     'whole project discovery at 8 workers, with the reason printed. Signing runs explicitly '
                                     'choose --whole (every test, 8 workers). Four eight-worker slots: fast takes two '
                                     'together, whole/named takes one. Fast and named runs include the standing '
-                                    'test files present in the target. Naming a node in a standing file selects that file.')
+                                    'test files present in the target and tests inspecting changed source. '
+                                    'Naming a node in either group selects that file.')
     p.add_argument('targets', nargs='*', help='named paths or node ids (8 workers by default); omit for fast where available')
     lanes = p.add_mutually_exclusive_group()
     lanes.add_argument('--fast', dest='lane', action='store_const', const='fast',
@@ -74,7 +75,7 @@ def parser() -> argparse.ArgumentParser:
             p.add_argument('--signing', action='append', nargs=2, default=[], metavar=('RUN', 'WALL'),
                            help='ordinary signing run and independently timed full seconds or unknown, repeatable')
     p = verbs.add_parser('select', help='preview affected tests missing from supplied file lists',
-                         description='Advisory only. Parse imports at two local revisions and include changed tests '
+                         description='Advisory only. Parse imports and source readers at two local revisions and include changed tests '
                                      'and standing files. This does not collect tests or change a run.')
     p.add_argument('--base', required=True, help='local revision before the change')
     p.add_argument('--tip', required=True, help='local revision under review')

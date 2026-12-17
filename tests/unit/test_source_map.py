@@ -147,11 +147,12 @@ def test_no_reading_and_incomplete_runs_are_explicit_unknowns():
 def test_preview_keeps_static_only_and_builder_evidence_separate(tmp_path, monkeypatch):
     _, _, _, data = pair()
     data['head'] = 'old'
-    files = {'tests/test_one.py', 'tests/test_two.py', 'tests/test_other.py', 'tests/test_added.py', standing.FILES[0]}
+    reader = 'tests/test_reader.py'
+    files = {'tests/test_one.py', 'tests/test_two.py', 'tests/test_other.py', 'tests/test_added.py', standing.FILES[0], reader}
     monkeypatch.setattr(review.selection_preview, 'revision', lambda side, value: value)
     monkeypatch.setattr(review.selection_preview, 'snapshot', lambda ref: dict.fromkeys(files, ref))
     monkeypatch.setattr(review.selection_preview, 'analyse', lambda base, tip:
-                        (files, {'tests/test_other.py'}, set(), {MODULE}, set()))
+                        (files, {'tests/test_other.py', reader}, set(), {MODULE}, set(), {reader}))
     listing = tmp_path / 'files'
     listing.write_text('tests/test_added.py\ntests/test_other.py::test_method\n')
     args = SimpleNamespace(base='base', tip='tip', lists=[listing], out=tmp_path / 'preview')
@@ -159,6 +160,9 @@ def test_preview_keeps_static_only_and_builder_evidence_separate(tmp_path, monke
     assert (args.out / 'raw.txt').read_text().splitlines() == ['tests/test_one.py']
     assert (args.out / 'node-only.txt').read_text().splitlines() == ['tests/test_other.py']
     assert (args.out / 'advisory.txt').read_text().splitlines() == sorted(files)
+    assert (args.out / 'inspected.txt').read_text().splitlines() == [reader]
+    assert (args.out / 'inspected-omitted.txt').read_text().splitlines() == [reader]
+    assert reader not in (args.out / 'static-only.txt').read_text().splitlines()
     summary = json.loads((args.out / 'summary.json').read_text())
     assert summary['counts']['changed-since-map'] == len(files)
     assert any('replay estimate' in warning for warning in summary['warnings'])

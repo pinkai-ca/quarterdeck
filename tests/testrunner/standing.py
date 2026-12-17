@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from .layout import Refused
+from .selection_imports import is_test
 
 
 GROUPS = {
@@ -167,11 +168,12 @@ def split_target(item: str) -> tuple[Path, str]:
     return path, node
 
 
-def expand(top: Path, targets: list[str], *, claude: bool = False) -> tuple[list[str], list[str]]:
+def expand(top: Path, targets: list[str], *, claude: bool = False, inspected=()) -> tuple[list[str], list[str]]:
     """Resolve selectors once, against the target (which may predate some checks). With claude the Claude-only
     standing files are added after the ordinary ones, the same way; their absence is told by claude_coverage alone."""
     usual = ordinary(top)
-    standing = usual + (CLAUDE_ONLY if claude else ())
+    extra = tuple(sorted(set(inspected).difference(usual, CLAUDE_ONLY)))
+    standing = usual + (CLAUDE_ONLY if claude else ()) + extra
     present = {name for name in standing if (top / name).is_file()}
     if not present:
         return targets, []  # other projects, including the runner's synthetic fixtures
@@ -181,7 +183,7 @@ def expand(top: Path, targets: list[str], *, claude: bool = False) -> tuple[list
     unique = {}
     for item in targets:
         path, node = split_target(item)
-        if str(path) in present:
+        if str(path) in present and f'{path}::{node}' not in EXPLICIT:
             node = ''
             item = str(path)
         unique.setdefault((path, node), item)
@@ -204,12 +206,24 @@ def expand(top: Path, targets: list[str], *, claude: bool = False) -> tuple[list
     return selected, [name for name in usual if name not in present]
 
 
-def fast_selectors(targets: list[str]) -> bool:
-    """Recognize old directory-only receipts and ordered standing additions, Claude-only ones last."""
+def fast_selectors(targets: list[str], inspected=None) -> bool:
+    """Recognize old fast receipts and the sorted additional source readers in new ones."""
     dirs = [name for name in FAST_DIRS if name in targets]
-    extra = [name for name in FILES + SERVICE_CHANGED + CLAUDE_ONLY
-             if name.startswith('tests/integration/') and name in targets]
-    return bool(dirs) and targets == dirs + extra
+    if inspected is not None and not isinstance(inspected, dict):
+        return False
+    readers = [] if inspected is None else inspected.get('files')
+    if not isinstance(readers, list) or not all(isinstance(p, str) and is_test(p) and '::' not in p
+                                               and '..' not in Path(p).parts and str(Path(p)) == p for p in readers):
+        return False
+    if readers != sorted(set(readers)):
+        return False
+    # A slow standing file can also be due solely as a source reader.
+    for usual in (FILES, FILES + SERVICE_CHANGED):
+        extra = [name for name in usual + CLAUDE_ONLY if name.startswith('tests/integration/') and name in targets]
+        due = [p for p in readers if p not in usual + CLAUDE_ONLY and not any(p.startswith(d + '/') for d in dirs)]
+        if dirs and targets == dirs + extra + due:
+            return True
+    return False
 
 
 def claude_coverage(top: Path, requested: list[str], *, included: bool, whole: bool = False) -> dict:
