@@ -1510,6 +1510,14 @@ def compactions(record: Path, binding=UNBOUND):
             refusal = getattr(kept[0] if kept is not None else created, 'refusal', None)
             if isinstance(refusal, str) and refusal.startswith(HISTORY_REFUSED):
                 return replace(reading, reason=refusal)
+        if not reading.reason and snapshot is not None:
+            # 2.1.351's bookkeeping still waiting at the record's end with nothing to prove it (an unresolved prefix,
+            # an older owner after a 2.1.351 end): the history holds, as the receipts and the tools do.
+            kept = snapshot.interpreters.get(owner)
+            interpreter = kept[0] if kept is not None else created
+            ordinary = getattr(interpreter, 'ordinary', None)
+            if ordinary is not None and ordinary.held():
+                return replace(reading, reason=f'{HISTORY_REFUSED}unknown row: {ORDINARY_UNPROVED}')
         return reading
 
 
@@ -1593,6 +1601,7 @@ def _input_relevant(row) -> bool:
     """Which appended rows can change the recorded inputs."""
     return ((row.get('type') not in ('assistant', 'system', *INPUT_IGNORED) and not data_flow_metadata(row))
             or row.get('type') == 'derived-from'
+            or row.get('type') == 'session-owner'  # judged by 2.1.351's bookkeeping (OrdinaryBookkeeping)
             or (row.get('type') == 'api-request' and (native_task_id(row.get('id'))
                 or row.get('version') == LINKED_VERSION and row.get('querySource') == 'repl_main_thread'))
             or row.get('type') == 'ai-title' and not ai_title(row)

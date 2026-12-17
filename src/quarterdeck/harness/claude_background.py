@@ -323,33 +323,100 @@ def _request_351(row, session, versions) -> bool:
             and isinstance(tail, list) and bool(tail) and all(map(valid_request_hash, tail)))
 
 
+def request_shape_351(row, session) -> bool:
+    """A 2.1.351 request row in its measured key set and value types, of this session: the shape the census saw,
+    with no claim about its source (main_thread_request reads that)."""
+    keep = row.get('keep')
+    return (isinstance(row, dict) and row.keys() == REQUEST_KEYS_351 and row['type'] == 'api-request'
+            and row['sessionId'] == session and literal(row['version'], ORDINARY_VERSIONS)
+            and type(keep) is int and keep >= 0
+            and all(isinstance(row[key], str) for key in ('id', 'timestamp', 'querySource', 'shapeHash',
+                                                          'requestDigest', 'account'))
+            and isinstance(row['params'], dict) and isinstance(row['cacheControl'], list)
+            and isinstance(row['thread'], dict) and type(row['echoWireToolInputs']) is bool
+            and isinstance(row['tail'], list) and all(isinstance(item, str) for item in row['tail']))
+
+
+# The versionless rows the census saw after a 2.1.351 turn's end, before the next turn (after_turn.CLAUDE_BLOCK_351):
+# a run of these, and nothing else, keeps that end as the context that proves them.
+_AFTER_END = frozenset({'last-prompt', 'custom-title', 'agent-name', 'mode', 'permission-mode', 'session-owner',
+                        'atis-latch', ROUTE_KIND, 'cost-state'})
+
+
 class OrdinaryBookkeeping:
-    """The versionless 2.1.351 bookkeeping rows of a record (route_row, owner_row_351), each proved by the versioned
-    rows of its session around it, which must be 2.1.351 itself: the next versioned row, once one is written; until
-    then the previous one (a block written after a 2.1.351 turn's end, which is the record's last). A row with no
-    versioned row before it and none yet after it (an unresolved prefix), or whose next versioned row is of another
-    release, is unproved, and its readers hold on it. Rows are taken in record order, complete ones only."""
+    """2.1.351's bookkeeping, read where the record would otherwise pass it unseen (claude.INPUT_IGNORED holds
+    session-owner and api-request for every release): every route row, every session-owner row and every 2.1.351
+    request row. Only a route row, a kind no reader knew before, is taken out of the readers' flow (take() True);
+    session-owner and request rows are judged here and read on as ever, so their own readers (the background tasks'
+    version, the request queue) see them unchanged.
+
+    - A 2.1.351 request row carries its own version: it is proved by its measured shape (request_shape_351) at once.
+    - A route or session-owner row carries none: it waits for the versioned rows of its session around it. The next
+      one, once written, judges it. Until then, the previous one judges it only where that is a 2.1.351 turn's end
+      followed by nothing but the measured after-end rows (_AFTER_END): an unrelated earlier row proves nothing.
+    - Judged on 2.1.351: a route row in its measured form and a session-owner in its measured 2.1.351 form (with
+      'via'), of this session, are proved; anything else (an older owner on a 2.1.351 turn, another session, another
+      key set) is unproved.
+    - Judged on another release: a route row or a 2.1.351-shaped owner is unproved (not that release's); an older owner
+      reads as ever, ignored.
+    - With no context yet (an unresolved prefix): a route row or a 2.1.351-shaped owner is held; an older owner reads as
+      ever, ignored.
+    Unproved and held rows hold their readers (held())."""
 
     def __init__(self, session):
-        self.session, self.pending, self.unproved, self.previous = session, [], [], None
+        self.session, self.pending, self.unproved = session, [], []
+        self.end_context = False  # a 2.1.351 turn's end, followed only by after-end rows since
+
+    def _measured_351(self, row):
+        return route_row(row, self.session) or owner_row_351(row, self.session)
 
     def take(self, line, row) -> bool:
-        """True where ROW is such a row; False otherwise, after judging the waiting rows against a versioned row of
-        this session."""
-        if route_row(row, self.session) or owner_row_351(row, self.session):
-            self.pending.append(line)
-            return True
-        version = row.get('version') if isinstance(row, dict) else None
-        if isinstance(version, str) and row.get('sessionId') == self.session and row.get('isSidechain') is not True:
-            if version not in ORDINARY_VERSIONS:
-                self.unproved.extend(self.pending)
-            self.pending, self.previous = [], version
+        """True where ROW is a route row (bookkeeping, out of the readers' flow); False for every other row, after
+        judging a session-owner or 2.1.351 request row, or judging the waiting rows against a versioned row of this
+        session."""
+        if not isinstance(row, dict) or row.get('isSidechain') is True:
+            return False
+        kind, version = row.get('type'), row.get('version')
+        if kind == 'api-request' and literal(version, ORDINARY_VERSIONS):
+            if not request_shape_351(row, self.session):
+                self.unproved.append(line)
+            self._judge(version)
+            self.end_context = False
+            return False
+        if kind in (ROUTE_KIND, 'session-owner'):
+            self.pending.append((line, row, self.end_context))
+            return kind == ROUTE_KIND
+        if isinstance(version, str) and row.get('sessionId') == self.session:
+            self._judge(version)
+            self.end_context = (literal(version, ORDINARY_VERSIONS) and kind == 'system'
+                                and row.get('subtype') == 'turn_duration')
+        elif kind not in _AFTER_END:
+            self.end_context = False
         return False
 
+    def _verdict(self, row, release):
+        """True proved, False unproved, None as ever (an older owner, outside 2.1.351)."""
+        if literal(release, ORDINARY_VERSIONS):
+            return self._measured_351(row)
+        if self._measured_351(row) or row.get('type') == ROUTE_KIND:
+            return False
+        return None
+
+    def _judge(self, version):
+        for line, row, _ in self.pending:
+            if self._verdict(row, version) is False:
+                self.unproved.append(line)
+        self.pending = []
+
     def held(self) -> list:
-        """Every such row not proved: of another release, or an unresolved prefix."""
-        waiting = [] if self.previous in ORDINARY_VERSIONS else self.pending
-        return [*self.unproved, *waiting]
+        """Every taken row not proved: unproved, or waiting with no context that proves it."""
+        waiting = []
+        for line, row, after_end in self.pending:
+            verdict = (self._verdict(row, next(iter(ORDINARY_VERSIONS))) if after_end
+                       else (False if self._measured_351(row) or row.get('type') == ROUTE_KIND else None))
+            if verdict is False:
+                waiting.append(line)
+        return sorted({*self.unproved, *waiting})
 
 
 def main_thread_request(row, session, versions=(LINKED_VERSION,)):

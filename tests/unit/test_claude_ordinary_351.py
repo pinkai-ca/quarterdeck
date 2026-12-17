@@ -116,10 +116,25 @@ def test_a_prefix_is_held_until_a_2_1_351_row_proves_it():
     assert bookkeeping([*prefix, versioned('2.1.331')]) == [1, 2], 'another release never proves it'
 
 
-def test_a_trailing_block_is_proved_by_the_2_1_351_row_before_it_and_judged_again_by_the_next():
-    assert bookkeeping([versioned(NEW), owner(), route()]) == []
-    assert bookkeeping([versioned('2.1.331'), owner(), route()]) == [2, 3]
-    assert bookkeeping([versioned(NEW), route(), versioned('2.1.331')]) == [2]
+def test_a_trailing_block_is_proved_only_by_a_2_1_351_turn_end_and_judged_again_by_the_next_row():
+    assert bookkeeping([end(NEW), owner(), route()]) == []
+    assert bookkeeping([end('2.1.331'), owner(), route()]) == [2, 3]
+    assert bookkeeping([end(NEW), route(), versioned('2.1.331')]) == [2]
+
+
+@pytest.mark.parametrize('between', ['root', 'other-session-end', 'sidechain-end', 'unrelated-row'])
+def test_no_unrelated_versioned_row_proves_bookkeeping(between):
+    """Only the session's own 2.1.351 turn end, followed by nothing but the measured after-end rows, proves a block
+    that no later row has judged yet."""
+    if between == 'root':
+        rows = [versioned(NEW), route()]  # a 2.1.351 row, but no turn's end
+    elif between == 'other-session-end':
+        rows = [dict(end(NEW), sessionId='other'), route()]
+    elif between == 'sidechain-end':
+        rows = [dict(end(NEW), isSidechain=True), route()]
+    else:
+        rows = [end(NEW), dict(type='data-flow-records', sessionId=S, v=1, records=[]), route()]
+    assert bookkeeping(rows) == [len(rows)]
 
 
 # -- after a turn ---------------------------------------------------------------------------------------------------
@@ -267,3 +282,62 @@ def test_a_malformed_version_is_never_2_1_351_at_any_new_site(version):
     assert joiner.take(turn_end, forms.AT, queue_empty=True) is False and joiner.phase == 'idle'
     from quarterdeck.harness import claude_watch
     assert claude_watch.grouped_proof((), version, forms.AT, forms.AT, True) == frozenset()
+
+
+# -- full readers: nothing of these kinds passes unseen on 2.1.351 -------------------------------------------------
+
+def held_everywhere(read):
+    assert read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED] >= 1
+    assert read.state.pending_tools is None
+    assert getattr(read.history, 'reason', None)
+
+
+@pytest.mark.parametrize('change', ['owner-added-key', 'owner-other-session', 'owner-older-form', 'owner-via-type'])
+def test_a_session_owner_other_than_the_measured_one_after_a_2_1_351_end_holds_every_reader(tmp_path, change):
+    rows = turn()
+    row = next(item for item in reversed(rows) if item.get('type') == 'session-owner')
+    if change == 'owner-added-key':
+        row['extra'] = 'x'
+    elif change == 'owner-other-session':
+        row['sessionId'] = 'other'
+    elif change == 'owner-older-form':
+        del row['via']
+    else:
+        row['via'] = 1
+    held_everywhere(readings(tmp_path, rows))
+
+
+@pytest.mark.parametrize('change', ['added-key', 'missing-account', 'other-session', 'thread-type'])
+def test_a_2_1_351_request_other_than_the_measured_one_holds_every_reader(tmp_path, change):
+    rows = turn()
+    bad = request()
+    if change == 'added-key':
+        bad['extra'] = 'x'
+    elif change == 'missing-account':
+        del bad['account']
+    elif change == 'other-session':
+        bad['sessionId'] = 'other'
+    else:
+        bad['thread'] = []
+    rows.insert(8, bad)  # after the root, inside its turn
+    held_everywhere(readings(tmp_path, rows))
+
+
+def test_the_measured_request_inside_the_turn_holds_nothing(tmp_path):
+    rows = turn()
+    rows.insert(8, request())
+    read = readings(tmp_path, rows)
+    assert not read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+
+
+def test_an_older_session_owner_on_an_older_release_reads_as_ever(tmp_path):
+    older = dict(type='session-owner', sessionId=S, accountUuid='a', organizationUuid='o')
+    other = dict(older, sessionId='other')
+    read = readings(tmp_path, earlier_turn() + [older, other])
+    assert not read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+    assert not getattr(read.history, 'reason', None)
+
+
+def test_a_prefix_with_no_version_yet_holds_every_reader(tmp_path):
+    rows = [forms.queue('dequeue', 0), owner(), route()]  # no versioned row at all yet
+    held_everywhere(readings(tmp_path, rows))
