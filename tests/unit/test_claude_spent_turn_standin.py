@@ -362,12 +362,29 @@ class Running:
             except OSError:
                 pass
 
+    def drain_rest(self, seconds=10):
+        """After the process has ended, what it drew may still wait in the terminal: read it to its end (EIO once the
+        terminal's other side is closed and empty), within a bound."""
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            ready, _, _ = select.select([self.master], [], [], left)
+            if not ready:
+                return
+            try:
+                data = os.read(self.master, 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            self.screen += data
+
     def until(self, check, seconds=20):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             if check():
                 return True
             if self.process.poll() is not None:
+                self.drain_rest()
                 return check()
             self.drain(0.1)
         return check()
@@ -389,6 +406,15 @@ def rows_of(path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def written_rows(path):
+    """The rows a running stand-in has written so far. Each row is one write, but a read beside it may end inside the
+    last: that unended line is not yet written, and is left for the next read. Every ended line must parse."""
+    if not path.exists():
+        return []
+    data = path.read_bytes()
+    return [json.loads(line) for line in data[:data.rfind(b"\n") + 1].decode().splitlines()]
+
+
 def prompts(rows):
     return [row for row in rows if row.get("type") == "user" and isinstance(row["message"]["content"], str)]
 
@@ -402,10 +428,12 @@ def spent_with_opening(world, session):
     path = Path(standin.record_path(str(world.home), session))
     run = Running(world, [*LAUNCH, "--session-id", session, OPENING])
     try:
-        assert run.until(lambda: (rows := rows_of(path)) and rows[-1].get("apiError") == "usage_limit_reached"), \
+        assert run.until(lambda: (rows := written_rows(path)) and rows[-1].get("apiError") == "usage_limit_reached"), \
             run.screen.decode(errors="replace")[-400:]
         assert run.process.poll() is None, "it stays up after its opening, as after a typed input"
-        assert "Bash(true)" in run.screen.decode(errors="replace")
+        # It writes its refusal before it draws the tool line: wait for the drawing, not the record.
+        assert run.until(lambda: "Bash(true)" in run.screen.decode(errors="replace")), \
+            run.screen.decode(errors="replace")[-400:]
     finally:
         assert run.stop() == 0
     return path
@@ -436,7 +464,7 @@ def test_a_resumes_opening_is_the_resumed_input_and_completes_on_the_same_record
     resumed = "qd > synthetic index of open messages\nline two"
     run = Running(scratch, [*LAUNCH, "--resume", session, resumed])
     try:
-        assert run.until(lambda: rows_of(path)[-1].get("subtype") == "turn_duration"), \
+        assert run.until(lambda: written_rows(path)[-1].get("subtype") == "turn_duration"), \
             run.screen.decode(errors="replace")[-400:]
         assert run.process.poll() is None, "it stays up after its opening, as after a typed input"
     finally:
@@ -457,7 +485,7 @@ def test_after_an_opening_a_typed_input_is_a_second_input_and_refuses_writing_no
     scratch.sign_in("destination")
     run = Running(scratch, [*LAUNCH, "--resume", session, "qd > synthetic index"])
     try:
-        assert run.until(lambda: rows_of(path)[-1].get("subtype") == "turn_duration")
+        assert run.until(lambda: written_rows(path)[-1].get("subtype") == "turn_duration")
         written = path.read_bytes()
         run.type(b"Synthetic typed input\r")
         assert run.until(lambda: run.process.poll() is not None)
@@ -476,7 +504,7 @@ def test_without_an_opening_it_waits_for_the_typed_input_as_before(scratch):
         run.until(lambda: False, seconds=1)
         assert rows_of(path) == [] and run.process.poll() is None, "nothing is written before a key"
         run.type(b"Synthetic typed input\r")
-        assert run.until(lambda: (rows := rows_of(path)) and rows[-1].get("apiError") == "usage_limit_reached")
+        assert run.until(lambda: (rows := written_rows(path)) and rows[-1].get("apiError") == "usage_limit_reached")
     finally:
         assert run.stop() == 0
     [prompt] = prompts(rows_of(path))

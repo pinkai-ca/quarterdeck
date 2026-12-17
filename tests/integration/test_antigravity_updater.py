@@ -14,6 +14,8 @@ from quarterdeck.seat import Seat
 from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship
 
+from .waiting import wait_for
+
 
 @pytest.fixture
 def fake_agy(tmp_path, monkeypatch):
@@ -41,7 +43,19 @@ else:
     monkeypatch.setattr(antigravity, 'STATE_DIR', tmp_path / 'empty-state')
     # Enable real adapter code in place of the suite's no-real-usage stub.
     monkeypatch.setattr(antigravity, 'fetch_usage', antigravity_quota.fetch_usage)
-    return lambda: [json.loads(line) for line in log.read_text().splitlines()]
+
+    def calls(*, settled=True):
+        """The calls the fake recorded. Settled, the log is read whole, as after a call that has returned. While a
+        launched fake may still be writing (not settled), a missing log or an unended last line is not yet written,
+        and only the ended lines are read; every ended line must parse."""
+        if not settled and not log.exists():
+            return []
+        text = log.read_text()
+        if not settled and not text.endswith('\n'):
+            text = text[:text.rfind('\n') + 1]
+        return [json.loads(line) for line in text.splitlines()]
+
+    return calls
 
 
 @pytest.fixture
@@ -65,6 +79,7 @@ def test_doctor_forces_updater_off(fake_agy, google_ship, synthetic_disk_room):
 def test_check_forces_updater_off(fake_agy, google_ship, tmux, monkeypatch):
     def launch_only(ship, seat, orders):
         assert check._probe_launch(seat, []) is not None
+        await_launch(fake_agy)  # while the seat is up: the check's teardown ends its session when this returns
         return [Check('synthetic launch', True)]
 
     monkeypatch.setattr(check, 'probe', launch_only)
@@ -86,7 +101,24 @@ def test_background_usage_forces_updater_off(fake_agy, google_ship, tmux):
 def test_seat_launch_forces_updater_off(fake_agy, google_ship, tmux):
     seat = Seat(google_ship, google_ship.seats['worker'], tmux)
     seat.up(resume=False)
+    await_launch(fake_agy)
     assert_launch_calls(fake_agy())
+
+
+def await_launch(fake_agy, seconds=30.0):
+    """seat.up() returns once the pane is started, before the fake has run: wait until it has recorded a call other
+    than the version probe, and fail with the calls it had recorded when the bound passes."""
+    seen = []
+
+    def launched():
+        seen[:] = [fake_agy(settled=False)]
+        return any(args != ['--version'] for args, _ in seen[0])
+
+    try:
+        wait_for(launched, seconds)
+    except AssertionError as error:
+        raise AssertionError(f'the fake recorded no launch within {seconds:g} s; it had recorded: '
+                             f'{seen[0] if seen else "nothing read"}') from error
 
 
 def assert_launch_calls(calls):
