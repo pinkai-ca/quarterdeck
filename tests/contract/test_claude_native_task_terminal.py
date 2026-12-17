@@ -266,7 +266,7 @@ def test_an_inexact_watch_acknowledgement_never_proves_it(tmp_path):
 
 def test_only_the_reader_s_final_tool_projection_reads_it():
     import inspect
-    reader = inspect.getsource(claude._Reader.state)
+    reader = inspect.getsource(claude._Reader._state)
     assert reader.index('pair=True') < reader.index('own_watch_completion(state')
     assert reader.index('if native is not None:') > reader.index("end_reason='usage_limit_reached'")
     assert 'self.background.state(State(pending_tools=()))' in inspect.getsource(claude._Reader)  # unchanged
