@@ -345,12 +345,17 @@ def discard(root, run):
             os.close(fd)
 
 
+class RootAbsent(Refused):
+    """The measurement root's own open found nothing there (ENOENT). It refuses as any unmeasurable root does, except
+    for a Monitor's deferred root that it has not yet seen (Monitor)."""
+
+
 def usage(path):
     """Return a complete snapshot, or refuse if any part cannot be measured."""
     return _usage(path)[0]
 
 
-def _usage(path, *, allow_unreadable=False):
+def _usage(path, *, allow_unreadable=False, opened=None):
     """Conservative working bytes, no followed links, hard-linked inodes counted once; tolerate removals.
 
     The walk is by descriptors: each folder is opened with O_NOFOLLOW from the held descriptor of
@@ -385,8 +390,15 @@ def _usage(path, *, allow_unreadable=False):
     stack, depth = [], 0
     try:
         # The measurement root is named by the caller and opened as named; a missing root is
-        # unknown, rather than measured zero.
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        # unknown, rather than measured zero. Its own open finding nothing is told apart (RootAbsent);
+        # once it opens, ``opened`` is told, and every later error refuses as before.
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except FileNotFoundError as error:
+            raise RootAbsent(f'cannot measure working files at {path}: {type(error).__name__}: {error}; '
+                             'run stopped') from None
+        if opened is not None:
+            opened(path)
         try:
             stack.append((fd, iter(read(fd))))
         except BaseException:
@@ -437,10 +449,15 @@ def _usage(path, *, allow_unreadable=False):
 
 
 class Monitor:
-    def __init__(self, path, *, bound=BOUND, extra=()):
+    """Samples the session's working files. Every root must open, except a ``deferred`` one: a --basetemp that pytest
+    makes only when a test first asks for tmp_path. Until its root has once opened, its open finding nothing (ENOENT)
+    is read as nothing yet; once it has opened, it is held to the rule of every root, and its absence refuses."""
+    def __init__(self, path, *, bound=BOUND, extra=(), deferred=()):
         self.path, self.bound = Path(path), bound
         self.paths = [self.path]
-        for other in map(Path, extra):
+        self.deferred = {Path(path) for path in deferred}
+        self.seen = set()
+        for other in [*map(Path, extra), *self.deferred]:
             if not any(other == root or other.is_relative_to(root) for root in self.paths):
                 self.paths = [root for root in self.paths if not root.is_relative_to(other)] + [other]
         self.peak = dict.fromkeys(('bytes', 'file_bytes', 'allocated_bytes', 'metadata_allowance_bytes', 'files', 'dirs'), 0)
@@ -454,7 +471,12 @@ class Monitor:
         current = dict.fromkeys(self.peak, 0)
         incomplete = False
         for path in self.paths:
-            measured, unreadable = _usage(path, allow_unreadable=True)
+            try:
+                measured, unreadable = _usage(path, allow_unreadable=True, opened=self.seen.add)
+            except RootAbsent:
+                if path not in self.deferred or path in self.seen:
+                    raise
+                continue  # a deferred --basetemp pytest has not made yet: nothing yet
             incomplete = incomplete or unreadable
             for key, value in measured.items():
                 current[key] += value
@@ -662,20 +684,24 @@ def in_memory(path):
         os.close(fd)
 
 
+DEFERRED = '--deferred'  # in the observer's words: the roots after it are deferred (Monitor)
+
+
 class PlainMonitor:
     """Fresh interpreter: tests' monkeypatches cannot alter the sampler's filesystem observations.
 
     The parent holds the stdin pipe. EOF, including a dead parent, ends the observer; it never polls
     another session, and SIGINT is addressed only to the process that created it.
     """
-    def __init__(self, path, extra=()):
+    def __init__(self, path, extra=(), deferred=()):
         import subprocess
         import sys
         root = Path(__file__).resolve().parents[2]
         code = ('import sys; sys.path.insert(0, sys.argv.pop(1)); '
                 'from tests.testrunner.scratch import watch_plain; watch_plain()')
         self.process = subprocess.Popen([sys.executable, '-B', '-I', '-c', code, str(root),
-                                         str(os.getpid()), str(path), *map(str, extra)],
+                                         str(os.getpid()), str(path), *map(str, extra), DEFERRED,
+                                         *map(str, deferred)],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def finish(self):
@@ -692,7 +718,10 @@ def watch_plain():
     import signal
     import sys
     parent = int(sys.argv[1])
-    monitor = Monitor(Path(sys.argv[2]), extra=sys.argv[3:])
+    roots = sys.argv[3:]
+    extra, deferred = (roots[:roots.index(DEFERRED)], roots[roots.index(DEFERRED) + 1:]) if DEFERRED in roots \
+        else (roots, [])
+    monitor = Monitor(Path(sys.argv[2]), extra=extra, deferred=deferred)
     refusal = None
     while True:
         if os.getppid() != parent:

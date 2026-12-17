@@ -134,7 +134,9 @@ def pytest_configure(config):
     config._qd_scratch_path = folder
     extra = [Path(config.option.basetemp).absolute()] if config.option.basetemp else []
     extra = [path for path in extra if scratch.in_memory(path)]
-    config._qd_scratch_monitor = (scratch.Monitor(folder, extra=extra)
+    # pytest makes a given --basetemp only when a test first asks for tmp_path: it is deferred, never the session's
+    # own folder, which plain_temp has just made.
+    config._qd_scratch_monitor = (scratch.Monitor(folder, deferred=extra)
                                   if scratch.in_memory(folder) else None)
     tempfile.tempdir = None  # gettempdir() reads TMPDIR again
 
@@ -159,7 +161,9 @@ def pytest_sessionstart(session):
         config._qd_memory_roots_before = memory_roots()
     monitor = getattr(config, '_qd_scratch_monitor', None)
     if monitor is not None and not hasattr(config, 'workerinput'):
-        config._qd_scratch_observer = scratch.PlainMonitor(monitor.paths[0], monitor.paths[1:])
+        config._qd_scratch_observer = scratch.PlainMonitor(
+            monitor.paths[0], [path for path in monitor.paths[1:] if path not in monitor.deferred],
+            [path for path in monitor.paths[1:] if path in monitor.deferred])
 
 
 @pytest.hookimpl(trylast=True)

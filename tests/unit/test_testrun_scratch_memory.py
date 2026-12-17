@@ -342,6 +342,95 @@ def test_explicit_basetemp_outside_automatic_tmpdir_is_included(tmp_path):
     assert monitor.peak['bytes'] > 0
 
 
+@pytest.fixture
+def sampled(monkeypatch):
+    """Each actual sample of a root (scratch._usage, opened or not) signals the test, which acts on that event:
+    no sleep, no interval."""
+    actions, real = {}, scratch._usage
+
+    def usage(path, **kwargs):
+        try:
+            return real(path, **kwargs)
+        finally:
+            for action in actions.pop(Path(path), []):
+                action()
+
+    monkeypatch.setattr(scratch, '_usage', usage)
+    return lambda path, action: actions.setdefault(Path(path), []).append(action)
+
+
+def test_a_deferred_basetemp_is_nothing_until_made_and_refuses_once_gone(tmp_path, sampled):
+    """pytest makes a given --basetemp only when a test first asks for tmp_path. The make and the removal each
+    follow an actual sample of it, by its signal."""
+    automatic, basetemp = tmp_path / 'automatic', tmp_path / 'child-tmp'
+    automatic.mkdir()
+    monitor = scratch.Monitor(automatic, deferred=[basetemp])
+
+    def make():
+        basetemp.mkdir()
+        (basetemp / 'working-file').write_text('synthetic contents')
+
+    sampled(basetemp, make)
+    monitor.check(force=True)  # the sample that found nothing: no refusal, nothing counted; then it is made
+    assert monitor.peak['files'] == 0 and basetemp not in monitor.seen and basetemp.is_dir()
+
+    def remove():
+        (basetemp / 'working-file').unlink()
+        basetemp.rmdir()
+
+    sampled(basetemp, remove)
+    monitor.check(force=True)  # the sample that measured it; then it is removed
+    assert monitor.peak['files'] == 1 and basetemp in monitor.seen and not basetemp.exists()
+    with pytest.raises(scratch.Refused, match=r'cannot measure working files at .*child-tmp: FileNotFoundError'):
+        monitor.check(force=True)  # it was there and is gone: a refusal, as before
+
+
+def test_a_deferred_basetemp_never_made_ends_with_nothing_and_no_refusal(tmp_path):
+    automatic = tmp_path / 'automatic'
+    automatic.mkdir()
+    monitor = scratch.Monitor(automatic, deferred=[tmp_path / 'never-made'])
+    monitor.check(final=True)
+    assert monitor.peak['files'] == 0
+
+
+def test_every_other_root_and_every_other_error_stays_strict(tmp_path):
+    present = tmp_path / 'present'
+    present.mkdir()
+    with pytest.raises(scratch.Refused, match='FileNotFoundError'):
+        scratch.Monitor(tmp_path / 'absent-primary').check(force=True)  # before any sample: the primary refuses
+    with pytest.raises(scratch.Refused, match='FileNotFoundError'):
+        scratch.Monitor(present, extra=[tmp_path / 'absent-extra']).check(force=True)  # an extra is not deferred
+    with pytest.raises(scratch.Refused, match='FileNotFoundError'):
+        scratch.usage(tmp_path / 'absent')  # a one-shot measure has no 'not yet'
+    closed = tmp_path / 'closed'
+    closed.mkdir(mode=0o000)
+    try:
+        with pytest.raises(scratch.Refused, match='PermissionError'):
+            scratch.Monitor(present, deferred=[closed]).check(force=True)  # deferred, but not ENOENT
+    finally:
+        closed.chmod(0o700)
+
+
+def test_the_observer_process_reads_a_deferred_basetemp_made_late_and_one_never_made(tmp_path):
+    """The real observer subprocess, ended by its stdin's end, which is its final measure: an event, never a time."""
+    automatic, late, never = tmp_path / 'automatic', tmp_path / 'late', tmp_path / 'never'
+    automatic.mkdir()
+    observer = scratch.PlainMonitor(automatic, [], [late, never])
+    late.mkdir()
+    (late / 'working-file').write_text('synthetic contents')
+    report = observer.finish()
+    assert report['refusal'] is None and report['peak']['files'] == 1
+    assert observer.process.poll() == 0
+
+
+def test_the_observer_process_keeps_an_absent_ordinary_root_a_refusal(tmp_path):
+    automatic = tmp_path / 'automatic'
+    automatic.mkdir()
+    observer = scratch.PlainMonitor(automatic, [tmp_path / 'absent-extra'])
+    report = observer.finish()
+    assert 'FileNotFoundError' in report['refusal']
+
+
 def test_plain_observer_finishes_without_leaving_a_process(tmp_path):
     observer = scratch.PlainMonitor(tmp_path)
     report = observer.finish()
