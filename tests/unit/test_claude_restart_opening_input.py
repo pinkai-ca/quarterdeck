@@ -311,6 +311,18 @@ def mutate(rows, fault):
         request['tail'] = ['0' * 64]
     elif fault == 'request-early':
         request['timestamp'] = forms.stamp(8.5)
+    elif fault == 'attachment-version':
+        attachments[0]['version'] = '2.1.351'
+    elif fault == 'tail-unknown-after-opening':
+        request['tail'].append('6' * 64)
+    elif fault == 'tail-prior-after-opening':
+        request['tail'] = ['1' * 64, '0' * 64, '2' * 64]
+    elif fault == 'second-user-blob':
+        rows.insert(line + 1, dict(type='api-request-blob', sessionId=forms.SESSION, hash='7' * 64,
+                                   message={'role': 'user', 'content': []}))
+        request['tail'].insert(2, '7' * 64)
+    elif fault == 'blob-text-extra-key':
+        rows[line]['message']['content'][0]['cache_control'] = {'type': 'ephemeral'}
     else:
         raise AssertionError(fault)
     return rows
@@ -320,7 +332,8 @@ FAULTS = ('mixed-event', 'event-extra-field', 'event-snapshot', 'event-foreign',
           'unknown-attachment', 'attachment-order', 'attachment-parent', 'attachment-flow', 'context-session',
           'row-between', 'answer-between', 'root-meta', 'root-sidechain', 'root-version', 'root-before-launch',
           'other-text', 'blob-other-input', 'blob-tool-result', 'blob-missing-opening', 'request-version',
-          'request-source', 'request-untailed', 'request-early')
+          'request-source', 'request-untailed', 'request-early', 'attachment-version', 'tail-unknown-after-opening',
+          'tail-prior-after-opening', 'second-user-blob', 'blob-text-extra-key')
 
 
 @pytest.mark.parametrize('fault', FAULTS)
@@ -345,7 +358,8 @@ def test_a_second_root_carrying_the_opening_holds(tmp_path):
     assert_held(tmp_path, prefix() + [again] + opening_rows(), verdict='opening not unique')
 
 
-@pytest.mark.parametrize('before', ['person', 'other-queue', 'enqueue-alone', 'answer', 'remote-input'])
+@pytest.mark.parametrize('before', ['person', 'other-queue', 'enqueue-alone', 'answer', 'remote-input',
+                                    'dequeue-first', 'enqueue-twice', 'list-form-root'])
 def test_activity_since_the_launch_before_the_opening_holds(tmp_path, before):
     launched(tmp_path)
     extra = {
@@ -355,6 +369,11 @@ def test_activity_since_the_launch_before_the_opening_holds(tmp_path, before):
         'answer': [forms.row('assistant', 8.5, forms.NEW, message=dict(role='assistant', content=[]))],
         'remote-input': [forms.flow('data-flow-records', records=[dict(
             tool_name='RemoteControlInput', event_id='event_00000000-0000-4000-8000-000000000062')])],
+        'dequeue-first': [forms.queue('dequeue', 8.4), forms.queue('enqueue', 8.5, content=OPENING)],
+        'enqueue-twice': [forms.queue('enqueue', 8.4, content=OPENING), forms.queue('enqueue', 8.5, content=OPENING),
+                          forms.queue('dequeue', 8.6)],
+        'list-form-root': [forms.row('user', 8.5, forms.NEW, uuid='opening-list', parentUuid=None, promptId='listed',
+                                     message=dict(role='user', content=[{'type': 'text', 'text': OPENING}]))],
     }[before]
     read = reading(tmp_path, prefix() + extra + opening_rows())
     assert read.verdict[0] != 'bound' and read.state.pending_tools is None
@@ -385,3 +404,53 @@ def test_the_proof_is_read_fresh_at_each_reading(tmp_path):
     path = forms.record_path(tmp_path)
     assert claude.restart_opening_verdict(path)[0] != 'bound'
     assert claude.inputs(path).skip_counts[UNKNOWN] == 1 and claude.state(path).pending_tools is None
+
+
+def test_a_list_form_root_carrying_the_opening_makes_it_not_unique(tmp_path):
+    launched(tmp_path)
+    listed = forms.row('user', 9.5, forms.NEW, uuid='opening-list', parentUuid=None, promptId='listed',
+                       message=dict(role='user', content=[{'type': 'text', 'text': OPENING}]))
+    rows = prefix() + opening_rows() + [listed]
+    assert reading(tmp_path, rows).verdict == ('opening not unique', None)
+
+
+@pytest.mark.parametrize('stale', ['root', 'queue'])
+def test_a_stale_time_after_an_input_of_this_launch_cannot_move_the_cut_past_it(tmp_path, stale):
+    launched(tmp_path)
+    person = forms.typed(8.5, 'person-prompt', 'A person typed this.')
+    late = (forms.typed(7.9, 'stale-prompt', 'An old prompt placed later.') if stale == 'root'
+            else forms.queue('enqueue', 7.9, content='an old queued line'))
+    read = reading(tmp_path, prefix() + [person, late] + opening_rows())
+    assert read.verdict == ('activity out of order at the launch', None)
+    assert read.state.pending_tools is None
+
+
+def write_lines(tmp_path, rows, raw_at):
+    """The record with one unreadable physical line before row RAW_AT."""
+    path = forms.record_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(entry) for entry in rows]
+    lines.insert(raw_at, '{"type": "attachment", "unfinished')
+    path.write_text(''.join(line + '\n' for line in lines))
+    return path
+
+
+@pytest.mark.parametrize('where', ['before-root', 'after-root', 'after-event', 'before-request'])
+def test_no_unread_line_bridges_the_proof(tmp_path, where):
+    launched(tmp_path)
+    rows = prefix() + opening_rows()
+    line = event_line(rows)
+    root = next(index for index, entry in enumerate(rows) if entry.get('uuid') == 'opening-root')
+    raw_at = {'before-root': root, 'after-root': root + 1, 'after-event': line, 'before-request': len(rows) - 1}[where]
+    path = write_lines(tmp_path, rows, raw_at)
+    verdict, bound = claude.restart_opening_verdict(path)
+    assert verdict != 'bound' and bound is None
+    assert claude.state(path).pending_tools is None
+    assert claude.inputs(path).skipped, 'held'
+
+
+def test_the_tail_may_carry_earlier_history_before_the_opening_and_its_own_context_after(tmp_path):
+    launched(tmp_path)
+    rows = prefix() + opening_rows()
+    rows[-1]['tail'] = ['8' * 64, '0' * 64, '1' * 64, '2' * 64]
+    assert_bound(tmp_path, rows)

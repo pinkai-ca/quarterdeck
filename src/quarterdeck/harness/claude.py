@@ -516,76 +516,79 @@ class _RemoteTypedInput:
         return all(digest in hashes for digest in self.blobs)
 
 
-def restart_opening(record: Path, binding=UNBOUND) -> tuple[str, datetime] | None:
+def restart_opening(record: Path, binding=UNBOUND) -> tuple[str, datetime, datetime] | None:
     """The ship's own opening of this record's current launch, where that launch is a restart of this same record:
-    (the opening's text, the launch's start). It is the launch's last argument in qd's trusted launch evidence, read
-    through the record's own joined launches, written as the adapter writes it (ClaudeHarness.launch): '--resume', this
-    record's session, then the opening. None for anything else: a fresh launch, no opening, another layout, a version
-    whose remote input is not measured, a launch that cannot be joined to this record, or one with no earlier launch of
-    this record before it."""
+    (the opening's text, the launch's start, the start of the launch joined before it). It is the launch's last
+    argument in qd's trusted launch evidence, read through the record's own joined launches, written as the adapter
+    writes it (ClaudeHarness.launch): '--resume', this record's session, then the opening. None for anything else: a
+    fresh launch, no opening, another layout, a launch on any version but 2.1.331 itself (whatever a binding admits
+    elsewhere), a launch that cannot be joined to this record, or one with no earlier launch of this record before
+    it."""
     scope = (claude_watch.joined_launches(record, binding, 'remote-wake') if binding.key
              else claude_watch.joined_launches(record))
     if scope is None:
         return None
     launch, history = scope
     argv = launch.get('argv')
-    if (len(history) < 2 or binding.measured('remote-wake', launch.get('version')) != LINKED_VERSION
+    if (len(history) < 2 or launch.get('version') != LINKED_VERSION
             or launch.get('resume') != record.stem or not isinstance(argv, list) or len(argv) < 4
             or argv[-3:-1] != ['--resume', record.stem] or not isinstance(argv[-1], str) or not argv[-1].strip()
             or not all(isinstance(item, str) for item in argv)):
         return None
-    return argv[-1], history[-1][0]
+    return argv[-1], history[-1][0], history[-2][0]
 
 
 class _RestartOpeningInput:
-    """The record's half of a restart opening's own Remote Control input (2.1.331's measured remote input forms), read
-    in the cached walk from the record alone; restart_opening_verdict adds the launch's half at every reading.
+    """The record's half of a restart opening's own Remote Control input, on 2.1.331 itself (each row's own literal
+    version, whatever a binding admits elsewhere), read in the cached walk from the record alone;
+    restart_opening_verdict adds the launch's half at every reading.
 
-    It records each CANDIDATE: a user root of this session on a version whose remote input is measured, with text,
-    a native id and no meta, summary or agent mark, whatever its origin or prompt source (a root the full typed join
-    binds is bound by it as before; this reads a shorter chain as well); then between that root and the
-    event only attachments of the measured remote-input kinds (_REMOTE_INPUT_ATTACHMENTS), each at most once, in their
-    measured order, each parented to the row before it (the first to the root), on the measured version, dataFlowOn,
-    a native id, no earlier than its parent, the session context naming this session; then the event row exactly
-    (_RemoteTypedInput.event: one item {tool_name: 'RemoteControlInput', event_id}); then its positive continuation,
-    the request write right after it as the typed join measures it (blobs, then this session's main-thread request
-    naming them), whose user blobs hold the root's text and nothing else: one text item, equal to it. Anything else
-    ends the candidate, and the event stays as the walk leaves it: an enqueue after the event, a mixed or second
-    event, any other row, a new turn, EOF or a broken request.
+    It records each CANDIDATE: a user root of this session on 2.1.331, with text (prompt_text, list form included), a
+    native id and no meta, summary or agent mark, whatever its origin or prompt source (a root the full typed join
+    binds is bound by it as before; this reads a shorter chain as well); then between that root and the event only
+    attachments of the measured remote-input kinds (_REMOTE_INPUT_ATTACHMENTS), each at most once, in their measured
+    order, each parented to the row before it (the first to the root), on 2.1.331, dataFlowOn, a native id, no
+    earlier than its parent, the session context naming this session; then the event row exactly (one item
+    {tool_name: 'RemoteControlInput', event_id}); then its positive continuation, the request write right after it:
+    well-formed blobs of this session, exactly one of them a user blob holding the root's text as one text item and
+    nothing else, then this session's main-thread request on 2.1.331, no earlier than the last attachment, whose tail
+    names every blob in order and after that user blob names only this write's own other blobs. Every row from the
+    root to the request is physically next to the one before it: a malformed, unread or skipped line between them, or
+    an unfinished row, ends the candidate. Anything else ends it too, and the event stays as the walk leaves it: an
+    enqueue after the event, a mixed or second event, any other row, a new turn, EOF or a broken request.
 
-    It also records the ACTIVITY the launch's half reads around a candidate: every root, answer, queue row and Remote
-    Control input row, by line and time (an input row by the time of the last dated row before it)."""
+    It also records the ACTIVITY the launch's half reads around a candidate, by line: every root (by its prompt_text),
+    answer, queue row, Remote Control input row and physical gap, each with its own time where it has one and else the
+    time of the last dated row before it."""
 
     def __init__(self, session, binding=UNBOUND):
         self.session, self.binding = session, binding
-        self.phase, self.candidates, self.activity, self.last_at = 'idle', [], [], None
+        self.phase, self.candidates, self.activity, self.last_at, self.last_line = 'idle', [], [], None, 0
         self._reset()
 
     def _reset(self):
-        self.root, self.chain, self.kinds, self.at, self.blobs, self.blob_texts, self.event_line = (
-            None, [], -1, None, {}, [], None)
-        self.foreign = False  # a user blob that is not one text item
+        self.root, self.chain, self.kinds, self.at, self.blobs, self.event_line = None, [], -1, None, {}, None
+        self.user_blob, self.foreign = None, False
 
     @property
     def pending(self):
         return self.phase == 'continuation'
 
-    def _measured(self, row):
-        return self.binding.measured('remote-wake', row.get('version')) == LINKED_VERSION
-
     def _root(self, row, at):
         message = row.get('message')
-        return (row.get('type') == 'user' and linked_root(row, self.session) and self._measured(row)
+        text = prompt_text(row, self.binding)
+        return (row.get('type') == 'user' and linked_root(row, self.session) and row.get('version') == LINKED_VERSION
                 and at is not None and native_task_id(row.get('uuid'))
                 and not row.keys() & {'isMeta', 'isCompactSummary', 'agentId'}
                 and isinstance(message, dict) and message.get('role') == 'user'
                 and isinstance(message.get('content'), str) and bool(message['content'].strip())
-                and prompt_text(row, self.binding) == message['content'])
+                and text == message['content'])
 
     def _attachment(self, row, at):
         detail = row.get('attachment')
         if not (row.get('type') == 'attachment' and linked_root(row, self.session) and 'agentId' not in row
-                and self._measured(row) and row.get('dataFlowOn') is True and row.get('parentUuid') == self.chain[-1]
+                and row.get('version') == LINKED_VERSION and row.get('dataFlowOn') is True
+                and row.get('parentUuid') == self.chain[-1]
                 and native_task_id(row.get('uuid')) and row['uuid'] not in self.chain
                 and at is not None and at >= self.at and isinstance(detail, dict)
                 and detail.get('type') in _REMOTE_INPUT_ATTACHMENTS):
@@ -596,26 +599,68 @@ class _RestartOpeningInput:
         self.kinds = index
         return True
 
+    def _blob(self, row):
+        if not _RemoteTypedInput.blob(self, row):
+            return False
+        message = row['message']
+        if message['role'] == 'user':
+            items = message['content']
+            if (self.user_blob is not None or len(items) != 1 or not isinstance(items[0], dict)
+                    or items[0].keys() != {'type', 'text'} or items[0]['type'] != 'text'
+                    or items[0]['text'] != self.root[2]):
+                self.foreign = True
+            self.user_blob = row['hash']
+        self.blobs[row['hash']] = None
+        return True
+
+    def _request(self, row, at):
+        if (at is None or at < self.at or self.foreign or self.user_blob is None
+                or not main_thread_request(row, self.session, (LINKED_VERSION,))):
+            return False
+        tail = row['tail']
+        hashes = iter(tail)
+        if not all(digest in hashes for digest in self.blobs):
+            return False
+        after = tail[tail.index(self.user_blob) + 1:]
+        own = set(self.blobs) - {self.user_blob}
+        return len(set(after)) == len(after) and set(after) <= own
+
+    def note_gap(self, line):
+        """A physical line no reader took (unreadable, malformed or unfinished): no proof spans it."""
+        self.activity.append((line, self.last_at, 'gap', None))
+        if self.phase != 'idle':
+            self.phase = 'idle'
+            self._reset()
+
     def _note(self, line, row, at):
         kind = row.get('type')
+        moment = at if at is not None else self.last_at
         if kind == 'data-flow-records' and _carries_remote_input(row):
-            self.activity.append((line, self.last_at, 'remote-input', None))
-        elif kind == 'user' and prompt_text(row, self.binding) is not None:
-            content = (row.get('message') or {}).get('content')
-            self.activity.append((line, at, 'root', content if isinstance(content, str) else None))
+            self.activity.append((line, moment, 'remote-input', None))
+        elif kind == 'user' and (text := prompt_text(row, self.binding)) is not None:
+            self.activity.append((line, moment, 'root', text, at is not None))
         elif kind == 'assistant' and not row.get('isSidechain'):
-            self.activity.append((line, at, 'answer', None))
+            self.activity.append((line, moment, 'answer', None, at is not None))
         elif kind == 'queue-operation':
             shape = ('plain' if row.keys() == QUEUE_KEYS else 'content' if row.keys() == QUEUE_KEYS | {'content'}
                      else 'other')
-            self.activity.append((line, at, 'queue', (row.get('operation'), shape, row.get('content'),
-                                                      row.get('sessionId') == self.session)))
+            self.activity.append((line, moment, 'queue', (row.get('operation'), shape, row.get('content'),
+                                                          row.get('sessionId') == self.session), at is not None))
         if at is not None:
             self.last_at = at
 
     def take(self, line, row, at):
-        """One complete row in record order. It never changes the walk: a candidate's event is read as before, until
-        restart_opening_verdict proves it."""
+        """One complete row in record order, by its physical line. It never changes the walk: a candidate's event is
+        read as before, until restart_opening_verdict proves it."""
+        if line != self.last_line + 1:
+            self.note_gap(self.last_line + 1)
+        self.last_line = line
+        try:
+            self._take(line, row, at)
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):
+            self.note_gap(line)  # a row this reading could not take bridges nothing
+
+    def _take(self, line, row, at):
         self._note(line, row, at)
         if self.phase == 'chain':
             if self._attachment(row, at):
@@ -628,27 +673,23 @@ class _RestartOpeningInput:
             self.phase = 'idle'
             self._reset()
         elif self.phase == 'continuation':
-            if _RemoteTypedInput.blob(self, row):
-                self.blobs[row['hash']] = None
-                if row['message']['role'] == 'user':
-                    for item in row['message']['content']:
-                        if (isinstance(item, dict) and item.keys() == {'type', 'text'} and item['type'] == 'text'
-                                and isinstance(item['text'], str)):
-                            self.blob_texts.append(item['text'])
-                        else:
-                            self.foreign = True
+            if self._blob(row):
                 return None
             root_line, root_at, text = self.root
-            if _RemoteTypedInput.request(self, row, at) and not self.foreign and self.blob_texts == [text]:
+            if self._request(row, at):
                 self.candidates.append(dict(root_line=root_line, root_at=root_at, text=text,
-                                            event_line=self.event_line))
+                                            event_line=self.event_line, request_line=line))
             self.phase = 'idle'
             self._reset()
         if self.phase == 'idle' and self._root(row, at):
             self._reset()
             self.phase, self.root = 'chain', (line, at, row['message']['content'])
             self.chain, self.at = [row['uuid']], at
-        return None
+
+
+def _activity(entry):
+    """(line, time, kind, detail, dated) of one recorded activity; a Remote Control input or a gap is never dated."""
+    return entry if len(entry) == 5 else (*entry, False)
 
 
 def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[str, int | None]:
@@ -656,11 +697,14 @@ def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[
     event's line) only where the record's one candidate (_RestartOpeningInput) is this launch's proved opening, else
     (a fixed reason, None). FOUND is the record's input walk, read here when not given.
 
-    Proved: the launch is a restart of this record with a trusted opening (restart_opening); exactly one candidate
-    root, and exactly one root since the launch, carries it, no earlier than the launch; since the launch nothing
-    comes before that root but the opening's own passage through the queue (its enqueue of this session whose content
-    equals it, then one plain dequeue of this session), and no root, answer, queue row or Remote Control input comes
-    between it and its event; and that event is the first Remote Control input since the launch."""
+    The launch's place in the record is after the last activity dated by its own row before the launch. Nothing
+    physically before that place may be dated at or after the launch, by its own time or, undated, by the last dated
+    row before it; and from the previous launch's place through the request, every activity dated by its own row is
+    in time order: a row with a stale time cannot carry an input of this launch behind it. Since that place: no gap;
+    exactly one candidate root, and exactly one root (by its prompt text, list form included), carries the launch's
+    opening, no earlier than the launch; nothing comes before that root but the opening's own passage through the queue
+    (its one enqueue of this session whose content equals it, then one plain dequeue of this session, in that order);
+    nothing comes between it and its event; and that event is the first Remote Control input since the launch."""
     if found is None:
         found = _recorded_inputs(record, claude_record.parse(record), binding)
     candidates, activity = found.opening
@@ -669,20 +713,28 @@ def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[
     opening = restart_opening(record, binding)
     if opening is None:
         return 'no restart opening', None
-    text, start = opening
+    text, start, previous = opening
     matching = [item for item in candidates if item['text'] == text and item['root_at'] >= start]
     if len(matching) != 1:
         return 'opening not unique' if matching else 'no candidate for the opening', None
     candidate = matching[0]
-    # The launch's boundary in the record: after the last dated activity before the launch. A Remote Control input row
-    # is undated and never sets it: one after that boundary counts as since the launch, whichever launch wrote it.
-    cut = max((line for line, at, kind, _ in activity if kind != 'remote-input' and at is not None and at < start),
-              default=0)
-    since = [entry for entry in activity if entry[0] > cut]
-    if sum(1 for _, _, kind, content in since if kind == 'root' and content == text) != 1:
+    entries = [_activity(entry) for entry in activity]
+    cut = max((line for line, at, _, _, dated in entries if dated and at < start), default=0)
+    if any(line <= cut and at is not None and at >= start for line, at, _, _, _ in entries):
+        return 'activity out of order at the launch', None
+    # From the previous launch's place through the request, every activity dated by its own row is in time order:
+    # a later row with a stale time would otherwise carry an undated input of this launch behind the cut.
+    low = max((line for line, at, _, _, dated in entries if dated and at < previous), default=0)
+    times = [at for line, at, _, _, dated in entries if dated and low < line <= candidate['request_line']]
+    if any(later < earlier for earlier, later in zip(times, times[1:])):
+        return 'activity out of order at the launch', None
+    since = [entry for entry in entries if entry[0] > cut]
+    if any(kind == 'gap' and line <= candidate['request_line'] for line, _, kind, _, _ in since):
+        return 'unread row since the launch', None
+    if sum(1 for _, _, kind, content, _ in since if kind == 'root' and content == text) != 1:
         return 'opening not unique', None
     queued = None
-    for line, _, kind, detail in since:
+    for line, _, kind, detail, _ in since:
         if line >= candidate['root_line']:
             break
         if kind == 'queue' and queued is None and detail == ('enqueue', 'content', text, True):
@@ -694,10 +746,10 @@ def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[
     if queued == 'enqueued':
         return 'activity before the opening', None
     later = [entry for entry in since if entry[0] > candidate['root_line']]
-    first_input = next((line for line, _, kind, _ in later if kind == 'remote-input'), None)
+    first_input = next((line for line, _, kind, _, _ in later if kind == 'remote-input'), None)
     if first_input != candidate['event_line']:
         return 'not the first remote input', None
-    if any(line < candidate['event_line'] for line, _, _, _ in later):
+    if any(line < candidate['event_line'] for line, _, _, _, _ in later):
         return 'activity before the event', None
     return 'bound', candidate['event_line']
 
