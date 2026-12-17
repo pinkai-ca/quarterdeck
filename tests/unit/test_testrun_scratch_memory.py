@@ -226,6 +226,111 @@ def test_plain_temp_is_project_owned_and_reused_by_direct_workers(project, monke
     assert scratch.plain(project.project) == folder
 
 
+def drive(monkeypatch, *memory):
+    """filesystem() names the folders of `memory`, and what is under them, as memory, and every other as a drive."""
+    def reading(fd):
+        where = Path(os.readlink(f'/proc/self/fd/{fd}'))
+        return 'tmpfs' if any(where == folder or folder in where.parents for folder in memory) else None
+    monkeypatch.setattr(scratch, 'filesystem', reading)
+
+
+@pytest.fixture
+def bases(tmp_path, monkeypatch):
+    """A checkout with a TMPDIR inside it, a memory base and two drive bases, all synthetic and under tmp_path."""
+    root = Path(os.path.realpath(tmp_path))
+    folders = SimpleNamespace(checkout=root / 'checkout', memory=root / 'memory', first=root / 'first',
+                              second=root / 'second')
+    for folder in vars(folders).values():
+        folder.mkdir(mode=0o700)
+    folders.inside = folders.checkout / 'tmp'
+    folders.inside.mkdir(mode=0o700)
+    folders.project = folders.checkout  # a checkout of its own: the git project is the checkout itself
+    drive(monkeypatch, folders.memory)
+    monkeypatch.setenv('TMPDIR', str(folders.inside))
+    monkeypatch.setattr(scratch, 'DISK_BASES', (folders.memory, folders.first, folders.second))
+    return folders
+
+
+def test_plain_disk_passes_over_a_base_inside_the_checkout_and_one_in_memory(bases):
+    folder, fd = scratch.plain_disk(bases.project, (bases.checkout, bases.project))
+    os.close(fd)
+    assert folder == bases.first / scratch.project_name(bases.project) / 't' and folder.is_dir()
+    assert not list(bases.inside.iterdir()) and not list(bases.memory.iterdir())  # nothing made there
+    assert os.lstat(folder).st_mode & 0o777 == os.lstat(folder.parent).st_mode & 0o777 == 0o700
+
+
+def test_plain_disk_passes_over_a_root_that_is_not_its_own(bases):
+    squatted = bases.first / scratch.project_name(bases.project)
+    squatted.mkdir(mode=0o700)
+    squatted.chmod(0o777)  # writable by others: never ours to use
+    folder, fd = scratch.plain_disk(bases.project, (bases.checkout,))
+    os.close(fd)
+    assert folder == bases.second / scratch.project_name(bases.project) / 't'
+    assert not list(squatted.iterdir())
+
+
+def test_plain_disk_refuses_naming_each_base_and_makes_nothing_in_the_checkout(bases, monkeypatch):
+    monkeypatch.setattr(scratch, 'DISK_BASES', (bases.memory, bases.checkout / 'absent'))
+    with pytest.raises(Refused) as refused:
+        scratch.plain_disk(bases.project, (bases.checkout,))
+    text = str(refused.value)
+    assert f'{bases.inside}: inside the checkout' in text and f'{bases.memory}: in memory' in text
+    assert f'{bases.checkout / "absent"}: inside the checkout' in text
+    assert f'set TMPDIR to a writable folder on a drive outside {bases.checkout}' in text
+    assert not list(bases.inside.iterdir()) and sorted(p.name for p in bases.checkout.iterdir()) == ['tmp']
+
+
+def test_plain_disk_refuses_a_drive_base_it_cannot_write(bases, monkeypatch):
+    monkeypatch.delenv('TMPDIR')
+    monkeypatch.setattr(scratch, 'DISK_BASES', (bases.first,))
+    bases.first.chmod(0o500)
+    try:
+        with pytest.raises(Refused, match=f'{bases.first}: not writable'):
+            scratch.plain_disk(bases.project, (bases.checkout,))
+    finally:
+        bases.first.chmod(0o700)
+    assert not list(bases.first.iterdir())
+
+
+def test_a_worker_reopens_the_controllers_folder_and_never_makes_one(bases):
+    folder, fd = scratch.plain_disk(bases.project, (bases.checkout,))
+    os.close(fd)
+    assert scratch.plain_given(bases.project, folder, (bases.checkout,)) == folder
+    absent = bases.second / scratch.project_name(bases.project) / 't'
+    with pytest.raises(FileNotFoundError):
+        scratch.plain_given(bases.project, absent, (bases.checkout,))
+    assert not absent.parent.exists()
+
+
+def test_a_worker_refuses_a_folder_inside_the_checkout_or_of_another_project(bases):
+    inside = bases.inside / scratch.project_name(bases.project) / 't'
+    with pytest.raises(Refused, match='inside the checkout'):
+        scratch.plain_given(bases.project, inside, (bases.checkout,))
+    with pytest.raises(Refused, match="not this project's plain pytest folder"):
+        scratch.plain_given(bases.project, bases.first / 'qd-0-other' / 't', (bases.checkout,))
+    with pytest.raises(Refused, match="not this project's plain pytest folder"):
+        scratch.plain_given(bases.project, bases.project / '.testruns' / 't', (bases.checkout,))
+
+
+def test_a_worker_reopens_a_memory_folder_as_memory(bases):
+    where, fd = scratch.memory_root(bases.project, bases.memory)
+    try:
+        os.close(scratch.open_child(fd, 't', where / 't', create=True, device=os.fstat(fd).st_dev))
+    finally:
+        os.close(fd)
+    assert scratch.plain_given(bases.project, where / 't', (bases.checkout,)) == where / 't'
+
+
+def test_the_controller_hands_its_folder_to_each_worker():
+    import tests.conftest as conftest
+    node = SimpleNamespace(config=SimpleNamespace(_qd_scratch_path=Path('/synthetic/qd-0-x/t')), workerinput={})
+    conftest.pytest_configure_node(node)
+    assert node.workerinput == {conftest.PLAIN_TEMP_INPUT: '/synthetic/qd-0-x/t'}
+    tool = SimpleNamespace(config=SimpleNamespace(), workerinput={})  # a tool run gives its workers none
+    conftest.pytest_configure_node(tool)
+    assert tool.workerinput == {}
+
+
 def test_explicit_basetemp_outside_automatic_tmpdir_is_included(tmp_path):
     automatic, explicit = tmp_path / 'automatic', tmp_path / 'explicit'
     automatic.mkdir()
@@ -264,7 +369,7 @@ def test_recovery_retires_records_after_reboot_removes_memory_scratch(project, m
 PLAIN_EXAMPLE = """import os
 from pathlib import Path
 
-from tests.conftest import socket_project
+from tests.conftest import ROOT, socket_project
 from tests.testrunner import layout, scratch
 
 
@@ -276,7 +381,11 @@ def test_ordinary_temp(tmp_path):
     if os.environ['EXPECT_STORAGE'] == 'memory':
         assert scratch.in_memory(tmp_path)
     else:
-        assert tmp_path.is_relative_to(socket_project() / layout.ROOT_NAME / layout.PLAIN_TEMP)
+        assert not scratch.in_memory(tmp_path)
+        fallback = next(parent for parent in tmp_path.parents if parent.name == layout.PLAIN_TEMP)
+        assert fallback.parent.name == scratch.project_name(socket_project())
+        assert fallback.parent.parent in (Path(os.environ['EXPECT_BASE']), *scratch.DISK_BASES)
+        assert not tmp_path.is_relative_to(socket_project()) and not tmp_path.is_relative_to(ROOT)
 """
 
 FORCE_DISK = """import tests.testrunner.scratch as scratch
@@ -300,6 +409,7 @@ def plain_pytest(tmp_path, expect, plugins=()):
     path = [str(root), str(tmp_path), *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))]
     env.update(PYTHONPATH=os.pathsep.join(path), PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
                PYTEST_ADDOPTS='', TMPDIR=str(tmp_path), OPENBLAS_NUM_THREADS='1', EXPECT_STORAGE=expect,
+               EXPECT_BASE=str(tmp_path),
                TMUX_TMPDIR=str(Path(os.environ['TMUX_TMPDIR']).parent))  # the session's container's anchor
     options = [item for plugin in plugins for item in ('-p', plugin)]
     done = subprocess.run([sys.executable, '-m', 'pytest', '-q', *options, '-p', 'tests.conftest',
@@ -315,7 +425,10 @@ def test_plain_pytest_default_tmpdir_and_basetemp_use_owned_memory(tmp_path):
     assert 'working files on disk' not in plain_pytest(tmp_path, 'memory')
 
 
-def test_plain_pytest_falls_back_to_the_project_disk_without_memory(tmp_path):
+def test_plain_pytest_falls_back_to_the_drive_outside_the_checkout_without_memory(tmp_path, monkeypatch):
+    # The modelled drive (TESTRUNS_CI_DISK=1) takes this test's own folder as the first base, so the inner run's
+    # fallback lies in it and goes with it; a real drive base is the same code (test_plain_disk_*).
+    monkeypatch.setenv(scratch.CI_DISK_ENV, '1')
     output = plain_pytest(tmp_path, 'disk', plugins=('force_disk',))
     assert 'pytest: working files on disk: no writable executable tmpfs/ramfs has 4 GiB free' in output
 

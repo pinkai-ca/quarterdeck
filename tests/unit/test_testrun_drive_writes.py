@@ -2,7 +2,8 @@
 
 A child process writes a known amount through to the real drive with fsync and is waited, as pytest is by the
 runner and its workers are by pytest; the figure writes_since reports holds it. Written on the real drive only: tmpfs
-and ramfs charge no write, so a run whose scratch is in memory writes in the project's disk temp folder instead.
+and ramfs charge no write, so a run whose scratch is in memory writes in a system temporary folder on the drive instead.
+The drive is judged by the real filesystem, never the CI child's modelled one, under which memory reads as a drive.
 """
 import os
 import shutil
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.testrunner import layout, scratch
+from tests.testrunner import scratch
 
 SIZE = 8 << 20  # 8 MiB, a whole number of pages: the kernel charges writes a page at a time
 WRITE = ("import os, sys\n"
@@ -24,20 +25,19 @@ WRITE = ("import os, sys\n"
 
 
 def on_the_drive(tmp_path):
-    """A fresh folder on the real drive: tmp_path when it is one, else under the project's disk temp folder."""
-    from tests.conftest import socket_project
-    candidates = [tmp_path]
-    try:
-        candidates.append(socket_project() / layout.ROOT_NAME / layout.PLAIN_TEMP)
-    except (OSError, subprocess.CalledProcessError):
-        pass
-    for base in candidates:
+    """A fresh folder on the real drive: tmp_path when it is one, else under a system temporary folder that is."""
+    for base in (tmp_path, *scratch.DISK_BASES):
         try:
-            if base.is_dir() and not scratch.in_memory(base):
+            fd = os.open(base, scratch.DIRECTORY)
+            try:
+                memory = scratch.physical_filesystem(fd)
+            finally:
+                os.close(fd)
+            if not memory:
                 return Path(tempfile.mkdtemp(prefix='drive-writes-', dir=base))
         except OSError:
             continue
-    pytest.skip('no folder on the real drive is writable here (a jail shows the project read-only)')
+    pytest.skip('no folder on the real drive is writable here (a jail shows the system folders empty or read-only)')
 
 
 def test_a_waited_childs_writes_to_the_drive_are_in_the_trees_figure_and_its_scope_says_so(tmp_path):

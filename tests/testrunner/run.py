@@ -24,7 +24,7 @@ import sys
 import time
 
 from . import clean, environment, evidence, gitops, jail, owned, procs, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, standing, usersite
-from .layout import RESULTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, Slot, git_environment, identity, remove_empty_run, reserve_run_id, write_json
+from .layout import PLAIN_TEMP, RESULTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, Slot, git_environment, identity, remove_empty_run, reserve_run_id, write_json
 
 GRACE = 15.0
 SETUP_SECONDS = 600.0  # setup's own bound, the slot wait not counted; --timeout bounds pytest alone
@@ -508,7 +508,7 @@ class Runner:
         console = (scratch / 'console.txt').read_text(encoding='utf-8', errors='replace')
         found = evidence.analyse(scratch / 'evidence', pytest_exit)
         if self.ci_layout:
-            layout_problems = ci_layout_problems(found, checkout, self.args.workers)
+            layout_problems = ci_layout_problems(found, checkout, self.args.workers, ci_plain_temp(scratch, checkout))
             result.setdefault('ci_layout', {})['session_verified'] = not layout_problems
             if layout_problems:
                 found.update(complete=False, causes=[*layout_problems, *found['causes']],
@@ -802,7 +802,7 @@ class Runner:
             result['ci_layout'] = {'pytest_cwd': str(checkout), 'testruns_run_present': 'TESTRUNS_RUN' in env,
                                    'registry_present': sessions.RECORD_ENV in env,
                                    'physical_storage': self.storage['kind'],
-                                   'basetemp_override': False, 'expected_tmpdir': str(checkout / '.testruns' / 't'),
+                                   'basetemp_override': False, 'expected_tmpdir': str(ci_plain_temp(scratch, checkout)),
                                    'socket_root': env['TMUX_TMPDIR'], 'disk_only': env.get(storage.CI_DISK_ENV) == '1',
                                    'instrumentation': ['-p qd_testrun_evidence', 'TESTRUN_EVIDENCE', storage.CI_DISK_ENV,
                                                        'TESTRUN_CI_SESSION_CONTEXT']}
@@ -878,8 +878,15 @@ def origin(file: str, venv: Path, user: dict) -> str:
     return 'system'
 
 
-def ci_layout_problems(found: dict, checkout: Path, workers: int) -> list[str]:
-    """CI layout is a measured session property, never an inference from the requested mode."""
+def ci_plain_temp(scratch: Path, checkout: Path) -> Path:
+    """Where the CI child's plain pytest keeps its working files: its drive fallback (the child models no memory)
+    at the first base, the run's own TMPDIR, a sibling of the checkout retired with the run's scratch."""
+    return environment.owned_paths(scratch)['TMPDIR'] / storage.project_name(checkout) / PLAIN_TEMP
+
+
+def ci_layout_problems(found: dict, checkout: Path, workers: int, temp: Path) -> list[str]:
+    """CI layout is a measured session property, never an inference from the requested mode. Every session's
+    temporary folder is the expected one outside the checkout, never inside it."""
     layouts = found.get('session_layouts', [])
     roles = {item['role'] for item in layouts}
     expected = {'main', *(f'gw{number}' for number in range(workers))}
@@ -887,7 +894,10 @@ def ci_layout_problems(found: dict, checkout: Path, workers: int) -> list[str]:
     if not expected.issubset(roles):
         problems.append('CI layout session observations missing')
     for item in layouts:
-        if (item.get('cwd') != str(checkout) or item.get('TMPDIR') != str(checkout / '.testruns' / 't')
+        tmpdir = item.get('TMPDIR')
+        if isinstance(tmpdir, str) and Path(tmpdir).is_absolute() and storage.inside_any(tmpdir, [checkout]):
+            problems.append(f'CI layout session {item["role"]} keeps its temporary folder inside the checkout')
+        if (item.get('cwd') != str(checkout) or tmpdir != str(temp)
                 or item.get('tempdir') != item.get('TMPDIR') or item.get('testruns_run_present') is not False
                 or item.get('disk_only') is not True or item.get('registry_present') is not False
                 or (item['role'] == 'main' and item.get('basetemp') is not None)):

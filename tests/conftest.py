@@ -62,25 +62,27 @@ def socket_parent():
         raise pytest.UsageError(f'cannot verify the project-owned socket anchor for {ROOT}: {error}') from error
 
 
-def plain_temp(*, controller=True):
-    """TMPDIR of plain pytest: owned memory storage, or the verified disk fallback .testruns/t. The controller marks it
-    as the test tool's before any worker starts; a worker only reads the mark."""
+PLAIN_TEMP_INPUT = 'qd_plain_temp'  # the controller's plain folder, handed to each xdist worker in its workerinput
+
+
+def plain_temp(*, given=None):
+    """TMPDIR of plain pytest: owned memory storage, or the drive fallback outside the framework checkout
+    (scratch.plain_disk), never inside it, where a jailed seat is refused. The controller chooses and marks it
+    before any worker starts; each worker is handed the controller's folder (`given`) and only reopens it, so all
+    agree whatever their own TMPDIR says."""
     project = socket_project()
-    memory = scratch.plain(project)
-    if memory is not None:
-        if controller:
-            own_plain_temp(memory, os.open(memory, layout.DIRECTORY))
-        return memory
-    root = layout.Root(project)
-    folder = project / layout.ROOT_NAME / layout.PLAIN_TEMP
+    outside = (ROOT, project)
     try:
-        descriptor = root.child(layout.PLAIN_TEMP)
-        if controller:
-            own_plain_temp(folder, descriptor)
-        else:
-            os.close(descriptor)
-    finally:
-        root.close()
+        if given is not None:
+            return scratch.plain_given(project, given, outside)
+        memory = scratch.plain(project)
+        if memory is not None:
+            own_plain_temp(memory, os.open(memory, layout.DIRECTORY))
+            return memory
+        folder, descriptor = scratch.plain_disk(project, outside)
+    except (layout.Refused, OSError) as error:
+        raise pytest.UsageError(f'pytest working files: {error}') from error
+    own_plain_temp(folder, descriptor)
     return folder
 
 
@@ -121,7 +123,13 @@ def pytest_configure(config):
                                        'synthetic statvfs or alert threshold (fixed_disk_readings stands aside)')
     if os.environ.get('TESTRUNS_RUN'):
         return
-    folder = plain_temp(controller=not hasattr(config, 'workerinput'))
+    workerinput = getattr(config, 'workerinput', None)
+    if workerinput is None:
+        folder = plain_temp()
+    elif workerinput.get(PLAIN_TEMP_INPUT):
+        folder = plain_temp(given=workerinput[PLAIN_TEMP_INPUT])
+    else:
+        raise pytest.UsageError('pytest working files: this xdist worker was handed no folder by its controller')
     os.environ['TMPDIR'] = str(folder)
     config._qd_scratch_path = folder
     extra = [Path(config.option.basetemp).absolute()] if config.option.basetemp else []
@@ -205,6 +213,14 @@ def pytest_report_header(config):
         startup += '; required: set OPENBLAS_NUM_THREADS=1 before starting pytest; setting it now is too late'
     working = f'pytest working files: {getattr(config, "_qd_scratch_path", os.environ.get("TMPDIR"))}'
     return [working, f'test memory limit: RLIMIT_AS soft=hard={config._qd_memory_limit} bytes (children inherit)', startup]
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node):
+    # The controller's own plain folder, chosen and marked before any worker starts (a tool run gives none).
+    folder = getattr(node.config, '_qd_scratch_path', None)
+    if folder is not None:
+        node.workerinput[PLAIN_TEMP_INPUT] = str(folder)
 
 
 @pytest.hookimpl(optionalhook=True)

@@ -23,8 +23,10 @@ def test_actual_checkout_has_its_own_git_common_directory():
     assert git(ROOT, 'rev-parse', '--is-shallow-repository') == 'false'
 
 
-def test_actual_test_temp_is_inside_that_checkout_and_inherits_its_git_context(tmp_path):
-    assert tmp_path.is_relative_to(ROOT / '.testruns/t')
+def test_actual_test_temp_is_the_runs_own_disk_fallback_outside_that_checkout(tmp_path):
+    run_scratch = Path(os.environ['TESTRUN_EVIDENCE']).parent
+    fallback = run_scratch / 'tmp' / scratch.project_name(ROOT) / layout.PLAIN_TEMP
+    assert tmp_path.is_relative_to(fallback) and not tmp_path.resolve().is_relative_to(ROOT)
     fd = os.open(tmp_path, scratch.DIRECTORY)
     try:
         assert scratch.physical_filesystem(fd) in ('tmpfs', 'ramfs')
@@ -33,7 +35,8 @@ def test_actual_test_temp_is_inside_that_checkout_and_inherits_its_git_context(t
         os.close(fd)
     assert scratch.in_memory(tmp_path) is False  # the code under test sees the runner's disk world
     assert Path(os.environ['TMPDIR']) == tmp_path
-    assert Path(git(tmp_path, 'rev-parse', '--show-toplevel')) == ROOT
+    found = subprocess.run(['git', '-C', str(tmp_path), 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
+    assert found.returncode != 0 or Path(found.stdout.strip()) != ROOT
 
 
 def test_actual_ci_environment_and_nested_python_use_the_owned_venv_and_disk_policy(tmp_path):

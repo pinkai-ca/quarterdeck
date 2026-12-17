@@ -554,6 +554,103 @@ def _plain(project):
     return where / 't'
 
 
+DISK_BASES = (Path('/tmp'), Path('/var/tmp'))  # after TMPDIR: where plain pytest's drive fallback may go
+
+
+def disk_bases(environ=None):
+    """Where plain pytest's drive fallback may go, in order: TMPDIR, then the system's temporary folders."""
+    environ = os.environ if environ is None else environ
+    return list(dict.fromkeys(Path(p).absolute() for p in (environ.get('TMPDIR'), *DISK_BASES) if p))
+
+
+def inside_any(path, folders):
+    """The folder of `folders` that `path` is or lies inside, both by real path; None when it lies outside all."""
+    real = Path(os.path.realpath(path))
+    for folder in folders:
+        held = Path(os.path.realpath(folder))
+        if real == held or real.is_relative_to(held):
+            return held
+    return None
+
+
+def disk_root(project, base, *, create=True):
+    """``<base>/<project_name>/t`` on a base that is not memory as filesystem() judges it, so that a drive
+    fallback never takes memory: without the CI flag only a real drive qualifies; with it, the modelled runner has
+    no memory anywhere. Both folders private, this user's and on the base's device, never through a link.
+    Returns the folder and an open descriptor of it."""
+    base = Path(base)
+    if not base.is_absolute() or base.resolve() != base:
+        raise Refused(f'{base}: not an absolute path free of links')
+    fd = os.open(base, DIRECTORY)
+    try:
+        if filesystem(fd):
+            raise Refused(f'{base}: in memory, which the drive fallback never takes')
+        if os.fstatvfs(fd).f_flag & getattr(os, 'ST_NOEXEC', 8):
+            raise Refused(f'{base}: mounted noexec')
+        if create and not os.access(base, os.W_OK | os.X_OK):
+            raise Refused(f'{base}: not writable')
+        name = project_name(project)
+        device = os.fstat(fd).st_dev
+        root = open_child(fd, name, base / name, create=create, device=device)
+    finally:
+        os.close(fd)
+    try:
+        folder = open_child(root, layout.PLAIN_TEMP, base / name / layout.PLAIN_TEMP, create=create, device=device)
+    finally:
+        os.close(root)
+    return base / name / layout.PLAIN_TEMP, folder
+
+
+def plain_disk(project, outside):
+    """Plain pytest's drive fallback: the first base of disk_bases() that lies outside every folder of `outside`
+    (the checkout the code runs from and its git project) and takes a disk_root. Nothing is made at a base inside
+    one of them. Returns the folder and an open descriptor; refuses, naming each base and why, when none takes it."""
+    reasons = []
+    for base in disk_bases():
+        held = inside_any(base, outside)
+        if held is not None:
+            reasons.append(f'{base}: inside the checkout {held}')
+            continue
+        try:
+            folder, fd = disk_root(project, base)
+        except (Refused, OSError) as error:
+            reasons.append(str(error) if str(error).startswith(str(base)) else f'{base}: {error}')
+            continue
+        return folder, fd
+    checkout = Path(os.path.realpath(next(iter(outside))))
+    raise Refused('no folder on the drive outside the checkout takes pytest\'s working files: ' + '; '.join(reasons)
+                  + f'; set TMPDIR to a writable folder on a drive outside {checkout}')
+
+
+def plain_given(project, folder, outside):
+    """The controller's plain folder, as an xdist worker reopens it: the same storage kind, never created, outside
+    the checkout, the project's own root and its `t`."""
+    folder = Path(folder)
+    if (not folder.is_absolute() or folder.name != layout.PLAIN_TEMP
+            or folder.parent.name != project_name(project)):
+        raise Refused(f'{folder}: not this project\'s plain pytest folder')
+    held = inside_any(folder, outside)
+    if held is not None:
+        raise Refused(f'{folder}: inside the checkout {held}')
+    base = folder.parent.parent
+    fd = os.open(base, DIRECTORY)
+    try:
+        memory = bool(filesystem(fd))
+    finally:
+        os.close(fd)
+    if memory:
+        where, root = memory_root(project, base, create=False)
+        try:
+            descriptor = open_child(root, layout.PLAIN_TEMP, where / layout.PLAIN_TEMP, create=False,
+                                    device=os.fstat(root).st_dev)
+        finally:
+            os.close(root)
+    else:
+        _, descriptor = disk_root(project, base, create=False)
+    os.close(descriptor)
+    return folder
+
+
 def in_memory(path):
     path = Path(path).absolute()
     while not path.exists() and path != path.parent:

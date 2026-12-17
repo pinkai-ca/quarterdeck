@@ -14,6 +14,7 @@ import tempfile
 import shutil
 
 import quarterdeck
+from tests.testrunner import scratch as storage
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,10 +28,24 @@ def run_state():
     return scratch, json.loads((scratch / 'state.json').read_text())
 
 
+def live_result():
+    """The run's own result as it stands while pytest runs, in the results folder the tool recorded for this run
+    (the session registry's parent, handed in TESTRUN_CI_SESSION_CONTEXT); results stay on disk, beside no scratch."""
+    registry = Path(json.loads(os.environ['TESTRUN_CI_SESSION_CONTEXT'])['registry'])
+    return json.loads((registry.parent / 'result.json').read_text())
+
+
+def plain_temp():
+    """The child's drive fallback: the run's own tmp, a sibling of the checkout, never inside it."""
+    scratch, _ = run_state()
+    return scratch / 'tmp' / storage.project_name(ROOT) / 't'
+
+
 def test_real_checkout_identity_import_and_complete_history():
     scratch, state = run_state()
-    result = json.loads((scratch.parents[1] / 'results' / state['run'] / 'result.json').read_text())
-    assert ROOT == scratch / 'checkout'
+    result = live_result()
+    assert result['run'] == state['run']
+    assert ROOT == scratch / f"checkout-{state['run']}"
     assert (ROOT / '.git').is_dir() and not (ROOT / '.git').is_symlink()
     assert git(ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip() == str(ROOT / '.git')
     assert not (ROOT / '.git/objects/info/alternates').exists()
@@ -47,24 +62,24 @@ def test_real_checkout_identity_import_and_complete_history():
     assert Path(shutil.which('qd')) == ROOT / '.venv' / 'bin' / 'qd'
 
 
-def test_ordinary_temp_and_nested_git_are_inside_disposable_checkout(tmp_path):
-    expected = ROOT / '.testruns' / 't'
-    assert Path(os.environ['TMPDIR']) == Path(tempfile.gettempdir()) == expected
+def test_ordinary_temp_lies_outside_the_checkout_and_its_git(tmp_path):
+    expected = plain_temp()
+    # The session's TMPDIR is the plain folder (test_live_evidence...); each test's is its own tmp_path inside it.
+    assert Path(os.environ['TMPDIR']) == Path(tempfile.gettempdir()) == tmp_path
     assert tmp_path.resolve().is_relative_to(expected)
+    assert not tmp_path.resolve().is_relative_to(ROOT)
     nested = tmp_path / 'uninitialised-ship'
     nested.mkdir()
-    declaration = nested / 'ship.toml'
-    declaration.write_text('# synthetic declaration\n')
-    assert git(nested, 'rev-parse', '--show-toplevel').stdout.strip() == str(ROOT)
-    assert git(nested, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip() == str(ROOT / '.git')
-    assert git(ROOT, 'check-ignore', '--', str(declaration)).returncode == 0
-    # This is the actual ignored-path behavior CI must exercise, without staging any tracked file.
-    assert git(nested, 'add', '--dry-run', '--', 'ship.toml', check=False).returncode != 0
-    assert not git(ROOT, 'ls-files', '--', str(declaration)).stdout
+    (nested / 'ship.toml').write_text('# synthetic declaration\n')
+    # A folder of a test no longer lies in the checkout's repository, as on the hosted runner's memory layout.
+    found = git(nested, 'rev-parse', '--path-format=absolute', '--git-common-dir', check=False)
+    assert found.returncode != 0 or found.stdout.strip() != str(ROOT / '.git')
+    assert not (ROOT / '.testruns' / 't').exists()  # the old fallback inside the checkout is never made
 
 
-def test_descendants_have_plain_environment_and_owned_workflow_identity():
-    expected = ROOT / '.testruns' / 't'
+def test_descendants_have_plain_environment_and_owned_workflow_identity(tmp_path):
+    expected = tmp_path  # a child inherits its test's own temporary folder, inside the plain folder
+    assert tmp_path.resolve().is_relative_to(plain_temp())
     code = ('import json, os, tempfile; '
             'f = tempfile.TemporaryFile(); '
             'print(json.dumps({"present": "TESTRUNS_RUN" in os.environ, '
@@ -80,13 +95,16 @@ def test_descendants_have_plain_environment_and_owned_workflow_identity():
 
 def test_live_evidence_identifies_focused_mode_and_actual_session_layout():
     scratch, state = run_state()
-    result = json.loads((scratch.parents[1] / 'results' / state['run'] / 'result.json').read_text())
+    result = live_result()
+    assert result['run'] == state['run'] and result['outcome']['status'] == 'running'
     assert result['mode'] == 'ci-layout'
     assert result['ci_full_invocation'] is False
-    assert result['runner']['matches_head'] is True
+    # While pytest runs the result records the runner's command; its file identity (matches_head) is written at
+    # the run's end, where the report shows it.
+    assert '--ci-layout' in result['runner']['argv']
     role = os.environ.get('PYTEST_XDIST_WORKER', 'main')
     events = [json.loads(line) for line in (scratch / 'evidence' / f'{role}.jsonl').read_text().splitlines()]
     layout = next(event['layout'] for event in events if event['kind'] == 'start')
     assert layout['cwd'] == str(ROOT)
-    assert layout['TMPDIR'] == layout['tempdir'] == str(ROOT / '.testruns' / 't')
+    assert layout['TMPDIR'] == layout['tempdir'] == str(plain_temp())
     assert layout['testruns_run_present'] is False

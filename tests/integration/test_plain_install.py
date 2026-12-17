@@ -79,8 +79,8 @@ INSIDE_PREFIX = '.plain-install-inside-'
 
 @contextmanager
 def inside_checkout():
-    """A folder of this test's own under the checkout's ignored .testruns, as plain pytest's .testruns/t
-    lies in CI's checkout; removed on every exit, failure included. A kill that skips the removal leaves
+    """A folder of this test's own under the checkout's ignored .testruns, an ignored folder inside the checkout
+    like the one plain pytest's drive fallback once used; removed on every exit, failure included. A kill that skips the removal leaves
     it ignored, never untracked, and nothing else in the checkout is touched."""
     root = layout.Root(ROOT)  # makes .testruns, private and ignoring itself, where absent; refuses a link
     try:
@@ -100,8 +100,8 @@ def inside_checkout():
 
 @pytest.fixture(params=['run-temporary', 'inside-checkout'])
 def scratch(request, tmp_path):
-    """The run's own temporary folder (outside the checkout under tests/testrun.py, inside it under plain
-    pytest), and a folder inside the checkout in every runner, so both layouts are proven by any run."""
+    """The run's own temporary folder (outside the checkout, under tests/testrun.py and plain pytest alike), and
+    a folder inside the checkout in every runner, so both layouts are proven by any run."""
     if request.param == 'run-temporary':
         yield tmp_path
         return

@@ -13,36 +13,40 @@ from tests.conftest import git
 from tests.integration.testrun_synthetic import (admin_entries, controller_environment, make, needs_ci_memory,
                                                  result, results, scratch, start, tool, wait_for, working_paths)
 
-# What tests/conftest.py does for a plain pytest run, reduced to the synthetic project.
+# What tests/conftest.py does for a plain pytest run on the CI child's modelled drive, reduced to the synthetic
+# project: its drive fallback in the project's own root under TMPDIR (the run's own tmp), outside the checkout.
+# A worker inherits the controller's folder and keeps it.
 CI_CONFTEST = '''
-    import os, pathlib, tempfile
+    import hashlib, os, pathlib, tempfile
     ROOT = pathlib.Path(__file__).resolve().parent.parent
+    NAME = "qd-%d-%s" % (os.getuid(), hashlib.sha256(os.fsencode(str(ROOT))).hexdigest()[:16])
     def pytest_configure(config):
         if os.environ.get("TESTRUNS_RUN"):
             return
-        temp = ROOT / ".testruns" / "t"
-        temp.mkdir(parents=True, exist_ok=True)
+        base = pathlib.Path(os.environ["TMPDIR"])
+        temp = base if (base.name, base.parent.name) == ("t", NAME) else base / NAME / "t"
+        temp.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.environ["TMPDIR"] = str(temp)
         tempfile.tempdir = None
     '''
 
 CI_SESSION = '''
-    import json, os, pathlib, shutil, subprocess, sys, tempfile
+    import hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile
     import pytest
     ROOT = pathlib.Path(__file__).resolve().parent.parent
     def git(folder, *args):
         return subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True)
     @pytest.mark.parametrize("round", range(3))
     def test_ci_layout_seen_from_inside(tmp_path, round):
-        temp = ROOT / ".testruns" / "t"
+        name = "qd-%d-%s" % (os.getuid(), hashlib.sha256(os.fsencode(str(ROOT))).hexdigest()[:16])
+        temp = pathlib.Path(os.environ["TESTRUN_EVIDENCE"]).parent / "tmp" / name / "t"  # the run's own tmp
         assert "TESTRUNS_RUN" not in os.environ
         assert pathlib.Path(os.environ["TMPDIR"]) == pathlib.Path(tempfile.gettempdir()) == temp
-        assert tmp_path.resolve().is_relative_to(temp)
+        assert tmp_path.resolve().is_relative_to(temp) and not tmp_path.resolve().is_relative_to(ROOT)
         nested = tmp_path / "synthetic-uninitialised"
         nested.mkdir()
-        assert git(nested, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip() == str(ROOT / ".git")
-        (nested / "product.txt").write_text("synthetic")
-        assert git(nested, "add", "--", "product.txt").returncode != 0  # ignored inside the disposable checkout
+        found = git(nested, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        assert found.returncode != 0 or found.stdout.strip() != str(ROOT / ".git")  # outside the checkout's repository
         assert git(ROOT, "worktree", "list", "--porcelain").stdout.count("worktree ") == 1
         assert pathlib.Path(sys.prefix) == ROOT / ".venv"
         assert pathlib.Path(shutil.which("python")).parent == ROOT / ".venv" / "bin"
@@ -159,9 +163,9 @@ def test_the_default_run_keeps_its_linked_layout_and_says_it_is_not_ci(tmp_path)
 
 
 def ci_marker(project):
-    """The synthetic test's marker in the independent checkout, whose working files live in memory."""
+    """The synthetic test's marker in the run's own tmp beside the independent checkout, in memory."""
     for folder in working_paths(project):
-        found = next(folder.glob('checkout-*/.testruns/t/started'), None)
+        found = next(folder.glob('tmp/qd-*/t/started'), None)
         if found is not None:
             return found
     return None
@@ -182,7 +186,7 @@ def test_an_abandoned_ci_layout_run_is_held_on_an_untrustworthy_state_and_recove
     process = start('run', '--ci-layout', '--target', str(worktree), '-n', '0', cwd=project,
                     env=controller_environment())
     marker = wait_for(lambda: ci_marker(project))
-    run_dir = marker.parents[3]  # <memory>/runs/<run>/checkout-<run>/.testruns/t/started
+    run_dir = marker.parents[3]  # <memory>/runs/<run>/tmp/qd-<uid>-<digest>/t/started
     run = run_dir.name
     process.kill()  # the runner dies without its ending
     process.wait()

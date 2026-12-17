@@ -71,6 +71,7 @@ env -u TMUX -u TMUX_PANE -u QD_TMUX_SOCKET OPENBLAS_NUM_THREADS=1 TMPDIR=/tmp ti
 ```
 
 - `/tmp` must be in memory: `stat -f -c %T /tmp` prints `tmpfs`. Where `/tmp` is on a drive, name a folder that is in memory, for `TMPDIR` and for `--basetemp`.
+- Without `--basetemp`, pytest keeps its working files in memory where a folder has 4 GiB free, and otherwise on the drive outside the checkout, under the first of `TMPDIR`, `/tmp` and `/var/tmp` that is on a drive. It prints `pytest: working files on disk: <reason>` and names the folder in its header (`pytest working files:`). Where no such folder is writable, it stops before any test runs: set `TMPDIR` to a writable folder on a drive outside the checkout.
 - Give each run a new `--basetemp` folder, and remove that one folder by its exact path when the run has ended.
 - The suite makes private tmux servers of its own and never touches yours. The three `-u` keep a shell that is inside tmux, or inside a ship, from pointing the suite at a live server.
 

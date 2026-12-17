@@ -14,8 +14,9 @@ from tests.conftest import git
 from tests.testrunner import clean, environment, evidence, gitops, owned, report, run as runmod
 from tests.testrunner.layout import RESULTS, RUNS, Refused, Root, identity
 
-CHECKOUT = Path('/owned/synthetic-run/checkout')
-TEMP = str(CHECKOUT / '.testruns' / 't')
+SCRATCH = Path('/owned/synthetic-run')
+CHECKOUT = SCRATCH / 'checkout'
+TEMP = str(runmod.ci_plain_temp(SCRATCH, CHECKOUT))
 
 
 def session(role, **changes):
@@ -27,7 +28,7 @@ def session(role, **changes):
 
 
 def problems(layouts, workers):
-    return runmod.ci_layout_problems({'session_layouts': layouts}, CHECKOUT, workers)
+    return runmod.ci_layout_problems({'session_layouts': layouts}, CHECKOUT, workers, Path(TEMP))
 
 
 # -- the measured session layout --------------------------------------------------------------------------------
@@ -59,6 +60,20 @@ def test_each_departure_from_the_checkout_layout_is_named_for_its_session(role, 
     layouts = [session('main'), session('gw0'), session('gw1')]
     layouts[[item['role'] for item in layouts].index(role)] = session(role, **{field: value})
     assert problems(layouts, 2) == [f'CI layout session {role} differs from the requested checkout/temp/environment']
+
+
+def test_the_expected_temp_is_the_runs_own_tmp_outside_the_checkout():
+    temp = Path(TEMP)
+    assert temp.parent.parent == environment.owned_paths(SCRATCH)['TMPDIR'] == SCRATCH / 'tmp'
+    assert temp.name == 't' and temp.parent.name.startswith(f'qd-{os.getuid()}-')
+    assert not temp.is_relative_to(CHECKOUT)
+
+
+def test_a_session_whose_temp_lies_inside_the_checkout_is_named_for_it():
+    inside = str(CHECKOUT / '.testruns' / 't')
+    assert problems([session('main', TMPDIR=inside, tempdir=inside), session('gw0')], 1) == [
+        'CI layout session main keeps its temporary folder inside the checkout',
+        'CI layout session main differs from the requested checkout/temp/environment']
 
 
 def test_a_forced_basetemp_on_the_controller_is_refused_and_a_workers_derived_one_is_not():
