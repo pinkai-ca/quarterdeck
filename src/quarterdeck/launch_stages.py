@@ -20,9 +20,9 @@ import os
 import stat
 import time
 
-from . import durable, trusted_files
+from . import durable
 
-FILE = trusted_files.LAUNCH_STAGES
+FILE = "launch-stages.json"
 VERSION = 1
 LIMIT = 64 * 1024  # the route file itself
 REACH_SECONDS = 5.0  # how long a launch's pane may take to become its shell or gate, read at REACH_POLL
