@@ -41,7 +41,8 @@ class SourceProof:
             raise ValueError('declare both source checks explicitly')
 
 
-SOURCE_PROOFS = {'grok': SourceProof(signed=False, independent=False)}
+SOURCE_PROOFS = {'grok': SourceProof(signed=False, independent=False),
+                 'antigravity': SourceProof(signed=False, independent=False)}  # the updater's manifest alone
 
 
 def confirmed_recovery(runtime, program, look, identity):
@@ -49,6 +50,9 @@ def confirmed_recovery(runtime, program, look, identity):
     if program == 'grok':
         from . import grok_release
         return grok_release.confirmed_recovery(runtime, look, identity)
+    if program == 'antigravity':
+        from . import antigravity_release
+        return antigravity_release.confirmed_recovery(runtime, look, identity)
     return False
 
 
