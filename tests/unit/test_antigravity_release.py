@@ -2,8 +2,8 @@
 
 Every manifest, archive and copy here is generated. The manifest URL, its three fields, the SHA-512 encoding and
 the archive host and path are Security's reading of 24 November 2026; the archive's single executable at its root is
-the measurement of 17 December 2026, given explicitly where used (no layout ships). Most tests use a generated
-two-file layout."""
+the measurement of 17 December 2026, which ships as the adapter's default and is tested as that default. Most tests
+give a broader generated two-file layout explicitly."""
 
 from contextlib import contextmanager
 from dataclasses import replace
@@ -32,7 +32,8 @@ BASE = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/'
 URL = BASE + '1.5.16-5250855658717184/linux-x64/cli_linux_x64.tar.gz'
 NEXT = BASE + '1.5.17-5250855658717999/linux-x64/cli_linux_x64.tar.gz'
 LAYOUT = release.Layout('bin/agy')
-MEASURED = release.Layout('antigravity', alone=True)  # as measured on 17 December 2026, given explicitly
+MEASURED = release.Layout('antigravity', alone=True)  # as measured on 17 December 2026
+DEFAULT = object()  # the lab builds its adapter without a layout, so the adapter's own default applies
 MEMBERS = [('bin', 'dir', 0o755, b''), ('bin/agy', 'file', 0o755, b'generated program'),
            ('share/note', 'file', 0o644, b'generated note')]
 
@@ -192,9 +193,10 @@ class Lab:
         return True
 
     def adapter(self):
+        given = {} if self.layout is DEFAULT else dict(layout=self.layout)
         return release.Adapter(self.runtime, self.transfer, self.sync, lambda: self.current, self.prove,
                                self.publish, self.receipts.get, self.rollback, self.alarm,
-                               lambda: self.clock, lambda: self.elapsed, layout=self.layout)
+                               lambda: self.clock, lambda: self.elapsed, **given)
 
     def discover(self, at=None):
         return self.adapter().daily(chain.Look(at or self.clock), ROUTE, CODE, 'generated')
@@ -234,13 +236,15 @@ def test_the_source_and_the_layout_are_exactly_the_measured_ones():
     found['sha512'] = ('3dee9f26e298156db673f6ce2a0f5dfed5b30006e04ceb9809c68070e7b717587b33a3da0f8bc2e'
                        'da45af81a50bc8b14c82b28ae5832bcfe3e7fd49397117b31')
     assert release.parse_manifest(json.dumps(found).encode()).version == '1.5.16'
-    assert release.LAYOUT is None and release.Adapter.__dataclass_fields__['layout'].default is None
-    assert release.Layout('antigravity', alone=True)  # the measured layout, its own reviewed change to ship
+    # The adapter's default is exactly the measured layout: the one member at the root, and nothing beside it.
+    assert type(release.LAYOUT) is release.Layout and release.LAYOUT == MEASURED
+    assert (release.LAYOUT.entry, release.LAYOUT.alone) == ('antigravity', True)
+    assert release.Adapter.__dataclass_fields__['layout'].default is release.LAYOUT
     # The measured sizes (1.5.32): the member and the archive fit the bounds.
     assert release.UNPACKED_BYTES >= 355_177_448 and release.discovery.PROGRAM_BYTES >= 126_349_382
 
 
-def test_without_a_reviewed_layout_the_route_holds_before_any_request(lab):
+def test_an_explicit_absent_layout_still_holds_before_any_request(lab):
     lab.layout = None
     with pytest.raises(release.Hold, match='layout not shipped'):
         lab.discover()
@@ -874,27 +878,40 @@ def test_repeated_supersession_is_surfaced_for_the_desk(lab):
 
 # -- the measured layout and headers ---------------------------------------------------------------------------------
 
-def test_the_measured_single_executable_at_the_root_publishes(lab):
-    lab.layout = MEASURED
+@pytest.mark.parametrize('given', ['default', 'explicit'])
+def test_the_measured_single_executable_at_the_root_publishes(lab, given):
+    lab.layout = DEFAULT if given == 'default' else MEASURED
     lab.archive([('antigravity', 'file', 0o755, b'generated program')])
     assert 'published' in lab.daily()
     copy = release.describe(lab.current, lab.programs)
     assert copy.entry == 'antigravity' and lab.current.path == lab.current.bundle / 'antigravity'
     assert sorted(p.name for p in lab.current.bundle.iterdir()) == ['antigravity']
+    assert stat.S_IMODE(os.lstat(lab.current.path).st_mode) == 0o500
 
 
-@pytest.mark.parametrize('members', [
-    [('antigravity', 'file', 0o755, b'generated program'), ('README', 'file', 0o644, b'x')],
-    [('bin', 'dir', 0o755, b''), ('antigravity', 'file', 0o755, b'generated program')],
-    [('bin/antigravity', 'file', 0o755, b'generated program')],
-    [('antigravity', 'file', 0o644, b'generated program')],
-], ids=['another-file', 'a-folder', 'in-a-folder', 'not-executable'])
-def test_anything_beside_or_instead_of_the_measured_layout_holds(lab, members):
-    lab.layout = MEASURED
+ENTRY = 'archive has no executable at its layout entry'
+MORE = 'archive holds more than its layout'
+
+
+@pytest.mark.parametrize('members, reason', [
+    ([('agy', 'file', 0o755, b'generated program')], ENTRY),
+    ([('antigravity', 'file', 0o755, b'generated program'), ('README', 'file', 0o644, b'x')], MORE),
+    ([('antigravity', 'file', 0o755, b'generated program'), ('agy', 'file', 0o755, b'generated program')], MORE),
+    ([('bin', 'dir', 0o755, b''), ('antigravity', 'file', 0o755, b'generated program')], MORE),
+    ([('bin/antigravity', 'file', 0o755, b'generated program')], ENTRY),
+    ([('antigravity', 'file', 0o644, b'generated program')], ENTRY),
+    (MEMBERS, ENTRY),
+], ids=['another-name', 'another-file', 'another-executable', 'a-folder', 'in-a-folder', 'not-executable',
+        'the-broader-generated-layout'])
+@pytest.mark.parametrize('given', ['default', 'explicit'])
+def test_anything_beside_or_instead_of_the_measured_layout_holds(lab, members, reason, given):
+    # No fallback: the default never takes another entry or a broader layout, and nothing is staged or promoted.
+    lab.layout = DEFAULT if given == 'default' else MEASURED
     lab.archive(members)
-    with pytest.raises(release.Hold):
+    with pytest.raises(release.Hold, match=f'^{reason}$'):
         lab.discover()
     assert lab.current == lab.old and lab.staged() == [lab.old.bundle.name]
+    assert lab.adapter().layout == MEASURED
 
 
 def test_the_storage_hosts_measured_headers_are_read_as_data():

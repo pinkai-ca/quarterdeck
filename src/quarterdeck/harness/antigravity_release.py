@@ -1,4 +1,5 @@
-"""Dormant Antigravity release route. No transport, launcher, scheduler, default writer or archive layout.
+"""Dormant Antigravity release route, with the measured archive layout. No transport, launcher, scheduler or default
+writer.
 
 Shaped as the Grok route is (grok_release), for the other unsigned, single-source program: the daily dispatcher owns
 the original Look; daily discovery stages a new version and, at the fixed wait end, the caller supplies the saved
@@ -30,12 +31,11 @@ not proven. So:
   fresh folder whose tree must equal what was unpacked, then renamed once into a read-only folder by version and
   digest, never over another.
 
-The archive, as measured on 17 December 2026: one regular file, `antigravity`, at its root (its Layout ships
-in a reviewed change of its own, so LAYOUT is None and the route holds), with no
-redirect on either host, and a missing object answered 404; the listings tried were refused. A transfer
-supplies a closing response with status, url, raw header pairs and read(n); it must enforce the supplied limits
-(including the deadline on blocking I/O), verify TLS, follow no redirect, expose unmodified bytes and, asked to
-revalidate, have every cache on the way revalidate with the origin.
+The archive, as measured on 17 December 2026 (linux_amd64): one regular executable, `antigravity`, at its root and
+nothing else, which LAYOUT ships as the adapter's default; no redirect on either host, and a missing object answered
+404; the listings tried were refused. A transfer supplies a closing response with status, url, raw header pairs and
+read(n); it must enforce the supplied limits (including the deadline on blocking I/O), verify TLS, follow no
+redirect, expose unmodified bytes and, asked to revalidate, have every cache on the way revalidate with the origin.
 """
 
 from contextlib import contextmanager
@@ -138,9 +138,10 @@ class Layout:
 
 
 # Measured on 17 December 2026 (linux_amd64, 1.5.32): one regular file at the archive's root, 0755, 355,177,448
-# bytes, from a 126,349,382-byte archive; both well inside UNPACKED_BYTES and PROGRAM_BYTES. As shipped it would be
-# Layout('antigravity', alone=True); shipping it is its own reviewed change, so none ships here and the route holds.
-LAYOUT = None
+# bytes, from a 126,349,382-byte archive; both well inside UNPACKED_BYTES and PROGRAM_BYTES. The adapter's default:
+# any other entry, anything beside it (a folder included) or a non-executable member holds, with no fallback. An
+# adapter given layout=None still holds before any request.
+LAYOUT = Layout('antigravity', alone=True)
 
 
 @dataclass(frozen=True)
