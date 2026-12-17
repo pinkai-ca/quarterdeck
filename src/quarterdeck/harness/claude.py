@@ -43,7 +43,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 UNMEASURED_WAKE,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
                                 ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue,
-                                GROUPED_UNPROVED, ROUTE_UNMEASURED, GroupedRestart,
+                                GROUPED_UNPROVED, GroupedRestart, OrdinaryBookkeeping,
                                 WatchCompletionQueue, bridge_link_event, bridge_pointer, bridge_status,
                                 cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
@@ -1358,6 +1358,9 @@ def compactions(record: Path, binding=UNBOUND):
             self.binding = binding
             self.bridge = None  # the leading Remote Control status row's id, where the conversation began with one
             self.bridge_session = None
+            # 2.1.351's versionless bookkeeping (route rows, its session-owner form), proved by the versioned rows
+            # around it; one followed by a row of another release refuses the history.
+            self.ordinary = OrdinaryBookkeeping(Path(record).stem)
 
         def work(self, row, *, turn=False):
             self.history.work(row, turn=turn)
@@ -1410,6 +1413,12 @@ def compactions(record: Path, binding=UNBOUND):
                 return
             if kind == 'ai-title' and not ai_title(row):
                 raise ValueError('unknown title bookkeeping')
+            if self.ordinary.take(0, row):
+                if (self.history.conversation or self.metadata_session) not in (None, row['sessionId']):
+                    raise ValueError('mixed native conversation')
+                return  # bookkeeping: no turn, no compaction
+            if self.ordinary.unproved:
+                raise ValueError('unknown native history')  # 2.1.351 bookkeeping followed by another release
             if kind not in (*_Reader.kinds, *INPUT_IGNORED):
                 raise ValueError('unknown native history')
             key = row.get('uuid')
@@ -1638,6 +1647,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     task_queue.ledger.launches = claude_record.launch_times(record, snapshot)
     bash_relaunch = BashRelaunchQueue(background)
     grouped = GroupedRestart(background)  # a 2.1.351 restart's grouped stop: its own literal release alone
+    ordinary = OrdinaryBookkeeping(record.stem)  # 2.1.351's versionless bookkeeping, proved by its versioned rows
     watch_completion = WatchCompletionQueue(background)
     startup = _RemoteControlStartup(record.stem, binding)
     remote_input = _RemoteTypedInput(record.stem, binding)
@@ -1680,6 +1690,8 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         private_relaunch = bash_relaunch.take(row, at, queue_empty=queue_empty, line=line if complete else None)
         if private_relaunch:
             grouped.interrupt(at)  # a row the grouped join did not read cannot lie inside it
+        if complete and not private_relaunch and ordinary.take(line, row):
+            continue  # bookkeeping that bears on no input, turn or receipt; held below unless proved
         if startup.take(row):
             continue
         watch_disposition = watch_completion.take(row, at, queue_empty=queue_empty,
@@ -1784,6 +1796,8 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     if remote_input.pending:
         found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
     found.opening = (tuple(opening_input.candidates), tuple(opening_input.activity))
+    for line in ordinary.held():
+        found.skip(line, 'bookkeeping', ORDINARY_UNPROVED)
     owner_failed = task_queue.monitor_owner_failed()
     other = (bash_relaunch.pending or bash_relaunch.failures or grouped.pending or grouped.failures
              or watch_completion.waiting or watch_completion.unknown)
@@ -1815,14 +1829,15 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     return found
 
 
+ORDINARY_UNPROVED = 'unproved 2.1.351 bookkeeping'  # a route or session-owner row its versioned rows do not prove
+
+
 def _grouped_causes(unsettled, completed, proved) -> tuple:
     """The fixed hold causes of a 2.1.351 grouped stop: an unsettled or failed join, or a completed one not proved at
-    this reading, is unproved; one with an api-request-route row in it waits for that row's measurement."""
+    this reading, is unproved."""
     causes = set()
     if unsettled or any(index not in proved for index in range(len(completed))):
         causes.add(GROUPED_UNPROVED)
-    if any(fact.routes for fact in completed):
-        causes.add(ROUTE_UNMEASURED)
     return tuple(sorted(causes))
 
 
@@ -3267,6 +3282,7 @@ class _Reader(JsonLinesReader):
         self.refresh_history_note = False  # tool evidence may read a measured history note as inert for this gate
         self.bash_relaunch = BashRelaunchQueue(self.background)
         self.grouped = GroupedRestart(self.background)  # a 2.1.351 restart's grouped stop, proved at every state()
+        self.ordinary = OrdinaryBookkeeping(record.stem)  # 2.1.351's versionless bookkeeping: unproved, tools unknown
         self.watch_completion = WatchCompletionQueue(self.background)
         # The row each relaunch exit and watch completion opened and failed at, by ordinal (BackgroundNotices).
         self.bash_relaunch.position = self.watch_completion.position = lambda: self.task_queue.ledger.count
@@ -3315,11 +3331,13 @@ class _Reader(JsonLinesReader):
 
     def state(self, *, launched_at=None, read_history_note=False):
         """The state, where an event held for a restart opening's proof reads as unknown tools unless its launch
-        window proves it the opening's own (restart_opening_verdicts), read fresh at each reading."""
+        window proves it the opening's own (restart_opening_verdicts), read fresh at each reading; and where 2.1.351's
+        versionless bookkeeping stands unproved (OrdinaryBookkeeping), the tools read as unknown too."""
         held = self.tools_known and bool(self.opening_events)
         if held:
             found = SimpleNamespace(opening=(tuple(self.opening.candidates), tuple(self.opening.activity)))
             held = not self.opening_events <= restart_opening_lines(self.record, found, self.binding)
+        held = held or self.tools_known and bool(self.ordinary.held())
         if not held:
             return self._state(launched_at=launched_at, read_history_note=read_history_note)
         self.tools_known = False
@@ -3840,6 +3858,9 @@ class _Reader(JsonLinesReader):
             line=line if entry is not self.unterminated else None)
         if private_relaunch and not grouped:
             self.grouped.interrupt(at)  # a row the grouped join did not read cannot lie inside it
+        if (not private_relaunch and line is not None and entry is not self.unterminated
+                and self.ordinary.take(line, entry)):
+            return  # bookkeeping that bears on no input, turn or tool state; unproved, it holds the tools (state)
         if self.remote_control_startup.take(entry):
             return  # bridge status already joins this metadata to the root before its first turn
         watch_disposition = self.watch_completion.take(entry, at, queue_empty=not self.queued,

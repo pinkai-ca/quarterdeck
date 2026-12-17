@@ -130,10 +130,13 @@ def grouped_record(*, kills=True, route=False, parent=own_watch.END):
         if 'version' in entry:
             entry['version'] = NEW
     killed = bash_resume.resume_rows()[0]['content']  # the probe's own killed text, from its acknowledgement
+    if route:  # the measured early place: between the last-prompt and the cost-state
+        rows.insert(5, dict(type='api-request-route', sessionId=own_watch.SESSION, credential=None, provider='y'))
     rows += [own_watch.queue('enqueue', 4, content=killed)] if kills else []
     rows += [own_watch.queue('dequeue', 4.01), own_watch.queue('enqueue', 4.7, content=AGGREGATE),
              own_watch.queue('dequeue', 4.8)]
-    rows += [dict(type='api-request-route', sessionId=own_watch.SESSION, credential='x', provider='y')] if route else []
+    late = dict(type='api-request-route', sessionId=own_watch.SESSION, credential=None, provider='y')
+    rows += [late] if route else []
     rows += [carrier(4.81, parent=parent)]
     return rows
 
@@ -161,7 +164,7 @@ def test_the_release_check_proves_the_grouped_stop_with_the_readers_own_proof():
 
 
 @pytest.mark.parametrize(('change', 'reason'), [
-    ('no-kill', 'grouped stop join'), ('route', 'grouped stop route rows measured'),
+    ('no-kill', 'grouped stop join'),
     ('parent', 'grouped stop join'), ('format-one', 'grouped stop teardown format 2'),
     ('no-teardown', 'grouped stop teardown format 2'), ('other-launch', 'grouped stop teardown format 2'),
     ('no-ended-field', 'evidence fields'),
@@ -171,8 +174,6 @@ def test_every_missing_link_fails_the_case_by_its_own_name(change, reason):
     before = data['before']
     if change == 'no-kill':
         data['record'] = ''.join(json.dumps(r) + '\n' for r in grouped_record(kills=False))
-    elif change == 'route':
-        data['record'] = ''.join(json.dumps(r) + '\n' for r in grouped_record(route=True))
     elif change == 'parent':
         data['record'] = ''.join(json.dumps(r) + '\n' for r in grouped_record(parent='another-turn'))
     elif change == 'format-one':
@@ -184,3 +185,8 @@ def test_every_missing_link_fails_the_case_by_its_own_name(change, reason):
     else:
         del data['ended']
     assert explained(data) == (False, reason)
+
+
+def test_the_release_check_takes_both_measured_route_rows_as_the_joins_bookkeeping():
+    record = ''.join(json.dumps(entry) + '\n' for entry in grouped_record(route=True))
+    assert explained(evidence(record=record)) == (True, None)

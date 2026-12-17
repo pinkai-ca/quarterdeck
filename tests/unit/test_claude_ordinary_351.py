@@ -1,0 +1,238 @@
+"""Generated, structure only: 2.1.351's ordinary bookkeeping, as one ordinary turn's census measured it (kinds, key
+sets and value types; no value of a record). An api-request-route row is neutral bookkeeping; session-owner gains
+'via'; the request envelope gains 'account', 'echoWireToolInputs' and 'thread'. Each is read on 2.1.351 itself, in its
+exact key set, of the record's own session. The two versionless forms are proved by the versioned rows around them;
+an unresolved prefix, or one followed by another release, holds. The route row's credential is opaque: its key's
+presence alone is checked, and no test gives it a value (None in a record, an object that refuses every use in
+memory). Every older release reads as before.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck.harness import after_turn, claude, claude_background as background
+
+from tests.contract import test_claude_own_watch as forms
+from tests.unit.test_claude_grouped_restart import PRODUCTION, Untouchable
+
+NEW = '2.1.351'
+S = forms.SESSION
+H = '1' * 64
+
+
+def route(credential=None, **changes):
+    row = dict(type='api-request-route', sessionId=S, credential=credential, provider='synthetic')
+    row.update(changes)
+    return row
+
+
+def owner(**changes):
+    row = dict(type='session-owner', sessionId=S, accountUuid='a', organizationUuid='o', via='v')
+    row.update(changes)
+    return row
+
+
+def block(*, credential=None, leaf=forms.END):
+    """The census's after-turn block: last-prompt, the six session rows with session-owner's 'via', then a route."""
+    return [dict(type='last-prompt', sessionId=S, lastPrompt='x', leafUuid=leaf),
+            dict(type='custom-title', sessionId=S, customTitle='t'),
+            dict(type='agent-name', sessionId=S, agentName='n'),
+            dict(type='mode', sessionId=S, mode='m'), dict(type='permission-mode', sessionId=S, permissionMode='p'),
+            owner(), dict(type='atis-latch', sessionId=S, atis='l'), route(credential)]
+
+
+def request(**changes):
+    row = dict(type='api-request', sessionId=S, id='synthetic-request', timestamp=forms.stamp(5), version=NEW,
+               querySource='repl_main_thread', shapeHash=H, params={}, keep=0, tail=[H], cacheControl=[],
+               requestDigest=H, account='a', echoWireToolInputs=False, thread={})
+    row.update(changes)
+    return row
+
+
+# -- the measured forms -------------------------------------------------------------------------------------------
+
+def test_a_route_row_is_read_by_its_key_set_and_never_by_its_credential():
+    assert background.route_row(route(Untouchable()), S), 'the opaque value is never used'
+    for value in (None, 0, [], {}):
+        assert background.route_row(route(value), S), 'presence alone: no type of it is asked'
+
+
+@pytest.mark.parametrize('change', ['missing-credential', 'added-key', 'other-session', 'provider-type', 'other-kind'])
+def test_any_other_route_form_is_not_bookkeeping(change):
+    row = route(Untouchable())
+    if change == 'missing-credential':
+        del row['credential']
+    elif change == 'added-key':
+        row['synthetic'] = 'x'
+    elif change == 'other-session':
+        row['sessionId'] = 'other'
+    elif change == 'provider-type':
+        row['provider'] = 1
+    else:
+        row['type'] = 'api-request-rout'
+    assert not background.route_row(row, S)
+
+
+def test_session_owner_is_read_in_its_measured_2_1_351_form_only():
+    assert background.owner_row_351(owner(), S)
+    earlier = owner()
+    del earlier['via']
+    assert not background.owner_row_351(earlier, S), 'the earlier form is read as ever, elsewhere'
+    assert not background.owner_row_351(owner(extra='x'), S) and not background.owner_row_351(owner(via=1), S)
+
+
+def test_the_2_1_351_request_envelope_reads_only_where_the_reading_admits_that_release():
+    assert background.main_thread_request(request(), S, {NEW})
+    assert not background.main_thread_request(request(), S), 'the default set is 2.1.331 alone'
+    older = {key: value for key, value in request().items() if key not in ('account', 'echoWireToolInputs', 'thread')}
+    assert not background.main_thread_request(older, S, {NEW}), "2.1.331's key set is not 2.1.351's"
+    assert background.main_thread_request(dict(older, version='2.1.331'), S), '2.1.331 reads as ever'
+    for change in (dict(thread=[]), dict(echoWireToolInputs=0), dict(querySource='other'), dict(sessionId='other')):
+        assert not background.main_thread_request(request(**change), S, {NEW})
+    missing = request()
+    del missing['account']
+    assert not background.main_thread_request(missing, S, {NEW})
+
+
+# -- proved by place ------------------------------------------------------------------------------------------------
+
+def bookkeeping(rows):
+    taken = background.OrdinaryBookkeeping(S)
+    for line, row in enumerate(rows, 1):
+        taken.take(line, row)
+    return taken.held()
+
+
+def versioned(version):
+    return forms.row('user', 1, version, uuid=f'root-{version}', message=dict(role='user', content='x'))
+
+
+def test_a_prefix_is_held_until_a_2_1_351_row_proves_it():
+    prefix = [owner(), route()]
+    assert bookkeeping(prefix) == [1, 2], 'an unresolved prefix holds'
+    assert bookkeeping([*prefix, versioned(NEW)]) == []
+    assert bookkeeping([*prefix, versioned('2.1.331')]) == [1, 2], 'another release never proves it'
+
+
+def test_a_trailing_block_is_proved_by_the_2_1_351_row_before_it_and_judged_again_by_the_next():
+    assert bookkeeping([versioned(NEW), owner(), route()]) == []
+    assert bookkeeping([versioned('2.1.331'), owner(), route()]) == [2, 3]
+    assert bookkeeping([versioned(NEW), route(), versioned('2.1.331')]) == [2]
+
+
+# -- after a turn ---------------------------------------------------------------------------------------------------
+
+def end(version):
+    return forms.row('system', 3, version, subtype='turn_duration', uuid=forms.END)
+
+
+def test_the_2_1_351_block_after_its_turn_end_is_whole_and_its_credential_untouched():
+    assert after_turn._blocks('claude', end(NEW), block(credential=Untouchable())) is None
+
+
+@pytest.mark.parametrize('change', ['earlier-release', 'no-route', 'owner-without-via', 'added-key', 'no-credential'])
+def test_any_other_block_after_a_turn_refuses_as_before(change):
+    rows, closing = block(), end(NEW)
+    if change == 'earlier-release':
+        closing = end('2.1.331')
+    elif change == 'no-route':
+        rows = rows[:-1]
+    elif change == 'owner-without-via':
+        del rows[5]['via']
+    elif change == 'added-key':
+        rows[-1]['extra'] = 'x'
+    else:
+        del rows[-1]['credential']
+    assert after_turn._blocks('claude', closing, rows) is not None
+
+
+# -- the readers, under an admitted 2.1.351 binding -----------------------------------------------------------------
+
+def turn(*, routes=True, version=NEW):
+    """One ordinary turn in the census's order (its pre-root block, the root, the reply, the end and its block),
+    with or without its route rows."""
+    head = [dict(type='custom-title', sessionId=S, customTitle='t'),
+            dict(type='agent-name', sessionId=S, agentName='n'),
+            dict(type='mode', sessionId=S, mode='m'), dict(type='permission-mode', sessionId=S, permissionMode='p'),
+            owner(), dict(type='atis-latch', sessionId=S, atis='l')]
+    head += [route()] if routes else []
+    root = forms.typed(1, 'ordinary-prompt', 'An ordinary input.')
+    root.update(version=version, uuid='ordinary-root')
+    reply = forms.row('assistant', 2, version, uuid='ordinary-reply', parentUuid='ordinary-root',
+                      message=dict(role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Done.')]))
+    closing = forms.row('system', 3, version, subtype='turn_duration', uuid=forms.END, parentUuid='ordinary-reply')
+    tail = block()
+    if not routes:
+        tail = tail[:-1]
+    return [*head, root, reply, closing, *tail]
+
+
+def readings(tmp_path, rows):
+    path = forms.record(tmp_path, rows)
+    found = claude.inputs(path, PRODUCTION)
+    return SimpleNamespace(found=found, state=claude.read_bound(path, PRODUCTION)[0],
+                           history=claude.compactions(path, PRODUCTION))
+
+
+def test_the_route_rows_of_an_ordinary_turn_change_no_reading(tmp_path):
+    with_routes = readings(tmp_path / 'with', turn())
+    without = readings(tmp_path / 'without', turn(routes=False))
+    assert not with_routes.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+    assert not with_routes.found.skip_counts['unknown', 'unknown row kind']
+    assert dict(with_routes.found.skip_counts) == dict(without.found.skip_counts)
+    assert [item.text for item in with_routes.found] == [item.text for item in without.found]
+    assert with_routes.state.pending_tools == without.state.pending_tools
+    assert with_routes.state.turns == without.state.turns
+    assert getattr(with_routes.history, 'reason', None) == getattr(without.history, 'reason', None)
+
+
+def earlier_turn():
+    """A turn of the launch before, on 2.1.331: the record a restart onto 2.1.351 continues."""
+    root = forms.typed(-3, 'earlier-prompt', 'An earlier input.')
+    root.update(uuid='earlier-root')
+    reply = forms.row('assistant', -2, '2.1.331', uuid='earlier-reply', parentUuid='earlier-root',
+                      message=dict(role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Done.')]))
+    return [root, reply, forms.row('system', -1, '2.1.331', subtype='turn_duration', uuid='earlier-end',
+                                   parentUuid='earlier-reply')]
+
+
+def test_an_unresolved_prefix_holds_and_its_2_1_351_root_resolves_it(tmp_path):
+    rows = earlier_turn() + turn()
+    held = readings(tmp_path / 'prefix', rows[:10])  # the earlier turn, then the new launch's block before its root
+    assert held.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED] == 2  # its session-owner and its route
+    assert held.state.pending_tools is None
+    resolved = readings(tmp_path / 'root', rows[:11])
+    assert not resolved.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+
+
+def test_bookkeeping_followed_by_another_release_holds_in_every_reader(tmp_path):
+    rows = earlier_turn() + turn()
+    rows[10]['version'] = '2.1.331'  # the root that would prove the block is of another release
+    read = readings(tmp_path, rows)
+    assert read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED] >= 1
+    assert read.state.pending_tools is None
+    assert getattr(read.history, 'reason', None)
+
+
+def test_each_append_reads_held_only_while_the_new_launchs_block_is_unproved(tmp_path):
+    rows = earlier_turn() + turn()
+    for size in range(3, len(rows) + 1):
+        read = readings(tmp_path / str(size), rows[:size])
+        unresolved = size <= 10 and any(background.route_row(row, S) or background.owner_row_351(row, S)
+                                        for row in rows[:size])
+        assert bool(read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]) == unresolved, size
+
+
+def test_a_2_1_351_form_after_an_earlier_release_turn_is_never_bookkeeping_of_that_release(tmp_path):
+    read = readings(tmp_path, earlier_turn() + [owner(), route()])
+    assert read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED] == 2
+    assert read.state.pending_tools is None
+
+
+def test_older_releases_read_their_own_bookkeeping_as_ever(tmp_path):
+    earlier = dict(type='session-owner', sessionId=S, accountUuid='a', organizationUuid='o')
+    read = readings(tmp_path, earlier_turn() + [earlier])
+    assert not read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+    assert background.OrdinaryBookkeeping(S).take(1, earlier) is False

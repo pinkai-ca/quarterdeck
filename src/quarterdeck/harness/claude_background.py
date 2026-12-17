@@ -271,8 +271,84 @@ def valid_request_hash(value):
     return isinstance(value, str) and REQUEST_HASH.fullmatch(value) is not None
 
 
+# Measured on 2.1.351 by one ordinary turn's census (kinds, key sets and value types only): the request envelope's
+# own key set, and two versionless bookkeeping forms. Each is read on 2.1.351 itself, never on another release.
+ORDINARY_VERSIONS = frozenset({'2.1.351'})
+REQUEST_KEYS_351 = frozenset({'type', 'sessionId', 'id', 'timestamp', 'version', 'querySource', 'shapeHash', 'params',
+                              'keep', 'tail', 'cacheControl', 'requestDigest', 'account', 'echoWireToolInputs',
+                              'thread'})
+ROUTE_KIND = 'api-request-route'
+ROUTE_KEYS = frozenset({'type', 'sessionId', 'credential', 'provider'})
+OWNER_KEYS_351 = frozenset({'type', 'sessionId', 'accountUuid', 'organizationUuid', 'via'})
+
+
+def route_row(row, session) -> bool:
+    """2.1.351's api-request-route row, by its measured key set and this session: bookkeeping that bears on no
+    input, turn, receipt or tool state. Its 'credential' is opaque: only the key's presence is checked; its value is
+    never read, typed, compared, copied or shown. It carries no version: its release is proved by its place
+    (OrdinaryBookkeeping)."""
+    return (isinstance(row, dict) and row.keys() == ROUTE_KEYS and row['type'] == ROUTE_KIND
+            and row['sessionId'] == session and isinstance(row['provider'], str))
+
+
+def owner_row_351(row, session) -> bool:
+    """2.1.351's session-owner row, by its measured key set (its 'via' beside the earlier fields), all strings, of
+    this session. Versionless: its release is proved by its place (OrdinaryBookkeeping)."""
+    return (isinstance(row, dict) and row.keys() == OWNER_KEYS_351 and row['type'] == 'session-owner'
+            and row['sessionId'] == session
+            and all(isinstance(row[key], str) for key in ('accountUuid', 'organizationUuid', 'via')))
+
+
+def _request_351(row, session, versions) -> bool:
+    """2.1.351's request envelope by its measured key set and value types, on its own literal release where VERSIONS
+    holds it. Its main-thread source, native id and hashes are required in 2.1.331's form: not measured on 2.1.351,
+    so a difference holds."""
+    keep, tail = row.get('keep'), row.get('tail')
+    return (row.keys() == REQUEST_KEYS_351 and row['type'] == 'api-request' and row['sessionId'] == session
+            and row['version'] in ORDINARY_VERSIONS and row['version'] in versions
+            and row['querySource'] == 'repl_main_thread' and type(keep) is int and keep >= 0
+            and native_task_id(row['id']) and isinstance(row['timestamp'], str)
+            and isinstance(row['params'], dict) and isinstance(row['cacheControl'], list)
+            and isinstance(row['thread'], dict) and isinstance(row['account'], str)
+            and type(row['echoWireToolInputs']) is bool
+            and valid_request_hash(row['shapeHash']) and valid_request_hash(row['requestDigest'])
+            and isinstance(tail, list) and bool(tail) and all(map(valid_request_hash, tail)))
+
+
+class OrdinaryBookkeeping:
+    """The versionless 2.1.351 bookkeeping rows of a record (route_row, owner_row_351), each proved by the versioned
+    rows of its session around it, which must be 2.1.351 itself: the next versioned row, once one is written; until
+    then the previous one (a block written after a 2.1.351 turn's end, which is the record's last). A row with no
+    versioned row before it and none yet after it (an unresolved prefix), or whose next versioned row is of another
+    release, is unproved, and its readers hold on it. Rows are taken in record order, complete ones only."""
+
+    def __init__(self, session):
+        self.session, self.pending, self.unproved, self.previous = session, [], [], None
+
+    def take(self, line, row) -> bool:
+        """True where ROW is such a row; False otherwise, after judging the waiting rows against a versioned row of
+        this session."""
+        if route_row(row, self.session) or owner_row_351(row, self.session):
+            self.pending.append(line)
+            return True
+        version = row.get('version') if isinstance(row, dict) else None
+        if isinstance(version, str) and row.get('sessionId') == self.session and row.get('isSidechain') is not True:
+            if version not in ORDINARY_VERSIONS:
+                self.unproved.extend(self.pending)
+            self.pending, self.previous = [], version
+        return False
+
+    def held(self) -> list:
+        """Every such row not proved: of another release, or an unresolved prefix."""
+        waiting = [] if self.previous in ORDINARY_VERSIONS else self.pending
+        return [*self.unproved, *waiting]
+
+
 def main_thread_request(row, session, versions=(LINKED_VERSION,)):
-    """The measured request envelope, without any claim about its messages."""
+    """The measured request envelope, without any claim about its messages. 2.1.351's own key set is read only on
+    that literal release, and only where VERSIONS (a reading's admitted set) holds it."""
+    if row.get('version') in ORDINARY_VERSIONS:
+        return _request_351(row, session, versions)
     keep, tail = row.get('keep'), row.get('tail')
     return (row.get('type') == 'api-request' and row.get('sessionId') == session
             and row.get('version') in versions and row.get('querySource') == 'repl_main_thread'
@@ -4035,6 +4111,8 @@ class TaskNoticeAbsorption:
         """The bookkeeping measured around an absorbed watch notice, before its opening row as after it: the watch
         reader's own-session metadata, a file-history delta and the deferred_tools_record attachment."""
         kind, value = row.get('type'), row.get('attachment')
+        if kind == ROUTE_KIND:  # 2.1.351's route row, in its measured form, where this reading admits that release
+            return route_row(row, session) and bool(ORDINARY_VERSIONS & binding.versions('watch', (LINKED_VERSION,)))
         if kind in WATCH_METADATA:
             return (row.get('version') in (None, *binding.versions('watch', (LINKED_VERSION,)))
                     and not row.get('isSidechain')
@@ -4679,8 +4757,6 @@ def total_tokens_attachment(row):
 
 GROUPED_RESTART_VERSIONS = frozenset({'2.1.351'})  # this joiner's own literal gate, independent of any binding
 GROUPED_UNPROVED = 'grouped-restart-unproved'  # a hold cause: the join, or its proof at the reading, is not whole
-ROUTE_UNMEASURED = 'restart-route-unmeasured'  # a hold cause: an api-request-route row stands in the join
-ROUTE_KIND = 'api-request-route'  # measured by kind and session alone; its other two fields are not yet measured
 
 
 @dataclass(frozen=True)
@@ -4702,7 +4778,7 @@ class GroupedFacts:
     stopped_at: datetime  # the grouped stopped notice's enqueue
     carrier_at: datetime
     version: str
-    routes: int  # api-request-route rows inside the join, at its two measured places: each holds until measured
+    routes: int  # api-request-route rows inside the join, at its two measured places: bookkeeping, counted
 
     @property
     def calls(self):
@@ -4717,9 +4793,9 @@ class GroupedRestart:
     later than the turn's end; then as many plain dequeues; then one grouped stopped notice (aggregate_stopped_text:
     distinct task labels, a summary and a note) and its plain dequeue; then its transcript-only carrier, parented to
     the old turn's end, carrying that notice's text, on the same release. Every dated row of it is in time order. An
-    api-request-route row may stand once at each of the two places it was measured (between the last-prompt and the
-    cost-state, and between the stop's dequeue and the carrier): each is counted, and holds the reading until its
-    fields are measured (ROUTE_UNMEASURED).
+    api-request-route row (route_row: its measured key set, the credential's presence alone) may stand once at each of
+    the two places it was measured (between the last-prompt and the cost-state, and between the stop's dequeue and the
+    carrier): bookkeeping, proved by the join's own 2.1.351 rows around it, and counted.
 
     At the carrier, the whole pending set is accounted for: every task still pending is one the join killed, and the
     reading holds no unanswered call, unknown call, unbound or early task; otherwise the join fails. The grouped
@@ -4758,8 +4834,7 @@ class GroupedRestart:
             self._clear()
 
     def _route(self, row, place):
-        if (row.get('type') != ROUTE_KIND or row.get('sessionId') != self.session or 'timestamp' in row
-                or 'uuid' in row or place in self.routes):
+        if not route_row(row, self.session) or place in self.routes:
             return False
         self.routes.add(place)
         return True

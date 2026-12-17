@@ -50,6 +50,15 @@ CLAUDE_BLOCK = (('last-prompt', {'lastPrompt', 'leafUuid', 'sessionId', 'type'})
                 ('session-owner', {'accountUuid', 'organizationUuid', 'sessionId', 'type'}),
                 ('atis-latch', {'atis', 'sessionId', 'type'}))
 BLOCKS = {'claude': CLAUDE_BLOCK}
+# Measured on 2.1.351 by one ordinary turn's census (kinds, key sets, value types only): after a turn's end the same
+# block, its session-owner with 'via' beside the earlier fields, then one api-request-route row, whose 'credential' is
+# opaque (its presence alone is checked; its value is never read). Read only after an end row of that literal release.
+CLAUDE_BLOCK_351 = (*CLAUDE_BLOCK[:5],
+                    ('session-owner', {'accountUuid', 'organizationUuid', 'sessionId', 'type', 'via'}),
+                    CLAUDE_BLOCK[6],
+                    ('api-request-route', {'credential', 'provider', 'sessionId', 'type'}))
+OPAQUE = frozenset({'credential'})  # a key whose presence alone is checked: its value is never read, typed or shown
+VERSIONED_BLOCKS = {('claude', '2.1.351'): CLAUDE_BLOCK_351}
 
 
 def _claude_bridge(row, session) -> bool:
@@ -65,14 +74,14 @@ BLOCK_TAILS = {'claude': _claude_bridge}
 
 def _session_rows(rows, block, session) -> bool:
     return all(row.get('type') == kind and row.keys() == fields
-               and all(isinstance(row[key], str) for key in fields) and row['sessionId'] == session
+               and all(isinstance(row[key], str) for key in fields - OPAQUE) and row['sessionId'] == session
                for row, (kind, fields) in zip(rows, block))
 
 
 def _blocks(program, end, after) -> str | None:
     """Why the rows after a turn's end are not whole measured blocks, or None. Only kinds, field names, types and the
     one sessionId are looked at; no other value is read."""
-    block = BLOCKS.get(program)
+    block = VERSIONED_BLOCKS.get((program, end.get('version')), BLOCKS.get(program))
     if not after:
         return None
     refused = f'its record holds {len(after)} row(s) after the end of its turn'

@@ -1701,8 +1701,8 @@ def _grouped_bash_restart(rows, data, launch, block, end, j=PLAIN):
     """bash-restart on a release that restarts as a group: the reader's own proof, shared whole (no probe-only check).
     The record's half is the reader's joiner over these rows (claude_background.grouped_sequence: every killed task,
     each exactly acknowledged and accounted for, the plain dequeues, the grouped stop and its exact carrier); exactly
-    one join, none failed or open, that killed this probe's own job and ended at its turn's close, with no route row
-    in it while that row is unmeasured. The reading's half is the reader's own proof (claude_watch.grouped_proof)
+    one join, none failed or open, that killed this probe's own job and ended at its turn's close (route rows in it are
+    its measured bookkeeping). The reading's half is the reader's own proof (claude_watch.grouped_proof)
     against the launch before the restart and the current one, with qd's teardown record of that launch, captured
     from the seat, naming it in format 2 by its own time, pid and process start."""
     from .claude_background import ROUTE_KIND, grouped_sequence
@@ -1719,8 +1719,6 @@ def _grouped_bash_restart(rows, data, launch, block, end, j=PLAIN):
     if not j.need('grouped stop names the probe', block.get('id') in fact.calls):
         return False
     if not j.need('grouped stop at the probe close', fact.turn_end == when(rows[end].get('timestamp'))):
-        return False
-    if not j.need('grouped stop route rows measured', fact.routes == 0):
         return False
     try:
         previous, boundary = (datetime.fromisoformat(before['at']), datetime.fromisoformat(launch['at']))

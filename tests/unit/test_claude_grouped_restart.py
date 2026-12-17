@@ -3,14 +3,14 @@
 Measured on 2.1.351 (m352): after the old turn's end and its checkpoint, the resumed process enqueues one killed notice
 for each running root Bash task, dequeues each, then enqueues one grouped stopped notice that names its task labels
 together, dequeues it, and writes its transcript-only carrier, parented to the old turn's end. An api-request-route
-row was measured at two places in that sequence; its fields are not yet measured, so a join holding one waits.
+row was measured at two places in that sequence, and its key set by an ordinary turn's census: bookkeeping, its
+credential opaque (presence alone; no fixture value is given it).
 
 The joiner (claude_background.GroupedRestart) reads the sequence on its own literal release; the reading proves each
 completed join again against the record's immediately previous launch, whose teardown qd recorded as format 2
 (claude_watch.grouped_restarts). The grouped labels are never counted against the kills nor bound to tasks.
 
-The full m352 positive, with both route rows in place, is added once those rows are measured: a case without them is
-the generated sequence alone, not a proof of production or qualification.
+The full m352 positive has both route rows in place: two kills, three labels, on the joiner; one kill end to end.
 """
 
 from __future__ import annotations
@@ -44,9 +44,10 @@ COST = dict(type='cost-state', sessionId=forms.SESSION, totalCostUSD=0.1, totalA
             totalDuration=100, startTime=100, modelUsage={'synthetic': {}}, hasUnknownModelCost=False)
 
 
-def route():
-    """The api-request-route row, by kind and session alone: its two other fields are not measured (stand-ins)."""
-    return dict(type='api-request-route', sessionId=forms.SESSION, synthetic_one='x', synthetic_two='y')
+def route(credential=None):
+    """The api-request-route row in its census key set. Its credential is opaque: the key is present, with no fixture
+    value (None, or an object that refuses every use)."""
+    return dict(type='api-request-route', sessionId=forms.SESSION, credential=credential, provider='synthetic')
 
 
 def carrier(seconds, *, parent=forms.END, content=AGGREGATE, version=NEW, **changes):
@@ -223,7 +224,7 @@ def test_rows_of_another_release_are_never_taken():
 
 
 @pytest.mark.parametrize('place', [0, 1])
-def test_a_route_row_at_either_measured_place_is_counted_and_holds(place):
+def test_a_route_row_at_either_measured_place_is_counted_as_bookkeeping(place):
     bg = stand_in('toolu_a')
     joiner = background.GroupedRestart(bg)
     rows = [*head(), forms.queue('enqueue', 4, content=killed(bg, 'toolu_a')), forms.queue('dequeue', 4.02),
@@ -305,11 +306,13 @@ def test_the_generated_sequence_settles_the_old_watch_in_every_reader(tmp_path):
 
 
 @pytest.mark.parametrize('routes', [(True, False), (False, True), (True, True)])
-def test_the_measured_route_rows_hold_until_they_are_measured(tmp_path, routes):
+def test_the_measured_route_rows_in_place_settle_as_ever(tmp_path, routes):
     trusted(tmp_path)
     read = reading(tmp_path, sequence(routes=routes))
-    assert read.state.pending_tools is None
-    assert background.ROUTE_UNMEASURED in read.holds or read.found.skip_counts['unknown', 'unknown row kind']
+    assert read.found.skip_counts['queue-operation', 'task notification queue unresolved'] == 0
+    assert not read.found.skip_counts['unknown', 'unknown row kind']
+    assert not read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+    assert read.state.pending_tools == () and read.state.queue_error is None
 
 
 @pytest.mark.parametrize('case', ['format-one', 'no-teardown', 'third-launch'])
@@ -411,3 +414,26 @@ def test_one_route_row_at_each_place_is_counted_once_each():
     feed(joiner, rows)
     [fact] = joiner.completed
     assert fact.routes == 2 and fact.calls == ('toolu_a',)
+
+
+class Untouchable:
+    """An opaque value that refuses every use: a reading that read, typed, compared, copied or showed it would fail."""
+    def __getattribute__(self, name):
+        raise AssertionError(f'the opaque credential was used ({name})')
+
+    def __eq__(self, other):
+        raise AssertionError('the opaque credential was compared')
+
+    __hash__ = None
+
+
+def test_the_full_measured_positive_two_kills_three_labels_and_both_route_rows():
+    bg = stand_in('toolu_a', 'toolu_b', watch=('toolu_b',))
+    joiner = background.GroupedRestart(bg)
+    rows = ordinary_rows(bg, 'toolu_a', 'toolu_b')
+    rows.insert(-1, route(Untouchable()))
+    rows.insert(2, route(Untouchable()))
+    feed(joiner, rows)
+    [fact] = joiner.completed
+    assert fact.calls == ('toolu_a', 'toolu_b') and fact.routes == 2 and not joiner.failures
+    assert AGGREGATE.count('<task-id>') == 3
