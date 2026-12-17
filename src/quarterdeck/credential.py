@@ -843,12 +843,13 @@ def carry_before_teardown(ship: Ship, seats: list[Seat], *, wait: float = TEARDO
     polled until that one deadline, so a lock that is merely held for a moment settles within it; one held past it
     keeps the seat. An unproved end, target or freshness is not retried: it keeps the seat at once.
 
-    Returns the round's lines and the seats whose homes must stay, each a Kept naming its one cause (KEPT_*): those not judged, those whose pool the fence
-    refuses, and those whose renewal did not settle (the lock was held, the target or a freshness was unproved, or a
-    local file was retained). A caller removes nothing of the scratch while this list is not empty
-    (scratch_teardown). A temporary seat among them is held as at its own retirement, named on the status
-    line until settle_held finishes it; a declared seat's home is never removed by a teardown. Nothing here removes a
-    home, a launch record or a file of the live sign-in other than the one carried into."""
+    Returns the round's lines and the seats whose homes must stay, each a Kept naming its one cause (KEPT_*): those
+    not judged, those whose pool the fence refuses, and those whose renewal did not settle (the lock was held, the
+    target or a freshness was unproved, or a local file was retained). A caller removes nothing of the scratch while
+    this list is not empty (scratch_teardown). A temporary seat among them is held as at its own retirement, named
+    on the status line until settle_held finishes it; a declared seat's home is never removed by a teardown. Nothing
+    here removes a home, a launch record or a file of the live sign-in other than the one carried into.
+    """
     from .seat import process_alive
 
     lines, kept, ended = [], [], []

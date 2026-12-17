@@ -1076,7 +1076,8 @@ def conclude(root: Path, first: pool_fence.Scratch, *, identity: list[int] | Non
     retry_end, announced, state = None, None, {}
     while True:
         try:
-            outcome = scratch_teardown.removal(root, identity=identity, before=_proofs(identity, created, expected, state))
+            proofs = _proofs(identity, created, expected, state)
+            outcome = scratch_teardown.removal(root, identity=identity, before=proofs)
         except Exception as error:  # the last bound: an unreadable step keeps the root, named, never ends the timer
             outcome = scratch_teardown.Removal([], scratch_teardown.retained_words(root, [f"{type(error).__name__}"]),
                                                left=root, cause=scratch_teardown.CAUSE_UNREADABLE)

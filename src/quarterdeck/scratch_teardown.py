@@ -318,22 +318,23 @@ def _rename_aside(root: Path, identity: list[int]) -> tuple[Path | None, str | N
     return tombstone, None
 
 
-def removal(root: Path, *, wait: float | None = None, identity: list[int] | None = None, marked: bool = False,
+def removal(root: Path, *, wait: float | None = None, identity: list[int] | None = None, token: str | None = None,
             before: Callable[[pool_fence.Scratch], tuple[list[str], str | None]] | None = None) -> Removal:
     """Carry the renewals of every ship the scratch binds, then remove the scratch root, or keep it whole.
 
-    Its owner has ended every program of it first. A root never marked holds no staged pool and is removed as it is,
-    unless the caller says it marked it (``marked``) or names its identity: then a root with no scratch folder, or
-    one that cannot be read, is kept. A marked root is removed only as the folder its record names, by device and
+    Its owner has ended every program of it first. A root never marked holds no staged pool and is removed as it is.
+    A framework cleanup names ``identity`` and ``token``, the root it made and the token of its creation evidence:
+    then only that very folder is removed, with that evidence (pool_fence.created); a root with no scratch folder, one
+    that cannot be read, another folder at its path (a correctly marked one included, such as a user's project) or a
+    record without the evidence is kept. A marked root is removed only as the folder its record names, by device and
     inode, moved aside first to a new tombstone proved the same: a folder put in its place is never removed. One
-    removal of a marked root runs at a time; a root already gone when its turn comes is reported gone.
+    removal of a root runs at a time; a root already gone when its turn comes is reported gone.
 
-    The lease's end passes ``identity``, the root as its timer first read it, and ``before``, its own proofs read
-    under the same lock after the record (every reason the root stays, and the cause); it also requires the root to
-    hold no other scratch or filesystem. A root the framework made that is left partly removed is logged and named
-    on its creating ship's status line, whoever removed it."""
+    The lease's end also passes ``before``, its own proofs read under the same lock after the record (every reason
+    the root stays, and the cause), and requires the root to hold no other scratch or filesystem. A root the framework
+    made that is left partly removed is logged and named on its creating ship's status line, whoever removed it."""
     root = Path(os.path.abspath(root))
-    expect = marked or identity is not None
+    expect = identity is not None
     if gone(root):
         return Removal([], None, gone_before=True)
     with ExitStack() as stack:
@@ -344,10 +345,10 @@ def removal(root: Path, *, wait: float | None = None, identity: list[int] | None
                 return Removal([], None, gone_before=True)
             return Removal([], retained_words(root, [f"its removal lock could not be taken ({error.strerror})"]),
                            left=root, cause=CAUSE_UNREADABLE)
-        return _removal(root, locked, wait=wait, identity=identity, expect=expect, before=before)
+        return _removal(root, locked, wait=wait, identity=identity, token=token, expect=expect, before=before)
 
 
-def _removal(root: Path, locked: bool, *, wait, identity, expect: bool, before) -> Removal:
+def _removal(root: Path, locked: bool, *, wait, identity, token, expect: bool, before) -> Removal:
     if gone(root):
         return Removal([], None, gone_before=True)
     if not locked:
@@ -361,7 +362,11 @@ def _removal(root: Path, locked: bool, *, wait, identity, expect: bool, before) 
         return Removal([], retained_words(root, [str(error)]), left=root, cause=CAUSE_UNREADABLE)
     recorded = scratch.data["root"]["identity"]
     if identity is not None and recorded != identity:
-        return Removal([], retained_words(root, ["its record names another folder than the one leased"]),
+        return Removal([], retained_words(root, ["its record names another folder than the one made"]),
+                       left=root, cause=CAUSE_CHANGED)
+    created = pool_fence.created(scratch)
+    if identity is not None and (created is None or (token is not None and created["token"] != token)):
+        return Removal([], retained_words(root, ["its record does not prove the framework made this very folder"]),
                        left=root, cause=CAUSE_CHANGED)
     if before is not None:
         reasons, cause = before(scratch)
@@ -387,7 +392,7 @@ def _removal(root: Path, locked: bool, *, wait, identity, expect: bool, before) 
         return Removal(lines, retained_words(root, reasons), transient=transient, left=root,
                        cause=CAUSE_ENDING if transient else CAUSE_SETTLE)
     try:
-        if identity is not None and (nested := nested_refusal(root, recorded)) is not None:
+        if before is not None and (nested := nested_refusal(root, recorded)) is not None:
             return Removal(lines, retained_words(root, [nested]), left=root, cause=CAUSE_NESTED)
         target, refused = _rename_aside(root, recorded)
     except OSError as error:
@@ -420,12 +425,24 @@ def _plain(root: Path) -> Removal:
     return _delete(root, root, [])
 
 
-def remove(root: Path, *, wait: float | None = None, marked: bool = False) -> tuple[list[str], str | None]:
+def remove(root: Path, *, wait: float | None = None, made: dict | None = None) -> tuple[list[str], str | None]:
     """``removal`` as every foreground teardown takes it: the carry's lines, and None once the root is removed (or
-    was already gone), or the words that name the kept root and why. ``marked``: the caller marked this root, so a
-    root found without its scratch folder is kept."""
-    outcome = removal(root, wait=wait, marked=marked)
+    was already gone), or the words that name the kept root and why. ``made``: the root this cleanup made, its
+    identity and creation token (``made_binding``, or kept by the creator); only that folder is then removed."""
+    if made is not None and (not isinstance(made.get("token"), str) or not isinstance(made.get("identity"), list)):
+        return [], retained_words(Path(os.path.abspath(root)),
+                                  ["its cleanup carries no whole binding to the folder made"])
+    outcome = removal(root, wait=wait, identity=None if made is None else made["identity"],
+                      token=None if made is None else made["token"])
     return outcome.lines, outcome.words
+
+
+def made_binding(root: Path) -> dict | None:
+    """What a framework cleanup carries to its removal, read from the root it has just made and marked: the root's
+    identity and its creation token; None for a root whose record does not carry the creation evidence."""
+    scratch = pool_fence._read(root)
+    created = pool_fence.created(scratch)
+    return None if created is None else dict(identity=scratch.data["root"]["identity"], token=created["token"])
 
 
 HOLD_TEXT = 300  # a retained reason's longest text

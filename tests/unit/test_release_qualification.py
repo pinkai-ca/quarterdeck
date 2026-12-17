@@ -332,7 +332,7 @@ def test_wrong_adapter_version_is_refused_before_reservation(candidate, monkeypa
 
 
 def test_failed_teardown_is_retained_with_the_uncertain_case(candidate, monkeypatch):
-    monkeypatch.setattr(daily_live, '_release', lambda server, parent: 'generated teardown did not complete')
+    monkeypatch.setattr(daily_live, '_release', lambda server, parent, **kwargs: 'generated teardown did not complete')
 
     def measure(*args):
         raise ValueError('generated failure')

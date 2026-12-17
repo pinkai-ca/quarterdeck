@@ -44,6 +44,7 @@ from dataclasses import dataclass
 import fcntl
 import json
 import os
+import secrets
 from pathlib import Path
 import stat
 import tomllib
@@ -164,20 +165,22 @@ CREATORS = ("daily-live", "drill", "drill-drydock")  # the framework's own scrat
 
 def creation(by: str, origin: Path | None) -> dict:
     """The creation evidence a framework creator passes to ``mark`` for a root it has just made itself: which
-    creator, and the creating ship's runtime by path and identity. None stands for no creating ship: a drill with
+    creator, a token of this root's own (kept by the creator to bind its removal), and the creating ship's runtime
+    by path and identity. None stands for no creating ship: a drill with
     none, or a runtime that is not a folder of this user's own now (its decisions then stay in the root's receipt)."""
     if by not in CREATORS:
         raise ShipError(f"{by!r} is not a framework creator of scratch")
+    token = secrets.token_hex(16)  # this root's own: a later folder at the same device and inode never has it
     if origin is None:
-        return dict(by=by, origin=None)
+        return dict(by=by, origin=None, token=token)
     origin = _absolute(origin)
     try:
         info = origin.lstat()
     except OSError:
-        return dict(by=by, origin=None)
+        return dict(by=by, origin=None, token=token)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        return dict(by=by, origin=None)
-    return dict(by=by, origin=dict(runtime=str(origin), identity=_identity(info)))
+        return dict(by=by, origin=None, token=token)
+    return dict(by=by, origin=dict(runtime=str(origin), identity=_identity(info)), token=token)
 
 
 def created(scratch: Scratch) -> dict | None:
@@ -187,7 +190,8 @@ def created(scratch: Scratch) -> dict | None:
     found = scratch.data.get("created")
     root = scratch.data["root"]
     if (not isinstance(found, dict) or found.get("by") not in CREATORS or found.get("identity") != root.get("identity")
-            or found.get("uid") != os.getuid() or found.get("uid") != root.get("uid")):
+            or found.get("uid") != os.getuid() or found.get("uid") != root.get("uid")
+            or not isinstance(found.get("token"), str) or len(found["token"]) != 32):
         return None
     origin = found.get("origin")
     if origin is not None and (not isinstance(origin, dict) or not isinstance(origin.get("runtime"), str)
@@ -212,7 +216,8 @@ def mark(root: Path, *, life: int | None = None, created: dict | None = None) ->
 
     root = _absolute(root)
     lease = disposable_lease.initial(life)
-    if created is not None and (not isinstance(created, dict) or created.get("by") not in CREATORS):
+    if created is not None and (not isinstance(created, dict) or created.get("by") not in CREATORS
+                                or not isinstance(created.get("token"), str)):
         raise ShipError(f"{created!r} is not a framework creator's evidence; nothing was marked")
     info = _owned_directory(root, private=False)
     scratch = root / SCRATCH

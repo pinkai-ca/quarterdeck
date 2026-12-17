@@ -428,14 +428,14 @@ def start_private(tmux: Tmux) -> None:
                 os.environ[key] = value
 
 
-def _release(tmux: Tmux | None, parent: Path | None, *, marked: bool = False) -> str | None:
+def _release(tmux: Tmux | None, parent: Path | None, *, made: dict | None = None) -> str | None:
     """Close the private server, which ends the check's panes, then carry every renewal of the copy before its
     scratch is removed (scratch_teardown); a copy that keeps one stays whole, and the words say where and why."""
     if tmux is not None and not tmux.close():
         return f"private tmux retained: {tmux.held}; ship retained at {parent}"
     if parent is not None:
         from . import scratch_teardown
-        _, retained = scratch_teardown.remove(parent, marked=marked)
+        _, retained = scratch_teardown.remove(parent, made=made)
         return retained
     return None
 
@@ -539,7 +539,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         return CheckRun(program, None, '', not_tested=_no_pool_reason(program))
     parent = root / f"qd-daily-live-{secrets.token_hex(8)}"
     owned = None
-    marked = False  # set once this check has marked its own root: from then on a root found unmarked is kept
+    made = None  # the root this check made, by device and inode and creation token, carried to its removal
     tmux = None
     code: int | None = None
     output = ""
@@ -555,6 +555,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     try:
         parent.mkdir(mode=0o700, parents=True, exist_ok=False)
         owned = parent
+        from . import pool_fence
+        created_as = list(pool_fence._identity(parent.lstat()))  # the folder this check just made
         folder = parent / origin.folder.name
         shutil.copytree(origin.folder, folder, symlinks=True,
                         ignore=shutil.ignore_patterns("runtime", ".git", "__pycache__"))
@@ -571,8 +573,11 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
             declaration = shipmod.edit(declaration, f'seats.{name}', 'cwd', str(workspace))
         durable.replace_file(folder / 'ship.toml', declaration)
         from . import pool_fence
-        pool_fence.mark(parent, created=pool_fence.creation('daily-live', origin.runtime))  # made just above
-        marked = True
+        creation = pool_fence.creation('daily-live', origin.runtime)
+        pool_fence.mark(parent, created=creation)  # made just above
+        # From here the root is removed only as the folder made, with this creation's token: a failure before the
+        # mark keeps the plain removal of an unmarked root.
+        made = dict(identity=created_as, token=creation["token"])
         pool_fence.stage_copy(parent, folder, origin.folder, socket=None)  # before anything of it starts
         copied = shipmod.load(folder)
         # The copy left its runtime behind: make it as any ship's is made, fence first, before anything of it is
@@ -674,7 +679,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
                 output = _bounded('check did not finish: its program would not have run in its private home at: '
                                   + ', '.join(stage for stage, verdict in home.items() if verdict == 'not private'))
         try:
-            retained = _release(tmux, owned, marked=marked)
+            retained = _release(tmux, owned, made=made)
         except OSError as error:
             retained = f"throwaway retained at {parent}: {error}"
         if after_teardown is not None:

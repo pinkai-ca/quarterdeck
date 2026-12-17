@@ -562,10 +562,19 @@ def test_a_held_home_stays_named_beside_a_seat_kept_for_its_program(shared, monk
     assert "held for its renewal" in retained and shared.root.exists()
 
 
-def test_a_marked_root_found_without_its_scratch_is_kept_by_a_caller_that_marked_it(shared, monkeypatch, order):
-    shutil.rmtree(shared.root / pool_fence.SCRATCH)
-    lines, retained = scratch_teardown.remove(shared.root, marked=True)
+def test_a_root_found_without_its_scratch_is_kept_by_a_cleanup_bound_to_it(shared, monkeypatch, order):
+    made = dict(identity=pool_fence._read(shared.root).data["root"]["identity"], token="0" * 32)
+    os.rename(shared.root / pool_fence.SCRATCH, shared.root.parent / "scratch-folder-aside")
+    lines, retained = scratch_teardown.remove(shared.root, made=made)
     assert retained and "not proved the root made" in retained and shared.root.exists() and order == []
+
+
+def test_a_cleanup_bound_to_its_root_keeps_one_without_creation_evidence(shared, monkeypatch, order):
+    seated(monkeypatch, shared)
+    made = dict(identity=pool_fence._read(shared.root).data["root"]["identity"], token="0" * 32)
+    lines, retained = scratch_teardown.remove(shared.root, made=made)
+    assert retained and "does not prove the framework made this very folder" in retained
+    assert shared.root.exists() and order == []
 
 
 def test_the_foreground_teardown_never_removes_a_folder_put_in_the_roots_place(shared, monkeypatch, order):
@@ -573,5 +582,5 @@ def test_the_foreground_teardown_never_removes_a_folder_put_in_the_roots_place(s
     standing = shared.root.parent / "standing-aside"
     os.rename(shared.root, standing)
     shutil.copytree(standing, shared.root, symlinks=True)  # same contents, another folder
-    lines, retained = scratch_teardown.remove(shared.root, marked=True)
+    lines, retained = scratch_teardown.remove(shared.root)
     assert retained and shared.root.exists() and standing.exists() and order == []

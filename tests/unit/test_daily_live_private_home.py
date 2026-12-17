@@ -268,7 +268,7 @@ harness = "antigravity"
 pool = "generated"
 ''')
     origin = load(origin_folder)
-    monkeypatch.setattr(pool_fence, 'mark', lambda *args: None)
+    monkeypatch.setattr(pool_fence, 'mark', lambda *args, **kwargs: None)
     monkeypatch.setattr(pool_fence, 'stage_copy', lambda *args, **kw: None)
     monkeypatch.setattr(pool_fence, 'bind_socket', lambda *args: None)
     monkeypatch.setattr(shipmod, 'fence', lambda *args: None)
@@ -278,7 +278,7 @@ pool = "generated"
         pytest.fail('the named exception is given no private environment') if environment is not None
         else SimpleNamespace(socket='generated', close=lambda: True)))
     monkeypatch.setattr(daily_live, 'start_private', lambda tmux: None)
-    monkeypatch.setattr(daily_live, '_release', lambda tmux, folder: None)
+    monkeypatch.setattr(daily_live, '_release', lambda tmux, folder, **kwargs: None)
     monkeypatch.setattr(disposable_lease, 'admit', lambda *args: None)
     monkeypatch.setattr(disposable_lease, 'pin_server', lambda *args: None)
 

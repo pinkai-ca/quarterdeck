@@ -122,8 +122,8 @@ def test_a_dated_reason_delays_the_folder_not_the_expiry_and_needs_no_other_laun
     scratch_teardown.retain(t.root, "evidence kept for its reader", until)
     expired_at = []
     expire = lease.expire
-    monkeypatch.setattr(lease, "expire", lambda scratch, lease_: expired_at.append(lease.clock()) or expire(
-        scratch, lease_))
+    monkeypatch.setattr(lease, "expire", lambda scratch, lease_, **kwargs: expired_at.append(lease.clock()) or expire(
+        scratch, lease_, **kwargs))
     past(t, made.world)
     assert lease.run_timer(t.root) == "expired"
     assert expired_at and expired_at[0] < until, "the processes ended at the deadline"
@@ -270,7 +270,7 @@ def test_a_program_still_ending_at_its_first_teardown_is_read_again_at_the_expir
     t = made.make()
     carry = Carry([("desk", credential.KEPT_PROGRAM)], [])
     monkeypatch.setattr(credential, "carry_before_teardown", carry)
-    lines, retained = scratch_teardown.remove(t.root, marked=True)  # the check's own teardown, its program exiting
+    lines, retained = scratch_teardown.remove(t.root, made=scratch_teardown.made_binding(t.root))  # its program exiting
     assert "desk: its program's end is not proved" in retained and "renewal" not in retained and t.folder.is_dir()
     past(t, made.world)
     assert lease.run_timer(t.root) == "expired"
@@ -316,7 +316,7 @@ def test_a_root_its_own_teardown_already_removed_is_logged_and_never_alerts(made
     t = made.make()
     past(t, made.world)
     first = expire_only(t.root)
-    assert scratch_teardown.remove(t.root, marked=True)[1] is None
+    assert scratch_teardown.remove(t.root, made=scratch_teardown.made_binding(t.root))[1] is None
     assert lease.conclude(t.root, first) == "already removed"
     assert [row["decision"] for row in log(t.runtime)] == ["already removed"] and lease.alerts(t.runtime) == []
 
@@ -332,7 +332,7 @@ def test_a_partial_removal_by_any_teardown_stays_named_until_what_is_left_is_gon
         raise OSError(16, "synthetic busy")
 
     monkeypatch.setattr(scratch_teardown.shutil, "rmtree", partly)
-    lines, retained = scratch_teardown.remove(t.root, marked=True)  # the foreground's own removal
+    lines, retained = scratch_teardown.remove(t.root, made=scratch_teardown.made_binding(t.root))  # the foreground
     (left,) = t.root.parent.glob(f".{t.root.name}.removing-*")
     assert "not removed whole" in retained and str(left) in retained
     assert lease.alerts(t.runtime) == [f"scratch {t.root}: not removed whole; what is left stays at {left}"]
@@ -392,8 +392,10 @@ def test_a_drill_with_no_creating_ship_keeps_its_decision_in_the_timer_output(ma
 
 def test_a_creating_ship_replaced_since_the_creation_is_told_nothing(made):
     t = made.make()
-    shutil.rmtree(t.runtime)
-    t.runtime.mkdir()
+    fresh = t.runtime.parent / "fresh"
+    fresh.mkdir()
+    os.rename(t.runtime, t.runtime.parent / "old")  # the old folder stays, so its inode is not reused
+    os.rename(fresh, t.runtime)
     past(t, made.world)
     assert lease.run_timer(t.root) == "expired"
     assert scratch_teardown.gone(t.root) and log(t.runtime) == []
@@ -409,7 +411,7 @@ def test_the_status_line_names_a_kept_throwaway_right_after_the_disk_alerts(made
     summaries = [group.summary for group in groups]
     shown = groups[summaries.index("1 disk alert") + 1]
     assert shown.summary == "1 throwaway alert"
-    assert shown.items == (f"scratch {t.root}: kept, {scratch_teardown.CAUSE_SETTLE}",)
+    assert shown.details == (f"scratch {t.root}: kept, {scratch_teardown.CAUSE_SETTLE}",)
 
 
 @pytest.mark.parametrize("when", ["before the deadline", "at the deadline"])
@@ -448,3 +450,46 @@ def test_a_scratch_folder_gone_at_the_expiry_is_told_and_never_removed(made, mon
     assert lease.run_timer(t.root) == "root not proved"
     assert t.folder.is_dir()
     assert [(row["decision"], row["cause"]) for row in log(t.runtime)] == [("kept", scratch_teardown.CAUSE_CHANGED)]
+
+
+# -- the foreground bound to the very folder it made ------------------------------------------------------------------
+
+def test_the_foreground_never_removes_a_marked_project_put_at_its_root(made):
+    t = made.make()
+    binding = scratch_teardown.made_binding(t.root)
+    aside = t.root.parent / "aside"
+    os.rename(t.root, aside)
+    t.root.mkdir(mode=0o700)
+    pool_fence.mark(t.root)  # a user's disposable project, correctly marked, at the same path
+    lines, retained = scratch_teardown.remove(t.root, made=binding)
+    assert retained and "another folder than the one made" in retained
+    assert (t.root / pool_fence.SCRATCH).is_dir() and (aside / "throwaway").is_dir()
+
+
+def test_the_foreground_never_removes_a_folder_with_another_creation_token(made):
+    t = made.make()
+    binding = scratch_teardown.made_binding(t.root)
+    rewrite(t.root, lambda data: data["created"].update(token="f" * 32))  # as a reused inode would carry
+    lines, retained = scratch_teardown.remove(t.root, made=binding)
+    assert retained and "does not prove the framework made this very folder" in retained and t.folder.is_dir()
+
+
+def test_the_foreground_bound_to_its_root_removes_it(made):
+    t = made.make()
+    assert scratch_teardown.remove(t.root, made=scratch_teardown.made_binding(t.root)) == ([], None)
+    assert scratch_teardown.gone(t.root)
+
+
+def test_an_unmarked_root_left_by_a_failed_first_setup_is_still_removed(made):
+    root = made.world.tmp / "qd-daily-live-unmarked"
+    (root / "throwaway").mkdir(parents=True)
+    assert scratch_teardown.remove(root) == ([], None)
+    assert scratch_teardown.gone(root)
+
+
+def test_a_creation_token_is_the_roots_own(made):
+    first, second = (pool_fence.creation("daily-live", None) for _ in range(2))
+    assert len(first["token"]) == 32 and first["token"] != second["token"]
+    t = made.make()
+    rewrite(t.root, lambda data: data["created"].pop("token"))
+    assert pool_fence.created(pool_fence._read(t.root)) is None, "evidence without its token proves nothing"

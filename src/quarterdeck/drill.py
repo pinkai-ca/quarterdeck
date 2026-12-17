@@ -758,6 +758,10 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
     else:
         ship, folder = temporary_copy(ship)
         tmux = Tmux.for_ship(ship)
+    try:  # the root just made, by identity and creation token: only that folder is removed below
+        made = scratch_teardown.made_binding(folder)
+    except ShipError:
+        made = None
     retained, failure = None, None
     try:
         if life is not None:
@@ -791,7 +795,7 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                     if private and not tmux.close():
                         raise TmuxError(f'private drill cleanup held: {tmux.held}; retained ship {ship.folder}')
                     # Its programs are ended: every renewal is carried before anything of the scratch goes.
-                    _, retained = scratch_teardown.remove(folder, marked=True)
+                    _, retained = scratch_teardown.remove(folder, made=made)
                     if retained and failure is not None:
                         failure.add_note(retained)
         finally:

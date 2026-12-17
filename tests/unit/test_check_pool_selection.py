@@ -276,7 +276,7 @@ def declaration(tmp_path, code='code = "checkout"'):
 def test_invoke_rechecks_the_copied_pool_before_preparing_a_throwaway(tmp_path, monkeypatch):
     origin = declaration(tmp_path)
     origin.file.write_text(origin.file.read_text().split('[pools.plain]')[0])
-    monkeypatch.setattr(daily_live, '_release', lambda tmux, folder: None)
+    monkeypatch.setattr(daily_live, '_release', lambda tmux, folder, **kwargs: None)
     monkeypatch.setattr(daily_live, 'open_private', forbidden)
     monkeypatch.setattr(pool_fence, 'mark', forbidden)
     run = daily_live.invoke(origin, 'codex', tmp_path / 'scratch')
@@ -295,12 +295,12 @@ def test_invoke_rechecks_the_copied_pool_before_preparing_a_throwaway(tmp_path, 
 
 def test_nightly_child_uses_the_preflight_pool_with_a_key_declared_first(tmp_path, monkeypatch):
     origin = declaration(tmp_path, '')
-    monkeypatch.setattr(pool_fence, 'mark', lambda *args: None)
+    monkeypatch.setattr(pool_fence, 'mark', lambda *args, **kwargs: None)
     monkeypatch.setattr(pool_fence, 'stage_copy', lambda *args, **kw: None)
     monkeypatch.setattr(pool_fence, 'bind_socket', lambda *args: None)
     monkeypatch.setattr(ship, 'fence', lambda *args: None)
     monkeypatch.setattr(ship, 'stage_program_pin', lambda *args: None)
-    monkeypatch.setattr(daily_live, '_release', lambda tmux, folder: None)
+    monkeypatch.setattr(daily_live, '_release', lambda tmux, folder, **kwargs: None)
     monkeypatch.setattr(daily_live, '_child_env', lambda folder, socket, base=None: dict(base or {}))
     monkeypatch.setattr(install, 'stage_disposable_copy', lambda *args: tmp_path / 'unused-qd')
     monkeypatch.setattr(daily_live, 'open_private',
