@@ -1379,11 +1379,11 @@ class Collector:
         """bash-restart's own evidence beyond the record: the launch before the restart, and, on a release that
         restarts as a group (GROUPED_RESTART_VERSIONS), qd's teardown record of that launch as the seat holds it (its
         bytes, bounded, or None where there is none): the grouped proof needs its format 2 against BEFORE's identity."""
-        from .claude_background import GROUPED_RESTART_VERSIONS
+        from .claude_background import GROUPED_RESTART_VERSIONS, literal
         from .. import launch_teardown, trusted_files
 
         extra = dict(before=before)
-        if self.launch is not None and self.launch.get('version') in GROUPED_RESTART_VERSIONS:
+        if self.launch is not None and literal(self.launch.get('version'), GROUPED_RESTART_VERSIONS):
             try:
                 with open(self.seat.trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
                     raw = stream.read(launch_teardown.BOUND + 1)

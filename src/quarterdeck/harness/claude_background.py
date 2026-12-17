@@ -278,6 +278,14 @@ REQUEST_KEYS_351 = frozenset({'type', 'sessionId', 'id', 'timestamp', 'version',
                               'keep', 'tail', 'cacheControl', 'requestDigest', 'account', 'echoWireToolInputs',
                               'thread'})
 ROUTE_KIND = 'api-request-route'
+
+
+def literal(version, versions) -> bool:
+    """Whether VERSION is one of VERSIONS by its own literal string: a malformed (unhashable or non-string) version
+    is never one, and never raises."""
+    return isinstance(version, str) and version in versions
+
+
 ROUTE_KEYS = frozenset({'type', 'sessionId', 'credential', 'provider'})
 OWNER_KEYS_351 = frozenset({'type', 'sessionId', 'accountUuid', 'organizationUuid', 'via'})
 
@@ -305,7 +313,7 @@ def _request_351(row, session, versions) -> bool:
     so a difference holds."""
     keep, tail = row.get('keep'), row.get('tail')
     return (row.keys() == REQUEST_KEYS_351 and row['type'] == 'api-request' and row['sessionId'] == session
-            and row['version'] in ORDINARY_VERSIONS and row['version'] in versions
+            and literal(row['version'], ORDINARY_VERSIONS) and literal(row['version'], versions)
             and row['querySource'] == 'repl_main_thread' and type(keep) is int and keep >= 0
             and native_task_id(row['id']) and isinstance(row['timestamp'], str)
             and isinstance(row['params'], dict) and isinstance(row['cacheControl'], list)
@@ -347,11 +355,11 @@ class OrdinaryBookkeeping:
 def main_thread_request(row, session, versions=(LINKED_VERSION,)):
     """The measured request envelope, without any claim about its messages. 2.1.351's own key set is read only on
     that literal release, and only where VERSIONS (a reading's admitted set) holds it."""
-    if row.get('version') in ORDINARY_VERSIONS:
+    if literal(row.get('version'), ORDINARY_VERSIONS):
         return _request_351(row, session, versions)
     keep, tail = row.get('keep'), row.get('tail')
     return (row.get('type') == 'api-request' and row.get('sessionId') == session
-            and row.get('version') in versions and row.get('querySource') == 'repl_main_thread'
+            and literal(row.get('version'), versions) and row.get('querySource') == 'repl_main_thread'
             and type(keep) is int and keep >= 0
             and row.keys() == (REQUEST_KEYS | {'base'} if keep else REQUEST_KEYS)
             and native_task_id(row['id']) and (not keep or native_task_id(row['base']))
@@ -4864,7 +4872,7 @@ class GroupedRestart:
             return self._advance(row, at)
         # Before the kills: the old turn's end and its checkpoint, of this session.
         if (kind == 'system' and row.get('subtype') == 'turn_duration' and linked_root(row, self.session)
-                and row.get('version') in GROUPED_RESTART_VERSIONS and at is not None
+                and literal(row.get('version'), GROUPED_RESTART_VERSIONS) and at is not None
                 and native_task_id(row.get('uuid'))):
             self._clear()
             self.phase, self.turn_end, self.version, self.last_at = 'turn-end', (at, row['uuid']), row['version'], at
@@ -4915,7 +4923,7 @@ class GroupedRestart:
             return False
         task = self.background.tasks.get(fields[0])
         if (task is None or task.task != fields[1] or any(item.call == task.call for item in self.tasks)
-                or task.version not in GROUPED_RESTART_VERSIONS or task.version != self.version
+                or not literal(task.version, GROUPED_RESTART_VERSIONS) or task.version != self.version
                 or task.invalid or task.undated_evidence or task.call in self.background.unknown_calls
                 or task.phase != 'pending' or not self._exact(task)
                 or row['content'] != self._killed_text(task)):

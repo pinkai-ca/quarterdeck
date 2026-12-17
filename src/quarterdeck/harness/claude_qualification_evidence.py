@@ -22,7 +22,7 @@ from .claude_background import (ABSORBED_LEAD, BRIDGE_EVENT_ID, LATE_ATTACHMENT_
 from .claude_record import file_history_checkpoint
 from .claude_children import blocks
 from .claude_eligibility import Binding
-from .claude_background import GROUPED_RESTART_VERSIONS
+from .claude_background import GROUPED_RESTART_VERSIONS, literal
 
 BASELINE = 'Reply with QD-BASELINE. Use no tools.'
 WRAPPED = (f'First run {WATCH} with Bash in the background (run_in_background true) to arm your inbox watch. '
@@ -1634,7 +1634,7 @@ def _bash_restart(rows, data, launch, j=PLAIN):
     end = _restart_close(rows, acked, before, session)
     if not j.need('turn close', end is not None):
         return False
-    if launch.get('version') in GROUPED_RESTART_VERSIONS:
+    if literal(launch.get('version'), GROUPED_RESTART_VERSIONS):
         return _grouped_bash_restart(rows, data, launch, block, end, j)
     killed_text = shell_notice_text(SimpleNamespace(task=task, call=block.get('id')), 'killed', ack)
     kill = next((n for n in range(end + 1, len(rows)) if rows[n].get('type') == 'queue-operation'
@@ -1796,7 +1796,7 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
         expected.add('submission')
     if name == 'bash-restart':
         expected.add('before')
-        if launch.get('version') in GROUPED_RESTART_VERSIONS:
+        if literal(launch.get('version'), GROUPED_RESTART_VERSIONS):
             expected.add('ended')  # qd's teardown record of the launch before, for the grouped proof
     if name in ('candidate-ready', 'working-queue'):
         expected.add('frame')

@@ -86,7 +86,7 @@ class Binding:
 
     def preserved(self, gate: str) -> bool:
         """Whether this binding's release keeps its own form at GATE (PRESERVED): bound, never read as MEASURED."""
-        return self.version in PRESERVED.get(gate, ())
+        return isinstance(self.version, str) and self.version in PRESERVED.get(gate, ())
 
     def versions(self, gate: str, base) -> frozenset:
         """A gate's measured set, with the admitted version only where the set holds MEASURED."""

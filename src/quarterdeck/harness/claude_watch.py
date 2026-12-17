@@ -465,13 +465,13 @@ def grouped_restarts(record, facts, launch, history) -> frozenset:
     end before it and the carrier at or after it are required. Once the seat is launched again, the earlier stop's
     launch is no longer the previous one and qd's teardown record names a later launch: it holds for the record's
     life, by design, as restart_watches does. Nothing older than the latest restart is credited."""
-    from .claude_background import GROUPED_RESTART_VERSIONS
+    from .claude_background import GROUPED_RESTART_VERSIONS, literal
     from .claude_children import launch_folder
     from .. import launch_teardown
 
     trusted = launch_folder(record)
     if (not facts or trusted is None or launch is None or launch.get('resume') != record.stem or len(history) < 2
-            or launch.get('version') not in GROUPED_RESTART_VERSIONS):
+            or not literal(launch.get('version'), GROUPED_RESTART_VERSIONS)):
         return frozenset()
     try:
         if history[-1][0] != _timestamp(launch['at']):
@@ -488,9 +488,9 @@ def grouped_proof(facts, version, previous, boundary, ended) -> frozenset:
     release check (its own capture of the restarted seat): the indexes of FACTS whose join lies between the previous
     launch (started at PREVIOUS) and the current one (started at BOUNDARY, on VERSION), where ENDED says qd's teardown
     record names that previous launch in format 2."""
-    from .claude_background import GROUPED_RESTART_VERSIONS
+    from .claude_background import GROUPED_RESTART_VERSIONS, literal
 
-    if not ended or version not in GROUPED_RESTART_VERSIONS or previous is None or boundary is None:
+    if not ended or not literal(version, GROUPED_RESTART_VERSIONS) or previous is None or boundary is None:
         return frozenset()
     proved = set()
     for index, fact in enumerate(facts):

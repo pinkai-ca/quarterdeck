@@ -236,3 +236,34 @@ def test_older_releases_read_their_own_bookkeeping_as_ever(tmp_path):
     read = readings(tmp_path, earlier_turn() + [earlier])
     assert not read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
     assert background.OrdinaryBookkeeping(S).take(1, earlier) is False
+
+
+# -- malformed versions: never hashed, never admitted -------------------------------------------------------------
+
+MALFORMED = ([NEW], {'v': NEW}, 2351, None)
+
+
+@pytest.mark.parametrize('version', MALFORMED)
+def test_a_malformed_end_version_never_raises_nor_selects_the_2_1_351_block(version):
+    closing = end(NEW)
+    closing['version'] = version
+    assert after_turn._blocks('claude', closing, block()) is not None, 'the earlier block, which this is not'
+    assert after_turn._blocks('claude', closing, []) is None, 'an empty tail as ever'
+    codex = dict(type='event_msg', payload=dict(type='task_complete'), version=version)
+    assert after_turn._blocks('codex', codex, []) is None
+    assert after_turn._blocks('codex', codex, [dict(type='x')]) is not None, 'another program as before'
+
+
+@pytest.mark.parametrize('version', MALFORMED)
+def test_a_malformed_version_is_never_2_1_351_at_any_new_site(version):
+    assert not background.literal(version, background.ORDINARY_VERSIONS)
+    assert not background.main_thread_request(request(version=version), S, {NEW})
+    taken = background.OrdinaryBookkeeping(S)
+    assert taken.take(1, route()) and taken.take(2, dict(versioned(NEW), version=version)) is False
+    assert taken.held() == [1], 'a malformed row proves nothing'
+    joiner = background.GroupedRestart(SimpleNamespace(session=S, tasks={}, unknown_calls=set(),
+                                                       seen=lambda task, at: None))
+    turn_end = forms.row('system', 3, version, subtype='turn_duration', uuid=forms.END)
+    assert joiner.take(turn_end, forms.AT, queue_empty=True) is False and joiner.phase == 'idle'
+    from quarterdeck.harness import claude_watch
+    assert claude_watch.grouped_proof((), version, forms.AT, forms.AT, True) == frozenset()

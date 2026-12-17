@@ -81,7 +81,8 @@ def _session_rows(rows, block, session) -> bool:
 def _blocks(program, end, after) -> str | None:
     """Why the rows after a turn's end are not whole measured blocks, or None. Only kinds, field names, types and the
     one sessionId are looked at; no other value is read."""
-    block = VERSIONED_BLOCKS.get((program, end.get('version')), BLOCKS.get(program))
+    version = end.get('version')  # read as a literal string alone: a malformed one never selects a versioned block
+    block = (VERSIONED_BLOCKS.get((program, version)) if isinstance(version, str) else None) or BLOCKS.get(program)
     if not after:
         return None
     refused = f'its record holds {len(after)} row(s) after the end of its turn'
