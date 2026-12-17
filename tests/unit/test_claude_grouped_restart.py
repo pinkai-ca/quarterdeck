@@ -58,9 +58,21 @@ def carrier(seconds, *, parent=forms.END, content=AGGREGATE, version=NEW, **chan
     return row
 
 
-def sequence(*, routes=(False, False), dequeues=1, parent=forms.END, version=NEW, between=()):
+def exact_origin(version=NEW):
+    """The old launch's inbox watch as the release writes it: forms.started_watch's exactly acknowledged arm (the
+    measured guidance, the call's own row id and parent, the result's fields and its prompt), every row on VERSION.
+    forms.NEW is 2.1.331, so each row's version is set here. forms.origin's acknowledgement ends 'Synthetic.': it is
+    inexact, and an inexact watch is never a task the grouped stop proves (GroupedRestart._exact)."""
+    rows = forms.started_watch()
+    for row in rows:
+        if 'version' in row:
+            row['version'] = version
+    return rows
+
+
+def sequence(*, routes=(False, False), dequeues=1, parent=forms.END, version=NEW, between=(), watch=exact_origin):
     """The old launch's watch on NEW, its turn's end, then the grouped stop as measured (routes optional)."""
-    rows = forms.origin(NEW)
+    rows = watch()
     rows += [dict(type='last-prompt', sessionId=forms.SESSION, lastPrompt='Arm the inbox watch.', leafUuid=forms.END)]
     rows += [route()] if routes[0] else []
     rows += [dict(COST), forms.queue('enqueue', 4, content=forms.notice(killed=True))]
@@ -235,6 +247,30 @@ def test_a_route_row_at_either_measured_place_is_counted_as_bookkeeping(place):
     assert fact.routes == 1
 
 
+@pytest.mark.parametrize('place', [0, 1])
+@pytest.mark.parametrize('fault', ['added-key', 'missing-key', 'other-session', 'provider-type', 'repeated'])
+def test_a_malformed_or_repeated_route_row_never_completes_the_join(place, fault):
+    bg = stand_in('toolu_a')
+    joiner = background.GroupedRestart(bg)
+    rows = [*head(), forms.queue('enqueue', 4, content=killed(bg, 'toolu_a')), forms.queue('dequeue', 4.02),
+            forms.queue('enqueue', 4.7, content=AGGREGATE), forms.queue('dequeue', 4.8), carrier(4.81)]
+    bad = route()
+    if fault == 'added-key':
+        bad['extra'] = 'x'
+    elif fault == 'missing-key':
+        del bad['provider']
+    elif fault == 'other-session':
+        bad['sessionId'] = 'another-session'
+    elif fault == 'provider-type':
+        bad['provider'] = 7
+    at = 2 if place == 0 else 7
+    rows[at:at] = [route(), route()] if fault == 'repeated' else [bad]
+    feed(joiner, rows)
+    assert not joiner.completed
+    if place == 1:  # inside the join: it fails, and holds
+        assert joiner.failures
+
+
 def test_a_route_row_anywhere_else_fails_the_join():
     bg = stand_in('toolu_a')
     joiner = background.GroupedRestart(bg)
@@ -261,13 +297,16 @@ def proof(tmp_path, **options):
     return scope, path
 
 
-def test_the_immediately_previous_launch_with_its_format_two_teardown_proves_it(tmp_path):
+@pytest.mark.parametrize('routes', [0, 1, 2])
+def test_the_immediately_previous_launch_with_its_format_two_teardown_proves_it(tmp_path, routes):
+    """The lawful route rows (one at each measured place, counted by the join) are neutral here, as ruled for the
+    ordinary reader: the join alone judges a route's form and place."""
     scope, path = proof(tmp_path)
-    assert scope is not None and claude_watch.grouped_restarts(path, facts(), *scope) == {0}
+    assert scope is not None and claude_watch.grouped_restarts(path, facts(routes=routes), *scope) == {0}
 
 
 @pytest.mark.parametrize('case', ['format-one', 'no-teardown', 'teardown-of-another', 'third-launch',
-                                  'turn-before-previous', 'carrier-before-launch', 'route', 'other-version',
+                                  'turn-before-previous', 'carrier-before-launch', 'other-version',
                                   'called-two-launches-ago'])
 def test_every_lost_or_stale_proof_holds(tmp_path, case):
     options, fact = {}, facts()
@@ -285,8 +324,6 @@ def test_every_lost_or_stale_proof_holds(tmp_path, case):
         fact = facts(turn_end=PREVIOUS_AT - timedelta(seconds=1))
     elif case == 'carrier-before-launch':
         fact = facts(carrier_at=LAUNCH_AT - timedelta(seconds=0.1))
-    elif case == 'route':
-        fact = facts(routes=1)
     elif case == 'called-two-launches-ago':  # a task called before the previous launch began: never settled here
         fact = facts(called=PREVIOUS_AT - timedelta(seconds=1))
     else:
@@ -296,6 +333,14 @@ def test_every_lost_or_stale_proof_holds(tmp_path, case):
 
 
 # -- the readers, end to end under a binding that admits the release ----------------------------------------------
+
+def test_an_inexact_watch_origin_never_proves_the_grouped_stop(tmp_path):
+    """The same sequence with forms.origin's inexact acknowledgement: no proved task, so the stop stays unresolved."""
+    trusted(tmp_path)
+    read = reading(tmp_path, sequence(watch=lambda: forms.origin(NEW)))
+    assert read.found.skip_counts['queue-operation', 'task notification queue unresolved'] == 1
+    assert read.state.pending_tools is None and read.state.queue_error is not None
+
 
 def test_the_generated_sequence_settles_the_old_watch_in_every_reader(tmp_path):
     trusted(tmp_path)

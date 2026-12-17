@@ -1920,8 +1920,8 @@ class TaskNoticeQueue:
         any notice naming a Monitor call read on such a version, in a queue operation, a recorded notice row or a
         queued_command attachment."""
         kind = entry.get('type')
-        version = self.version if kind == 'queue-operation' else entry.get('version')
-        if version in MONITOR_MEASURED:
+        version = self.version if kind == 'queue-operation' else row_version(entry)
+        if literal(version, MONITOR_MEASURED):
             return False
         message = entry.get('message') if isinstance(entry.get('message'), dict) else {}
         content = message.get('content')
@@ -2049,7 +2049,7 @@ def user_notice(entry, binding=UNBOUND):
             and isinstance(origin['runId'], str) and bool(origin['runId']))
     if (entry.get('type') != 'user' or entry.get('isSidechain')
             or not known_origin
-            or entry.get('version') not in NOTICE_VERSIONS[('user', 'task-notification')]):
+            or not literal(entry.get('version'), NOTICE_VERSIONS[('user', 'task-notification')])):
         return False
     message = entry.get('message')
     if not isinstance(message, dict) or message.get('role') != 'user':

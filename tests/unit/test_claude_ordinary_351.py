@@ -175,7 +175,7 @@ def turn(*, routes=True, version=NEW):
             owner(), dict(type='atis-latch', sessionId=S, atis='l')]
     head += [route()] if routes else []
     root = forms.typed(1, 'ordinary-prompt', 'An ordinary input.')
-    root.update(version=version, uuid='ordinary-root')
+    root.update(version=version, uuid='ordinary-root', parentUuid=None)  # a native first root: its parent null
     reply = forms.row('assistant', 2, version, uuid='ordinary-reply', parentUuid='ordinary-root',
                       message=dict(role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Done.')]))
     closing = forms.row('system', 3, version, subtype='turn_duration', uuid=forms.END, parentUuid='ordinary-reply')
@@ -207,7 +207,7 @@ def test_the_route_rows_of_an_ordinary_turn_change_no_reading(tmp_path):
 def earlier_turn():
     """A turn of the launch before, on 2.1.331: the record a restart onto 2.1.351 continues."""
     root = forms.typed(-3, 'earlier-prompt', 'An earlier input.')
-    root.update(uuid='earlier-root')
+    root.update(uuid='earlier-root', parentUuid=None)  # a native first root: its parent null (claude.py:1439)
     reply = forms.row('assistant', -2, '2.1.331', uuid='earlier-reply', parentUuid='earlier-root',
                       message=dict(role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Done.')]))
     return [root, reply, forms.row('system', -1, '2.1.331', subtype='turn_duration', uuid='earlier-end',
@@ -290,7 +290,8 @@ def test_a_malformed_version_is_never_2_1_351_at_any_new_site(version):
 def held_everywhere(read):
     assert read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED] >= 1
     assert read.state.pending_tools is None
-    assert getattr(read.history, 'reason', None)
+    reason = getattr(read.history, 'reason', None)
+    assert reason and 'native origin missing' not in reason  # held by the bookkeeping, never by a malformed root
 
 
 @pytest.mark.parametrize('change', ['owner-added-key', 'owner-other-session', 'owner-older-form', 'owner-via-type'])

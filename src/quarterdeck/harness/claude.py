@@ -45,6 +45,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue,
                                 GROUPED_UNPROVED, GroupedRestart, OrdinaryBookkeeping,
                                 WatchCompletionQueue, bridge_link_event, bridge_pointer, bridge_status, row_version,
+                                literal,
                                 cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
                                 shell_notice_text, valid_request_hash)
@@ -591,7 +592,7 @@ class _RestartOpeningInput:
         from .claude_opening import VERSIONS
         message = row.get('message')
         text = prompt_text(row, self.binding)
-        return (row.get('type') == 'user' and linked_root(row, self.session) and row.get('version') in VERSIONS
+        return (row.get('type') == 'user' and linked_root(row, self.session) and literal(row.get('version'), VERSIONS)
                 and at is not None and native_task_id(row.get('uuid'))
                 and not row.keys() & {'isMeta', 'isCompactSummary', 'agentId'}
                 and isinstance(message, dict) and message.get('role') == 'user'
@@ -2265,7 +2266,7 @@ class QueueHold:
             self.stick('a row of another session')
         if version is not None and version != self.version:
             self.stick('a row of another version')
-        if version is not None and version not in measured:
+        if version is not None and not literal(version, measured):
             self.stick('a version the queue was not measured on')
         if entry.get('type') == 'system' and entry.get('subtype') == 'compact_boundary':
             self.stick('a compaction')
@@ -2343,7 +2344,7 @@ def queued_notice(entry: dict) -> str | None:
     """The measured queued_command notice receipt; no execution or input receipt is inferred."""
     attachment = entry.get('attachment')
     at = when(attachment.get('timestamp')) if isinstance(attachment, dict) else None
-    if (entry.get('type') != 'attachment' or entry.get('version') not in QUEUE_COMPLETION_VERSIONS
+    if (entry.get('type') != 'attachment' or not literal(entry.get('version'), QUEUE_COMPLETION_VERSIONS)
             or entry.get('isSidechain') is not False
             or not isinstance(attachment, dict) or attachment.get('type') != 'queued_command'
             or set(attachment) != {'type', 'commandMode', 'origin', 'prompt', 'runId',
@@ -4016,7 +4017,7 @@ class _Reader(JsonLinesReader):
                     and dated_row(at, watch) is not None):
                 self.last_input, self.last_input_at = '', at
                 self.watch_input_id = watch['promptId']
-                dequeued = watch.get('version') in self.binding.versions('watch', DEQUEUE_VERSIONS)
+                dequeued = literal(watch.get('version'), self.binding.versions('watch', DEQUEUE_VERSIONS))
                 version = watch.get('version') if dequeued else TYPED_PASTE_VERSION
                 self.open['watch_turn'] = _WatchTurn(self.watch_input_id, watch['uuid'], at, version=version)
                 self.open['watch_notice'] = watch['uuid']
@@ -4343,7 +4344,7 @@ class _Reader(JsonLinesReader):
     def complete_queue(self, entry: dict) -> None:
         """A native completed turn bounds the pending queue, never delivery or tool evidence."""
         at, session = when(entry.get('timestamp')), entry.get('sessionId')
-        if (entry.get('version') not in QUEUE_COMPLETION_VERSIONS or not self.completed_turns
+        if (not literal(entry.get('version'), QUEUE_COMPLETION_VERSIONS) or not self.completed_turns
                 or not self.completed_turns[-1].timed or at is None or at.tzinfo is None
                 or not isinstance(session, str) or not session):
             return
