@@ -3,10 +3,12 @@
 A crew seat's down of a live seat that holds a handoff from its current launch is refused (Seat.down), so that the
 handoff is used only by qd fresh, with the fresh start's own checks. A seat that must stop whatever its handoff (a
 stall, a loop, a refused conversation, a runaway) is stopped by a systems seat with this override. The act is
-written here before anything of the seat changes, and the handoffs it found are void from that moment: none of
-them counts for a fresh start again (counts), on any path, even when the act was cut short. The seat's next start is
-ordinary recovery, recorded once a new launch has started (recovered), and its next fresh start needs a new handoff.
-The status names every act until that recovery, and the captain is told once.
+written here before anything of the seat changes. A handoff that no longer counts is void from that moment
+(counts): by its id, and by the stopped launch's span, on any path, even when the act was cut short. The one reply
+that still counts is kept (preserved), not voided, and its delivery hold stays; a stop that does not end the seat
+does not take that back. Every other handoff the stop finds is void. The seat's next start is ordinary recovery,
+recorded once a new launch has started (recovered). The status names every act until that recovery, and the captain
+is told once. An old record with no preserved list loads as keeping none.
 
 One file per seat, written only under that seat's lifecycle claim: runtime/post/override-stop/<seat>.json.
 """
@@ -75,6 +77,10 @@ def load(runtime, seat) -> dict | None:
                 raise ValueError('act')
             if not _moment(act['launch']['at']) <= _moment(act['at']) <= _moment(act['until']):
                 raise ValueError('act times')
+            for key in ('preserved', 'indexed'):  # absent on a record written before a kept reply was named
+                if key in act and (not isinstance(act[key], list)
+                                   or any(not isinstance(item, str) for item in act[key])):
+                    raise ValueError(key)
     except (ValueError, TypeError, KeyError, AttributeError) as error:
         raise ShipError(UNREADABLE) from error
     return data
@@ -86,10 +92,15 @@ def _save(runtime, seat, data) -> None:
     durable.replace_file(target, json.dumps(data, sort_keys=True) + '\n')
 
 
+def _kept(act) -> list:
+    return [item for item in act.get('preserved', ()) if isinstance(item, str)]
+
+
 def counts(runtime, seat, handoff) -> bool:
     """Whether this handoff may still count for a fresh start: not one an override voided, by its id or as posted
-    by a launch an override stopped (between that launch's start and the act's last attempt). An unreadable record
-    voids every handoff of the seat: uncertainty never lets one count."""
+    by a launch an override stopped (between that launch's start and the act's last attempt). A reply the act kept
+    still counts, until a finished stop voids it. An unreadable record voids every handoff of the seat: uncertainty
+    never lets one count."""
     try:
         data = load(runtime, seat)
     except ShipError:
@@ -98,6 +109,8 @@ def counts(runtime, seat, handoff) -> bool:
         return True
     if handoff.id in data['voided']:
         return False
+    if any(handoff.id in _kept(act) for act in data['acts']):
+        return True
     at = handoff.at
     return not any(_moment(act['launch']['at']) <= at <= _moment(act['until']) for act in data['acts'])
 
@@ -116,24 +129,30 @@ def _now():
     return post.now()
 
 
-def begin(runtime, seat, *, caller, why, launch, handoffs) -> dict:
-    """Record the act, and void what it found, before anything of the seat changes. A second override of the same
-    launch, after one cut short, continues that act: its attempt is added, its first words and notice kept."""
+def begin(runtime, seat, *, caller, why, launch, handoffs, preserved=(), indexed=()) -> dict:
+    """Record the act before anything of the seat changes. Void what it found, except a reply that still counts:
+    that one is named on the act and is not added to the void list. A second override of the same launch, after one
+    cut short, continues that act: its attempt is added, its first words and notice kept, and the kept reply is the
+    one this call names."""
     data = load(runtime, seat) or dict(version=VERSION, seat=seat, voided=[], acts=[])
     now = _now().isoformat()
     identity = {key: launch.get(key) for key in ('pane', 'pid', 'at', 'start')}
+    found = set(handoffs)
+    kept = sorted(item for item in set(preserved) if item in found and item not in data['voided'])
+    indexed = sorted(set(indexed)) if kept else []
     act = data['acts'][-1] if data['acts'] else None
     if act is not None and act.get('recovery') is None and act['launch'] == identity and act['state'] != 'superseded':
         act['attempts'].append(dict(at=now, caller=caller, reason=why))
-        act['handoffs'] = sorted({*act['handoffs'], *handoffs})
-        act.update(until=now, state='asked')
+        act['handoffs'] = sorted({*act['handoffs'], *found})
+        act.update(until=now, state='asked', preserved=kept, indexed=indexed)
     else:
         if act is not None and act.get('recovery') is None:
             act['state'] = 'superseded'  # its launch is gone, by no recorded start: kept for audit
         act = dict(id=secrets.token_hex(8), caller=caller, reason=why, at=now, until=now, launch=identity,
-                   handoffs=sorted(handoffs), attempts=[], state='asked', notified=None, recovery=None)
+                   handoffs=sorted(found), preserved=kept, indexed=indexed, attempts=[], state='asked',
+                   notified=None, recovery=None)
         data['acts'] = (data['acts'] + [act])[-KEPT:]
-    data['voided'] = sorted({*data['voided'], *handoffs})
+    data['voided'] = sorted({*data['voided'], *(found - set(kept))})
     _save(runtime, seat, data)
     return act
 
@@ -149,28 +168,89 @@ def _update(runtime, seat, act_id, **fields) -> dict | None:
 
 
 def extend(runtime, seat, act_id, handoffs) -> None:
-    """A handoff found at the act's last check, before the window closes: void it too."""
+    """A handoff found at the act's last check, before the window closes: void it too, unless the act kept it."""
     data = load(runtime, seat)
     act = next(act for act in data['acts'] if act['id'] == act_id)
-    act['handoffs'] = sorted({*act['handoffs'], *handoffs})
+    found = set(handoffs)
+    act['handoffs'] = sorted({*act['handoffs'], *found})
     act['until'] = _now().isoformat()
-    data['voided'] = sorted({*data['voided'], *handoffs})
+    data['voided'] = sorted({*data['voided'], *(found - set(_kept(act)))})
     _save(runtime, seat, data)
+
+
+def note_found(runtime, seat, act_id, found, keep=None) -> None:
+    """Handoffs seen at the last check. Void every one except the reply begin kept and ``keep``, the reply the last
+    check still calls current. Neither is dropped until a stop that ends the seat settles: a failed stop must not
+    void the current reply or cancel its hold."""
+    data = load(runtime, seat)
+    act = next(act for act in data['acts'] if act['id'] == act_id)
+    found = set(found)
+    act['handoffs'] = sorted({*act['handoffs'], *found})
+    act['until'] = _now().isoformat()
+    protected = set(_kept(act))
+    if isinstance(keep, str):
+        protected.add(keep)
+    data['voided'] = sorted({*data['voided'], *(found - protected)})
+    _save(runtime, seat, data)
+
+
+def kept_for(runtime, seat, ending) -> tuple[set, set]:
+    """The preserved handoffs and indexed requests of the act that stopped this launch. Empty when none did, or the
+    record cannot be read."""
+    data = load(runtime, seat)
+    if not data or not ending:
+        return set(), set()
+    identity = {key: ending.get(key) for key in ('pane', 'pid', 'at', 'start')}
+    act = next((act for act in reversed(data['acts']) if act['launch'] == identity), None)
+    if act is None:
+        return set(), set()
+    preserved = {item for item in _kept(act) if item not in data['voided']}
+    indexed = {item for item in act.get('indexed', ()) if isinstance(item, str)}
+    return preserved, indexed
+
+
+def settle(runtime, seat, act_id, found, preserved) -> str | None:
+    """The stop ended the seat. Keep ``preserved`` when it is still one of the handoffs found; void every other
+    handoff the act names. Returns the id kept, or None."""
+    data = load(runtime, seat)
+    act = next(act for act in data['acts'] if act['id'] == act_id)
+    found = set(found) | set(act['handoffs'])
+    keep = preserved if isinstance(preserved, str) and preserved in found and preserved not in data['voided'] else None
+    previous = set(_kept(act))
+    act['handoffs'] = sorted(found)
+    act['preserved'] = [keep] if keep else []
+    if not keep or keep not in previous:
+        act['indexed'] = []
+    data['voided'] = sorted({*data['voided'], *(found - set(act['preserved']))})
+    _save(runtime, seat, data)
+    return keep
 
 
 def ended(runtime, seat, act_id, state, detail=None) -> None:
     _update(runtime, seat, act_id, state=state, detail=detail, ended_at=_now().isoformat())
 
 
+def _decision(act) -> str:
+    """What the notice and the status say was voided, and what still counts. The reason's own words are not in it."""
+    kept = _kept(act)
+    named = list(act['handoffs'])
+    if kept:
+        voided = ', '.join(item for item in named if item not in kept) or 'none'
+        current = ', '.join(kept)
+        return (f'Handoffs voided: {voided}. Still current: {current}; it counts for the fresh start that follows '
+                f'the stop while it stays the current reply.')
+    handoffs = ', '.join(named) or 'none could be named'
+    return f'Handoffs voided: {handoffs}; none of them counts for a fresh start again.'
+
+
 def notice(seat, act) -> str:
     """Sent before the stop: it says what was asked, never that the seat stopped, and points to the status."""
-    handoffs = ', '.join(act['handoffs']) or 'none could be named'
     again = (f' This is attempt {len(act["attempts"]) + 1} of the same stop; no notice of an earlier attempt is '
              'known to have reached you.' if act['attempts'] else '')
+    fresh = '' if _kept(act) else ' Its next fresh start needs a new handoff.'
     return (f'A stop of {seat} over its handoff was requested by {act["caller"]} with --override. Reason: '
-            f'{act["reason"]}. Handoffs voided: {handoffs}; none of them counts for a fresh start again. Whether and '
-            f'when {seat} ended is not known yet: qd status shows the outcome until its next start, which is ordinary '
-            f'recovery; its next fresh start needs a new handoff.{again}')
+            f'{act["reason"]}. {_decision(act)} Whether and when {seat} ended is not known yet: qd status shows the '
+            f'outcome until its next start, which is ordinary recovery.{fresh}{again}')
 
 
 def tell_captain(ship, seat, act) -> None:
@@ -223,7 +303,10 @@ def line(seat, act) -> str:
         text = f'{seat}: stop over its handoff by {who} failed{retried}: {act.get("detail") or "no detail"}'
     else:
         text = f'{seat}: stopped by {who} over its handoff{retried}'
-    text += '; its next start is ordinary recovery and its next fresh start needs a new handoff'
+    if _kept(act):
+        text += '; its current handoff still counts for the fresh start that follows while it stays current'
+    else:
+        text += '; its next start is ordinary recovery and its next fresh start needs a new handoff'
     if not act.get('notified'):
         text += '; the captain was not told'
     return text

@@ -190,16 +190,19 @@ def test_an_override_records_before_the_stop_voids_the_handoff_and_tells_the_cap
     monkeypatch.setattr(r.seat, '_retire_window', retiring)
     r.seat.down(caller=SYSTEMS, override='a runaway loop', cleared_by='qd down by spock')
     assert seen == ['asked'] and r.live['killed'] == ['%1']
-    act = override_stop.load(runtime, 'worker')['acts'][-1]
+    data = override_stop.load(runtime, 'worker')
+    act = data['acts'][-1]
     assert act['state'] == 'stopped' and reply.id in act['handoffs'] and act['recovery'] is None
-    assert not override_stop.counts(runtime, 'worker', reply)
+    assert reply.id in act['preserved'] and reply.id not in data['voided']
+    assert override_stop.counts(runtime, 'worker', reply)
     store = post.Store(runtime)
     told = [m for m in store.for_seat('kirk') if m.sender == post.SHIP]
     assert len(told) == 1 and 'was requested by spock' in told[0].body and 'a runaway loop' in told[0].body
     assert 'stopped' not in told[0].body.split('Reason:')[0]
+    assert 'Still current' in told[0].body and 'needs a new handoff' not in told[0].body
     assert override_stop.status(runtime, r.ship.seats) == [override_stop.line('worker', act)]
     hold = delivery_hold.load(runtime, 'worker')
-    assert hold is None or hold['state'] != 'holding'
+    assert hold['state'] == 'holding' and hold['handoff'] == reply.id
 
 
 @pytest.mark.parametrize('route', ['up', 'up --fresh'])
@@ -214,7 +217,8 @@ def test_the_next_start_is_ordinary_recovery_and_carries_no_voided_reply(tmp_pat
     r.seat.down(caller=SYSTEMS, override='a runaway loop', cleared_by='qd down by spock')
     if route == 'up --fresh':
         choice = compaction.current_reply(r.seat, post.Store(runtime), [reply], ())
-        assert choice.required and choice.handoff is None and 'voided' in choice.note
+        assert choice.required and choice.handoff == reply
+        assert delivery_hold.load(runtime, 'worker')['state'] == 'holding'
     proof = r.seat.up(resume=route == 'up')
     assert 'worker up in' in proof and len(r.launches) == 1
     act = override_stop.load(runtime, 'worker')['acts'][-1]
@@ -233,14 +237,51 @@ def test_a_cut_short_override_is_continued_without_a_second_notice(tmp_path, mon
     with pytest.raises(ShipError, match='synthetic cut'):
         r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
     act = override_stop.load(runtime, 'worker')['acts'][-1]
-    assert act['state'] == 'failed' and not override_stop.counts(runtime, 'worker', reply)
+    assert act['state'] == 'failed' and override_stop.counts(runtime, 'worker', reply)
+    assert reply.id in act['preserved'] and delivery_hold.load(runtime, 'worker')['state'] == 'holding'
     assert 'failed' in override_stop.status(runtime, r.ship.seats)[0]
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
     data = override_stop.load(runtime, 'worker')
     assert len(data['acts']) == 1 and len(data['acts'][0]['attempts']) == 1
     assert data['acts'][0]['state'] == 'stopped'
+    assert reply.id in data['acts'][0]['preserved'] and override_stop.counts(runtime, 'worker', reply)
+    assert delivery_hold.load(runtime, 'worker')['state'] == 'holding'
     assert len([m for m in post.Store(runtime).for_seat('kirk') if m.sender == post.SHIP]) == 1
+
+
+def test_a_released_later_turn_is_voided_including_when_the_stop_is_cut_short(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _, reply = counted(r, monkeypatch)
+    r.source.begin('Synthetic later input', 'synthetic-model', 'high')
+    r.source.end('Synthetic later reply')
+    data = compaction.load(runtime, 'worker')
+    compaction.release(data, 'a later turn took input')
+    compaction.save(runtime, 'worker', data)
+    monkeypatch.setattr(r.seat, '_retire_window', lambda launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
+    with pytest.raises(ShipError, match='synthetic cut'):
+        r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    recorded = override_stop.load(runtime, 'worker')
+    act = recorded['acts'][-1]
+    assert act['state'] == 'failed' and reply.id in recorded['voided'] and reply.id not in act['preserved']
+    assert not override_stop.counts(runtime, 'worker', reply)
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold is None or hold['state'] != 'holding'
+
+
+def test_an_unsettled_reply_is_not_preserved(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _, reply = counted(r, monkeypatch)
+    handoff_refresh._save(runtime, dict(version=1, seat='worker', order='ord-elsewhere', handoff='ord-other',
+                                       phase='starting', at=post.now().isoformat(),
+                                       launch=compaction.launch_key(r.seat), why='asked'))
+    r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    recorded = override_stop.load(runtime, 'worker')
+    assert reply.id in recorded['voided'] and reply.id not in recorded['acts'][-1]['preserved']
+    assert not override_stop.counts(runtime, 'worker', reply)
+    assert any(use.get('phase') == 'starting' for use in handoff_refresh.records(runtime))
 
 
 def test_an_unreadable_override_record_lets_no_handoff_count(tmp_path, monkeypatch):

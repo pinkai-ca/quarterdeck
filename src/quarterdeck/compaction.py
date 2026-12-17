@@ -1058,16 +1058,17 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
         return ReplyChoice(excluded=excluded)
     from . import override_stop
     try:
-        voided = override_stop.stopped(runtime, name, ending)
+        stopped = override_stop.stopped(runtime, name, ending)
+        kept, _indexed = override_stop.kept_for(runtime, name, ending) if stopped else (set(), set())
     except ShipError as error:
         raise held(str(error)) from None
-    if voided:
-        # A systems seat stopped the launch now ending over its handoff: no reply of it counts or is required, and
-        # none is typed. A start of that reply not yet settled is a hold of its own, and stands.
+    void_note = 'its handoff was voided when a systems seat stopped it; its open messages are indexed'
+    if stopped and not kept:
+        # A systems seat stopped the launch now ending over its handoff, and no reply of it still counts. None is
+        # typed. A start of that reply not yet settled is a hold of its own, and stands.
         if ours and (hold['state'] in ('taken', 'failed') or hold.get('started') and hold['state'] == 'cancelled'):
             raise held('a start of its voided compaction reply is not yet settled')
-        return ReplyChoice(required=True, excluded=excluded,
-                           note='its handoff was voided when a systems seat stopped it; its open messages are indexed')
+        return ReplyChoice(required=True, excluded=excluded, note=void_note)
     named = hold.get('publication', hold)['handoff'] if ours else None
     counted = (data or {}).get('source_launch')
     whole = isinstance(counted, dict) and all(counted.get(key) not in (None, '') for key in LAUNCH_KEYS)
@@ -1107,8 +1108,6 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
         raise held(f'the reply its compaction request {request.short} requires is in a start not yet settled')
     elif hold['state'] == 'done':
         raise held(f'the reply its compaction request {request.short} requires has already been used')
-    if not datetime.fromisoformat(launch['at']) <= request.at:
-        raise held(f'its compaction request {request.short} was not asked in the launch now ending')
     expected = [ref for ref in (data.get('reserved'), named) if ref]
     answering = sorted((m for m in replies if m.re == request.id), key=lambda m: (m.at, m.id))
     present = {m.id for m in answering}
@@ -1118,7 +1117,11 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
     if len(set(expected)) > 1:
         raise held(f'its reservation names {post.short_of(expected[0])} but its publication names '
                    f'{post.short_of(expected[1])} for its compaction request {request.short}')
+    if stopped and kept:
+        answering = [message for message in answering if message.id in kept]
     if not answering:
+        if stopped and kept:
+            return ReplyChoice(required=True, excluded=excluded, note=void_note)
         return ReplyChoice(required=True, excluded=excluded,
                            note=f'no reply to its compaction request {request.short} to carry')
     reply = answering[-1]
@@ -1127,6 +1130,14 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
         return ReplyChoice(required=True, excluded=excluded, note=f'{about} was refused by its provider')
     if not request.at < reply.at:
         raise held(f'{about} is not posted after its request')
+    if not datetime.fromisoformat(launch['at']) <= request.at:
+        # source_launch already matches this launch. observe copies that key onto a resume of the same
+        # conversation and refuses the copy for a fresh launch, so the index receipt is what carried the request.
+        from . import handoff_refresh
+        if not handoff_refresh.resume_transition(runtime, name, data, launch, request, reply):
+            if stopped and kept:
+                return ReplyChoice(required=True, excluded=excluded, note=void_note)
+            raise held(f'its compaction request {request.short} was not asked in the launch now ending')
     # The explicit start's own checks (handoff_refresh): its publication, superseded or not, in that launch, by
     # digest, posted in that program's own recorded turn, on this boot, and published after its post. A posting turn
     # that names no start proves no launch: it is never filled in from the launch it is checked against.
@@ -1145,6 +1156,13 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
     carried = next((m for m in roots if m.id == reply.id), None)
     if carried is None:
         raise held(f'{about} is not among the open messages this start carries')
+    # The stop's last check used this same proof. Carriage reads it again, including after a stop that failed
+    # and was then finished: the reply has to still be open on the joined record and last turn it was posted in.
+    from . import handoff_refresh
+    if not handoff_refresh.same_posting(seat, reply, evidence):
+        if stopped and reply.id in kept:
+            return ReplyChoice(required=True, excluded=excluded, note=void_note)
+        raise held(f'{about} does not match the joined record and last turn of its publication')
     return ReplyChoice(required=True, handoff=carried, excluded=excluded)
 
 

@@ -434,6 +434,74 @@ def _request_delivery(seat, launched, store, order, handoff_at, attempts):
     return direct, tuple(batches.values()) if len(batches) == 1 else ()
 
 
+def indexed_attempt(runtime, name, launch, order, *, before, attempts=None) -> bool:
+    """An index receipt for ``order`` on this launch, at or after the launch and the request, and at or before
+    ``before``.
+
+    The receipt is one attempt: result ``launch``, the index detail, this seat and message, and this pane, pid and
+    launched_at. A bare index file is not a receipt. A receipt before the launch, before the request, or after
+    ``before`` is not this carriage."""
+    from .post_threads import INDEXED_LAUNCH_DETAIL
+
+    pane = launch['pane'] if isinstance(launch, dict) else launch.pane
+    pid = launch['pid'] if isinstance(launch, dict) else launch.pid
+    at = launch['at'] if isinstance(launch, dict) else launch.at
+    try:
+        launch_at = at if isinstance(at, datetime) else datetime.fromisoformat(at)
+        if launch_at.tzinfo is None or launch_at.utcoffset() is None:
+            return False
+        opened = max(order.at, launch_at)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    found = attempts.for_message(order.id) if attempts is not None else post.Attempts(runtime).for_message(order.id)
+    return any(one.seat == name and one.result == 'launch' and one.detail == INDEXED_LAUNCH_DETAIL
+               and (one.pane, one.pid, one.launched_at) == (pane, pid, at)
+               and opened <= one.when <= before for one in found)
+
+
+def resume_carried(seat, launched, order, handoff, attempts=None) -> bool:
+    """Whether this launch's resume index carried ``order`` for the joined conversation before ``handoff`` was posted.
+
+    The launch names a resume id, the joined record's session is that id, and an index receipt falls at or after
+    the launch and the request and at or before the handoff. A fresh launch, another conversation, another launch
+    or another seat does not count.
+    Door results stay what they are: this is not request delivery for ``_request_delivery``."""
+    resume = getattr(launched, 'resume', None)
+    if not isinstance(resume, str) or not resume or datetime.fromisoformat(launched.at) > handoff.at:
+        return False
+    try:
+        record = seat.record()
+        session = seat.harness.session_id(record) if record is not None else None
+    except (OSError, ValueError, AttributeError, ShipError):
+        return False
+    if session != resume:
+        return False
+    return indexed_attempt(seat.ship.runtime, seat.name, launched, order, before=handoff.at, attempts=attempts)
+
+
+def resume_transition(runtime, name, data, launch, request, reply) -> bool:
+    """Whether the journal's own transition carried ``request`` into this launch before ``reply`` was posted.
+
+    ``observe`` copies ``source_launch`` onto a resume of the same conversation and refuses that copy for a fresh
+    launch, so a journal whose counted launch is this one, whose request is earlier, and whose source names that
+    conversation, is the transition. The index receipt on this launch has to fall at or after that launch and the
+    request, and at or before the reply.
+    """
+    counted = (data or {}).get('source_launch')
+    source = (data or {}).get('source') if isinstance(data, dict) else None
+    conversation = source.get('conversation') if isinstance(source, dict) else None
+    if (not isinstance(counted, dict) or not isinstance(conversation, str) or not conversation
+            or any(counted.get(key) != launch[key] for key in ('pane', 'pid', 'at'))):
+        return False
+    try:
+        launch_at = datetime.fromisoformat(launch['at'])
+    except (TypeError, ValueError):
+        return False
+    if not request.at < launch_at <= reply.at:
+        return False
+    return indexed_attempt(runtime, name, launch, request, before=reply.at)
+
+
 def lifecycle_hold(seat, *, acting=None, published=(), takeover=None) -> str | None:
     """Why the seat is held, or None. ``acting`` is a hand fresh start checking its own seat's handoff (end_proof):
     its own relaunch intent and its own request (``acting.request``) are not another change of it."""
@@ -582,7 +650,11 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None):
         order, handoff, owner = max(candidates, key=lambda candidate: (candidate[1].at, candidate[1].id))
         if expected is not None and handoff.id != expected:
             return None, 'its counted handoff no longer has the exact posting proof: a different handoff is current'
-        if not datetime.fromisoformat(launch.at) <= order.at < handoff.at:
+        launch_at = datetime.fromisoformat(launch.at)
+        # The request may predate a resume that indexed it. The handoff is still posted on this launch, after the
+        # request, and the receipt is that index, not a later attempt.
+        if not (order.at < handoff.at and launch_at <= handoff.at and (
+                launch_at <= order.at or resume_carried(seat, launch, order, handoff))):
             return None, 'its counted handoff is stale: the posting launch is no longer current'
         if held is not None and held['request'] == order.id:
             if held['state'] in ('taken', 'failed') or held.get('started') and held['state'] == 'cancelled':
@@ -606,6 +678,94 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None):
         return (order, handoff, evidence), None
     except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
         return None, 'its counted handoff evidence cannot be read'
+
+
+def preserved_candidate(seat, found):
+    """The reply a recorded override may keep, and its request: the one ``_explicit_handoff`` would select, when
+    that reply is among ``found``. ``(None, None)`` when the proof is missing, stale, unsettled or unreadable.
+    The raising wrapper is not called, so the stop is not held by the ordinary notice."""
+    try:
+        candidate, why = _explicit_handoff(seat, None, expected=None, own=None)
+    except (OSError, ValueError, ShipError):
+        return None, None
+    if why is not None or not candidate:
+        return None, None
+    order, handoff, _evidence = candidate
+    if handoff.id not in found:
+        return None, None
+    return handoff.id, order.id
+
+
+def same_posting(seat, handoff, evidence) -> bool:
+    """Whether ``handoff`` is still open on the joined record and last turn its publication names.
+
+    The comparisons are the ones ``check`` already makes: the reply is open, the publication's record path and
+    file identity are this join, and its input time is still the record's last input, with the turn closed and no
+    later turn. A seat that is down has no live join; the publication's own record is read only when that file's
+    identity is still the one the publication recorded. Missing or unreadable evidence is not current."""
+    if not isinstance(evidence, dict):
+        return False
+    posting = evidence.get('turn')
+    if not isinstance(posting, dict):
+        return False
+    try:
+        if not post.Store(seat.ship.runtime).is_open(handoff):
+            return False
+        record = seat.record()
+        named = posting.get('record')
+        if record is None and isinstance(named, str):
+            candidate = Path(named)
+            file_id = posting.get('file')
+            if (candidate.is_file() and isinstance(file_id, list)
+                    and list(_identity(candidate)[:2]) == file_id):
+                record = candidate
+        if record is None or posting.get('record') != str(record):
+            return False
+        before = _identity(record)
+        if posting.get('file', list(before[:2])) != list(before[:2]):
+            return False
+        state, _turns = seat.harness.read(record)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
+        return False
+    if state is None or state.turn_open is not False:
+        return False
+    input_at = posting.get('input_at')
+    if (not input_at or state.last_input_at is None
+            or datetime.fromisoformat(input_at) != state.last_input_at):
+        return False
+    if any(turn.timed and turn.started is not None and turn.started > handoff.at for turn in state.completed_turns):
+        return False
+    if state.failure is not None or getattr(state, 'error_hold', None):
+        return False
+    return True
+
+
+def still_current(seat, handoff_id) -> bool:
+    """Whether ``handoff_id`` is still the open published reply after this stop's own disarm.
+
+    The reservation is already released by the stop. What remains is the delivery hold's publication for this
+    launch, on the same joined record and last turn (``same_posting``). A newer reply is current only when that
+    publication names it. Missing or unreadable evidence is not current. Carriage reads the same proof again."""
+    from . import delivery_hold
+
+    runtime = seat.ship.runtime
+    try:
+        handoff = post.Store(runtime).get(handoff_id)
+        hold = delivery_hold.load(runtime, seat.name)
+        launched = seat.launched()
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
+        return False
+    if launched is None or hold is None:
+        return False
+    if (handoff.kind, handoff.sender, handoff.to) != ('order', seat.name, seat.name):
+        return False
+    launch = dict(pane=launched.pane, pid=launched.pid, at=launched.at)
+    evidence = delivery_hold.publication(hold, handoff_id)
+    if (evidence is None or hold.get('handoff') != handoff_id
+            or (evidence.get('request'), evidence.get('launch'), evidence.get('digest'))
+            != (handoff.re, launch, delivery_hold.digest(handoff))):
+        return False
+    return same_posting(seat, handoff, evidence)
 
 
 def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handoff_closed_at):
@@ -794,7 +954,11 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     if handoff_id in refusal.excluded(service.runtime, seat.name):
         return None, f'its provider refused the turn that took {handoff_id}; it is withheld'
     launched = seat.launched()
-    if launched is None or not seat.is_up or datetime.fromisoformat(launched.at) > order.at:
+    launch_at = datetime.fromisoformat(launched.at) if launched is not None else None
+    # A request indexed by this launch's resume may predate the launch. The handoff is still of this launch, and
+    # the receipt has to precede it. Any other earlier request is not addressed to the launch that runs now.
+    if (launched is None or not seat.is_up or launch_at > handoff.at or (
+            launch_at > order.at and not resume_carried(seat, launched, order, handoff, attempts))):
         return None, 'the request is not addressed to the launch that runs now'
     record = seat.record()
     if record is None:

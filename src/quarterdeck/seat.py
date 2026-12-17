@@ -2713,7 +2713,7 @@ class Seat:
             finally:
                 self._down_guard = None
             if guard is not None and guard.get('act') is not None:
-                self._override_outcome(guard['act'], proof)
+                self._override_outcome(guard, proof)
             (self.trusted / LOCAL_ENDPOINT_HELD).unlink(missing_ok=True)
             from . import start_attempt
             return (f'{self.name}{start_attempt.CANCELLED}\n{proof}' if cancelled
@@ -2750,17 +2750,40 @@ class Seat:
             raise ShipError(self._down_refusal(uncertain))
         if uncertain is not None:
             found |= self._open_own_orders()  # void every open order to itself as well, since none can be told apart
+        preserved, request = (None, None)
+        indexed = []
+        if uncertain is None:
+            from . import handoff_refresh
+            preserved, request = handoff_refresh.preserved_candidate(self, found)
+            if preserved is None:
+                # A cut-short stop already released the reservation. The reply that act kept still counts when
+                # its publication and the record agree; the retry must not void it.
+                previous = override_stop.load(self.ship.runtime, self.name)
+                act = previous['acts'][-1] if previous and previous['acts'] else None
+                if (act is not None and act.get('recovery') is None and act['launch'] == identity
+                        and act['state'] != 'superseded'):
+                    preserved = next((item for item in act.get('preserved') or []
+                                      if item in found and handoff_refresh.still_current(self, item)), None)
+                    if preserved is not None:
+                        try:
+                            request = post.Store(self.ship.runtime).get(preserved).re
+                        except (OSError, ValueError, TypeError, KeyError, ShipError):
+                            request = None
+            if preserved is not None and request is not None:
+                try:
+                    store = post.Store(self.ship.runtime)
+                    if handoff_refresh.resume_carried(self, launched, store.get(request), store.get(preserved)):
+                        indexed = [request]
+                except (OSError, ValueError, TypeError, KeyError, ShipError):
+                    indexed = []  # the reply can still be kept; carriage proves the index from the attempt itself
         act = override_stop.begin(self.ship.runtime, self.name, caller=caller.name, why=override,
-                                  launch=identity, handoffs=found)
+                                  launch=identity, handoffs=found,
+                                  preserved=() if preserved is None else (preserved,), indexed=indexed)
         override_stop.tell_captain(self.ship, self.name, act)
-        from . import delivery_hold
-        try:  # its hold kept deliveries for a successor that will not count: ordinary delivery resumes
-            hold = delivery_hold.load(self.ship.runtime, self.name)
-            if hold is not None and hold['state'] == 'holding' and hold['handoff'] in found:
-                delivery_hold.end(self.ship.runtime, self.name, 'cancelled', handoff=hold['handoff'])
-        except ShipError:
-            pass  # an unreadable hold authorizes no fresh start; its own status names it
-        return dict(launch=identity, found=found, act=act['id'])
+        # A reply that still counts keeps its hold. One that does not is cancelled now, so a cut-short stop voids
+        # it the same as a finished one. Cancelling the kept hold would strand it if the stop then failed.
+        self._cancel_unkept_hold(found, preserved)
+        return dict(launch=identity, found=found, act=act['id'], preserved=preserved)
 
     def current_handoffs(self, launched) -> set[str]:
         """Every handoff the current launch has given, counted or not: its compaction reservation, the handoffs of
@@ -2868,22 +2891,54 @@ class Seat:
         except (OSError, ValueError, TypeError, KeyError, ShipError):
             found = None
         if guard['act'] is not None:
-            from . import override_stop
+            from . import handoff_refresh, override_stop
             if found is None:
                 found = self._open_own_orders()
-            if added := found - guard['found']:
-                override_stop.extend(self.ship.runtime, self.name, guard['act'], added)
+            keep = guard.get('preserved')
+            if keep not in found or not handoff_refresh.still_current(self, keep):
+                published = self._published_handoff()
+                keep = published if published in found and handoff_refresh.still_current(self, published) else None
+            override_stop.note_found(self.ship.runtime, self.name, guard['act'], found, keep)
+            guard['settle'] = (set(found), keep)
             return
         if found is None or found - guard['found']:
             raise ShipError(f'{self.name}: not stopped; a handoff from its current launch appeared, or could not be '
                             f'read, while it was being stopped. Nothing was ended; qd down {self.name} reads it again.')
 
-    def _override_outcome(self, act_id, proof) -> None:
+    def _cancel_unkept_hold(self, found, keep) -> None:
+        """End a holding delivery whose handoff this stop is voiding. The reply it keeps is left holding."""
+        from . import delivery_hold
+        try:
+            hold = delivery_hold.load(self.ship.runtime, self.name)
+            if (hold is not None and hold['state'] == 'holding' and hold['handoff'] in set(found)
+                    and hold['handoff'] != keep):
+                delivery_hold.end(self.ship.runtime, self.name, 'cancelled', handoff=hold['handoff'])
+        except ShipError:
+            pass  # an unreadable hold authorizes no fresh start; its own status names it
+
+    def _published_handoff(self) -> str | None:
+        from . import delivery_hold
+        try:
+            hold = delivery_hold.load(self.ship.runtime, self.name)
+        except ShipError:
+            return None
+        if not isinstance(hold, dict) or hold.get('state') != 'holding':
+            return None
+        handoff = hold.get('handoff')
+        return handoff if isinstance(handoff, str) else None
+
+    def _override_outcome(self, guard, proof) -> None:
         from . import override_stop
+        act_id = guard['act']
         launched = self.launched()
         if 'process still ending' in proof:
+            # The seat has not ended. Leave the reply begin kept: settling it now would either void a current
+            # reply or promise a carriage the unfinished stop has not earned.
             override_stop.ended(self.ship.runtime, self.name, act_id, 'still ending')
         elif launched is None and not self.is_up:
+            found, keep = guard.get('settle', (guard.get('found', ()), guard.get('preserved')))
+            kept = override_stop.settle(self.ship.runtime, self.name, act_id, found, keep)
+            self._cancel_unkept_hold(found, kept)
             override_stop.ended(self.ship.runtime, self.name, act_id, 'stopped')
         else:
             override_stop.ended(self.ship.runtime, self.name, act_id, 'unknown', proof.splitlines()[0][:200])
