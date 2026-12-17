@@ -7,8 +7,8 @@ exact launch: its time, pid and process start, and nothing else. One file per se
 it names only the latest ended launch.
 
 Its readers are the move off a walled pool past a previous launch's stopped notices, where the record cannot prove
-the task ended with its program (Service._closed_history_proved), and the Claude reader's settlement of the previous
-launch's registered watch stopped by a restart (claude_watch.restart_watches), which reads it again at every reading. A record that is missing, unreadable, out of form or
+the task ended with its program (Service._closed_history_proved), and a seat reader's settlement of the previous
+launch's registered watch stopped by a restart (harness.claude_watch.restart_watches), read again at every reading. A record that is missing, unreadable, out of form or
 of another launch proves nothing there and holds that move; it changes no down, restart, fresh start or other move.
 It is prospective: a launch ended before this record existed has none.
 """

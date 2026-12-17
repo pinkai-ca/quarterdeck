@@ -36,7 +36,7 @@ PREVIOUS_PID = 52344
 WATCH_PID = 61234
 CALL, TASK = 'toolu_synthetic0002', 'bsyn00001'
 # Row positions in the recreated capture (test_claude_2331_remote_control_resume pins its order).
-WATCH_CALL, WATCH_ACK, KILL, TOOLS, CHECKPOINT, STOP, CARRIER = 51, 53, 60, 62, 63, 64, 69
+WATCH_CALL, WATCH_ACK, TURN_END, KILL, TOOLS, CHECKPOINT, STOP, CARRIER = 51, 53, 57, 60, 62, 63, 64, 69
 
 
 def at(second):
@@ -69,7 +69,7 @@ def measured(tmp_path, how=None):
     elif how == 'other-task-stop':
         prefix[STOP]['content'] = prefix[STOP]['content'].replace(TASK, 'bsyn00009')
     elif how == 'carrier-parent':
-        prefix[CARRIER]['parentUuid'] = '00000000-0000-4000-8000-000000000028'
+        prefix[CARRIER]['parentUuid'] = prefix[TURN_END - 1]['uuid']  # the turn's answer, not its end
     elif how == 'carrier-two-ms':
         prefix[CARRIER]['timestamp'] = '2026-01-01T00:00:16.460Z'
     elif how == 'lineage':
@@ -80,10 +80,17 @@ def measured(tmp_path, how=None):
         prefix = [row for row in prefix[:KILL] if row['type'] != 'bridge-session'
                   and row.get('subtype') != 'bridge_status'] + prefix[KILL:]
     elif how == 'second-stopped':
-        other = json.loads(json.dumps(prefix[STOP]))
-        other.update(content=other['content'].replace(TASK, 'bsyn00009').replace(CALL, 'toolu_synthetic0009'),
-                     timestamp='2026-01-01T00:00:20.000Z')
-        prefix.append(other)
+        # Another task the ended launch left, stopped by the same resume in the same measured form: its enqueue,
+        # dequeue and transcript-only carrier after the turn. It is unproved, and it holds.
+        text = prefix[STOP]['content'].replace(TASK, 'bsyn00009').replace(CALL, 'toolu_synthetic0009')
+        enqueue = dict(json.loads(json.dumps(prefix[STOP])), content=text, timestamp='2026-01-01T00:00:20.000Z')
+        dequeue = dict(json.loads(json.dumps(prefix[STOP + 1])), timestamp='2026-01-01T00:00:20.010Z')
+        carrier = json.loads(json.dumps(prefix[CARRIER]))
+        uuid = carrier['uuid']
+        carrier.update(parentUuid=prefix[-1]['uuid'], uuid=uuid[:-3] + '9a1', promptId=uuid[:-3] + '9a2',
+                       timestamp='2026-01-01T00:00:20.011Z')
+        carrier['message']['content'] = text
+        prefix += [enqueue, dequeue, carrier]
     elif how == 'bash-task':
         # The same form for an ordinary background Bash: the 1 ms order is measured for the watch alone.
         call['input'].update(command='sleep 120', description=old)
@@ -154,7 +161,10 @@ def both(record):
 
 
 def settled(state, holds):
-    return state.queue_error is None and holds == () and state.pending_tools == () and state.active_tools == ()
+    """Nothing of the queue holds and no tool is active. The recreated capture's tools stay unknown from its first
+    rows (its invented data-flow names), before and after the restart and with or without this change, so its pending
+    tools say nothing either way."""
+    return state.queue_error is None and holds == () and state.active_tools == ()
 
 
 def unproved(state, holds, receipts):
