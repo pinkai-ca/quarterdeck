@@ -28,7 +28,7 @@ from .door import PROVIDER_WAIT_ALARM, Door, Reading
 from .harness.capabilities import provider_wait_reader, selection_label
 from .harness import admission_keys, operational_models, reading_scope, scratch as scratchmod
 from .harness.base import record_fingerprint
-from . import pool_plan, resting_failover
+from . import disposable_lease, pool_plan, resting_failover
 from .provenance import owning_launch_evidence
 from .seat import SEAT_HOLDS, LaunchUnreadable, Seat, SelectionChanging, UnresolvedSeat, launch_pool_refusal, leftover_seats, seats
 from .ship import Ship, ShipError
@@ -821,6 +821,7 @@ class Facts:
     watch_absorptions: list[str] = field(default_factory=list)
     walls: list[str] = field(default_factory=list)
     disks: list[tuple[str, int] | tuple[str, int, int]] = field(default_factory=list)
+    scratch_leases: list[str] = field(default_factory=list)  # throwaways this ship made, kept or left at their end
     login: list[tuple[str, str]] = field(default_factory=list)
     queued: int = 0
     oldest_queued: int = 0
@@ -1887,6 +1888,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         **({} if alerts_only else dict(walls=walls if walls is not None else ledger_walls(ship),
                                        usage=headline_readings(ship))),
         disks=disks([ship.runtime, ship.workspace, Path(tempfile.gettempdir())]),
+        scratch_leases=disposable_lease.alerts(ship.runtime),
         login=login if login is not None else credential.login_needed(ship),
     )
     return _facts(reading, lists, fields), reading

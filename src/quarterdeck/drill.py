@@ -622,7 +622,7 @@ def temporary_drydock() -> tuple[shipmod.Ship, Tmux, Path]:
             text = shipmod.edit(text, f"seats.{name}.settings", key, value)
     ship.file.write_text(text)
     tmux = Tmux.private(standing.PROJECT_DIR / 'work')
-    pool_fence.mark(folder.parent)
+    pool_fence.mark(folder.parent, created=pool_fence.creation('drill-drydock', None))  # its own mkdtemp
     pool_fence.stage_copy(folder.parent, folder, DRYDOCK, socket=tmux.socket)  # before anything of it starts
     ship = shipmod.load(folder)
     mark_disposable(ship, tmux)
@@ -655,7 +655,7 @@ def temporary_copy(ship: shipmod.Ship) -> tuple[shipmod.Ship, Path]:
         (folder / "ship.toml").write_text(text)
         from .tmux import ship_socket
         socket = str(ship_socket(shipmod.load(folder)))
-        pool_fence.mark(parent)
+        pool_fence.mark(parent, created=pool_fence.creation('drill', ship.runtime))  # its own mkdtemp
         pool_fence.stage_copy(parent, folder, ship.folder, socket=socket)  # before anything of it starts
         copied = shipmod.load(folder)
         programs = {spec.for_pool(pool).harness for spec in copied.seats.values() for pool in spec.pools}
@@ -791,7 +791,7 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                     if private and not tmux.close():
                         raise TmuxError(f'private drill cleanup held: {tmux.held}; retained ship {ship.folder}')
                     # Its programs are ended: every renewal is carried before anything of the scratch goes.
-                    _, retained = scratch_teardown.remove(folder)
+                    _, retained = scratch_teardown.remove(folder, marked=True)
                     if retained and failure is not None:
                         failure.add_note(retained)
         finally:

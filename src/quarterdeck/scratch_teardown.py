@@ -16,16 +16,28 @@ home. This is the check that follows, over everything the scratch still holds:
    scratch removed. ``qd down`` of one ship removes nothing: it says the scratch may be removed only when every other
    ship bound there is down and settled too (``siblings``), read without acting on them.
 
-Otherwise nothing is removed: the result names the exact scratch root and why it stays, and the caller fails visibly
-with those words, in the drill's result, the daily check's report, and qd's exit and message. Nothing here ends a
+Otherwise nothing is removed: the result names the exact scratch root and why it stays, each kept seat by its own
+cause (its program's end not proved, its renewal not carried, its pool refused, its launch unreadable) with any held
+home beside it, and the caller fails visibly with those words, in the drill's result, the daily check's report, and
+qd's exit and message. A marked root is removed only as the folder its record names, moved aside to a tombstone
+proved the same by device and inode and never renamed over anything, one removal at a time (``removal_lock``); a
+caller that marked the root keeps one found without its scratch folder. The lease's end (disposable_lease.conclude)
+takes the same removal with its own proofs, and ``retain`` records a dated reason that delays it. Nothing here ends a
 program, writes a launch record or removes a home or hold by itself; the carry and settle_held do what they do.
 A ship with no scratch record is ordinary, and nothing here is asked of it.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+import ctypes
 from dataclasses import dataclass, field, replace
+import errno
+import fcntl
+import math
 import os
+import secrets
 import shutil
 from pathlib import Path
 
@@ -35,14 +47,30 @@ from .ship import SeatSpec, Session, Ship, ShipError
 
 @dataclass(frozen=True)
 class Settled:
-    """One ship's carry: its proofs, and every reason its scratch must stay (none when it may go)."""
+    """One ship's carry: its proofs, and every reason its scratch must stay (none when it may go). ``ending`` holds
+    the reasons that are only a program whose end is not yet proved: a later round may find it ended."""
 
     lines: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    ending: list[str] = field(default_factory=list)
 
     @property
     def clear(self) -> bool:
         return not self.reasons
+
+    @property
+    def transient(self) -> bool:
+        """Kept only for programs still ending: nothing else stands in the way."""
+        return bool(self.reasons) and all(reason in self.ending for reason in self.reasons)
+
+
+def kept_words(name: str, home: Path, cause: str | None) -> str:
+    """Why the carry kept one seat's home, in the words of its own cause; a cause not stated is said so."""
+    what = {credential.KEPT_PROGRAM: "its program's end is not proved",
+            credential.KEPT_RENEWAL: "its renewal was not carried",
+            credential.KEPT_FENCE: "its pool is refused by the fence",
+            credential.KEPT_UNREADABLE: "its launch is unreadable"}.get(cause, "kept by its carry, cause not stated")
+    return f"{name}: {what}; its home {home} is kept"
 
 
 def bound_root(ship: Ship) -> Path | None:
@@ -111,9 +139,13 @@ def settle(ship: Ship, names: list[str] | None = None, *, wait: float | None = N
     lines = list(lines)
     if any(True for _ in credential._held(ship)):
         lines += credential.settle_held(ship, wait=wait)
+    ending = []
     for name in kept:
-        reasons.append(f"{name}: its renewal was not carried; its home {ship.runtime / 'seats' / name} is kept")
-    return Settled(lines, reasons + _held_reasons(ship, names, kept))
+        cause = getattr(name, "cause", None)
+        reasons.append(words := kept_words(str(name), ship.runtime / "seats" / str(name), cause))
+        if cause == credential.KEPT_PROGRAM:
+            ending.append(words)
+    return Settled(lines, reasons + _held_reasons(ship, names, []), ending)
 
 
 def standing(ship: Ship) -> list[str]:
@@ -173,16 +205,173 @@ def retained_words(root: Path, reasons: list[str]) -> str:
     return f"throwaway retained at {root}: " + "; ".join(reasons) + "; nothing of it was removed"
 
 
-def remove(root: Path, *, wait: float | None = None) -> tuple[list[str], str | None]:
+@dataclass(frozen=True)
+class Removal:
+    """One removal's outcome: the carry's lines; ``words`` None once the root is gone, else why and where it stays;
+    ``transient`` when it stays only for programs still ending; ``left`` the path that holds what is left;
+    ``gone_before`` when the root was already gone when this removal's turn came; ``cause`` one of CAUSES."""
+
+    lines: list[str]
+    words: str | None
+    transient: bool = False
+    left: Path | None = None
+    gone_before: bool = False
+    cause: str | None = None
+
+
+# Why a root stays, as a status line may name it: fixed words, never an error's text.
+CAUSE_ENDING = "a program's end is not proved"
+CAUSE_SETTLE = "a renewal, hold or seat is not settled"
+CAUSE_RUNNING = "a service or server is not proved ended"
+CAUSE_CHANGED = "its folder or bound ships changed"
+CAUSE_NESTED = "it holds another scratch or filesystem"
+CAUSE_UNREADABLE = "its record or folders are unreadable"
+CAUSE_PARTIAL = "it was not removed whole"
+CAUSES = (CAUSE_ENDING, CAUSE_SETTLE, CAUSE_RUNNING, CAUSE_CHANGED, CAUSE_NESTED, CAUSE_UNREADABLE, CAUSE_PARTIAL)
+TOMBSTONE = ".{name}.removing-{token}"
+WALK_LIMIT = 500_000  # entries a nested-scratch check reads before it calls the root unproved
+RENAME_NOREPLACE = 1
+
+
+def gone(path: Path) -> bool:
+    """Whether nothing stands at ``path``: only a lookup that finds no entry says so, never one that cannot read."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+@contextmanager
+def removal_lock(root: Path):
+    """One removal of a root at a time, and the dated reason's writer beside it: its foreground teardown, its lease's
+    end and ``retain`` take turns, by a flock on the root folder itself, so nothing is ever written to take it. Yields
+    whether the root holds a scratch folder; one that cannot be read counts as held, so its record is read and
+    refuses. A root gone raises FileNotFoundError."""
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield not gone(root / pool_fence.SCRATCH)
+    finally:
+        os.close(descriptor)
+
+
+def _raise(error: OSError):
+    raise error
+
+
+def nested_refusal(root: Path, identity: list[int]) -> str | None:
+    """Why the root holds more than its own scratch: another marked scratch or another filesystem under it, read
+    without following a link and within WALK_LIMIT entries; None when it holds neither. An unreadable folder raises."""
+    seen = 0
+    for path, folders, files in os.walk(root, followlinks=False, onerror=_raise):
+        seen += len(folders) + len(files)
+        if seen > WALK_LIMIT:
+            return f"{root} holds more than {WALK_LIMIT} entries; its contents were not proved"
+        for name in folders:
+            child = Path(path) / name
+            if name == pool_fence.SCRATCH and Path(path) != root:
+                return f"{child} is another throwaway's scratch inside this one"
+            if child.lstat().st_dev != identity[0]:
+                return f"{child} is another filesystem inside this throwaway"
+    return None
+
+
+def _rename_noreplace(parent: int, source: str, target: str) -> None:
+    """renameat2 with RENAME_NOREPLACE in one folder: nothing at ``target`` is ever replaced."""
+    function = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if function is None:
+        raise OSError(errno.ENOSYS, "renameat2 is not available here")
+    if function(parent, os.fsencode(source), parent, os.fsencode(target), RENAME_NOREPLACE) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number), target)
+
+
+def _rename_aside(root: Path, identity: list[int]) -> tuple[Path | None, str | None]:
+    """The root moved aside to a new tombstone beside it, proved the recorded root by device and inode before and
+    after the move; nothing is ever renamed over anything. Returns the tombstone; or None and why the root stays
+    (another folder stands at its path, which is left where it is or put back); or None, None when it is gone."""
+    tombstone = root.parent / TOMBSTONE.format(name=root.name, token=secrets.token_hex(6))
+    parent = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        try:
+            found = list(pool_fence._identity(os.stat(root.name, dir_fd=parent, follow_symlinks=False)))
+        except FileNotFoundError:
+            return None, None
+        if found != identity:
+            return None, f"{root} is no longer the folder its record names; it was left as it is"
+        try:
+            _rename_noreplace(parent, root.name, tombstone.name)
+        except FileNotFoundError:
+            return None, None
+        moved = list(pool_fence._identity(os.stat(tombstone.name, dir_fd=parent, follow_symlinks=False)))
+        if moved != identity:
+            try:
+                _rename_noreplace(parent, tombstone.name, root.name)
+            except OSError:
+                return None, f"{root} was replaced as it was moved; the replacement stays at {tombstone}"
+            return None, f"{root} was replaced as it was moved; it was put back"
+    finally:
+        os.close(parent)
+    return tombstone, None
+
+
+def removal(root: Path, *, wait: float | None = None, identity: list[int] | None = None, marked: bool = False,
+            before: Callable[[pool_fence.Scratch], tuple[list[str], str | None]] | None = None) -> Removal:
     """Carry the renewals of every ship the scratch binds, then remove the scratch root, or keep it whole.
 
-    Its owner has ended every program of it first. A root never marked holds no staged pool and is removed as it is.
-    Returns the carry's lines, and None once the root is removed, or the words that name the kept root and why."""
-    lines, reasons = [], []
+    Its owner has ended every program of it first. A root never marked holds no staged pool and is removed as it is,
+    unless the caller says it marked it (``marked``) or names its identity: then a root with no scratch folder, or
+    one that cannot be read, is kept. A marked root is removed only as the folder its record names, by device and
+    inode, moved aside first to a new tombstone proved the same: a folder put in its place is never removed. One
+    removal of a marked root runs at a time; a root already gone when its turn comes is reported gone.
+
+    The lease's end passes ``identity``, the root as its timer first read it, and ``before``, its own proofs read
+    under the same lock after the record (every reason the root stays, and the cause); it also requires the root to
+    hold no other scratch or filesystem. A root the framework made that is left partly removed is logged and named
+    on its creating ship's status line, whoever removed it."""
+    root = Path(os.path.abspath(root))
+    expect = marked or identity is not None
+    if gone(root):
+        return Removal([], None, gone_before=True)
+    with ExitStack() as stack:
+        try:
+            locked = stack.enter_context(removal_lock(root))
+        except OSError as error:
+            if gone(root):
+                return Removal([], None, gone_before=True)
+            return Removal([], retained_words(root, [f"its removal lock could not be taken ({error.strerror})"]),
+                           left=root, cause=CAUSE_UNREADABLE)
+        return _removal(root, locked, wait=wait, identity=identity, expect=expect, before=before)
+
+
+def _removal(root: Path, locked: bool, *, wait, identity, expect: bool, before) -> Removal:
+    if gone(root):
+        return Removal([], None, gone_before=True)
+    if not locked:
+        if expect:
+            return Removal([], retained_words(root, ["its scratch folder is gone, so it is not proved the root made"]),
+                           left=root, cause=CAUSE_CHANGED)
+        return _plain(root)
+    try:
+        scratch = pool_fence._read(root)
+    except ShipError as error:
+        return Removal([], retained_words(root, [str(error)]), left=root, cause=CAUSE_UNREADABLE)
+    recorded = scratch.data["root"]["identity"]
+    if identity is not None and recorded != identity:
+        return Removal([], retained_words(root, ["its record names another folder than the one leased"]),
+                       left=root, cause=CAUSE_CHANGED)
+    if before is not None:
+        reasons, cause = before(scratch)
+        if reasons:
+            return Removal([], retained_words(root, reasons), left=root, cause=cause)
+    lines, reasons, ending = [], [], []
     try:
         folders = bound_folders(root)
     except ShipError as error:
-        return lines, retained_words(root, [str(error)])
+        return Removal(lines, retained_words(root, [str(error)]), left=root, cause=CAUSE_UNREADABLE)
     for folder in folders:
         try:
             ship = shipmod.load(folder)
@@ -192,10 +381,83 @@ def remove(root: Path, *, wait: float | None = None) -> tuple[list[str], str | N
             continue
         lines += settled.lines
         reasons += settled.reasons
+        ending += settled.ending
     if reasons:
-        return lines, retained_words(root, reasons)
+        transient = all(reason in ending for reason in reasons)
+        return Removal(lines, retained_words(root, reasons), transient=transient, left=root,
+                       cause=CAUSE_ENDING if transient else CAUSE_SETTLE)
     try:
-        shutil.rmtree(root)
+        if identity is not None and (nested := nested_refusal(root, recorded)) is not None:
+            return Removal(lines, retained_words(root, [nested]), left=root, cause=CAUSE_NESTED)
+        target, refused = _rename_aside(root, recorded)
     except OSError as error:
-        return lines, f"throwaway at {root} not removed whole ({error}); every renewal was carried; what is left stays"
-    return lines, None
+        return Removal(lines, retained_words(root, [f"its identity was not proved ({error.strerror})"]), left=root,
+                       cause=CAUSE_UNREADABLE)
+    if refused is not None:
+        return Removal(lines, retained_words(root, [refused]), left=root, cause=CAUSE_CHANGED)
+    if target is None:
+        return Removal(lines, None, gone_before=True)
+    outcome = _delete(root, target, lines)
+    if outcome.cause == CAUSE_PARTIAL and (created := pool_fence.created(scratch)) is not None:
+        from . import disposable_lease
+        disposable_lease.record_partial(root, created, outcome)
+    return outcome
+
+
+def _delete(root: Path, target: Path, lines: list[str]) -> Removal:
+    try:
+        shutil.rmtree(target)
+    except OSError as error:
+        if gone(target):
+            return Removal(lines, None)
+        return Removal(lines, f"throwaway at {root} not removed whole ({error.strerror}); every renewal was carried; "
+                              f"what is left stays at {target}", left=target, cause=CAUSE_PARTIAL)
+    return Removal(lines, None)
+
+
+def _plain(root: Path) -> Removal:
+    """A root never marked, removed as it is: it holds no staged pool."""
+    return _delete(root, root, [])
+
+
+def remove(root: Path, *, wait: float | None = None, marked: bool = False) -> tuple[list[str], str | None]:
+    """``removal`` as every foreground teardown takes it: the carry's lines, and None once the root is removed (or
+    was already gone), or the words that name the kept root and why. ``marked``: the caller marked this root, so a
+    root found without its scratch folder is kept."""
+    outcome = removal(root, wait=wait, marked=marked)
+    return outcome.lines, outcome.words
+
+
+HOLD_TEXT = 300  # a retained reason's longest text
+
+
+def retain(root: Path, reason: str, until: float) -> None:
+    """Record why the throwaway's folder is kept, and until when: the lease's end then removes the folder no sooner
+    than ``until``, a finite time after now. Its processes still end at the deadline: this delays only the folder.
+    A later reason replaces an earlier one."""
+    from . import disposable_lease
+
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > HOLD_TEXT or "\n" in reason:
+        raise ShipError(f"a retained reason is one line of plain text, at most {HOLD_TEXT} characters")
+    now = disposable_lease.clock()
+    if not isinstance(until, (int, float)) or isinstance(until, bool) or not math.isfinite(until) or until <= now:
+        raise ShipError("a retained reason ends at a finite time after now")
+    root = Path(os.path.abspath(root))
+    with removal_lock(root) as locked:  # beside the lease's final reading of the reason, never during it
+        if not locked:
+            raise ShipError(f"{root} holds no disposable scratch; no reason was recorded")
+        with pool_fence._locked(root):
+            scratch = pool_fence._read(root)
+            disposable_lease._lease(scratch)  # a root with no proved lease takes no reason
+            scratch.data["retained"] = dict(reason=reason.strip(), until=until, at=now)
+            pool_fence._write(scratch)
+
+
+def held_until(scratch: pool_fence.Scratch) -> tuple[float, str] | None:
+    """The recorded retained reason's end and words, when it is whole; None when there is none or it is not whole."""
+    hold = scratch.data.get("retained")
+    if (not isinstance(hold, dict) or not isinstance(hold.get("reason"), str) or not hold["reason"].strip()
+            or not isinstance(hold.get("until"), (int, float)) or isinstance(hold.get("until"), bool)
+            or not math.isfinite(hold["until"])):
+        return None
+    return float(hold["until"]), hold["reason"]

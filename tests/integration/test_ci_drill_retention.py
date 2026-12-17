@@ -218,7 +218,8 @@ def failing_drill(tmp_path, monkeypatch, close):
     monkeypatch.setattr(drill, "temporary_drydock", lambda: (ship, HeldServer(close), folder))
     monkeypatch.setattr(drill, "Drill", Failing)
     monkeypatch.setattr(drill.seatmod, "bring_down", lambda ship, tmux: None)
-    monkeypatch.setattr(drill.scratch_teardown, "remove", lambda folder: pytest.fail("removed despite a held close"))
+    monkeypatch.setattr(drill.scratch_teardown, "remove",
+                        lambda folder, **kwargs: pytest.fail("removed despite a held close"))
     return root
 
 

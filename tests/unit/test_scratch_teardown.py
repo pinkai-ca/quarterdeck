@@ -42,7 +42,10 @@ def order(monkeypatch):
         return carry(ship, seats, **kwargs)
 
     def removing(path, *args, **kwargs):
-        steps.append(f"remove {Path(path).name}")
+        name = Path(path).name  # a marked root is removed from the tombstone it was moved aside to, by its own name
+        if name.startswith(".") and ".removing-" in name:
+            name = name[1:].rsplit(".removing-", 1)[0]
+        steps.append(f"remove {name}")
         return rmtree(path, *args, **kwargs)
 
     monkeypatch.setattr(credential, "carry_before_teardown", carrying)
@@ -124,7 +127,9 @@ def test_a_program_not_proved_ended_keeps_the_scratch_unjudged(shared, monkeypat
     seated(monkeypatch, shared, seat)
     lines, retained = scratch_teardown.remove(shared.root)
     assert lines == ["chair: its program's end is not proved; its home is kept unjudged"]
-    assert "chair: its renewal was not carried" in retained and order == ["carry"]
+    assert retained == (f"throwaway retained at {shared.root}: chair: its program's end is not proved; its home "
+                        f"{shared.copy.runtime / 'seats' / 'chair'} is kept; nothing of it was removed")
+    assert "renewal was not carried" not in retained and order == ["carry"]
     assert os.path.samestat((seat.home / LEAF).lstat(), judged) and not carried(shared)
 
 
@@ -297,7 +302,13 @@ def test_the_daily_check_carries_its_copy_before_removing_it(tmp_path, monkeypat
         new_session=lambda name: "bootstrap", kill_session_id=lambda identity: None, run=answer(environment)))
     monkeypatch.setattr(daily_live.subprocess, "run", check)
     monkeypatch.setattr(disposable_lease, "pin_server", lambda ship, server: None)  # a stand-in server has no pid
+    mark = pool_fence.mark
+    evidence = []
+    monkeypatch.setattr(pool_fence, "mark", lambda root, **kwargs: evidence.append(kwargs.get("created")) or mark(
+        root, **kwargs))
     result = daily_live.invoke(origin, "fake", tmp_path / "scratch", "/synthetic/qd")
+    assert evidence == [pool_fence.creation("daily-live", origin.runtime)], \
+        "the copy records that the framework made it, and which ship"
     assert result.exit_code == 0 and result.retained is None
     assert order == ["check ended", "close server", "carry", f"remove {places[0].name}"]
     assert (live / LEAF).read_bytes() == RENEWAL and not places[0].exists()
@@ -482,3 +493,85 @@ def test_qd_down_of_an_ordinary_ship_is_unchanged(tmp_path, monkeypatch, order):
     assert cli.cmd_down(args) == ["seats down", "service stopped"]
     assert cli.cmd_down(argparse.Namespace(seat="captain")) == "captain down"
     assert order == ["end programs", "stop service", "end captain"] and getattr(args, "exit_code", 0) == 0
+
+
+# -- each kept seat in the words of its own cause --------------------------------------------------------------------
+
+def test_each_kept_cause_has_its_own_words():
+    home = Path("/synthetic/home")
+    words = {cause: scratch_teardown.kept_words("chair", home, cause) for cause in (
+        credential.KEPT_PROGRAM, credential.KEPT_RENEWAL, credential.KEPT_FENCE, credential.KEPT_UNREADABLE, None)}
+    assert words == {
+        credential.KEPT_PROGRAM: "chair: its program's end is not proved; its home /synthetic/home is kept",
+        credential.KEPT_RENEWAL: "chair: its renewal was not carried; its home /synthetic/home is kept",
+        credential.KEPT_FENCE: "chair: its pool is refused by the fence; its home /synthetic/home is kept",
+        credential.KEPT_UNREADABLE: "chair: its launch is unreadable; its home /synthetic/home is kept",
+        None: "chair: kept by its carry, cause not stated; its home /synthetic/home is kept"}
+
+
+def test_a_seat_whose_program_still_runs_is_kept_for_that_cause_alone(shared, monkeypatch, order):
+    seat = chair(shared)
+    alive = SimpleNamespace(pool=shared.pool.name, pid=os.getpid(), start=seatmod.process_start(os.getpid()))
+    seat.launched = lambda: alive
+    seated(monkeypatch, shared, seat)
+    settled = scratch_teardown.settle(shared.copy)
+    assert settled.reasons == settled.ending and settled.transient
+    assert [getattr(name, "cause", None) for name in credential.carry_before_teardown(shared.copy, [seat])[1]] == [
+        credential.KEPT_PROGRAM]
+
+
+def test_an_unreadable_launch_is_kept_for_that_cause(shared, monkeypatch, order):
+    seat = chair(shared)
+
+    def unreadable():
+        raise shipmod.ShipError("synthetic unreadable launch")
+
+    seat.launched = unreadable
+    seated(monkeypatch, shared, seat)
+    settled = scratch_teardown.settle(shared.copy)
+    assert settled.reasons == [scratch_teardown.kept_words("chair", shared.copy.runtime / "seats" / "chair",
+                                                           credential.KEPT_UNREADABLE)]
+    assert not settled.transient
+
+
+def test_a_pool_the_fence_refuses_is_kept_for_that_cause(shared, monkeypatch, order):
+    seat = chair(shared)
+    seated(monkeypatch, shared, seat)
+    monkeypatch.setattr(pool_fence, "refusal", lambda pool: "synthetic fence refusal")
+    monkeypatch.setattr(credential, "reseed", lambda *args, **kwargs: [])
+    settled = scratch_teardown.settle(shared.copy)
+    assert settled.reasons == [scratch_teardown.kept_words("chair", shared.copy.runtime / "seats" / "chair",
+                                                           credential.KEPT_FENCE)]
+
+
+def test_a_held_home_stays_named_beside_a_seat_kept_for_its_program(shared, monkeypatch, order):
+    seat = chair(shared)
+    alive = SimpleNamespace(pool=shared.pool.name, pid=os.getpid(), start=seatmod.process_start(os.getpid()))
+    seat.launched = lambda: alive
+    seated(monkeypatch, shared, seat)
+    record = shared.copy.runtime / "held" / "chair.json"
+    hold = SimpleNamespace(name="chair", review=False, keep=None, pool=shared.pool.name)
+    monkeypatch.setattr(credential, "_held", lambda ship: iter([(record, hold)]))
+    monkeypatch.setattr(credential, "settle_held", lambda ship, wait: [])
+    settled = scratch_teardown.settle(shared.copy)
+    assert settled.reasons == [
+        scratch_teardown.kept_words("chair", shared.copy.runtime / "seats" / "chair", credential.KEPT_PROGRAM),
+        f"chair: held for its renewal; {record} and its home are kept"]
+    assert not settled.transient, "a held home is not a program still ending"
+    lines, retained = scratch_teardown.remove(shared.root)
+    assert "held for its renewal" in retained and shared.root.exists()
+
+
+def test_a_marked_root_found_without_its_scratch_is_kept_by_a_caller_that_marked_it(shared, monkeypatch, order):
+    shutil.rmtree(shared.root / pool_fence.SCRATCH)
+    lines, retained = scratch_teardown.remove(shared.root, marked=True)
+    assert retained and "not proved the root made" in retained and shared.root.exists() and order == []
+
+
+def test_the_foreground_teardown_never_removes_a_folder_put_in_the_roots_place(shared, monkeypatch, order):
+    seated(monkeypatch, shared)
+    standing = shared.root.parent / "standing-aside"
+    os.rename(shared.root, standing)
+    shutil.copytree(standing, shared.root, symlinks=True)  # same contents, another folder
+    lines, retained = scratch_teardown.remove(shared.root, marked=True)
+    assert retained and shared.root.exists() and standing.exists() and order == []

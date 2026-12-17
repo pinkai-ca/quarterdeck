@@ -159,15 +159,61 @@ def _write(scratch: Scratch) -> None:
     durable.replace_file(scratch.root / SCRATCH / RECORD, json.dumps(scratch.data, indent=1, sort_keys=True) + "\n")
 
 
-def mark(root: Path, *, life: int | None = None) -> Path:
+CREATORS = ("daily-live", "drill", "drill-drydock")  # the framework's own scratch, removed at its lease's end
+
+
+def creation(by: str, origin: Path | None) -> dict:
+    """The creation evidence a framework creator passes to ``mark`` for a root it has just made itself: which
+    creator, and the creating ship's runtime by path and identity. None stands for no creating ship: a drill with
+    none, or a runtime that is not a folder of this user's own now (its decisions then stay in the root's receipt)."""
+    if by not in CREATORS:
+        raise ShipError(f"{by!r} is not a framework creator of scratch")
+    if origin is None:
+        return dict(by=by, origin=None)
+    origin = _absolute(origin)
+    try:
+        info = origin.lstat()
+    except OSError:
+        return dict(by=by, origin=None)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        return dict(by=by, origin=None)
+    return dict(by=by, origin=dict(runtime=str(origin), identity=_identity(info)))
+
+
+def created(scratch: Scratch) -> dict | None:
+    """The record's creation evidence, proved for this root: a framework creator, the root's own identity and owner
+    as written at creation, and a creating runtime named by path and identity or none. None for anything else: a
+    project a user marked, a record older than the evidence, or evidence that does not prove this root."""
+    found = scratch.data.get("created")
+    root = scratch.data["root"]
+    if (not isinstance(found, dict) or found.get("by") not in CREATORS or found.get("identity") != root.get("identity")
+            or found.get("uid") != os.getuid() or found.get("uid") != root.get("uid")):
+        return None
+    origin = found.get("origin")
+    if origin is not None and (not isinstance(origin, dict) or not isinstance(origin.get("runtime"), str)
+                               or not Path(origin["runtime"]).is_absolute()
+                               or not (isinstance(origin.get("identity"), list) and len(origin["identity"]) == 2
+                                       and all(isinstance(n, int) and not isinstance(n, bool)
+                                               for n in origin["identity"]))):
+        return None
+    return found
+
+
+def mark(root: Path, *, life: int | None = None, created: dict | None = None) -> Path:
     """Declare ``root`` an owned disposable scratch. It must already exist, be this user's own and writable by
     no one else; the scratch folder is made private. Its lease (disposable_lease) is written with it: ``life``
     seconds, 30 minutes unless chosen. Marking twice keeps the first record; a life given again is chosen only
-    while nothing of the scratch has started (disposable_lease.set_life)."""
+    while nothing of the scratch has started (disposable_lease.set_life).
+
+    ``created`` (from ``creation``) is passed only by a framework creator that made ``root`` itself; it is written
+    with the root's identity and owner, and only by the call that makes the record, never added to one that exists.
+    It is what lets the lease's end remove the root (disposable_lease); a root marked without it is never removed."""
     from . import disposable_lease
 
     root = _absolute(root)
     lease = disposable_lease.initial(life)
+    if created is not None and (not isinstance(created, dict) or created.get("by") not in CREATORS):
+        raise ShipError(f"{created!r} is not a framework creator's evidence; nothing was marked")
     info = _owned_directory(root, private=False)
     scratch = root / SCRATCH
     try:
@@ -180,6 +226,8 @@ def mark(root: Path, *, life: int | None = None) -> Path:
     os.chmod(scratch, 0o700)
     data = dict(version=VERSION, root=dict(path=str(root), identity=_identity(info), uid=os.getuid()), ships={},
                 lease=lease)
+    if created is not None:
+        data["created"] = dict(created, identity=_identity(info), uid=os.getuid(), at=disposable_lease.clock())
     with _locked(root):
         _write(Scratch(root, data))
     return scratch

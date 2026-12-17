@@ -812,6 +812,23 @@ def retire_home(ship: Ship, seat: Seat) -> None:
     _hold_record(ship, own.name, own.pool)
 
 
+class Kept(str):
+    """A seat's name as carry_before_teardown keeps it, with the one cause that kept it (one of the KEPT_* words)."""
+
+    cause: str
+
+    def __new__(cls, name: str, cause: str):
+        kept = super().__new__(cls, name)
+        kept.cause = cause
+        return kept
+
+
+KEPT_UNREADABLE = "launch unreadable"
+KEPT_PROGRAM = "program end not proved"
+KEPT_FENCE = "pool refused by the fence"
+KEPT_RENEWAL = "renewal not carried"
+
+
 def carry_before_teardown(ship: Ship, seats: list[Seat], *, wait: float = TEARDOWN_WAIT) -> tuple[list[str], list[str]]:
     """The ordinary cleanup entry for seats being torn down, a disposable ship's lifetime bound included: before
     anything removes a home, each seat's renewal is reseeded as at its own down, so a disposable seat's newer renewal
@@ -826,7 +843,7 @@ def carry_before_teardown(ship: Ship, seats: list[Seat], *, wait: float = TEARDO
     polled until that one deadline, so a lock that is merely held for a moment settles within it; one held past it
     keeps the seat. An unproved end, target or freshness is not retried: it keeps the seat at once.
 
-    Returns the round's lines and the seats whose homes must stay: those not judged, those whose pool the fence
+    Returns the round's lines and the seats whose homes must stay, each a Kept naming its one cause (KEPT_*): those not judged, those whose pool the fence
     refuses, and those whose renewal did not settle (the lock was held, the target or a freshness was unproved, or a
     local file was retained). A caller removes nothing of the scratch while this list is not empty
     (scratch_teardown). A temporary seat among them is held as at its own retirement, named on the status
@@ -840,12 +857,12 @@ def carry_before_teardown(ship: Ship, seats: list[Seat], *, wait: float = TEARDO
             launched = seat.launched()
         except ShipError as error:
             lines.append(f"{seat.name}: launch unreadable ({error}); its home is kept unjudged")
-            kept.append(seat.name)
+            kept.append(Kept(seat.name, KEPT_UNREADABLE))
             continue
         if launched is not None and (getattr(launched, "start", None) is None
                                      or process_alive(launched.pid, launched.start)):
             lines.append(f"{seat.name}: its program's end is not proved; its home is kept unjudged")
-            kept.append(seat.name)
+            kept.append(Kept(seat.name, KEPT_PROGRAM))
             continue
         ended.append(seat)
     lines += reseed(ship, ended, wait=wait, include_usage=False) if ended else []
@@ -859,7 +876,7 @@ def carry_before_teardown(ship: Ship, seats: list[Seat], *, wait: float = TEARDO
             lines.append(f"{seat.name}: {reason}; its home is kept unjudged")
         elif not _due_of(ship, [own]):
             continue
-        kept.append(seat.name)
+        kept.append(Kept(seat.name, KEPT_FENCE if refused else KEPT_RENEWAL))
         if getattr(getattr(seat, "spec", None), "temporary", False):
             _hold_record(ship, own.name, own.pool)
     return lines, kept

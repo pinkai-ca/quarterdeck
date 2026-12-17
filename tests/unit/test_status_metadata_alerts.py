@@ -226,7 +226,7 @@ def test_metadata_publication_carries_each_headline_group_on_the_due_pass(status
         'release_failures', 'pool_forecasts', 'pool_forecast_headlines', 'move_holds', 'turn_errors',
         'model_mismatches', 'unknown', 'queue_unknown', 'compactions', 'group_held', 'drop_held', 'structure_waiting',
         'request_waits', 'raises', 'routes', 'screening', 'brief_git', 'jail_sweeps', 'check_failed', 'check_unknown',
-        'operational_notices', 'release_notices', 'tended_relations',
+        'operational_notices', 'release_notices', 'tended_relations', 'scratch_leases',
     )
     alerts.update({key: [f'synthetic {key}'] for key in lists})
     alerts.update(waiting=2, oldest=1, oldest_waiting_seat='synthetic', queued=1, blind=1, unsettled=1,
