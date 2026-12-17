@@ -411,6 +411,30 @@ def test_every_other_root_and_every_other_error_stays_strict(tmp_path):
         closed.chmod(0o700)
 
 
+@pytest.mark.parametrize('overlap', ['equals the primary', 'contains the primary', 'equals an extra',
+                                     'contains an extra'])
+def test_a_deferred_root_that_is_or_holds_a_strict_root_is_strict(tmp_path, overlap):
+    primary, extra = tmp_path / 'root' / 'primary', tmp_path / 'root' / 'extra'
+    deferred = {'equals the primary': primary, 'contains the primary': tmp_path / 'root',
+                'equals an extra': extra, 'contains an extra': tmp_path / 'root'}[overlap]
+    monitor = scratch.Monitor(primary, extra=[extra] if 'extra' in overlap else [], deferred=[deferred])
+    assert monitor.deferred == set(), 'it never stands in for a strict root'
+    with pytest.raises(scratch.Refused, match='FileNotFoundError'):
+        monitor.check(force=True)  # nothing was made: the strict root's absence refuses, before any sample
+
+
+def test_a_deferred_root_inside_the_primary_is_measured_by_the_primary_walk(tmp_path):
+    primary = tmp_path / 'primary'
+    primary.mkdir()
+    monitor = scratch.Monitor(primary, deferred=[primary / 'child-tmp'])
+    assert monitor.paths == [primary]
+    monitor.check(force=True)  # the walk of the strict primary: a child not yet made is simply not there
+    (primary / 'child-tmp').mkdir()
+    (primary / 'child-tmp' / 'working-file').write_text('synthetic contents')
+    monitor.check(force=True)
+    assert monitor.peak['files'] == 1
+
+
 def test_the_observer_process_reads_a_deferred_basetemp_made_late_and_one_never_made(tmp_path):
     """The real observer subprocess, ended by its stdin's end, which is its final measure: an event, never a time."""
     automatic, late, never = tmp_path / 'automatic', tmp_path / 'late', tmp_path / 'never'

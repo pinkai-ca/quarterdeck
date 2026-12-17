@@ -455,9 +455,13 @@ class Monitor:
     def __init__(self, path, *, bound=BOUND, extra=(), deferred=()):
         self.path, self.bound = Path(path), bound
         self.paths = [self.path]
-        self.deferred = {Path(path) for path in deferred}
+        strict = [self.path, *map(Path, extra)]
+        # A root is deferred only where no strict root is it or lies within it: a deferred root never stands in for
+        # a strict one, so the session's own folder and every extra keep refusing their absence.
+        self.deferred = {root for root in map(Path, deferred)
+                         if not any(other == root or other.is_relative_to(root) for other in strict)}
         self.seen = set()
-        for other in [*map(Path, extra), *self.deferred]:
+        for other in [*strict[1:], *map(Path, deferred)]:
             if not any(other == root or other.is_relative_to(root) for root in self.paths):
                 self.paths = [root for root in self.paths if not root.is_relative_to(other)] + [other]
         self.peak = dict.fromkeys(('bytes', 'file_bytes', 'allocated_bytes', 'metadata_allowance_bytes', 'files', 'dirs'), 0)
