@@ -1156,13 +1156,19 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
     carried = next((m for m in roots if m.id == reply.id), None)
     if carried is None:
         raise held(f'{about} is not among the open messages this start carries')
-    # The stop's last check used this same proof. Carriage reads it again, including after a stop that failed
-    # and was then finished: the reply has to still be open on the joined record and last turn it was posted in.
+    # The stop's last check used this same proof. Carriage reads it again for a reply the override kept, and
+    # for a request posted before this launch (a resume). An ordinary reply posted in the launch now ending
+    # is unchanged: its publication proof above is enough, including where the turn is still open.
+    # None holds. False voids a kept reply and refuses any other.
     from . import handoff_refresh
-    if not handoff_refresh.same_posting(seat, reply, evidence):
-        if stopped and reply.id in kept:
-            return ReplyChoice(required=True, excluded=excluded, note=void_note)
-        raise held(f'{about} does not match the joined record and last turn of its publication')
+    if (stopped and reply.id in kept) or request.at < datetime.fromisoformat(launch['at']):
+        verdict = handoff_refresh.same_posting(seat, reply, evidence)
+        if verdict is None:
+            raise held(f'{about} cannot be read against the joined record and last turn of its publication')
+        if not verdict:
+            if stopped and reply.id in kept:
+                return ReplyChoice(required=True, excluded=excluded, note=void_note)
+            raise held(f'{about} does not match the joined record and last turn of its publication')
     return ReplyChoice(required=True, handoff=carried, excluded=excluded)
 
 

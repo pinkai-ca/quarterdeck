@@ -2756,8 +2756,19 @@ class Seat:
             from . import handoff_refresh
             preserved, request = handoff_refresh.preserved_candidate(self, found)
             if preserved is None:
-                # A cut-short stop already released the reservation. The reply that act kept still counts when
-                # its publication and the record agree; the retry must not void it.
+                # The reservation may already name nothing, because a cut-short stop released it or a later
+                # proof replaced it. The hold's current publication is the reply to keep. Missing evidence
+                # raises here, so the stop is held instead of voiding that reply or keeping an older one.
+                published = self._published_handoff()
+                if isinstance(published, str) and published in found and handoff_refresh.still_current(self, published):
+                    preserved = published
+                    try:
+                        request = post.Store(self.ship.runtime).get(preserved).re
+                    except (OSError, ValueError, TypeError, KeyError, ShipError):
+                        request = None
+            if preserved is None:
+                # A retry after disarm, when the publication itself cannot be selected. The reply that act
+                # kept still counts when its publication and the record agree.
                 previous = override_stop.load(self.ship.runtime, self.name)
                 act = previous['acts'][-1] if previous and previous['acts'] else None
                 if (act is not None and act.get('recovery') is None and act['launch'] == identity
@@ -2906,13 +2917,22 @@ class Seat:
                             f'read, while it was being stopped. Nothing was ended; qd down {self.name} reads it again.')
 
     def _cancel_unkept_hold(self, found, keep) -> None:
-        """End a holding delivery whose handoff this stop is voiding. The reply it keeps is left holding."""
+        """End a holding delivery whose current publication this stop is not keeping.
+
+        The id compared with ``keep`` is the current publication, not the top-level handoff a later proof
+        replaced. ``end`` matches the top-level id, so the call names that id. A publication that names
+        nothing does not leave the older id holding. An unreadable hold is left as it is."""
         from . import delivery_hold
         try:
             hold = delivery_hold.load(self.ship.runtime, self.name)
-            if (hold is not None and hold['state'] == 'holding' and hold['handoff'] in set(found)
-                    and hold['handoff'] != keep):
-                delivery_hold.end(self.ship.runtime, self.name, 'cancelled', handoff=hold['handoff'])
+            if hold is None or hold['state'] != 'holding':
+                return
+            current = delivery_hold.published_reply(hold)
+            if current == keep:
+                return
+            named = hold.get('handoff')
+            if current is None or current in set(found) or named in set(found):
+                delivery_hold.end(self.ship.runtime, self.name, 'cancelled', handoff=named)
         except ShipError:
             pass  # an unreadable hold authorizes no fresh start; its own status names it
 
@@ -2922,10 +2942,7 @@ class Seat:
             hold = delivery_hold.load(self.ship.runtime, self.name)
         except ShipError:
             return None
-        if not isinstance(hold, dict) or hold.get('state') != 'holding':
-            return None
-        handoff = hold.get('handoff')
-        return handoff if isinstance(handoff, str) else None
+        return delivery_hold.published_reply(hold)
 
     def _override_outcome(self, guard, proof) -> None:
         from . import override_stop

@@ -73,6 +73,16 @@ def fresh_words(r):
     return str(held.value)
 
 
+def fresh_opening(r):
+    """The text ``qd up --fresh`` plans and passes to the program. A successful up alone is not that text."""
+    proof = r.seat.up(resume=False)
+    assert 'worker up in' in proof and r.launches
+    resume_id, opening = r.seat.planned_launch
+    assert resume_id is None and isinstance(opening, str) and opening
+    assert r.launches[-1][-1] == opening
+    return opening
+
+
 # -- the refusal, with the fresh start's own words ------------------------------------------------------------------
 
 def test_a_valid_counted_handoff_points_to_qd_fresh_which_then_goes_ahead(tmp_path, monkeypatch):
@@ -176,7 +186,7 @@ def test_an_override_outside_one_declared_live_seat_is_refused(tmp_path, monkeyp
         r.seat.down(caller=SYSTEMS, override='stalled')
 
 
-def test_an_override_records_before_the_stop_voids_the_handoff_and_tells_the_captain(tmp_path, monkeypatch):
+def test_an_override_records_before_the_stop_keeps_the_current_handoff_and_tells_the_captain(tmp_path, monkeypatch):
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     _, reply = counted(r, monkeypatch)
@@ -203,10 +213,11 @@ def test_an_override_records_before_the_stop_voids_the_handoff_and_tells_the_cap
     assert override_stop.status(runtime, r.ship.seats) == [override_stop.line('worker', act)]
     hold = delivery_hold.load(runtime, 'worker')
     assert hold['state'] == 'holding' and hold['handoff'] == reply.id
+    assert 'publication' not in hold and delivery_hold.published_reply(hold) == reply.id
 
 
 @pytest.mark.parametrize('route', ['up', 'up --fresh'])
-def test_the_next_start_is_ordinary_recovery_and_carries_no_voided_reply(tmp_path, monkeypatch, route):
+def test_the_next_start_is_ordinary_recovery_and_its_opening_carries_the_kept_handoff(tmp_path, monkeypatch, route):
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     _, reply = counted(r, monkeypatch)
@@ -219,13 +230,43 @@ def test_the_next_start_is_ordinary_recovery_and_carries_no_voided_reply(tmp_pat
         choice = compaction.current_reply(r.seat, post.Store(runtime), [reply], ())
         assert choice.required and choice.handoff == reply
         assert delivery_hold.load(runtime, 'worker')['state'] == 'holding'
+    journal = compaction.path(runtime, 'worker').read_bytes()
     proof = r.seat.up(resume=route == 'up')
     assert 'worker up in' in proof and len(r.launches) == 1
     act = override_stop.load(runtime, 'worker')['acts'][-1]
     assert act['recovery']['kind'] == 'ordinary'
     assert override_stop.status(runtime, r.ship.seats) == []
     candidate, _ = handoff_refresh.explicit_handoff(r.seat, post.Store(runtime))
-    assert candidate is None  # the voided handoff never counts on the new launch
+    assert candidate is None  # the new launch has no handoff of its own
+    if route == 'up':
+        assert 'resume' in r.launches[-1]
+        assert all(reply.body not in item for item in r.launches[-1] if isinstance(item, str))
+        return
+    resume_id, opening = r.seat.planned_launch
+    assert resume_id is None and r.launches[-1][-1] == opening and opening.count(reply.body) == 1
+    r.seat.down(cleared_by='qd down by synthetic')
+    compaction.path(runtime, 'worker').write_bytes(journal)
+    delivery_hold.end(runtime, 'worker', 'done', handoff=reply.id)
+    with pytest.raises(ShipError, match='already been used'):
+        r.seat.up(resume=False)
+    assert len(r.launches) == 1 and r.launches[0][-1].count(reply.body) == 1
+
+
+def test_a_later_turn_is_absent_from_the_fresh_opening(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    _, reply = counted(r, monkeypatch)
+    r.source.begin('Synthetic later input', 'synthetic-model', 'high')
+    r.source.end('Synthetic later reply')
+    data = compaction.load(r.ship.runtime, 'worker')
+    compaction.release(data, 'a later turn took input')
+    compaction.save(r.ship.runtime, 'worker', data)
+    old = r.seat.launched()
+    monkeypatch.setattr(compaction, '_ending_launch', lambda seat: dict(pane=old.pane, pid=old.pid, at=old.at,
+                                                                        start=old.start))
+    r.seat.down(caller=SYSTEMS, override='a runaway loop', cleared_by='qd down by spock')
+    assert not override_stop.counts(r.ship.runtime, 'worker', reply)
+    opening = fresh_opening(r)
+    assert reply.body not in opening
 
 
 def test_a_cut_short_override_is_continued_without_a_second_notice(tmp_path, monkeypatch):

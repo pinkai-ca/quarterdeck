@@ -696,42 +696,55 @@ def preserved_candidate(seat, found):
     return handoff.id, order.id
 
 
-def same_posting(seat, handoff, evidence) -> bool:
-    """Whether ``handoff`` is still open on the joined record and last turn its publication names.
+def same_posting(seat, handoff, evidence) -> bool | None:
+    """Whether ``handoff`` is still open on the record and closed last turn its publication names.
 
-    The comparisons are the ones ``check`` already makes: the reply is open, the publication's record path and
-    file identity are this join, and its input time is still the record's last input, with the turn closed and no
-    later turn. A seat that is down has no live join; the publication's own record is read only when that file's
-    identity is still the one the publication recorded. Missing or unreadable evidence is not current."""
+    True when that reading matches. False when the reading proves it does not: the reply is closed, the record
+    path or its stable file identity differs, the turn is not closed, or a later turn or a failure followed it.
+    None when the publication names no record, file identity or input time, or the file cannot be read, or its
+    identity changes while it is read. None is missing evidence: the caller holds, and does not treat the reply
+    as stale. A missing file id is not filled in from the file now on disk. A seat that is down has no live
+    join; the publication's own record is read only when that file's identity is still the one it recorded.
+    The identity is read again after the record, as ``check`` does, and a change across that read is None."""
     if not isinstance(evidence, dict):
-        return False
+        return None
     posting = evidence.get('turn')
     if not isinstance(posting, dict):
-        return False
+        return None
+    record_name = posting.get('record')
+    file_id = posting.get('file')
+    input_at = posting.get('input_at')
+    if (not isinstance(record_name, str) or not record_name or not isinstance(file_id, list) or len(file_id) < 2
+            or not isinstance(input_at, str) or not input_at):
+        return None
     try:
         if not post.Store(seat.ship.runtime).is_open(handoff):
             return False
         record = seat.record()
-        named = posting.get('record')
-        if record is None and isinstance(named, str):
-            candidate = Path(named)
-            file_id = posting.get('file')
-            if (candidate.is_file() and isinstance(file_id, list)
-                    and list(_identity(candidate)[:2]) == file_id):
+        if record is None:
+            candidate = Path(record_name)
+            if list(_identity(candidate)[:2]) == list(file_id[:2]):
                 record = candidate
-        if record is None or posting.get('record') != str(record):
+        if record is None or record_name != str(record):
             return False
         before = _identity(record)
-        if posting.get('file', list(before[:2])) != list(before[:2]):
-            return False
         state, _turns = seat.harness.read(record)
+        after = _identity(record)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
+        return None
+    if after != before:
+        return None
+    if list(before[:2]) != list(file_id[:2]):
         return False
-    if state is None or state.turn_open is not False:
+    if state is None:
+        return None
+    if state.turn_open is not False:
         return False
-    input_at = posting.get('input_at')
-    if (not input_at or state.last_input_at is None
-            or datetime.fromisoformat(input_at) != state.last_input_at):
+    try:
+        posted = datetime.fromisoformat(input_at)
+    except ValueError:
+        return None
+    if state.last_input_at is None or posted != state.last_input_at:
         return False
     if any(turn.timed and turn.started is not None and turn.started > handoff.at for turn in state.completed_turns):
         return False
@@ -741,11 +754,13 @@ def same_posting(seat, handoff, evidence) -> bool:
 
 
 def still_current(seat, handoff_id) -> bool:
-    """Whether ``handoff_id`` is still the open published reply after this stop's own disarm.
+    """Whether ``handoff_id`` is the hold's current published reply, still open on its posting turn.
 
-    The reservation is already released by the stop. What remains is the delivery hold's publication for this
-    launch, on the same joined record and last turn (``same_posting``). A newer reply is current only when that
-    publication names it. Missing or unreadable evidence is not current. Carriage reads the same proof again."""
+    The reply is ``published_reply``: the nested publication when the hold has one, otherwise the top-level
+    handoff. An older id that a publication replaced is not current. A replacement counts only when its
+    message is later than the one the hold first armed. ``same_posting`` None raises, so a stop is held
+    rather than voiding the reply or keeping the older one; False is not current. An unreadable hold is
+    not current. Carriage reads the same proof again."""
     from . import delivery_hold
 
     runtime = seat.ship.runtime
@@ -759,13 +774,24 @@ def still_current(seat, handoff_id) -> bool:
         return False
     if (handoff.kind, handoff.sender, handoff.to) != ('order', seat.name, seat.name):
         return False
+    if delivery_hold.published_reply(hold) != handoff_id:
+        return False
     launch = dict(pane=launched.pane, pid=launched.pid, at=launched.at)
     evidence = delivery_hold.publication(hold, handoff_id)
-    if (evidence is None or hold.get('handoff') != handoff_id
-            or (evidence.get('request'), evidence.get('launch'), evidence.get('digest'))
+    if (evidence is None or (evidence.get('request'), evidence.get('launch'), evidence.get('digest'))
             != (handoff.re, launch, delivery_hold.digest(handoff))):
         return False
-    return same_posting(seat, handoff, evidence)
+    if 'publication' in hold:
+        try:
+            original = post.Store(runtime).get(hold.get('handoff'))
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
+            return False
+        if not handoff.at > original.at:
+            return False
+    verdict = same_posting(seat, handoff, evidence)
+    if verdict is None:
+        raise ShipError(f'{seat.name}: its publication cannot be read against the joined record and last turn')
+    return verdict is True
 
 
 def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handoff_closed_at):

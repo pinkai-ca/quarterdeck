@@ -377,6 +377,28 @@ def publication(data, handoff):
     return offered
 
 
+def published_reply(data) -> str | None:
+    """The reply a holding delivery currently publishes, or None when the record publishes nothing.
+
+    With no publication key, that is the top-level handoff when ``publication`` accepts it. A nested
+    publication publishes that reply, and only that reply: a record that is not a proof does not fall
+    back to the older top-level id. A successor proof does not reopen a hold that has left ``holding``."""
+    if not isinstance(data, dict) or data.get('state') != 'holding' or data.get('started'):
+        return None
+    if 'publication' not in data:
+        handoff = data.get('handoff')
+        if isinstance(handoff, str) and handoff and publication(data, handoff) is not None:
+            return handoff
+        return None
+    proof = data.get('publication')
+    if not isinstance(proof, dict):
+        return None
+    handoff = proof.get('handoff')
+    if not isinstance(handoff, str) or not handoff or publication(data, handoff) is None:
+        return None
+    return handoff
+
+
 def _replace_publication(runtime, store, seat, message, request, owner, turn, *, now):
     """Record a new proof on the still-current request, keeping the first delivery window and its history."""
     from . import compaction, handoff_refresh

@@ -11,13 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import compaction, delivery_hold, end_proof, handoff_refresh, override_stop, post
+from quarterdeck import compaction, delivery_hold, end_proof, handoff_refresh, override_stop, post, request_queue
 from quarterdeck.post_threads import INDEXED_LAUNCH_DETAIL
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
 from quarterdeck.tmux import Pane
 
-from .test_counted_stop_recovery import SYSTEMS, codex, counted
+from .test_counted_stop_recovery import SYSTEMS, codex, counted, fresh_opening
 from .test_restart_input_proof import publish_reply
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -152,7 +152,16 @@ def test_a_resume_index_and_an_override_carry_the_same_reply(tmp_path, monkeypat
     assert choice.required and choice.handoff == reply
     assert delivery_hold.load(runtime, 'worker')['state'] == 'holding'
     assert handoff_refresh.same_posting(
-        r.seat, reply, delivery_hold.publication(delivery_hold.load(runtime, 'worker'), reply.id))
+        r.seat, reply, delivery_hold.publication(delivery_hold.load(runtime, 'worker'), reply.id)) is True
+    journal_bytes = compaction.path(runtime, 'worker').read_bytes()
+    opening = fresh_opening(r)
+    assert opening.count(reply.body) == 1
+    r.seat.down(cleared_by='qd down by synthetic')
+    compaction.path(runtime, 'worker').write_bytes(journal_bytes)
+    delivery_hold.end(runtime, 'worker', 'done', handoff=reply.id)
+    with pytest.raises(ShipError, match='already been used'):
+        r.seat.up(resume=False)
+    assert len(r.launches) == 1 and r.launches[0][-1].count(reply.body) == 1
 
 
 def test_a_later_turn_during_the_stop_carries_nothing(tmp_path, monkeypatch):
@@ -174,6 +183,8 @@ def test_a_later_turn_during_the_stop_carries_nothing(tmp_path, monkeypatch):
     assert hold is None or hold['state'] != 'holding'
     choice = carried(r, reply)
     assert choice.required and choice.handoff is None and 'voided' in choice.note
+    opening = fresh_opening(r)
+    assert reply.body not in opening and r.seat.planned_launch == (None, opening)
 
 
 def test_a_competing_reply_at_the_last_check_is_voided(tmp_path, monkeypatch):
@@ -234,6 +245,10 @@ def test_a_carried_reply_is_not_reused(tmp_path, monkeypatch):
     delivery_hold.end(r.ship.runtime, 'worker', 'done', handoff=reply.id)
     with pytest.raises(ShipError, match='already been used'):
         carried(r, reply)
+    with pytest.raises(ShipError, match='already been used'):
+        r.seat.up(resume=False)
+    assert r.launches == [] and all(reply.body not in item for argv in r.launches for item in argv
+                                    if isinstance(item, str))
 
 
 def test_an_old_override_without_preserved_still_voids_by_the_window(tmp_path, monkeypatch):
@@ -293,3 +308,178 @@ def test_a_cut_short_resume_keeps_the_reply_until_the_retry_stops(tmp_path, monk
     assert override_stop.counts(runtime, 'worker', reply)
     assert delivery_hold.load(runtime, 'worker')['state'] == 'holding'
     assert len([m for m in post.Store(runtime).for_seat('kirk') if m.sender == post.SHIP]) == 1
+
+
+def successor(r, order, monkeypatch, body):
+    """A later proved reply on the same request, through the post's own write, while the hold is still holding."""
+    store = post.Store(r.ship.runtime)
+    monkeypatch.setattr(delivery_hold, '_seat', lambda *a: r.seat)
+    monkeypatch.setattr(delivery_hold, '_seat_at', lambda *a: r.seat)
+    monkeypatch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
+        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
+    r.source.begin('Generated successor posting turn', 'synthetic-model', 'high')
+    message = store.prepare('order', 'worker', 'worker', body, re=order.id)
+    assert delivery_hold.prove(r.ship, message) is not None
+    store.write(message)
+    r.source.end('Generated successor end')
+    hold = delivery_hold.load(r.ship.runtime, 'worker')
+    assert hold['state'] == 'holding' and hold['handoff'] != message.id
+    assert hold['publication']['handoff'] == message.id
+    assert delivery_hold.published_reply(hold) == message.id
+    return message
+
+
+def test_published_reply_names_the_current_proof_and_never_a_superseded_id():
+    assert delivery_hold.published_reply(dict(state='holding', handoff='ord-old')) == 'ord-old'
+    replaced = dict(state='holding', handoff='ord-old', publication=dict(handoff='ord-new'))
+    assert delivery_hold.published_reply(replaced) == 'ord-new'
+    assert delivery_hold.published_reply(dict(state='cancelled', handoff='ord-old')) is None
+    assert delivery_hold.published_reply(dict(state='holding', started=True, handoff='ord-old')) is None
+    assert delivery_hold.published_reply(dict(state='done', handoff='ord-old',
+                                             publication=dict(handoff='ord-new'))) is None
+    assert delivery_hold.published_reply(dict(state='holding', handoff='ord-old', publication='bad')) is None
+    assert delivery_hold.published_reply(dict(state='holding', handoff='ord-old',
+                                             publication={'digest': 'x'})) is None
+
+
+def test_a_replaced_publication_is_the_reply_the_fresh_opening_carries(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    order, first = counted(r, monkeypatch)
+    second = successor(r, order, monkeypatch, 'Generated successor handoff')
+    launched = r.seat.launched()
+    retire = r.seat._retire_window
+    monkeypatch.setattr(r.seat, '_retire_window', lambda _launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
+    with pytest.raises(ShipError, match='synthetic cut'):
+        r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    recorded = override_stop.load(runtime, 'worker')
+    assert second.id in recorded['acts'][-1]['preserved'] and first.id not in recorded['acts'][-1]['preserved']
+    assert first.id in recorded['voided'] and second.id not in recorded['voided']
+    assert handoff_refresh.still_current(r.seat, second.id) is True
+    assert handoff_refresh.still_current(r.seat, first.id) is False
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold['state'] == 'holding' and hold['handoff'] == first.id
+    assert delivery_hold.published_reply(hold) == second.id
+    monkeypatch.setattr(r.seat, '_retire_window', retire)
+    ending(monkeypatch, launched)
+    r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
+    assert override_stop.counts(runtime, 'worker', second) and not override_stop.counts(runtime, 'worker', first)
+    opening = fresh_opening(r)
+    assert opening.count(second.body) == 1 and first.body not in opening
+
+
+def test_a_publication_missing_its_file_holds_the_stop_and_types_nothing(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _order, reply = counted(r, monkeypatch)
+    data = delivery_hold.load(runtime, 'worker')
+    assert 'file' in data['turn']
+    data['turn'].pop('file')
+    delivery_hold.save(runtime, 'worker', data)
+    evidence = delivery_hold.publication(delivery_hold.load(runtime, 'worker'), reply.id)
+    assert handoff_refresh.same_posting(r.seat, reply, evidence) is None
+    with pytest.raises(ShipError, match='cannot be read against the joined record and last turn'):
+        handoff_refresh.still_current(r.seat, reply.id)
+    ending(monkeypatch, r.seat.launched())
+    with pytest.raises(ShipError, match='cannot be read against the joined record and last turn'):
+        r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    assert r.live['killed'] == [] and r.launches == []
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold['state'] == 'holding' and delivery_hold.published_reply(hold) == reply.id
+    recorded = override_stop.load(runtime, 'worker')
+    assert recorded['acts'][-1]['state'] == 'failed'
+    assert reply.id in recorded['acts'][-1]['preserved'] and reply.id not in recorded['voided']
+    with pytest.raises(ShipError, match='cannot be read against the joined record and last turn of its publication'):
+        carried(r, reply)
+    with pytest.raises(ShipError, match='is up in'):
+        r.seat.up(resume=False)
+    assert r.launches == []
+
+
+def test_a_replaced_publication_missing_its_file_does_not_keep_the_older_reply(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    order, first = counted(r, monkeypatch)
+    second = successor(r, order, monkeypatch, 'Generated successor handoff')
+    data = delivery_hold.load(runtime, 'worker')
+    data['publication']['turn'].pop('file')
+    delivery_hold.save(runtime, 'worker', data)
+    assert handoff_refresh.same_posting(
+        r.seat, second, delivery_hold.publication(delivery_hold.load(runtime, 'worker'), second.id)) is None
+    ending(monkeypatch, r.seat.launched())
+    with pytest.raises(ShipError, match='cannot be read against the joined record and last turn'):
+        r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    assert r.live['killed'] == [] and delivery_hold.published_reply(delivery_hold.load(runtime, 'worker')) == second.id
+    recorded = override_stop.load(runtime, 'worker')
+    assert second.id in recorded['acts'][-1]['preserved'] and second.id not in recorded['voided']
+    with pytest.raises(ShipError, match='cannot be read against the joined record and last turn of its publication'):
+        carried(r, second)
+    assert r.launches == []
+
+
+def test_a_publication_with_the_wrong_digest_keeps_neither_reply(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    order, first = counted(r, monkeypatch)
+    second = successor(r, order, monkeypatch, 'Generated successor handoff')
+    data = delivery_hold.load(runtime, 'worker')
+    data['publication']['digest'] = 'not-the-digest'
+    delivery_hold.save(runtime, 'worker', data)
+    assert delivery_hold.load(runtime, 'worker')['publication']['handoff'] == second.id
+    stop(r, monkeypatch, r.seat.launched())
+    recorded = override_stop.load(runtime, 'worker')
+    assert first.id in recorded['voided'] and second.id in recorded['voided']
+    assert not override_stop.counts(runtime, 'worker', first)
+    assert not override_stop.counts(runtime, 'worker', second)
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold is None or hold['state'] != 'holding'
+    opening = fresh_opening(r)
+    assert first.body not in opening and second.body not in opening
+
+
+def test_a_publication_naming_an_unknown_reply_keeps_neither(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _order, reply = counted(r, monkeypatch)
+    data = delivery_hold.load(runtime, 'worker')
+    data['publication'] = dict(handoff='ord-no-such-reply', request=data['request'], owner=data['owner'],
+                               launch=data['launch'], digest='synthetic', at=data['at'], turn=dict(data['turn']))
+    delivery_hold.save(runtime, 'worker', data)
+    assert delivery_hold.published_reply(delivery_hold.load(runtime, 'worker')) == 'ord-no-such-reply'
+    stop(r, monkeypatch, r.seat.launched())
+    assert not override_stop.counts(runtime, 'worker', reply)
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold is None or hold['state'] != 'holding'
+    opening = fresh_opening(r)
+    assert reply.body not in opening
+
+
+@pytest.mark.parametrize('case', ['not a dict', 'no handoff', 'at before the hold', 'handoff already used'])
+def test_an_unreadable_publication_authorizes_no_fresh_handoff(tmp_path, monkeypatch, case):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _order, reply = counted(r, monkeypatch)
+    data = delivery_hold.load(runtime, 'worker')
+    proof = dict(handoff='ord-later-reply', request=data['request'], owner=data['owner'], launch=data['launch'],
+                 digest='synthetic', at=data['at'], turn=dict(data['turn']))
+    if case == 'not a dict':
+        data['publication'] = ['nope']
+    elif case == 'no handoff':
+        proof.pop('handoff')
+        data['publication'] = proof
+    elif case == 'at before the hold':
+        proof['at'] = (datetime.fromisoformat(data['at']) - timedelta(microseconds=1)).isoformat()
+        data['publication'] = proof
+    else:
+        proof['handoff'] = data['handoff']
+        data['publication'] = proof
+    delivery_hold.save(runtime, 'worker', data)
+    with pytest.raises(ShipError, match='unreadable'):
+        delivery_hold.load(runtime, 'worker')
+    assert delivery_hold.path(runtime, 'worker').is_file()
+    stop(r, monkeypatch, r.seat.launched())
+    assert not override_stop.counts(runtime, 'worker', reply)
+    with pytest.raises(ShipError, match='unreadable'):
+        delivery_hold.load(runtime, 'worker')
+    opening = fresh_opening(r)
+    assert reply.body not in opening
