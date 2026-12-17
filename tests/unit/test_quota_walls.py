@@ -12,6 +12,7 @@ from quarterdeck import quota, service, watch
 from quarterdeck.door import Door
 from tests.antigravity_shapes import AntigravityShape, _pb_bytes, _pb_str, _pb_ts, _pb_uint
 from quarterdeck.harness.antigravity import AntigravityHarness
+from quarterdeck.harness.antigravity_program import AntigravityProgram
 from quarterdeck.harness.antigravity_quota import parse_usage, unknown, wall
 from quarterdeck.harness.base import State
 from quarterdeck.ledger import Ledger
@@ -181,7 +182,9 @@ def test_background_refresh_cadence_restart_wall_trigger_and_failures(tmp_path, 
     def usage(pool):
         calls.append(pool.name)
         return parse_usage(document(),datetime.now(timezone.utc))
-    monkeypatch.setattr(AntigravityHarness,'usage',lambda self,pool:usage(pool))
+    # The reader the background refresh reaches: quota.read_usage runs the ship's program adapter, which for an
+    # unpinned Antigravity seat is AntigravityProgram (ship.program_adapter), whose own usage overrides the harness's.
+    monkeypatch.setattr(AntigravityProgram,'usage',lambda self,pool:usage(pool))
     monkeypatch.setattr(service.machine,'processes',lambda:{})
     svc=Service(seat.ship,seat.tmux)
     svc.account()
@@ -199,7 +202,7 @@ def test_background_refresh_cadence_restart_wall_trigger_and_failures(tmp_path, 
     for _ in range(3): svc.account()
     assert len(calls)==2
     # Failed refresh retains the old percentage explicitly as LAST KNOWN, never current.
-    monkeypatch.setattr(AntigravityHarness,'usage',lambda self,pool:unknown('synthetic timeout',datetime.now(timezone.utc)))
+    monkeypatch.setattr(AntigravityProgram,'usage',lambda self,pool:unknown('synthetic timeout',datetime.now(timezone.utc)))
     svc.ledger.quota.usage_read('google-a',datetime.now(timezone.utc)-timedelta(seconds=301),None)
     svc.account()
     assert not svc.ledger.usage_known('google-a') and svc.ledger.walled('google-a')
