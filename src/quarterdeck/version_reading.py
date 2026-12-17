@@ -163,7 +163,7 @@ def _read(argv: tuple[str, ...], **options) -> tuple[str | None, str | None]:
     return None, NO_VERSION
 
 
-def program_version(argv: tuple[str, ...]) -> str | None:
+def program_version(argv: tuple[str, ...], *, unset: tuple[str, ...] = ()) -> str | None:
     probe = _probe.get()
     argv, verdict = _privately(tuple(argv))
     if verdict is not None:
@@ -174,6 +174,8 @@ def program_version(argv: tuple[str, ...]) -> str | None:
                 probe.result = Observation(None, NOT_RUN)
             return None
     if probe is None:
+        if unset:
+            return _read(argv, env={k: v for k, v in os.environ.items() if k not in unset})[0]
         return _read(argv)[0]
 
     # The adapters use a direct command or env, optionally with -i and assignments.
@@ -200,6 +202,8 @@ def program_version(argv: tuple[str, ...]) -> str | None:
         probe.result = Observation(None, NOT_STARTED)
         return None
     environment["PATH"] = probe.path
+    for name in unset:
+        environment.pop(name, None)
     version, reason = _read((identity[0], *argv[index + 1:]), cwd=probe.cwd, env=environment)
     if program_identity(program, probe.path, probe.cwd) != identity:
         version, reason, identity = None, CHANGED, None

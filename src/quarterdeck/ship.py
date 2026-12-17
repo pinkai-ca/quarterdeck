@@ -143,16 +143,14 @@ class ProgramPin:
 
 
 def program_adapter(ship, adapter, *, seat=None, fresh_route=None):
-    """Give a program consumer its ship's pin, if it has one."""
+    """Select the launch adapter for the ship's pin or PATH program."""
     pins = getattr(ship, "program_pins", None) or {}
     pin = pins.get(adapter.name)
     if seat is not None and hasattr(ship, 'artifact'):
         from .program_rollout import selected_pin
         pin = selected_pin(ship, adapter.name, seat, fresh_route=fresh_route)
-    if pin is None:
-        return adapter
-    from .harness.capabilities import with_program_pin
-    return with_program_pin(adapter, pin)
+    from .harness.capabilities import path_program, with_program_pin
+    return path_program(adapter) if pin is None else with_program_pin(adapter, pin)
 
 
 def stage_program_pin(origin: Ship, copied: Ship, program: str) -> None:

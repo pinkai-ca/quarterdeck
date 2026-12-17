@@ -9,8 +9,8 @@ import pytest
 
 from quarterdeck import check, doctor, program_bundle, quota
 from quarterdeck.drill import Check
-from quarterdeck.harness import antigravity, antigravity_quota
-from quarterdeck.harness.antigravity_program import PinnedAntigravity
+from quarterdeck.harness import antigravity
+from quarterdeck.harness.antigravity_program import AntigravityProgram, PinnedAntigravity
 from quarterdeck.seat import Seat
 from quarterdeck.service import Service
 from quarterdeck.ship import Pool, ProgramPin, SeatSpec, Session, Ship, program_adapter
@@ -50,7 +50,7 @@ def read_calls(log, *, settled=True):
 
 
 @pytest.fixture
-def fake_agy(tmp_path, monkeypatch):
+def fake_agy(tmp_path, monkeypatch, no_real_antigravity_usage):
     log = tmp_path / 'agy.jsonl'
     program = tmp_path / 'agy'
     program.write_text(fake_text(log))
@@ -59,7 +59,7 @@ def fake_agy(tmp_path, monkeypatch):
     monkeypatch.setenv('AGY_CLI_DISABLE_AUTO_UPDATE', 'false')
     monkeypatch.setattr(antigravity, 'STATE_DIR', tmp_path / 'empty-state')
     # Enable real adapter code in place of the suite's no-real-usage stub.
-    monkeypatch.setattr(antigravity, 'fetch_usage', antigravity_quota.fetch_usage)
+    monkeypatch.setattr(AntigravityProgram, '_default_usage', no_real_antigravity_usage)
 
     def calls(*, settled=True):
         if settled:

@@ -152,7 +152,8 @@ def test_a_declared_bundle_pin_parses_and_every_consumer_gets_the_pinned_adapter
 
 def test_an_undeclared_ship_keeps_the_unpinned_adapter(lab):
     adapter = shipmod.program_adapter(lab.declare(), AntigravityHarness())
-    assert type(adapter) is AntigravityHarness and getattr(adapter, 'program_pin', None) is None
+    assert type(adapter) is antigravity_program.AntigravityProgram and getattr(adapter, 'program_pin', None) is None
+    assert adapter.program == 'agy' and not hasattr(adapter, 'selected_program')
 
 
 @pytest.mark.parametrize('shape', ['loose file', 'deeper entry', 'other name', 'other program'])

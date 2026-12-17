@@ -820,6 +820,11 @@ def no_real_antigravity_usage(monkeypatch):
     """Service tests may read synthetic Google usage; never spend the operator's sign-in."""
     from datetime import datetime, timezone
     from quarterdeck.harness import antigravity
+    from quarterdeck.harness.antigravity_program import AntigravityProgram
     from quarterdeck.harness.antigravity_quota import unknown
 
     monkeypatch.setattr(antigravity, "fetch_usage", lambda: unknown("synthetic usage unavailable", datetime.now(timezone.utc)))
+    # Keep both PATH routes on the same injected result. Only generated executables opt back in.
+    original = AntigravityProgram._default_usage
+    monkeypatch.setattr(AntigravityProgram, "_default_usage", lambda self: antigravity.fetch_usage())
+    return original

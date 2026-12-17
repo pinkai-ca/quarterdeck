@@ -46,6 +46,16 @@ def usage_runs_program(adapter) -> bool:
     return getattr(adapter, 'name', None) in USAGE_RUNS_PROGRAM
 
 
+def path_program(adapter):
+    """Apply launch-only behaviour to the native PATH adapter, preserving injected readers."""
+    if adapter.name == 'antigravity':
+        from .antigravity import AntigravityHarness
+        if type(adapter) is AntigravityHarness:
+            from .antigravity_program import AntigravityProgram
+            return AntigravityProgram()
+    return adapter
+
+
 def with_program_pin(adapter, pin):
     if adapter.name == 'opencode':
         from .opencode_program import PinnedOpenCode

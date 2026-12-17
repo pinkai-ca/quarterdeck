@@ -140,6 +140,10 @@ Proven and not yet in daily use: Antigravity. In its check the opening brief and
   - *seal*: the receipt, last and once, after a fresh check of the member; its proofs are the placement, the latest first comparison, the two proofs that follow it and, where it ran the member at its own path, the store comparison.
   None of this lowers a wait, touches the archive form or runs the program: the proofs run in a separate proof frame with the updater disabled.
 
+## Desktop environment
+
+For both the PATH program and a declared copy, seat launches, version probes and usage commands remove `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY` from the child environment. A reused terminal session can supply those markers even when the service started without them. They affect how Antigravity looks up its sign-in. Each route keeps the desktop bus, runtime directory and `SSH_AUTH_SOCK` it already has and requests updater suppression. This changes no stored sign-in.
+
 ## Pinned copy (none declared)
 
 `harness/antigravity_program.py` runs a declared copy in place of the program on the PATH. No ship declares one, and placing the first copy is a separate activation.

@@ -627,8 +627,10 @@ class Seat:
             try:
                 self.harness = self._adapter_for(self.spec)
             except Held:
-                # Keep the adapter's record reader available even when the next launch has no selection.
-                self.harness = harnesses.get(self.spec.harness)
+                # Keep the record reader available without selecting a pin. A reused seat still needs
+                # its program's launch environment if the hold later clears to PATH.
+                from .harness.capabilities import path_program
+                self.harness = path_program(harnesses.get(self.spec.harness))
         except SelectionError:
             raise
         except (ShipError, OSError, ValueError, TypeError) as error:
