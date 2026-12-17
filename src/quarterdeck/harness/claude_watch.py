@@ -373,24 +373,55 @@ def _no_offer(folder, data):
     return json.loads(_metadata(marker)) == {key: data[key] for key in REGISTRATION_FIELDS}
 
 
-def scoped_stops(record, background, notices, history):
-    """Return the individual stopped notices and native calls proved to have had no delivery."""
-    from .claude_background import watch_registration_order
-
-    folder = bindings_path(record)
-    if not notices or folder is None:
-        return set(), set()
+def _saved_bindings(folder):
+    """Every saved binding of the folder by call, or None where the folder or any binding is not in form."""
     try:
         if not stat.S_ISDIR(folder.lstat().st_mode):
-            return set(), set()
+            return None
         by_call = defaultdict(list)
         for path in folder.glob('*.json'):
             data = json.loads(_metadata(path))
             if (type(data.get('format')) is not int or data['format'] != 1
                     or path.name != f"{data['generation']}.json"):
-                return set(), set()
+                return None
             by_call[data['call']].append(data)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+    return by_call
+
+
+def _bound_watch(folder, data, task, identity, launches, successors):
+    """The launch DATA, the one saved binding of TASK, registered TASK's watch in and never offered, or None. Raises
+    on a field out of form: the caller holds."""
+    from .claude_background import watch_registration_order
+
+    origin = _timestamp(data['launch_at'])
+    registered = _timestamp(data['watch'].split()[1])
+    successor = successors.get(origin)
+    if (successor is None
+            or data['launch_pool'] != launches[origin] or data['launch_harness'] != 'claude'
+            or data['task'] != identity
+            or type(data['launch_pid']) is not int or data['launch_pid'] <= 0
+            or re.fullmatch(r'%[0-9]+', data['launch_pane']) is None
+            or re.fullmatch(r'[0-9a-f]{64}', data['launch']) is None
+            or _timestamp(data['called_at']) != task.called_at
+            or _timestamp(data['acknowledged_at']) != task.acknowledged_at
+            or not origin <= task.called_at <= registered < successor or task.acknowledged_at >= successor
+            or not watch_registration_order(origin, task.called_at, registered, task.acknowledged_at,
+                                           data['previous'])
+            or task.latest >= successor and task.phase == 'pending'
+            or not _no_offer(folder, data)):
+        return None
+    return origin, successor
+
+
+def scoped_stops(record, background, notices, history):
+    """Return the individual stopped notices and native calls proved to have had no delivery."""
+    folder = bindings_path(record)
+    if not notices or folder is None:
+        return set(), set()
+    by_call = _saved_bindings(folder)
+    if by_call is None:
         return set(), set()
 
     launches = dict(history)
@@ -404,28 +435,65 @@ def scoped_stops(record, background, notices, history):
             continue
         if len(by_call[call]) != 1:
             continue
-        data = by_call[call][0]
         try:
-            origin = _timestamp(data['launch_at'])
-            registered = _timestamp(data['watch'].split()[1])
-            successor = successors.get(origin)
+            bound = _bound_watch(folder, by_call[call][0], task, identity, launches, successors)
+            if bound is None:
+                continue
+            _, successor = bound
             end = successors.get(successor)
-            if (successor is None or at < successor or end is not None and at >= end
-                    or data['launch_pool'] != launches[origin] or data['launch_harness'] != 'claude'
-                    or data['task'] != identity
-                    or type(data['launch_pid']) is not int or data['launch_pid'] <= 0
-                    or re.fullmatch(r'%[0-9]+', data['launch_pane']) is None
-                    or re.fullmatch(r'[0-9a-f]{64}', data['launch']) is None
-                    or _timestamp(data['called_at']) != task.called_at
-                    or _timestamp(data['acknowledged_at']) != task.acknowledged_at
-                    or not origin <= task.called_at <= registered < successor or task.acknowledged_at >= successor
-                    or not watch_registration_order(origin, task.called_at, registered, task.acknowledged_at,
-                                                   data['previous'])
-                    or task.latest >= successor and task.phase == 'pending'
-                    or not _no_offer(folder, data)):
+            if at < successor or end is not None and at >= end:
                 continue
         except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError):
             continue
         matches[call].append(index)
     settled = {call: indexes[0] for call, indexes in matches.items() if len(indexes) == 1}
     return set(settled.values()), set(settled)
+
+
+def restart_watches(record, facts, launch, history):
+    """The calls of FACTS (BashRelaunchQueue.restart_facts: watch exits whose measured restart sequence the record
+    completed) proved, each again at this reading, to be the previous launch's exact registered watch, stopped by a
+    restart qd recorded. Measured on 2.1.331 alone; anything not proved stays held by its caller.
+
+    LAUNCH and HISTORY are the joined launch and its retained history (joined_launches), read by the caller and
+    compared again after this. For each call: the joined launch resumes this record's session and is the newest of two
+    or more; the binding's launch is the one just before it, and the current launch the one after; the kill was
+    dequeued before the current launch began and the stop and its carrier written at or after it; the task's one saved
+    binding matches as scoped_stops requires (exact acknowledgement, registration order, its watch process ended and
+    never offered); and qd's own teardown record names that previous launch, with the binding's pid."""
+    from .claude_background import LINKED_VERSION
+    from .. import launch_teardown
+
+    folder = bindings_path(record)
+    if (not facts or folder is None or launch is None or launch.get('resume') != record.stem or len(history) < 2
+            or launch.get('version') != LINKED_VERSION):
+        return set()
+    try:
+        if history[-1][0] != _timestamp(launch['at']):
+            return set()
+    except (ValueError, TypeError, KeyError):
+        return set()
+    trusted = folder.parent.parent
+    by_call = _saved_bindings(folder)
+    if by_call is None:
+        return set()
+    launches = dict(history)
+    successors = {old[0]: new[0] for old, new in zip(history, history[1:])}
+    previous, boundary = history[-2][0], history[-1][0]
+    proved = set()
+    for fact in facts:
+        if (not fact.sound or fact.phase != 'ended-by-relaunch' or fact.version != LINKED_VERSION
+                or None in (fact.killed_at, fact.stop_enqueued_at, fact.stop_dequeued_at, fact.noticed_at)
+                or not fact.killed_at < boundary <= fact.stop_enqueued_at < fact.stop_dequeued_at < fact.noticed_at
+                or len(by_call[fact.call]) != 1):
+            continue
+        data = by_call[fact.call][0]
+        try:
+            bound = _bound_watch(folder, data, fact, fact.task, launches, successors)
+            if (bound != (previous, boundary) or not launch_teardown.proved(trusted, previous)
+                    or launch_teardown.ended_pid(trusted, previous) != data['launch_pid']):
+                continue
+        except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError):
+            continue
+        proved.add(fact.call)
+    return proved

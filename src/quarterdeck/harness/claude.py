@@ -1231,11 +1231,12 @@ class _TextlessDequeue:
 
 
 def _queue_hold_details(task_queue, bash_relaunch, watch_completion, *, stopped, boundary=None, settled_calls=(),
-                        launch_checked=False, also=()):
+                        launch_checked=False, also=(), restarts=frozenset()):
     parts = (
         ('stopped notice', (f'carrier-unsettled ({stopped})',) if stopped else ()),
         ('task queue', task_queue.hold_details(also=also)),
-        ('Bash relaunch', bash_relaunch.hold_details(boundary, settled_calls, launch_checked=launch_checked)),
+        ('Bash relaunch', bash_relaunch.hold_details(boundary, settled_calls, launch_checked=launch_checked,
+                                                     restarts=restarts)),
         ('watch completion', watch_completion.hold_details()),
     )
     return _hold_lines(parts)
@@ -1251,6 +1252,7 @@ class _ClaudeInputs(Inputs):
         self.remote_events: dict[int, bool] = {}  # line -> whether the event reports undated person input
         self.queue_holds: tuple[str, ...] = ()
         self.monitor = None  # (launch hold, open callback, evidence and expiry spans, causes) when only Monitor waits
+        self.restart = ()  # restart watch facts, when only they wait: proved again by inputs(), never by this walk
 
     def diagnostics(self):
         result = super().diagnostics()
@@ -1451,14 +1453,21 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     found.extend(entry for entry, phase in queued if phase == 'queued')
     if remote_input.pending:
         found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
-    other = (bash_relaunch.pending or bash_relaunch.unknown
-             or watch_completion.waiting or watch_completion.unknown)
     owner_failed = task_queue.monitor_owner_failed()
+    other = (bash_relaunch.pending or bash_relaunch.failures
+             or watch_completion.waiting or watch_completion.unknown)
+    restart_only = (bash_relaunch.restarted and not other and not owner_failed and task_queue.pending is None
+                    and task_queue.callback is None and not task_queue.unknown and not task_queue.stopped)
+    other = other or bash_relaunch.unknown
     if not other and not owner_failed and task_queue.monitor_only():
         # Settled by the launch evidence beside the record, which this cached reading does not hold: see inputs().
         found.monitor = (UNPROVED_MONITOR_LAUNCH in task_queue.causes, task_queue.callback is not None,
                          tuple(task_queue.monitor_evidence()), tuple(task_queue.expiry_spans()),
                          tuple(task_queue.hold_details()))
+    elif restart_only:
+        # The record alone never credits a restart watch, nor this cached walk: inputs() proves it again beside the
+        # record at every reading, and holds it where it is not proved.
+        found.restart = bash_relaunch.restart_facts()
     elif (task_queue.pending is not None or task_queue.callback is not None or task_queue.unknown or other
           or owner_failed):
         found.skip(0, 'queue-operation', 'task notification queue unresolved')
@@ -1485,7 +1494,26 @@ def inputs(record: Path, binding=UNBOUND) -> list[Input]:
             also = {*causes, *((UNPROVED_MONITOR_LAUNCH,) if held else ()),
                     *(('consumption-launch-unproved',) if expired_held else ())}
             found.queue_holds = _hold_lines((('task queue', sorted(also)),))
+    if found.restart:
+        proved = restart_watches_proved(record, found.restart, binding)
+        held = sorted({'restart-watch unproved' for fact in found.restart if fact.call not in proved})
+        if held:
+            found.skip(0, 'queue-operation', 'task notification queue unresolved')
+            found.queue_holds = (*found.queue_holds, *_hold_lines((('Bash relaunch', held),)))
     return found
+
+
+def restart_watches_proved(record: Path, facts, binding=UNBOUND) -> set:
+    """The restart watches of FACTS proved against the joined launch, only where two reads of it agree around the
+    proof (claude_watch.restart_watches), read as the reader's own state() reads it."""
+    def joined():
+        return (claude_watch.joined_launches(record, binding, 'bash-restart') if binding.key
+                else claude_watch.joined_launches(record))
+    scope = joined() if facts else None
+    if scope is None:
+        return set()
+    proved = claude_watch.restart_watches(record, facts, *scope)
+    return proved if joined() == scope else set()
 
 
 def monitor_launch_scope(record: Path):
@@ -2906,17 +2934,20 @@ class _Reader(JsonLinesReader):
             return (claude_watch.joined_launches(self.record, self.binding, 'bash-restart') if self.binding.key
                     else claude_watch.joined_launches(self.record))
         scope = joined() if notices or self.bash_relaunch.unknown else None
-        boundary, settled, settled_calls = None, set(), set()
+        boundary, settled, settled_calls, restarts = None, set(), set(), set()
         if scope is not None:
             launch, history = scope
             if launch['resume'] == self.record.stem and len(history) >= 2:
                 boundary = history[-1][0]
                 settled, settled_calls = claude_watch.scoped_stops(self.record, self.background, notices, history)
+                # Each reading proves a restart watch again beside the record; the cached walk holds facts alone.
+                facts = self.bash_relaunch.restart_facts()
+                restarts = claude_watch.restart_watches(self.record, facts, launch, history) if facts else set()
                 if joined() != scope:
-                    boundary, settled, settled_calls = None, set(), set()
+                    boundary, settled, settled_calls, restarts = None, set(), set(), set()
         unsettled_stops = len(notices) - len(settled)
         stopped = unsettled_stops != 0
-        bash_unknown = self.bash_relaunch.unresolved(boundary, settled_calls)
+        bash_unknown = self.bash_relaunch.unresolved(boundary, settled_calls, restarts)
         # The native view ('ended-native') is applied last, to the tool projection alone: every reading below, turn
         # closure, watch completion, the queue and its holds, reads the view as before. Both views come from one
         # reading of the children: their paths, leaves, launch, errors and extra work.
@@ -2967,7 +2998,7 @@ class _Reader(JsonLinesReader):
         tools_other, queue_error_before = tools_held, state.queue_error  # before the queue's own doubt below
         if stopped or other_queue:
             # A bridged seat's ordinary exit that did not settle keeps the stopped notice's own name (bridged_only).
-            bridged = self.bash_relaunch.bridged_only(boundary, settled_calls)
+            bridged = self.bash_relaunch.bridged_only(boundary, settled_calls, restarts)
             named = stopped and not (other_notice or self.bash_relaunch.pending or bash_unknown and not bridged
                                      or self.watch_completion.waiting or self.watch_completion.unknown)
             monitor = (not stopped and not self.bash_relaunch.pending and not bash_unknown
@@ -2988,7 +3019,7 @@ class _Reader(JsonLinesReader):
         held = MIXED_REMOTE_INPUT if self.mixed_remote else None
         queue_holds = (_queue_hold_details(self.task_queue, self.bash_relaunch, self.watch_completion,
                                           stopped=unsettled_stops, boundary=boundary, settled_calls=settled_calls,
-                                          launch_checked=True, also=proof_causes)
+                                          launch_checked=True, also=proof_causes, restarts=restarts)
                        if stopped or other_queue else ())
         error_hold = self.open.get('error_hold') if self.open is not None else None
         if ((self.plan_limit_at is not None or self.provider_error is not None) and self.ends_newline
@@ -3034,7 +3065,8 @@ class _Reader(JsonLinesReader):
             elif tools_doubt:
                 background = self.discharged_notices(state, base, settled_calls, scope)
             else:
-                background = self.background_notices(state, base, settled, settled_calls, scope, boundary)
+                background = self.background_notices(state, base, settled, settled_calls, scope, boundary,
+                                                     restarts)
             mark = '_background_blocker' if isinstance(background, str) else '_background_notices'
             object.__setattr__(state, mark, background)  # private, as the marks above
         return state
@@ -3114,7 +3146,8 @@ class _Reader(JsonLinesReader):
             return 'another active tool'  # a child's work or a foreground call beside the background tasks
         return tasks, previous, active
 
-    def background_notices(self, state, base, settled, settled_calls, scope, boundary) -> BackgroundNotices | str:
+    def background_notices(self, state, base, settled, settled_calls, scope, boundary,
+                           restarts=frozenset()) -> BackgroundNotices | str:
         """Every hold of a reading whose queue is in doubt as placed items, and every active tool as a registered
         background Bash task, for a person's wall move alone (BackgroundNotices); or the name of what else holds it
         (BACKGROUND_BLOCKERS)."""
@@ -3147,10 +3180,12 @@ class _Reader(JsonLinesReader):
         if q.pending is not None:
             items.append(BackgroundItem('pending', None, open=True))
         relaunch = self.bash_relaunch
-        unresolved = {id(exit) for exit, _ in relaunch.unresolved_exits(boundary, settled_calls)}
+        unresolved = {id(exit) for exit, _ in relaunch.unresolved_exits(boundary, settled_calls, restarts)}
         for (exit, _), ordinal in zip(relaunch.failures, relaunch.failure_rows):
             if id(exit) in unresolved:
                 items.append(BackgroundItem('relaunch', placed(exit.opened_row, ordinal)))
+        if any(id(exit) in unresolved for exit in relaunch.restarted):
+            items.append(BackgroundItem('relaunch', None, open=True))  # a restart watch not proved: never placed
         if relaunch.pending or len(relaunch.failures) != len(relaunch.failure_rows):
             items.append(BackgroundItem('relaunch', None, open=True))
         completions = self.watch_completion

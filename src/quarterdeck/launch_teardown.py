@@ -6,8 +6,9 @@ is held on what is left (jail_end). Where that succeeds for a live program it re
 exact launch: its time, pid and process start, and nothing else. One file per seat, written over at each teardown, so
 it names only the latest ended launch.
 
-Its one reader is the move off a walled pool past a previous launch's stopped notices, where the record cannot prove
-the task ended with its program (Service._closed_history_proved). A record that is missing, unreadable, out of form or
+Its readers are the move off a walled pool past a previous launch's stopped notices, where the record cannot prove
+the task ended with its program (Service._closed_history_proved), and the Claude reader's settlement of the previous
+launch's registered watch stopped by a restart (claude_watch.restart_watches), which reads it again at every reading. A record that is missing, unreadable, out of form or
 of another launch proves nothing there and holds that move; it changes no down, restart, fresh start or other move.
 It is prospective: a launch ended before this record existed has none.
 """
@@ -57,6 +58,19 @@ def proved(trusted: Path, launched_at: datetime) -> bool:
                 and at.utcoffset() is not None and at == launched_at)
     except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, AttributeError):
         return False
+
+
+def ended_pid(trusted: Path, launched_at: datetime) -> int | None:
+    """The pid qd's teardown recorded for the launch at LAUNCHED_AT, only where proved() holds for it; else None."""
+    if not proved(trusted, launched_at):
+        return None
+    try:
+        with open(trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
+            data = json.loads(stream.read(BOUND + 1).decode('utf-8'))
+        pid = data['pid']
+        return pid if type(pid) is int and pid > 0 and datetime.fromisoformat(data['launch']) == launched_at else None
+    except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, AttributeError):
+        return None
 
 
 def _one_launch_at(trusted: Path, launched_at: datetime) -> bool:

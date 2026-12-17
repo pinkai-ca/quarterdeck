@@ -2926,6 +2926,30 @@ class OrdinaryBashExit(WatchExit):
     textless_enqueued_at: datetime | None = None
     direct: bool = False  # the shorter resume: no checkpoint before the stop, no textless pair before its carrier
     bridged: bool = False  # a Remote Control bridge was written before the turn's end: only the checkpointed arm is measured
+    # A 2.1.331 watch, killed by its own kill-dequeue in the remote arm, whose resume wrote this form instead (qd's own
+    # restart of the same session): its stop is enqueued exactly 1 ms before its checkpoint, and the record alone never
+    # credits it (BashRelaunchQueue.restarted, claude_watch.restart_watches).
+    restart_watch: bool = False
+    killed_at: datetime | None = None
+    stop_enqueued_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class RestartFacts:
+    """What the record alone says of one restart watch exit (BashRelaunchQueue.restart_facts): plain values, so that a
+    cached reading carries no credit, only the facts the reading proves again (claude_watch.restart_watches)."""
+    call: str
+    task: str
+    called_at: datetime | None
+    acknowledged_at: datetime | None
+    latest: datetime | None
+    phase: str
+    version: str | None
+    sound: bool  # its one task, exactly acknowledged, valid, dated and of a known call
+    killed_at: datetime | None
+    stop_enqueued_at: datetime | None
+    stop_dequeued_at: datetime | None
+    noticed_at: datetime | None
 
 
 @dataclass
@@ -2971,6 +2995,8 @@ class BashRelaunchQueue:
         self.turn_end = None
         self.exit = None
         self.failures = []  # the interrupted sequence and the row which left it unresolved
+        self.restarted = []  # each restart watch exit whose measured sequence the record completed: unproved until the
+        # reading proves its launches, binding and teardown again (claude_watch.restart_watches)
         self.failure_rows = []  # each failure's row, by its ordinal, beside failures (the wall move alone)
         self.position = None  # the reader's current row ordinal (QueueLedger.count), where the reader gives one
         self.bridge_seen = False
@@ -2983,18 +3009,36 @@ class BashRelaunchQueue:
 
     @property
     def unknown(self):
-        return bool(self.failures)
+        return bool(self.failures or self.restarted)
 
-    def unresolved(self, boundary, settled_calls):
-        return next(self.unresolved_exits(boundary, settled_calls), None) is not None
+    def restart_facts(self):
+        calls = [exit.task.call for exit in self.restarted]
+        facts = []
+        for exit in self.restarted:
+            task = exit.task
+            sound = (calls.count(task.call) == 1 and self.background.tasks.get(task.call) is task and exit.restart_watch
+                     and task.watch is not None and task.watch.exact_acknowledgement is True and not task.invalid
+                     and not task.undated_evidence and task.call not in self.background.unknown_calls)
+            facts.append(RestartFacts(task.call, task.task, task.called_at, task.acknowledged_at, task.latest,
+                                      task.phase, task.version, sound, exit.killed_at, exit.stop_enqueued_at,
+                                      exit.stop_dequeued_at, exit.at))
+        return tuple(facts)
 
-    def bridged_only(self, boundary, settled_calls):
+    def unresolved(self, boundary, settled_calls, restarts=frozenset()):
+        return next(self.unresolved_exits(boundary, settled_calls, restarts), None) is not None
+
+    def bridged_only(self, boundary, settled_calls, restarts=frozenset()):
         """Whether every unresolved exit is a bridged seat's ordinary one. Before Remote Control's checkpointed arm was
         measured, such an exit was never opened and the seat's stopped notice named its hold; an attempt that did not
         settle names it still. It changes the name alone: the hold and its details stand."""
-        return all(getattr(exit, 'bridged', False) is True for exit, _ in self.unresolved_exits(boundary, settled_calls))
+        return all(getattr(exit, 'bridged', False) is True
+                   for exit, _ in self.unresolved_exits(boundary, settled_calls, restarts))
 
-    def unresolved_exits(self, boundary, settled_calls):
+    def unresolved_exits(self, boundary, settled_calls, restarts=frozenset()):
+        """Every exit still unresolved. A restart watch is resolved only by RESTARTS, the calls this reading proved."""
+        for exit in self.restarted:
+            if exit.task.call not in restarts:
+                yield exit, exit.at
         for exit, at in self.failures:
             task = exit.task
             if (boundary is None or at is None or max(at, exit.at) >= boundary
@@ -3005,16 +3049,24 @@ class BashRelaunchQueue:
 
     @staticmethod
     def failure_step(exit):
+        if isinstance(exit, OrdinaryBashExit) and exit.restart_watch and exit.task.phase == 'ended-by-relaunch':
+            return 'restart-watch'
         if isinstance(exit, OrdinaryBashExit):
             return ORDINARY_RELAUNCH_STEPS[exit.position]
         if isinstance(exit, RemoteWatchExit):
             return exit.steps[exit.position]
         return exit.phase
 
-    def hold_details(self, boundary, settled_calls, *, launch_checked=False):
+    def hold_details(self, boundary, settled_calls, *, launch_checked=False, restarts=frozenset()):
         causes = set()
-        for exit, at in self.unresolved_exits(boundary, settled_calls):
+        for exit, at in self.unresolved_exits(boundary, settled_calls, restarts):
             label = f'{self.failure_step(exit)} unproved'
+            if self.failure_step(exit) == 'restart-watch':
+                # Its sequence is complete in the record; what is unproved is the evidence beside it.
+                if launch_checked:
+                    label += ' (launch-boundary-unproved)' if boundary is None else ' (restart-evidence-unproved)'
+                causes.add(label)
+                continue
             if launch_checked:
                 task = exit.task
                 evidence = [f'task phase {task.phase}']
@@ -3170,6 +3222,8 @@ class BashRelaunchQueue:
             if exit.bridged and old_version != LINKED_VERSION:
                 return None
             return self.advance_ordinary(exit, row, at) if self._linked(old_version) else None
+        if isinstance(exit, RemoteWatchExit) and self.restart_checkpoint(exit, row, old_version):
+            return False  # this is still normal metadata
         if row.get('sessionId') != self.session:
             return None
         if isinstance(exit, RemoteWatchExit):
@@ -3247,10 +3301,34 @@ class BashRelaunchQueue:
     def remote_notice(self, exit, row):
         return self.harness_notice(exit, row) and self.stopped_notice(exit, row)
 
+    def restart_checkpoint(self, exit, row, old_version):
+        """Measured on 2.1.331, qd's own restart of a bridged seat's same session: in the remote arm, where its lineage
+        row would stand after the dying launch's tools-used, the resume writes a dated native checkpoint and continues
+        in the ordinary arm (stop pair, textless pair, checkpoint, carrier). Nothing else moves the exit there."""
+        task = exit.task
+        if (exit.steps[exit.position] != 'derived-from' or task.version != LINKED_VERSION
+                or old_version != LINKED_VERSION or exit.notice or row.get('type') != 'file-history-snapshot'
+                or task.invalid or task.call in self.background.unknown_calls or task.watch is None
+                or task.phase != 'ended' or task.terminal != 'killed'):
+            return False
+        checkpoint = file_history_checkpoint(row)
+        if not native_task_id(row.get('messageId')) or checkpoint is None or checkpoint <= exit.at:
+            return False
+        self.exit = OrdinaryBashExit(task, 'ordinary-bash', checkpoint, exit.parent, bridged=True,
+                                     opened_row=exit.opened_row, restart_watch=True, killed_at=exit.at,
+                                     position=ORDINARY_RELAUNCH_STEPS.index('stop-enqueue'))
+        return True
+
     def advance_ordinary(self, exit, row, at):
         """A .331 crew resume records a dated stopped carrier after another queue pair."""
         task = exit.task
-        if task.phase != 'pending' or task.invalid or task.call in self.background.unknown_calls:
+        if exit.restart_watch:
+            # Its own kill-dequeue ended it in the remote arm, before the arm changed.
+            if task.phase != 'ended' or task.terminal != 'killed':
+                return None
+        elif task.phase != 'pending':
+            return None
+        if task.invalid or task.call in self.background.unknown_calls:
             return None
         step = ORDINARY_RELAUNCH_STEPS[exit.position]
         kind = row.get('type')
@@ -3280,13 +3358,21 @@ class BashRelaunchQueue:
             if (at is None or at <= exit.stop_dequeued_at or exit.textless_enqueued_at - at != timedelta(milliseconds=1)
                     or not self.harness_notice(exit, row) or not self.stopped_carrier(exit, row)):
                 return None
+            if exit.restart_watch:
+                self.restarted.append(exit)
             self.settle(exit, at)
+            exit.at = at
             return True
         elif at is None or kind != 'queue-operation':
             return None
         elif step == 'stop-enqueue':
-            valid = ((at > exit.at if exit.direct else at == exit.at)
-                     and row.keys() == QUEUE_KEYS | {'content'} and row['operation'] == 'enqueue'
+            if exit.direct:
+                timed = at > exit.at
+            elif exit.restart_watch:
+                timed = exit.at - at == timedelta(milliseconds=1)  # measured: 1 ms before its own checkpoint
+            else:
+                timed = at == exit.at
+            valid = (timed and row.keys() == QUEUE_KEYS | {'content'} and row['operation'] == 'enqueue'
                      and row['content'] == shell_notice_text(task, 'stopped'))
         else:
             operation = 'enqueue' if step == 'textless-enqueue' else 'dequeue'
@@ -3295,6 +3381,8 @@ class BashRelaunchQueue:
             return None
         if step == 'stop-dequeue':
             exit.stop_dequeued_at = at
+        elif step == 'stop-enqueue':
+            exit.stop_enqueued_at = at
         elif step == 'textless-enqueue':
             exit.textless_enqueued_at = at
         if at is not None:
