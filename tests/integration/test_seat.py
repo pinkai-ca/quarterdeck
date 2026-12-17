@@ -100,6 +100,18 @@ def test_a_fresh_seat_indexes_its_open_messages_and_reads_each_thread_whole(ship
     printed = post_threads.render(post_threads.whole(store, order.id, captain.name))
     assert order.body in printed and f'qd > reply: qd post report --re {order.short}' in printed
     assert first.tools and all(tool.name == 'Read' for tool in first.tools), 'an index uses only the simulator default Read steps, never the stored body command'
+    # The record proves the program wrote the line before its turn, not that tmux has read it from the terminal yet.
+    seen = []
+
+    def briefed():
+        seen[:] = [tmux.capture(captain.pane().id, history=100)]
+        return 'briefed: ' in seen[0]
+
+    try:
+        wait_for(briefed)
+    except AssertionError as error:
+        raise AssertionError(f"no 'briefed: ' line shown in time; last capture:\n"
+                             f"{seen[0][-800:] if seen else 'nothing captured'}") from error
     assert 'briefed: ' in tmux.capture(captain.pane().id, history=100)
 
 
