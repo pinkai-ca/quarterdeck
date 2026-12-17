@@ -25,10 +25,12 @@ def test_only_a_local_seats_report_or_answer_to_itself_is_a_self_reply(tmp_path,
 def test_selection_leaves_out_self_replies_and_keeps_other_work(tmp_path, for_launch):
     runtime = tmp_path / 'runtime'
     store, attempts = post.Store(runtime), post.Attempts(runtime)
-    notes = store.new('order', 'reader', 'reader', 'Synthetic ordinary self-order')
-    own_report = store.new('report', 'reader', 'reader', 'Synthetic report on its own order', re=notes)
-    question = store.new('question', 'reader', 'reader', 'Synthetic question to itself')
-    own_answer = store.new('answer', 'reader', 'reader', 'Synthetic answer to itself', re=question)
+    notes = store.new('order', 'reader', 'reader', 'Synthetic ordinary self-order, still open')
+    question = store.new('question', 'reader', 'reader', 'Synthetic question to itself, still open')
+    done = store.new('order', 'reader', 'reader', 'Synthetic self-order it reports on')
+    asked = store.new('question', 'reader', 'reader', 'Synthetic question it answers')
+    own_report = store.new('report', 'reader', 'reader', 'Synthetic report on its own order', re=done)
+    own_answer = store.new('answer', 'reader', 'reader', 'Synthetic answer to itself', re=asked)
     task = store.new('order', 'writer', 'reader', 'Synthetic task')
     other_report = store.new('report', 'writer', 'reader', 'Synthetic report from another seat')
     waiting = [m.id for m in attempts.undelivered(store, 'reader', for_launch=for_launch)]

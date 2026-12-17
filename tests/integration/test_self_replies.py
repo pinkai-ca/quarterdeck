@@ -26,7 +26,8 @@ def test_own_reports_and_answers_are_filed_never_typed_and_self_orders_still_del
     try:
         store = service.store
         notes = store.new('order', 'worker-1', 'worker-1', 'Synthetic ordinary self-work.')
-        report = store.new('report', 'worker-1', 'worker-1', 'Synthetic own report, nothing to act on.', re=notes)
+        done = store.new('order', 'worker-1', 'worker-1', 'Synthetic self-work it reports on.')
+        report = store.new('report', 'worker-1', 'worker-1', 'Synthetic own report, nothing to act on.', re=done)
         question = store.new('question', 'worker-1', 'worker-1', 'Synthetic own question.')
         answer = store.new('answer', 'worker-1', 'worker-1', 'Synthetic own answer, nothing to act on.', re=question)
         for _ in range(2):
@@ -51,7 +52,7 @@ def test_own_reports_and_answers_are_filed_never_typed_and_self_orders_still_del
         text, carried = seat.first_message()
         assert report.id not in [m.id for m in carried] and answer.id not in [m.id for m in carried]
         assert 'nothing to act on' not in (text or '')
-        thread = post_threads.render(post_threads.whole(service.store, notes.id, 'worker-1'))
+        thread = post_threads.render(post_threads.whole(service.store, done.id, 'worker-1'))
         assert report.body in thread, 'filed and readable in its thread'
     finally:
         service.ledger.close()
