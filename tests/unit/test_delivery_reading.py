@@ -192,7 +192,25 @@ def test_uncertified_store_still_selects_from_the_current_listing(tmp_path, monk
     assert w.delivered == [message.id] and w.alarms == [w.seat.name]
 
 
-def test_message_replaced_during_delivery_read_uses_full_scan_then_index(tmp_path, monkeypatch):
+def certified_times(store) -> list[int]:
+    """Every timestamp the canonical store's certification reads (post.py _refresh_messages and _load_current): the
+    directory's and each message file's mtime and ctime, and the projection inputs' (forward_post.stamp)."""
+    from quarterdeck.forward_post import stamp
+    found = [store.dir.stat(), *(path.lstat() for path in store.dir.iterdir() if path.name.endswith('.json'))]
+    times = [value for info in found for value in (info.st_mtime_ns, info.st_ctime_ns)]
+    times += [value for item in stamp(store.dir.parent.parent, canonical=True) if item is not None
+              for value in item[-2:]]
+    return times
+
+
+def aged_past(store) -> int:
+    """A clock strictly past every certified timestamp and its tick: certification then never waits on the
+    filesystem's own order or granularity."""
+    return max(certified_times(store)) + post.POST_TIMESTAMP_TICK_NS + 1
+
+
+@pytest.mark.parametrize('ordering', ['natural', 'later file'])
+def test_message_replaced_during_delivery_read_uses_full_scan_then_index(tmp_path, monkeypatch, ordering):
     w = world(tmp_path)
     store = w.svc.store
     ready = store.new('order', 'operator', w.seat.name, 'Ready for the worker')
@@ -203,8 +221,9 @@ def test_message_replaced_during_delivery_read_uses_full_scan_then_index(tmp_pat
     staged = tmp_path / 'replacement.json'
     staged.write_text(replacement.to_json())
 
-    # Age the directory before each pass so the first pass fails certification on the file identity alone.
-    clock = store.dir.stat().st_ctime_ns + post.POST_TIMESTAMP_TICK_NS + 1
+    # Age every certified timestamp before each pass so the first pass fails certification on the file identity alone.
+    clock = aged_past(store)
+    assert all(value + post.POST_TIMESTAMP_TICK_NS < clock for value in certified_times(store))
     monkeypatch.setattr(post.time, 'time_ns', lambda: clock)
     read_text = post.post_dir.read_text
     reads = []
@@ -234,7 +253,21 @@ def test_message_replaced_during_delivery_read_uses_full_scan_then_index(tmp_pat
     assert scans == [True]
     assert w.delivered == [ready.id]
 
-    clock = store.dir.stat().st_ctime_ns + post.POST_TIMESTAMP_TICK_NS + 1
+    if ordering == 'later file':
+        # The replacement, once in the store, made deterministically later than its directory (as a rename on a fine
+        # timestamp clock can leave it): a clock aged past the directory alone would leave it uncertified.
+        replaced = message_path.lstat()
+        folder = store.dir.stat()
+        later = max(folder.st_mtime_ns, folder.st_ctime_ns) + post.POST_TIMESTAMP_TICK_NS
+        os.utime(message_path, ns=(replaced.st_atime_ns, later))
+        newer = message_path.lstat()
+        assert newer.st_ino == replaced.st_ino and newer.st_mtime_ns == later
+        folder = store.dir.stat()
+        assert newer.st_mtime_ns > max(folder.st_mtime_ns, folder.st_ctime_ns), 'the file is newer than its directory'
+        directory_only = max(folder.st_mtime_ns, folder.st_ctime_ns) + post.POST_TIMESTAMP_TICK_NS + 1
+        assert not newer.st_mtime_ns + post.POST_TIMESTAMP_TICK_NS < directory_only, 'the directory alone falls short'
+    clock = aged_past(store)  # the natural rename's own stamps, or the forced later one: every one aged past
+    assert all(value + post.POST_TIMESTAMP_TICK_NS < clock for value in certified_times(store))
     w.svc.deliveries()
     assert reads == [original, replacement]
     assert store._cache_at is not None and store._delivery_recipients is not None
