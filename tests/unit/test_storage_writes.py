@@ -120,6 +120,12 @@ def test_only_the_four_fixed_call_sites_can_reach_the_forced_storage_helper():
     # The claim and input reservations must be durable before a launch or input can follow.
     assert sorted(syncs) == ['delivery_boundary.py:_sync_mark', 'delivery_boundary.py:_sync_mark',
                              'durable.py:_replace_law_record', 'durable.py:sync_folder',
+                             # The local Antigravity placement, each once: the streamed copy, the member sealed
+                             # 0500, the fresh folder after the member and again sealed 0500, and the programs
+                             # folder after the no-replace rename.
+                             'harness/antigravity_baseline.py:place', 'harness/antigravity_baseline.py:place',
+                             'harness/antigravity_baseline.py:place', 'harness/antigravity_baseline.py:place',
+                             'harness/antigravity_baseline.py:place',
                              'harness/claude_qualification.py:_publish',
                              'harness/claude_qualification.py:_publish',
                              'harness/claude_release.py:_directory', 'harness/claude_release.py:_publish',
