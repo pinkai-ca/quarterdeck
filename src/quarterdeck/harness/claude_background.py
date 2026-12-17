@@ -345,77 +345,75 @@ _AFTER_END = frozenset({'last-prompt', 'custom-title', 'agent-name', 'mode', 'pe
 
 class OrdinaryBookkeeping:
     """2.1.351's bookkeeping, read where the record would otherwise pass it unseen (claude.INPUT_IGNORED holds
-    session-owner and api-request for every release): every route row, every session-owner row and every 2.1.351
-    request row. Only a route row, a kind no reader knew before, is taken out of the readers' flow (take() True);
-    session-owner and request rows are judged here and read on as ever, so their own readers (the background tasks'
-    version, the request queue) see them unchanged.
+    session-owner and api-request for every release): every route row, every session-owner row and every request row
+    on or around 2.1.351. Only a route row, a kind no reader knew before, is taken out of the readers' flow (take()
+    True); session-owner and request rows are judged here and read on as ever, so their own readers (the background
+    tasks' version, the request queue) see them unchanged. No row or value is kept: each waiting row is held as its
+    line and fixed flags alone, so the route row's opaque credential never enters this state.
 
-    - A 2.1.351 request row carries its own version: it is proved by its measured shape (request_shape_351) at once.
-    - A route or session-owner row carries none: it waits for the versioned rows of its session around it. The next
-      one, once written, judges it. Until then, the previous one judges it only where that is a 2.1.351 turn's end
-      followed by nothing but the measured after-end rows (_AFTER_END): an unrelated earlier row proves nothing.
-    - Judged on 2.1.351: a route row in its measured form and a session-owner in its measured 2.1.351 form (with
-      'via'), of this session, are proved; anything else (an older owner on a 2.1.351 turn, another session, another
-      key set) is unproved.
-    - Judged on another release: a route row or a 2.1.351-shaped owner is unproved (not that release's); an older owner
-      reads as ever, ignored.
-    - With no context yet (an unresolved prefix): a route row or a 2.1.351-shaped owner is held; an older owner reads as
-      ever, ignored.
+    - A witness is a row of this session, not a sidechain, with a literal string version; a 2.1.351 request row is one
+      only in its measured shape (request_shape_351). Nothing else judges a waiting row.
+    - A 2.1.351 request row in any other shape or session is unproved. A request row with no literal version, where
+      the session's last witness was 2.1.351 (a 2.1.351 turn), is unproved too; elsewhere it reads as ever.
+    - A route or session-owner row waits for the witnesses around it. The next one judges it. Until then, the previous
+      one judges it only where that is a 2.1.351 turn's end followed by nothing but the measured after-end rows
+      (_AFTER_END): an unrelated earlier row proves nothing.
+    - Judged on 2.1.351: a route row in its measured form and a session-owner in its measured 2.1.351 form, of this
+      session, are proved; anything else (an older owner on a 2.1.351 turn, another session, another key set) is not.
+    - Judged on another release: a route row or a 2.1.351-shaped owner is unproved; an older owner reads as ever.
+    - With no witness yet (an unresolved prefix): a route row or a 2.1.351-shaped owner is held; an older owner reads
+      as ever.
     Unproved and held rows hold their readers (held())."""
 
     def __init__(self, session):
         self.session, self.pending, self.unproved = session, [], []
         self.end_context = False  # a 2.1.351 turn's end, followed only by after-end rows since
-
-    def _measured_351(self, row):
-        return route_row(row, self.session) or owner_row_351(row, self.session)
+        self.witnessed = None  # the release of the session's last witness
 
     def take(self, line, row) -> bool:
         """True where ROW is a route row (bookkeeping, out of the readers' flow); False for every other row, after
-        judging a session-owner or 2.1.351 request row, or judging the waiting rows against a versioned row of this
-        session."""
+        judging a request row, or the waiting rows against a witness."""
         if not isinstance(row, dict) or row.get('isSidechain') is True:
             return False
         kind, version = row.get('type'), row.get('version')
-        if kind == 'api-request' and literal(version, ORDINARY_VERSIONS):
-            if not request_shape_351(row, self.session):
-                self.unproved.append(line)
-            self._judge(version)
-            self.end_context = False
-            return False
         if kind in (ROUTE_KIND, 'session-owner'):
-            self.pending.append((line, row, self.end_context))
+            # Fixed flags alone: whether it is in a measured 2.1.351 form, and whether it is a route row at all.
+            measured = route_row(row, self.session) or owner_row_351(row, self.session)
+            self.pending.append((line, measured, kind == ROUTE_KIND, self.end_context))
             return kind == ROUTE_KIND
+        if kind == 'api-request' and not isinstance(version, str):
+            if literal(self.witnessed, ORDINARY_VERSIONS):
+                self.unproved.append(line)  # no version evidence of its own, on a 2.1.351 turn
+            return False
+        if kind == 'api-request' and literal(version, ORDINARY_VERSIONS) and not request_shape_351(row, self.session):
+            self.unproved.append(line)  # never a witness
+            return False
         if isinstance(version, str) and row.get('sessionId') == self.session:
             self._judge(version)
+            self.witnessed = version
             self.end_context = (literal(version, ORDINARY_VERSIONS) and kind == 'system'
                                 and row.get('subtype') == 'turn_duration')
         elif kind not in _AFTER_END:
             self.end_context = False
         return False
 
-    def _verdict(self, row, release):
+    @staticmethod
+    def _verdict(measured, route, release):
         """True proved, False unproved, None as ever (an older owner, outside 2.1.351)."""
         if literal(release, ORDINARY_VERSIONS):
-            return self._measured_351(row)
-        if self._measured_351(row) or row.get('type') == ROUTE_KIND:
-            return False
-        return None
+            return measured
+        return False if measured or route else None
 
     def _judge(self, version):
-        for line, row, _ in self.pending:
-            if self._verdict(row, version) is False:
+        for line, measured, route, _ in self.pending:
+            if self._verdict(measured, route, version) is False:
                 self.unproved.append(line)
         self.pending = []
 
     def held(self) -> list:
         """Every taken row not proved: unproved, or waiting with no context that proves it."""
-        waiting = []
-        for line, row, after_end in self.pending:
-            verdict = (self._verdict(row, next(iter(ORDINARY_VERSIONS))) if after_end
-                       else (False if self._measured_351(row) or row.get('type') == ROUTE_KIND else None))
-            if verdict is False:
-                waiting.append(line)
+        waiting = [line for line, measured, route, after_end in self.pending
+                   if self._verdict(measured, route, next(iter(ORDINARY_VERSIONS)) if after_end else None) is False]
         return sorted({*self.unproved, *waiting})
 
 

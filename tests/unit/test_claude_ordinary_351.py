@@ -8,6 +8,7 @@ memory). Every older release reads as before.
 """
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -341,3 +342,108 @@ def test_an_older_session_owner_on_an_older_release_reads_as_ever(tmp_path):
 def test_a_prefix_with_no_version_yet_holds_every_reader(tmp_path):
     rows = [forms.queue('dequeue', 0), owner(), route()]  # no versioned row at all yet
     held_everywhere(readings(tmp_path, rows))
+
+
+# -- no value kept; only a valid witness judges; a request with no version on a 2.1.351 turn --------------------
+
+def test_the_bookkeeping_keeps_no_row_and_no_opaque_value():
+    opaque = Untouchable()
+    taken = background.OrdinaryBookkeeping(S)
+    assert taken.take(1, route(opaque)) is True and taken.take(2, owner()) is False
+
+    def kept(value, seen=()):
+        if value is opaque:
+            return True
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return any(kept(item) for item in value)
+        if isinstance(value, dict):
+            return any(kept(item) for item in value.values())
+        return False
+    assert not kept(vars(taken)), 'neither the row nor its credential stays in the reading'
+    assert all(type(flag) in (int, bool) for entry in taken.pending for flag in entry)
+
+
+@pytest.mark.parametrize('witness', ['other-session', 'added-key', 'missing-account'])
+def test_a_request_that_is_not_a_valid_witness_proves_nothing(witness):
+    bad = request()
+    if witness == 'other-session':
+        bad['sessionId'] = 'other'
+    elif witness == 'added-key':
+        bad['extra'] = 'x'
+    else:
+        del bad['account']
+    assert bookkeeping([route(), owner(), bad]) == [1, 2, 3], 'the waiting rows still wait, and the request holds'
+    assert bookkeeping([route(), owner(), request()]) == [], 'the measured request is a witness'
+
+
+def unversioned_request():
+    row = request()
+    del row['version']
+    return row
+
+
+def test_a_request_without_a_version_holds_on_a_2_1_351_turn_and_reads_as_ever_elsewhere():
+    assert bookkeeping([versioned(NEW), unversioned_request()]) == [2]
+    assert bookkeeping([versioned(NEW), dict(request(), version=[NEW])]) == [2], 'a malformed version is none'
+    assert bookkeeping([versioned('2.1.331'), unversioned_request()]) == []
+    assert bookkeeping([unversioned_request()]) == [], 'with no witness yet, as ever'
+
+
+def test_a_request_without_a_version_in_a_2_1_351_turn_holds_every_reader_and_not_in_an_older_one(tmp_path):
+    rows = turn()
+    rows.insert(8, unversioned_request())
+    held_everywhere(readings(tmp_path / 'new', rows))
+    older = earlier_turn()
+    older.insert(1, unversioned_request())
+    read = readings(tmp_path / 'older', older)
+    assert not read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+
+
+# -- real cached reads: appended and cold agree -------------------------------------------------------------------
+
+def summary(read):
+    return (sorted((key, count) for key, count in read.found.skip_counts.items()),
+            [item.text for item in read.found], read.state.pending_tools, getattr(read.history, 'reason', None))
+
+
+def appended(tmp_path, rows, extra):
+    """Read ROWS (seeding every cache), append EXTRA to the same record and read again; then read the same rows cold,
+    from a record no reading has seen."""
+    path = forms.record(tmp_path / 'warm', rows)
+    readings(tmp_path / 'warm', rows)  # the record as written: its readings now cached
+    with path.open('a') as stream:
+        stream.write(''.join(json.dumps(entry) + '\n' for entry in extra))
+    warm = SimpleNamespace(found=claude.inputs(path, PRODUCTION), state=claude.read_bound(path, PRODUCTION)[0],
+                           history=claude.compactions(path, PRODUCTION))
+    cold = readings(tmp_path / 'cold', [*rows, *extra])
+    return warm, cold
+
+
+@pytest.mark.parametrize('extra', ['missing-id', 'missing-version', 'added-key', 'measured'])
+def test_an_appended_request_reads_again_and_agrees_with_a_cold_read(tmp_path, extra):
+    row = request()
+    if extra == 'missing-id':
+        del row['id']
+    elif extra == 'missing-version':
+        del row['version']
+    elif extra == 'added-key':
+        row['extra'] = 'x'
+    warm, cold = appended(tmp_path, turn(), [row])
+    assert summary(warm) == summary(cold)
+    assert bool(warm.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]) == (extra != 'measured')
+
+
+def test_a_prefix_resolved_by_an_appended_root_agrees_with_a_cold_read(tmp_path):
+    rows = earlier_turn() + turn()
+    warm, cold = appended(tmp_path, rows[:10], rows[10:11])
+    assert summary(warm) == summary(cold)
+    assert not warm.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+    warm, cold = appended(tmp_path / 'other', rows[:10], [dict(rows[10], version='2.1.331')])
+    assert summary(warm) == summary(cold)
+    assert warm.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+
+
+def test_an_appended_owner_reads_again_and_agrees_with_a_cold_read(tmp_path):
+    warm, cold = appended(tmp_path, turn(), [owner(extra='x')])
+    assert summary(warm) == summary(cold)
+    assert warm.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]

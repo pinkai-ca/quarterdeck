@@ -1601,9 +1601,9 @@ def _input_relevant(row) -> bool:
     """Which appended rows can change the recorded inputs."""
     return ((row.get('type') not in ('assistant', 'system', *INPUT_IGNORED) and not data_flow_metadata(row))
             or row.get('type') == 'derived-from'
-            or row.get('type') == 'session-owner'  # judged by 2.1.351's bookkeeping (OrdinaryBookkeeping)
-            or (row.get('type') == 'api-request' and (native_task_id(row.get('id'))
-                or row.get('version') == LINKED_VERSION and row.get('querySource') == 'repl_main_thread'))
+            # Judged by 2.1.351's bookkeeping (OrdinaryBookkeeping), whatever their id, version or keys: an appended
+            # session-owner or request row always reads again. Relevance decides re-reading alone, never a result.
+            or row.get('type') in ('session-owner', 'api-request')
             or row.get('type') == 'ai-title' and not ai_title(row)
             or (row.get('type') in ('assistant', 'attachment') and row.get('version') == LINKED_VERSION
                 and row.get('isSidechain') is False)
