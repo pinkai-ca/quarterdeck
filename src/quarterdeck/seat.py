@@ -1762,6 +1762,8 @@ class Seat:
         directory it runs in (ship.cwd_of: its declared cwd, else the ship's workspace), never None. One rule for
         both, so the folder a resume is checked against is the folder its launch works in."""
         spec = self.spec if spec is None else spec
+        from . import remote_test  # a test seat's link is withheld here too, so a preflight expects what was launched
+        spec = remote_test.decide(self.ship, spec)[0]
         return replace(spec, cwd=self.ship.cwd_of(spec))
 
     def _never_resumed(self) -> bool:

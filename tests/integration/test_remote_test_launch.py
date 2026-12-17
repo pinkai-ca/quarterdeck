@@ -15,18 +15,34 @@ from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.ship import ShipError
 from quarterdeck.tmux import Tmux, TmuxError
 
+from .waiting import wait_for
+
 
 
 @pytest.fixture(autouse=True)
 def synthetic_link(monkeypatch):
-    """The synthetic adapter offers Remote Control and passes its flag as Claude's does (claude.py launch)."""
+    """The synthetic adapter offers Remote Control and passes its flag as Claude's does (claude.py launch). Returns
+    each command line the adapter made, by seat."""
     launch = FakeHarness.launch
+    made_for: dict[str, list] = {}
 
     def with_link(self, seat, *args, **kwargs):
         made = launch(self, seat, *args, **kwargs)
-        return replace(made, argv=(*made.argv, remote_test.FLAG, seat.display)) if seat.remote_control else made
+        made = replace(made, argv=(*made.argv, remote_test.FLAG, seat.display)) if seat.remote_control else made
+        made_for.setdefault(seat.name, []).append(list(made.argv))
+        return made
     monkeypatch.setattr(FakeHarness, 'remote_control', True)
     monkeypatch.setattr(FakeHarness, 'launch', with_link)
+    return made_for
+
+
+def talked(seat, tmux):
+    """One turn taken, so a restart has a conversation to resume (test_seat._talked)."""
+    wait_for(lambda: seat.harness.screen(tmux.capture(seat.pane().id)).box is not None)
+    tmux.paste(seat.pane().id, 'hello')
+    tmux.keys(seat.pane().id, 'Enter')
+    record = wait_for(seat.record)
+    wait_for(lambda: seat.harness.state(record).turns >= 1)
 
 
 @pytest.fixture
@@ -46,6 +62,7 @@ def test_a_real_seat_keeps_its_declared_link_byte_for_byte_and_writes_nothing(sh
     argv = seat.launched().argv
     assert argv[argv.index(remote_test.FLAG) + 1] == seat.spec.display
     assert not (seat.folder / remote_test.RECORD).exists()
+    talked(seat, tmux)
     seat.restart()
     assert linked(seat), 'a restart of a real seat keeps it'
     plain = seatmod.Seat(ship, ship.seat('worker-1'), tmux)
@@ -53,10 +70,11 @@ def test_a_real_seat_keeps_its_declared_link_byte_for_byte_and_writes_nothing(sh
     assert not linked(plain), 'a real seat that declares none gets none'
 
 
-def test_a_temporary_seat_on_a_real_ship_starts_without_the_link(ship, tmux):
+def test_a_temporary_seat_on_a_real_ship_starts_without_the_link(ship, tmux, synthetic_link):
     spec = replace(ship.seat('captain'), name='check-remote', session='qd-check-remote', remote_control=True)
     with seatmod.temporary_seat(ship, tmux, spec, [], 'synthetic check') as seat:
-        assert not linked(seat)
+        assert synthetic_link['check-remote'] and all(remote_test.FLAG not in argv
+                                                      for argv in synthetic_link['check-remote'])
         assert json.loads((seat.folder / remote_test.RECORD).read_text())['withheld'] == 'a temporary seat'
 
 
@@ -105,6 +123,9 @@ harness = "fake"
 pool = "fake"
 remote_control = true
 up = false
+
+[seats.worker.settings]
+step_seconds = "0.05"
 
 [seats.other]
 session = "crew"
@@ -161,6 +182,7 @@ def test_an_agreed_test_links_its_one_seat_through_restarts_and_fresh_seats_then
         seat = seatmod.Seat(copied, copied.seat('worker'), tmux)
         seat.up()
         seen['first'] = linked(seat)
+        talked(seat, tmux)
         seat.restart()
         seen['restart'] = linked(seat)
         fresh = seatmod.Seat(shipmod.load(copied.folder), copied.seat('worker'), tmux)  # a move: loaded anew

@@ -164,16 +164,10 @@ def claim(origin, message_id: str, name: str, program: str, *, root: Path, token
                 claimed_at=_now().isoformat(), launches=[])
     path = _claim_file(runtime, message_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except FileExistsError:
-        raise ShipError(f'approval {message_id} was claimed already; an agreed test is used once') from None
-    try:
-        os.write(fd, (json.dumps(data, indent=1, sort_keys=True) + '\n').encode())
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    durable.sync_folder(path.parent)
+    with _locked(path.parent):  # every claim and change takes this lock: the first finds no file, every later one does
+        if os.path.lexists(path):
+            raise ShipError(f'approval {message_id} was claimed already; an agreed test is used once')
+        durable.replace_file(path, json.dumps(data, indent=1, sort_keys=True) + '\n')
     return data
 
 
