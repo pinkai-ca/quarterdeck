@@ -7,11 +7,22 @@ import pytest
 from quarterdeck import ledger, post, quota, ship as shipmod
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.seat import Seat
+from quarterdeck.start_gate import LIMIT_SECONDS
 from .test_service import qd, ship  # noqa: F401
-from .waiting import decided, wait_for
+from .waiting import decided, posted_short, wait_for
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 WORKER = 'worker-1'
+# Safety only: the start gate's own limit. Each wait returns when its event arrives.
+_LAUNCH_SAFETY = LIMIT_SECONDS
+
+
+def _wait_phase(phase, predicate):
+    """wait_for, named by the missing event. The predicate's own value is the result."""
+    try:
+        return wait_for(predicate, _LAUNCH_SAFETY)
+    except AssertionError as missed:
+        raise AssertionError(f'{phase}: {missed}') from missed
 
 
 @pytest.mark.parametrize('how', ['set', 'up'])
@@ -45,8 +56,14 @@ def test_saved_choice_through_boot_order_and_override(ship, tmux, capsys, how):
     assert first.pool == 'spare'
     with ledger.Ledger.reading(ship.runtime / 'ledger.sqlite') as book:
         assert book.usage_known('fake') and quota.cached_open(ship, book, 'fake', current())
-    qd(capsys, 'post', 'order', '--to', WORKER, 'Report this order.\n$ qd post report --re {this} done')
-    fresh = wait_for(lambda: (launch := decided(current)) and launch.at != first.at and launch, seconds=20)
+    posted = qd(capsys, 'post', 'order', '--to', WORKER, 'Report this order.\n$ qd post report --re {this} done')
+    store = post.Store(ship.runtime)
+    order = store.get(posted_short(posted))
+    # closing_report returns the addressee's report, or None. The posted word is "done".
+    report = _wait_phase('closing report', lambda: store.closing_report(order))
+    assert report.body == 'done'
+    fresh = _wait_phase('fresh launch', lambda: (launch := decided(current)) and launch.at != first.at and launch)
+    assert (fresh.pane, fresh.pid, fresh.start) != (first.pane, first.pid, first.start)
     assert fresh.pool == 'spare' and fresh.resume is None
     assert 'saved pool spare' in qd(capsys, 'watch', WORKER)
     qd(capsys, 'down', WORKER)
