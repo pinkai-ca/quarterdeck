@@ -515,7 +515,7 @@ def week_used(program: str, runtime: Path) -> str | None:
 
 def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
            exercise=None, after_teardown=None, artifact=None, pool_name=None, discovered=False,
-           remote_test: str | None = None) -> CheckRun:
+           remote_test: str | None = None, remote_test_name: str | None = None) -> CheckRun:
     """``qd check PROGRAM --minimal`` with every copied seat's workspace inside the throwaway.
 
     The workspace sits beside the copied ship, outside its folder and away from the originating project.
@@ -525,10 +525,11 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     throwaway declares it, as its program's pin, staged and verified like any pin. The origin's file is unchanged.
 
     ``remote_test`` is the full id of one agreed test's approval post, an order to ``ship`` from the origin's desk or
-    captain (remote_test.approval): this invocation claims it once for its own throwaway, before any seat of it starts,
-    so the one seat it names keeps its declared remote control through this invocation's restarts and fresh Seats
-    alone; it is closed on every exit before the teardown, and the teardown is recorded on it apart. Without it, every
-    seat of the throwaway launches with its remote control withheld.
+    captain, and ``remote_test_name`` the name it gives the test (remote_test.approval): this invocation claims it once
+    for its own throwaway and this process, before any seat of it starts, so the one seat it names keeps its declared
+    remote control through this invocation's restarts and fresh Seats alone. Every exit closes it before the teardown
+    and records the teardown on it apart; a close or a teardown record that fails makes the run unsuccessful. Without
+    it, every seat of the throwaway launches with its remote control withheld.
     """
     from .check import check_pool
 
@@ -538,6 +539,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
 
     if pool_name is not None and exercise is None:
         raise ShipError('a named pool requires a fixed qualification exercise')
+    if (remote_test is None) != (remote_test_name is None):
+        raise ShipError('an agreed remote-control test is named by its approval post and its own name, both')
     if discovered and (exercise is None or artifact is None or pool_name is not None
                        or origin.program_pins.get(program) is None or origin.artifact(program, artifact.sha256)):
         raise ShipError('a discovered candidate needs a fixed exercise, the declared stable pin and its own digest')
@@ -588,7 +591,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         made = dict(identity=created_as, token=creation["token"])
         if remote_test is not None:
             from . import remote_test as remote
-            remote.claim(origin, remote_test, program, root=parent, token=creation["token"], folder=folder)
+            remote.claim(origin, remote_test, remote_test_name or '', program, root=parent, token=creation["token"],
+                         folder=folder)
             claimed = creation["token"]  # from here every exit closes it, before the teardown
         pool_fence.stage_copy(parent, folder, origin.folder, socket=None)  # before anything of it starts
         copied = shipmod.load(folder)
@@ -694,7 +698,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
             from . import remote_test as remote
             try:  # spent whatever the end, and before the teardown: no seat starts under it again
                 remote.close(origin.runtime, remote_test, claimed, 'passed' if code == 0 else 'failed')
-            except Exception as error:  # never keeps the throwaway from its cleanup below
+            except Exception as error:  # never keeps the throwaway from its cleanup below, never a silent success
+                code = None
                 output = _bounded(f"{output}\nagreed remote test {remote_test} not closed: {type(error).__name__}")
         try:
             retained = _release(tmux, owned, made=made)
@@ -703,7 +708,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         if claimed is not None:
             try:  # the teardown beside the test's outcome: clean, or what was retained, whether or not it passed
                 remote.torn_down(origin.runtime, remote_test, claimed, retained)
-            except Exception as error:
+            except Exception as error:  # the run is not a success while its teardown is unrecorded
+                code = None
                 output = _bounded(f"{output}\nagreed remote test {remote_test} teardown not recorded: "
                                   f"{type(error).__name__}")
         if after_teardown is not None:

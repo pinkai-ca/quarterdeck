@@ -78,9 +78,16 @@ def throwaway(tmp_path: Path, origin, name='copy'):
     return root, load(folder), creation['token']
 
 
-def approve(origin, *, sender='desk', to=post.SHIP, kind='order', body='remote-test program=fake seat=worker'):
-    return post.Store(origin.runtime).new(kind, sender, to, body + '\nSynthetic agreed test.',
-                                          subject='Synthetic agreed remote test').id
+NAME = 'synthetic-link'
+BODY = f'remote-test name={NAME} program=fake seat=worker'
+
+
+def approve(origin, *, sender='desk', to=post.SHIP, kind='order', body=BODY):
+    return post.Store(origin.runtime).new(kind, sender, to, body, subject='Synthetic agreed remote test').id
+
+
+def take(origin, approval, root, token, copy, name=NAME):
+    return remote_test.claim(origin, approval, name, 'fake', root=root, token=token, folder=copy.folder)
 
 
 @pytest.fixture
@@ -123,10 +130,10 @@ def test_a_copy_is_made_outside_the_origins_runtime(world):
 def test_an_approval_from_the_desk_or_the_captain_is_claimed_once_and_binds_one_seat(world, sender):
     origin, root, copy, token = world
     approval = approve(origin, sender=sender)
-    data = remote_test.claim(origin, approval, 'fake', root=root, token=token, folder=copy.folder)
+    data = take(origin, approval, root, token, copy)
     assert data['seat'] == 'worker' and data['copy']['token'] == token and data['state'] == 'claimed'
     with pytest.raises(ShipError, match='claimed already; an agreed test is used once'):
-        remote_test.claim(origin, approval, 'fake', root=root, token=token, folder=copy.folder)
+        take(origin, approval, root, token, copy)
     effective, withheld, granted, permitted = remote_test.decide(copy, copy.seat('worker'))
     assert effective == copy.seat('worker') and withheld is None and granted['approval'] == approval and permitted
     other = remote_test.decide(copy, copy.seat('other'))
@@ -134,7 +141,7 @@ def test_an_approval_from_the_desk_or_the_captain_is_claimed_once_and_binds_one_
 
 
 @pytest.mark.parametrize('case', ['short', 'report', 'to a seat', 'worker sender', 'undeclared sender', 'form',
-                                  'program', 'old', 'future', 'missing'])
+                                  'first line only', 'no name', 'other name', 'program', 'old', 'future', 'missing'])
 def test_only_a_typed_full_id_order_to_ship_from_the_desk_or_captain_within_a_day_approves(world, case, monkeypatch):
     origin, root, copy, token = world
     approval = {
@@ -144,7 +151,10 @@ def test_only_a_typed_full_id_order_to_ship_from_the_desk_or_captain_within_a_da
         'worker sender': lambda: approve(origin, sender='other'),
         'undeclared sender': lambda: approve(origin, sender='stranger'),
         'form': lambda: approve(origin, body='remote test for the worker please'),
-        'program': lambda: approve(origin, body='remote-test program=claude seat=worker'),
+        'first line only': lambda: approve(origin, body=BODY + '\nand anything after it'),
+        'no name': lambda: approve(origin, body='remote-test program=fake seat=worker'),
+        'other name': lambda: approve(origin, body=BODY.replace(NAME, 'another-test')),
+        'program': lambda: approve(origin, body=BODY.replace('program=fake', 'program=claude')),
         'old': lambda: approve(origin), 'future': lambda: approve(origin),
         'missing': lambda: approve(origin).rsplit('-', 1)[0] + '-' + 'f' * 6,  # the same shape, never posted
     }[case]()
@@ -152,8 +162,11 @@ def test_only_a_typed_full_id_order_to_ship_from_the_desk_or_captain_within_a_da
         shift = timedelta(days=2) if case == 'old' else -timedelta(hours=1)
         monkeypatch.setattr(remote_test, '_now', lambda: datetime.now(timezone.utc) + shift)
     with pytest.raises(ShipError):
-        remote_test.claim(origin, approval, 'fake', root=root, token=token, folder=copy.folder)
+        take(origin, approval, root, token, copy)
     assert not (origin.runtime / remote_test.FOLDER / f'{approval}.json').exists()
+    if case == 'old':
+        store = post.Store(origin.runtime)
+        assert store.closing_report(store.get(approval)) is not None, 'an approval spent unused leaves no order open'
     assert remote_test.decide(copy, copy.seat('worker'))[3] is False
 
 
@@ -165,7 +178,7 @@ def test_racing_claims_give_one_claim(world):
     def race():
         start.wait()
         try:
-            remote_test.claim(origin, approval, 'fake', root=root, token=token, folder=copy.folder)
+            take(origin, approval, root, token, copy)
             outcomes.append('claimed')
         except ShipError:
             outcomes.append('refused')
@@ -180,7 +193,7 @@ def test_racing_claims_give_one_claim(world):
 def test_another_invocation_a_nested_ship_or_a_stale_origin_inherits_nothing(world, tmp_path):
     origin, root, copy, token = world
     approval = approve(origin)
-    remote_test.claim(origin, approval, 'fake', root=root, token=token, folder=copy.folder)
+    take(origin, approval, root, token, copy)
     _, second, _ = throwaway(tmp_path, origin, name='second')
     assert remote_test.decide(second, second.seat('worker'))[3] is False, 'another invocation has another token'
     inner = copy.folder / 'runtime' / 'qualifications' / 'witness' / 'ship'
@@ -196,7 +209,7 @@ def test_another_invocation_a_nested_ship_or_a_stale_origin_inherits_nothing(wor
 
 def test_a_seat_of_another_program_never_takes_the_approval(world):
     origin, root, copy, token = world
-    remote_test.claim(origin, approve(origin), 'fake', root=root, token=token, folder=copy.folder)
+    take(origin, approve(origin), root, token, copy)
     other = replace(copy.seat('worker'), harness='claude')
     assert remote_test.decide(copy, other)[3] is False
 
@@ -204,7 +217,7 @@ def test_a_seat_of_another_program_never_takes_the_approval(world):
 def test_closure_blocks_every_later_start_and_records_the_teardown_apart(world):
     origin, root, copy, token = world
     approval = approve(origin)
-    remote_test.claim(origin, approval, 'fake', root=root, token=token, folder=copy.folder)
+    take(origin, approval, root, token, copy)
     _, _, granted, _ = remote_test.decide(copy, copy.seat('worker'))
     seat_folder = copy.runtime / 'seats' / 'worker'
     seat_folder.mkdir(parents=True)
@@ -218,8 +231,13 @@ def test_closure_blocks_every_later_start_and_records_the_teardown_apart(world):
     saved = json.loads((origin.runtime / remote_test.FOLDER / f'{approval}.json').read_text())
     assert saved['outcome'] == 'passed' and saved['teardown'] == 'retained: synthetic retention'
     assert [launch['seat'] for launch in saved['launches']] == ['worker']
-    remote_test.close(origin.runtime, approval, 'another-token', 'failed')
+    with pytest.raises(ShipError, match='claimed by another invocation'):
+        remote_test.close(origin.runtime, approval, 'another-token', 'failed')
     assert json.loads((origin.runtime / remote_test.FOLDER / f'{approval}.json').read_text())['outcome'] == 'passed'
+    store = post.Store(origin.runtime)
+    closing = store.closing_report(store.get(approval))
+    assert closing is not None and closing.sender == post.SHIP == closing.to, 'the approval order is closed'
+    assert saved['name'] == NAME and saved['process']['pid'] == os.getpid()
 
 
 def test_a_real_seat_writes_no_decision_and_a_withheld_one_says_why(world, tmp_path):
@@ -242,7 +260,7 @@ def test_the_launch_boundary_refuses_the_flag_without_permission():
 def test_an_unreadable_claim_grants_nothing(world):
     origin, root, copy, token = world
     approval = approve(origin)
-    remote_test.claim(origin, approval, 'fake', root=root, token=token, folder=copy.folder)
+    take(origin, approval, root, token, copy)
     path = origin.runtime / remote_test.FOLDER / f'{approval}.json'
     path.write_text('{not json')
     assert remote_test.decide(copy, copy.seat('worker'))[3] is False
@@ -272,3 +290,47 @@ def test_the_offline_rehearsal_command_never_carries_the_link(tmp_path):
     command = rehearsal_jail.offline_command(executable, tmp_path, tmp_path / 'workspace', {'HOME': str(tmp_path)},
                                              which=lambda name: f'/usr/bin/{name}')
     assert remote_test.FLAG not in command and str(executable) in command
+
+
+def test_a_claim_grants_nothing_once_its_invoking_process_has_ended(world, monkeypatch):
+    origin, root, copy, token = world
+    take(origin, approve(origin), root, token, copy)
+    assert remote_test.decide(copy, copy.seat('worker'))[3] is True
+    from quarterdeck import seat as seatmod
+    monkeypatch.setattr(seatmod, 'process_alive', lambda pid, start: False)
+    assert remote_test.decide(copy, copy.seat('worker'))[3] is False, 'a retained throwaway outlives no process'
+
+
+def test_a_name_given_at_the_invocation_must_be_the_approvals(world):
+    origin, root, copy, token = world
+    approval = approve(origin)
+    with pytest.raises(ShipError, match=f'approves test {NAME}, not another-name'):
+        take(origin, approval, root, token, copy, name='another-name')
+    take(origin, approval, root, token, copy)
+
+
+@pytest.mark.parametrize('argv, env', [
+    (['program', '--remote-control', 'worker'], {}), (['program', '--remote-control=worker'], {}),
+    (['program', '--remote-control'], {}), (['program', '--rc'], {}), (['program', 'remote-control'], {}),
+    (['program'], {'SYNTHETIC_REMOTE_CONTROL': '1'}), (['program'], {'synthetic_remotecontrol': '1'})])
+def test_every_form_of_the_link_is_refused_on_a_test_seat(argv, env):
+    with pytest.raises(ShipError, match='without an agreed test'):
+        remote_test.require_off('worker', argv, False, env)
+    remote_test.require_off('worker', argv, True, env)
+
+
+def test_a_settings_key_for_the_link_is_withheld_and_refused_in_the_prepared_home(world, tmp_path):
+    origin, root, copy, token = world
+    spec = replace(copy.seat('other'), remote_control=False, settings={'remoteControlAtStartup': True, 'theme': 'dark'})
+    effective, withheld, _, permitted = remote_test.decide(copy, spec)
+    assert effective.settings == {'theme': 'dark'} and withheld == 'a disposable ship' and not permitted
+    home = tmp_path / 'home'
+    home.mkdir()
+    (home / 'settings.json').write_text(json.dumps({'theme': 'dark'}))
+    remote_test.require_settings_off('other', home, False)
+    (home / 'settings.json').write_text(json.dumps({'remote_control': True}))
+    with pytest.raises(ShipError, match="settings would open remote control"):
+        remote_test.require_settings_off('other', home, False)
+    remote_test.require_settings_off('other', home, True)
+    real = replace(origin.seat('worker'), settings={'remoteControlAtStartup': True})
+    assert remote_test.decide(origin, real) == (real, None, None, True), 'a real seat is unchanged'

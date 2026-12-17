@@ -1959,7 +1959,7 @@ class Seat:
             if key_route is not None:
                 argv = key_launch.command(key_file, pool, key_route, launch.argv[0], argv, home=self.home,
                                           private=self.trusted, jailed=jailed)
-            remote_test.require_off(self.name, launch.argv, remote_permitted)  # the launch boundary, as built
+            remote_test.require_off(self.name, launch.argv, remote_permitted, launch.env)  # the launch boundary, as built
             remote_test.require_off(self.name, argv, remote_permitted)
             return launch, argv, version, note, guard if version is not None else None
 
@@ -2024,6 +2024,7 @@ class Seat:
         _IN_HAND.add(attempt.id)
         try:
             self._launch_executable = executable
+            remote_test.require_settings_off(self.name, self.home, remote_permitted)  # the home as prepared
             remote_test.record(remote_spec, self.folder, remote_withheld, remote_grant)
             try:
                 pane = self._open_window(argv, launch.env, path, attempt=attempt)

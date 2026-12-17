@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from quarterdeck import daily_live, post, remote_test, seat as seatmod, ship as shipmod
+from quarterdeck import cli, daily_live, post, remote_test, seat as seatmod, ship as shipmod
 from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.ship import ShipError
 from quarterdeck.tmux import Tmux, TmuxError
@@ -131,9 +131,12 @@ def origin(tmp_path):
     return ship, slots
 
 
+NAME = 'synthetic-link'
+BODY = f'remote-test name={NAME} program=fake seat=worker'
+
+
 def approve(ship, sender='desk'):
-    return post.Store(ship.runtime).new('order', sender, post.SHIP, 'remote-test program=fake seat=worker\n'
-                                        'Synthetic agreed test.', subject='Synthetic agreed remote test').id
+    return post.Store(ship.runtime).new('order', sender, post.SHIP, BODY, subject='Synthetic agreed remote test').id
 
 
 def claims(ship) -> list[dict]:
@@ -143,6 +146,8 @@ def claims(ship) -> list[dict]:
 def invoke(ship, slots, tmp_path, monkeypatch, exercise, **options):
     from quarterdeck import check_capacity
     monkeypatch.setattr(check_capacity, 'folder', lambda origin: slots)
+    if 'remote_test' in options:
+        options.setdefault('remote_test_name', NAME)
     return daily_live.invoke(ship, 'fake', tmp_path / 'scratch', '/synthetic/qd', exercise=exercise, **options)
 
 
@@ -174,8 +179,10 @@ def test_an_agreed_test_links_its_one_seat_through_restarts_and_fresh_seats_then
                         record=dict(seen['record'], remote_control=True, approval=approval))
     [saved] = claims(ship)
     assert saved['state'] == 'closed' and saved['outcome'] == 'passed' and saved['teardown'] == 'clean'
-    assert [launch['seat'] for launch in saved['launches']] == ['worker'] * 3
+    assert saved['name'] == NAME and [launch['seat'] for launch in saved['launches']] == ['worker'] * 3
     assert run.retained is None and not Path(run.place).exists()
+    store = post.Store(ship.runtime)
+    assert store.closing_report(store.get(approval)) is not None, 'the approval order is closed with the test'
 
 
 def test_without_an_agreed_test_a_copied_declaration_runs_locally_without_the_link(origin, tmp_path, monkeypatch):
@@ -235,8 +242,45 @@ def test_a_close_that_cannot_be_recorded_never_skips_the_teardown(origin, tmp_pa
         raise OSError('synthetic disk failure')
     monkeypatch.setattr(remote_test, 'close', unrecordable)
     run = invoke(ship, slots, tmp_path, monkeypatch, lambda *args: None, remote_test=approval)
-    assert 'not closed: OSError' in run.output
+    assert 'not closed: OSError' in run.output and run.exit_code is None, 'never a silent success'
     assert run.retained is None and not Path(run.place).exists()
+
+
+def test_a_teardown_that_cannot_be_recorded_makes_the_run_unsuccessful(origin, tmp_path, monkeypatch):
+    ship, slots = origin
+    approval = approve(ship)
+
+    def unrecordable(*args, **kwargs):
+        raise ShipError('synthetic record failure')
+    monkeypatch.setattr(remote_test, 'torn_down', unrecordable)
+    run = invoke(ship, slots, tmp_path, monkeypatch, lambda *args: None, remote_test=approval)
+    assert 'teardown not recorded: ShipError' in run.output and run.exit_code is None
+    assert run.retained is None and not Path(run.place).exists()
+
+
+def test_an_id_without_its_name_or_a_wrong_name_claims_nothing(origin, tmp_path, monkeypatch):
+    ship, slots = origin
+    approval = approve(ship)
+    with pytest.raises(ShipError, match='both'):
+        daily_live.invoke(ship, 'fake', tmp_path / 'scratch', '/synthetic/qd', exercise=lambda *a: None,
+                          remote_test=approval)
+    run = invoke(ship, slots, tmp_path, monkeypatch, lambda *args: None, remote_test=approval,
+                 remote_test_name='another-name')
+    assert run.exit_code is None and 'not another-name' in run.output and claims(ship) == []
+    assert run.retained is None and not Path(run.place).exists()
+
+
+def test_the_desks_own_qd_post_makes_an_approval_a_claim_accepts(origin, monkeypatch, capsys):
+    ship, _ = origin
+    monkeypatch.setenv('QD_SHIP', str(ship.folder))
+    monkeypatch.setenv('QD_SEAT', 'desk')
+    assert cli.main(['post', 'order', '--to', 'ship', '--subject', 'Agreed remote-control test', BODY]) == 0, \
+        capsys.readouterr().err
+    store = post.Store(ship.runtime)
+    post.file_drops(store, ship)
+    [message] = [m for m in post.Store(ship.runtime).all() if m.body.strip() == BODY]
+    assert message.sender == 'desk' and message.to == post.SHIP
+    assert remote_test.approval(ship, message.id, NAME, 'fake') == 'worker'
 
 
 def test_a_retained_throwaway_is_recorded_on_the_claim_though_the_exercise_passed(origin, tmp_path, monkeypatch):
