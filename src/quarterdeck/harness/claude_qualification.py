@@ -575,9 +575,10 @@ class Attempt:
                 return self.holds[name], self.hold_branches.get(name, ())
             if name in forms.EXCLUSIONS:
                 return forms.EXCLUDED, ()
-            if name in forms.ADVISORY:  # never missing evidence: recorded as advisory once the attempt ends
-                failed = self.advisories.get(name)
-                return (forms.ADVISED if failed is None else f'{forms.ADVISED}: {advisory_reason(failed)}'), ()
+            if name in forms.ADVISORY and name in self.advisories:  # a phone check that failed: advisory, never held
+                return f'{forms.ADVISED}: {advisory_reason(self.advisories[name])}', ()
+            # Never attempted (a phone case included, before the attempt ends and exclude() records it as advisory):
+            # the same bytes as ever, which the held preparation's details and its reviewed retry compare exactly.
             return 'missing observation', ()
 
         return tuple(case_line(case.name, *reason(case.name))
@@ -1278,9 +1279,8 @@ def report_hold(ship, digest, result, *, attempt=1):
             # An unobserved exclusion is labeled from forms.EXCLUSIONS. It is not missing evidence. An error or an
             # explicit hold on that case keeps its own line and stays with the other gaps.
             labeled = [name for name in forms.EXCLUSIONS if case_line(name, forms.EXCLUDED) in result.details]
-            # A phone case recorded as advisory (forms.ADVISORY) is never missing evidence either: named apart.
-            advisory = [name for name in forms.ADVISORY
-                        if any(line.startswith(f'{name}: {forms.ADVISED}') for line in result.details)]
+            # A phone case (forms.ADVISORY) is never missing evidence either, attempted or not: named apart by name.
+            advisory = [name for name in forms.ADVISORY if any(line.startswith(name + ':') for line in result.details)]
             names = [name for name in forms.BY_NAME if name not in labeled and name not in advisory
                      and any(line.startswith(name + ':') for line in result.details)]
             reason = next((line for line in result.details if line in SAFE_STOPS), None)

@@ -148,11 +148,13 @@ def test_a_rejected_ordinary_case_still_holds():
     assert state.advisories == {}
 
 
-def test_an_unobserved_phone_case_is_labelled_advisory_in_a_held_result():
+def test_an_unattempted_phone_case_keeps_the_missing_observation_bytes_in_a_held_result():
+    """Before the attempt ends, a phone case never attempted is written as ever: the held preparation's details and
+    its reviewed retry compare those exact bytes (_preparation_details). Only a failed phone check is advisory."""
     state = attempt()
     lines = state.missing()
     for name in PHONE:
-        assert qualification.case_line(name, forms.ADVISED) in lines
+        assert qualification.case_line(name, 'missing observation') in lines
     assert qualification.case_line('bash-timed', 'missing observation') in lines
 
 
@@ -241,7 +243,7 @@ def test_a_held_result_names_a_failed_phone_check_by_its_reason():
                   SimpleNamespace(step=case.step))
     lines = state.missing()
     assert qualification.case_line('remote-resume', f'{forms.ADVISED}: {qualification.REMOTE_UNREADABLE}') in lines
-    assert qualification.case_line('remote-cleanup', forms.ADVISED) in lines, 'not attempted: its name alone'
+    assert qualification.case_line('remote-cleanup', 'missing observation') in lines, 'not attempted: as ever'
 
 
 def _held_report(tmp_path, details):
@@ -324,3 +326,12 @@ def test_an_unconfirmed_cleanup_still_holds_the_attempt(tmp_path):
     result = run(world, Transport(world, before=cleanup))
     assert (result.state, result.stage, result.details[0]) == ('held', forms.Step.CLOSE, 'private cleanup unconfirmed')
     assert not (world.folder / 'admission.json').exists()
+
+
+def test_the_report_names_an_unattempted_phone_case_as_advisory_never_as_needed_evidence(tmp_path):
+    bodies = _held_report(tmp_path, (qualification.case_line('bash-restart', 'missing observation'),
+                                     *(qualification.case_line(name, 'missing observation') for name in PHONE)))
+    assert len(bodies) == 2
+    for body in bodies:
+        assert ' Evidence is still needed for bash-restart.' in body
+        assert ' Advisory, never holding: remote-resume, remote-cleanup.' in body

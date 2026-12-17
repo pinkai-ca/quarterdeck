@@ -460,8 +460,10 @@ and waits for none. An admission records each as `advisory` with its own
 digest, never as observed; its reader gate stays unbound, so every unmeasured
 Remote Control form still holds its seat, and default eligibility neither
 binds nor blocks on it. A native observation, were one ever made, stands as
-itself. A held result labels them `advisory`, and its report names them
-apart from the evidence still needed. A phone check that failed (a hold, or
+itself. A held result writes a phone case never attempted as
+`missing observation`, the same bytes as ever, which a held preparation's
+details and its reviewed retry compare exactly; its report names both phone
+cases apart from the evidence still needed, attempted or not. A phone check that failed (a hold, or
 evidence rejected) is never passed either: its fixed reason stays beside its
 label (`advisory: <reason>`, a fixed word, or `failed` for any other) and in
 the attempt's `advisory.json`, written only then. Its absence says only that

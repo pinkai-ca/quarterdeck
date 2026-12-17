@@ -80,6 +80,7 @@ def attempt_with(holds, branches=None, *, observed=True):
     state = qualification.Attempt.__new__(qualification.Attempt)
     state.observed = {case.name: object() for case in forms.CASES if case.name not in holds} if observed else {}
     state.errors, state.holds, state.hold_branches = {}, dict(holds), dict(branches or {})
+    state.advisories = {}  # no phone check failed
     return state
 
 

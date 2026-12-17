@@ -2190,7 +2190,8 @@ def test_a_transport_failure_labels_the_same_unobserved_exclusions(world):
     assert result.details[0] == 'private transport failed'
     for name in forms.EXCLUSIONS:
         assert qualification.case_line(name, forms.EXCLUDED) in result.details
-    assert qualification.case_line('remote-resume', forms.ADVISED) in result.details  # advisory, never missing
+    # Not attempted: the exact bytes the held preparation's details and its reviewed retry compare.
+    assert qualification.case_line('remote-resume', 'missing observation') in result.details
 
 
 def test_a_witnessed_exclusion_stays_unlabeled_on_a_held_stop(world):
@@ -2405,7 +2406,7 @@ def test_a_failing_renderer_is_carried_through_and_kept_as_failed(tmp_path):
 
 
 def test_a_failed_renderer_holds_the_status_line_case_by_name_and_no_other(world):
-    attempt = SimpleNamespace(observed={}, errors={}, holds={}, hold_branches={}, **ARTIFACTS)
+    attempt = SimpleNamespace(observed={}, errors={}, holds={}, hold_branches={}, advisories={}, **ARTIFACTS)
     ticket = SimpleNamespace(step=forms.Step.CANDIDATE_SCREEN)
     qualification.Attempt.observe(attempt, qualification.CaseHold('status-line', qualification.STATUSLINE_FAILED),
                                   ticket)
