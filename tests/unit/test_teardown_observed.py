@@ -7,6 +7,7 @@ A stand-in process table only: nothing real is ever signalled.
 from __future__ import annotations
 
 import json
+import signal
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,7 @@ class Table:
 
     def __init__(self):
         self.rows, self.reads, self.forks, self.signalled, self.reuse = {}, 0, {}, [], None
+        self.signals = []  # (pid, signal, the read it followed): every os.kill call, in order
 
     def add(self, pid, parent, start, *, survives=False):
         self.rows[pid] = [parent, start, True, survives]
@@ -38,6 +40,7 @@ class Table:
 
     def kill(self, pid, sig):
         self.signalled.append(pid)
+        self.signals.append((pid, sig, self.reads))
         row = self.rows.get(pid)
         if row is not None and not row[3]:
             row[2] = False
@@ -91,7 +94,12 @@ def test_a_pid_reused_with_another_start_is_not_the_same_process(tmp_path, table
     table.reuse = (3, 102, 'another-start')  # after the late child ended, its pid names another process
     left = jail_end.end(seat(tmp_path), {100: 's100'})
     assert left == {}, 'the other process with that pid is never counted as the late child'
-    assert table.signalled.count(102) <= 1, 'nothing is signalled by its pid alone'
+    # One round's SIGSTOP and SIGKILL reached the late child, both before its pid was reused: nothing is signalled by
+    # its pid alone, and the process that took the pid later is never signalled.
+    to_child = [(sig, read) for pid, sig, read in table.signals if pid == 102]
+    assert [sig for sig, _ in to_child] == [signal.SIGSTOP, signal.SIGKILL], 'the one round, in order'
+    assert all(read < table.reuse[0] for _, read in to_child), 'both before the reuse, and none after it'
+    assert not [pid for pid, _, read in table.signals if read >= table.reuse[0]], 'nothing at all after the reuse'
 
 
 def test_the_held_identities_are_never_changed_by_the_kill(tmp_path, table):
