@@ -64,6 +64,8 @@ BACKGROUND_NOTICES = 'background-notices'  # a person's: past background-notice 
 SCRATCH_REPORT_INTERVAL = 60 * 60
 REQUEST_BUSY = 'its post is busy for the moment, so nothing was ended; the request waits for the next pass'
 SELF_REPLY = 'its own report or answer to itself; filed in its thread, not typed'
+UNREAD_FRAME = '\x00no frame read\x00'  # a withholding's remembered frame when none could be read: no screen's text
+
 # The holder kind (post.holder) of each duty whose post admissions a long hold names; any other duty is 'other', and
 # a fresh start inside a duty names its own (Service.relaunch, handoff_refresh.act).
 # The drains between duties name their own (drain_drops, drain_deliveries) wherever they are entered; anything else a
@@ -2054,7 +2056,6 @@ class Service:
             if proof:
                 proof.finish(delivery.result)
             detail = delivery.detail + (" · resend" if resend else "")
-            screen = door.screen()
             self.attempts.close(attempt, delivery.result, detail)
             if changed and delivery.result != "withheld":
                 told_errors = self.__dict__.setdefault('brief_told_errors', {})  # the last failure per seat, logged once
@@ -2073,7 +2074,16 @@ class Service:
                 if detail.startswith('held: '):
                     self.withheld.pop(key, None)  # a record can clear a turn hold while the screen stays the same
                 else:
-                    self.withheld[key] = screen.text if screen else ""
+                    # The frame the withholding itself was decided on, never a later capture: a redraw between the
+                    # two (a box finishing its drawing) would otherwise be the frame every later retry waits to see
+                    # change. A withholding decided before any frame was read (a hold, a stopping service, a refused
+                    # payload) keeps the frame seen now, as before: its retry still waits for a change, not a tick.
+                    # A frame that could not be read is remembered as none, never as an empty screen.
+                    refused = getattr(door, 'refused_frame', None)
+                    read, screen = refused() if refused is not None else (False, None)
+                    if not read:
+                        screen = door.screen()
+                    self.withheld[key] = screen.text if screen is not None else UNREAD_FRAME
             self.log("delivery", seat=seat.name, messages=[message.id], speed=speed, result=delivery.result, detail=detail)
             return f"{message.short} to {seat.name} · {delivery.result}: {detail}"
 

@@ -199,6 +199,16 @@ class Door:
         self.since = datetime.now(timezone.utc)
 
     def screen(self) -> Screen | None:
+        found = self._screen()
+        self.last_frame = (True, found)  # the frame every reading of this door was last made on (refused_frame)
+        return found
+
+    def refused_frame(self) -> tuple[bool, Screen | None]:
+        """The last frame this delivery read before it returned: the one a withholding was decided on, never a later
+        capture. (False, None) when it returned before reading any frame (a hold, a stopping service)."""
+        return getattr(self, 'last_frame', (False, None))
+
+    def _screen(self) -> Screen | None:
         self.captured_pane = None
         self.captured_text = None
         self.capture_failed = False  # the pane is there but its frame could not be read: not an absent program
@@ -848,6 +858,7 @@ class Door:
                 human_wake: bool = False, before_enter=None) -> Delivery:
         from . import post_view, pr_screen, shutdown
         self.submit_key = None
+        self.last_frame = (False, None)  # this delivery's own frames only (refused_frame)
         runtime = getattr(getattr(self.seat, 'ship', None), 'runtime', None)
         if runtime is not None:
             # Every path that types meets this: while a hand's screen hold stands, its conversation holds an outsider's
