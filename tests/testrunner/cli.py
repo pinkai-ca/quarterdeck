@@ -30,6 +30,9 @@ def parser() -> argparse.ArgumentParser:
                        help='existing unit/contract directories plus standing tests, 16 workers by default; neither: whole project at 8')
     lanes.add_argument('--whole', dest='lane', action='store_const', const='whole',
                        help='every test, 8 workers by default; required for a signing run')
+    p.add_argument('--case-timing', action='store_true',
+                   help="also keep each case's setup, call and teardown seconds in result.json "
+                        '(opt in; never for signing)')
     p.add_argument('--claude-standing', action='store_true',
                    help='fast and named runs on Claude (the signing run): also take the Claude-only standing files; '
                         'every run records them as selected, covered, partial, omitted or absent')

@@ -179,6 +179,11 @@ def render(result: dict, console: str, failures: list[dict]) -> str:
            f'- started {result.get("started")}, ended {result.get("ended")}, {result.get("seconds")} s', '']
     if 'source_map' in result:
         out.append(f"- source map candidate: `{json.dumps(result['source_map'], sort_keys=True)}`")
+    kept = ((result.get('evidence') or {}).get('timing') or {}).get('cases')
+    if isinstance(kept, dict):  # run --case-timing only; no node id is written here
+        tally = kept.get('counts') or {}
+        out.append(f"- case timing: {tally.get('collected')} collected, {tally.get('complete')} complete, "
+                   f"{tally.get('incomplete')} incomplete; kept by hash and ordinal in result.json timing.cases")
     guard = git_guard_line(result.get('git_guard'))
     if guard:
         out.insert(out.index(jail_line(result.get('jail'))) + 1, guard)

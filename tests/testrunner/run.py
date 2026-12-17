@@ -510,7 +510,8 @@ class Runner:
         run = self.run
         self.console.close()
         console = (scratch / 'console.txt').read_text(encoding='utf-8', errors='replace')
-        found = evidence.analyse(scratch / 'evidence', pytest_exit)
+        found = evidence.analyse(scratch / 'evidence', pytest_exit,
+                                 case_timing=getattr(self.args, 'case_timing', False))  # opt in only
         if self.ci_layout:
             layout_problems = ci_layout_problems(found, checkout, self.args.workers, ci_plain_temp(scratch, checkout))
             result.setdefault('ci_layout', {})['session_verified'] = not layout_problems
