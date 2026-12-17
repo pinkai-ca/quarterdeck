@@ -503,6 +503,7 @@ class FailedBashCallback:
     calls: dict[str, str] = field(default_factory=dict)
     rows: set[str] = field(default_factory=set)
     run: int | None = None  # the session's metadata run read so far, in its order (failed Bash callbacks alone)
+    hinted: bool = False  # a failed Bash notice on its cwd-hint acknowledgement (BackgroundBash.dequeued_failed_ack)
 
     def advance(self, row, at, session, *, metadata, nested=False):
         kind = row.get('type')
@@ -573,7 +574,9 @@ class FailedBashCallback:
         """An attachment of a failed callback's own turn, as measured at a person's wall on 2.1.331 (Dec 15, the
         recogniser bound to the record's place): its deferred_tools_record, a silent_turn_reminder of exactly a type
         and a text, or the queued_command attachment on which the seat's own watch completion absorbed into this turn
-        settles (NESTED: that absorption's own final step, TaskNoticeAbsorption.settles). Each continues the
+        settles (NESTED: that absorption's own final step, TaskNoticeAbsorption.settles); and, in the callback of a
+        failed notice on its cwd-hint acknowledgement alone (HINTED, measured on 2.1.331 in one witness), an environment
+        attachment of exactly a type, a list of changes and a snapshot. Each continues the
         callback's chain as a dated root row of this session; its time, an attachment's own, may be earlier than the
         chain's and is not taken as its latest. Any other attachment ends the callback's proof, as before."""
         value, uuid = row.get('attachment'), row.get('uuid')
@@ -585,7 +588,10 @@ class FailedBashCallback:
         if not (nested and kind == 'queued_command'
                 or kind == 'deferred_tools_record' and TaskNoticeAbsorption.bookkeeping(row, session)
                 or kind == 'silent_turn_reminder' and value.keys() == {'type', 'text'}
-                and isinstance(value['text'], str)):
+                and isinstance(value['text'], str)
+                or self.hinted and kind == 'environment' and row.get('version') == LINKED_VERSION
+                and value.keys() == {'type', 'changes', 'snapshot'} and isinstance(value['snapshot'], dict)
+                and isinstance(value['changes'], list) and all(isinstance(item, dict) for item in value['changes'])):
             return False
         self.rows.add(self.parent)
         self.parent = uuid
@@ -1202,7 +1208,9 @@ class TaskNoticeQueue:
                 and self.ledger.unique(slot.text) is slot
                 and (task := proof.task).phase == 'ended' and task.terminal == 'completed'
                 and not task.invalid and not task.undated_evidence and task.call not in self.background.unknown_calls
-                and task.latest == slot.at and current_launch <= task.called_at <= slot.at)
+                and task.latest == slot.at and current_launch <= task.called_at <= slot.at
+                and (self.provisional_owners.get(('dequeued-bash-owner-unproved', slot)) is not slot
+                     or self.ledger.proved(slot)))  # a form measured once: only once its consumption is proved
         )
 
     def observe_lineage(self, row):
@@ -1247,10 +1255,13 @@ class TaskNoticeQueue:
             self.monitor_spans.append(MonitorSpan(start.call, start.task, start.called_at, at))
             return True
         task = self.background.failed_notice_task(pending)
-        if task is None:
+        span = self.ledger.consumption_span(pending.slot) if callback.hinted else None
+        if task is None or callback.hinted and (span is None or span.last != at):
             self.hold('failed-bash-acknowledgement-unproved', pending)
             return False
         self.rests_on('failed-bash-acknowledgement-unproved', task, pending)
+        if callback.hinted:
+            self.rests_on_own_slot('failed-bash-acknowledgement-unproved', pending)
         self.background.end(task, 'failed', pending.at)
         return True
 
@@ -1406,6 +1417,13 @@ class TaskNoticeQueue:
         if task is not None and task.carrier is not None:
             self.provisional_owners[cause, pending.slot] = task.carrier
 
+    def rests_on_own_slot(self, cause, pending):
+        """A settlement of a form measured on 2.1.331 alone (the cwd-hint failed form and the plain no-matches
+        completion) holds as this cause until the record proves its own slot's whole consumption, and again whenever a
+        later row takes that proof away: a duplicate, a competing carrier, an invalid or crossed turn. Its task never
+        rests on a provisional carrier turn, so the key is its own."""
+        self.provisional_owners[cause, pending.slot] = pending.slot
+
     def notice_callback(self, row, at, pending):
         prompt, uuid = row['promptId'], row.get('uuid')
         if (self.callback is not None or pending.previous_end is None or pending.read != 2
@@ -1415,11 +1433,13 @@ class TaskNoticeQueue:
             self.hold('task-callback-turn-unproved', pending)
             return False
         task = self.background.failed_notice_task(pending)
-        if (pending.notice.call in self.earlier_calls or task is None
-                or self.background.failed_ack(task).prompt == prompt):
+        ack = self.background.dequeued_failed_ack(task, pending) if task is not None else None
+        hinted = ack is not None and ack is task.absorption_ack  # the cwd-hint form: its head carrier, its whole turn
+        if (pending.notice.call in self.earlier_calls or task is None or ack.prompt == prompt
+                or hinted and not self.ledger.dequeued_carrier(pending.slot, uuid, at, pending.dequeued_index)):
             self.hold('failed-bash-acknowledgement-unproved', pending)
             return False
-        self.callback = FailedBashCallback(pending, prompt, uuid, at)
+        self.callback = FailedBashCallback(pending, prompt, uuid, at, hinted=hinted)
         return True
 
     def track_turn(self, row, at):
@@ -1613,10 +1633,13 @@ class TaskNoticeQueue:
                                 and pending.previous_end[1] <= pending.at
                                 and self.ledger.dequeued_carrier(pending.slot, entry.get('uuid'), at,
                                                                  pending.dequeued_index))
+                    plain = self.background.plain_no_matches(pending, own_head=own_head)
                     if (notice.call in self.earlier_calls
                             or not self.background.complete_dequeued_notice(pending, own_head=own_head)):
                         self._unknown('dequeued-bash-owner-unproved', pending)
                     else:
+                        if plain:
+                            self.rests_on_own_slot('dequeued-bash-owner-unproved', pending)
                         if own_head and task.carrier is None:
                             self.owned_dequeues.append(OwnedDequeue(pending.slot, self.ledger.count, task))
                         origin = task.watch
@@ -2370,9 +2393,23 @@ class BackgroundBash:
         explicit background call's own measured acknowledgement (2.1.331). Never an absorbed or a watch's one."""
         return task.timeout_ack if task.timeout_ack is not None else task.bash_ack
 
+    def dequeued_failed_ack(self, task, pending):
+        """failed_ack, else, measured on 2.1.331 alone (one witness), an explicit background call's cwd-hint
+        acknowledgement: for the dequeued failed callback alone (failed_notice_task), which then also proves its head
+        carrier and its whole consumption (TaskNoticeQueue.notice_callback and advance_callback). failed_ack itself and
+        its other readers are unchanged."""
+        ack = self.failed_ack(task)
+        hinted = task.absorption_ack
+        if (ack is None and hinted is not None and not hinted.named_by_command and task.carrier is None
+                and task.version == LINKED_VERSION and pending.version == LINKED_VERSION):
+            return hinted
+        return ack
+
     def failed_notice_task(self, pending):
+        """The task of a dequeued failed notice, on its acknowledgement (dequeued_failed_ack). The dequeued failed
+        callback is its only reader."""
         task = self.tasks.get(pending.notice.call)
-        ack = self.failed_ack(task) if task is not None else None
+        ack = self.dequeued_failed_ack(task, pending) if task is not None else None
         if (ack is None or not self.owns_notice(task, pending, ack)
                 or ack.named_by_command):  # its failed form is not measured
             return None
@@ -2385,6 +2422,21 @@ class BackgroundBash:
         if acknowledgement is None or call not in self.named_by_command:
             return acknowledgement
         return replace(acknowledgement, named_by_command=True)
+
+    def plain_no_matches(self, pending, *, own_head):
+        """Measured on 2.1.331 alone (one witness): the plain described acknowledgement's no-matches completion, at
+        the head dequeue's own carrier, on a call made outside any provisional carrier turn. Never on another release,
+        never by the binding's admitted one. Its queue settles it only once that slot's whole consumption is proved
+        (TaskNoticeQueue.rests_on_own_slot)."""
+        task = self.tasks.get(pending.notice.call)
+        if task is None:
+            return False
+        acknowledgement = task.watch or task.bash_ack or task.absorption_ack or task.timeout_ack
+        return (acknowledgement is not None and own_head and acknowledgement is task.bash_ack
+                and not acknowledgement.named_by_command and task.carrier is None
+                and task.version == LINKED_VERSION and pending.version == LINKED_VERSION
+                and self.owns_notice(task, pending, acknowledgement)
+                and pending.text == shell_notice_text(task, 'completed', acknowledgement, disposition=NO_MATCHES))
 
     def complete_dequeued_notice(self, pending, *, own_head):
         task = self.tasks.get(pending.notice.call)
@@ -2399,8 +2451,9 @@ class BackgroundBash:
                       and pending.text == shell_notice_text(task, 'completed', acknowledgement,
                                                             disposition=NO_MATCHES))
         if (task.version != (pending.version or task.version)
-                or not (no_matches or self.owns_completion(task, pending, acknowledgement,
-                                                           self.binding.versions('watch', DEQUEUE_VERSIONS)))):
+                or not (no_matches or self.plain_no_matches(pending, own_head=own_head)
+                        or self.owns_completion(task, pending, acknowledgement,
+                                                self.binding.versions('watch', DEQUEUE_VERSIONS)))):
             return False
         self.end(task, 'completed', pending.at)
         return True
