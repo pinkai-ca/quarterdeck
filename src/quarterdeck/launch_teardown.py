@@ -43,32 +43,27 @@ def proved(trusted: Path, launched_at: datetime) -> bool:
     A time names one launch only where the seat's own launch journal holds exactly one launch at it, whatever record
     it joined: two at one time, one launch joined to two records, a journal missing, over its bound or with a line
     out of form, and the record cannot say which launch it ended, so nothing is proved."""
+    return ended_pid(trusted, launched_at) is not None
+
+
+def ended_pid(trusted: Path, launched_at: datetime) -> int | None:
+    """The pid of the launch at LAUNCHED_AT, from one read of the record fully checked as proved() checks it (its
+    one reader); None wherever that launch is not proved."""
     if not _one_launch_at(trusted, launched_at):
-        return False
+        return None
     try:
         with open(trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
             raw = stream.read(BOUND + 1)
         if len(raw) > BOUND:
-            return False
+            return None
         data = json.loads(raw.decode('utf-8'))
         at = datetime.fromisoformat(data['launch'])
-        return (set(data) == {'format', 'launch', 'pid', 'start'} and type(data['format']) is int
+        if (set(data) == {'format', 'launch', 'pid', 'start'} and type(data['format']) is int
                 and data['format'] == 1 and type(data['pid']) is int and data['pid'] > 0
                 and isinstance(data['start'], str) and data['start'].isdigit()
-                and at.utcoffset() is not None and at == launched_at)
-    except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, AttributeError):
-        return False
-
-
-def ended_pid(trusted: Path, launched_at: datetime) -> int | None:
-    """The pid qd's teardown recorded for the launch at LAUNCHED_AT, only where proved() holds for it; else None."""
-    if not proved(trusted, launched_at):
+                and at.utcoffset() is not None and at == launched_at):
+            return data['pid']
         return None
-    try:
-        with open(trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
-            data = json.loads(stream.read(BOUND + 1).decode('utf-8'))
-        pid = data['pid']
-        return pid if type(pid) is int and pid > 0 and datetime.fromisoformat(data['launch']) == launched_at else None
     except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, AttributeError):
         return None
 

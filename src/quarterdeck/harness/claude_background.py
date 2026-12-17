@@ -2958,6 +2958,7 @@ class RemoteWatchExit(WatchExit):
     position: int = 0
     notice: str = ''
     status: str = ''
+    bash_tools: bool = False  # its tools-used was exactly ['Bash'] of this session: read by the restart fork alone
 
     @property
     def steps(self):
@@ -3306,7 +3307,7 @@ class BashRelaunchQueue:
         row would stand after the dying launch's tools-used, the resume writes a dated native checkpoint and continues
         in the ordinary arm (stop pair, textless pair, checkpoint, carrier). Nothing else moves the exit there."""
         task = exit.task
-        if (exit.steps[exit.position] != 'derived-from' or task.version != LINKED_VERSION
+        if (exit.steps[exit.position] != 'derived-from' or task.version != LINKED_VERSION or not exit.bash_tools
                 or old_version != LINKED_VERSION or exit.notice or row.get('type') != 'file-history-snapshot'
                 or task.invalid or task.call in self.background.unknown_calls or task.watch is None
                 or task.phase != 'ended' or task.terminal != 'killed'):
@@ -3434,6 +3435,8 @@ class BashRelaunchQueue:
             return None
         if step == 'kill-dequeue':
             self.background.end(task, 'killed', exit.at)
+        elif step == 'tools-used':
+            exit.bash_tools = row == {'type': 'tools-used', 'sessionId': self.session, 'tools': ['Bash']}
         elif step == 'notice':
             exit.notice = row['uuid']
         elif step == 'bridge-status':

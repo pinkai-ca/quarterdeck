@@ -460,7 +460,12 @@ def restart_watches(record, facts, launch, history):
     or more; the binding's launch is the one just before it, and the current launch the one after; the kill was
     dequeued before the current launch began and the stop and its carrier written at or after it; the task's one saved
     binding matches as scoped_stops requires (exact acknowledgement, registration order, its watch process ended and
-    never offered); and qd's own teardown record names that previous launch, with the binding's pid."""
+    never offered); and qd's own teardown record names that previous launch, with the binding's pid.
+
+    The limit of a later restart: qd keeps one teardown record per seat, of its latest ended launch alone, and the
+    binding's launch must be the one just before the current one. So once the seat is restarted again, an earlier
+    restart's watch is no longer proved here and holds as unproved for the record's life, by design: nothing older
+    than the latest restart is credited."""
     from .claude_background import LINKED_VERSION
     from .. import launch_teardown
 
@@ -490,8 +495,7 @@ def restart_watches(record, facts, launch, history):
         data = by_call[fact.call][0]
         try:
             bound = _bound_watch(folder, data, fact, fact.task, launches, successors)
-            if (bound != (previous, boundary) or not launch_teardown.proved(trusted, previous)
-                    or launch_teardown.ended_pid(trusted, previous) != data['launch_pid']):
+            if bound != (previous, boundary) or launch_teardown.ended_pid(trusted, previous) != data['launch_pid']:
                 continue
         except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError):
             continue

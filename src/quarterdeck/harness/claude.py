@@ -1456,18 +1456,21 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     owner_failed = task_queue.monitor_owner_failed()
     other = (bash_relaunch.pending or bash_relaunch.failures
              or watch_completion.waiting or watch_completion.unknown)
-    restart_only = (bash_relaunch.restarted and not other and not owner_failed and task_queue.pending is None
-                    and task_queue.callback is None and not task_queue.unknown and not task_queue.stopped)
-    other = other or bash_relaunch.unknown
-    if not other and not owner_failed and task_queue.monitor_only():
+    monitor_only = not other and not owner_failed and task_queue.monitor_only()
+    if bash_relaunch.restarted:
+        if (not other and not owner_failed and not task_queue.stopped
+                and (monitor_only or task_queue.pending is None and task_queue.callback is None
+                     and not task_queue.unknown)):
+            # The record alone never credits a restart watch, nor this cached walk: inputs() proves it again beside
+            # the record at every reading, beside and independently of the Monitor and expiry checks below.
+            found.restart = bash_relaunch.restart_facts()
+        else:
+            other, monitor_only = True, False  # held with every other cause, as before
+    if monitor_only:
         # Settled by the launch evidence beside the record, which this cached reading does not hold: see inputs().
         found.monitor = (UNPROVED_MONITOR_LAUNCH in task_queue.causes, task_queue.callback is not None,
                          tuple(task_queue.monitor_evidence()), tuple(task_queue.expiry_spans()),
                          tuple(task_queue.hold_details()))
-    elif restart_only:
-        # The record alone never credits a restart watch, nor this cached walk: inputs() proves it again beside the
-        # record at every reading, and holds it where it is not proved.
-        found.restart = bash_relaunch.restart_facts()
     elif (task_queue.pending is not None or task_queue.callback is not None or task_queue.unknown or other
           or owner_failed):
         found.skip(0, 'queue-operation', 'task notification queue unresolved')
@@ -1494,11 +1497,12 @@ def inputs(record: Path, binding=UNBOUND) -> list[Input]:
             also = {*causes, *((UNPROVED_MONITOR_LAUNCH,) if held else ()),
                     *(('consumption-launch-unproved',) if expired_held else ())}
             found.queue_holds = _hold_lines((('task queue', sorted(also)),))
-    if found.restart:
+    if found.restart:  # independent of the Monitor and expiry checks above: either holds, and both holds stand
         proved = restart_watches_proved(record, found.restart, binding)
         held = sorted({'restart-watch unproved' for fact in found.restart if fact.call not in proved})
         if held:
-            found.skip(0, 'queue-operation', 'task notification queue unresolved')
+            if not found.queue_holds:
+                found.skip(0, 'queue-operation', 'task notification queue unresolved')
             found.queue_holds = (*found.queue_holds, *_hold_lines((('Bash relaunch', held),)))
     return found
 
