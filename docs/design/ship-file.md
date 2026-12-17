@@ -646,17 +646,27 @@ use stable. The return frees the candidate for another explicitly named
 seat.
 
 A seat's pane reaches its program through launch stages on one process:
-the launch script's shell, the start gate, which waits for its 'go', then
-`env`. Each stage is an exec, so a start can return while the pane still
-runs a stage. For the destination launch that the move has just started
-itself, and only for its one proof, the service waits up to 30 seconds for
-that exec. Each look reads the process's executable once, by device and
-inode, against the pin and the stages together. The pin is then proved by
-`samefile`, the process start and the launch on file are checked again,
-and the pane and launch fields are checked again. Any other executable, an
-ended process, a changed launch, or a stage past the bound is refused with
-its reason, and nothing it did not see is proved. Every other check of a
-running seat reads once and never waits.
+the shell tmux runs the launch script with, the start gate, which waits
+for its 'go', the `env` the gate execs, and a key launcher where a key
+pays. Each stage is an exec, so a start can return while the pane still
+runs a stage. Which files those are is the launch's own fact. Before its
+'go', the start records them, as device and inode only, bound to that
+launch. It waits briefly for the pane process to be its known shell or
+gate; before that it is still its server's fork, or the session's own
+shell, and neither is ever taken. The gate is the exact interpreter word
+the launch script names; the shell and `env` are resolved as their lookups
+resolve them, by that process's PATH and working directory read then. A script's stage is
+its direct interpreter. A route that cannot be read whole is not
+recorded, and any earlier route is removed first. For the destination
+launch that the move has just started itself, and only for its one proof,
+the service waits up to 30 seconds for the program's exec. Each look reads
+the process's executable once, by device and inode, against the pin and
+that recorded route. A reading of the pin needs no record. Any other
+executable is refused at once with its path: so is an ended process, a
+changed launch, a stage past the bound, or, without a record, anything
+before the program. The pin is then proved by `samefile`, and the process
+start, the launch on file and the pane are checked again. Every other
+check of a running seat reads once and never waits.
 
 The Codex pair uses the completed fixed `codex-release` qualification for
 the exact publisher-verified candidate. Its installed baseline release

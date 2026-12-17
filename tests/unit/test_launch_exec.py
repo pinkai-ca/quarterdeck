@@ -14,13 +14,18 @@ LAUNCH = SimpleNamespace(pid=7, start='70', at='generated', pane='%7')
 class Readings:
     """The process's executable as a sequence of readings, one per stat of /proc/7/exe; the last one repeats."""
 
-    def __init__(self, monkeypatch, sequence, *, final=True, starts=None, stages=('sh', 'env', 'python')):
+    def __init__(self, monkeypatch, sequence, *, final=True, starts=None, stages=('sh', 'env', 'python'),
+                 paths=None):
         self.sequence, self.reads, self.starts = list(sequence), 0, list(starts or [])
+        self.paths = paths or {}  # what /proc/7/exe reads as, by the reading it is read after
         names = {'sh': '/generated/sh', 'env': '/generated/env', 'python': '/generated/python'}
         self.identities = {'/generated/pin': ('file', 'pin'), '/generated/other': ('file', 'other'),
                            **{path: ('file', name) for name, path in names.items()}}
         monkeypatch.setattr(rollout, '_file_identity', self.identity)
-        monkeypatch.setattr(rollout, '_launch_stages', lambda: {('file', name) for name in stages})
+        self.recorded = None if stages is None else frozenset(('file', name) for name in stages)
+        self.loads = 0
+        monkeypatch.setattr(rollout, 'recorded_stages', self.route)
+        monkeypatch.setattr(rollout.os, 'readlink', self.readlink)
         monkeypatch.setattr(seats, 'process_start', self.start)
         monkeypatch.setattr(rollout.os.path, 'samefile',
                             lambda left, right: final if str(left) == '/proc/7/exe' else left == right)
@@ -35,6 +40,20 @@ class Readings:
 
     def start(self, pid):
         return self.starts.pop(0) if self.starts else '70'
+
+    def route(self, seat, launch):
+        self.loads += 1
+        return self.recorded  # the launch's own recorded route, or None for a launch without one
+
+    def readlink(self, path):
+        if str(path) != '/proc/7/exe':
+            raise OSError(path)
+        found = self.paths.get(self.reads)
+        if found is None:
+            raise OSError(path)
+        if callable(found):
+            return found()
+        return found
 
 
 class Seat:
@@ -67,7 +86,8 @@ def test_without_a_fresh_start_a_stage_is_not_waited_for(monkeypatch):
 
 def test_anything_but_a_stage_or_the_pin_is_refused_at_once(monkeypatch):
     readings = Readings(monkeypatch, ['python', 'other', 'pin'])
-    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) == 'it runs another executable than the pin'
+    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) == (
+        'it runs another executable than the pin: an unreadable path')
     assert readings.reads == 2
 
 
@@ -104,8 +124,9 @@ def test_identity_is_checked_again_when_a_wait_ends_at_the_pin(monkeypatch):
 
 
 def test_the_final_samefile_proof_is_kept(monkeypatch):
-    Readings(monkeypatch, ['pin'], final=False)
-    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) == 'it runs another executable than the pin'
+    Readings(monkeypatch, ['pin', 'other', 'other'], final=False, paths={2: '/generated/other'})
+    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) == (
+        'it runs another executable than the pin: /generated/other')
 
 
 def test_an_unreadable_pin_proves_nothing(monkeypatch):
@@ -187,3 +208,51 @@ def test_a_stage_read_after_a_late_reschedule_is_refused_without_another_reading
     monkeypatch.setattr(rollout, 'EXEC_SECONDS', 1.0)
     assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) == 'its program did not start within 1 s'
     assert readings.reads == 2
+
+
+# -- the route is the launch's own record, never the reader's ----------------------------------------------------------
+
+def test_a_pin_needs_no_stage_record(monkeypatch):
+    readings = Readings(monkeypatch, ['pin'], stages=None)
+    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) is True
+    assert readings.loads == 0, 'a launch from before stage records still proves its pin'
+
+
+def test_without_a_record_nothing_before_the_program_is_waited_for(monkeypatch):
+    readings = Readings(monkeypatch, ['sh', 'sh', 'pin'], stages=None, paths={1: '/generated/sh'})
+    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) == (
+        'its launch stages are unrecorded, so nothing it runs before its program can be waited for: /generated/sh')
+    assert readings.reads == 2 and readings.loads == 1  # its reading, and the identity beside its path
+
+
+def test_a_path_that_changed_while_read_is_never_shown(monkeypatch):
+    Readings(monkeypatch, ['sh', 'pin'], stages=None, paths={1: '/generated/sh'})
+    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) == (
+        'its launch stages are unrecorded, so nothing it runs before its program can be waited for')
+
+
+def test_an_executable_outside_the_record_is_refused_at_once_with_its_bounded_path(monkeypatch):
+    long = '/generated/' + 'x' * 300 + '/real-env\x07'
+    readings = Readings(monkeypatch, ['python', 'other', 'other', 'pin'], paths={2: long})
+    words = rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True)
+    assert words.startswith('it runs another executable than the pin: /generated/xxx')
+    shown = words.split(': ', 1)[1]
+    assert len(shown) == rollout.DISPLAY - 1 and '…' in shown and shown.endswith('real-env\\x07')
+    assert readings.reads == 3  # no wait through an executable the launch never recorded
+
+
+def test_a_transition_between_identity_and_path_is_read_again_not_misnamed(monkeypatch):
+    readings = Readings(monkeypatch, ['python', 'other', 'env', 'pin'], paths={2: '/generated/moved'})
+    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) is True
+    assert readings.reads == 4  # the path was read while it moved on, so that reading named nothing
+
+
+def test_a_transition_is_named_as_such_without_a_wait(monkeypatch):
+    Readings(monkeypatch, ['other', 'env'], paths={1: '/generated/moved'})
+    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=False) == 'its executable changed while it was read'
+
+
+def test_the_shell_gate_env_and_key_launcher_of_the_record_are_all_waited_out(monkeypatch):
+    readings = Readings(monkeypatch, ['sh', 'python', 'env', 'key', 'pin'], stages=('sh', 'python', 'env', 'key'))
+    assert rollout.executed(LAUNCH, PIN, seat=Seat(), wait=True) is True
+    assert readings.reads == 5 and readings.loads == 1

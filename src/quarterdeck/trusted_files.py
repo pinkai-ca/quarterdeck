@@ -42,6 +42,7 @@ JAIL_HELD = 'jail-held.json'  # a seat's old sandbox that did not end at its sto
 JAIL_STOPPING = 'jail-stopping.json'  # the seat's own stop is ending its sandbox now: the sweep leaves it to that stop
 JAIL_SWEPT = 'jail-swept.json'  # the stray sandboxes of this seat the sweep ended, within the last day
 LAUNCH_SCRIPT = 'launch.sh'  # what tmux runs for the seat's window, outside its jail
+LAUNCH_STAGES = 'launch-stages.json'  # the executables one launch's pane passes through before its program
 MODEL_MISMATCH = 'model-mismatch.json'
 TURN_FAILURE = 'turn-failure.json'
 PERSON_QUIET = 'person-quiet.json'

@@ -8,10 +8,8 @@ import hashlib
 import json
 import os
 import shlex
-import shutil
 from pathlib import Path
 import stat
-import sys
 import time
 from types import SimpleNamespace
 
@@ -603,33 +601,56 @@ def _file_identity(path):
     return info.st_dev, info.st_ino
 
 
-def _launch_stages():
-    """The executables a pane's process runs before its program, by identity: the launch script's shell, the
-    interpreter of the start gate and of a key launcher, and env."""
-    return {found for found in map(_file_identity, (shutil.which('sh'), shutil.which('env'), sys.executable))
-            if found is not None}
+DISPLAY = 160  # the longest executable path a refusal shows, middle elided
+
+
+def recorded_stages(seat, launch):
+    """The identities of this launch's own recorded route (launch_stages), or None where it has none: never a guess
+    from the reader's own PATH or interpreter."""
+    from . import launch_stages
+    found = launch_stages.load(seat, launch) if seat is not None and launch is not None else None
+    return frozenset(found) if found is not None else None
 
 
 def launch_stage(pid, expected=None, stages=None):
-    """One reading of that process's executable, classified: 'pin' (the expected identity), 'stage' (still one of its
-    launch stages), 'other', or None where it cannot be read (it ended, or it is not this user's)."""
+    """One reading of that process's executable, classified: 'pin' (the expected identity), 'stage' (one of the given
+    launch stages), 'other', or None where it cannot be read (it ended, or it is not this user's). No stages given is
+    no stage at all."""
     seen = _file_identity(f'/proc/{pid}/exe')
     if seen is None:
         return None
     if expected is not None and seen == expected:
         return 'pin'
-    return 'stage' if seen in (_launch_stages() if stages is None else stages) else 'other'
+    return 'stage' if seen in (stages or ()) else 'other'
+
+
+def _shown(path):
+    text = ''.join(c if c.isprintable() and c != '\\' else repr(c)[1:-1] for c in path)
+    return text if len(text) <= DISPLAY else f'{text[:DISPLAY // 2 - 1]}…{text[-(DISPLAY // 2 - 1):]}'
+
+
+def _other_path(pid, seen):
+    """The refused executable's path as /proc reads it, bounded for display; None where the process moved between the
+    identity and the path (a transition, read again), 'an unreadable path' where it cannot be read."""
+    try:
+        path = os.readlink(f'/proc/{pid}/exe')
+    except OSError:
+        return 'an unreadable path'
+    if _file_identity(f'/proc/{pid}/exe') != seen:
+        return None
+    return _shown(path)
 
 
 def executed(launch, pin, *, seat=None, wait=False):
     """True once the launched process is seen to run the pin's executable; otherwise the reason it is unproved.
 
-    A pane's program starts behind its launch stages on the same pid and start (launch.sh's shell, the start gate, env):
-    each is an exec, and only the last runs the program. Each observation is one reading of the process's executable,
-    classified against the pin and the stages together. With ``wait`` (a launch just started by this move) a stage is
-    waited out, within EXEC_SECONDS, while the process and, with a seat, its launch on file stay the same; without it,
-    or for anything else it runs, the reading stands. A wait ends with the identity checked again and the pin proved by
-    samefile; nothing it did not see is proved."""
+    A pane's program starts behind its launch stages on the same pid and start (the shell, the start gate, env, a key
+    launcher), each an exec; only the pin is ever proved. A reading of the pin needs nothing more, so a launch from
+    before stage records still proves. Any other reading is judged against the launch's own recorded route alone: with
+    none, nothing is waited for. With ``wait`` (a launch just started by this move) a recorded stage is waited out,
+    within EXEC_SECONDS and a bound in readings, while the process and, with a seat, its launch on file stay the same.
+    Anything else is refused at once, with the path it runs. A wait ends with the identity checked again and the pin
+    proved by samefile; nothing it did not see is proved."""
     from .seat import process_start
 
     expected = _file_identity(pin.path)
@@ -637,20 +658,30 @@ def executed(launch, pin, *, seat=None, wait=False):
         return 'the pin cannot be read'
     deadline = time.monotonic() + EXEC_SECONDS
     readings = int(EXEC_SECONDS / EXEC_POLL) + 2  # a bound in readings too, however late each one is scheduled
-    stages = None
+    stages, loaded = None, False
     waited = False
     while True:
         readings -= 1
-        stages = _launch_stages() if stages is None else stages
-        seen = launch_stage(launch.pid, expected, stages)
-        if seen == 'pin':
-            break
+        seen = _file_identity(f'/proc/{launch.pid}/exe')
         if seen is None:
             return 'its executable cannot be read'
-        if seen == 'other':
-            return 'it runs another executable than the pin'
+        if seen == expected:
+            break
+        if not loaded:
+            stages, loaded = recorded_stages(seat, launch), True
+        if stages is None:
+            shown = _other_path(launch.pid, seen)
+            return ('its launch stages are unrecorded, so nothing it runs before its program can be waited for'
+                    + (f': {shown}' if shown is not None else ''))
+        moved = False
+        if seen not in stages:
+            shown = _other_path(launch.pid, seen)
+            if shown is not None:
+                return f'it runs another executable than the pin: {shown}'
+            moved = True  # it changed between the identity and the path: a transition, read again
         if not wait:
-            return 'it still runs a launch stage, not its program'
+            return ('its executable changed while it was read' if moved
+                    else 'it still runs a launch stage, not its program')
         if process_start(launch.pid) != launch.start or seat is not None and seat.launched() != launch:
             return 'its process or launch changed before its program started'
         if time.monotonic() >= deadline or readings <= 0:
@@ -661,7 +692,9 @@ def executed(launch, pin, *, seat=None, wait=False):
         return 'its process or launch changed while its program started'
     try:
         if not os.path.samefile(f'/proc/{launch.pid}/exe', pin.path):
-            return 'it runs another executable than the pin'
+            seen = _file_identity(f'/proc/{launch.pid}/exe')
+            shown = _other_path(launch.pid, seen) if seen is not None else None
+            return 'it runs another executable than the pin' + (f': {shown}' if shown is not None else '')
     except OSError:
         return 'its executable cannot be read'
     return True

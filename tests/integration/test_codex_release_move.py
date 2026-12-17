@@ -7,16 +7,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
-import shutil
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from quarterdeck import cli, idle, program_bundle, program_rollout, provenance, release_qualification, service, ship
+from quarterdeck import (cli, idle, launch_stages, program_bundle, program_rollout, provenance, release_qualification,
+                         service, ship)
+from quarterdeck import seat as seat_module
 from quarterdeck.harness import codex_cases, codex_release, codex_rollout, resume_target
 from quarterdeck.release_discovery import write_state
 from quarterdeck.seat import Seat, process_alive
@@ -259,7 +260,8 @@ def exec_seen(seat, launch, pin):
     against the pin and the stages together; it is waited for, never assumed, and the identity is checked again once it
     is seen. The caller then asserts the executable once."""
     expected = program_rollout._file_identity(pin.path)
-    wait_for(lambda: program_rollout.launch_stage(launch.pid, expected) != 'stage', 30)
+    stages = program_rollout.recorded_stages(seat, launch)  # the launch's own route, never this process's guesses
+    wait_for(lambda: program_rollout.launch_stage(launch.pid, expected, stages) != 'stage', 30)
     assert process_alive(launch.pid, launch.start) and seat.launched() == launch
 
 
@@ -274,47 +276,98 @@ def exact_launch(seat, pin, resume):
     return launch
 
 
+ENV_SHIM = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static void mark(const char *path) {
+    FILE *file = fopen(path, "w");
+    if (file) {
+        fprintf(file, "%d\n", (int)getpid());
+        fclose(file);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (access(HOLD, F_OK) == 0) {  /* held: waits here, as the one env stage, after the gate's go */
+        mark(ENTERED);
+        struct timespec pause = {0, 10000000};
+        for (int i = 0; access(HOLD, F_OK) == 0 && i < 6000; ++i)
+            nanosleep(&pause, NULL);
+        if (access(HOLD, F_OK) == 0)
+            mark(TIMED_OUT);
+    }
+    int i = 1;  /* then env's own work, as the launch's words ask it: -u NAME, NAME=VALUE, the program */
+    for (; i < argc; ++i) {
+        if (!strcmp(argv[i], "-u") && i + 1 < argc) {
+            unsetenv(argv[++i]);
+        } else if (argv[i][0] != '-' && strchr(argv[i], '=')) {
+            putenv(argv[i]);
+        } else {
+            break;
+        }
+    }
+    if (i >= argc)
+        return 125;
+    execvp(argv[i], argv + i);
+    return 127;
+}
+"""
+
+
 @pytest.fixture
-def gate_shim(tmp_path_factory, monkeypatch):
-    """A test-only launch stage: an ``env`` first on the PATH the private server, and so every pane, starts with. A start
-    gate execs ``env`` by that PATH after its 'go'. While the hold file exists this one writes its own pid to 'entered'
-    and waits (60 s at most, after which it writes 'timed-out'), then execs the real env. Requested before ``origin``,
-    so it is in place before the server starts. Returns its folder."""
+def gate_shim(tmp_path_factory):
+    """A test-only env, compiled here. held_gate makes it the env each launch's gate execs, by the launch's own first
+    word, never by this reading process's PATH. A start gate execs ``env`` by its pane's PATH after its
+    'go'; while the hold file exists this env writes its pid to 'entered' and waits (60 s at most, then 'timed-out'),
+    then does env's work and execs the program: one stage, not a script that execs a second env."""
     folder = tmp_path_factory.mktemp('gate-shim')
-    real = shutil.which('env')
-    hold, entered, timed_out = (shlex.quote(str(folder / name)) for name in ('hold', 'entered', 'timed-out'))
-    shim = folder / 'env'
-    shim.write_text(f'#!/bin/sh\n# test-only launch stage\nif [ -e {hold} ]; then\n  echo $$ > {entered}\n  i=0\n'
-                    f'  while [ -e {hold} ] && [ $i -lt 6000 ]; do sleep 0.01; i=$((i + 1)); done\n'
-                    f'  if [ -e {hold} ]; then echo $$ > {timed_out}; fi\nfi\nexec {shlex.quote(real)} "$@"\n')
-    shim.chmod(0o700)
-    monkeypatch.setenv('PATH', f'{folder}{os.pathsep}{os.environ["PATH"]}')
-    return folder
+    names = {name: str(folder / name).replace('\\', '\\\\').replace('"', '\\"')
+             for name in ('hold', 'entered', 'timed-out')}
+    flags = [f'-DHOLD="{names["hold"]}"', f'-DENTERED="{names["entered"]}"', f'-DTIMED_OUT="{names["timed-out"]}"']
+    subprocess.run(['cc', '-x', 'c', *flags, '-o', folder / 'env', '-'], input=ENV_SHIM, text=True, check=True,
+                   capture_output=True)
+    return SimpleNamespace(folder=folder, identity=program_rollout._file_identity(folder / 'env'))
 
 
 @contextmanager
 def held_gate(monkeypatch, shim, *, release_at_stage=True):
-    """Every start in this block waits in the shim, after its gate's 'go' and before its program's exec. With
-    ``release_at_stage`` it is released by one event alone: a waiting check's reading of a launch stage for the very
-    process the shim says entered it, while it is still held; the waiting checks are the service's (executed with a
-    wait) and the test's own (exec_seen, as exact_launch makes it). Leaving the block releases it in any case; a shim that
-    timed out is never counted as a release."""
-    hold, entered, timed_out = shim / 'hold', shim / 'entered', shim / 'timed-out'
+    """Every start in this block waits in the shim, after its gate's 'go' and before its program's exec: each launch's
+    gate execs the shim by the launch's own first word, while this reading process's PATH stays its own, so that the
+    pane's env is never the reader's, in-process moves included. With ``release_at_stage`` it is released by one
+    event alone: a waiting check's reading of the shim's own identity for the very process the shim says entered it,
+    entry confirmed before the reading, while it is still held. The waiting checks are the service's (executed with a
+    wait) and the test's own (exec_seen). Leaving the block releases it in any case; a timed-out shim never counts."""
+    hold, entered, timed_out = shim.folder / 'hold', shim.folder / 'entered', shim.folder / 'timed-out'
     gate = SimpleNamespace(released=[], readings=[], in_shim=[], entered=lambda: _pid(entered),
                            timed_out=lambda: _pid(timed_out))
     waiting = [False]
-    original_stage, original_executed = program_rollout.launch_stage, program_rollout.executed
+    original_identity, original_executed, original_seen = (program_rollout._file_identity, program_rollout.executed,
+                                                           exec_seen)
+    original_words = seat_module.launch_words
 
-    def stage(pid, expected=None, stages=None):
-        # Entry is confirmed before the reading: a shim that had entered and is still held cannot leave its stage, so a
-        # stage reading after it is the shim's own; a transition between the two reads can never count as the shim.
-        inside = waiting[0] and hold.exists() and _pid(entered) == pid and _pid(timed_out) is None
-        found = original_stage(pid, expected, stages)
-        gate.readings.append(pid)
-        if inside and found == 'stage':
+    def launch_words(*args, **kwargs):
+        # The launch's own first word, the env its gate execs, names the shim by its path. Measured: a window's PATH,
+        # even its own -e, is reset by the login shell tmux runs the command through, so no PATH can carry it.
+        words = original_words(*args, **kwargs)
+        assert words[0] == 'env'
+        return [str(shim.folder / 'env'), *words[1:]]
+
+    def identity(path):
+        text = str(path)
+        pid = int(text.split('/')[2]) if text.startswith('/proc/') and text.endswith('/exe') else None
+        inside = (pid is not None and waiting[0] and hold.exists() and _pid(entered) == pid
+                  and _pid(timed_out) is None)
+        found = original_identity(path)
+        if pid is not None:
+            gate.readings.append(pid)
+        if inside and found == shim.identity:
             gate.in_shim.append(pid)
             if release_at_stage:
-                hold.unlink()  # this reading saw the shim's own process at its stage, while it was still held
+                hold.unlink()  # this reading saw the shim's own process in its stage, while it was still held
                 gate.released.append(pid)
         return found
 
@@ -325,9 +378,7 @@ def held_gate(monkeypatch, shim, *, release_at_stage=True):
         finally:
             waiting[0] = False
 
-    original_seen = exec_seen
-
-    def seen(seat, launch, pin):  # the test's own waiting check, the one exact_launch makes after a start
+    def seen(seat, launch, pin):
         waiting[0] = True
         try:
             return original_seen(seat, launch, pin)
@@ -339,7 +390,8 @@ def held_gate(monkeypatch, shim, *, release_at_stage=True):
     hold.write_text('held\n')
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(program_rollout, 'launch_stage', stage)
+            patch.setattr(seat_module, 'launch_words', launch_words)  # the launch's own env word: never this PATH
+            patch.setattr(program_rollout, '_file_identity', identity)
             patch.setattr(program_rollout, 'executed', executed)
             patch.setitem(globals(), 'exec_seen', seen)
             yield gate
@@ -448,16 +500,49 @@ def started_in_process(origin, tmux):
     return seat
 
 
+@pytest.fixture(scope='module')
+def copied_interpreter(tmp_path_factory):
+    """A second interpreter file, a copy with its own inode, that only a launch's gate is written with."""
+    folder = tmp_path_factory.mktemp('copied-interpreter') / 'venv'
+    subprocess.run([sys.executable, '-m', 'venv', '--copies', '--without-pip', folder], check=True, capture_output=True)
+    return folder / 'bin' / 'python'
+
+
+class _GateInterpreter:
+    """The seat module's view of sys alone, so that its launch script names the copied interpreter: this reading
+    process's own sys.executable stays its own."""
+
+    def __init__(self, executable):
+        self.executable = str(executable)
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+def diverges(seat, launch, shim, interpreter):
+    """The launch's recorded route names its own gate interpreter and env, and none of this reading process's own."""
+    recorded = launch_stages.load(seat, launch)
+    reader = {program_rollout._file_identity(sys.executable), program_rollout._file_identity(
+        program_rollout.os.path.realpath(subprocess.run(['sh', '-c', 'command -v env'], capture_output=True,
+                                                        text=True, check=True).stdout.strip()))}
+    assert recorded[program_rollout._file_identity(interpreter)] == 'gate'
+    assert recorded[shim.identity] == 'env' and not reader & set(recorded), 'the launch is not the reader'
+
+
 @pytest.mark.usefixtures('synthetic_disk_room')
 def test_a_start_returns_before_its_program_execs_and_the_check_waits_for_that_exec(gate_shim, origin, tmux,
-                                                                                    monkeypatch):
+                                                                                    monkeypatch, copied_interpreter):
     stable = origin.program_pins['codex']
     seat = Seat(origin, origin.seat('worker'), tmux)
     with held_gate(monkeypatch, gate_shim) as gate:
-        seat.up()
+        with monkeypatch.context() as patch:
+            patch.setattr(seat_module, 'sys', _GateInterpreter(copied_interpreter))
+            seat.up()
         launch = seat.launched()
         wait_for(lambda: gate.entered() == launch.pid, 30)  # its gate had its 'go' and waits in the shim
-        assert program_rollout.launch_stage(launch.pid) == 'stage'
+        diverges(seat, launch, gate_shim, copied_interpreter)
+        stages = program_rollout.recorded_stages(seat, launch)
+        assert program_rollout.launch_stage(launch.pid, None, stages) == 'stage'
         assert program_rollout.executed(launch, stable, seat=seat) == 'it still runs a launch stage, not its program'
         assert gate.released == []  # no wait was allowed, so it is still held
         assert program_rollout.executed(launch, stable, seat=seat, wait=True) is True
@@ -481,11 +566,13 @@ def test_the_test_helper_proves_a_start_at_its_program_exec(gate_shim, origin, t
 def test_a_running_program_that_is_not_the_pin_is_refused_at_once(origin, tmux, monkeypatch):
     seat = started_in_process(origin, tmux)
     launch = seat.launched()
-    readings, original = [], program_rollout.launch_stage
-    monkeypatch.setattr(program_rollout, 'launch_stage', lambda *args: readings.append(args) or original(*args))
-    assert program_rollout.executed(launch, origin.program_candidates['codex'], seat=seat, wait=True) == (
-        'it runs another executable than the pin')
-    assert len(readings) == 1  # refused on its first reading, never waited out
+    readings, original = [], program_rollout._file_identity
+    monkeypatch.setattr(program_rollout, '_file_identity',
+                        lambda path: readings.append(str(path)) or original(path))
+    words = program_rollout.executed(launch, origin.program_candidates['codex'], seat=seat, wait=True)
+    assert words.startswith('it runs another executable than the pin: ') and words.endswith('/bin/codex')
+    exe = f'/proc/{launch.pid}/exe'
+    assert readings.count(exe) == 2  # its one reading and the identity beside its path: refused, never waited out
 
 
 @pytest.mark.usefixtures('synthetic_disk_room')
@@ -504,18 +591,22 @@ def test_a_move_whose_destination_has_not_exec_within_the_bound_is_held_unproved
         launch = seat.launched()
         assert gate.entered() == launch.pid and gate.in_shim == [launch.pid] and gate.released == []
         assert gate.timed_out() is None and launch.pid in gate.readings  # its own readings; the shim never timed out
-        assert program_rollout.launch_stage(launch.pid) == 'stage'  # the program never ran, so nothing was proved
+        stages = program_rollout.recorded_stages(seat, launch)
+        assert program_rollout.launch_stage(launch.pid, None, stages) == 'stage'  # it never ran the program
 
 
 @pytest.mark.usefixtures('synthetic_disk_room')
 def test_a_move_whose_destination_execs_late_continues_its_conversation(gate_shim, origin, tmux, monkeypatch,
-                                                                        sessions):
+                                                                        sessions, copied_interpreter):
     seat = started_in_process(origin, tmux)
     prepare_evidence(origin)
     candidate = origin.program_candidates['codex']
     with held_gate(monkeypatch, gate_shim) as gate:
-        assert 'continued its conversation on the candidate' in in_process_move(origin, tmux, 'candidate')
+        with monkeypatch.context() as patch:
+            patch.setattr(seat_module, 'sys', _GateInterpreter(copied_interpreter))  # the destination's gate alone
+            assert 'continued its conversation on the candidate' in in_process_move(origin, tmux, 'candidate')
     moved = seat.launched()
+    diverges(seat, moved, gate_shim, copied_interpreter)
     assert moved.resume == sessions[0] and gate.entered() == moved.pid
     assert gate.released == gate.in_shim == [moved.pid] and gate.timed_out() is None  # waited, released by its reading
     assert os.path.samefile(f'/proc/{moved.pid}/exe', candidate.path)

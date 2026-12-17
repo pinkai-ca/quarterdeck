@@ -2036,6 +2036,7 @@ class Seat:
             raise
         finally:
             _IN_HAND.discard(attempt.id)
+            self._gate_interpreter = self._gate_command = None  # never kept past this attempt, whatever ended it
         if next_plan != prior_plan:
             next_plan.write(self)
         self._launch_recorded()  # on file and given its 'go': a relaunch's post admission is released here
@@ -2548,6 +2549,11 @@ class Seat:
         own = start_attempt.launch_digest(self.trusted)
         if launched.start is None or own is None:
             raise ShipError(f'{self.name}: its start cannot be checked; nothing was started')
+        interpreter, command = getattr(self, '_gate_interpreter', None), getattr(self, '_gate_command', None)
+        self._gate_interpreter = self._gate_command = None  # the command holds the launch's environment and brief
+        if interpreter is not None and command is not None:
+            from . import launch_stages
+            launch_stages.record(self, pane, launched, interpreter, command)  # before its gate's 'go'
         made = attempt.decide(start_attempt.GO, dict(launch=own, pane=pane.id, pid=pane.pid, start=launched.start,
                                                       at=launched.at, boot=start_attempt.boot_id()))
         if made['word'] != start_attempt.GO:
@@ -2596,11 +2602,13 @@ class Seat:
             prepare_program_path(self.ship, synthetic=self.harness.synthetic)
             words = self._launch_words(argv, env, path)
         else:  # the gate alone, which execs the words its attempt holds only on that attempt's exact 'go'
-            attempt.write_command(gate_command(self._launch_words(argv, env, path),  # these words, these alone
-                                               jailed=self.ship.jailed(self.spec, self.pool),
-                                               executable=getattr(self, '_launch_executable', None)))
+            self._gate_command = gate_command(self._launch_words(argv, env, path),  # these words, these alone
+                                              jailed=self.ship.jailed(self.spec, self.pool),
+                                              executable=getattr(self, '_launch_executable', None))
+            attempt.write_command(self._gate_command)
             from . import start_gate
             words = [sys.executable, '-I', str(Path(start_gate.__file__).resolve()), str(attempt.path)]
+            self._gate_interpreter = words[0]  # the gate's own interpreter, as this launch writes it (launch_stages)
             # Each attempt's window runs a script only that attempt wrote, in its own new folder: a window whose shell
             # reads its script late, after its start was cut and the next start began, still runs its own gate,
             # which finds its own 'cancel'. One script for the seat would hand it the next attempt's gate instead,
