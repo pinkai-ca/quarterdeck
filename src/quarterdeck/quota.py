@@ -698,10 +698,16 @@ def read_usage(service, pool, reader) -> Usage | None:
                 else:
                     reason = ACCESS_TOKEN_MISSING
                 return Usage((), now, reason, called=False)
+    from .ship import ProgramPinError, program_adapter
     if not getattr(reader, "private_usage_home", False):
+        from .harness.capabilities import usage_runs_program
+        if usage_runs_program(reader) and getattr(reader, 'program_pin', None) is None:
+            try:  # a reading runs the copy the seats launch; a live seat's own pin, a rollout candidate's, is kept
+                reader = program_adapter(service.ship, reader)
+            except ProgramPinError as error:  # a declared pin that cannot be used: no reading, never the PATH's copy
+                return Usage((), datetime.now(timezone.utc), str(error), called=False)
         return reader.usage(pool)
     from . import credential
-    from .ship import program_adapter
 
     reader = program_adapter(service.ship, reader)
 

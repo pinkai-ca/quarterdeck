@@ -33,13 +33,27 @@ def startup_animation_reader(harness: str):
 
 
 def supports_program_pin(adapter) -> bool:
-    return adapter.name in ('opencode', 'codex') or hasattr(adapter, 'with_program_pin')
+    return adapter.name in ('opencode', 'codex', 'antigravity') or hasattr(adapter, 'with_program_pin')
+
+
+# The programs whose usage reading runs the program itself: a declared pin is given to every such reading, background,
+# destination or live, as to a launch (quota.read_usage), so no reading runs another copy than the seats launch.
+USAGE_RUNS_PROGRAM = frozenset({'antigravity'})
+
+
+def usage_runs_program(adapter) -> bool:
+    # An ordinary reader need carry nothing but usage(): one without a name is no program's.
+    return getattr(adapter, 'name', None) in USAGE_RUNS_PROGRAM
 
 
 def with_program_pin(adapter, pin):
     if adapter.name == 'opencode':
         from .opencode_program import PinnedOpenCode
         return PinnedOpenCode(pin)
+    if adapter.name == 'antigravity':
+        # Launch-only: the pinned entry point leaves the Antigravity record reader (harness/antigravity.py) unchanged.
+        from .antigravity_program import PinnedAntigravity
+        return PinnedAntigravity(pin)
     if adapter.name == 'codex':
         # Launch-only: the pinned entry point leaves the Codex record reader (harness/codex.py) unchanged.
         from .codex_program import PinnedCodex
