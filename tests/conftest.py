@@ -599,15 +599,18 @@ def private_socket_root():
 def short_folder_parent(private_socket_root):
     """Where short test folders are made: beside the session's container on its socket parent, which leaves room for
     nested socket paths. A parent inside the project's own fixed-length socket roots is kept as it is: this suite's own
-    runs and the nested runs its tests start. A parent from outside them (a hosted runner's long temp path, given as
-    TMUX_TMPDIR) is kept only where a short folder there can still anchor one nested run within the same allowance;
-    otherwise short folders go to the project's own socket root, the one a plain pytest run with no anchor inherited
-    uses (socket_parent). Each folder is still the test's own and removed at its end."""
+    runs and the nested runs its tests start. So is a parent under the s or r anchor of another fixed-length root of
+    this user that verifies strictly (socket_roots.verified_anchor): a nested run in an independent clone, as under the
+    test tool's CI layout, inherits its outer run's anchor in the root derived from the tool's project, whose name it
+    cannot derive itself. A parent from outside them (a hosted runner's long temp path, given as TMUX_TMPDIR) is kept
+    only where a short folder there can still anchor one nested run within the same allowance; otherwise short folders
+    go to the project's own socket root, the one a plain pytest run with no anchor inherited uses (socket_parent).
+    Each folder is still the test's own and removed at its end."""
     parent = private_socket_root.parent
     if socket_paths.nested_fits(parent):
         return parent
     try:
-        own = parent.is_relative_to(socket_roots.path(socket_project()))
+        own = parent.is_relative_to(socket_roots.path(socket_project())) or socket_roots.verified_anchor(parent)
     except (OSError, subprocess.CalledProcessError) as error:
         raise pytest.UsageError(f'cannot name the project-owned socket root for {ROOT}: {error}') from error
     return parent if own else socket_parent()

@@ -415,7 +415,7 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `testrunner/jail.py` | `run --jail`: every step that runs the target's code runs inside bubblewrap, a jail built by listing what goes in |
 | `testrunner/owned.py` | measuring and removing a tree the tool owns, never following a link, never crossing a filesystem, and refusing what is not this user's |
 | `testrunner/procs.py` | which processes belong to a run: this user's, in the run's own process group or using its folder; one that cannot be inspected is counted as such |
-| `testrunner/socket_paths.py`, `testrunner/socket_roots.py` | the length a test socket's path may have, and the short private folder under `/tmp` that holds a project's test sockets, named from the user's id and a hash of the project's path, with its sweep once the project is gone |
+| `testrunner/socket_paths.py`, `testrunner/socket_roots.py` | the length a test socket's path may have, and the short private folder under `/tmp` that holds a project's test sockets, named from the user's id and a hash of the project's path, with its sweep once the project is gone and the read-only check that an inherited socket folder lies in such a root of this user |
 | `shared_install.py` | worker-local, immutable wheel and install fixtures; a test that changes an install clones its own |
 | `sender.py` | how a test posts from no seat's session: as the person at a terminal (the probe stood in, or a pseudo-terminal made a child's controlling terminal), or as a seat by its `QD_SEAT` |
 | `authentication_shapes.py` | a measured Claude API-error envelope, with invented text, paths and identities |

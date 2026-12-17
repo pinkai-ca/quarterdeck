@@ -81,6 +81,41 @@ def ensure(project: Path, name: str) -> Path:
     return path(project) / name
 
 
+def verified_anchor(parent: Path) -> bool:
+    """Whether ``parent`` lies at or below the s or r anchor of a derived short root of this user that verifies
+    strictly, whatever project it was derived from. Read only: nothing is created, locked or changed. The socket
+    parent is not a link; every folder from the root down to ``parent`` is opened below the one above it without
+    following a link and is this user's plain directory on that filesystem; the root and its anchor are private
+    0700; and the root's own bounded private project record derives that very root name."""
+    try:
+        parts = parent.relative_to(SYSTEM_TMP).parts
+    except ValueError:
+        return False
+    if (not parent.is_absolute() or len(parts) < 2 or '..' in parts
+            or not re.fullmatch(rf'qd-{os.getuid()}-[0-9a-f]{{12}}', parts[0]) or parts[1] not in (SOCKETS, RUN_SOCKETS)):
+        return False
+    held = []
+    try:
+        if SYSTEM_TMP.resolve() != SYSTEM_TMP:
+            return False
+        held.append(os.open(SYSTEM_TMP, DIRECTORY))
+        device = os.fstat(held[0]).st_dev
+        where = SYSTEM_TMP
+        for depth, name in enumerate(parts):
+            where = where / name
+            held.append(open_child(held[-1], name, where, create=False, device=device))
+            if depth < 2 and stat.S_IMODE(os.fstat(held[-1]).st_mode) != 0o700:
+                return False
+            if depth == 0:
+                project_record(held[-1], where)
+        return True
+    except (OSError, ValueError, Refused):
+        return False
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
 def enabled(top: Path) -> bool:
     """Older targets keep their old fixture/record layout when tested by this tool."""
     return (top / 'tests/testrunner/socket_roots.py').is_file()
