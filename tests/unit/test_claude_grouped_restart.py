@@ -30,6 +30,10 @@ from tests.contract import test_claude_own_watch as forms
 
 NEW = '2.1.351'
 BINDING = eligibility.Binding(NEW, '0' * 64, {'watch', 'background-stop'})
+# The binding an admitted 2.1.351 reading holds: every gate but the phone's (advisory), the one-exit relaunch's
+# (held) and the two the controls hold (eligibility.HELD_GATES).
+UNBOUND_GATES = {'remote-resume', 'remote-wake', 'bash-restart', *eligibility.HELD_GATES}
+PRODUCTION = eligibility.Binding(NEW, '0' * 64, set(eligibility.GATES) - UNBOUND_GATES)
 LAUNCH_AT = forms.AT + timedelta(seconds=3.5)  # after the old turn's end, before the kills
 PREVIOUS_AT = forms.AT - timedelta(seconds=30)
 AGGREGATE = ('<task-notification>\n<task-id>label-one</task-id>\n<task-id>label-two</task-id>\n'
@@ -86,8 +90,8 @@ def trusted(tmp_path, *, teardown=2, launches=(PREVIOUS_AT, LAUNCH_AT), version=
 
 def reading(tmp_path, rows):
     path = forms.record(tmp_path, rows)
-    found = claude.inputs(path, BINDING)
-    state = claude.read_bound(path, BINDING)[0]
+    found = claude.inputs(path, PRODUCTION)
+    state = claude.read_bound(path, PRODUCTION)[0]
     return SimpleNamespace(path=path, found=found, state=state, holds=' '.join(found.queue_holds))
 
 
@@ -288,6 +292,71 @@ def test_every_lost_or_stale_proof_holds(tmp_path, case):
         options['version'] = '2.1.331'
     scope, path = proof(tmp_path, **options)
     assert scope is None or claude_watch.grouped_restarts(path, fact, *scope) == frozenset()
+
+
+# -- the readers, end to end under a binding that admits the release ----------------------------------------------
+
+def test_the_generated_sequence_settles_the_old_watch_in_every_reader(tmp_path):
+    trusted(tmp_path)
+    read = reading(tmp_path, sequence())
+    assert read.found.skip_counts['queue-operation', 'task notification queue unresolved'] == 0
+    assert 'grouped restart' not in read.holds
+    assert read.state.pending_tools == () and read.state.queue_error is None
+
+
+@pytest.mark.parametrize('routes', [(True, False), (False, True), (True, True)])
+def test_the_measured_route_rows_hold_until_they_are_measured(tmp_path, routes):
+    trusted(tmp_path)
+    read = reading(tmp_path, sequence(routes=routes))
+    assert read.state.pending_tools is None
+    assert background.ROUTE_UNMEASURED in read.holds or read.found.skip_counts['unknown', 'unknown row kind']
+
+
+@pytest.mark.parametrize('case', ['format-one', 'no-teardown', 'third-launch'])
+def test_a_lost_proof_or_a_later_launch_holds_with_no_stale_success(tmp_path, case):
+    if case == 'format-one':
+        trusted(tmp_path, teardown=1)
+    elif case == 'no-teardown':
+        trusted(tmp_path, teardown=None)
+    else:
+        trusted(tmp_path)
+        assert reading(tmp_path, sequence()).state.pending_tools == ()
+        trusted(tmp_path, launches=(PREVIOUS_AT, LAUNCH_AT, forms.AT + timedelta(seconds=20)), ended=LAUNCH_AT)
+    held(reading(tmp_path, sequence()))
+
+
+@pytest.mark.parametrize('case', ['dequeues-missing', 'dequeue-extra', 'parent', 'version', 'new-turn'])
+def test_a_broken_sequence_holds(tmp_path, case):
+    trusted(tmp_path)
+    if case == 'dequeues-missing':
+        rows = sequence(dequeues=0)
+    elif case == 'dequeue-extra':
+        rows = sequence(dequeues=2)
+    elif case == 'parent':
+        rows = sequence(parent='another-turn')
+    elif case == 'version':
+        rows = sequence(version='2.1.331')
+    else:
+        rows = sequence(between=(forms.row('assistant', 4.5, NEW, message=dict(role='assistant', content=[])),))
+    read = reading(tmp_path, rows)
+    assert read.state.pending_tools is None or read.state.queue_error is not None
+
+
+def test_each_append_reads_held_until_the_carrier_and_then_proved(tmp_path):
+    trusted(tmp_path)
+    rows = sequence()
+    first = next(index for index, entry in enumerate(rows) if entry.get('operation') == 'enqueue')
+    for end in range(first + 1, len(rows)):
+        read = reading(tmp_path, rows[:end])
+        assert read.state.pending_tools is None or read.state.queue_error is not None, end
+    path = forms.record(tmp_path, rows[:-1])
+    with path.open('a') as stream:
+        stream.write(json.dumps(rows[-1]))  # the carrier unfinished: not taken
+    assert claude.read_bound(path, PRODUCTION)[0].pending_tools is None
+    with path.open('a') as stream:
+        stream.write('\n')
+    assert claude.read_bound(path, PRODUCTION)[0].pending_tools == ()
+
 
 
 def test_the_teardown_record_is_asked_for_format_two_alone():
