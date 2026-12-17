@@ -320,8 +320,10 @@ def test_the_daily_check_carries_its_copy_before_removing_it(tmp_path, monkeypat
     monkeypatch.setattr(pool_fence, "mark", lambda root, **kwargs: evidence.append(kwargs.get("created")) or mark(
         root, **kwargs))
     result = daily_live.invoke(origin, "fake", tmp_path / "scratch", "/synthetic/qd")
-    assert evidence == [pool_fence.creation("daily-live", origin.runtime)], \
-        "the copy records that the framework made it, and which ship"
+    expected = pool_fence.creation("daily-live", origin.runtime)
+    assert [{key: value for key, value in found.items() if key != "token"} for found in evidence] == [
+        dict(by=expected["by"], origin=expected["origin"])], "the framework made the copy, and which ship"
+    assert len(evidence[0]["token"]) == 32 and evidence[0]["token"] != expected["token"], "a token of its own"
     assert result.exit_code == 0 and result.retained is None
     assert order == ["check ended", "close server", "carry", f"remove {places[0].name}"]
     assert (live / LEAF).read_bytes() == RENEWAL and not places[0].exists()
