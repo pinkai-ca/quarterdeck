@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -98,17 +99,26 @@ def held(read, cause=background.GROUPED_UNPROVED):
 
 # -- the record's half, on a stand-in background -------------------------------------------------------------------
 
-def stand_in(*calls):
-    tasks = {call: background.Task(call, f'task-{call}', forms.AT, forms.AT, version=NEW,
-                                   bash_ack=SimpleNamespace(output=f'/synthetic/{call}', description=f'run {call}',
-                                                            named_by_command=False))
-             for call in calls}
-    return SimpleNamespace(session=forms.SESSION, tasks=tasks, unknown_calls=set(), seen=lambda task, at: None)
+def task(call, *, watch=False):
+    """A root Bash task of the old launch, called and acknowledged before its turn's end at 3 s: an ordinary one by
+    its own acknowledgement, or an inbox watch by its exactly acknowledged origin."""
+    called, acked = forms.AT + timedelta(seconds=1), forms.AT + timedelta(seconds=2)
+    source = SimpleNamespace(output=f'/synthetic/{call}', description=f'run {call}', named_by_command=False,
+                             exact_acknowledgement=True)
+    return background.Task(call, f'task-{call}', called, acked, version=NEW, called_at=called, acknowledged_at=acked,
+                           bash_ack=None if watch else source, watch=source if watch else None)
+
+
+def stand_in(*calls, watch=()):
+    tasks = {call: task(call, watch=call in watch) for call in calls}
+    return SimpleNamespace(session=forms.SESSION, tasks=tasks, unknown_calls=set(), seen=lambda task, at: None,
+                           calls={}, early={}, unbound=False)
 
 
 def killed(bg, call):
-    task = bg.tasks[call]
-    return background.shell_notice_text(task, 'killed', task.bash_ack)
+    found = bg.tasks[call]
+    return (background.shell_notice_text(found, 'killed', found.bash_ack) if found.bash_ack is not None
+            else background.shell_notice_text(found, 'killed'))
 
 
 def feed(joiner, rows):
@@ -123,8 +133,8 @@ def head():
             dict(type='last-prompt', sessionId=forms.SESSION, lastPrompt='x', leafUuid=forms.END), dict(COST)]
 
 
-def test_two_kills_their_two_dequeues_and_one_grouped_stop_complete_one_join():
-    bg = stand_in('toolu_a', 'toolu_b')
+def test_an_ordinary_bash_and_a_watch_their_two_dequeues_and_one_grouped_stop_complete_one_join():
+    bg = stand_in('toolu_a', 'toolu_b', watch=('toolu_b',))
     joiner = background.GroupedRestart(bg)
     rows = [*head(), forms.queue('enqueue', 4, content=killed(bg, 'toolu_a')),
             forms.queue('enqueue', 4.001, content=killed(bg, 'toolu_b')), forms.queue('dequeue', 4.02),
@@ -166,19 +176,27 @@ def test_anything_else_inside_the_join_fails_it(fault):
 
 
 @pytest.mark.parametrize('fault', ['unknown-task', 'other-version', 'not-pending', 'called-after-turn', 'repeated',
-                                   'queue-busy'])
+                                   'queue-busy', 'unacknowledged', 'inexact-watch', 'undated-call', 'shared-task-id'])
 def test_a_kill_of_no_proved_old_task_starts_nothing(fault):
     bg = stand_in('toolu_a')
-    task = bg.tasks['toolu_a']
+    found = bg.tasks['toolu_a']
     text = killed(bg, 'toolu_a')
     if fault == 'unknown-task':
         bg.unknown_calls.add('toolu_a')
     elif fault == 'other-version':
-        task.version = '2.1.331'
+        found.version = '2.1.331'
     elif fault == 'not-pending':
-        task.phase = 'ended'
+        found.phase = 'ended'
     elif fault == 'called-after-turn':
-        task.latest = forms.AT + timedelta(seconds=3.5)
+        found.latest = forms.AT + timedelta(seconds=3.5)
+    elif fault == 'unacknowledged':
+        found.bash_ack = None
+    elif fault == 'inexact-watch':
+        found.bash_ack, found.watch = None, SimpleNamespace(output='/o', description='d', exact_acknowledgement=False)
+    elif fault == 'undated-call':
+        found.called_at = None
+    elif fault == 'shared-task-id':
+        bg.tasks['toolu_twin'] = replace(task('toolu_twin'), task=found.task)
     joiner = background.GroupedRestart(bg)
     feed(joiner, head())
     first = joiner.take(forms.queue('enqueue', 4, content=text), forms.AT + timedelta(seconds=4),
@@ -223,8 +241,11 @@ def test_a_route_row_anywhere_else_fails_the_join():
 
 # -- the reading's half: proved again at every reading -------------------------------------------------------------
 
-def facts(*, routes=0, turn_end=forms.AT + timedelta(seconds=3), carrier_at=forms.AT + timedelta(seconds=4.81)):
-    return (background.GroupedFacts(('toolu_a',), turn_end, (forms.AT + timedelta(seconds=4),),
+def facts(*, routes=0, turn_end=forms.AT + timedelta(seconds=3), carrier_at=forms.AT + timedelta(seconds=4.81),
+          called=forms.AT + timedelta(seconds=1)):
+    killed_task = background.GroupedTask('toolu_a', called, forms.AT + timedelta(seconds=2),
+                                         forms.AT + timedelta(seconds=2))
+    return (background.GroupedFacts((killed_task,), turn_end, (forms.AT + timedelta(seconds=4),),
                                     forms.AT + timedelta(seconds=4.7), carrier_at, NEW, routes),)
 
 
@@ -241,7 +262,8 @@ def test_the_immediately_previous_launch_with_its_format_two_teardown_proves_it(
 
 
 @pytest.mark.parametrize('case', ['format-one', 'no-teardown', 'teardown-of-another', 'third-launch',
-                                  'turn-before-previous', 'carrier-before-launch', 'route', 'other-version'])
+                                  'turn-before-previous', 'carrier-before-launch', 'route', 'other-version',
+                                  'called-two-launches-ago'])
 def test_every_lost_or_stale_proof_holds(tmp_path, case):
     options, fact = {}, facts()
     if case == 'format-one':
@@ -260,6 +282,8 @@ def test_every_lost_or_stale_proof_holds(tmp_path, case):
         fact = facts(carrier_at=LAUNCH_AT - timedelta(seconds=0.1))
     elif case == 'route':
         fact = facts(routes=1)
+    elif case == 'called-two-launches-ago':  # a task called before the previous launch began: never settled here
+        fact = facts(called=PREVIOUS_AT - timedelta(seconds=1))
     else:
         options['version'] = '2.1.331'
     scope, path = proof(tmp_path, **options)
@@ -268,3 +292,53 @@ def test_every_lost_or_stale_proof_holds(tmp_path, case):
 
 def test_the_teardown_record_is_asked_for_format_two_alone():
     assert launch_teardown.STRENGTHENED == (2,) and background.GROUPED_RESTART_VERSIONS == frozenset({NEW})
+
+
+def ordinary_rows(bg, *calls):
+    return [*head(), *(forms.queue('enqueue', 4 + 0.001 * index, content=killed(bg, call))
+                       for index, call in enumerate(calls)),
+            *(forms.queue('dequeue', 4.02) for _ in calls), forms.queue('enqueue', 4.7, content=AGGREGATE),
+            forms.queue('dequeue', 4.8), carrier(4.81)]
+
+
+@pytest.mark.parametrize('fault', ['last-prompt-session', 'dequeue-before-kill', 'carrier-before-dequeue',
+                                   'two-late-routes', 'two-early-routes', 'task-left-pending', 'unknown-call',
+                                   'open-call', 'interrupted'])
+def test_each_further_fault_fails_or_never_starts_the_join(fault):
+    bg = stand_in('toolu_a', 'toolu_b')
+    rows = ordinary_rows(bg, 'toolu_a', 'toolu_b')
+    joiner = background.GroupedRestart(bg)
+    if fault == 'last-prompt-session':
+        rows[1] = dict(rows[1], sessionId='foreign')
+    elif fault == 'dequeue-before-kill':
+        rows[5] = forms.queue('dequeue', 3.9)
+    elif fault == 'carrier-before-dequeue':
+        rows[-1] = carrier(4.75)
+    elif fault == 'two-late-routes':
+        rows[-1:-1] = [route(), route()]
+    elif fault == 'two-early-routes':
+        rows[2:2] = [route(), route()]
+    elif fault == 'task-left-pending':  # a third task of the old launch runs on, never killed: not accounted for
+        bg.tasks['toolu_c'] = task('toolu_c')
+    elif fault == 'unknown-call':  # work the reading cannot place runs beside the killed tasks
+        bg.unknown_calls.add('toolu_unknown')
+    elif fault == 'open-call':
+        bg.calls['toolu_open'] = ('Bash',)
+    if fault == 'interrupted':
+        feed(joiner, rows[:5])
+        joiner.interrupt(forms.AT + timedelta(seconds=4.01))  # another reader took a row privately inside the join
+        feed(joiner, rows[5:])
+    else:
+        feed(joiner, rows)
+    assert not joiner.completed
+
+
+def test_one_route_row_at_each_place_is_counted_once_each():
+    bg = stand_in('toolu_a')
+    rows = ordinary_rows(bg, 'toolu_a')
+    rows.insert(-1, route())
+    rows.insert(2, route())
+    joiner = background.GroupedRestart(bg)
+    feed(joiner, rows)
+    [fact] = joiner.completed
+    assert fact.routes == 2 and fact.calls == ('toolu_a',)

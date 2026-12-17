@@ -1559,6 +1559,7 @@ class _ClaudeInputs(Inputs):
         self.monitor = None  # (launch hold, open callback, evidence and expiry spans, causes) when only Monitor waits
         self.restart = ()  # restart watch facts, when only they wait: proved again by inputs(), never by this walk
         self.grouped = ()  # 2.1.351 grouped stops the record completed: proved again by inputs(), never by this walk
+        self.grouped_unsettled = False  # a grouped join open or failed: held, under its own cause
         self.opening = ((), ())  # restart-opening candidates and activity, proved by restart_opening_verdicts alone
 
     def unskip(self, line, kind, reason):
@@ -1672,9 +1673,13 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         if complete:
             opening_input.take(line, row, at)  # candidates only: the walk reads as before
         queue_empty = not any(phase in ('queued', 'pending') for _, phase in queued)
+        if complete and grouped.take(row, at, queue_empty=queue_empty):
+            if 'version' in row:
+                task_queue.version = row['version']
+            continue  # the grouped stop's own rows: no input, no ordinary queue operation, no other reader
         private_relaunch = bash_relaunch.take(row, at, queue_empty=queue_empty, line=line if complete else None)
-        if not private_relaunch and complete and grouped.take(row, at, queue_empty=queue_empty):
-            continue  # the grouped stop's own rows: no input, no ordinary queue operation
+        if private_relaunch:
+            grouped.interrupt(at)  # a row the grouped join did not read cannot lie inside it
         if startup.take(row):
             continue
         watch_disposition = watch_completion.take(row, at, queue_empty=queue_empty,
@@ -1782,11 +1787,11 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     owner_failed = task_queue.monitor_owner_failed()
     other = (bash_relaunch.pending or bash_relaunch.failures or grouped.pending or grouped.failures
              or watch_completion.waiting or watch_completion.unknown)
-    grouped_causes = _grouped_causes(grouped.pending or grouped.failures, grouped.completed, ())
     monitor_only = not other and not owner_failed and task_queue.monitor_only()
-    if grouped.completed and not other:
-        # As a restart watch: never credited by the record or this cached walk; inputs() proves it at every reading.
-        found.grouped = tuple(grouped.completed)
+    # Never credited by the record or this cached walk: inputs() proves each completed join at every reading, beside
+    # and independently of every other hold, and names the grouped causes there once.
+    found.grouped = tuple(grouped.completed)
+    found.grouped_unsettled = bool(grouped.pending or grouped.failures)
     if bash_relaunch.restarted:
         if (not other and not owner_failed and not task_queue.stopped
                 and (monitor_only or task_queue.pending is None and task_queue.callback is None
@@ -1806,8 +1811,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         found.skip(0, 'queue-operation', 'task notification queue unresolved')
         found.queue_holds = _queue_hold_details(task_queue, bash_relaunch, watch_completion,
                                               stopped=len(task_queue.stopped),
-                                              also=('monitor-callback-owner-unproved',) if owner_failed else (),
-                                              grouped=grouped_causes if other else ())
+                                              also=('monitor-callback-owner-unproved',) if owner_failed else ())
     return found
 
 
@@ -1844,10 +1848,11 @@ def inputs(record: Path, binding=UNBOUND) -> list[Input]:
             also = {*causes, *((UNPROVED_MONITOR_LAUNCH,) if held else ()),
                     *(('consumption-launch-unproved',) if expired_held else ())}
             found.queue_holds = _hold_lines((('task queue', sorted(also)),))
-    if found.grouped:  # independent of every check above: a grouped stop is proved again at each reading
-        causes = _grouped_causes(False, found.grouped, grouped_restarts_proved(record, found.grouped, binding))
+    if found.grouped or found.grouped_unsettled:  # independent of every check above: proved again at each reading
+        proved = grouped_restarts_proved(record, found.grouped, binding) if found.grouped else frozenset()
+        causes = _grouped_causes(found.grouped_unsettled, found.grouped, proved)
         if causes:
-            if not found.queue_holds:
+            if not found.skip_counts['queue-operation', 'task notification queue unresolved']:
                 found.skip(0, 'queue-operation', 'task notification queue unresolved')
             found.queue_holds = (*found.queue_holds, *_hold_lines((('grouped restart', causes),)))
     if found.restart:  # independent of the Monitor and expiry checks above: either holds, and both holds stand
@@ -3828,10 +3833,13 @@ class _Reader(JsonLinesReader):
         if line is not None and entry is not self.unterminated:
             self.opening.take(line, entry, at)
             opening_event = self.opening.pending and self.opening.event_line == line
-        private_relaunch = self.bash_relaunch.take(entry, at, queue_empty=not self.queued and self.open is None,
-                                                   line=line if entry is not self.unterminated else None)
-        if not private_relaunch and entry is not self.unterminated:
-            private_relaunch = self.grouped.take(entry, at, queue_empty=not self.queued and self.open is None)
+        grouped = (entry is not self.unterminated
+                   and self.grouped.take(entry, at, queue_empty=not self.queued and self.open is None))
+        private_relaunch = grouped or self.bash_relaunch.take(
+            entry, at, queue_empty=not self.queued and self.open is None,
+            line=line if entry is not self.unterminated else None)
+        if private_relaunch and not grouped:
+            self.grouped.interrupt(at)  # a row the grouped join did not read cannot lie inside it
         if self.remote_control_startup.take(entry):
             return  # bridge status already joins this metadata to the root before its first turn
         watch_disposition = self.watch_completion.take(entry, at, queue_empty=not self.queued,

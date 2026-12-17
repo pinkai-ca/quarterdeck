@@ -456,7 +456,8 @@ def grouped_restarts(record, facts, launch, history) -> frozenset:
     """The indexes of FACTS (GroupedRestart.completed: 2.1.351 grouped stops whose measured sequence the record
     completed) proved again at this reading: the joined launch resumes this record's session on the same literal
     release, is the newest of two or more, and is the launch just after the one whose turn the stop ended; that turn
-    ended after the previous launch began and before the current one; the stop's carrier is written at or after the
+    ended after the previous launch began and before the current one; each killed task was called, acknowledged and
+    last seen within the previous launch, before that turn's end; the stop's carrier is written at or after the
     current launch began; and qd's own teardown record names that previous launch in format 2 (launch_teardown
     .STRENGTHENED: every process it observed checked gone). A join with an api-request-route row in it is never proved
     (claude_background.ROUTE_UNMEASURED) until that row is measured.
@@ -484,10 +485,14 @@ def grouped_restarts(record, facts, launch, history) -> frozenset:
     proved = set()
     for index, fact in enumerate(facts):
         times = (fact.turn_end, *fact.killed, fact.stopped_at, fact.carrier_at)
-        if (fact.version != launch['version'] or fact.routes or not fact.calls
-                or len(fact.calls) != len(set(fact.calls)) or len(fact.killed) != len(fact.calls)
+        if (fact.version != launch['version'] or fact.routes or not fact.tasks
+                or len(fact.calls) != len(set(fact.calls)) or len(fact.killed) != len(fact.tasks)
                 or any(later < earlier for earlier, later in zip(times, times[1:]))
-                or not previous < fact.turn_end < boundary <= fact.carrier_at):
+                or not previous < fact.turn_end < boundary <= fact.carrier_at
+                # Each killed task was called and acknowledged in the previous launch itself, before its turn ended:
+                # never a task of two launches ago.
+                or not all(previous <= task.called_at <= task.acknowledged_at <= task.latest <= fact.turn_end
+                           for task in fact.tasks)):
             continue
         proved.add(index)
     return frozenset(proved)
