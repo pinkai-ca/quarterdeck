@@ -1372,8 +1372,25 @@ class Collector:
             self.restart_binding = (before, dict(self.launch), evidence.record_boundary(self.remote_prefix[3]))
         if self.wait(ticket, lambda: self.ready('candidate ready')) is None:
             raise Stop(CANDIDATE_COMPOSER_UNPROVED)
-        if proof := self.wait(ticket, lambda: self.record_capture('bash-restart', before=before)):
+        if proof := self.wait(ticket, lambda: self.record_capture('bash-restart', **self.restart_extra(before))):
             yield proof
+
+    def restart_extra(self, before):
+        """bash-restart's own evidence beyond the record: the launch before the restart, and, on a release that
+        restarts as a group (GROUPED_RESTART_VERSIONS), qd's teardown record of that launch as the seat holds it (its
+        bytes, bounded, or None where there is none): the grouped proof needs its format 2 against BEFORE's identity."""
+        from .claude_background import GROUPED_RESTART_VERSIONS
+        from .. import launch_teardown, trusted_files
+
+        extra = dict(before=before)
+        if self.launch is not None and self.launch.get('version') in GROUPED_RESTART_VERSIONS:
+            try:
+                with open(self.seat.trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
+                    raw = stream.read(launch_teardown.BOUND + 1)
+                extra['ended'] = raw.decode('utf-8') if len(raw) <= launch_teardown.BOUND else None
+            except (OSError, UnicodeDecodeError):
+                extra['ended'] = None
+        return extra
 
     def stage_wait(self, ticket, name, observe, *, deadline=None, kept=None):
         """One named wait of a stage, as wait() runs it, kept with its outcome, its polls, its time, the record rows

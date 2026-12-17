@@ -4900,3 +4900,28 @@ class GroupedRestart:
         return (text is not None and text == self.stopped[1] and row.get('parentUuid') == self.turn_end[1]
                 and row.get('version') == self.version and native_task_id(row.get('uuid'))
                 and row['uuid'] != self.turn_end[1] and dated_row(at, row) is not None and self._ordered(at))
+
+
+def grouped_sequence(rows, session, binding=UNBOUND) -> GroupedRestart:
+    """The record's half of a grouped stop over decoded ROWS of SESSION, for a caller holding the record's bytes alone
+    (the release check's capture): the reading's own background tasks (BackgroundBash, under BINDING) and its own
+    joiner (GroupedRestart), each row given to the joiner first and, where it is not the joiner's, to the tasks, as
+    the receipt walk gives them. The queue is empty where every enqueue read outside the join has its dequeue or
+    removal. Returns the joiner: its completed facts, failures and whether a join is still open."""
+    background = BackgroundBash(None, binding)
+    background.session = session
+    joiner = GroupedRestart(background)
+    waiting = 0
+    for row in rows:
+        if not isinstance(row, dict) or row.get('isSidechain'):
+            continue
+        at = when(row.get('timestamp'))
+        if joiner.take(row, at, queue_empty=waiting == 0):
+            continue
+        if row.get('type') == 'queue-operation':
+            operation = row.get('operation')
+            waiting = waiting + 1 if operation == 'enqueue' else max(waiting - 1, 0) if operation in (
+                'dequeue', 'remove') else waiting
+        background.observe(row, at)
+        background.observe_tools(row, at)
+    return joiner

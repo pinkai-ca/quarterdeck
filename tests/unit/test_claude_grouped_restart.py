@@ -30,9 +30,9 @@ from tests.contract import test_claude_own_watch as forms
 
 NEW = '2.1.351'
 BINDING = eligibility.Binding(NEW, '0' * 64, {'watch', 'background-stop'})
-# The binding an admitted 2.1.351 reading holds: every gate but the phone's (advisory), the one-exit relaunch's
-# (held) and the two the controls hold (eligibility.HELD_GATES).
-UNBOUND_GATES = {'remote-resume', 'remote-wake', 'bash-restart', *eligibility.HELD_GATES}
+# The binding an admitted 2.1.351 reading holds: every gate but the phone's (advisory) and the two the controls hold
+# (eligibility.HELD_GATES); bash-restart bound, its matcher keeping 2.1.351 its own (eligibility.PRESERVED).
+UNBOUND_GATES = {'remote-resume', 'remote-wake', *eligibility.HELD_GATES}
 PRODUCTION = eligibility.Binding(NEW, '0' * 64, set(eligibility.GATES) - UNBOUND_GATES)
 LAUNCH_AT = forms.AT + timedelta(seconds=3.5)  # after the old turn's end, before the kills
 PREVIOUS_AT = forms.AT - timedelta(seconds=30)

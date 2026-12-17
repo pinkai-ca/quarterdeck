@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 import re
 import shlex
 from types import SimpleNamespace
@@ -22,6 +22,7 @@ from .claude_background import (ABSORBED_LEAD, BRIDGE_EVENT_ID, LATE_ATTACHMENT_
 from .claude_record import file_history_checkpoint
 from .claude_children import blocks
 from .claude_eligibility import Binding
+from .claude_background import GROUPED_RESTART_VERSIONS
 
 BASELINE = 'Reply with QD-BASELINE. Use no tools.'
 WRAPPED = (f'First run {WATCH} with Bash in the background (run_in_background true) to arm your inbox watch. '
@@ -1633,6 +1634,8 @@ def _bash_restart(rows, data, launch, j=PLAIN):
     end = _restart_close(rows, acked, before, session)
     if not j.need('turn close', end is not None):
         return False
+    if launch.get('version') in GROUPED_RESTART_VERSIONS:
+        return _grouped_bash_restart(rows, data, launch, block, end, j)
     killed_text = shell_notice_text(SimpleNamespace(task=task, call=block.get('id')), 'killed', ack)
     kill = next((n for n in range(end + 1, len(rows)) if rows[n].get('type') == 'queue-operation'
                  and rows[n].get('operation') == 'enqueue' and rows[n].keys() == QUEUE_KEYS | {'content'}
@@ -1692,6 +1695,45 @@ def _bash_restart(rows, data, launch, j=PLAIN):
             at = stamp
         position += 1
     return True
+
+
+def _grouped_bash_restart(rows, data, launch, block, end, j=PLAIN):
+    """bash-restart on a release that restarts as a group: the reader's own proof, shared whole (no probe-only check).
+    The record's half is the reader's joiner over these rows (claude_background.grouped_sequence: every killed task,
+    each exactly acknowledged and accounted for, the plain dequeues, the grouped stop and its exact carrier); exactly
+    one join, none failed or open, that killed this probe's own job and ended at its turn's close, with no route row
+    in it while that row is unmeasured. The reading's half is the reader's own proof (claude_watch.grouped_proof)
+    against the launch before the restart and the current one, with qd's teardown record of that launch, captured
+    from the seat, naming it in format 2 by its own time, pid and process start."""
+    from .claude_background import ROUTE_KIND, grouped_sequence
+    from .claude_watch import grouped_proof
+    from .. import launch_teardown
+
+    session, before = data['session'], data['before']
+    binding = Binding(version=launch['version'], gates=frozenset({'watch', 'background-stop'}))
+    joiner = grouped_sequence(rows, session, binding)
+    j.saw(row for row in rows[end:] if row.get('type') in ('queue-operation', 'user', ROUTE_KIND))
+    if not j.need('grouped stop join', len(joiner.completed) == 1 and not joiner.failures and not joiner.pending):
+        return False
+    fact = joiner.completed[0]
+    if not j.need('grouped stop names the probe', block.get('id') in fact.calls):
+        return False
+    if not j.need('grouped stop at the probe close', fact.turn_end == when(rows[end].get('timestamp'))):
+        return False
+    if not j.need('grouped stop route rows measured', fact.routes == 0):
+        return False
+    try:
+        previous, boundary = (datetime.fromisoformat(before['at']), datetime.fromisoformat(launch['at']))
+        identity = (launch_teardown.ended_identity(data['ended'].encode('utf-8'), previous,
+                                                   launch_teardown.STRENGTHENED)
+                    if isinstance(data.get('ended'), str) else None)
+    except (KeyError, TypeError, ValueError):
+        return j.need('grouped stop launches', False)
+    ended = identity is not None and identity == (before.get('pid'), str(before.get('start')))
+    if not j.need('grouped stop teardown format 2', ended):
+        return False
+    return j.need('grouped stop proof', grouped_proof(joiner.completed, launch['version'], previous, boundary,
+                                                      ended) == {0})
 
 
 def watch_progress(raw, launch, session):
@@ -1756,6 +1798,8 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
         expected.add('submission')
     if name == 'bash-restart':
         expected.add('before')
+        if launch.get('version') in GROUPED_RESTART_VERSIONS:
+            expected.add('ended')  # qd's teardown record of the launch before, for the grouped proof
     if name in ('candidate-ready', 'working-queue'):
         expected.add('frame')
     elif name == 'mixed-resume':

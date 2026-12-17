@@ -480,12 +480,23 @@ def grouped_restarts(record, facts, launch, history) -> frozenset:
     except (ValueError, TypeError, KeyError):
         return frozenset()
     previous, boundary = history[-2][0], history[-1][0]
-    if launch_teardown.ended_pid(trusted, previous, launch_teardown.STRENGTHENED) is None:
+    ended = launch_teardown.ended_pid(trusted, previous, launch_teardown.STRENGTHENED) is not None
+    return grouped_proof(facts, launch['version'], previous, boundary, ended)
+
+
+def grouped_proof(facts, version, previous, boundary, ended) -> frozenset:
+    """The one proof of GroupedFacts, shared by the reader (grouped_restarts, from the seat's trusted files) and the
+    release check (its own capture of the restarted seat): the indexes of FACTS whose join lies between the previous
+    launch (started at PREVIOUS) and the current one (started at BOUNDARY, on VERSION), where ENDED says qd's teardown
+    record names that previous launch in format 2."""
+    from .claude_background import GROUPED_RESTART_VERSIONS
+
+    if not ended or version not in GROUPED_RESTART_VERSIONS or previous is None or boundary is None:
         return frozenset()
     proved = set()
     for index, fact in enumerate(facts):
         times = (fact.turn_end, *fact.killed, fact.stopped_at, fact.carrier_at)
-        if (fact.version != launch['version'] or fact.routes or not fact.tasks
+        if (fact.version != version or fact.routes or not fact.tasks
                 or len(fact.calls) != len(set(fact.calls)) or len(fact.killed) != len(fact.tasks)
                 or any(later < earlier for earlier, later in zip(times, times[1:]))
                 or not previous < fact.turn_end < boundary <= fact.carrier_at

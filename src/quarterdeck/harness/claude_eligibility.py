@@ -28,7 +28,13 @@ import threading
 from . import claude_admission as forms
 
 MEASURED = '2.1.331'  # claude_background.LINKED_VERSION: the forms the qualification's shapes were measured on
-POLICY = 1  # moves with any change to what a binding admits; part of the reader identity
+POLICY = 2  # moves with any change to what a binding admits; part of the reader identity
+# A gate bound on a release whose supported form differs from MEASURED's: its matcher keeps the release's own version,
+# never aliased to MEASURED nor added to a MEASURED-only set, so no MEASURED form is read on it. 2.1.351 restarts as a
+# group (claude_background.GROUPED_RESTART_VERSIONS, read on its literal release), and none of 2.1.331's one-exit,
+# remote or restart-run relaunch forms was measured on it: its bash-restart case proves the grouped form, binds the
+# gate, and admits nothing of the one-exit reader.
+PRESERVED = {'bash-restart': frozenset({'2.1.351'})}
 SOURCES = frozenset({forms.NATIVE, forms.WITNESS})
 
 # Each audited gate and the admission cases that prove it. A gate binds only when all its cases are native or
@@ -74,13 +80,18 @@ class Binding:
         return self.version is not None and version == self.version and gate in self.gates
 
     def measured(self, gate: str, version):
-        """The version a gate's matcher compares: MEASURED for an admitted row, the row's own otherwise."""
-        return MEASURED if self.admits(gate, version) else version
+        """The version a gate's matcher compares: MEASURED for an admitted row, the row's own otherwise, and the row's
+        own wherever the gate keeps that release's own form (PRESERVED)."""
+        return MEASURED if self.admits(gate, version) and not self.preserved(gate) else version
+
+    def preserved(self, gate: str) -> bool:
+        """Whether this binding's release keeps its own form at GATE (PRESERVED): bound, never read as MEASURED."""
+        return self.version in PRESERVED.get(gate, ())
 
     def versions(self, gate: str, base) -> frozenset:
         """A gate's measured set, with the admitted version only where the set holds MEASURED."""
         base = frozenset(base)
-        if self.version is None or gate not in self.gates or MEASURED not in base:
+        if self.version is None or gate not in self.gates or MEASURED not in base or self.preserved(gate):
             return base
         return base | {self.version}
 

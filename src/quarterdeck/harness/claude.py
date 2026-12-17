@@ -5422,7 +5422,8 @@ class ClaudeHarness(Harness):
             binding = self.binding(record if record is not None else seat.lookup_record())
         except (OSError, ValueError, AttributeError, ShipError):
             return launched  # unproved: the launch reads on its own version, and an unmeasured one holds
-        return replace(launched, version=CONTROL_VERSION) if binding.admits(gate, launched.version) else launched
+        return (replace(launched, version=CONTROL_VERSION)
+                if binding.admits(gate, launched.version) and not binding.preserved(gate) else launched)
 
     def model_control_origin(self, seat, record: Path | None, value: str) -> dict | None:
         if record is None:

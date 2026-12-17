@@ -62,6 +62,17 @@ def ended_pid(trusted: Path, launched_at: datetime, formats=FORMATS) -> int | No
     try:
         with open(trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
             raw = stream.read(BOUND + 1)
+    except OSError:
+        return None
+    found = ended_identity(raw, launched_at, formats)
+    return None if found is None else found[0]
+
+
+def ended_identity(raw: bytes, launched_at: datetime, formats=FORMATS) -> tuple[int, str] | None:
+    """The record's own check, on its bytes as read: (pid, process start) of the launch at LAUNCHED_AT, in one of
+    FORMATS; None for anything out of form or of another launch. ended_pid reads the file and the journal around it;
+    a caller holding the bytes alone (the release check's capture of its own seat) compares the launch it knows."""
+    try:
         if len(raw) > BOUND:
             return None
         data = json.loads(raw.decode('utf-8'))
@@ -70,9 +81,9 @@ def ended_pid(trusted: Path, launched_at: datetime, formats=FORMATS) -> int | No
                 and data['format'] in formats and type(data['pid']) is int and data['pid'] > 0
                 and isinstance(data['start'], str) and data['start'].isdigit()
                 and at.utcoffset() is not None and at == launched_at):
-            return data['pid']
+            return data['pid'], data['start']
         return None
-    except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, AttributeError):
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError, AttributeError):
         return None
 
 
