@@ -96,14 +96,19 @@ setup()
 plant(Path(__file__).resolve().parent)
 """
 
+# The framework conftest's plain layout under a CI-layout run, as the runner measures it (run.ci_plain_temp): the
+# drive fallback <TMPDIR>/<project name>/t (scratch.disk_root, scratch.project_name), outside the checkout, both
+# folders private. A layout this conftest got wrong would hold the run as incomplete before the plant is read.
 CI_CONFTEST = """
-import os, pathlib, tempfile
+import hashlib, os, pathlib, tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 def pytest_configure(config):
     if os.environ.get("TESTRUNS_RUN"):
         return
-    temp = ROOT / ".testruns" / "t"
-    temp.mkdir(parents=True, exist_ok=True)
+    name = "qd-%d-%s" % (os.getuid(), hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16])
+    temp = pathlib.Path(os.environ["TMPDIR"]) / name / "t"
+    for folder in (temp.parent, temp):
+        folder.mkdir(mode=0o700, exist_ok=True)
     os.environ["TMPDIR"] = str(temp)
     tempfile.tempdir = None
 """
