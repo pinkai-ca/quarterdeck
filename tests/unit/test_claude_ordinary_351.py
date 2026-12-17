@@ -447,3 +447,46 @@ def test_an_appended_owner_reads_again_and_agrees_with_a_cold_read(tmp_path):
     warm, cold = appended(tmp_path, turn(), [owner(extra='x')])
     assert summary(warm) == summary(cold)
     assert warm.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+
+
+# -- a malformed version never raises, and a cached read still agrees with a cold one ------------------------------
+
+MALFORMED = ([], [NEW], {'v': NEW}, 3, True)
+MALFORMED_IDS = ['list', 'list-of-the-release', 'mapping', 'number', 'boolean']
+
+
+def test_a_reader_keeps_a_version_only_as_its_own_literal_string():
+    assert background.row_version(dict(version=NEW)) == NEW
+    assert background.row_version({}) is None and background.row_version(dict(version=None)) is None  # as ever
+    for version in MALFORMED:
+        kept = background.row_version(dict(version=version))
+        assert kept == background.MALFORMED_VERSION and kept not in (NEW, '2.1.331', '2.1.348')
+        hash(kept)  # a later membership test never raises
+    for helper in (background.linked_notice_origin, background.linked_user_notice):
+        assert not helper(dict(type='user', version=[NEW]), versions=frozenset({NEW}))
+    assert not background.recorded_task_notice_text(dict(type='user', version={}), versions=frozenset({NEW}))
+    assert not background.bridge_status(dict(type='system', version=[]), None, frozenset({NEW}))
+
+
+@pytest.mark.parametrize('version', MALFORMED, ids=MALFORMED_IDS)
+def test_an_appended_request_of_a_malformed_version_holds_on_a_2_1_351_turn_warm_and_cold(tmp_path, version):
+    warm, cold = appended(tmp_path, turn(), [request(version=version)])
+    assert summary(warm) == summary(cold)
+    assert warm.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+
+
+@pytest.mark.parametrize('version', MALFORMED, ids=MALFORMED_IDS)
+def test_an_appended_request_of_a_malformed_version_reads_as_ever_on_an_older_turn_warm_and_cold(tmp_path, version):
+    warm, cold = appended(tmp_path, earlier_turn(), [request(version=version)])
+    assert summary(warm) == summary(cold)
+    assert not warm.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+
+
+@pytest.mark.parametrize('version', MALFORMED, ids=MALFORMED_IDS)
+def test_queue_rows_after_a_malformed_version_carry_no_release_warm_and_cold(tmp_path, version):
+    """Queue rows carry no version: the readers give them the last one they kept, never the malformed value."""
+    extra = [request(version=version), forms.queue('enqueue', 6, content='Synthetic queued input.'),
+             forms.queue('dequeue', 6.01)]
+    warm, cold = appended(tmp_path, turn(), extra)
+    assert summary(warm) == summary(cold)
+    assert warm.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]

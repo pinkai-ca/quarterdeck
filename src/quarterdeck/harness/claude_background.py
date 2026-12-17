@@ -286,6 +286,17 @@ def literal(version, versions) -> bool:
     return isinstance(version, str) and version in versions
 
 
+MALFORMED_VERSION = '<malformed version>'  # no release: equal to no measured version, hashable, in no set
+
+
+def row_version(row):
+    """The version a reader keeps from ROW: its own literal string, None where it has none (absent or null, as ever),
+    and MALFORMED_VERSION for any other value (a list, a mapping, a number), so a later membership test or a version
+    carried to a versionless queue row never raises and never matches a measured release."""
+    version = row.get('version')
+    return version if version is None or isinstance(version, str) else MALFORMED_VERSION
+
+
 ROUTE_KEYS = frozenset({'type', 'sessionId', 'credential', 'provider'})
 OWNER_KEYS_351 = frozenset({'type', 'sessionId', 'accountUuid', 'organizationUuid', 'via'})
 
@@ -434,7 +445,7 @@ def main_thread_request(row, session, versions=(LINKED_VERSION,)):
 
 
 def linked_notice_origin(entry, versions=(LINKED_VERSION,)):
-    return entry.get('version') in versions and _linked_notice_origin_shape(entry)
+    return literal(entry.get('version'), versions) and _linked_notice_origin_shape(entry)
 
 
 def _linked_notice_origin_shape(entry):
@@ -444,7 +455,7 @@ def _linked_notice_origin_shape(entry):
 
 
 def recorded_task_notice_text(entry, *, task_only=False, versions=(LINKED_VERSION,)):
-    if entry.get('version') not in versions:
+    if not literal(entry.get('version'), versions):
         return None
     return _recorded_task_notice_text_shape(entry, task_only=task_only)
 
@@ -468,7 +479,7 @@ def _recorded_task_notice_text_shape(entry, *, task_only=False):
 def linked_user_notice(entry, *, own_shell=False, versions=(LINKED_VERSION,)):
     """A notice row of an admitted version (VERSIONS), read in its own version's measured form. A row of a release in
     FINISHED_CALL_VERSIONS reaches here only where a binding admits that release; until one does, it never does."""
-    if entry.get('version') not in versions:
+    if not literal(entry.get('version'), versions):
         return None
     return linked_user_notice_shape(entry, own_shell=own_shell, version=entry.get('version'))
 
@@ -1727,7 +1738,7 @@ class TaskNoticeQueue:
         if entry.get('isSidechain'):
             return False, None
         if 'version' in entry:
-            self.version = entry['version']
+            self.version = row_version(entry)
         if complete:
             self.track_turn(entry, at)
             self._note_calls(entry)
@@ -1989,7 +2000,7 @@ class TaskNoticeQueue:
         if entry.get('isSidechain'):
             return
         if 'version' in entry:
-            self.version = entry['version']
+            self.version = row_version(entry)
         if complete:
             self.track_turn(entry, at)
             self._note_calls(entry)
@@ -2316,7 +2327,7 @@ class BackgroundBash:
             if not isinstance(block, dict):
                 continue
             if message.get('role') == 'assistant' and block.get('type') == 'tool_use':
-                self.call(block.get('id'), block.get('name'), block.get('input'), at, row.get('version'),
+                self.call(block.get('id'), block.get('name'), block.get('input'), at, row_version(row),
                           linked=linked, row_uuid=row.get('uuid'), dated=dated_row(at, row) is not None)
             if message.get('role') == 'user' and block.get('type') == 'tool_result':
                 call = block.get('tool_use_id')
@@ -2386,7 +2397,7 @@ class BackgroundBash:
             result = entry.get('toolUseResult')
             task = result.get('taskId') if isinstance(result, dict) else None
             if (isinstance(task, str) and task and not block.get('is_error', False)
-                    and entry.get('version') in MONITOR_VERSIONS):
+                    and literal(entry.get('version'), MONITOR_VERSIONS)):
                 self.monitor_tasks.setdefault(task, call)
             return
         info = self.calls.pop(call, None)
@@ -2642,8 +2653,8 @@ class BackgroundBash:
             return
         kind = entry.get('type')
         if 'version' in entry:
-            self.version = entry['version']
-        version = self.version if kind == 'queue-operation' else entry.get('version')
+            self.version = row_version(entry)
+        version = self.version if kind == 'queue-operation' else row_version(entry)
         if kind == 'system' and entry.get('subtype') == 'compact_boundary':
             metadata = entry.get('compactMetadata')
             # Measured on 2.1.331: the same running attachment follows a manual and an automatic boundary alike.
@@ -3026,7 +3037,7 @@ def run_bridge(row, previous, session):
 
 
 def bridge_status(row, parent, versions=(LINKED_VERSION,)):
-    return row.get('version') in versions and bridge_status_shape(row, parent)
+    return literal(row.get('version'), versions) and bridge_status_shape(row, parent)
 
 
 def bridge_status_shape(row, parent):
@@ -3377,7 +3388,7 @@ class BashRelaunchQueue:
     def _take(self, row, at, *, queue_empty):
         kind, old_version = row.get('type'), self.version
         if not row.get('isSidechain') and 'version' in row:
-            self.version = row['version']
+            self.version = row_version(row)
         exit = self.exit
         if exit is not None:
             if (private := self.advance(exit, row, at, queue_empty=queue_empty, old_version=old_version)) is not None:
@@ -4516,9 +4527,10 @@ class WatchCompletionQueue:
             self.absorbing, self.unknown = [], True
         self.track_turn(row, at)
         if not row.get('isSidechain') and 'version' in row:
-            self.version = row['version']
+            self.version = row_version(row)
         binding = self.background.binding
-        if (self.version not in binding.versions('watch', DEQUEUE_VERSIONS) or self.turn is None or not queue_empty
+        if (not literal(self.version, binding.versions('watch', DEQUEUE_VERSIONS)) or self.turn is None
+                or not queue_empty
                 or not task_queue_empty
                 or row.get('type') != 'queue-operation' or row.get('operation') != 'enqueue'
                 or row.keys() != QUEUE_KEYS | {'content'} or row['sessionId'] != self.session or at is None):
@@ -4556,7 +4568,7 @@ class WatchCompletionQueue:
 
     def root(self, row):
         versions = self.background.binding.versions('root-turn', TYPED_PROMPT_VERSIONS)
-        return (row.get('version') in versions and linked_root(row, self.session)
+        return (literal(row.get('version'), versions) and linked_root(row, self.session)
                 and row.get('session_id', self.session) == self.session)
 
     def absorb(self, row, at):

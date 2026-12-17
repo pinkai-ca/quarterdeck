@@ -44,7 +44,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
                                 ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue,
                                 GROUPED_UNPROVED, GroupedRestart, OrdinaryBookkeeping,
-                                WatchCompletionQueue, bridge_link_event, bridge_pointer, bridge_status,
+                                WatchCompletionQueue, bridge_link_event, bridge_pointer, bridge_status, row_version,
                                 cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
                                 shell_notice_text, valid_request_hash)
@@ -1529,7 +1529,7 @@ class _TextlessDequeue:
 
     def take(self, entry):
         if 'version' in entry:
-            self.version = entry['version']
+            self.version = row_version(entry)
         if entry.get('type') != 'queue-operation':
             return entry
         previous = self.previous
@@ -1694,7 +1694,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         queue_empty = not any(phase in ('queued', 'pending') for _, phase in queued)
         if complete and grouped.take(row, at, queue_empty=queue_empty):
             if 'version' in row:
-                task_queue.version = row['version']
+                task_queue.version = row_version(row)
             continue  # the grouped stop's own rows: no input, no ordinary queue operation, no other reader
         private_relaunch = bash_relaunch.take(row, at, queue_empty=queue_empty, line=line if complete else None)
         if private_relaunch:
@@ -1710,7 +1710,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
             if private_relaunch and kind == 'data-flow-records':
                 found.remote_events[line] = bash_relaunch.undated_remote_input
             if 'version' in row:
-                task_queue.version = row['version']
+                task_queue.version = row_version(row)
             continue
         if kind in DATA_FLOW_ROWS:
             if remote_disposition != 'event' and not data_flow_metadata(row):
@@ -3893,7 +3893,7 @@ class _Reader(JsonLinesReader):
         entry = self.textless_dequeue.take(entry)
         self.children.observe(entry)
         if not entry.get('isSidechain') and 'version' in entry:
-            self.queue_version = entry['version']
+            self.queue_version = row_version(entry)
         if self.after_dequeue is not row:
             self.after_dequeue = None  # cleared here, as before: a data-flow row above does not break the adjacency
         if self.hold is not None and not entry.get('isSidechain'):
@@ -3905,7 +3905,7 @@ class _Reader(JsonLinesReader):
                     self.notice_left()
         if private_relaunch or watch_disposition != 'ordinary':
             if 'version' in entry:
-                self.background.version = self.task_queue.version = entry['version']
+                self.background.version = self.task_queue.version = row_version(entry)
             if watch_disposition == 'turn':
                 self.refresh_watch_receipt = self.watch_completion.received
                 self.start_notice_turn(at, refresh_input=entry)
