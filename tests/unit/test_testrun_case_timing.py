@@ -50,9 +50,10 @@ def main_events():
 
 
 def test_only_complete_cases_are_ranked_and_every_other_state_is_kept_and_counted():
-    found = evidence.cases(main_events(), ORDER)
-    assert found['counts'] == dict(collected=8, reported=8, complete=3, incomplete=6, skipped=1, invalid=1,
-                                   duplicate=1, missing_phase=1, unreported=1, uncollected=1)
+    found = evidence.cases(main_events(), [ORDER])
+    assert found['counts'] == dict(collections=1, collection_agreed=True, collected=8, reported=8, complete=3,
+                                   incomplete=6, skipped=1, invalid=1, duplicate=1, missing_phase=1, unreported=1,
+                                   collection_disagrees=0, repeated_in_collection=0, uncollected=1)
     longest = found['longest']
     assert [(entry['case'], entry['ordinal'], entry['total']) for entry in longest] == [
         (digest(ORDER[1]), 1, 32.0), (digest(ORDER[2]), 2, 4.5), (digest(ORDER[0]), 0, 0.4)]
@@ -70,7 +71,7 @@ def test_only_complete_cases_are_ranked_and_every_other_state_is_kept_and_counte
 
 
 def test_no_node_id_or_parameter_is_kept():
-    text = json.dumps(evidence.cases(main_events(), ORDER))
+    text = json.dumps(evidence.cases(main_events(), [ORDER]))
     assert 'secret-word' not in text and '::' not in text and 'test_slow' not in text
 
 
@@ -78,7 +79,7 @@ def test_the_lists_are_bounded_and_the_counts_are_whole():
     order = [f'tests/unit/test_{n % 7}.py::test_{n}' for n in range(400)]
     main = [event for n, nodeid in enumerate(order) for event in case(nodeid, 0.0, float(n), 0.0)]
     main += [event for nodeid in order[:120] for event in case(nodeid, 0.0, 1.0, 0.0)[1:2]]  # 120 duplicates
-    found = evidence.cases(main, order)
+    found = evidence.cases(main, [order])
     assert found['counts']['complete'] == 280 and found['counts']['incomplete'] == 120
     assert len(found['longest']) == evidence.CASE_LONGEST and found['longest'][0]['total'] == 399.0
     assert len(found['incomplete']) == evidence.CASE_INCOMPLETE
@@ -91,7 +92,7 @@ def test_a_whole_run_shape_stays_within_its_bound():
     main = []
     for n, nodeid in enumerate(order):
         main += case(nodeid, 0.01, (n % 97) / 10, 0.01, skipped=n % 10 == 0)
-    size = len(json.dumps(evidence.cases(main, order)))
+    size = len(json.dumps(evidence.cases(main, [order] * 8)))  # eight workers
     assert size < 320 * 1024, f'{size} bytes of case timing in a whole-run receipt'
 
 
@@ -102,8 +103,9 @@ def test_analyse_adds_case_timing_only_when_opted_in(tmp_path):
     plain = evidence.analyse(tmp_path / 'e', 0)
     opted = evidence.analyse(tmp_path / 'e', 0, case_timing=True)
     assert 'cases' not in plain['timing'], 'the default receipt is unchanged'
-    cases = opted.pop('timing').pop('cases')
-    assert {**opted, 'timing': None} == {**plain, 'timing': None} and cases['counts']['complete'] == 3
+    cases = opted['timing'].pop('cases')
+    assert opted == plain, 'only timing.cases is added: everything else is exactly the default receipt'
+    assert cases['counts']['complete'] == 3
     assert [entry['ordinal'] for entry in cases['longest']] == [1, 2, 0], 'ordinals in collection order'
 
 
@@ -119,9 +121,10 @@ def test_with_workers_the_ordinal_is_each_workers_collection_order(tmp_path):
 
 def test_the_report_says_case_timing_was_kept_without_any_node_id(tmp_path):
     found = dict(counts={}, observed_at_least={},
-                 timing={'cases': evidence.cases(main_events(), ORDER)})
+                 timing={'cases': evidence.cases(main_events(), [ORDER])})
     text = report.render(dict(BASE, evidence=found), '', [])
-    assert '- case timing: 8 collected, 3 complete, 6 incomplete; kept by hash and ordinal' in text
+    assert ('- case timing: 8 collected, 3 complete, 6 incomplete; bounded, by hash and ordinal, '
+            'in result.json evidence.timing.cases') in text
     assert 'secret-word' not in text and 'test_slow' not in text
     assert '- case timing' not in report.render(dict(BASE, evidence=dict(counts={}, observed_at_least={})), '', [])
 
@@ -130,3 +133,45 @@ def test_the_flag_is_off_by_default_and_on_by_name():
     parser = cli.parser()
     assert parser.parse_args(['run']).case_timing is False
     assert parser.parse_args(['run', '--case-timing']).case_timing is True
+
+
+def test_a_case_another_workers_collection_alone_lists_is_kept_and_flagged_never_lost():
+    first, second = ORDER[:3], [*ORDER[:3], 'tests/unit/test_e.py::test_only_on_gw1']
+    found = evidence.cases([event for event in main_events() if event.get('nodeid') in ORDER[:3]], [first, second])
+    assert found['counts']['collection_agreed'] is False and found['counts']['collected'] == 4
+    assert found['counts']['collection_disagrees'] == 1 and found['counts']['unreported'] == 1
+    [flagged] = found['incomplete']
+    assert flagged == dict(path='tests/unit/test_e.py', case=digest('tests/unit/test_e.py::test_only_on_gw1'),
+                           ordinal=None, flags=['collection disagrees', 'unreported'])
+    assert [entry['ordinal'] for entry in found['longest']] == [1, 2, 0], 'cases every worker agrees on keep theirs'
+
+
+def test_a_case_at_different_places_or_listed_twice_has_no_ordinal_and_no_rank():
+    events = [event for event in main_events() if event.get('nodeid') in ORDER[:3]]
+    swapped = evidence.cases(events, [ORDER[:3], [ORDER[1], ORDER[0], ORDER[2]]])
+    assert swapped['counts']['collection_disagrees'] == 2 and swapped['counts']['complete'] == 1
+    assert [entry['ordinal'] for entry in swapped['longest']] == [2], 'only the case at the same place everywhere'
+    assert {entry['case']: entry['ordinal'] for entry in swapped['incomplete']} == {digest(ORDER[0]): None,
+                                                                                  digest(ORDER[1]): None}
+    twice = evidence.cases(events, [[*ORDER[:3], ORDER[1]]])
+    assert twice['counts']['repeated_in_collection'] == 1 and twice['counts']['complete'] == 2
+    assert [entry['flags'] for entry in twice['incomplete']] == [['repeated in collection']]
+
+
+@pytest.mark.parametrize('when', [['setup'], {'phase': 'call'}, '???', 'crash', None, 3])
+def test_a_phase_of_no_known_kind_is_invalid_and_never_breaks_the_analysis(when):
+    odd = {'kind': 'report', 'nodeid': ORDER[0], 'when': when, 'outcome': 'failed', 'wasxfail': False,
+           'longrepr': '', 'sections': [], 'duration': 0.5, 'node': 'gw0'}
+    found = evidence.cases([*case(ORDER[0]), odd, *case(ORDER[2])], [[ORDER[0], ORDER[2]]])
+    assert found['counts']['invalid'] == 1 and found['counts']['complete'] == 1
+    assert [entry['flags'] for entry in found['incomplete']] == [['invalid']]
+    assert [entry['case'] for entry in found['longest']] == [digest(ORDER[2])]
+
+
+def test_an_odd_phase_reaches_the_opted_in_receipt_without_breaking_it(tmp_path):
+    write(tmp_path / 'e', 'main', {**START, 'at': 1.0}, {'kind': 'collected', 'nodeids': ORDER[:1], 'complete': True},
+          *case(ORDER[0]), {'kind': 'report', 'nodeid': ORDER[0], 'when': ['call'], 'outcome': 'failed',
+                            'wasxfail': False, 'longrepr': '', 'sections': [], 'duration': 0.1, 'node': None},
+          {'kind': 'finish', 'exitstatus': 1})
+    cases = evidence.analyse(tmp_path / 'e', 1, case_timing=True)['timing']['cases']
+    assert cases['counts']['invalid'] == 1 and cases['longest'] == []

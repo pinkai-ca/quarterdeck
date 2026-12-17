@@ -250,49 +250,74 @@ def case_identity(nodeid: str, ordinal: int | None) -> dict:
             'ordinal': ordinal}
 
 
-def cases(main: list[dict], order: list[str]) -> dict:
+def cases(main: list[dict], collections: list[list[str]]) -> dict:
     """Per-case setup, call and teardown seconds from the controller's own reports, the same ones timing() sums; opt
-    in only (run --case-timing). ``order`` is the collection in its order, the case's ordinal its place there.
+    in only (run --case-timing). ``collections`` is each recorded collection in its order: every worker's, or the one
+    of a serial run.
 
-    Nothing is inferred. A case is complete only with exactly one report of each phase, each with a valid duration,
-    none skipped; only complete cases are ranked, by their total. Every other case keeps its flags: 'unreported'
-    (collected, never reported), 'missing phase', 'duplicate' (a phase reported more than once), 'invalid' (a
-    duration missing, negative or not finite) and 'skipped'. A report for a case outside the collection is counted
-    as uncollected. The lists are bounded (CASE_LONGEST, CASE_PER_FILE, CASE_INCOMPLETE); the counts are whole."""
+    Nothing is inferred. A case has an ordinal only where every collection lists it once, at the same place; one that
+    some collection lacks, lists elsewhere or lists twice is 'collection disagrees' or 'repeated in collection', with
+    no ordinal and no rank. A case is complete only with exactly one report of each phase, each phase a known string
+    and each duration valid, none skipped; only complete, unambiguous cases are ranked, by their total. Every other
+    case keeps its flags: 'unreported' (collected, never reported), 'missing phase', 'duplicate' (a phase reported
+    more than once), 'invalid' (a duration missing, negative or not finite, or a phase that is not setup, call or
+    teardown, such as a crash's) and 'skipped'. A report for a case no collection lists is 'uncollected'. The lists
+    are bounded (CASE_LONGEST, CASE_PER_FILE, CASE_INCOMPLETE); the counts are whole."""
     def valid(value):
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
-    ordinals = {}
-    for index, nodeid in enumerate(order):
-        ordinals.setdefault(nodeid, index)
+    lists = [list(ids) for ids in collections if isinstance(ids, (list, tuple))]
+    universe, ordinals, ambiguous = {}, {}, {}
+    where = []  # per collection, each case's places in it
+    for ids in lists:
+        places = {}
+        for index, nodeid in enumerate(ids):
+            if isinstance(nodeid, str):
+                universe.setdefault(nodeid, None)
+                places.setdefault(nodeid, []).append(index)
+        where.append(places)
+    for nodeid in universe:
+        places = [found.get(nodeid, []) for found in where]
+        if any(len(found) > 1 for found in places):
+            ambiguous[nodeid] = 'repeated in collection'
+        elif any(not found for found in places) or len({found[0] for found in places}) != 1:
+            ambiguous[nodeid] = 'collection disagrees'
+        else:
+            ordinals[nodeid] = places[0][0]
     reported: dict[str, dict[str, list]] = {}
     for event in main:
         if event.get('kind') != 'report' or not isinstance(event.get('nodeid'), str):
             continue
-        reported.setdefault(event['nodeid'], {}).setdefault(event.get('when'), []).append(event)
-    counts = dict(collected=len(ordinals), reported=len(reported), complete=0, incomplete=0, skipped=0, invalid=0,
-                  duplicate=0, missing_phase=0, unreported=0,
-                  uncollected=len([nodeid for nodeid in reported if nodeid not in ordinals]))
+        when = event.get('when')
+        phase = when if isinstance(when, str) and when in CASE_PHASES else None  # None: a phase of no known kind
+        reported.setdefault(event['nodeid'], {}).setdefault(phase, []).append(event)
+    counts = dict(collections=len(lists), collection_agreed=all(ids == lists[0] for ids in lists),
+                  collected=len(universe), reported=len(reported), complete=0, incomplete=0, skipped=0, invalid=0,
+                  duplicate=0, missing_phase=0, unreported=0, collection_disagrees=0, repeated_in_collection=0,
+                  uncollected=len([nodeid for nodeid in reported if nodeid not in universe]))
     complete, incomplete, files = [], [], {}
-    for nodeid in [*ordinals, *sorted(n for n in reported if n not in ordinals)]:
+    for nodeid in [*universe, *sorted(n for n in reported if n not in universe)]:
         identity = case_identity(nodeid, ordinals.get(nodeid))
         row = files.setdefault(identity['path'], {'cases': 0, 'complete': 0, 'incomplete': 0, 'longest': []})
         row['cases'] += 1
         phases = reported.get(nodeid, {})
         flags = []
+        if nodeid in ambiguous:
+            flags.append(ambiguous[nodeid])
         if not phases:
             flags.append('unreported')
         else:
+            known = {name: phases.get(name, []) for name in CASE_PHASES}
             skipped = any(event.get('outcome') == 'skipped' for events in phases.values() for event in events)
-            if any(len(phases.get(name, [])) > 1 for name in CASE_PHASES):
+            if any(len(events) > 1 for events in known.values()):
                 flags.append('duplicate')
-            if not skipped and any(name not in phases for name in CASE_PHASES):
+            if not skipped and any(not events for events in known.values()):
                 flags.append('missing phase')  # a skip has no call by its nature: it is 'skipped', not missing
-            if any(not valid(event.get('duration')) for name in CASE_PHASES for event in phases.get(name, [])):
+            if None in phases or any(not valid(event.get('duration')) for events in known.values() for event in events):
                 flags.append('invalid')
             if skipped:
                 flags.append('skipped')
-        if nodeid not in ordinals:
+        if nodeid not in universe:
             flags.append('uncollected')
         for flag in flags:
             key = flag.replace(' ', '_')
@@ -432,9 +457,8 @@ def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None, case_timin
     complete = not causes
     found_timing = timing(main, events)
     if case_timing:  # opt in only: the default receipt is unchanged
-        order = (next(iter(node_sets.values())) if node_sets
-                 else collected[-1]['nodeids'] if collected else [])
-        found_timing['cases'] = cases(main, list(order))
+        recorded = list(node_sets.values()) if node_sets else [collected[-1]['nodeids']] if collected else []
+        found_timing['cases'] = cases(main, recorded)  # every worker's collection, compared, never one alone
     return {
         'timing': found_timing,
         'complete': complete,

@@ -183,7 +183,7 @@ def render(result: dict, console: str, failures: list[dict]) -> str:
     if isinstance(kept, dict):  # run --case-timing only; no node id is written here
         tally = kept.get('counts') or {}
         out.append(f"- case timing: {tally.get('collected')} collected, {tally.get('complete')} complete, "
-                   f"{tally.get('incomplete')} incomplete; kept by hash and ordinal in result.json timing.cases")
+                   f"{tally.get('incomplete')} incomplete; bounded, by hash and ordinal, in result.json evidence.timing.cases")
     guard = git_guard_line(result.get('git_guard'))
     if guard:
         out.insert(out.index(jail_line(result.get('jail'))) + 1, guard)
