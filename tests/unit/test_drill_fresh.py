@@ -114,6 +114,7 @@ def test_a_truncated_drill_report_names_failed_checks_first(tmp_path, monkeypatc
     server = SimpleNamespace(socket='synthetic binding', close=lambda: True)
     monkeypatch.setattr(drill, 'temporary_drydock', lambda: (ship, server, folder))
     monkeypatch.setattr(drill.seatmod, 'bring_down', lambda *args: None)
+    monkeypatch.setattr(drill.scratch_teardown, 'remove', lambda folder, **kwargs: ([], None))  # its report alone
     monkeypatch.setattr(drill.Drill, 'run', lambda _: [drill.Check('first pass', True),
                         drill.Check('fresh failed', False), drill.Check('carriage failed', False)])
     passed, lines = drill.run(None)

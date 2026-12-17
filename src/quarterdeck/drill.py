@@ -762,6 +762,8 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
         made = scratch_teardown.made_binding(folder)
     except ShipError:
         made = None
+    if made is None:
+        made = {}  # both factories mark their root: one that does not prove it is kept, never removed unbound
     retained, failure = None, None
     try:
         if life is not None:

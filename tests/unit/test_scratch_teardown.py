@@ -58,6 +58,16 @@ def seated(monkeypatch, world, *seats):
     monkeypatch.setattr(scratch_teardown, "teardown_seats", lambda ship: (ship, list(seats), []))
 
 
+def framework_made(world) -> None:
+    """The shared scratch as a framework factory leaves it: its record carries the creation evidence."""
+    with pool_fence._locked(world.root):
+        scratch = pool_fence._read(world.root)
+        root = scratch.data["root"]
+        scratch.data["created"] = dict(pool_fence.creation("drill-drydock", None), identity=root["identity"],
+                                       uid=root["uid"], at=0)
+        pool_fence._write(scratch)
+
+
 def carried(world) -> bool:
     return (world.live / LEAF).read_bytes() == RENEWAL
 
@@ -215,6 +225,7 @@ def drilled(monkeypatch, steps, checks=(Check("synthetic", True),)):
 
 @pytest.mark.parametrize("layout", ["private drydock", "live copy"])
 def test_the_drill_carries_after_its_programs_end_and_before_its_scratch_goes(shared, monkeypatch, order, layout):
+    framework_made(shared)
     seat = chair(shared)
     renew(seat, RENEWAL, T0 + 10**9)
     seated(monkeypatch, shared, seat)
@@ -234,6 +245,7 @@ def test_the_drill_carries_after_its_programs_end_and_before_its_scratch_goes(sh
 
 
 def test_a_drill_whose_carry_does_not_settle_fails_and_names_its_scratch(shared, monkeypatch, order):
+    framework_made(shared)
     seat = chair(shared)
     renew(seat, RENEWAL, T0 + 10**9)
     seated(monkeypatch, shared, seat)
@@ -250,6 +262,7 @@ def test_a_drill_whose_carry_does_not_settle_fails_and_names_its_scratch(shared,
 
 
 def test_a_drill_that_raises_carries_and_names_a_kept_scratch_on_its_error(shared, monkeypatch, order):
+    framework_made(shared)
     seat = chair(shared)
     renew(seat, RENEWAL, T0 + 10**9)
     UNPROVED.add(os.path.realpath(seat.home / LEAF))
@@ -584,3 +597,12 @@ def test_the_foreground_teardown_never_removes_a_folder_put_in_the_roots_place(s
     shutil.copytree(standing, shared.root, symlinks=True)  # same contents, another folder
     lines, retained = scratch_teardown.remove(shared.root)
     assert retained and shared.root.exists() and standing.exists() and order == []
+
+
+def test_a_drill_whose_root_does_not_prove_it_made_it_keeps_the_root(shared, monkeypatch, order):
+    seated(monkeypatch, shared)
+    drilled(monkeypatch, order)
+    monkeypatch.setattr(drill, "temporary_drydock", lambda: (shared.copy, Server(order), shared.root))
+    passed, lines = drill.run(None)
+    assert not passed and lines[0].startswith(f"FAIL  cleanup: throwaway retained at {shared.root}")
+    assert shared.root.exists() and "remove scratch" not in order
