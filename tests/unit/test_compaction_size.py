@@ -122,7 +122,7 @@ def measured(monkeypatch):
     # Stand in only for the callback in lifecycle fixtures with an unversioned synthetic launch.
     def prior_window(seat, data, record, reading, launched, saved):
         if reading.context:
-            return dict(context=list(reading.context), window=201, key='a' * 64)
+            return dict(context=list(reading.context), window=201, key='a' * 64, raw_count=len(saved))
 
     monkeypatch.setattr(compaction, '_windows', prior_window)
 
@@ -261,6 +261,54 @@ def test_new_measurement_does_not_reinterpret_an_earlier_journal(callback):
     observe()
     assert journal['count'] == 1 and journal['protocol_requests'] == ['synthetic-prior-request']
     assert [entry['verdict'] for entry in journal['sizes']] == ['unknown window', 'small']
+
+
+@pytest.mark.parametrize('missing', [True, False], ids=['missing', 'short'])
+@pytest.mark.parametrize('append_first', [False, True], ids=['same-snapshot', 'appended'])
+def test_armed_window_cannot_discount_lost_receipts(callback, tmp_path, missing, append_first):
+    native, sample, observe, journal = callback
+    boundary(native, 10)
+    boundary(native, 20)
+    observe()
+    sample(200)
+    observe()
+    assert journal['count'] == 2
+    if missing:
+        del journal['sizes']
+    else:
+        journal['sizes'].pop()
+    runtime = tmp_path / 'runtime'
+    compaction.save(runtime, 'demo', journal)
+    journal.clear()
+    journal.update(compaction.load(runtime, 'demo'))
+    if not append_first:
+        observe()
+        assert journal['count'] == 2
+    boundary(native, 30)
+    observe()
+    assert [entry['verdict'] for entry in journal['sizes']] == ['unknown window', 'unknown window', 'small']
+    assert journal['count'] == 2 and journal['context_window']['raw_count'] == 3
+    # The last discounted event is now inside the prefix too, even though the threshold count is two.
+    journal['sizes'].pop()
+    observe()
+    assert journal['count'] == 3 and journal['sizes'][-1]['verdict'] == 'unknown window'
+
+
+def test_legacy_window_needs_a_new_proved_prefix(callback):
+    native, sample, observe, journal = callback
+    boundary(native, 10)
+    sample(200)
+    observe()
+    del journal['context_window']['raw_count']
+    del journal['sizes']
+    boundary(native, 20)
+    observe()
+    assert journal['count'] == 2 and 'context_window' not in journal
+    sample(200)
+    observe()
+    boundary(native, 30)
+    observe()
+    assert [entry['verdict'] for entry in journal['sizes']] == ['unknown window', 'unknown window', 'small']
 
 
 @pytest.mark.parametrize('fault', ['pool', 'pid', 'version', 'session', 'path', 'boolean', 'zero', 'model', 'stale'])

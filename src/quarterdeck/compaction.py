@@ -427,7 +427,8 @@ def _measured(reading, saved, armed=None):
                     candidate = replace(size, window=window, window_key=key)
                     if candidate.receipt() == prior:
                         size = candidate
-            elif armed and armed['context'] == [size.version, size.model, size.epoch]:
+            elif (armed and index >= armed['raw_count']
+                  and armed['context'] == [size.version, size.model, size.epoch]):
                 size = replace(size, window=armed['window'], window_key=armed['key'])
         yield size
 
@@ -462,11 +463,13 @@ def _windows(seat, data, record, reading, launched, saved):
         current = dict(key=key, window=window, context=[version, model, epoch])
         # A changed launch, changed model (even away and back), changed capacity or missing observation
         # cannot supply the old interval. Only the exact file stamp can start a new interval.
-        same = (previous == current and data.get('source_launch') == key_for(launched)
-                and len(saved) <= reading.count)
+        # Missing receipts never move the start of the interval into the proved prefix.
+        bound = previous.get('raw_count') if isinstance(previous, dict) else None
+        same = (type(bound) is int and len(saved) <= bound <= reading.count
+                and previous == dict(current, raw_count=bound) and data.get('source_launch') == key_for(launched))
         if same or sample.get('stamp') == list(reading.prefix.stamp):
-            data['context_window'] = current
-        return current if same else None
+            data['context_window'] = dict(current, raw_count=reading.count)
+        return previous if same else None
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         return None
 
