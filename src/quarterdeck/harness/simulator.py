@@ -393,6 +393,9 @@ def main(argv: list[str] | None = None) -> int:
     conversation.add_argument("--resume")
     conversation.add_argument("--session-id", type=uuid.UUID)
     parser.add_argument("--first")
+    # Taken and ignored: a test that gives the synthetic adapter Remote Control proves where the link reaches the
+    # command line; the simulator opens nothing to any phone.
+    parser.add_argument("--remote-control")
     args = parser.parse_args(argv)
     if "QD_FAKE_HOME" not in os.environ:
         print("qd-fakeharness: QD_FAKE_HOME is not set; it never runs in a real home", file=sys.stderr)

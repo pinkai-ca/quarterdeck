@@ -1835,6 +1835,10 @@ class Seat:
         if self.spec.remote_control and not self.harness.remote_control:
             raise ShipError(f"{self.name}: remote_control = true, and {self.harness.name} has no Remote Control; "
                             "select a harness that offers it or drop the key")
+        from . import remote_test
+        # A test seat (temporary, disposable or held in another ship's runtime) launches with its remote control
+        # withheld, at every start and restart, unless an agreed test's claimed grant names it in this throwaway.
+        remote_spec, remote_withheld, remote_grant, remote_permitted = remote_test.decide(self.ship, self.spec)
         if self.ship.jailed(self.spec, self.pool):
             from . import sandbox  # the sandbox reads the ship and the standing orders, so it is imported here, not above
 
@@ -1867,7 +1871,7 @@ class Seat:
             brief = self.folder / 'check-opening-brief.txt'
             durable.replace_file(brief, '')  # a throwaway task-only check is not a crew conversation
         ship_home = self.ship.folder / "homes" / self.harness.name
-        spec = self.adapter_spec()  # the adapter sees the seat's real working directory, as every preflight does
+        spec = self.adapter_spec(remote_spec)  # the adapter sees the seat's real working directory, as every preflight does
         if pool.paid_by_key:
             from . import credential
             credential.drop_plain_copy(self.ship, self.harness, self.home)
@@ -1955,6 +1959,8 @@ class Seat:
             if key_route is not None:
                 argv = key_launch.command(key_file, pool, key_route, launch.argv[0], argv, home=self.home,
                                           private=self.trusted, jailed=jailed)
+            remote_test.require_off(self.name, launch.argv, remote_permitted)  # the launch boundary, as built
+            remote_test.require_off(self.name, argv, remote_permitted)
             return launch, argv, version, note, guard if version is not None else None
 
         self._launch_tmpdir = self._fresh_tmux_tmpdir()
@@ -2018,6 +2024,7 @@ class Seat:
         _IN_HAND.add(attempt.id)
         try:
             self._launch_executable = executable
+            remote_test.record(remote_spec, self.folder, remote_withheld, remote_grant)
             try:
                 pane = self._open_window(argv, launch.env, path, attempt=attempt)
             finally:
