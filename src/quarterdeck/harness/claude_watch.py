@@ -452,6 +452,47 @@ def scoped_stops(record, background, notices, history):
     return set(settled.values()), set(settled)
 
 
+def grouped_restarts(record, facts, launch, history) -> frozenset:
+    """The indexes of FACTS (GroupedRestart.completed: 2.1.351 grouped stops whose measured sequence the record
+    completed) proved again at this reading: the joined launch resumes this record's session on the same literal
+    release, is the newest of two or more, and is the launch just after the one whose turn the stop ended; that turn
+    ended after the previous launch began and before the current one; the stop's carrier is written at or after the
+    current launch began; and qd's own teardown record names that previous launch in format 2 (launch_teardown
+    .STRENGTHENED: every process it observed checked gone). A join with an api-request-route row in it is never proved
+    (claude_background.ROUTE_UNMEASURED) until that row is measured.
+
+    Where in time the kills and the stop fall against the current launch's start is not measured: only the old turn's
+    end before it and the carrier at or after it are required. Once the seat is launched again, the earlier stop's
+    launch is no longer the previous one and qd's teardown record names a later launch: it holds for the record's
+    life, by design, as restart_watches does. Nothing older than the latest restart is credited."""
+    from .claude_background import GROUPED_RESTART_VERSIONS
+    from .claude_children import launch_folder
+    from .. import launch_teardown
+
+    trusted = launch_folder(record)
+    if (not facts or trusted is None or launch is None or launch.get('resume') != record.stem or len(history) < 2
+            or launch.get('version') not in GROUPED_RESTART_VERSIONS):
+        return frozenset()
+    try:
+        if history[-1][0] != _timestamp(launch['at']):
+            return frozenset()
+    except (ValueError, TypeError, KeyError):
+        return frozenset()
+    previous, boundary = history[-2][0], history[-1][0]
+    if launch_teardown.ended_pid(trusted, previous, launch_teardown.STRENGTHENED) is None:
+        return frozenset()
+    proved = set()
+    for index, fact in enumerate(facts):
+        times = (fact.turn_end, *fact.killed, fact.stopped_at, fact.carrier_at)
+        if (fact.version != launch['version'] or fact.routes or not fact.calls
+                or len(fact.calls) != len(set(fact.calls)) or len(fact.killed) != len(fact.calls)
+                or any(later < earlier for earlier, later in zip(times, times[1:]))
+                or not previous < fact.turn_end < boundary <= fact.carrier_at):
+            continue
+        proved.add(index)
+    return frozenset(proved)
+
+
 def restart_watches(record, facts, launch, history):
     """The calls of FACTS (BashRelaunchQueue.restart_facts: watch exits whose measured restart sequence the record
     completed) proved, each again at this reading, to be the previous launch's exact registered watch, stopped by a

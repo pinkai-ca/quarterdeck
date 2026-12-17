@@ -4673,3 +4673,175 @@ def root_tool_result(row):
 def total_tokens_attachment(row):
     value = row.get('attachment')
     return row.get('type') == 'attachment' and isinstance(value, dict) and value.get('type') == 'total_tokens_reminder'
+
+
+# -- a 2.1.351 restart's grouped stop ---------------------------------------------------------------------------------
+
+GROUPED_RESTART_VERSIONS = frozenset({'2.1.351'})  # this joiner's own literal gate, independent of any binding
+GROUPED_UNPROVED = 'grouped-restart-unproved'  # a hold cause: the join, or its proof at the reading, is not whole
+ROUTE_UNMEASURED = 'restart-route-unmeasured'  # a hold cause: an api-request-route row stands in the join
+ROUTE_KIND = 'api-request-route'  # measured by kind and session alone; its other two fields are not yet measured
+
+
+@dataclass(frozen=True)
+class GroupedFacts:
+    """What the record alone says of one completed grouped stop (GroupedRestart): plain values, proved again at every
+    reading against the record's immediately previous launch (claude_watch.grouped_restarts). Never credit alone."""
+    calls: tuple  # the killed tasks' calls, in their killed order
+    turn_end: datetime  # the old turn's end, which the carrier names as its parent
+    killed: tuple  # each killed enqueue's time, in order
+    stopped_at: datetime  # the grouped stopped notice's enqueue
+    carrier_at: datetime
+    version: str
+    routes: int  # api-request-route rows inside the join, at its two measured places: each holds until measured
+
+
+class GroupedRestart:
+    """Measured on 2.1.351 (m352): a resumed process stops the previous launch's running root Bash tasks as a group.
+    After the old turn's end (turn_duration) and its checkpoint (last-prompt naming it, then cost-state), on an empty
+    queue: one killed notice enqueued for each running task, each the measured killed form of a distinct pending,
+    valid, dated task of the old launch, called no later than the turn's end; then as many plain dequeues; then one
+    grouped stopped notice (aggregate_stopped_text: distinct task labels, a summary and a note) and its plain dequeue;
+    then its transcript-only carrier, parented to the old turn's end, carrying that notice's text, on the same
+    release. An api-request-route row may stand at either of the two places it was measured (between the last-prompt
+    and the cost-state, and between the stop's dequeue and the carrier): it is counted, and it holds the reading until
+    its fields are measured (ROUTE_UNMEASURED).
+
+    The grouped notice's labels are never counted against the kills or bound to a task. Any other row inside the
+    join, a new turn, root, answer or second notice, ends it as a failure, which holds. A completed join settles the
+    killed tasks as ended by the relaunch, and is credited only where the reading proves it again against the record's
+    immediately previous launch, its teardown recorded as format 2 (claude_watch.grouped_restarts). Rows of any other
+    release are never taken: every 2.1.331 reading is unchanged."""
+
+    def __init__(self, background):
+        self.background, self.session = background, background.session
+        self.completed, self.failures = [], []
+        self._clear()
+
+    def _clear(self):
+        self.phase, self.turn_end, self.calls, self.killed, self.dequeued = 'idle', None, [], [], 0
+        self.stopped, self.routes, self.version = None, 0, None
+
+    @property
+    def pending(self):
+        return self.phase in ('kills', 'dequeues', 'stop-dequeue', 'carrier')
+
+    @property
+    def unknown(self):
+        return bool(self.pending or self.failures or self.completed)
+
+    def _fail(self, at):
+        self.failures.append(at)
+        self._clear()
+
+    def _route(self, row):
+        return (row.get('type') == ROUTE_KIND and row.get('sessionId') == self.session
+                and 'timestamp' not in row and 'uuid' not in row)
+
+    def take(self, row, at, *, queue_empty):
+        """One complete row in record order. True where the row is this join's own (private: no input, no queue
+        operation of the ordinary readers); False otherwise."""
+        try:
+            return self._take(row, at, queue_empty=queue_empty)
+        except (TypeError, ValueError, KeyError, AttributeError):
+            if self.pending:
+                self._fail(at)
+            else:
+                self._clear()
+            return False
+
+    def _take(self, row, at, *, queue_empty):
+        kind, phase = row.get('type'), self.phase
+        if phase in ('kills', 'dequeues', 'stop-dequeue', 'carrier'):
+            return self._advance(row, at)
+        # Before the kills: the old turn's end and its checkpoint, each on the row right after the last.
+        if (kind == 'system' and row.get('subtype') == 'turn_duration' and linked_root(row, self.session)
+                and row.get('version') in GROUPED_RESTART_VERSIONS and at is not None
+                and native_task_id(row.get('uuid'))):
+            self._clear()
+            self.phase, self.turn_end, self.version = 'turn-end', (at, row['uuid']), row['version']
+            return False
+        if phase == 'turn-end' and BashRelaunchQueue.last_prompt(row, self.turn_end[1]):
+            self.phase = 'last-prompt'
+            return False
+        if phase == 'last-prompt' and self._route(row):
+            self.routes += 1
+            self.phase = 'last-prompt-route'
+            return False
+        if phase in ('last-prompt', 'last-prompt-route') and cost_checkpoint(row) and row['sessionId'] == self.session:
+            self.phase = 'checkpoint'
+            return False
+        if phase == 'checkpoint' and queue_empty and self._kill(row, at):
+            self.phase = 'kills'
+            return True
+        if phase != 'idle':
+            self._clear()
+        return False
+
+    def _kill(self, row, at):
+        if (row.get('type') != 'queue-operation' or row.get('operation') != 'enqueue'
+                or row.keys() != QUEUE_KEYS | {'content'} or row.get('sessionId') != self.session
+                or dated_row(at, row) is None or at <= self.turn_end[0]
+                or (self.killed and at < self.killed[-1])):
+            return False
+        fields = notification(row['content'])
+        if fields is None or fields[2:] != ('killed', None):
+            return False
+        task = self.background.tasks.get(fields[0])
+        if (task is None or task.task != fields[1] or task.call in self.calls
+                or task.version not in GROUPED_RESTART_VERSIONS or task.version != self.version
+                or task.invalid or task.undated_evidence or task.call in self.background.unknown_calls
+                or task.phase != 'pending' or task.latest > self.turn_end[0]
+                or row['content'] not in (shell_notice_text(task, 'killed', task.bash_ack),
+                                          shell_notice_text(task, 'killed'))):
+            return False
+        self.calls.append(task.call)
+        self.killed.append(at)
+        return True
+
+    def _plain(self, row, at, operation):
+        return (row.keys() == QUEUE_KEYS and row['type'] == 'queue-operation' and row['operation'] == operation
+                and row['sessionId'] == self.session and dated_row(at, row) is not None)
+
+    def _advance(self, row, at):
+        phase = self.phase
+        if phase == 'kills' and self._kill(row, at):
+            return True
+        if phase in ('kills', 'dequeues') and self._plain(row, at, 'dequeue') and at >= self.killed[-1]:
+            self.dequeued += 1
+            if self.dequeued > len(self.calls):
+                self._fail(at)
+                return False  # one dequeue more than its kills: read as ever, and the join holds
+            self.phase = 'dequeues'
+            return True
+        if (phase == 'dequeues' and self.dequeued == len(self.calls)
+                and row.keys() == QUEUE_KEYS | {'content'} and row['type'] == 'queue-operation'
+                and row['operation'] == 'enqueue' and row['sessionId'] == self.session
+                and dated_row(at, row) is not None and at >= self.killed[-1]
+                and aggregate_stopped_text(row['content'])):
+            self.stopped, self.phase = (at, row['content']), 'stop-dequeue'
+            return True
+        if phase == 'stop-dequeue' and self._plain(row, at, 'dequeue') and at >= self.stopped[0]:
+            self.phase = 'carrier'
+            return True
+        if phase == 'carrier' and self._route(row) and self.routes < 2:
+            self.routes += 1
+            return True
+        if phase == 'carrier' and self._carrier(row, at):
+            self.completed.append(GroupedFacts(tuple(self.calls), self.turn_end[0], tuple(self.killed),
+                                               self.stopped[0], at, row['version'], self.routes))
+            for call in self.calls:  # ended by the relaunch, as far as the record goes: credited only once proved
+                task = self.background.tasks[call]
+                self.background.seen(task, at)
+                task.phase, task.terminal, task.latest = 'ended-by-relaunch', None, at
+            self._clear()
+            return True
+        self._fail(at)
+        return False  # any other row ends the join as a failure, which holds; the row itself is read as ever
+
+    def _carrier(self, row, at):
+        text = stopped_transcript_text(row, self.session)
+        return (text is not None and text == self.stopped[1] and row.get('parentUuid') == self.turn_end[1]
+                and row.get('version') == self.version and native_task_id(row.get('uuid'))
+                and row['uuid'] != self.turn_end[1] and dated_row(at, row) is not None and at >= self.stopped[0])
+

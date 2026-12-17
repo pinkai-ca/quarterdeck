@@ -43,6 +43,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 UNMEASURED_WAKE,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
                                 ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue,
+                                GROUPED_UNPROVED, ROUTE_UNMEASURED, GroupedRestart,
                                 WatchCompletionQueue, bridge_link_event, bridge_pointer, bridge_status,
                                 cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
@@ -1534,13 +1535,14 @@ class _TextlessDequeue:
 
 
 def _queue_hold_details(task_queue, bash_relaunch, watch_completion, *, stopped, boundary=None, settled_calls=(),
-                        launch_checked=False, also=(), restarts=frozenset()):
+                        launch_checked=False, also=(), restarts=frozenset(), grouped=()):
     parts = (
         ('stopped notice', (f'carrier-unsettled ({stopped})',) if stopped else ()),
         ('task queue', task_queue.hold_details(also=also)),
         ('Bash relaunch', bash_relaunch.hold_details(boundary, settled_calls, launch_checked=launch_checked,
                                                      restarts=restarts)),
         ('watch completion', watch_completion.hold_details()),
+        ('grouped restart', tuple(grouped)),
     )
     return _hold_lines(parts)
 
@@ -1556,6 +1558,7 @@ class _ClaudeInputs(Inputs):
         self.queue_holds: tuple[str, ...] = ()
         self.monitor = None  # (launch hold, open callback, evidence and expiry spans, causes) when only Monitor waits
         self.restart = ()  # restart watch facts, when only they wait: proved again by inputs(), never by this walk
+        self.grouped = ()  # 2.1.351 grouped stops the record completed: proved again by inputs(), never by this walk
         self.opening = ((), ())  # restart-opening candidates and activity, proved by restart_opening_verdicts alone
 
     def unskip(self, line, kind, reason):
@@ -1633,6 +1636,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     task_queue = TaskNoticeQueue(background)
     task_queue.ledger.launches = claude_record.launch_times(record, snapshot)
     bash_relaunch = BashRelaunchQueue(background)
+    grouped = GroupedRestart(background)  # a 2.1.351 restart's grouped stop: its own literal release alone
     watch_completion = WatchCompletionQueue(background)
     startup = _RemoteControlStartup(record.stem, binding)
     remote_input = _RemoteTypedInput(record.stem, binding)
@@ -1643,6 +1647,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         complete = snapshot.ends_newline or line != snapshot.line_count
         if (not complete
                 and (bash_relaunch.pending or bash_relaunch.after_link is not None or remote_input.pending
+                     or grouped.pending
                      or watch_completion.waiting or task_queue.callback is not None)):
             continue  # a partially appended row cannot finish a join
         kind = row.get('type')
@@ -1668,6 +1673,8 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
             opening_input.take(line, row, at)  # candidates only: the walk reads as before
         queue_empty = not any(phase in ('queued', 'pending') for _, phase in queued)
         private_relaunch = bash_relaunch.take(row, at, queue_empty=queue_empty, line=line if complete else None)
+        if not private_relaunch and complete and grouped.take(row, at, queue_empty=queue_empty):
+            continue  # the grouped stop's own rows: no input, no ordinary queue operation
         if startup.take(row):
             continue
         watch_disposition = watch_completion.take(row, at, queue_empty=queue_empty,
@@ -1773,9 +1780,13 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
     found.opening = (tuple(opening_input.candidates), tuple(opening_input.activity))
     owner_failed = task_queue.monitor_owner_failed()
-    other = (bash_relaunch.pending or bash_relaunch.failures
+    other = (bash_relaunch.pending or bash_relaunch.failures or grouped.pending or grouped.failures
              or watch_completion.waiting or watch_completion.unknown)
+    grouped_causes = _grouped_causes(grouped.pending or grouped.failures, grouped.completed, ())
     monitor_only = not other and not owner_failed and task_queue.monitor_only()
+    if grouped.completed and not other:
+        # As a restart watch: never credited by the record or this cached walk; inputs() proves it at every reading.
+        found.grouped = tuple(grouped.completed)
     if bash_relaunch.restarted:
         if (not other and not owner_failed and not task_queue.stopped
                 and (monitor_only or task_queue.pending is None and task_queue.callback is None
@@ -1795,8 +1806,20 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         found.skip(0, 'queue-operation', 'task notification queue unresolved')
         found.queue_holds = _queue_hold_details(task_queue, bash_relaunch, watch_completion,
                                               stopped=len(task_queue.stopped),
-                                              also=('monitor-callback-owner-unproved',) if owner_failed else ())
+                                              also=('monitor-callback-owner-unproved',) if owner_failed else (),
+                                              grouped=grouped_causes if other else ())
     return found
+
+
+def _grouped_causes(unsettled, completed, proved) -> tuple:
+    """The fixed hold causes of a 2.1.351 grouped stop: an unsettled or failed join, or a completed one not proved at
+    this reading, is unproved; one with an api-request-route row in it waits for that row's measurement."""
+    causes = set()
+    if unsettled or any(index not in proved for index in range(len(completed))):
+        causes.add(GROUPED_UNPROVED)
+    if any(fact.routes for fact in completed):
+        causes.add(ROUTE_UNMEASURED)
+    return tuple(sorted(causes))
 
 
 def inputs(record: Path, binding=UNBOUND) -> list[Input]:
@@ -1821,6 +1844,12 @@ def inputs(record: Path, binding=UNBOUND) -> list[Input]:
             also = {*causes, *((UNPROVED_MONITOR_LAUNCH,) if held else ()),
                     *(('consumption-launch-unproved',) if expired_held else ())}
             found.queue_holds = _hold_lines((('task queue', sorted(also)),))
+    if found.grouped:  # independent of every check above: a grouped stop is proved again at each reading
+        causes = _grouped_causes(False, found.grouped, grouped_restarts_proved(record, found.grouped, binding))
+        if causes:
+            if not found.queue_holds:
+                found.skip(0, 'queue-operation', 'task notification queue unresolved')
+            found.queue_holds = (*found.queue_holds, *_hold_lines((('grouped restart', causes),)))
     if found.restart:  # independent of the Monitor and expiry checks above: either holds, and both holds stand
         proved = restart_watches_proved(record, found.restart, binding)
         held = sorted({'restart-watch unproved' for fact in found.restart if fact.call not in proved})
@@ -1829,6 +1858,21 @@ def inputs(record: Path, binding=UNBOUND) -> list[Input]:
                 found.skip(0, 'queue-operation', 'task notification queue unresolved')
             found.queue_holds = (*found.queue_holds, *_hold_lines((('Bash relaunch', held),)))
     return found
+
+
+def grouped_restarts_proved(record: Path, facts, binding=UNBOUND) -> frozenset:
+    """The grouped stops of FACTS proved against the joined launch, only where two reads of it agree around the proof
+    (claude_watch.grouped_restarts). The joined launch is read as the reading's background tasks are (its
+    'background-stop' gate, which admits the release they were read on); the stop's own gate stays its literal
+    release (claude_background.GROUPED_RESTART_VERSIONS), whatever a binding admits."""
+    def joined():
+        return (claude_watch.joined_launches(record, binding, 'background-stop') if binding.key
+                else claude_watch.joined_launches(record))
+    scope = joined() if facts else None
+    if scope is None:
+        return frozenset()
+    proved = claude_watch.grouped_restarts(record, facts, *scope)
+    return proved if joined() == scope else frozenset()
 
 
 def restart_watches_proved(record: Path, facts, binding=UNBOUND) -> set:
@@ -2423,7 +2467,7 @@ BACKGROUND_BLOCKERS = (
     'an unbound, early or unknown call', 'an open foreground tool', 'an open callback', 'no background-notice item',
     'another active tool', 'a tool that is no registered background Bash', "a child's work or doubt",
     'no background task of unknown phase', 'a task no uniquely proved notice names',
-    'a task invalidated by other evidence', 'a notice not uniquely placed')
+    'a task invalidated by other evidence', 'a notice not uniquely placed', 'an unproved grouped restart')
 
 
 @dataclass(frozen=True)
@@ -3217,6 +3261,7 @@ class _Reader(JsonLinesReader):
         self.refresh_suffix = None  # (exact duration, last proved physical line) across appends
         self.refresh_history_note = False  # tool evidence may read a measured history note as inert for this gate
         self.bash_relaunch = BashRelaunchQueue(self.background)
+        self.grouped = GroupedRestart(self.background)  # a 2.1.351 restart's grouped stop, proved at every state()
         self.watch_completion = WatchCompletionQueue(self.background)
         # The row each relaunch exit and watch completion opened and failed at, by ordinal (BackgroundNotices).
         self.bash_relaunch.position = self.watch_completion.position = lambda: self.task_queue.ledger.count
@@ -3278,12 +3323,23 @@ class _Reader(JsonLinesReader):
         finally:
             self.tools_known = True
 
+    def grouped_causes(self) -> tuple:
+        """The hold causes of this record's 2.1.351 grouped stops (GroupedRestart), proved again at this reading
+        (grouped_restarts_proved): none where there is none, or every one is proved."""
+        grouped = self.grouped
+        if not grouped.unknown:
+            return ()
+        proved = (grouped_restarts_proved(self.record, tuple(grouped.completed), self.binding) if grouped.completed
+                  else frozenset())
+        return _grouped_causes(grouped.pending or grouped.failures, grouped.completed, proved)
+
     def _state(self, *, launched_at=None, read_history_note=False):
         notices = self.task_queue.stopped
         def joined():
             return (claude_watch.joined_launches(self.record, self.binding, 'bash-restart') if self.binding.key
                     else claude_watch.joined_launches(self.record))
         scope = joined() if notices or self.bash_relaunch.unknown else None
+        grouped = self.grouped_causes()
         boundary, settled, settled_calls, restarts = None, set(), set(), set()
         if scope is not None:
             launch, history = scope
@@ -3297,7 +3353,7 @@ class _Reader(JsonLinesReader):
                     boundary, settled, settled_calls, restarts = None, set(), set(), set()
         unsettled_stops = len(notices) - len(settled)
         stopped = unsettled_stops != 0
-        bash_unknown = self.bash_relaunch.unresolved(boundary, settled_calls, restarts)
+        bash_unknown = self.bash_relaunch.unresolved(boundary, settled_calls, restarts) or bool(grouped)
         # The native view ('ended-native') is applied last, to the tool projection alone: every reading below, turn
         # closure, watch completion, the queue and its holds, reads the view as before. Both views come from one
         # reading of the children: their paths, leaves, launch, errors and extra work.
@@ -3369,7 +3425,8 @@ class _Reader(JsonLinesReader):
         held = MIXED_REMOTE_INPUT if self.mixed_remote else None
         queue_holds = (_queue_hold_details(self.task_queue, self.bash_relaunch, self.watch_completion,
                                           stopped=unsettled_stops, boundary=boundary, settled_calls=settled_calls,
-                                          launch_checked=True, also=proof_causes, restarts=restarts)
+                                          launch_checked=True, also=proof_causes, restarts=restarts,
+                                          grouped=grouped)
                        if stopped or other_queue else ())
         error_hold = self.open.get('error_hold') if self.open is not None else None
         if ((self.plan_limit_at is not None or self.provider_error is not None) and self.ends_newline
@@ -3431,6 +3488,8 @@ class _Reader(JsonLinesReader):
             return 'an unread or unplaced row'
         if not self.tools_known:
             return 'unknown tool rows'
+        if self.grouped_causes():
+            return 'an unproved grouped restart'
         if bg.unbound or bg.early or bg.unknown_calls:
             return 'an unbound, early or unknown call'
         if state.open_tool or self.live_tools:
@@ -3732,7 +3791,7 @@ class _Reader(JsonLinesReader):
         task_callback = self.open is not None and self.open.get('task_callback')
         if (entry is self.unterminated
                 and (self.bash_relaunch.pending or self.bash_relaunch.after_link is not None
-                     or self.remote_input.pending or self.watch_completion.waiting
+                     or self.remote_input.pending or self.grouped.pending or self.watch_completion.waiting
                      or watch_turn is not None or task_callback)):
             self.tools_known = False
             return
@@ -3771,6 +3830,8 @@ class _Reader(JsonLinesReader):
             opening_event = self.opening.pending and self.opening.event_line == line
         private_relaunch = self.bash_relaunch.take(entry, at, queue_empty=not self.queued and self.open is None,
                                                    line=line if entry is not self.unterminated else None)
+        if not private_relaunch and entry is not self.unterminated:
+            private_relaunch = self.grouped.take(entry, at, queue_empty=not self.queued and self.open is None)
         if self.remote_control_startup.take(entry):
             return  # bridge status already joins this metadata to the root before its first turn
         watch_disposition = self.watch_completion.take(entry, at, queue_empty=not self.queued,
