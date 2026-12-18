@@ -37,12 +37,12 @@ FIVE = ('root-turn', 'bash-timed', 'busy-watch', 'queue-settlement', 'own-watch'
 
 
 def test_each_read_is_bound_to_its_measured_releases_alone():
-    """The request copies and the finished header were measured on 2.1.348 and again, the same, on 2.1.351; the
-    TaskStop search on 2.1.348 alone (2.1.351 stops without it)."""
-    assert native.REQUEST_COPY_VERSIONS == frozenset({'2.1.348', '2.1.351'})
+    """The request copies and the finished header were measured on 2.1.348 and again, the same, on 2.1.351 and on
+    2.1.352; the TaskStop search on 2.1.348 alone (2.1.351 stops without it, and 2.1.352's search is unmeasured)."""
+    assert native.REQUEST_COPY_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352'})
     assert native.TASK_SEARCH_VERSIONS == frozenset({'2.1.348'})
-    assert background.FINISHED_CALL_VERSIONS == frozenset({'2.1.348', '2.1.351'})
-    assert CANDIDATE_VERSION not in ('2.1.348', '2.1.351')  # the fixtures' release is unmeasured unless a test names it
+    assert background.FINISHED_CALL_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352'})
+    assert CANDIDATE_VERSION not in ('2.1.348', '2.1.351', '2.1.352')  # unmeasured unless a test names it
 
 
 # -- 1. request copies -------------------------------------------------------------------------------------------
@@ -184,8 +184,9 @@ def test_the_type_sensitive_equality():
 
 
 @pytest.mark.parametrize('form', sorted(UNMEASURED))
-@pytest.mark.parametrize('version, reads', [('2.1.348', True), ('2.1.351', True), ('2.1.350', False),
-                                            ('2.1.352', False), ('2.1.331', False)])
+@pytest.mark.parametrize('version, reads', [('2.1.348', True), ('2.1.351', True), ('2.1.352', True),
+                                            ('2.1.350', False), ('2.1.353', False), ('2.1.352-1', False),
+                                            ('2.1.352.0', False), ('2.1.3520', False), ('2.1.331', False)])
 def test_the_measured_releases_read_a_copy_and_their_neighbours_do_not(form, version, reads):
     """_unique_result on the real version sets: a measured release reads its one copy as the same block; an
     unmeasured neighbour still counts it as a second one."""
@@ -468,7 +469,8 @@ def test_the_production_reader_reads_the_named_form_only_where_its_caller_names_
     assert background.linked_notice(text, '2.1.331') is None
     assert background.linked_notice(text, '2.1.348') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
     assert background.linked_notice(text, '2.1.351') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
-    for unmeasured in ('2.1.347', '2.1.349', '2.1.350', '2.1.352'):
+    assert background.linked_notice(text, '2.1.352') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
+    for unmeasured in ('2.1.347', '2.1.349', '2.1.350', '2.1.353', '2.1.352-1', '2.1.352.0', '2.1.3520'):
         assert background.linked_notice(text, unmeasured) is None
     assert background.queued_task_notice(text) is None  # the production queue walk is unchanged
 
