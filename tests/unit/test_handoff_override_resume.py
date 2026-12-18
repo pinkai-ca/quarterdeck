@@ -17,7 +17,8 @@ from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
 from quarterdeck.tmux import Pane
 
-from .test_counted_stop_recovery import SYSTEMS, codex, counted, fresh_opening
+from .test_counted_stop_recovery import (SYSTEMS, USED, codex, counted, disarm_trace, fresh_opening, kept_across,
+                                         reserved_before)
 from .test_restart_input_proof import publish_reply
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -129,7 +130,14 @@ def test_a_bare_index_a_late_attempt_or_another_seats_attempt_does_not_count(tmp
     assert data['ready'] is None and data['attestation'] is None and data['transition'] is None
     candidate, wrapped = handoff_refresh.explicit_handoff(r.seat, post.Store(r.ship.runtime))
     assert candidate is None and wrapped == STALE
+    trace = disarm_trace(r, monkeypatch, reply.id)
     stop(r, monkeypatch, launched)
+    step = trace['steps'][0]
+    reserved_before(step, reply.id)
+    assert step['before']['proved'] is False and step['before']['why'] == STALE
+    assert step['before']['published'] == (None, None)
+    assert step['after']['proved'] is False and step['after']['why'] == USED
+    assert step['after']['published'] == (None, None) and reply.id in step['after']['used']
     recorded = override_stop.load(r.ship.runtime, 'worker')
     assert reply.id in recorded['voided'] and reply.id not in recorded['acts'][-1]['preserved']
     assert not override_stop.counts(r.ship.runtime, 'worker', reply)
@@ -172,7 +180,10 @@ def test_a_resume_index_and_an_override_carry_the_same_reply(tmp_path, monkeypat
     r = codex(tmp_path, monkeypatch, threshold=True)
     order, reply, launched = resumed(r, monkeypatch)
     runtime = r.ship.runtime
+    trace = disarm_trace(r, monkeypatch, reply.id)
     stop(r, monkeypatch, launched)
+    reserved_before(trace['steps'][0], reply.id)
+    kept_across(trace['steps'][0], reply.id)
     journal = compaction.load(runtime, 'worker')
     finished = compaction._ending_launch(r.seat)
     assert {key: journal['source_launch'][key] for key in ('pane', 'pid', 'at')} == {
@@ -205,7 +216,10 @@ def test_a_later_turn_during_the_stop_carries_nothing(tmp_path, monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(r.seat, '_down', during)
+    trace = disarm_trace(r, monkeypatch, reply.id)
     stop(r, monkeypatch, launched)
+    reserved_before(trace['steps'][0], reply.id)
+    kept_across(trace['steps'][0], reply.id)
     recorded = override_stop.load(r.ship.runtime, 'worker')
     assert reply.id in recorded['voided'] and reply.id not in recorded['acts'][-1]['preserved']
     assert not override_stop.counts(r.ship.runtime, 'worker', reply)
@@ -233,7 +247,10 @@ def test_a_competing_reply_at_the_last_check_is_voided(tmp_path, monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(r.seat, '_down', during)
+    trace = disarm_trace(r, monkeypatch, reply.id)
     stop(r, monkeypatch, launched)
+    reserved_before(trace['steps'][0], reply.id)
+    kept_across(trace['steps'][0], reply.id)
     recorded = override_stop.load(runtime, 'worker')
     assert reply.id in recorded['acts'][-1]['preserved'] and override_stop.counts(runtime, 'worker', reply)
     assert competing['message'].id in recorded['voided']
@@ -322,8 +339,11 @@ def test_a_cut_short_resume_keeps_the_reply_until_the_retry_stops(tmp_path, monk
     order, reply, launched = resumed(r, monkeypatch)
     retire = r.seat._retire_window
     monkeypatch.setattr(r.seat, '_retire_window', lambda _launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
+    trace = disarm_trace(r, monkeypatch, reply.id)
     with pytest.raises(ShipError, match='synthetic cut'):
         r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    reserved_before(trace['steps'][0], reply.id)
+    kept_across(trace['steps'][0], reply.id)
     act = override_stop.load(runtime, 'worker')['acts'][-1]
     assert act['state'] == 'failed' and reply.id in act['preserved'] and order.id in act['indexed']
     assert override_stop.counts(runtime, 'worker', reply)
@@ -332,6 +352,8 @@ def test_a_cut_short_resume_keeps_the_reply_until_the_retry_stops(tmp_path, monk
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     ending(monkeypatch, launched)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
+    assert trace['steps'][1]['before']['reserved'] is None and reply.id in trace['steps'][1]['before']['used']
+    kept_across(trace['steps'][1], reply.id)
     recorded = override_stop.load(runtime, 'worker')
     assert len(recorded['acts']) == 1 and recorded['acts'][0]['state'] == 'stopped'
     assert reply.id in recorded['acts'][0]['preserved'] and order.id in recorded['acts'][0]['indexed']
@@ -380,8 +402,14 @@ def test_a_replaced_publication_is_the_reply_the_fresh_opening_carries(tmp_path,
     launched = r.seat.launched()
     retire = r.seat._retire_window
     monkeypatch.setattr(r.seat, '_retire_window', lambda _launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
+    trace = disarm_trace(r, monkeypatch, second.id, rejected=first.id)
     with pytest.raises(ShipError, match='synthetic cut'):
         r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    assert first.id in trace['steps'][0]['before']['used'] and second.id not in trace['steps'][0]['before']['used']
+    reserved_before(trace['steps'][0], second.id)
+    kept_across(trace['steps'][0], second.id)
+    assert trace['steps'][0]['before']['rejected'] == (None, None)
+    assert trace['steps'][0]['after']['rejected'] == (None, None)
     recorded = override_stop.load(runtime, 'worker')
     assert second.id in recorded['acts'][-1]['preserved'] and first.id not in recorded['acts'][-1]['preserved']
     assert first.id in recorded['voided'] and second.id not in recorded['voided']
@@ -393,6 +421,11 @@ def test_a_replaced_publication_is_the_reply_the_fresh_opening_carries(tmp_path,
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     ending(monkeypatch, launched)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
+    assert trace['steps'][1]['before']['reserved'] is None and second.id in trace['steps'][1]['before']['used']
+    assert first.id in trace['steps'][1]['before']['used']
+    kept_across(trace['steps'][1], second.id)
+    assert trace['steps'][1]['before']['rejected'] == (None, None)
+    assert trace['steps'][1]['after']['rejected'] == (None, None)
     assert override_stop.counts(runtime, 'worker', second) and not override_stop.counts(runtime, 'worker', first)
     opening = fresh_opening(r)
     assert opening.count(second.body) == 1 and first.body not in opening

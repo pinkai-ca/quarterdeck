@@ -2756,10 +2756,11 @@ class Seat:
             from . import handoff_refresh
             preserved, request = handoff_refresh.preserved_candidate(self, found)
             if preserved is None:
-                # The reservation may already name nothing, because a cut-short stop released it or a later
-                # proof replaced it. The hold's current publication is the reply to keep when the selection
-                # still accepts it. A reply _explicit_handoff ruled out is not brought back. Missing
-                # evidence raises here, so the stop is held instead of voiding that reply or keeping an older one.
+                # The reservation may already name nothing: a cut-short attempt disarmed it, or a later
+                # proof replaced it. The act of this launch still names the reply that attempt proved.
+                # The hold's current publication is kept when the selection still accepts that reply.
+                # One ruled out before the selection is not brought back. Missing evidence raises here,
+                # so the stop is held instead of voiding that reply or keeping an older one.
                 preserved, request = handoff_refresh.published_keep(self, self._published_handoff(), found)
             if preserved is None:
                 # A retry after disarm, when the publication itself cannot be selected. The reply that act
@@ -2898,6 +2899,8 @@ class Seat:
             if found is None:
                 found = self._open_own_orders()
             keep = guard.get('preserved')
+            # Disarm has moved the proved reservation into used. This rechecks the posting and the use
+            # records, and accepts only the reply the selection proved. The publication is not a second proof.
             kept, _request = handoff_refresh.published_keep(self, keep, found)
             if kept is None:
                 kept, _request = handoff_refresh.published_keep(self, self._published_handoff(), found)

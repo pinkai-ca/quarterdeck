@@ -48,6 +48,49 @@ def counted(r, monkeypatch, *, clearance=True):
     return order, reply
 
 
+USED = 'its counted handoff has already been used or released'
+
+
+def disarm_trace(r, monkeypatch, handoff_id, rejected=None):
+    """Journal, proof and selection on each side of this stop's disarm. Read only."""
+    seen = {'steps': []}
+    real = r.seat._disarm_compaction
+
+    def snap():
+        runtime = r.ship.runtime
+        data = compaction.load(runtime, 'worker')
+        found = r.seat.current_handoffs(r.seat.launched())
+        _candidate, why = handoff_refresh._explicit_handoff(r.seat, None, expected=handoff_id, own=None)
+        row = dict(reserved=data.get('reserved'), used=list(data.get('used') or []),
+                   proved=handoff_refresh._reply_proved_before_disarm(r.seat, handoff_id), why=why,
+                   accepted=handoff_refresh.accepted_keep(r.seat, handoff_id),
+                   published=handoff_refresh.published_keep(r.seat, handoff_id, found))
+        if rejected is not None:
+            row['rejected'] = handoff_refresh.published_keep(r.seat, rejected, found)
+        return row
+
+    def wrapped():
+        before = snap()
+        real()
+        seen['steps'].append(dict(before=before, after=snap()))
+
+    monkeypatch.setattr(r.seat, '_disarm_compaction', wrapped)
+    return seen
+
+
+def reserved_before(step, reply_id):
+    assert step['before']['reserved'] == reply_id and reply_id not in step['before']['used']
+
+
+def kept_across(step, reply_id):
+    """The selection accepts ``reply_id`` both before this disarm and after it has released the reservation."""
+    assert step['before']['proved'] is True and step['before']['why'] is None
+    assert step['before']['accepted'][0] == reply_id and step['before']['published'][0] == reply_id
+    assert step['after']['reserved'] is None and reply_id in step['after']['used']
+    assert step['after']['proved'] is True and step['after']['why'] is None
+    assert step['after']['accepted'][0] == reply_id and step['after']['published'][0] == reply_id
+
+
 def state(r):
     """Everything a refused down must leave as it was."""
     runtime = r.ship.runtime
@@ -198,7 +241,10 @@ def test_an_override_records_before_the_stop_keeps_the_current_handoff_and_tells
         return retire(launched)
 
     monkeypatch.setattr(r.seat, '_retire_window', retiring)
+    trace = disarm_trace(r, monkeypatch, reply.id)
     r.seat.down(caller=SYSTEMS, override='a runaway loop', cleared_by='qd down by spock')
+    reserved_before(trace['steps'][0], reply.id)
+    kept_across(trace['steps'][0], reply.id)
     assert seen == ['asked'] and r.live['killed'] == ['%1']
     data = override_stop.load(runtime, 'worker')
     act = data['acts'][-1]
@@ -275,14 +321,19 @@ def test_a_cut_short_override_is_continued_without_a_second_notice(tmp_path, mon
     _, reply = counted(r, monkeypatch)
     retire = r.seat._retire_window
     monkeypatch.setattr(r.seat, '_retire_window', lambda launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
+    trace = disarm_trace(r, monkeypatch, reply.id)
     with pytest.raises(ShipError, match='synthetic cut'):
         r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    reserved_before(trace['steps'][0], reply.id)
+    kept_across(trace['steps'][0], reply.id)
     act = override_stop.load(runtime, 'worker')['acts'][-1]
     assert act['state'] == 'failed' and override_stop.counts(runtime, 'worker', reply)
     assert reply.id in act['preserved'] and delivery_hold.load(runtime, 'worker')['state'] == 'holding'
     assert 'failed' in override_stop.status(runtime, r.ship.seats)[0]
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
+    assert trace['steps'][1]['before']['reserved'] is None and reply.id in trace['steps'][1]['before']['used']
+    kept_across(trace['steps'][1], reply.id)
     data = override_stop.load(runtime, 'worker')
     assert len(data['acts']) == 1 and len(data['acts'][0]['attempts']) == 1
     assert data['acts'][0]['state'] == 'stopped'
@@ -322,6 +373,7 @@ def test_an_unsettled_reply_is_not_preserved(tmp_path, monkeypatch):
     handoff_refresh._save(runtime, dict(version=1, seat='worker', order='ord-elsewhere', handoff='ord-other',
                                        phase='starting', at=post.now().isoformat(),
                                        launch=compaction.launch_key(r.seat), why='asked'))
+    trace = disarm_trace(r, monkeypatch, reply.id)
     seen = {}
     real = r.seat._final_down_binding
 
@@ -333,12 +385,107 @@ def test_an_unsettled_reply_is_not_preserved(tmp_path, monkeypatch):
 
     monkeypatch.setattr(r.seat, '_final_down_binding', binding)
     r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    step = trace['steps'][0]
+    reserved_before(step, reply.id)
+    assert step['before']['proved'] is False and step['before']['why'] == handoff_refresh.COUNTED_UNSETTLED
+    assert step['before']['published'] == (None, None)
+    assert step['after']['proved'] is False and step['after']['published'] == (None, None)
+    assert step['after']['why'] == USED and reply.id in step['after']['used']
     found, keep = seen['settle']
     assert reply.id not in seen['initial'] and reply.id in found and keep is None
     recorded = override_stop.load(runtime, 'worker')
     assert reply.id in recorded['voided'] and reply.id not in recorded['acts'][-1]['preserved']
     assert not override_stop.counts(runtime, 'worker', reply)
     assert any(use.get('phase') == 'starting' for use in handoff_refresh.records(runtime))
+
+
+def test_a_reply_released_before_selection_is_not_revived(tmp_path, monkeypatch):
+    """The publication still names the reply, and the posting has not moved. The selection had already released
+    it, so this stop's disarm is not the release that proved it, and the publication does not bring it back."""
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _, reply = counted(r, monkeypatch)
+    data = compaction.load(runtime, 'worker')
+    compaction.release(data, 'released before the stop')
+    compaction.save(runtime, 'worker', data)
+    assert handoff_refresh.still_current(r.seat, reply.id) is True
+    assert handoff_refresh.published_keep(r.seat, reply.id, {reply.id}) == (None, None)
+    trace = disarm_trace(r, monkeypatch, reply.id)
+    r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    step = trace['steps'][0]
+    assert step['before']['reserved'] is None and reply.id in step['before']['used']
+    assert step['before']['proved'] is False and step['before']['why'] == USED
+    assert step['before']['published'] == (None, None)
+    assert step['after']['proved'] is False and step['after']['why'] == USED
+    assert step['after']['published'] == (None, None)
+    recorded = override_stop.load(runtime, 'worker')
+    assert reply.id in recorded['voided'] and reply.id not in recorded['acts'][-1]['preserved']
+    assert not override_stop.counts(runtime, 'worker', reply)
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold is None or hold['state'] != 'holding'
+
+
+def test_a_later_turn_on_continuation_is_not_kept(tmp_path, monkeypatch):
+    """A cut keeps the reply disarm released. A different turn before the continuation is rechecked, and the
+    reply the act still names is not kept."""
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _, reply = counted(r, monkeypatch)
+    trace = disarm_trace(r, monkeypatch, reply.id)
+    retire = r.seat._retire_window
+    monkeypatch.setattr(r.seat, '_retire_window', lambda launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
+    with pytest.raises(ShipError, match='synthetic cut'):
+        r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    reserved_before(trace['steps'][0], reply.id)
+    kept_across(trace['steps'][0], reply.id)
+    r.source.begin('Synthetic later input', 'synthetic-model', 'high')
+    r.source.end('Synthetic later reply')
+    assert reply.id in override_stop.load(runtime, 'worker')['acts'][-1]['preserved']
+    assert handoff_refresh._reply_proved_before_disarm(r.seat, reply.id) is True
+    assert handoff_refresh.still_current(r.seat, reply.id) is False
+    assert handoff_refresh.published_keep(r.seat, reply.id, {reply.id}) == (None, None)
+    monkeypatch.setattr(r.seat, '_retire_window', retire)
+    r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
+    step = trace['steps'][1]
+    assert step['before']['proved'] is False and step['before']['published'] == (None, None)
+    assert step['after']['published'] == (None, None) and step['after']['proved'] is False
+    recorded = override_stop.load(runtime, 'worker')
+    assert reply.id in recorded['voided'] and reply.id not in recorded['acts'][-1]['preserved']
+    assert not override_stop.counts(runtime, 'worker', reply)
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold is None or hold['state'] != 'holding'
+
+
+def test_an_open_use_on_continuation_is_not_kept(tmp_path, monkeypatch):
+    """A cut keeps the reply disarm released. An open use before the continuation is rechecked, and that reply
+    is not kept."""
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _, reply = counted(r, monkeypatch)
+    trace = disarm_trace(r, monkeypatch, reply.id)
+    retire = r.seat._retire_window
+    monkeypatch.setattr(r.seat, '_retire_window', lambda launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
+    with pytest.raises(ShipError, match='synthetic cut'):
+        r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    reserved_before(trace['steps'][0], reply.id)
+    kept_across(trace['steps'][0], reply.id)
+    handoff_refresh._save(runtime, dict(version=1, seat='worker', order='ord-elsewhere', handoff='ord-other',
+                                       phase='starting', at=post.now().isoformat(),
+                                       launch=compaction.launch_key(r.seat), why='asked'))
+    assert reply.id in override_stop.load(runtime, 'worker')['acts'][-1]['preserved']
+    assert handoff_refresh._reply_proved_before_disarm(r.seat, reply.id) is True
+    _candidate, why = handoff_refresh._explicit_handoff(r.seat, None, expected=reply.id, own=None)
+    assert why == handoff_refresh.COUNTED_UNSETTLED
+    assert handoff_refresh.published_keep(r.seat, reply.id, {reply.id}) == (None, None)
+    monkeypatch.setattr(r.seat, '_retire_window', retire)
+    r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
+    step = trace['steps'][1]
+    assert step['before']['proved'] is False and step['before']['why'] == USED
+    assert step['before']['published'] == (None, None)
+    assert step['after']['published'] == (None, None)
+    recorded = override_stop.load(runtime, 'worker')
+    assert reply.id in recorded['voided'] and reply.id not in recorded['acts'][-1]['preserved']
+    assert not override_stop.counts(runtime, 'worker', reply)
 
 
 def test_an_unreadable_override_record_lets_no_handoff_count(tmp_path, monkeypatch):

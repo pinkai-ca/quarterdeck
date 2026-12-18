@@ -618,6 +618,31 @@ def ordinary_fresh_notice(seat) -> str | None:
     return f'{seat.name}: no reply posted to its compaction request {request.short}. Readiness cleared.'
 
 
+def _reply_proved_before_disarm(seat, expected) -> bool:
+    """Whether ``expected`` is the reply this stop's selection accepted before disarm released it.
+
+    ``begin`` writes that id on the open act of this launch before disarm moves the reservation into
+    ``used``. A cut-short continuation of the same act and launch still names it. An id already used,
+    stale, unproved or unsettled before that selection is not on the act. Publication alone is not
+    this proof: a reply the selection refused stays off the list."""
+    if not isinstance(expected, str) or not expected:
+        return False
+    from . import override_stop
+    try:
+        launched = seat.launched()
+        recorded = override_stop.load(seat.ship.runtime, seat.name)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
+        return False
+    if launched is None or not recorded or not recorded.get('acts'):
+        return False
+    identity = dict(pane=launched.pane, pid=launched.pid, at=launched.at, start=launched.start)
+    act = recorded['acts'][-1]
+    if (not isinstance(act, dict) or act.get('recovery') is not None or act.get('state') == 'superseded'
+            or act.get('launch') != identity or expected in recorded.get('voided', ())):
+        return False
+    return expected in [item for item in act.get('preserved') or () if isinstance(item, str)]
+
+
 def _explicit_handoff(seat, store, *, expected, own, uses=None):
     from . import compaction, delivery_hold
 
@@ -630,13 +655,28 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None):
             return None, 'its counted handoff is stale: the posting launch is no longer current'
         held = delivery_hold.load(runtime, seat.name)
         data = compaction.load(runtime, seat.name) if seat.spec.fresh_after_compactions else None
-        if expected is not None and data is not None and expected in data['used']:
+        # Disarm appends the reserved reply to used and clears the reservation before the last
+        # binding. The reply the open act names was proved before that release. It is not one
+        # already used, stale, unproved or unsettled when the selection ran.
+        released = expected is not None and data is not None and expected in data['used']
+        proved = released and _reply_proved_before_disarm(seat, expected)
+        if released and not proved:
             return None, 'its counted handoff has already been used or released'
         candidates = []
         if data is not None and data['reserved'] is not None:
             order = compaction._request(seat.name, data)
             handoff = store.get(data['reserved'])
             if (order is not None and store.get(order.id) == order and threshold_reserves(seat, order, handoff, data)
+                    and compaction.open_self_handoff(store, seat.name, handoff) and handoff.re == order.id):
+                candidates.append((order, handoff, 'compaction'))
+        elif proved:
+            # The reservation this stop released. A different id still reserved is another current
+            # handoff and stays on the branch above. The digest disarm cleared is read again from
+            # the publication below, with the posting and the use records.
+            order = compaction._request(seat.name, data)
+            handoff = store.get(expected)
+            if (order is not None and store.get(order.id) == order and not data.get('disabled')
+                    and seat.spec.fresh_after_compactions
                     and compaction.open_self_handoff(store, seat.name, handoff) and handoff.re == order.id):
                 candidates.append((order, handoff, 'compaction'))
         if seat.spec.refresh and (order := current_refresh_request(store, seat.name, launch)) is not None:
@@ -699,7 +739,9 @@ def preserved_candidate(seat, found):
 def accepted_keep(seat, handoff_id):
     """The request of ``handoff_id`` when ``_explicit_handoff`` still selects that exact reply.
 
-    ``(None, None)`` when that reply is unsettled, used, stale, unproved or otherwise ruled out. A fallback
+    ``(None, None)`` when that reply is unsettled, stale, unproved, already used before this stop proved
+    it, or otherwise ruled out. Disarm releases the proved reply into ``used``; the open act of this
+    launch is what distinguishes that release from one the selection had already refused. A fallback
     that keeps a published id asks this, so it cannot bring back a reply the selection already refused.
     The raising wrapper is not called."""
     if not isinstance(handoff_id, str) or not handoff_id:
@@ -819,7 +861,9 @@ def published_keep(seat, handoff_id, found):
 
     The id has to be among ``found``, still the current publication, and still selected by
     ``_explicit_handoff``. ``still_current`` raises when that publication cannot be read, so the stop is
-    held. An unsettled, used, stale or unproved reply is ``(None, None)`` and is not brought back."""
+    held. An unsettled, stale or unproved reply is ``(None, None)``, as is one already used before this
+    stop proved it. The reply that proof names stays selected after disarm releases it. Publication
+    alone does not bring a ruled-out reply back."""
     if not isinstance(handoff_id, str) or handoff_id not in found:
         return None, None
     if not still_current(seat, handoff_id):
