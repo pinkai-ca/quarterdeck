@@ -50,24 +50,29 @@ def counted(r, monkeypatch, *, clearance=True):
 
 
 USED = 'its counted handoff has already been used or released'
+PROOF = 'its counted handoff no longer has the exact posting proof'
 
 
 def disarm_trace(r, monkeypatch, handoff_id, rejected=None):
     """Journal, proof and selection on each side of a stop's own disarm. Read only.
 
     ``why`` is the public selector, ``explicit_handoff`` with the id. ``accepted`` and ``published`` are
-    the stop's check. A later up, fresh start or failover also disarms, through the lifecycle or
-    ``failover_to``, not through ``down``. Those calls are not read: that selection is not this stop's,
-    and a reading that raises would stop the act."""
+    the stop's check. The before sample is after ``override_stop.begin``: a reply the selection refused
+    is already voided, while its reservation can still name it, and the selector then has no candidate.
+    A later up, fresh start or failover also disarms, through the lifecycle or ``failover_to``, not
+    through ``down``. Those calls are not read: that selection is not this stop's, and a reading that
+    raises would stop the act."""
     seen = {'steps': []}
     real = r.seat._disarm_compaction
 
     def snap():
         runtime = r.ship.runtime
         data = compaction.load(runtime, 'worker')
+        recorded = override_stop.load(runtime, 'worker')
         found = r.seat.current_handoffs(r.seat.launched())
         _public, why = handoff_refresh.explicit_handoff(r.seat, post.Store(runtime), expected=handoff_id)
         row = dict(reserved=data.get('reserved'), used=list(data.get('used') or []),
+                   voided=list(recorded['voided']) if recorded else [],
                    proved=handoff_refresh._reply_proved_before_disarm(r.seat, handoff_id), why=why,
                    accepted=handoff_refresh.accepted_keep(r.seat, handoff_id),
                    published=handoff_refresh.published_keep(r.seat, handoff_id, found))
@@ -92,6 +97,14 @@ def disarm_trace(r, monkeypatch, handoff_id, rejected=None):
 
 def reserved_before(step, reply_id):
     assert step['before']['reserved'] == reply_id and reply_id not in step['before']['used']
+
+
+def voided_before(step, reply_id):
+    """``begin`` has voided ``reply_id`` and the reservation still names it. No candidate remains."""
+    reserved_before(step, reply_id)
+    assert step['before']['proved'] is False and reply_id in step['before']['voided']
+    assert step['before']['why'] == PROOF
+    assert step['before']['accepted'] == (None, None) and step['before']['published'] == (None, None)
 
 
 def kept_across(step, reply_id):
@@ -390,9 +403,9 @@ def test_a_released_later_turn_is_voided_including_when_the_stop_is_cut_short(tm
 
 
 def test_an_unsettled_reply_is_not_preserved(tmp_path, monkeypatch):
-    """The open use rules the reply out. Neither the publication fallback at the start of the stop nor the last
-    binding brings it back: the act's preserved list is read as that last binding begins, and the binding's own
-    settle pair is what the stop then keeps."""
+    """The open use rules the reply out before down. begin then voids it, so the disarm sample already has no
+    candidate. Neither the publication fallback nor the last binding brings it back: the act's preserved list is
+    read as that last binding begins, and the binding's own settle pair is what the stop then keeps."""
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     _, reply = counted(r, monkeypatch)
@@ -400,6 +413,11 @@ def test_an_unsettled_reply_is_not_preserved(tmp_path, monkeypatch):
     handoff_refresh._save(runtime, dict(version=1, seat='worker', order='ord-elsewhere', handoff='ord-other',
                                        phase='starting', at=post.now().isoformat(),
                                        launch=compaction.launch_key(r.seat), why='asked'))
+    store = post.Store(runtime)
+    _candidate, why = handoff_refresh._explicit_handoff(r.seat, store, expected=reply.id, own=None)
+    assert _candidate is None and why == handoff_refresh.COUNTED_UNSETTLED
+    named, named_why = handoff_refresh.explicit_handoff(r.seat, store, expected=reply.id)
+    assert named is None and named_why == handoff_refresh.COUNTED_UNSETTLED
     trace = disarm_trace(r, monkeypatch, reply.id)
     seen = {}
     real = r.seat._final_down_binding
@@ -413,9 +431,7 @@ def test_an_unsettled_reply_is_not_preserved(tmp_path, monkeypatch):
     monkeypatch.setattr(r.seat, '_final_down_binding', binding)
     r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
     step = trace['steps'][0]
-    reserved_before(step, reply.id)
-    assert step['before']['proved'] is False and step['before']['why'] == handoff_refresh.COUNTED_UNSETTLED
-    assert step['before']['published'] == (None, None)
+    voided_before(step, reply.id)
     assert step['after']['proved'] is False and step['after']['published'] == (None, None)
     assert step['after']['why'] == USED and reply.id in step['after']['used']
     found, keep = seen['settle']

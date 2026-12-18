@@ -18,7 +18,7 @@ from quarterdeck.ship import ShipError
 from quarterdeck.tmux import Pane
 
 from .test_counted_stop_recovery import (SYSTEMS, USED, codex, counted, disarm_trace, fresh_opening, kept_across,
-                                         reserved_before)
+                                         reserved_before, voided_before)
 from .test_restart_input_proof import publish_reply
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -128,14 +128,15 @@ def test_a_bare_index_a_late_attempt_or_another_seats_attempt_does_not_count(tmp
     assert why == STALE
     data = compaction.load(r.ship.runtime, 'worker')
     assert data['ready'] is None and data['attestation'] is None and data['transition'] is None
-    candidate, wrapped = handoff_refresh.explicit_handoff(r.seat, post.Store(r.ship.runtime))
+    store = post.Store(r.ship.runtime)
+    candidate, wrapped = handoff_refresh.explicit_handoff(r.seat, store)
     assert candidate is None and wrapped == STALE
+    named, named_why = handoff_refresh.explicit_handoff(r.seat, store, expected=reply.id)
+    assert named is None and named_why == STALE
     trace = disarm_trace(r, monkeypatch, reply.id)
     stop(r, monkeypatch, launched)
     step = trace['steps'][0]
-    reserved_before(step, reply.id)
-    assert step['before']['proved'] is False and step['before']['why'] == STALE
-    assert step['before']['published'] == (None, None)
+    voided_before(step, reply.id)
     assert step['after']['proved'] is False and step['after']['why'] == USED
     assert step['after']['published'] == (None, None) and reply.id in step['after']['used']
     recorded = override_stop.load(r.ship.runtime, 'worker')
