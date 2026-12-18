@@ -1604,7 +1604,8 @@ def _apply_move(service, seat, state, observed, destination, version, side, comm
                 raise Held('the launch, native history or quiet observation changed at the last check')
             if not observed.get('source_down'):
                 stop_started = True
-                seat._relaunch_down()
+                with seat._scoped_destination(resume=True):
+                    seat._relaunch_down()
             from .seat import process_alive
             if (tended_sync.seat_live(seat)[0] != 'down' or seat.launched() is not None
                     or process_alive(observed['origin']['pid'], observed['origin']['start'])):

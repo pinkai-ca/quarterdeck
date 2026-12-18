@@ -957,7 +957,12 @@ def enqueue(runtime, kind, data, *, name=None):
                 context[key] = data.pop(key)
         data.pop('requested_at', None)  # never the filer's: the asked time is stamped here
         data.pop('own', None)  # the proof is made here, into the metadata alone; never carried in the body
-        if context.get('caller') is not None and context['caller'] == data.get('seat'):
+        data.pop('caller_proof', None)  # a body's proof is never authority; enqueue makes the one it keeps
+        from . import counted_approval
+        # An approved route is refused here, before the request folder or either file exists.
+        context.update(counted_approval.prepare_enqueue(runtime, data, context))
+        if (context.get('caller') is not None and context['caller'] == data.get('seat')
+                and 'own' not in context):
             context['own'] = own_proof(data['seat'], context.get('origin'))
     elif kind == 'recover':
         # The caller, its launch and the step bound at filing go into the metadata alone; the caller's proof that this

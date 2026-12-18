@@ -2712,8 +2712,42 @@ class Service:
 
         Without classified person-input evidence the existing exact-asking-turn rule still decides.
         """
-        from . import request_queue
+        from . import counted_approval, request_queue
         meta = getattr(self, 'request_metadata', {})
+        if not isinstance(meta, dict):
+            meta = {}
+        # The payload route and the metadata route are compared before either is merged over the other. A marked
+        # route is this counted start or a refusal, before require_clear and pin_restart, and never an ordinary
+        # relaunch when the ready branch is gone.
+        if counted_approval.marked(data, meta):
+            self.request_own = False
+            refusal = counted_approval.dispatch_refusal(self, data, meta)
+            name = data['seat'] if isinstance(data.get('seat'), str) else '?'
+            seat = None
+            try:
+                seat = self.seat(data['seat'])
+                name = seat.name
+                origin = request_queue.launch_binding(seat)
+                merged = {key: value for key, value in data.items()
+                          if key not in ('caller', 'own', 'expected_handoff', 'caller_proof')}
+                merged.update(meta)
+                self.request_own = request_queue.proved_own(name, merged, origin)
+            except Exception:
+                self.request_own = False
+                if refusal is None:
+                    refusal = counted_approval.REFUSED
+            if refusal is not None:
+                return f'refused: {name}: {refusal}'
+            expected = meta.get('expected_handoff')
+            if seat is None or not isinstance(expected, str) or not expected:
+                return f'refused: {name}: {counted_approval.REFUSED}'
+            from . import handoff_refresh
+            if 'counted_record' not in meta:
+                record = handoff_refresh.joined_record(seat)
+                if record is None:
+                    return f'refused: {name}: {counted_approval.REFUSED}'
+                meta['counted_record'] = record
+            return self.relaunch(seat, False, counted=expected, counted_record=meta['counted_record'])
         # Who asked, and the proof that it was the seat itself, are read from the metadata enqueue wrote, never from
         # the body: a body's caller or proof can never stand where the metadata carries none.
         data = {**{key: value for key, value in data.items() if key not in ('caller', 'own', 'expected_handoff')},
@@ -3083,6 +3117,11 @@ class Service:
                 return f'refused: {seat.name}: its joined record changed; no deferred fresh start'
             acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=counted,
                                      counted_record=counted_record, metadata=getattr(self, 'request_metadata', None))
+            from . import counted_approval
+            approval = (acting.metadata or {}).get('approval') if isinstance(acting.metadata, dict) else None
+            if (isinstance(acting.metadata, dict) and acting.metadata.get('route') == counted_approval.ROUTE
+                    and isinstance(approval, str) and approval):
+                acting.approval = approval
         if pane is not None and not pane.dead:
             proved = reading if reading is not None else idle.reading(seat, explicit=True, relaunch=True)
             state, hold = proved

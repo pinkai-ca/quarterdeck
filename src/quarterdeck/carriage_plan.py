@@ -186,15 +186,20 @@ def in_hand(text: str | None, *, directory: Path, limit: int, inline_limit: int 
                 {'order.txt': text}, directory, limit)
 
 
-def publish(plan: Plan) -> None:
-    """Atomically publish one complete private generation; never rewrite an earlier one."""
+def fits(plan: Plan) -> None:
+    """The opening and file limits ``publish`` enforces, without writing the generation."""
     if size(plan.opening) > plan.limit or any(size(text) > plan.limit for name, text in plan.files.items() if name != 'handoff.txt'):
         raise ImpossibleBudget('thread index exceeds carry_bytes')
-    if not plan.files:
-        return
     for name in plan.files:
         if Path(name).name != name or name in ('.', '..'):
             raise ValueError('carriage file name must be a plain basename')
+
+
+def publish(plan: Plan) -> None:
+    """Atomically publish one complete private generation; never rewrite an earlier one."""
+    fits(plan)
+    if not plan.files:
+        return
     stage = Path(tempfile.mkdtemp(prefix='.carriage-', dir=plan.directory.parent))
     try:
         for name, text in plan.files.items():

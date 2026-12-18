@@ -17,6 +17,9 @@ no longer be used, or when a fresh start takes it over into its own launch and t
 fails (failed). Ordinary delivery then resumes by its own arrival and retry paths. One hold per request and per
 handoff, never extended: a second qualifying handoff while one runs arms nothing. A hold file that cannot be read
 holds nothing, authorizes no fresh start and says so on the status line; cancel ends it.
+
+A hold ends when the launch changes. One nested compaction-resume publication does not extend the hold or hold
+ordinary delivery on the new launch.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ HOLD = timedelta(minutes=10)
 STATES = ('holding', 'taken', 'expired', 'cancelled', 'failed', 'done')
 ENDED = ('expired', 'cancelled', 'failed', 'done')
 OWNERS = ('refresh', 'compaction')  # the record that owns the request the handoff answers
+RESUME_KIND = 'compaction-resume'  # one renewed publication on a later launch; not a second hold
 KEPT = 32  # the handoffs and requests a seat has armed holds with, newest last: none arms a second
 LINE = '{seat}: asked, deliveries held for fresh start'  # the seat was asked for its handoff and has given it
 UNREADABLE = '{seat}: delivery hold unreadable; deliveries go on and it authorizes no fresh start'
@@ -86,6 +90,47 @@ def _posting_turn(turn):
             and (turn.get('input_at') is None or _moment(turn['input_at']) is not None))
 
 
+def _launch_shape(value):
+    if not isinstance(value, dict) or set(value) != {'pane', 'pid', 'at'}:
+        raise ValueError('delivery hold resume publication')
+    if any(value[key] in (None, '') for key in ('pane', 'pid', 'at')):
+        raise ValueError('delivery hold resume publication')
+
+
+def _resume_form(data, proof):
+    """The one nested compaction-resume publication, or ValueError. A same-launch publication has no kind.
+
+    The keys are the discriminator, the handoff, the request, the owner, the new launch, the prior launch, the
+    digest, the time and the posting turn. A nonempty clearance digest may be added later, and nothing else.
+    The prior launch is the hold's own launch and differs from the new one. The turn names its start, its input
+    time, its record and its conversation. This reads no boot: a reboot must not make an ordinary hold unreadable.
+    """
+    keys = {'kind', 'handoff', 'request', 'owner', 'launch', 'prior_launch', 'digest', 'at', 'turn'}
+    present = set(proof)
+    if present != keys and present != keys | {'clear_report'}:
+        raise ValueError('delivery hold resume publication')
+    if proof.get('kind') != RESUME_KIND:
+        raise ValueError('delivery hold resume publication')
+    if 'clear_report' in proof and (not isinstance(proof.get('clear_report'), str) or not proof['clear_report']):
+        raise ValueError('delivery hold resume publication')
+    _launch_shape(proof.get('launch'))
+    _launch_shape(proof.get('prior_launch'))
+    if proof['prior_launch'] != data['launch'] or proof['launch'] == data['launch']:
+        raise ValueError('delivery hold resume publication')
+    if proof.get('request') != data['request'] or proof.get('owner') != data['owner']:
+        raise ValueError('delivery hold resume publication')
+    if not isinstance(proof.get('handoff'), str) or not proof['handoff'] or proof['handoff'] in data['used']:
+        raise ValueError('delivery hold resume publication')
+    if not isinstance(proof.get('digest'), str) or not proof['digest']:
+        raise ValueError('delivery hold resume publication')
+    turn = proof.get('turn')
+    if (not _posting_turn(turn) or turn.get('input_at') is None or not isinstance(turn.get('start'), str)
+            or not turn['start'] or not isinstance(turn.get('conversation'), str) or not turn['conversation']):
+        raise ValueError('delivery hold resume publication')
+    if _moment(proof['at']) < _moment(data['at']):
+        raise ValueError('delivery hold resume publication')
+
+
 def load(runtime, seat) -> dict | None:
     """The seat's hold, or None; any field out of form reads as unreadable (ShipError), never another error."""
     try:
@@ -109,7 +154,12 @@ def load(runtime, seat) -> dict | None:
             raise ValueError('delivery hold posting turn')
         if 'publication' in data:
             proof = data['publication']
-            if (not isinstance(proof, dict) or any(proof.get(key) != data[key] for key in ('launch', 'request', 'owner'))
+            if not isinstance(proof, dict):
+                raise ValueError('delivery hold successor publication')
+            if 'kind' in proof:
+                # A changed launch is readable only as this strict proof. Three matching fields are not enough.
+                _resume_form(data, proof)
+            elif (any(proof.get(key) != data[key] for key in ('launch', 'request', 'owner'))
                     or not isinstance(proof.get('handoff'), str) or proof['handoff'] in data['used']
                     or not isinstance(proof.get('digest'), str) or _moment(proof['at']) < _moment(data['at'])
                     or not _posting_turn(proof.get('turn')) or proof['turn'].get('input_at') is None):
@@ -357,8 +407,22 @@ def confirmed(runtime, message, proof):
             data = compaction.load(runtime, name)
             request = compaction._request(name, data) if data else None
             store = post.Store(runtime)
+            # A renewed publication is posted on the later launch, after the request. The original launch's
+            # reply keeps the request-after-launch rule. Both still finish inside this same deadline.
+            resume_kind = evidence.get('kind') == RESUME_KIND
+            if resume_kind:
+                launch_at = _moment(evidence['launch']['at'])
+                live = seat.launched()
+                posted_in_time = request is not None and request.at < launch_at <= message.at
+                resumed = (posted_in_time and live is not None and evidence.get('prior_launch') == held['launch']
+                           and handoff_refresh.resume_transition(
+                               runtime, name, data, evidence['launch'], request, message)
+                           and handoff_refresh.resume_carried(seat, live, request, message))
+            else:
+                posted_in_time = request is not None and _moment(origin['at']) <= request.at < message.at
+                resumed = True
             proved_now = (request is not None and request.id == message.re
-                          and _moment(origin['at']) <= request.at < message.at
+                          and posted_in_time and resumed
                           and data['source_launch'] == compaction.launch_key(seat)
                           and post._same_stored(store, request, request.to_json()) == 'same'
                           and post._same_stored(store, message, message.to_json()) == 'same'
@@ -402,13 +466,41 @@ def arm(runtime, store, message, request, *, owner, operator, now, turn=None) ->
 
 
 def publication(data, handoff):
-    """Publication evidence for this handoff. A successor proof does not reopen a delivery hold."""
+    """Publication evidence for this handoff. A successor proof does not reopen a delivery hold.
+
+    A nested compaction-resume proof is evidence while the hold is holding or expired. It is not evidence once
+    the hold is cancelled: a cancel does not authorize a start. A same-launch publication, which has no kind,
+    keeps the cancelled behavior it had.
+    """
     if data is None or data['state'] in ('taken', 'done', 'failed') or data.get('started'):
         return None
     offered = data.get('publication', data)
+    if offered.get('kind') == RESUME_KIND and data['state'] == 'cancelled':
+        return None
     if (offered.get('handoff') != handoff or offered is data and data['state'] == 'cancelled'):
         return None
     return offered
+
+
+def current_resume(data, ending=None):
+    """The nested compaction-resume proof when the hold is holding or expired, else None.
+
+    ``ending``, when given, is the launch that proof has to name. Taken, done, failed, started and cancelled
+    holds, and a proof that is not the strict form, are None. This does not raise, and it does not revive a
+    delivery: the hold's own launch is still the one ordinary delivery reads.
+    """
+    if not isinstance(data, dict) or data.get('state') not in ('holding', 'expired') or data.get('started'):
+        return None
+    proof = data.get('publication')
+    if not isinstance(proof, dict) or proof.get('kind') != RESUME_KIND:
+        return None
+    try:
+        _resume_form(data, proof)
+    except (ValueError, TypeError, KeyError):
+        return None
+    if ending is not None and proof.get('launch') != ending:
+        return None
+    return proof
 
 
 def published_reply(data) -> str | None:
@@ -461,6 +553,75 @@ def _replace_publication(runtime, store, seat, message, request, owner, turn, *,
     save(runtime, seat.name, prior)
 
 
+def _publish_resume(runtime, store, seat, message, request, owner, turn, *, now):
+    """Record one renewed compaction publication on a later launch. The hold itself is not rearmed.
+
+    Nothing else of the hold changes: not its launch, deadline, state, history, boot, used list or clearance.
+    The write is refused unless every one of these holds: the hold is still holding and never started, its
+    original window is still open, it is this compaction request, its boot is nonempty and still this boot,
+    the live launch is complete and different, the handoff is newer than the publication already recorded,
+    no use of the request is unknown, spent or open, the journal reserves this handoff, and the live launch
+    is the joined same-conversation resume whose index receipt carries the request. A second call for the
+    same handoff writes nothing. A strictly newer handoff may replace this publication.
+
+    The original window is ten minutes from the first handoff and is not extended. If that window has elapsed,
+    or the state is already expired, before the renewed handoff is admitted, this writes nothing. The smallest
+    safe remedy, not implemented here, is a separate immutable proof that is not the delivery hold, so expiry
+    cannot block the proof and cannot revive deliveries.
+
+    A resume launch receipts carried messages. A request that is already closed is not among the open roots, so
+    the launch writes no index receipt for it and this writes nothing unless a receipt is already on file. A
+    missing receipt does not count. The smallest safe remedy, not implemented here, is to receipt the journal's
+    compaction request when a resume launch indexes its opening, even when that request is closed.
+    """
+    from . import compaction, handoff_refresh
+
+    if owner != 'compaction':
+        return
+    prior = load(runtime, seat.name)
+    if prior is None:
+        return
+    current = launch(runtime, seat.name)
+    if (current is None or any(current[key] in (None, '') for key in ('pane', 'pid', 'at'))
+            or current == prior['launch']):
+        return  # the same launch keeps _replace_publication, which has no discriminator
+    if (prior['state'] != 'holding' or prior.get('started') or not now < _moment(prior['until'])
+            or prior['owner'] != 'compaction' or prior['request'] != request.id
+            or not prior.get('boot') or prior['boot'] != (boot() or '')
+            or message.id in prior['used']):
+        return
+    if (not isinstance(turn, dict) or turn.get('input_at') is None
+            or not isinstance(turn.get('start'), str) or not turn['start']
+            or not isinstance(turn.get('record'), str) or not turn['record']
+            or not isinstance(turn.get('conversation'), str) or not turn['conversation']):
+        return
+    launched = seat.launched()
+    if (launched is None or turn['start'] != launched.start
+            or (launched.pane, launched.pid, launched.at) != (current['pane'], current['pid'], current['at'])):
+        return
+    if any(use['phase'] == 'unknown' or (use.get('order') == request.id
+           and not (use['phase'] == 'refused' and use.get('unspent') is True))
+           or use.get('seat') == seat.name and handoff_refresh._open_use(use, seat)
+           for use in handoff_refresh.records(runtime)):
+        return
+    try:
+        old = store.get(prior.get('publication', prior)['handoff'])
+    except (OSError, ShipError, TypeError, KeyError):
+        return
+    if message.at <= old.at:
+        return
+    journal = compaction.load(runtime, seat.name)
+    if not handoff_refresh.threshold_reserves(seat, request, message, journal):
+        return
+    if (not handoff_refresh.resume_transition(runtime, seat.name, journal, current, request, message)
+            or not handoff_refresh.resume_carried(seat, launched, request, message)):
+        return
+    prior['publication'] = dict(kind=RESUME_KIND, handoff=message.id, request=request.id, owner='compaction',
+                                launch=dict(current), prior_launch=dict(prior['launch']), digest=digest(message),
+                                at=now.isoformat(), turn=json.loads(json.dumps(turn)))
+    save(runtime, seat.name, prior)
+
+
 def admitting(runtime, store, message) -> None:
     """Consume the post's sidecar under admission after publication.
 
@@ -472,11 +633,19 @@ def admitting(runtime, store, message) -> None:
     if (reference := compaction.clear_report_handoff(message)) is not None:
         try:
             held = load(runtime, message.sender)
-            if (held is not None and held['owner'] == 'compaction' and held['request'] == message.re
-                    and held['launch'] == launch(runtime, message.sender)):
-                candidate = held.get('publication', held)['handoff']
-                evidence = publication(held, candidate)
-                if (evidence is not None and reference in (candidate, post.short_of(candidate))
+            current = launch(runtime, message.sender)
+            if (held is not None and current is not None and held['owner'] == 'compaction'
+                    and held['request'] == message.re):
+                # The same launch keeps the publication it already has. A renewed proof binds this report to
+                # that publication alone, and never copies a clearance the original hold recorded.
+                if held['launch'] == current:
+                    candidate = held.get('publication', held)['handoff']
+                    evidence = publication(held, candidate)
+                else:
+                    evidence = current_resume(held, current)
+                    candidate = evidence['handoff'] if evidence is not None else None
+                if (evidence is not None and candidate is not None
+                        and reference in (candidate, post.short_of(candidate))
                         and 'clear_report' not in evidence and proved(runtime, message, proof, clearance=True)):
                     evidence['clear_report'] = digest(message)
                     save(runtime, message.sender, held)
@@ -493,6 +662,8 @@ def admitting(runtime, store, message) -> None:
                                              turn=proof['turn']) is None:
             try:
                 _replace_publication(runtime, store, seat, message, request, owner, proof['turn'], now=now)
+                if owner == 'compaction':
+                    _publish_resume(runtime, store, seat, message, request, owner, proof['turn'], now=now)
             except (OSError, ShipError):
                 pass  # publication is durable. Without this additional proof the newer handoff will not count.
 

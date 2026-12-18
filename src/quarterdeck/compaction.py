@@ -997,9 +997,34 @@ class ReplyChoice:
 
 
 LAUNCH_KEYS = ('pane', 'pid', 'at')
+LIVE = object()  # current_reply loads the live journal and hold; None is a real projected absence
 
 
-def current_reply(seat, store, roots, refused):
+def _resume_borne(seat, hold, proof, request, data, ending, launch) -> bool:
+    """Whether the journal and the live launch bear out a nested publication that names this ending launch."""
+    from . import delivery_hold, handoff_refresh
+    if request is None or hold.get('request') != request.id or proof.get('prior_launch') != hold.get('launch'):
+        return False
+    turn = proof.get('turn') if isinstance(proof.get('turn'), dict) else {}
+    if turn.get('start') != ending.get('start'):
+        return False
+    if not hold.get('boot') or hold['boot'] != (delivery_hold.boot() or ''):
+        return False
+    counted = (data or {}).get('source_launch')
+    if not isinstance(counted, dict) or any(counted.get(key) != launch[key] for key in LAUNCH_KEYS):
+        return False
+    live = seat.launched()
+    if live is None or (live.pane, live.pid, live.at) != (launch['pane'], launch['pid'], launch['at']):
+        return False
+    try:
+        reply = post.Store(seat.ship.runtime).get(proof['handoff'])
+    except (OSError, ShipError, ValueError, TypeError, KeyError):
+        return False
+    return (handoff_refresh.resume_transition(seat.ship.runtime, seat.name, data, launch, request, reply)
+            and handoff_refresh.resume_carried(seat, live, request, reply))
+
+
+def current_reply(seat, store, roots, refused, *, journal=LIVE, hold=LIVE):
     """What a fresh start with no handoff bound to it carries of the seat's replies to its compaction requests.
 
     The launch now ending is proved by identity (_ending_launch). The journal's request decides the start when it is
@@ -1014,20 +1039,24 @@ def current_reply(seat, store, roots, refused):
     handoff, and a refused reply is not typed; a note says so. No other order stands in. A reply to a compaction
     request is never the ordinary choice; where the journal cannot be read or the launch now ending cannot be
     identified, an open one holds the start, since whether it is current is unknown. With no request and no such
-    evidence the ordinary choice stands."""
-    try:
-        data = load(seat.ship.runtime, seat.name)
-    except ShipError:
-        return unreadable_journal_reply(seat, store, roots)
-    return _choose_reply(seat, store, roots, refused, data, None)
+    evidence the ordinary choice stands. ``journal`` and ``hold`` of ``LIVE`` read the files. None is a projected
+    absence, not an unreadable file. A dict is the preflight's view of one explicit fresh start after disarm."""
+    if journal is LIVE:
+        try:
+            data = load(seat.ship.runtime, seat.name)
+        except ShipError:
+            return unreadable_journal_reply(seat, store, roots, hold=hold)
+    else:
+        data = journal
+    return _choose_reply(seat, store, roots, refused, data, None, hold=hold)
 
 
-def unreadable_journal_reply(seat, store, roots):
+def unreadable_journal_reply(seat, store, roots, *, hold=LIVE):
     """Apply the same unknown-journal hold before retirement and at carriage, even for a refused reply."""
-    return _choose_reply(seat, store, roots, (), None, 'its compaction journal cannot be read')
+    return _choose_reply(seat, store, roots, (), None, 'its compaction journal cannot be read', hold=hold)
 
 
-def _choose_reply(seat, store, roots, refused, data, unknown):
+def _choose_reply(seat, store, roots, refused, data, unknown, *, hold=LIVE):
     from datetime import datetime
     from . import delivery_hold
     runtime, name = seat.ship.runtime, seat.name
@@ -1038,10 +1067,11 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
     asked = _compaction_requests(store, name, data)
     replies = [m for m in store.all() if m.kind == 'order' and m.sender == name and m.to == name and m.re in asked]
     excluded = {m.id for m in replies}
-    try:
-        hold = delivery_hold.load(runtime, name)
-    except ShipError:
-        hold = 'unreadable'
+    if hold is LIVE:
+        try:
+            hold = delivery_hold.load(runtime, name)
+        except ShipError:
+            hold = 'unreadable'
     if unknown is None and hold is None and not (data and data.get('request')):
         return ReplyChoice(excluded=excluded)  # no request and no hold: the ordinary choice, without compaction replies
     ending = _ending_launch(seat)
@@ -1081,6 +1111,16 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
             stored = None
         if stored != request:
             request = None
+    borne = False
+    if not ours and isinstance(hold, dict) and launch is not None:
+        # A nested proof that names this launch is kept. One that the journal does not bear out holds the start
+        # here, before the path that would drop another launch's hold as proving nothing.
+        resume_proof = delivery_hold.current_resume(hold, launch)
+        if resume_proof is not None:
+            if not _resume_borne(seat, hold, resume_proof, request, data, ending, launch):
+                raise held('its publication names the ending launch but the journal does not bear it out')
+            named = resume_proof['handoff']
+            borne = True
     current = request is not None and whole and {key: counted[key] for key in LAUNCH_KEYS} == launch
     if not current:
         if ours:
@@ -1102,8 +1142,8 @@ def _choose_reply(seat, store, roots, refused, data, unknown):
     if ours and hold['request'] != request.id:
         raise held(f'its delivery hold of the launch now ending names compaction request '
                    f'{post.short_of(hold["request"])}, not {request.short}')
-    if not ours:
-        hold, named = None, None  # another launch's: it proves nothing here
+    if not ours and not borne:
+        hold, named = None, None  # another launch's, and no renewed proof of this one: it proves nothing here
     elif hold['state'] in ('taken', 'failed') or hold.get('started') and hold['state'] == 'cancelled':
         raise held(f'the reply its compaction request {request.short} requires is in a start not yet settled')
     elif hold['state'] == 'done':
@@ -1257,7 +1297,7 @@ def _automatic_claim(seat):
 @resting_failover.reading_pass()
 def tick(seat, *, store=None):
     from . import ship_locks
-    from .seat import BusyHeld, TransitionBusy
+    from .seat import BusyHeld, FreshPreflight, TransitionBusy
     runtime = seat.ship.runtime
     if getattr(seat.spec, 'refresh', False) and seat.session.human:
         from . import auto_refresh
@@ -1272,6 +1312,7 @@ def tick(seat, *, store=None):
         return
     retry_available, lifecycle_taken = True, False
     auto_act = None
+    claimed_transition = None
     from . import auto_refresh
 
     def proved_observation(data, observation):
@@ -1354,6 +1395,8 @@ def tick(seat, *, store=None):
                     return
                 data['transition'] = dict(source=launch_key(seat), generation=data['generation'], handoff=data['reserved'],
                                           witness=data.get('witness'))
+                claimed_transition = dict(source=data['transition']['source'], generation=data['generation'],
+                                          handoff=data['reserved'])
                 data['reason'] = 'fresh transition claimed; waiting for proved successor'
                 save(runtime, seat.name, data)
             # The post stays held: an arrival waits (qd post's drop is saved at once) and belongs to the successor.
@@ -1362,7 +1405,13 @@ def tick(seat, *, store=None):
             try:
                 with relaunch_intent.section(None, seat, 'compaction', resume=False):  # a stop waits out the down and up
                     seat._accept_pool()  # a launch _up would refuse (a key missing or refused) leaves it running
-                    seat._relaunch_down()
+                    # No controller records a destination. The scope is this act's, and it unwinds with the block.
+                    with seat._scoped_destination(resume=False):
+                        try:
+                            seat._relaunch_down()
+                        except FreshPreflight as error:
+                            _release_preflight(seat, claimed_transition, error)
+                            return
                     if refused := seat.relaunch_refused():
                         raise ShipError(refused)
                     seat._up(resume=False)
@@ -1396,6 +1445,31 @@ def tick(seat, *, store=None):
             if data.get('source') and 'rewritten' in str(error):
                 data['error'] = str(error)
             save(runtime, seat.name, data)
+
+
+def _release_preflight(seat, written, error):
+    """Clear only the transition this tick wrote, when the refusal is proved and the old launch is still up.
+
+    A mismatch, a launch that is not that source, or a seat that is down leaves the transition. A failure to
+    read or write it leaves it too. This does not mark the reading unknown.
+    """
+    if not isinstance(written, dict):
+        return
+    try:
+        with post.admission(seat.ship.runtime, seat.name):
+            data = load(seat.ship.runtime, seat.name)
+            if not isinstance(data, dict) or not isinstance(data.get('transition'), dict):
+                return
+            live = data['transition']
+            if any(live.get(key) != written.get(key) for key in ('source', 'generation', 'handoff')):
+                return
+            if key_for(seat.launched()) != written.get('source') or not seat.is_up:
+                return
+            data['transition'] = None
+            data['reason'] = str(error)
+            save(seat.ship.runtime, seat.name, data)
+    except (OSError, ShipError):
+        return
 
 
 # Only the stable live fresh branch below can produce this pending reason.

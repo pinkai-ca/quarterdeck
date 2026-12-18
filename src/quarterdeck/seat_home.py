@@ -41,6 +41,21 @@ def _not_owned(home: Path, detail: str = '') -> ShipError:
                      "nothing was launched")
 
 
+def stated(home: Path) -> None:
+    """Read-only: a link, a non-directory or another owner refuses. Absence and a widened mode do not.
+
+    The launch's ``owner_only`` still makes a missing home and mends a widened mode. This reading is the part of
+    that proof that can be known before the stop, and it changes nothing.
+    """
+    home = Path(home)
+    try:
+        info = home.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise _not_owned(home)
+
+
 def require_built(home: Path) -> None:
     """Read-only: refuse an absent home in one line that names it. A link or a folder of another user is left to
     ``owner_only``, which the launch itself calls."""

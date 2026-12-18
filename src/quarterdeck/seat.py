@@ -84,6 +84,10 @@ class TransitionBusy(ShipError):
     """A relaunch found the seat's post admission held for its whole bounded wait: nothing of the seat was ended."""
 
 
+class FreshPreflight(ShipError):
+    """A fresh start's knowable refusal, proved before the old session ends. The launch stays up."""
+
+
 BUSY_WORDS = '{seat}: its post is busy for the moment, so nothing was ended; its program and window are as they were'
 # An automatic act (a move, a return, a fresh start) held by a busy post: nothing was ended, nothing set it aside, and
 # the next pass weighs it again from the start.
@@ -596,6 +600,9 @@ def _died_at_once(seat, pane, pane_id: str, program: str):
                     f"qd up {seat.name} tries again. It printed: {shown}")
 
 
+_LIVE = object()  # carriage loads the live journal and hold unless a projection is passed
+
+
 class Seat:
     _withdrawn_launch: Launched | None = None
     _check_opening_readiness = None  # set only by the temporary check that observes this launch
@@ -1020,7 +1027,8 @@ class Seat:
                     return None
             else:
                 self._accept_pool(selected, self.ship.pool(pool))
-        stopped = self._relaunch_down()
+        with self._scoped_destination(resume=resume, pool=pool, harness=selected.harness):
+            stopped = self._relaunch_down()
         with self._starting_on(pool):
             proof = stopped + '\n' + self._up(resume=resume, observation=observation, target=target)
         return proof if resume else f'{proof} · {resume_target.NEW_CONVERSATION}'
@@ -1648,7 +1656,8 @@ class Seat:
             return start(resume=resume, target=prepared)  # nothing chosen: the launch is as it always was
         observation = self._observe_selection(selected, self.ship.pool(target))
         if prior_launch is not None:
-            self._relaunch_down()  # retain the old record and reseed its source pool before changing selection
+            with self._scoped_destination(resume=resume, pool=target, harness=selected.harness):
+                self._relaunch_down()  # retain the old record and reseed its source pool before changing selection
             if recorded and self.launched() is not None:
                 raise ShipError(self.relaunch_refused() or f'{self.name}: old launch still retained')
         started = start(resume=resume, observation=observation, target=prepared, destination=target)
@@ -2246,7 +2255,7 @@ class Seat:
     def first_message(self, *, resume_id: str | None = None) -> tuple[str | None, list[post.Message]]:
         """Preview the policy-bounded first message without publishing its files."""
         from . import carriage_plan
-        carriage = self.carriage(resume_id=resume_id)
+        carriage = self.carriage_preview(resume_id=resume_id)
         if carriage.in_hand:
             planned = carriage_plan.in_hand(carriage.text, directory=self.folder / carriagemod.FOLDER / 'preview',
                                             limit=getattr(self.ship, 'carry_bytes', shipmod.CARRY_BYTES))
@@ -2267,7 +2276,13 @@ class Seat:
             return carriagemod.Carriage(None, [])
         return self.carriage(resume_id=resume_id, brief_at=datetime.now(timezone.utc))
 
-    def carriage(self, *, resume_id: str | None = None, brief_at=None) -> carriagemod.Carriage:
+    def carriage_preview(self, *, resume_id: str | None = None, brief_at=None, journal=_LIVE, hold=_LIVE
+                         ) -> carriagemod.Carriage:
+        """The carriage decision without claiming a reading or publishing a file."""
+        return self.carriage(resume_id=resume_id, brief_at=brief_at, journal=journal, hold=hold, claim=False)
+
+    def carriage(self, *, resume_id: str | None = None, brief_at=None, journal=_LIVE, hold=_LIVE,
+                 claim: bool = True) -> carriagemod.Carriage:
         """Index incoming work and outgoing waits; a fresh start includes the newest eligible handoff in full.
 
         Closed obligations never return through unread or unconfirmed transport
@@ -2287,11 +2302,13 @@ class Seat:
         with post.admission(self.ship.runtime, self.name):
             # law: context-is-cache -- what the seat printed whole with qd thread is receipted here, by this unjailed
             # qd, before the index is built, so a reading made before this launch is dated before it.
-            try:
-                post_reads.take(self.ship.runtime, self.name, lambda: (
-                    message.id for message in store.all() if self.name in (message.sender, message.to)))
-            except Exception as error:  # a claim never stops a launch: the index is built without it
-                post_reads.refused(self.ship.runtime, self.name, f'taking its claim failed ({error!r})')
+            # A preview takes the same lock and claims nothing.
+            if claim:
+                try:
+                    post_reads.take(self.ship.runtime, self.name, lambda: (
+                        message.id for message in store.all() if self.name in (message.sender, message.to)))
+                except Exception as error:  # a claim never stops a launch: the index is built without it
+                    post_reads.refused(self.ship.runtime, self.name, f'taking its claim failed ({error!r})')
             chosen = self._carry_selection(store, attempts, resume_id, brief_at)
             refused, history, latest, queued, outstanding = (chosen.refused, chosen.history, chosen.latest,
                                                              chosen.queued, chosen.outstanding)
@@ -2324,7 +2341,10 @@ class Seat:
                 # compaction request, marked or not, or none; never an older order in its place, nor another
                 # generation's compaction reply as the ordinary choice (compaction.current_reply).
                 from . import compaction
-                reply = compaction.current_reply(self, store, selection.roots, refused)
+                journal_arg = compaction.LIVE if journal is _LIVE else journal
+                hold_arg = compaction.LIVE if hold is _LIVE else hold
+                reply = compaction.current_reply(self, store, selection.roots, refused,
+                                                 journal=journal_arg, hold=hold_arg)
                 excluded = set(refused) | reply.excluded
             if reply is not None and reply.required:
                 handoff = reply.handoff
@@ -3067,6 +3087,115 @@ class Seat:
         with jail_end.stopping(self.trusted):
             return self._end_down(launched, pane, program, tree, relaunch)
 
+    @contextmanager
+    def _scoped_destination(self, *, resume, pool=None, harness=None):
+        """The destination this one act admits. It unwinds when the act does, including a missing controller."""
+        from types import SimpleNamespace
+        prior = getattr(self, '_act_destination', None)
+        self._act_destination = SimpleNamespace(
+            resume=bool(resume),
+            pool=self.pool.name if pool is None else pool,
+            harness=self.spec.harness if harness is None else harness)
+        try:
+            yield self._act_destination
+        finally:
+            if prior is None:
+                self._act_destination = None
+            else:
+                self._act_destination = prior
+
+    def _fresh_preflight_due(self, relaunch: bool) -> bool:
+        """A fresh relaunch whose destination is known. A resume, an ordinary down and a missing decision are not."""
+        dest = getattr(self, '_act_destination', None)
+        return bool(relaunch and dest is not None and not dest.resume)
+
+    def _carriage_projection(self):
+        """The journal and hold an explicit fresh start's carriage will see after disarm. Live otherwise.
+
+        ``release`` appends the reserved reply to used. Only an active holding hold is shown as taken. A hold
+        that is already taken or failed, and one that is not active, stays the live record.
+        """
+        from . import compaction, delivery_hold
+        proving = getattr(self, '_end_proof', None)
+        if proving is None or proving.get('verb') != 'fresh':
+            return compaction.LIVE, compaction.LIVE
+        try:
+            data = compaction.load(self.ship.runtime, self.name)
+        except ShipError as error:
+            raise FreshPreflight(str(error)) from error
+        journal = None
+        if data is not None:
+            journal = copy.deepcopy(data)
+            compaction.release(journal, 'ordinary lifecycle action; prepare a current handoff')
+            journal.pop('manual', None)
+            journal.pop('manual_attestation', None)
+            journal['transition'] = None
+        try:
+            active = delivery_hold.active(self.ship.runtime, post.Store(self.ship.runtime), self.name,
+                                          now=post.now())
+        except ShipError as error:
+            raise FreshPreflight(str(error)) from error
+        if isinstance(active, dict) and active.get('state') == 'holding':
+            held = copy.deepcopy(active)
+            held['state'] = 'taken'
+            return journal, held
+        return journal, compaction.LIVE
+
+    def _preflight_fresh(self, launched) -> None:
+        """Knowable refusals of this fresh start, before the old window is closed.
+
+        The destination is the one this act scoped. ``program_holds.blocked`` stays with the callers that
+        already read it. The automatic tick does not, so this check does not either. Version observation,
+        ``start_attempt.settle``, ``sandbox.check_own_work`` and ``seat_home.owner_only`` stay where they
+        already run: the first is slow and unread here, and the others write. What remains unknown until
+        after the stop is named on ``counted_approval``.
+        """
+        from . import carriage_plan, jail_end, program_rollout, recovery, seat_home, write_bound
+        from .carriage_plan import ImpossibleBudget
+        dest = self._act_destination
+        acting = None
+        proving = getattr(self, '_end_proof', None)
+        if proving is not None:
+            acting = proving.get('acting')
+        if acting is None:
+            acting = getattr(self, '_counted_act', None)
+        try:
+            if acting is not None and getattr(acting, 'approval', None):
+                from . import counted_approval
+                counted_approval.require_admission(self, acting)
+            selected = self.declaration.for_pool(dest.pool)
+            pool = self.ship.pool(dest.pool)
+            program_rollout.require_launch(self)
+            self._accept_pool(selected, pool)
+            launchable = getattr(self.tmux, 'launchable', None)
+            if launchable is not None:
+                launchable()
+            recovery.require_clear(self)
+            write_bound.require_clear(self)
+            if (sandbox := jail_end.held(self.trusted)) is not None:
+                raise ShipError(jail_end.words(self.name, sandbox) + "; the service's tick lifts it once they have")
+            reader = (self._adapter_for(selected, pool=pool) if self.fresh_only_reason()
+                      else self._adapter_for(selected))
+            if selected.remote_control and not getattr(reader, 'remote_control', False):
+                raise ShipError(f"{self.name}: remote_control = true, and {reader.name} has no Remote Control; "
+                                "select a harness that offers it or drop the key")
+            seat_home.stated(self.home)
+            journal, hold = self._carriage_projection()
+            preview = self.carriage_preview(journal=journal, hold=hold)
+            limit = getattr(self.ship, 'carry_bytes', shipmod.CARRY_BYTES)
+            directory = self.folder / carriagemod.FOLDER / ('0' * 24)
+            if preview.in_hand:
+                planned = carriage_plan.in_hand(preview.text, directory=directory, limit=limit)
+            else:
+                planned = carriage_plan.build(preview.rows, handoff=preview.text or '', header=preview.header,
+                                              directory=directory, limit=limit, history=preview.history,
+                                              idle=self._idle_line())
+            carriage_plan.fits(planned)
+        except FreshPreflight:
+            raise
+        except (ShipError, ImpossibleBudget) as error:
+            raise FreshPreflight(str(error)) from error
+
     def _end_down(self, launched, pane, program, tree, relaunch: bool) -> str:
         """The rest of down, while the sweep leaves this seat's sandbox to it."""
         from . import jail_end
@@ -3084,6 +3213,8 @@ class Seat:
             explicit_fresh = proving['verb'] == 'fresh'
             proving['ended'] = True  # proved once, for this act's one old program; a later down is not its to prove
         self._final_down_binding(launched)  # a guarded qd down's last check, before its window is closed
+        if self._fresh_preflight_due(relaunch):
+            self._preflight_fresh(launched)  # knowable refusals, before the window is closed
         self._retire_window(launched)
         if self.launched() != launched:
             raise ShipError(f"{self.name}: launch identity changed during retirement; launch retained")
@@ -3353,11 +3484,12 @@ class Seat:
                 observation = self._observe_selection()
                 from . import relaunch_intent
                 relaunch_intent.record_destination(self, resume, target=target)
-                return self._proved_line('restart', (
-                    self._relaunch_down() + "\n" + self._up(resume=resume, observation=observation, target=target)
-                    + (" · fresh: a hand starts fresh on every launch" if hand else
-                       " · fresh: a record of a launch that screened a pull request is still in its home"
-                       if screened else "")))
+                with self._scoped_destination(resume=resume):
+                    return self._proved_line('restart', (
+                        self._relaunch_down() + "\n" + self._up(resume=resume, observation=observation, target=target)
+                        + (" · fresh: a hand starts fresh on every launch" if hand else
+                           " · fresh: a record of a launch that screened a pull request is still in its home"
+                           if screened else "")))
 
     @contextmanager
     def _input_proved(self, verb: str) -> Iterator[None]:
@@ -3398,7 +3530,16 @@ class Seat:
     def fresh(self, *, explicit: bool = False, recheck=None, counted=None, counted_record=None, counted_act=None) -> str:
         """Relaunch without resume: a new conversation that begins with the brief and the open messages.
 
-        What waits in the program is proved as for restart (end_proof)."""
+        What waits in the program is proved as for restart (end_proof). The counted act stays visible to the
+        preflight, which runs before the old session ends, and is cleared when this call returns."""
+        self._counted_act = counted_act
+        try:
+            return self._fresh_body(explicit=explicit, recheck=recheck, counted=counted,
+                                    counted_record=counted_record, counted_act=counted_act)
+        finally:
+            self._counted_act = None
+
+    def _fresh_body(self, *, explicit, recheck, counted, counted_record, counted_act) -> str:
         from . import end_proof, handoff_refresh
         proving_input = end_proof.wanted()
         with self._lifecycle(resting_clear=True, disarm=not proving_input):
@@ -3478,7 +3619,8 @@ class Seat:
                 raise program_holds.Blocked(reason)
             observation = self._observe_selection()
             relaunch_intent.record_destination(self, False)
-            return self._relaunch_down() + "\n" + self._up(resume=False, observation=observation)
+            with self._scoped_destination(resume=False):
+                return self._relaunch_down() + "\n" + self._up(resume=False, observation=observation)
 
     @_transitional
     def _fresh_on_pool(self, pool: str) -> str:
@@ -3497,7 +3639,8 @@ class Seat:
             self.record()
             if self.launched() is None:
                 self._reseed_for_launch()
-            stopped = self._relaunch_down()
+            with self._scoped_destination(resume=False, pool=pool, harness=selected.harness):
+                stopped = self._relaunch_down()
             with self._starting_on(pool):
                 proof = stopped + '\n' + self._up(resume=False, observation=observation)
         return f'{proof} · {resume_target.NEW_CONVERSATION}'
@@ -3545,7 +3688,11 @@ class Seat:
             relaunch_intent.record_destination(self, True, pool=pool, harness=selected.harness, target=target)
         came_from = self.pool.name
         temporary = pool is not None and pool_plan.read(self).once
-        stopped = self._relaunch_down()
+        scope = dict(resume=True)
+        if pool is not None:
+            scope.update(pool=pool, harness=selected.harness)
+        with self._scoped_destination(**scope):
+            stopped = self._relaunch_down()
         with self._starting_on(pool) if pool is not None else nullcontext():
             proof = self._up(resume=True, observation=observation, target=target)
         if pool is not None:
@@ -3623,7 +3770,8 @@ class Seat:
             # Read again the step before the source is retired: the key waits, and the seat relaunches where it is.
             # Its caller records its own destination over this one before it ends anything.
             return None
-        stopped = self._relaunch_down()
+        with self._scoped_destination(resume=resume, pool=target, harness=selected.harness):
+            stopped = self._relaunch_down()
         with self._starting_on(target):
             proof = self._up(resume=resume, observation=observation, target=prepared)
         if not resume:

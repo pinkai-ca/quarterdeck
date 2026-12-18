@@ -463,6 +463,13 @@ relaunches with resume: the conversation continues in a new process.
 `qd fresh <seat>` relaunches without resume: a new conversation begins with the
 brief and the open messages. Nothing is typed to clear a seat.
 
+One counted fresh start of the sole systems seat can be approved once by a prior
+order to ship from the captain or the desk. The sole operations seat files that
+order's id on the existing relaunch request. The service binds the request, the
+reply, the ready revision, the caller and the current launch, and checks them
+again before the old session ends. A refusal at that check leaves the session up.
+No ordinary relaunch takes that route.
+
 `fresh = "after-order"` starts a seat fresh each time the seat's last open order
 closes and the closing turn ends, so every order begins on a clean context. The
 setting suits a worker, which takes one order at a time. A command seat is

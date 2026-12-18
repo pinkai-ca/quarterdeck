@@ -139,6 +139,10 @@ def records(runtime) -> list[dict]:
 def _shaped(data) -> bool:
     try:
         datetime.fromisoformat(data['at'])
+        # An approval id is optional. Present and not a nonempty string, the record is unreadable, so it counts
+        # as unknown rather than as a use a stricter reader could drop.
+        if 'approval' in data and (not isinstance(data.get('approval'), str) or not data['approval']):
+            return False
         return (isinstance(data, dict) and data.get('version') == 1 and data.get('phase') in PHASES
                 and all(isinstance(data.get(key), str) and data[key] for key in ('seat', 'order', 'handoff'))
                 and isinstance(data.get('launch'), (dict, type(None))) and isinstance(data.get('state', ''), str)
@@ -716,6 +720,13 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
         posting = evidence.get('turn', {})
         if held['boot'] != delivery_hold.boot() or posting.get('start', launch.start) != launch.start:
             return None, 'its counted handoff is stale: the posting launch is no longer current'
+        if evidence.get('kind') == 'compaction-resume':
+            # The nested proof is this launch's reply. The original publication is not a fallback.
+            ending = dict(pane=launch.pane, pid=launch.pid, at=launch.at)
+            if (evidence.get('prior_launch') != held['launch'] or not isinstance(data, dict)
+                    or not resume_transition(runtime, seat.name, data, ending, order, handoff)
+                    or not resume_carried(seat, launch, order, handoff)):
+                return None, 'its counted handoff is stale: the posting launch is no longer current'
         if datetime.fromisoformat(evidence['at']) < handoff.at:
             return None, 'its counted handoff has no proved publication after its post'
         return (order, handoff, evidence), None
@@ -847,6 +858,17 @@ def still_current(seat, handoff_id) -> bool:
     if (evidence is None or (evidence.get('request'), evidence.get('launch'), evidence.get('digest'))
             != (handoff.re, launch, delivery_hold.digest(handoff))):
         return False
+    if evidence.get('kind') == 'compaction-resume':
+        from . import compaction
+        try:
+            journal = compaction.load(runtime, seat.name)
+            request = post.Store(runtime).get(handoff.re)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
+            return False
+        if (evidence.get('prior_launch') != hold.get('launch')
+                or not resume_carried(seat, launched, request, handoff)
+                or not resume_transition(runtime, seat.name, journal, launch, request, handoff)):
+            return False
     if 'publication' in hold:
         try:
             original = post.Store(runtime).get(hold.get('handoff'))
@@ -971,8 +993,11 @@ def _threshold_report(store, seat, order, handoff, held, reports):
 
 def _can_take_over(seat, acting):
     """A direct caller or the service's enqueue evidence, never the daemon's own environment."""
-    from . import request_queue, tended_access
+    from . import counted_approval, request_queue, tended_access
 
+    # A marked approval is decided here, before a direct caller or a systems role can take the act over.
+    if counted_approval.marked_acting(acting):
+        return counted_approval.takeover_allowed(seat, acting)
     if getattr(acting, 'direct', False):
         caller = tended_access.caller()
         if caller == seat.name:
@@ -1025,6 +1050,10 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         return None, f'{order_id} is not a request to {seat.name} with the subject "{SUBJECT}"'
     if any(use.get('order') == order_id for use in uses):
         return None, f'request {order_id} was already used'
+    if getattr(acting, 'approval', None):
+        from . import counted_approval
+        if counted_approval.approval_used(uses, acting.approval, own=own):
+            return None, 'order already used'
     if any(use.get('seat') == seat.name and _open_use(use, seat) for use in uses):
         return None, f'an earlier fresh start of {seat.name} failed or is unsettled'
     reports = [reply for reply in store.replies(order) if reply.kind == 'report']
@@ -1176,6 +1205,11 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         verified = data['attestation']
         return True
 
+    if getattr(acting, 'approval', None):
+        # The ready branch itself. Readiness that has disappeared is a refusal, not an ordinary start.
+        from . import counted_approval
+        if counted_approval.bound_refusal(seat, acting, store, screen) is not None:
+            return None, counted_approval.REFUSED
     if held := lifecycle_hold(seat, acting=acting, published=published, takeover=take_over if threshold else None):
         return None, f'it is held: {held}'
     if explicit is not None:
@@ -1582,6 +1616,9 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
                    at=start.isoformat(), launch=launch, why=reason, count=count,
                    notices=[before_line(name, handoff.id, at=start, order_id=order_id, count=count,
                                         remote_input=remote_input)])
+        approval = getattr(acting, 'approval', None)
+        if isinstance(approval, str) and approval:
+            use['approval'] = approval
         if remote_input:
             use['remote_input'] = remote_input
         _save(service.runtime, use)  # one use, saved before the notice and the stop

@@ -402,6 +402,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--release', action='store_true',
                    help="the seat's own word, for its own request alone: apply at the end of this turn without "
                         "waiting for what the seat has running, which is lost")
+    p.add_argument('--approval-form', action='store_true',
+                   help='print the counted fresh-start approval form for the sole systems seat; post nothing')
+    p.add_argument('--approval',
+                   help='the full id of a prior order to ship that approves one counted fresh start')
     p = verb('cancel', cmd_cancel, 'cancel one request that the service has not yet taken, by its complete id')
     p.add_argument('request', metavar='REQUEST', help='the complete request id')
     p = verb("refresh", cmd_refresh, "start a seat fresh, through the service, on the handoff it posted for an exact "
@@ -1116,7 +1120,8 @@ def cmd_refresh(args: argparse.Namespace) -> str:
 
 def cmd_fresh(args: argparse.Namespace) -> str:
     return relaunch(load_ship(args), args.seat, resume=False, cancel=getattr(args, 'cancel', None),
-                    release=getattr(args, 'release', False))
+                    release=getattr(args, 'release', False), approval_form=bool(getattr(args, 'approval_form', False)),
+                    approval=getattr(args, 'approval', None))
 
 
 def cmd_cancel(args: argparse.Namespace) -> str:
@@ -1148,11 +1153,14 @@ def cmd_fresh_ready(args: argparse.Namespace) -> str:
 
 
 @lifecycle.explicit()
-def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, release=False) -> str:
+def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, release=False, *,
+             approval_form=False, approval=None) -> str:
     """Retain known-idle manual recovery; working seats use the service's queued proof. ``release`` is the
     seat's own word that what it has running may be lost: only the seat itself can give it, for itself."""
-    from . import request_queue, tended_access
+    from . import counted_approval, request_queue, tended_access
     target = this_seat(ship, name)
+    if (approval_form or approval) and (cancel is not None or release):
+        raise ShipError(counted_approval.REFUSED)
     if (actor := tended_access.actor()) is not None:
         # A tended ship's actor is judged for this seat before anything below changes its state: a seat in a
         # human's session keeps its hold and its intent. The service judges the request again when it comes.
@@ -1166,6 +1174,11 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
             answer += f'\n{target}: deliveries held for its fresh start resume now'
         return answer
     seat = seat_of(ship, target)
+    if approval_form:
+        return counted_approval.render(ship, seat.name)
+    if approval:
+        # Always the service, including a seat that is idle. Nothing is lifted and the cached handoff is not used.
+        return counted_approval.file_request(ship, seat, approval)
     if release and os.environ.get('QD_SEAT') != seat.name:
         raise ShipError(f"--release is {seat.name}'s own word: only {seat.name} itself can release what it has "
                         'running; nothing asked')
