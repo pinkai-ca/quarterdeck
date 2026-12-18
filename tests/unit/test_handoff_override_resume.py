@@ -349,6 +349,9 @@ def test_a_cut_short_resume_keeps_the_reply_until_the_retry_stops(tmp_path, monk
     assert override_stop.counts(runtime, 'worker', reply)
     assert delivery_hold.load(runtime, 'worker')['state'] == 'holding'
     assert handoff_refresh.still_current(r.seat, reply.id)
+    public, why = handoff_refresh.explicit_handoff(r.seat, post.Store(runtime), expected=reply.id)
+    assert public is None and why == USED
+    assert handoff_refresh.published_keep(r.seat, reply.id, {reply.id})[0] == reply.id
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     ending(monkeypatch, launched)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
