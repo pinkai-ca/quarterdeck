@@ -28,13 +28,19 @@ def posting(held, monkeypatch):
     monkeypatch.setattr(cli, 'load_ship', lambda args: ship)
     clock = [0.0]
     monkeypatch.setattr(delivery_hold, 'monotonic', lambda: clock[0])
+    # One filing for this post. Later sleeps only advance the clock, so a deadline that is never
+    # observed does not repeat the service pass. The next send files once for itself.
+    served = {'once': False}
 
     def publish(seconds):
         clock[0] += seconds
+        if served['once']:
+            return
         if w.before:
             w.before()
         with post.reading_pass(fresh=True):
             post.file_drops(post.Store(ship.runtime), ship)
+        served['once'] = True
         if w.after:
             w.after()
 
@@ -43,6 +49,7 @@ def posting(held, monkeypatch):
     w.before = w.after = None
 
     def send(body, marked=False, request=w.request):
+        served['once'] = False
         args = ['post', 'order', '--to', w.seat.name, '--re', request.short]
         if marked:
             args.append('--handoff')
@@ -404,12 +411,25 @@ def test_a_drop_filed_after_the_store_read_and_before_the_drop_scan_is_named_fro
 
     monkeypatch.setattr(post, '_own_drops', own_drops)
     monkeypatch.setattr(post.Store, '_load_current', load_current)
-    proofs = {path.name for path in delivery_hold.proofs(w.svc.runtime).glob('*.json')}
+    proof_dir = delivery_hold.proofs(w.svc.runtime)
+    proof_name = f'{own}.json'
+    before = {path.name for path in proof_dir.glob('*.json')}
+    assert proof_name in before and (proof_dir / proof_name).is_file()
+    proved = []
+    real_prove = delivery_hold.prove
+
+    def spy(ship, message, *args, **kwargs):
+        proved.append(message.id)
+        return real_prove(ship, message, *args, **kwargs)
+
+    monkeypatch.setattr(delivery_hold, 'prove', spy)
     again = w.send(body, marked=True)
+    after = {path.name for path in proof_dir.glob('*.json')}
     assert own not in seen['drops'] and own in seen['store']
     assert post.short_of(own) in again and 'not posted again' in again
     assert 'published' not in again and 'Protected work' not in again
-    assert {path.name for path in delivery_hold.proofs(w.svc.runtime).glob('*.json')} == proofs
+    assert proof_name not in after and after <= before and proved == []
+    assert not (proof_dir / proof_name).exists()
     assert [path.name for path in post.drop_dir(w.svc.runtime, w.seat.name).glob('*.json')] == []
     assert post.Store(w.svc.ship.runtime).get(own).body == body
 
