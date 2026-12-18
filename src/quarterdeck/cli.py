@@ -2067,9 +2067,13 @@ def cmd_post(args: argparse.Namespace) -> str:
                 proof = delivery_hold.posting_proof(target, message) if target else None
                 post.write_drop(ship.runtime, message)  # law: can-post
 
-            found = post.claim_same_handoff(store, message, publish)
+            try:
+                found = post.claim_same_handoff(store, message, publish)
+            except post.HandoffUnchecked:
+                return publication_unproved(message, written=False)
             if found is not None:
                 return not_posted_again(found)
+            # Only True is confirmation. FILING_PENDING is falsy and is not success.
             outcome = delivery_hold.confirmed(ship.runtime, message, proof)
             if outcome is True:
                 return (f'Handoff {message.id} published. For an explicit fresh start, only if no protected work is open, '
@@ -2077,7 +2081,7 @@ def cmd_post(args: argparse.Namespace) -> str:
                         f'Handoff: {message.id}\nProtected work: none open')
             if outcome is delivery_hold.FILING_PENDING:
                 return filing_pending(message)
-            return 'publication unconfirmed: post the handoff again or report'
+            return publication_unproved(message)
     if found := post.already_posted(store, message):
         return not_posted_again(found)
     if message.sender == seat_here and message.re:
@@ -2108,8 +2112,15 @@ def not_posted_again(found: post.Message) -> str:
 
 
 def filing_pending(message: post.Message) -> str:
-    """This drop was not proved in time. Name it and the request, and do not ask for another post."""
+    """This drop was not proved in time. Name it and the request. Pending is not unproved, and neither asks for another post."""
     return (f'filing pending for {message.id} on {message.re}: do not post again; '
+            f'check with qd thread {message.re}')
+
+
+def publication_unproved(message: post.Message, *, written: bool = True) -> str:
+    """This drop's proof is missing or refused. Name it and the request, and do not ask for another post."""
+    note = '' if written else ' nothing was written;'
+    return (f'publication unproved for {message.id} on {message.re}:{note} do not post again; '
             f'check with qd thread {message.re}')
 
 

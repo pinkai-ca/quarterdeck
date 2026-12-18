@@ -1331,7 +1331,8 @@ def same_handoff(store: Store, message: Message) -> Message | None:
     """The earliest pending or filed order with this sender, addressee, request, kind and body.
 
     Drops are read first, then a fresh store listing, so a filing that removes the drop between the two
-    readings is still named. A newer order with a different body is not this one. Nothing is written,
+    readings is still named. A failed read of the pending drops raises HandoffUnchecked and is not
+    treated as none. A newer order with a different body is not this one. Nothing is written,
     and a message is not a repeat of itself.
     """
     if message.kind != 'order' or not message.re or message.sender != message.to:
@@ -1342,7 +1343,7 @@ def same_handoff(store: Store, message: Message) -> Message | None:
         return (found.id != message.id and found.kind == message.kind and found.sender == message.sender
                 and found.to == message.to and found.re == message.re and found.body == message.body)
 
-    drops = [found for found in _own_drops(runtime, message.sender) if match(found)]
+    drops = [found for found in _own_drops(runtime, message.sender, strict=True) if match(found)]
     store._cache_at = None  # a filing that just landed has to be visible across the drop's removal
     _stored, replies = store._load_current()
     same = [found for found in (*drops, *replies.get(message.re, ())) if match(found)]
@@ -1351,15 +1352,35 @@ def same_handoff(store: Store, message: Message) -> Message | None:
     return min(same, key=lambda found: (found.at, found.id))
 
 
+class HandoffUnchecked(ShipError):
+    """The duplicate check did not finish. The caller writes nothing."""
+
+
+# The same bound as a ship lock (ship_locks.WAIT). This flock is not post admission and is not open-ended.
+HANDOFF_LOCK_WAIT = ship_locks.WAIT
+
+
 @contextmanager
 def _handoff_post_lock(runtime: Path, sender: str):
     """One seat's handoff check and drop write. Not post admission, so the service files meanwhile.
 
-    Released by the caller before any wait for publication. A link for the drop directory is a hold.
+    The wait is a nonblocking poll, the same practice as a ship lock, and it gives up at
+    HANDOFF_LOCK_WAIT. Released by the caller before any wait for publication. A link for the drop
+    directory is a hold. Contention raises HandoffUnchecked and the caller does not write.
     """
     descriptor = post_dir.open_directory(drop_dir(runtime, sender), create=True)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        deadline = time.monotonic() + max(0.0, HANDOFF_LOCK_WAIT)
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HandoffUnchecked(
+                        f'handoff check busy: lock still held after {HANDOFF_LOCK_WAIT:g}s; nothing written') from None
+                time.sleep(min(ship_locks.POLL, remaining))
         try:
             yield
         finally:
@@ -1372,7 +1393,8 @@ def claim_same_handoff(store: Store, message: Message, publish) -> Message | Non
     """Write this handoff only when no same one is pending or filed. Return the earlier one, or None.
 
     ``publish`` runs under the drop-directory flock, after the check, and is the only writer of this
-    drop. The flock ends before the caller waits on the service.
+    drop. The flock ends before the caller waits on the service. A busy flock or a failed read of the
+    pending drops raises HandoffUnchecked and does not call ``publish``.
     """
     with _handoff_post_lock(store.dir.parent.parent, message.sender):
         found = same_handoff(store, message)
@@ -1382,12 +1404,20 @@ def claim_same_handoff(store: Store, message: Message, publish) -> Message | Non
         return None
 
 
-def _own_drops(runtime: Path, seat: str) -> list[Message]:
-    """The messages still waiting in one seat's drop folder, by the no-follow walk; a name that is no message is skipped."""
+def _own_drops(runtime: Path, seat: str, *, strict: bool = False) -> list[Message]:
+    """The messages still waiting in one seat's drop folder, by the no-follow walk; a name that is no message is skipped.
+
+    A missing folder is none. With ``strict``, a failed read is HandoffUnchecked, never an empty list:
+    the handoff check must not treat an unreadable drop as absence and write another.
+    """
     folder = drop_dir(runtime, seat)
     try:
         files = post_dir.list_children(folder)
-    except (OSError, ShipError):
+    except FileNotFoundError:
+        return []
+    except (OSError, ShipError) as error:
+        if strict:
+            raise HandoffUnchecked('pending drops could not be read') from error
         return []
     found = []
     for name, kind in sorted(files):
@@ -1395,8 +1425,14 @@ def _own_drops(runtime: Path, seat: str) -> list[Message]:
             continue
         try:
             text = _read_regular(folder / name)
-            if text is not None:
-                found.append(Message.from_json(text))
+        except post_dir.ReadLimit:
+            raise
+        if text is None:
+            if strict and not _absent(folder / name):
+                raise HandoffUnchecked('pending drops could not be read')
+            continue
+        try:
+            found.append(Message.from_json(text))
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
     return found

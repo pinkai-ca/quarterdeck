@@ -295,21 +295,42 @@ def compaction_reply(runtime, message):
 # The worst measured release upper bound was 30.2s; one further slowest handoff hold, under 10s,
 # is the recheck allowance, rounded up. A check that finishes at the deadline is not confirmation.
 PUBLICATION_SECONDS = 40
-FILING_PENDING = 'filing-pending'  # the wait ended before publication was proved; never a clearance
+
+
+class _FilingPending:
+    """The deadline won. Falsy, so no truthy pending value can pass for a successful confirmation."""
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return 'filing-pending'
+
+
+FILING_PENDING = _FilingPending()  # the wait ended before publication was proved; never a clearance
 
 
 def confirmed(runtime, message, proof):
     """Wait outside admission. Only the service publishes. A prior reply is never evidence of this drop.
 
-    True when this drop is proved before the deadline. False when the proof is missing or refuses, which
-    grants no clearance. FILING_PENDING when the deadline, including the final check, arrives first.
+    True only when this drop's publication and every final check finish before the deadline. False when the
+    proof is missing, or this drop's own publication is observed and a check refuses while time remains.
+    Either refusal ends the wait at once and grants no clearance. FILING_PENDING when this drop's publication
+    is not observed before the deadline, and when a check finishes only as the deadline passes: the deadline
+    wins over that late failure. Another id, or the drop merely sitting in the store, is not a refusal.
     """
     from . import compaction, handoff_refresh, post, request_queue
 
+    # Known before any wait: there is no posting proof to confirm. Not a late check, and not pending.
     if not proof or not proof['turn'].get('input_at') or not proof['turn'].get('start'):
         return False
     deadline = monotonic() + PUBLICATION_SECONDS
     name = message.sender
+
+    def unfinished():
+        """A refusal proved while time remains ends the wait. At the deadline the result is pending."""
+        return False if monotonic() < deadline else FILING_PENDING
+
     try:
         while (remaining := deadline - monotonic()) > 0:
             held = load(runtime, name)
@@ -318,20 +339,21 @@ def confirmed(runtime, message, proof):
                 break
             sleep(min(0.1, remaining))
         else:
-            return FILING_PENDING
+            return FILING_PENDING  # this id was never the observed publication; do not guess from another id
 
+        # Publication of this drop is not confirmation. Every final check still has to pass, in time.
         origin = {key: proof['launch'][key] for key in compaction.LAUNCH_KEYS}
         if (not held['boot'] or held['boot'] != boot() or evidence['owner'] != 'compaction'
                 or evidence['request'] != message.re or evidence['launch'] != origin
                 or evidence['digest'] != proof['digest'] or evidence.get('turn') != proof['turn']
                 or _moment(evidence['at']) < message.at):
-            return False
+            return unfinished()
         # Rejoin once, after publication. Check both small journals again after that potentially slow read.
         # The read holds no post admission. The deadline still has to be ahead when the check finishes.
         with post.reading_pass(fresh=True):
             seat = proved(runtime, message, proof)
             if seat is None:
-                return False
+                return unfinished()
             data = compaction.load(runtime, name)
             request = compaction._request(name, data) if data else None
             store = post.Store(runtime)
@@ -345,10 +367,10 @@ def confirmed(runtime, message, proof):
                           and handoff_refresh.threshold_reserves(seat, request, message,
                                                                  compaction.load(runtime, name)))
             if not proved_now:
-                return False
+                return unfinished()
             return True if monotonic() < deadline else FILING_PENDING
     except (ShipError, OSError, ValueError, TypeError, KeyError):
-        return False
+        return unfinished()
 
 
 def arm(runtime, store, message, request, *, owner, operator, now, turn=None) -> dict | None:
