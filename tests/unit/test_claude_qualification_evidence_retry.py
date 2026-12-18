@@ -55,8 +55,9 @@ def details(names=('child', 'bash-restart', 'remote-cleanup'), **reasons):
     return [line_of(name, reasons.get(name.replace('-', '_'))) for name in names]
 
 
-def write_first(world):
-    """The first attempt's folder as the held 2.1.351 attempt's has it, by shape: every file synthetic."""
+def write_first(world, lines=None):
+    """The first attempt's folder as the held 2.1.351 attempt's has it, by shape: every file synthetic. LINES, where
+    given, are the result's details in place of 2.1.351's (another release's held shape)."""
     runtime, digest = world.origin.runtime, world.candidate.sha256
     pin = world.origin.program_pins[forms.PROGRAM]
     baseline = forms.Artifact(release._active_version(pin), pin.sha256)
@@ -74,7 +75,8 @@ def write_first(world):
         PRIVATE_HOME: forms.canonical({'contract': forms.CONTRACT, 'home': dict.fromkeys(HOME_STAGES, 'private')}),
         qualification.SUBSCRIPTION: qualification.Choice('secondary', (('secondary', 'room'),)).encoded(),
         'result.json': forms.canonical(dict(contract=forms.CONTRACT, state='held', stage='evidence',
-                                            details=details(), admission=None, usage=usage)),
+                                            details=details() if lines is None else list(lines),
+                                            admission=None, usage=usage)),
     }
     with release._directory(runtime) as top, release._state_folder(top) as source:
         with release._directory(source.path / 'qualifications', 0o700, create_in=source) as parent:

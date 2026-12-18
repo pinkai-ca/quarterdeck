@@ -1731,6 +1731,30 @@ EVIDENCE_CALLER = ('a retry of a first attempt held at evidence is taken only by
 EVIDENCE_NO_THIRD = 'a first attempt held at evidence has one reviewed retry and no third attempt'
 EVIDENCE_OTHER_DIGEST = 'a first attempt held at evidence is retried for one release only'
 EVIDENCE_CHANGED = 'the first attempt changed since its review'
+# The same whole plan held at evidence, for one more release, in a shape of its own: Claude Code 2.1.352's first
+# attempt (EVIDENCE_352_DIGEST) ran every stage in order, each by its exact ticket and every input's receipt saying
+# 'submitted', proved its private home, and held at evidence with exactly these eight cases as missing observation, in
+# contract order, and no other line: no remote hold, no rejection. Each release's entry reads its own lines alone, so
+# neither takes the other's shape, and nothing of 2.1.351's remote-cleanup hold is read for it. Its review line names
+# the baseline the first attempt ran and the eight cases besides the 2.1.351 line's values. One reviewed retry, by the
+# first officer, with the same affirmative no-remains check; no third attempt.
+EVIDENCE_352_DIGEST = '8bc94a846d365351c589c3e249b3c15de0f4fa7b17e32b903ad137d9cfdfa2fa'
+EVIDENCE_352_CASES = ('root-turn', 'queue-settlement', 'busy-watch', 'bash-timed', 'background-stop', 'child',
+                      'own-watch', 'bash-restart')
+EVIDENCE_352_REVIEW = ('claude release retry approved after evidence, missing observation of {cases}, no remains of '
+                       'the first attempt found: digest {digest} baseline {baseline} attempt 2 started {started} '
+                       'result {result} files {files} mend {mend} contract {contract}')
+
+
+def _case_lines_352(details) -> bool:
+    """The 2.1.352 hold's details exactly: the eight cases' missing-observation lines in contract order, as
+    state.missing() wrote them, and nothing else."""
+    return list(details) == [case_line(name, 'missing observation') for name in EVIDENCE_352_CASES]
+
+
+def _held_lines(digest, details) -> bool:
+    """The held lines this release's entry reads: 2.1.352's own for its digest, the 2.1.351 shape for every other."""
+    return _case_lines_352(details) if digest == EVIDENCE_352_DIGEST else _case_lines(details)
 
 
 def _case_lines(details) -> bool:
@@ -1805,7 +1829,7 @@ def _evidence_attempt(runtime, digest):
                                       result['admission']])
                  == forms.canonical([forms.CONTRACT, forms.CONTRACT, 'held', 'evidence', None])
                  and isinstance(result['details'], list) and all(type(line) is str for line in result['details'])
-                 and _case_lines(result['details'])
+                 and _held_lines(digest, result['details'])
                  and isinstance(socket, dict) and isinstance(socket.get('socket'), str) and socket['socket']
                  and evidence['socket.json']
                  == forms.canonical({'contract': forms.CONTRACT, 'socket': socket['socket']})
@@ -1823,7 +1847,7 @@ def _evidence_attempt(runtime, digest):
         raise RetryRefused(FIRST_NOT_RETRIABLE)
     if witnesses:
         raise RetryRefused(EVIDENCE_REMAINS)  # exactly this shape, its scratch outlived it: held; no other shape moves
-    if digest != EVIDENCE_DIGEST:
+    if digest not in (EVIDENCE_DIGEST, EVIDENCE_352_DIGEST):
         raise RetryRefused(EVIDENCE_OTHER_DIGEST)
     return (dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
                  result=hashlib.sha256(raws['result.json']).hexdigest()), started, inventoried, marks)
@@ -2033,8 +2057,8 @@ def _evidence_remains(runtime, digest, claim, marks) -> None:
 
 def evidence_preflight(runtime, digest=None) -> str:
     """The first officer's read-only preflight of the one evidence retry, rerunnable at any time: the exact shape and
-    the affirmative no-remains check, as the retry itself runs them, and the three values its review line binds. It
-    writes nothing and claims nothing; a refusal is returned as its reason."""
+    the affirmative no-remains check, as the retry itself runs them, and the values its review line binds (2.1.352's
+    with its baseline). It writes nothing and claims nothing; a refusal is returned as its reason."""
     digest = digest or EVIDENCE_DIGEST
     try:
         first, claim, files, marks = _evidence_attempt(runtime, digest)
@@ -2043,11 +2067,18 @@ def evidence_preflight(runtime, digest=None) -> str:
             raise RetryRefused(EVIDENCE_CHANGED)
     except RetryRefused as refused:
         return f'held: {refused}'
-    return (f"no remains of the first attempt found; digest {digest} started {first['started']} "
+    baseline = f" baseline {claim['baseline']['sha256']}" if digest == EVIDENCE_352_DIGEST else ''
+    return (f"no remains of the first attempt found; digest {digest}{baseline} started {first['started']} "
             f"result {first['result']} files {files}")
 
 
-def evidence_approval(digest, first, files):
+def evidence_approval(digest, first, files, claim):
+    """The evidence retry's review line, as a function of its mend: 2.1.352's names its baseline, from the first
+    attempt's own claim, and its eight cases; every other release's is the 2.1.351 line."""
+    if digest == EVIDENCE_352_DIGEST:
+        return lambda mend: EVIDENCE_352_REVIEW.format(
+            cases=' '.join(EVIDENCE_352_CASES), digest=digest, baseline=claim['baseline']['sha256'],
+            started=first['started'], result=first['result'], files=files, mend=mend, contract=forms.CONTRACT)
     return lambda mend: EVIDENCE_REVIEW.format(digest=digest, started=first['started'], result=first['result'],
                                               files=files, mend=mend, contract=forms.CONTRACT)
 
@@ -2130,8 +2161,8 @@ def retry_approval(ship, digest, first, shape):
         if wall is not None:
             raise RetryRefused(WALL_UNRECORDED)
         if shape == 'evidence':  # its line names the first attempt's whole inventory, read again from the folder
-            _, _, files, _ = _evidence_attempt(ship.runtime, digest)
-            return evidence_approval(digest, first, files)
+            _, claim, files, _ = _evidence_attempt(ship.runtime, digest)
+            return evidence_approval(digest, first, files, claim)
         return lambda mend: _approval(digest, first, mend, attempt=2)
     _, _, files, _ = _walled_attempt(ship.runtime, digest)
     if wall is None or wall['files'] != files:
@@ -2503,7 +2534,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
             _first_officer(ship, EVIDENCE_CALLER)  # whoever enters, by the command or directly
             _, _, files, marks = _evidence_attempt(ship.runtime, digest)
             _evidence_remains(ship.runtime, digest, claim, marks)
-            approval = evidence_approval(digest, first, files)
+            approval = evidence_approval(digest, first, files, claim)
     else:
         first, claim, named, shape, files = third_chain(ship.runtime, digest)
         if shape == 'restart':

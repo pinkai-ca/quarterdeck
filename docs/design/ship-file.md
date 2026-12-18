@@ -427,6 +427,36 @@ Under the attempt lock everything is decided again: the files, their
 inventory and identities, the release, the pin, the review, the mend, the entry,
 the wall and the subscription. It has no third attempt.
 
+Two more reviewed retries, each for one release only (both digests are named in
+code), are taken only by the declared first officer: a first attempt that ran
+its whole plan and held at evidence (`held`, stage `evidence`, no admission).
+Every stage from the baseline's start to the private cleanup was reserved in
+order, each by its exact ticket, and every input's receipt says `submitted`.
+Its folder holds exactly the claim, the result with a valid usage, the plan's
+numbered files, the socket, the shapes reading, the private home (every stage
+`private`) and the subscription, and at most the hold notices; no witness root.
+Each release reads its own held lines alone. 2.1.351's are distinct cases in
+contract order with `bash-restart` as missing observation and exactly one
+`remote-cleanup` contradictory remote hold with its branch words. 2.1.352's
+are exactly the missing-observation lines of `root-turn`, `queue-settlement`,
+`busy-watch`, `bash-timed`, `background-stop`, `child`, `own-watch` and
+`bash-restart`, in that order, and nothing else. Neither entry takes the
+other's lines. The first attempt's files cannot prove that its program ended,
+so the code checks it independently: no witness root, the recorded socket absent from
+disk and from the kernel's list, and no process of the attempt's own
+(`evidence_preflight` runs the same check without claiming anything). The
+review's whole body is exactly one line, for 2.1.351:
+
+    claude release retry approved after evidence, no remains of the first attempt found: digest DIGEST attempt 2 started STARTED result RESULT files INVENTORY mend COMMIT contract N
+
+and for 2.1.352, which also names the baseline the first attempt ran and its
+eight cases:
+
+    claude release retry approved after evidence, missing observation of root-turn queue-settlement busy-watch bash-timed background-stop child own-watch bash-restart, no remains of the first attempt found: digest DIGEST baseline BASELINE attempt 2 started STARTED result RESULT files INVENTORY mend COMMIT contract N
+
+Under the attempt lock everything is decided again, the no-remains check
+included, and once more at the claim. Neither has a third attempt.
+
 Each invocation of either attempt is recorded in
 `runtime/program-releases/claude/retry-callers.jsonl`, with its caller, its
 process (id and start), digest, attempt and review, before it acts; if that line
