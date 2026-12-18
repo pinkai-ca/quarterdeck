@@ -1178,7 +1178,10 @@ def test_a_fresh_only_disagreement_keeps_the_declaration_harness(world, monkeypa
 def test_an_approved_refusal_is_unspent_only_before_the_window(world, monkeypatch):
     seat = world.seat
     monkeypatch.setattr(seatmod, 'process_alive', lambda pid, start: True)
-    launch = compaction.key_for(seat.launched())
+    admitted = seat.launched()
+    launch = dict(compaction.key_for(admitted), start=admitted.start)
+    assert isinstance(admitted.start, str) and admitted.start
+    assert set(compaction.key_for(admitted)) == {'pane', 'pid', 'at', 'harness'}
     assert handoff_refresh._approved_unspent(seat, launch) is True
     seat._retirement_attempted = True
     assert handoff_refresh._approved_unspent(seat, launch) is False
@@ -1202,6 +1205,147 @@ def test_an_approved_refusal_is_unspent_only_before_the_window(world, monkeypatc
     assert handoff_refresh._approved_unspent(seat, launch) is True
     seat._retirement_attempted = True
     assert handoff_refresh._approved_unspent(seat, launch) is False
+
+
+def _target(seat):
+    admitted = seat.launched()
+    return admitted, dict(compaction.key_for(admitted), start=admitted.start)
+
+
+def test_a_changed_or_unreadable_start_spends_the_approval(world, monkeypatch):
+    """Pane, pid, at and harness can match, and the process can read as alive. A different or unreadable start is spent.
+
+    The shared compaction key still has no start. A saved target without that start is spent as well.
+    """
+    seat = world.seat
+    seen = []
+
+    def alive(pid, start):
+        seen.append((pid, start))
+        return True
+
+    monkeypatch.setattr(seatmod, 'process_alive', alive)
+    admitted, saved = _target(seat)
+    path = seat.trusted / 'launch.json'
+    original = path.read_bytes()
+    identity = (admitted.pane, admitted.pid, admitted.at, admitted.harness)
+    assert handoff_refresh._approved_unspent(seat, saved) is True
+    assert seen == [(admitted.pid, admitted.start)]
+
+    seen.clear()
+    replace(admitted, start='changed-start').write(path)
+    again = seat.launched()
+    assert (again.pane, again.pid, again.at, again.harness) == identity
+    assert compaction.key_for(again) == compaction.key_for(admitted)
+    assert again.start == 'changed-start'
+    assert handoff_refresh._approved_unspent(seat, saved) is False
+    assert seen == []
+
+    seen.clear()
+    dropped = json.loads(original)
+    dropped.pop('start', None)
+    path.write_text(json.dumps(dropped) + '\n')
+    missing = seat.launched()
+    assert (missing.pane, missing.pid, missing.at, missing.harness) == identity
+    assert compaction.key_for(missing) == compaction.key_for(admitted)
+    assert missing.start is None
+    assert handoff_refresh._approved_unspent(seat, saved) is False
+    assert seen == []
+
+    bad = json.loads(original)
+    bad['start'] = 1
+    path.write_text(json.dumps(bad) + '\n')
+    assert (bad['pane'], bad['pid'], bad['at'], bad['harness']) == identity
+    with pytest.raises(seatmod.LaunchUnreadable):
+        seat.launched()
+    assert handoff_refresh._approved_unspent(seat, saved) is False
+    assert seen == []
+
+    path.write_bytes(original)
+    assert handoff_refresh._approved_unspent(seat, compaction.key_for(admitted)) is False
+    assert handoff_refresh._approved_unspent(seat, dict(saved, start='')) is False
+    assert handoff_refresh._approved_unspent(seat, dict(saved, start=None)) is False
+    assert handoff_refresh._approved_unspent(seat, None) is False
+    assert seen == []
+
+
+def test_both_refusal_paths_require_the_admitted_start(world, monkeypatch):
+    """The settled refusal and the start's own exception keep one in-memory target from admission.
+
+    An unchanged start returns the approval unspent. A changed or unreadable start does not, on either path.
+    The use record's launch stays the shared compaction key.
+    """
+    seat = world.seat
+    monkeypatch.setattr(seatmod, 'process_alive', lambda pid, start: True)
+    admitted, saved = _target(seat)
+    path = seat.trusted / 'launch.json'
+    original = path.read_bytes()
+    handoff = SimpleNamespace(id='ord-handoff')
+    acting = SimpleNamespace(approval='ord-approval')
+    filed = []
+
+    def save(_runtime, data):
+        filed.append(json.loads(json.dumps(data)))
+
+    monkeypatch.setattr(handoff_refresh, '_save', save)
+    monkeypatch.setattr(handoff_refresh, 'first_check', lambda *args, **kwargs: (handoff, None))
+
+    def restore():
+        path.write_bytes(original)
+        filed.clear()
+
+    def changed():
+        replace(seat.launched(), start='changed-start').write(path)
+
+    def unreadable():
+        data = json.loads(path.read_text())
+        data['start'] = 1
+        path.write_text(json.dumps(data) + '\n')
+
+    def act(explicit):
+        return handoff_refresh._claimed_act(
+            world.svc, seat, None, None, seat.name, 'ord-request', 'asked', acting=acting, explicit_start=explicit)
+
+    def settle(rewrite):
+        restore()
+
+        def refuse(*args, **kwargs):
+            rewrite()
+            return None, 'its check refused'
+
+        monkeypatch.setattr(handoff_refresh, 'check', refuse)
+        answer = act(lambda: 'proof')
+        assert filed[0]['launch'] == compaction.key_for(admitted)
+        assert 'start' not in filed[0]['launch']
+        return answer, filed[-1]
+
+    def explode(rewrite):
+        restore()
+
+        def start():
+            rewrite()
+            raise ShipError('stopped')
+
+        monkeypatch.setattr(handoff_refresh, 'check', lambda *args, **kwargs: (handoff, None))
+        answer = act(start)
+        assert filed[0]['launch'] == compaction.key_for(admitted)
+        assert 'start' not in filed[0]['launch']
+        return answer, filed[-1]
+
+    answer, use = settle(lambda: None)
+    assert answer.startswith('refused:') and use['phase'] == 'refused' and use['unspent'] is True
+    answer, use = settle(changed)
+    assert answer.startswith('refused:') and use['phase'] == 'refused' and use['unspent'] is False
+    answer, use = settle(unreadable)
+    assert answer.startswith('refused:') and use['phase'] == 'refused' and use['unspent'] is False
+
+    answer, use = explode(lambda: None)
+    assert 'its start was refused before the stop' in answer and use['unspent'] is True
+    answer, use = explode(changed)
+    assert answer.startswith('failed:') and use['phase'] == 'failed' and use.get('unspent') is not True
+    answer, use = explode(unreadable)
+    assert answer.startswith('failed:') and use['phase'] == 'failed' and use.get('unspent') is not True
+    assert saved['start'] == admitted.start
 
 
 def test_an_automatic_pool_refusal_releases_the_transition(world, monkeypatch):

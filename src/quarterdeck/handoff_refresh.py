@@ -1607,11 +1607,13 @@ def _end(stage):
         steps.end(stage)
 
 
-def _approved_unspent(seat, saved_launch) -> bool:
-    """An approved refusal is unspent only before retirement, with that exact launch still running.
+def _approved_unspent(seat, target) -> bool:
+    """An approved refusal is unspent only before retirement, with the target kept from admission still running.
 
-    A retiring or retired proof, an attempt already begun, a launch that is gone or different, or any
-    failure to read it, is spent.
+    That target is the launch read at admission, kept in memory, and it includes the process start. The shared
+    compaction key stays pane, pid, at and harness. A retiring or retired proof, an attempt already begun, a
+    launch that is gone or whose pane, pid, at or harness differs, a start that is missing, different or
+    unreadable, or any failure to read the launch, is spent.
     """
     from . import compaction
     from .seat import process_alive
@@ -1621,12 +1623,18 @@ def _approved_unspent(seat, saved_launch) -> bool:
             return False
         if getattr(seat, '_retirement_attempted', False):
             return False
+        if not isinstance(target, dict):
+            return False
+        start = target.get('start')
+        if not isinstance(start, str) or not start:
+            return False
         old = seat.launched()
         if old is None or not seat.is_up:
             return False
-        if compaction.key_for(old) != saved_launch:
+        admitted = {key: target.get(key) for key in ('pane', 'pid', 'at', 'harness')}
+        if compaction.key_for(old) != admitted or old.start != start:
             return False
-        return bool(process_alive(old.pid, old.start))
+        return bool(process_alive(old.pid, start))
     except Exception:
         return False
 
@@ -1652,7 +1660,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         return refused
     _begin('notice')  # the use record and the notice before the stop
     try:
-        launch = compaction.key_for(seat.launched())
+        admitted = seat.launched()  # one reading: the compaction key and, for an approval, its process start
+        launch = compaction.key_for(admitted)
         start = post.now()  # the start every notice of this refresh reports
         remote_input = []
         if evidence:
@@ -1663,8 +1672,12 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
                    notices=[before_line(name, handoff.id, at=start, order_id=order_id, count=count,
                                         remote_input=remote_input)])
         approval = getattr(acting, 'approval', None)
+        approved_target = None
         if isinstance(approval, str) and approval:
             use['approval'] = approval
+            # In memory for this act alone. The use record keeps the shared compaction key, which has no start.
+            if isinstance(launch, dict):
+                approved_target = dict(launch, start=admitted.start)
         if remote_input:
             use['remote_input'] = remote_input
         _save(service.runtime, use)  # one use, saved before the notice and the stop
@@ -1694,8 +1707,9 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         if explicit_start is not None:
             approved = isinstance(use.get('approval'), str) and bool(use.get('approval'))
             # A refused explicit fresh that is not an approved act never used its handoff. An approved act is
-            # unspent only while that exact launch is still running and retirement has not been attempted.
-            use['unspent'] = _approved_unspent(seat, launch) if approved else True
+            # unspent only while the target kept from admission, start included, is still that process and
+            # retirement has not been attempted.
+            use['unspent'] = _approved_unspent(seat, approved_target) if approved else True
         try:
             _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
         except Exception as error:
@@ -1765,7 +1779,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
             approved = explicit_start is not None and isinstance(use.get('approval'), str) and bool(use.get('approval'))
             if approved:
                 # Not-ended is not itself intact. Uncertainty after retirement was attempted is spent.
-                intact = _approved_unspent(seat, launch)
+                # The same admitted target, start included, as the settled refusal.
+                intact = _approved_unspent(seat, approved_target)
             else:
                 old = seat.launched()
                 intact = (old is not None and compaction.key_for(old) == launch and seat.is_up
