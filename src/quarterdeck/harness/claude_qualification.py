@@ -1705,6 +1705,353 @@ def _walled_attempt(runtime, digest):
                  result=hashlib.sha256(raws['result.json']).hexdigest()), started, inventoried, marks)
 
 
+# The fifth first-attempt shape a reviewed retry takes, for one release only: Claude Code 2.1.351's first attempt
+# (EVIDENCE_DIGEST, the public release's own digest) ran its whole plan, every stage from the baseline's start to the
+# private cleanup reserved in order by its exact ticket and every input's receipt saying 'submitted', proved its private
+# home and its teardown, and held at evidence with the cases it could not observe; bash-restart among them, whose
+# 2.1.351 form the readers now prove. Its folder holds exactly the claim, the result, the plan's numbered files, the
+# socket, the shapes reading, the private home's verdicts (each 'private') and the subscription it chose, and at most
+# the hold notices. One reviewed retry, by the first officer, on the captain's line naming both files and the folder's
+# whole inventory. No third attempt.
+EVIDENCE_DIGEST = 'cfd667c3c11e5d8678bc2230a69553bd3941332fb163b201dca7187584440850'
+EVIDENCE_FILES = frozenset(('started.json', 'result.json', 'socket.json', RECORD_SHAPES,
+                            'private-home.json', SUBSCRIPTION))  # claude_qualification_seat.PRIVATE_HOME
+EVIDENCE_CASE = 'bash-restart'  # the held case the reviewed mend reads, held as missing observation
+EVIDENCE_TEARDOWN = 'remote-cleanup'  # held as contradictory remote evidence, its branch words named
+# The approval says the reviewers found no remains of the first attempt: its files cannot prove its program ended
+# (its remote-cleanup hold has a writer that skips that check), so that proof is the reviewers' own, independent one.
+EVIDENCE_REVIEW = ('claude release retry approved after evidence, no remains of the first attempt found: digest '
+                   '{digest} attempt 2 started {started} result {result} files {files} mend {mend} contract {contract}')
+EVIDENCE_REMAINS = 'the first attempt left a witness root, its private socket or a process of its own; it is held'
+EVIDENCE_REMAINS_UNKNOWN = "whether the first attempt left anything cannot be checked; it is held"
+UNIX_SOCKETS = '/proc/net/unix'  # the kernel's list of bound unix sockets, by path
+PROC = '/proc'  # the processes, each read for this attempt's own folder or socket alone
+EVIDENCE_CALLER = ('a retry of a first attempt held at evidence is taken only by the declared first officer in its '
+                   'own seat')
+EVIDENCE_NO_THIRD = 'a first attempt held at evidence has one reviewed retry and no third attempt'
+EVIDENCE_OTHER_DIGEST = 'a first attempt held at evidence is retried for one release only'
+EVIDENCE_CHANGED = 'the first attempt changed since its review'
+
+
+def _case_lines(details) -> bool:
+    """An evidence hold's details as state.missing() wrote them at the first attempt: only case lines, each of a
+    distinct contract case in contract order, its reason non-empty and on one line, ending in that case's exact
+    expected form; bash-restart's line exactly its missing observation, and remote-cleanup's exactly the held
+    contradictory remote evidence with its branch words. 'qualification interrupted', every stop word and any other
+    class of either case are refused."""
+    found = []
+    for line in details:
+        case = next((case for case in forms.CASES if line.startswith(f'{case.name}: ')
+                     and line.endswith(f' (expected: {case.form})')), None)
+        if case is None:
+            return False
+        reason = line[len(case.name) + 2:-len(f' (expected: {case.form})')]
+        if not reason.strip() or reason != reason.strip() or '\n' in reason or '\r' in reason:
+            return False
+        found.append(case.name)
+    names = [case.name for case in forms.CASES]
+    return (len(set(found)) == len(found) and found == sorted(found, key=names.index)
+            and case_line(EVIDENCE_CASE, 'missing observation') in details
+            and sum(remote_hold_branches(line, EVIDENCE_TEARDOWN, REMOTE_CONTRADICTORY) not in (None, ())
+                    for line in details) == 1)
+
+
+def _subscription_shape(raw) -> bool:
+    """The subscription the attempt chose, as Choice.encoded wrote it: its exact canonical bytes and fields."""
+    choice = json.loads(raw, object_pairs_hook=releases._unique)
+    return (isinstance(choice, dict) and choice.keys() == {'contract', 'pool', 'considered'}
+            and raw == forms.canonical(choice)
+            and forms.canonical(choice['contract']) == forms.canonical(forms.CONTRACT)
+            and isinstance(choice['pool'], str) and bool(choice['pool'])
+            and isinstance(choice['considered'], list)
+            and all(isinstance(item, list) and len(item) == 2 and all(type(part) is str for part in item)
+                    for item in choice['considered']))
+
+
+def _evidence_attempt(runtime, digest):
+    """The first attempt's two digests, its claim, its folder's inventory and its files' identities, only when it is
+    exactly the held evidence above, of EVIDENCE_DIGEST. Read only; the identities are the same before and after."""
+    from .claude_qualification_seat import HOME_STAGES, PRIVATE_HOME
+
+    folder = forms.location(runtime, digest)
+    try:
+        with os.scandir(folder) as items:
+            entries = {item.name: (item.is_dir(follow_symlinks=False) if item.name == forms.RETRY_FOLDER
+                                   else item.is_file(follow_symlinks=False)) for item in items}
+    except OSError:
+        raise RetryRefused('the first attempt cannot be read whole') from None
+    witnesses = {name for name in entries if name.startswith('witness-')}
+    entries = {name: kind for name, kind in entries.items() if name not in witnesses}
+    numbered = {name for name in entries if name[:2].isdigit()}
+    if not (EVIDENCE_FILES <= entries.keys()
+            <= EVIDENCE_FILES | numbered | PREPARATION_NOTICES | {forms.RETRY_FOLDER}
+            and all(entries.values())):
+        raise RetryRefused(FIRST_NOT_RETRIABLE)  # another shape, a missing or extra file: never read further
+    files = [name for name in entries if name != forms.RETRY_FOLDER]
+    try:
+        marks = _marks(folder, files)
+        raws, tickets = _attempt_files(folder)
+        started, result = (json.loads(raws[name], object_pairs_hook=releases._unique)
+                           for name in ('started.json', 'result.json'))  # duplicate fields refuse
+        evidence = {name: _evidence_bytes(folder, name) for name in ('socket.json', PRIVATE_HOME, SUBSCRIPTION)}
+        socket = json.loads(evidence['socket.json'], object_pairs_hook=releases._unique)
+        exact = (isinstance(started, dict) and started.keys() == STARTED_KEYS
+                 and raws['started.json'] == forms.canonical(started)
+                 and isinstance(started['candidate'], dict) and isinstance(started['baseline'], dict)
+                 and started['candidate'].get('sha256') == digest
+                 and isinstance(result, dict) and result.keys() == RESULT_KEYS | {'usage'}
+                 and raws['result.json'] == forms.canonical(result) and meter.valid(result['usage'])
+                 and forms.canonical([started['contract'], result['contract'], result['state'], result['stage'],
+                                      result['admission']])
+                 == forms.canonical([forms.CONTRACT, forms.CONTRACT, 'held', 'evidence', None])
+                 and isinstance(result['details'], list) and all(type(line) is str for line in result['details'])
+                 and _case_lines(result['details'])
+                 and isinstance(socket, dict) and isinstance(socket.get('socket'), str) and socket['socket']
+                 and evidence['socket.json']
+                 == forms.canonical({'contract': forms.CONTRACT, 'socket': socket['socket']})
+                 and evidence[PRIVATE_HOME] == forms.canonical(
+                     {'contract': forms.CONTRACT, 'home': dict.fromkeys(HOME_STAGES, 'private')})
+                 and _subscription_shape(evidence[SUBSCRIPTION]))
+        if exact:  # the whole plan, through the private cleanup, with the whole ceiling reserved
+            exact = _as_planned(folder, tickets, tuple(Step), digest, started['baseline']['sha256'])
+        inventoried = inventory(folder, skip=forms.RETRY_FOLDER) if exact and not witnesses else None
+        if exact and _marks(folder, files) != marks:
+            raise ValueError('a file of the first attempt changed while it was read')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, releases.Held):
+        raise RetryRefused('the first attempt cannot be read whole') from None
+    if not exact:
+        raise RetryRefused(FIRST_NOT_RETRIABLE)
+    if witnesses:
+        raise RetryRefused(EVIDENCE_REMAINS)  # exactly this shape, its scratch outlived it: held; no other shape moves
+    if digest != EVIDENCE_DIGEST:
+        raise RetryRefused(EVIDENCE_OTHER_DIGEST)
+    return (dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
+                 result=hashlib.sha256(raws['result.json']).hexdigest()), started, inventoried, marks)
+
+
+UNIX_HEADER = ('Num', 'RefCount', 'Protocol', 'Flags', 'Type', 'St', 'Inode', 'Path')
+WINDOW_SLACK = 1.0  # seconds either side of the attempt's own window: the kernel counts a start in clock ticks
+
+
+class Unavailable(ValueError):
+    """Evidence the no-remains check needs cannot be read or is malformed: the attempt is held, never cleared."""
+
+
+def _unix_sockets() -> set[str]:
+    """Every path the kernel lists for a bound unix socket, its spaces kept. The table is validated whole: its header
+    exactly, every row's seven fixed fields, the path the rest of the row. Unreadable or malformed raises."""
+    try:
+        with open(UNIX_SOCKETS, encoding='utf-8', errors='strict') as stream:
+            lines = stream.read().split('\n')
+    except (OSError, UnicodeError) as error:
+        raise Unavailable('the kernel socket list cannot be read') from error
+    if not lines or tuple(lines[0].split()) != UNIX_HEADER:
+        raise Unavailable('the kernel socket list has another header')
+    paths = set()
+    for line in lines[1:]:
+        if not line:
+            continue
+        fields = line.split(maxsplit=7)
+        fixed = fields[:7]
+        if (len(fixed) != 7 or not fixed[0].endswith(':')
+                or not all(len(part) > 0 and all(c in '0123456789ABCDEFabcdef' for c in part.rstrip(':'))
+                           for part in fixed)):
+            raise Unavailable('the kernel socket list has a malformed row')
+        if len(fields) == 8:
+            paths.add(fields[7])  # the rest of the row, its inner and trailing spaces kept
+    return paths
+
+
+def _absent(path: str) -> bool:
+    """True only where the path is positively absent; present is False; anything unreadable raises."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError as error:
+        raise Unavailable('a path of the attempt cannot be checked') from error
+    return False
+
+
+def _proc_text(base: str, name: str) -> str | None:
+    """A process file's text, None where the process has gone; unreadable or undecodable raises."""
+    try:
+        with open(os.path.join(base, name), 'rb') as stream:
+            return stream.read().decode('utf-8', 'strict')
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except (OSError, UnicodeError) as error:
+        raise Unavailable('a process of this machine cannot be read') from error
+
+
+def _boot_time() -> float:
+    text = _proc_text(PROC, 'stat')
+    found = [line.split() for line in (text or '').splitlines() if line.startswith('btime ')]
+    if len(found) != 1 or len(found[0]) != 2 or not found[0][1].isdigit():
+        raise Unavailable('the boot time cannot be read')
+    return float(found[0][1])
+
+
+def _clock_ticks() -> int:
+    return os.sysconf('SC_CLK_TCK')
+
+
+def _started(base: str, boot: float) -> float | None:
+    """A process's start, by the kernel's own count, in seconds since the epoch; None where it has gone."""
+    text = _proc_text(base, 'stat')
+    if text is None:
+        return None
+    rest = text.rpartition(')')[2].split()
+    if not text.rstrip().count(')') or len(rest) < 20 or not rest[19].isdigit():
+        raise Unavailable('a process start cannot be read')
+    return boot + int(rest[19]) / _clock_ticks()
+
+
+def _owner(base: str) -> int | None:
+    """A process's owner, by its own /proc folder's owner, which the kernel shows every user even where the process's
+    files are hidden from them (hidepid); None where it has gone."""
+    try:
+        return os.stat(base).st_uid
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError as error:
+        raise Unavailable('a process owner cannot be read') from error
+
+
+def _executable_digest(base: str) -> str | None:
+    """The SHA-256 of the program a process runs, read through its exe link, so a deleted file still reads; None
+    where it has no executable (a kernel thread, a zombie) or has gone."""
+    try:
+        with open(os.path.join(base, 'exe'), 'rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').hexdigest()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError as error:
+        raise Unavailable('a process of this attempt\'s window cannot be read') from error
+
+
+def _readable_direct(base: str, names) -> bool:
+    """A process's direct evidence where it can be read: its arguments or working directory naming this attempt's
+    socket or folder. Unreadable or gone is no evidence either way; the caller has already judged the process by its
+    owner or its start, positively."""
+    try:
+        arguments = _proc_text(base, 'cmdline')
+    except Unavailable:
+        arguments = None
+    if arguments is not None and any(names(word) for word in arguments.split('\0') if word):
+        return True
+    try:
+        return names(os.readlink(os.path.join(base, 'cwd')))
+    except OSError:
+        return False
+
+
+def _attempt_process(folder: str, socket: str, window: tuple[float, float], executables: set[str]) -> bool:
+    """Whether a process of this attempt still runs, by positive evidence of its own:
+    - any process whose arguments or working directory, where they can be read, name the attempt's socket or a path
+      in its folder;
+    - one of this user's processes the kernel says started inside the attempt's own window (its claim to its
+      result, WINDOW_SLACK either side) that runs the candidate's or the baseline's executable (by its digest, deleted
+      files included), or whose arguments, working directory or environment name the socket or folder.
+    Unrelated, by positive evidence alone: another user's process (the attempt ran as this one), and one of this
+    user's whose kernel start lies before or after the window (no launch of the attempt started then); for these only
+    what can be read is read, and an unreadable field is no evidence. Inside the window every field is required: what
+    cannot be read there holds. A process that ends while read is gone. Only a window process has its environment and
+    executable read. The list, the boot time, an owner or this user's start unreadable or malformed raises."""
+    inside, uid = folder.rstrip('/') + '/', os.getuid()
+    began, ended = window[0] - WINDOW_SLACK, window[1] + WINDOW_SLACK
+
+    def names(value: str) -> bool:
+        return value == socket or value.startswith(socket + ',') or value == folder or value.startswith(inside)
+
+    try:
+        entries = [entry for entry in os.listdir(PROC) if entry.isdigit()]
+    except OSError as error:
+        raise Unavailable('the process list cannot be read') from error
+    boot = _boot_time()
+    for entry in entries:
+        base = os.path.join(PROC, entry)
+        owner = _owner(base)
+        if owner is None:
+            continue  # gone while read
+        if owner != uid:
+            if _readable_direct(base, names):
+                return True
+            continue  # another user's: not this attempt's, which ran as this user
+        started = _started(base, boot)
+        if started is None:
+            continue  # gone while read
+        if not began <= started <= ended:
+            if _readable_direct(base, names):
+                return True
+            continue  # started before or after the attempt's window: none of its launches
+        # Inside the window: every field required.
+        arguments = _proc_text(base, 'cmdline')
+        if arguments is None:
+            continue
+        if any(names(word) for word in arguments.split('\0') if word):
+            return True
+        try:
+            if names(os.readlink(os.path.join(base, 'cwd'))):
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as error:
+            raise Unavailable("a process of this attempt's window cannot be read") from error
+        if _executable_digest(base) in executables:
+            return True
+        environment = _proc_text(base, 'environ')
+        if environment is not None and any(names(item.partition('=')[2]) for item in environment.split('\0') if item):
+            return True
+    return False
+
+
+def _evidence_remains(runtime, digest, claim, marks) -> None:
+    """Nothing of the first attempt is left, by an affirmative check of its own evidence: no witness root in its
+    folder, its recorded private socket positively absent from disk and from the kernel's list, and no process of its
+    own (_attempt_process, over the window its claim and result were written in, and the candidate's and baseline's
+    executables by digest). Anything found holds; anything that cannot be read or is malformed holds too."""
+    folder = forms.location(runtime, digest)
+    try:
+        if any(name.startswith('witness-') for name in os.listdir(folder)):
+            raise RetryRefused(EVIDENCE_REMAINS)
+        socket = json.loads(_evidence_bytes(folder, 'socket.json'), object_pairs_hook=releases._unique)['socket']
+        if not isinstance(socket, str) or not socket:
+            raise Unavailable('no recorded socket')
+        window = (marks['started.json'][3] / 1e9, marks['result.json'][3] / 1e9)
+        executables = {claim['candidate']['sha256'], claim['baseline']['sha256']}
+        if not all(forms.valid_digest(key) for key in executables):
+            raise Unavailable('the claim names no executable to look for')
+        if not _absent(socket) or socket in _unix_sockets() or _attempt_process(os.fspath(folder), socket, window,
+                                                                                executables):
+            raise RetryRefused(EVIDENCE_REMAINS)
+    except RetryRefused:
+        raise
+    except (Unavailable, OSError, ValueError, TypeError, KeyError, UnicodeError, releases.Held):
+        raise RetryRefused(EVIDENCE_REMAINS_UNKNOWN) from None
+
+
+def evidence_preflight(runtime, digest=None) -> str:
+    """The first officer's read-only preflight of the one evidence retry, rerunnable at any time: the exact shape and
+    the affirmative no-remains check, as the retry itself runs them, and the three values its review line binds. It
+    writes nothing and claims nothing; a refusal is returned as its reason."""
+    digest = digest or EVIDENCE_DIGEST
+    try:
+        first, claim, files, marks = _evidence_attempt(runtime, digest)
+        _evidence_remains(runtime, digest, claim, marks)
+        if _evidence_attempt(runtime, digest)[2] != files:
+            raise RetryRefused(EVIDENCE_CHANGED)
+    except RetryRefused as refused:
+        return f'held: {refused}'
+    return (f"no remains of the first attempt found; digest {digest} started {first['started']} "
+            f"result {first['result']} files {files}")
+
+
+def evidence_approval(digest, first, files):
+    return lambda mend: EVIDENCE_REVIEW.format(digest=digest, started=first['started'], result=first['result'],
+                                              files=files, mend=mend, contract=forms.CONTRACT)
+
+
 def _first_rule(origin):
     """The subscription the first attempt's declaration took: the first compatible one, by the declaration alone."""
     return next(iter(_subscriptions(origin)), None)
@@ -1782,6 +2129,9 @@ def retry_approval(ship, digest, first, shape):
     if shape != 'walled':
         if wall is not None:
             raise RetryRefused(WALL_UNRECORDED)
+        if shape == 'evidence':  # its line names the first attempt's whole inventory, read again from the folder
+            _, _, files, _ = _evidence_attempt(ship.runtime, digest)
+            return evidence_approval(digest, first, files)
         return lambda mend: _approval(digest, first, mend, attempt=2)
     _, _, files, _ = _walled_attempt(ship.runtime, digest)
     if wall is None or wall['files'] != files:
@@ -1792,7 +2142,7 @@ def retry_approval(ship, digest, first, shape):
 def _retriable_first(runtime, digest):
     """The first attempt a reviewed retry may take, and which shape it is: the zero-input baseline launch, read
     exactly as before, or else the one held same-version restart launch, or else the one held private preparation, or
-    else the one baseline held at a spent subscription."""
+    else the one baseline held at a spent subscription, or else the one whole plan held at evidence."""
     try:
         return (*_first_attempt(runtime, digest), 'baseline')
     except RetryRefused as refused:
@@ -1808,7 +2158,12 @@ def _retriable_first(runtime, digest):
     except RetryRefused as refused:
         if str(refused) != FIRST_NOT_RETRIABLE:
             raise
-    return (*_walled_attempt(runtime, digest)[:2], 'walled')
+    try:
+        return (*_walled_attempt(runtime, digest)[:2], 'walled')
+    except RetryRefused as refused:
+        if str(refused) != FIRST_NOT_RETRIABLE:
+            raise
+    return (*_evidence_attempt(runtime, digest)[:2], 'evidence')
 
 
 def _second_attempt(runtime, digest, claim):
@@ -1943,7 +2298,12 @@ def third_chain(runtime, digest):
                     _walled_attempt(runtime, digest)
                 except RetryRefused as walled:
                     if str(walled) != WALLED_OTHER_DIGEST:
-                        raise refused from None
+                        try:
+                            _evidence_attempt(runtime, digest)
+                        except RetryRefused as held:
+                            if str(held) != EVIDENCE_OTHER_DIGEST:
+                                raise refused from None
+                        raise RetryRefused(EVIDENCE_NO_THIRD) from None
                 raise RetryRefused(WALLED_NO_THIRD) from None
             raise RetryRefused(PREPARATION_NO_THIRD) from None
         if not os.path.lexists(forms.location(runtime, digest, 2) / 'started.json'):
@@ -2139,6 +2499,11 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
             pool = _first_rule(ship)
             wall = dict(files=files, **_wall(ship, pool, marks))  # proved here, from the ledger, before any review
             approval = walled_approval(digest, first, files, pool)
+        elif shape == 'evidence':
+            _first_officer(ship, EVIDENCE_CALLER)  # whoever enters, by the command or directly
+            _, _, files, marks = _evidence_attempt(ship.runtime, digest)
+            _evidence_remains(ship.runtime, digest, claim, marks)
+            approval = evidence_approval(digest, first, files)
     else:
         first, claim, named, shape, files = third_chain(ship.runtime, digest)
         if shape == 'restart':
@@ -2157,7 +2522,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     if dict(version=baseline.version, sha256=baseline.sha256) != claim.get('baseline'):
         raise RetryRefused('the baseline pin is not the one the first attempt ran')
     current_entry = lambda: hashlib.sha256(forms.canonical(_entry(ship, candidate, baseline))).hexdigest()
-    if ((attempt == 3 and shape == 'restart' or shape in ('preparation', 'walled'))
+    if ((attempt == 3 and shape == 'restart' or shape in ('preparation', 'walled', 'evidence'))
             and current_entry() != first['started']):
         raise RetryRefused(ENTRY_DIFFERS)  # the first attempt's whole claim, as this ship would write it now
     try:
@@ -2263,6 +2628,40 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
             """At the claim itself, after the slow steps: the first attempt's claim still this ship's entry."""
             if current_entry() != first['started']:
                 raise RetryRefused(ENTRY_DIFFERS)
+    elif shape == 'evidence':
+        def third():
+            """Everything the retry of the whole plan held at evidence stands on, decided again under the lock: the
+            first attempt's files, inventory and identities, the staged release and the baseline pin, the review and
+            the running mend, and the claim as this ship's entry."""
+            try:
+                again = _evidence_attempt(ship.runtime, digest)
+            except RetryRefused:
+                raise RetryRefused(EVIDENCE_CHANGED) from None
+            if (again[0], again[2], again[3]) != (first, files, marks):
+                raise RetryRefused(EVIDENCE_CHANGED)
+            _evidence_remains(ship.runtime, digest, again[1], again[3])  # again under the lock
+            try:
+                staged = releases.staged_candidate(ship.runtime)
+                current = ship.program_pins.get(forms.PROGRAM)
+                active = forms.Artifact(releases._active_version(current), current.sha256)
+            except (OSError, releases.Held, ValueError, AttributeError):
+                raise RetryRefused('the verified pending release or the baseline pin cannot be read') from None
+            if staged is None or staged.receipt() != claim.get('candidate') or staged != candidate:
+                raise RetryRefused('the verified pending release changed since its review')
+            if active != baseline or current != pin:
+                raise RetryRefused('the baseline pin changed since its review')
+            again, mended, running_now = _reviewed(ship, review, digest, first, now=now, running=running,
+                                                   contains=contains, approval=approval)
+            if (again.body, mended, running_now) != (message.body, mend, commit):
+                raise RetryRefused('the review or the running mend changed since its review')
+            if current_entry() != first['started']:
+                raise RetryRefused(ENTRY_DIFFERS)
+
+        def at_claim():
+            """At the claim itself, after the slow steps: the first attempt's claim still this ship's entry."""
+            if current_entry() != first['started']:
+                raise RetryRefused(ENTRY_DIFFERS)
+            _evidence_remains(ship.runtime, digest, claim, marks)  # and at the claim itself
     elif shape in ('restart', 'preparation'):
         def third():
             """Everything a retry of the held restart, or of the held private preparation, stands on, decided again
@@ -2296,7 +2695,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
                                transport=transport, sweep=sweep, clock=clock, fresh=lambda: _recent(message, now()),
                                attempt=attempt, second=named if attempt == 3 else None, third=third,
                                reread={'restart': _restart_attempt, 'preparation': _preparation_attempt,
-                                       'walled': _walled_attempt}.get(shape),
+                                       'walled': _walled_attempt, 'evidence': _evidence_attempt}.get(shape),
                                at_claim=at_claim, wall=wall)
     except RetryRefused:
         raise
