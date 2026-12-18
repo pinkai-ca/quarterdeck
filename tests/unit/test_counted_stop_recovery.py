@@ -312,13 +312,29 @@ def test_a_released_later_turn_is_voided_including_when_the_stop_is_cut_short(tm
 
 
 def test_an_unsettled_reply_is_not_preserved(tmp_path, monkeypatch):
+    """The open use rules the reply out. Neither the publication fallback at the start of the stop nor the last
+    binding brings it back: the act's preserved list is read as that last binding begins, and the binding's own
+    settle pair is what the stop then keeps."""
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     _, reply = counted(r, monkeypatch)
+    assert delivery_hold.published_reply(delivery_hold.load(runtime, 'worker')) == reply.id
     handoff_refresh._save(runtime, dict(version=1, seat='worker', order='ord-elsewhere', handoff='ord-other',
                                        phase='starting', at=post.now().isoformat(),
                                        launch=compaction.launch_key(r.seat), why='asked'))
+    seen = {}
+    real = r.seat._final_down_binding
+
+    def binding(launched):
+        if 'initial' not in seen:
+            seen['initial'] = list(override_stop.load(runtime, 'worker')['acts'][-1]['preserved'])
+        real(launched)
+        seen['settle'] = r.seat._down_guard.get('settle')
+
+    monkeypatch.setattr(r.seat, '_final_down_binding', binding)
     r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    found, keep = seen['settle']
+    assert reply.id not in seen['initial'] and reply.id in found and keep is None
     recorded = override_stop.load(runtime, 'worker')
     assert reply.id in recorded['voided'] and reply.id not in recorded['acts'][-1]['preserved']
     assert not override_stop.counts(runtime, 'worker', reply)

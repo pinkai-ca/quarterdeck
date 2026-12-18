@@ -2757,29 +2757,21 @@ class Seat:
             preserved, request = handoff_refresh.preserved_candidate(self, found)
             if preserved is None:
                 # The reservation may already name nothing, because a cut-short stop released it or a later
-                # proof replaced it. The hold's current publication is the reply to keep. Missing evidence
-                # raises here, so the stop is held instead of voiding that reply or keeping an older one.
-                published = self._published_handoff()
-                if isinstance(published, str) and published in found and handoff_refresh.still_current(self, published):
-                    preserved = published
-                    try:
-                        request = post.Store(self.ship.runtime).get(preserved).re
-                    except (OSError, ValueError, TypeError, KeyError, ShipError):
-                        request = None
+                # proof replaced it. The hold's current publication is the reply to keep when the selection
+                # still accepts it. A reply _explicit_handoff ruled out is not brought back. Missing
+                # evidence raises here, so the stop is held instead of voiding that reply or keeping an older one.
+                preserved, request = handoff_refresh.published_keep(self, self._published_handoff(), found)
             if preserved is None:
                 # A retry after disarm, when the publication itself cannot be selected. The reply that act
-                # kept still counts when its publication and the record agree.
+                # kept still counts when its publication and the record agree, and the selection still accepts it.
                 previous = override_stop.load(self.ship.runtime, self.name)
                 act = previous['acts'][-1] if previous and previous['acts'] else None
                 if (act is not None and act.get('recovery') is None and act['launch'] == identity
                         and act['state'] != 'superseded'):
-                    preserved = next((item for item in act.get('preserved') or []
-                                      if item in found and handoff_refresh.still_current(self, item)), None)
-                    if preserved is not None:
-                        try:
-                            request = post.Store(self.ship.runtime).get(preserved).re
-                        except (OSError, ValueError, TypeError, KeyError, ShipError):
-                            request = None
+                    for item in act.get('preserved') or []:
+                        preserved, request = handoff_refresh.published_keep(self, item, found)
+                        if preserved is not None:
+                            break
             if preserved is not None and request is not None:
                 try:
                     store = post.Store(self.ship.runtime)
@@ -2906,9 +2898,10 @@ class Seat:
             if found is None:
                 found = self._open_own_orders()
             keep = guard.get('preserved')
-            if keep not in found or not handoff_refresh.still_current(self, keep):
-                published = self._published_handoff()
-                keep = published if published in found and handoff_refresh.still_current(self, published) else None
+            kept, _request = handoff_refresh.published_keep(self, keep, found)
+            if kept is None:
+                kept, _request = handoff_refresh.published_keep(self, self._published_handoff(), found)
+            keep = kept
             override_stop.note_found(self.ship.runtime, self.name, guard['act'], found, keep)
             guard['settle'] = (set(found), keep)
             return

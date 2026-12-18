@@ -696,6 +696,26 @@ def preserved_candidate(seat, found):
     return handoff.id, order.id
 
 
+def accepted_keep(seat, handoff_id):
+    """The request of ``handoff_id`` when ``_explicit_handoff`` still selects that exact reply.
+
+    ``(None, None)`` when that reply is unsettled, used, stale, unproved or otherwise ruled out. A fallback
+    that keeps a published id asks this, so it cannot bring back a reply the selection already refused.
+    The raising wrapper is not called."""
+    if not isinstance(handoff_id, str) or not handoff_id:
+        return None, None
+    try:
+        candidate, why = _explicit_handoff(seat, None, expected=handoff_id, own=None)
+    except (OSError, ValueError, ShipError):
+        return None, None
+    if why is not None or not candidate:
+        return None, None
+    order, handoff, _evidence = candidate
+    if handoff.id != handoff_id:
+        return None, None
+    return handoff_id, order.id
+
+
 def same_posting(seat, handoff, evidence) -> bool | None:
     """Whether ``handoff`` is still open on the record and closed last turn its publication names.
 
@@ -792,6 +812,19 @@ def still_current(seat, handoff_id) -> bool:
     if verdict is None:
         raise ShipError(f'{seat.name}: its publication cannot be read against the joined record and last turn')
     return verdict is True
+
+
+def published_keep(seat, handoff_id, found):
+    """A published reply a fallback may keep, and its request.
+
+    The id has to be among ``found``, still the current publication, and still selected by
+    ``_explicit_handoff``. ``still_current`` raises when that publication cannot be read, so the stop is
+    held. An unsettled, used, stale or unproved reply is ``(None, None)`` and is not brought back."""
+    if not isinstance(handoff_id, str) or handoff_id not in found:
+        return None, None
+    if not still_current(seat, handoff_id):
+        return None, None
+    return accepted_keep(seat, handoff_id)
 
 
 def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handoff_closed_at):
