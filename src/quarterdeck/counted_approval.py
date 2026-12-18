@@ -20,9 +20,11 @@ it before the stop. The automatic compaction tick does not, so this preflight do
 decision does read ``same_posting`` when the reply's proof requires it. That is the joined record, not version
 observation. Version observation remains one of the post-stop uncertainties above.
 
-A delivery hold's window stays ten minutes from its first handoff. A renewal after that window writes nothing
-here. A resume indexes carried messages, so a request that is already reported gets no receipt from the launch
-and the renewal writes nothing unless a receipt is already on file. Neither limit is widened here.
+A delivery hold's window stays ten minutes from its first handoff. Its state, deadline and ordinary delivery
+eligibility are not changed. A nested publication may still be recorded on that same never-started hold after
+the window has elapsed, or once the hold is expired. A resume launch receipts the journal's compaction request
+when the opening's index rows name that request, including when the request is closed. A missing row is not a
+receipt. Neither change opens the request, claims delivery or revives the hold.
 """
 
 from __future__ import annotations
@@ -130,16 +132,15 @@ def binding(seat) -> dict:
                 at=str(launched.at), start=str(launched.start), harness=str(harness))
 
 
-def render(ship, target: str) -> str:
-    """The form for the live ready binding, or the refusal. Nothing is posted."""
-    _operations, systems = sole(ship)
-    if target != systems:
-        raise ShipError(REFUSED)
-    return canonical(binding(ship.seat(target)))
+def render(seat) -> str:
+    """The form for the live ready binding of the seat the command already holds. Nothing is posted."""
+    return canonical(binding(seat))
 
 
 def order_matches(seat, message, fields=None) -> bool:
-    """The stored order is to ship, from a captain or a desk, and its body is this seat's live form."""
+    """The stored order is an order to ship, from a captain or a desk, and its body is this seat's live form."""
+    if getattr(message, 'kind', None) != 'order' or not isinstance(getattr(message, 'id', None), str) or not message.id:
+        return False
     if getattr(message, 'to', None) != post.SHIP:
         return False
     spec = seat.ship.seats.get(message.sender)
@@ -208,12 +209,21 @@ def _complete(meta) -> bool:
     return isinstance(meta.get('expected_handoff'), str) and bool(meta['expected_handoff'])
 
 
-def approval_used(records, approval, *, own=None) -> bool:
-    """A use of this approval counts, except a refused unspent one and this act's own order."""
+def saved_use(use, *, order, handoff, approval) -> bool:
+    """The one starting record this act saved: this order, this handoff and this approval."""
+    return (isinstance(use, dict) and use.get('phase') == 'starting' and use.get('order') == order
+            and use.get('handoff') == handoff and use.get('approval') == approval)
+
+
+def approval_used(records, approval, *, saved=None) -> bool:
+    """A use of this approval counts, except a refused unspent one and the precise use ``saved`` accepts.
+
+    A done, failed or unreadable use of the same order is not that starting record, and still counts.
+    """
     for use in records:
         if use.get('approval') != approval:
             continue
-        if own is not None and use.get('order') == own:
+        if saved is not None and saved(use):
             continue
         if use.get('phase') == 'refused' and use.get('unspent') is True:
             continue
@@ -221,28 +231,67 @@ def approval_used(records, approval, *, own=None) -> bool:
     return False
 
 
+def _enqueue_seat(runtime, name):
+    """The named seat for the enqueue checks. The tmux object does not probe a server."""
+    from .seat import Seat
+    from .ship import load
+    from .tmux import Tmux
+    ship = load(runtime.parent)
+    return Seat(ship, ship.seat(name), Tmux(socket=str(ship.runtime / 'tmux.sock'), ship=True))
+
+
 def prepare_enqueue(runtime, data, context) -> dict:
     """Validate a marked relaunch before any request file is written.
 
     An ordinary relaunch returns nothing. On this route the payload keeps the route literal and the proof
-    moves into the metadata returned here. An incompatible option refuses before the caller proof is made.
+    moves into the metadata returned here. The full order, the live binding, readiness and the operations
+    caller are checked before the proof is made. A partial marker, a conflicting cached handoff or any
+    failure refuses. It never becomes an ordinary relaunch.
     """
     route = data.pop('route', None)
     approval = data.pop('approval', None)
     caller_origin = data.pop('caller_origin', None)
     if route is None and approval is None and caller_origin is None and 'caller_proof' not in context:
         return {}
-    if incompatible(data):
-        raise ShipError(REFUSED)
-    if route != ROUTE or not isinstance(approval, str) or not approval or not isinstance(caller_origin, dict):
+    if incompatible(data) or _smuggled(data):
         raise ShipError(REFUSED)
     caller = context.get('caller')
-    if not isinstance(caller, str) or not caller or '@' in caller:
+    expected = context.get('expected_handoff')
+    if (route != ROUTE or not isinstance(approval, str) or not approval
+            or not isinstance(caller_origin, dict) or not isinstance(caller, str) or not caller or '@' in caller
+            or not isinstance(expected, str) or not expected):
         raise ShipError(REFUSED)
-    from . import handoff_refresh, request_queue
+    if 'counted_handoff' in data and data.pop('counted_handoff') != expected:
+        raise ShipError(REFUSED)
+    from . import compaction, handoff_refresh, request_queue
+    from .door import Door
     if approval_used(handoff_refresh.records(runtime), approval):
         raise ShipError(REFUSED)
-    proof = request_queue.own_proof(caller, caller_origin)
+    try:
+        seat = _enqueue_seat(runtime, data.get('seat'))
+        operations, systems = sole(seat.ship)
+        if data.get('seat') != systems or caller != operations:
+            raise ShipError(REFUSED)
+        fields = binding(seat)
+        message, live = _live_order(seat, approval)
+        if live != fields or message.id != approval or not order_matches(seat, message, fields):
+            raise ShipError(REFUSED)
+        if fields['reply'] != expected:
+            raise ShipError(REFUSED)
+        store = post.Store(seat.ship.runtime)
+        candidate, _why = handoff_refresh.explicit_handoff(seat, store, expected=fields['reply'])
+        screen = Door(seat).screen()
+        journal = compaction.load(seat.ship.runtime, seat.name)
+        if (candidate is None or screen is None
+                or compaction.manual_ready_refusal(seat, journal, store, candidate, screen) is not None):
+            raise ShipError(REFUSED)
+        proof = request_queue.own_proof(caller, caller_origin)
+        if not operations_current(seat.ship, caller, caller_origin, proof):
+            raise ShipError(REFUSED)
+    except AssertionError:
+        raise
+    except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError):
+        raise ShipError(REFUSED) from None
     data['route'] = ROUTE
     return dict(route=ROUTE, approval=approval, caller_origin=caller_origin, caller_proof=proof)
 
@@ -302,19 +351,30 @@ def takeover_allowed(seat, acting) -> bool:
     return True
 
 
-def bound_refusal(seat, acting, store, screen) -> str | None:
-    """The ready branch itself, on a fresh reading, or the refusal. A missing ready branch refuses here even
-    when nothing else holds the seat."""
+def bound_refusal(seat, acting, store, screen, candidate=None) -> str | None:
+    """The ready branch itself, on the candidate the check already selected, or the refusal.
+
+    A missing ready branch refuses here even when nothing else holds the seat. The candidate is that check's
+    own selection. This does not select again.
+    """
     if screen is None or not takeover_allowed(seat, acting):
         return REFUSED
-    from . import compaction, handoff_refresh
+    if not isinstance(candidate, tuple) or len(candidate) != 3:
+        return REFUSED
+    from . import compaction
     try:
         fields = binding(seat)
-        candidate, _why = handoff_refresh.explicit_handoff(seat, store, expected=fields['reply'])
+        order, handoff, evidence = candidate
+        if order.id != fields['request'] or handoff.id != fields['reply']:
+            return REFUSED
+        revision = getattr(acting, 'admission_revision', None)
+        live = evidence.get('turn') if isinstance(evidence, dict) else None
+        if revision != live:
+            return REFUSED
         data = compaction.load(seat.ship.runtime, seat.name)
-    except (OSError, ShipError, ValueError, TypeError):
+    except (OSError, ShipError, ValueError, TypeError, AttributeError):
         return REFUSED
-    if candidate is None or compaction.manual_ready_refusal(seat, data, store, candidate, screen) is not None:
+    if compaction.manual_ready_refusal(seat, data, store, candidate, screen) is not None:
         return REFUSED
     return None
 
@@ -327,6 +387,8 @@ def dispatch_refusal(service, data, meta) -> str | None:
     """
     meta = meta if isinstance(meta, dict) else {}
     if halves_conflict(data, meta) or incompatible(data) or _smuggled(meta) or not _complete(meta):
+        return REFUSED
+    if 'counted_handoff' in meta and meta.get('counted_handoff') != meta.get('expected_handoff'):
         return REFUSED
     try:
         seat = service.seat(data['seat'])
@@ -358,27 +420,28 @@ def dispatch_refusal(service, data, meta) -> str | None:
 
 
 def require_admission(seat, acting) -> None:
-    """The last admission, on a fresh reading of the order, the form and the ready branch."""
-    from . import handoff_refresh
+    """The last admission, on the candidate and the use reading the check already made.
+
+    The order, the form and the ready branch are read again. The use records are not: a missing candidate or
+    a missing reading refuses.
+    """
     from .door import Door
     approval = getattr(acting, 'approval', None)
-    if not isinstance(approval, str) or not approval or not takeover_allowed(seat, acting):
+    candidate = getattr(acting, 'admission_candidate', None)
+    uses = getattr(acting, 'admission_uses', None)
+    if (not isinstance(approval, str) or not approval or not takeover_allowed(seat, acting)
+            or not isinstance(candidate, tuple) or len(candidate) != 3 or not isinstance(uses, list)):
         raise ShipError(REFUSED)
+    order, handoff, _evidence = candidate
     store = post.Store(seat.ship.runtime)
     _message, fields = _live_order(seat, approval)
+    if fields['request'] != order.id or fields['reply'] != handoff.id or fields['reply'] != getattr(acting, 'handoff', None):
+        raise ShipError(REFUSED)
     screen = Door(seat).screen()
-    if bound_refusal(seat, acting, store, screen) is not None:
+    if bound_refusal(seat, acting, store, screen, candidate=candidate) is not None:
         raise ShipError(REFUSED)
-    own = None
-    handoff = getattr(acting, 'handoff', None)
-    if isinstance(handoff, str) and handoff:
-        try:
-            own = store.get(handoff).re
-        except (OSError, ShipError, ValueError, TypeError, AttributeError):
-            raise ShipError(REFUSED) from None
-    if approval_used(handoff_refresh.records(seat.ship.runtime), approval, own=own):
-        raise ShipError(REFUSED)
-    if fields['reply'] != handoff:
+    if approval_used(uses, approval, saved=lambda use: saved_use(
+            use, order=order.id, handoff=handoff.id, approval=approval)):
         raise ShipError(REFUSED)
 
 

@@ -563,7 +563,12 @@ def shared_work(ship: Ship, spec) -> Path | None:
     return current if current.is_relative_to(work) else None
 
 
-def check_own_work(ship: Ship, seat_name: str, spec, *, make: bool = False) -> None:
+def refuse_own_work(ship: Ship, seat_name: str, spec) -> None:
+    """The jailed-work refusals, read only. A bad mode is named and left as it is."""
+    check_own_work(ship, seat_name, spec, make=False, correct=False)
+
+
+def check_own_work(ship: Ship, seat_name: str, spec, *, make: bool = False, correct: bool = True) -> None:
     """Check a jailed seat's working folder under its ship's work/ or its workspace's, as declared, before a start.
 
     The path is walked as the declaration writes it, with lstat from the ship folder (or the workspace) down, never
@@ -587,7 +592,7 @@ def check_own_work(ship: Ship, seat_name: str, spec, *, make: bool = False) -> N
     shared = shared_work(ship, spec)
     if shared is not None:
         loaded = spec.cwd if declared is not None else ship.workspace
-        _walk_own_work(ship, seat_name, own_root, shared, loaded, own=True, make=make)
+        _walk_own_work(ship, seat_name, own_root, shared, loaded, own=True, make=make, correct=correct)
         return
     if declared is None:
         real = Path(os.path.realpath(ship.workspace))
@@ -614,11 +619,11 @@ def check_own_work(ship: Ship, seat_name: str, spec, *, make: bool = False) -> N
                                 f"{root / OWN_WORK / real.relative_to(work)}, then start again")
         return
     base, folder = found
-    _walk_own_work(ship, seat_name, base, folder, spec.cwd, own=base == own_root, make=make)
+    _walk_own_work(ship, seat_name, base, folder, spec.cwd, own=base == own_root, make=make, correct=correct)
 
 
 def _walk_own_work(ship: Ship, seat_name: str, base: Path, folder: Path, loaded: Path | None, *, own: bool,
-                   make: bool) -> None:
+                   make: bool, correct: bool = True) -> None:
     """Walk ``folder`` from ``base`` down with lstat, as check_own_work says; ``loaded`` is where the ship found it."""
     whose = "its ship" if own else "its workspace"
     make = make and own
@@ -656,6 +661,9 @@ def _walk_own_work(ship: Ship, seat_name: str, base: Path, folder: Path, loaded:
         raise ShipError(f"{seat_name}: {folder} has mode {stat.S_IMODE(info.st_mode):04o}; a jailed seat's working "
                         "folder in its workspace is private (0700), and qd changes nothing in a workspace. "
                         f"chmod 700 {folder}, then start again")
+    if stat.S_IMODE(info.st_mode) != 0o700 and not correct:
+        raise ShipError(f"{seat_name}: {folder} has mode {stat.S_IMODE(info.st_mode):04o}; a fresh-start preview "
+                        f"changes nothing. chmod 700 {folder}, then start again")
     if stat.S_IMODE(info.st_mode) != 0o700:
         # Private, as when it is made: through a descriptor of the folder walked, never a link put there since.
         descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

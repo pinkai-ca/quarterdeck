@@ -465,10 +465,14 @@ brief and the open messages. Nothing is typed to clear a seat.
 
 One counted fresh start of the sole systems seat can be approved once by a prior
 order to ship from the captain or the desk. The sole operations seat files that
-order's id on the existing relaunch request. The service binds the request, the
-reply, the ready revision, the caller and the current launch, and checks them
-again before the old session ends. A refusal at that check leaves the session up.
-No ordinary relaunch takes that route.
+order. `qd fresh <systems-seat> --approval-form` prints the live form and posts
+nothing. `qd fresh <systems-seat> --approval <full-order-id>` files that order
+through the service. An empty `--approval`, both flags together, `--release`,
+`--cancel` or a program pin is refused before anything is written. The service
+checks the full order, the live binding, readiness and the operations caller
+before that write, again at dispatch and again before the old session ends. A
+refusal before the stop leaves the session up. No ordinary `qd fresh` takes
+that route.
 
 `fresh = "after-order"` starts a seat fresh each time the seat's last open order
 closes and the closing turn ends, so every order begins on a clean context. The

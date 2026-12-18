@@ -374,8 +374,36 @@ def confirmed(runtime, message, proof):
     # Known before any wait: there is no posting proof to confirm. Not a late check, and not pending.
     if not proof or not proof['turn'].get('input_at') or not proof['turn'].get('start'):
         return False
-    deadline = monotonic() + PUBLICATION_SECONDS
     name = message.sender
+    # A request older than this launch has no hold that can carry its proof. Evaluate the resume
+    # predicate and refuse at once. Never wait the deadline, and never confirm without a publication.
+    try:
+        held_now = load(runtime, name)
+    except ShipError:
+        held_now = 'unreadable'
+    if held_now is None and getattr(message, 're', None):
+        older = False
+        try:
+            request = post.Store(runtime).get(message.re)
+            current = launch(runtime, name)
+            older = (request is not None and isinstance(current, dict) and isinstance(current.get('at'), str)
+                     and _moment(request.at) < _moment(current['at']))
+        except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
+            older = False
+        if older:
+            try:
+                with post.reading_pass(fresh=True):
+                    seat = proved(runtime, message, proof)
+                    data = compaction.load(runtime, name) if seat is not None else None
+                    live = seat.launched() if seat is not None else None
+                    if seat is not None and live is not None:
+                        handoff_refresh.resume_carried(seat, live, request, message)
+                    if seat is not None:
+                        handoff_refresh.resume_transition(runtime, name, data, current, request, message)
+            except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
+                return False
+            return False
+    deadline = monotonic() + PUBLICATION_SECONDS
 
     def unfinished():
         """A refusal proved while time remains ends the wait. At the deadline the result is pending."""
@@ -564,15 +592,13 @@ def _publish_resume(runtime, store, seat, message, request, owner, turn, *, now)
     is the joined same-conversation resume whose index receipt carries the request. A second call for the
     same handoff writes nothing. A strictly newer handoff may replace this publication.
 
-    The original window is ten minutes from the first handoff and is not extended. If that window has elapsed,
-    or the state is already expired, before the renewed handoff is admitted, this writes nothing. The smallest
-    safe remedy, not implemented here, is a separate immutable proof that is not the delivery hold, so expiry
-    cannot block the proof and cannot revive deliveries.
+    The original window is ten minutes from the first handoff and is not extended. The same nested proof may
+    be recorded after that window has elapsed, or once the hold is expired, when the hold never started. The
+    write does not change the hold's state, deadline or delivery eligibility, and it does not revive the hold.
 
-    A resume launch receipts carried messages. A request that is already closed is not among the open roots, so
-    the launch writes no index receipt for it and this writes nothing unless a receipt is already on file. A
-    missing receipt does not count. The smallest safe remedy, not implemented here, is to receipt the journal's
-    compaction request when a resume launch indexes its opening, even when that request is closed.
+    A resume launch receipts the journal's compaction request when the opening's index names that request,
+    including a request that is already closed. This still writes nothing unless that receipt is on file. A
+    missing receipt does not count, and this does not invent one.
     """
     from . import compaction, handoff_refresh
 
@@ -585,10 +611,19 @@ def _publish_resume(runtime, store, seat, message, request, owner, turn, *, now)
     if (current is None or any(current[key] in (None, '') for key in ('pane', 'pid', 'at'))
             or current == prior['launch']):
         return  # the same launch keeps _replace_publication, which has no discriminator
-    if (prior['state'] != 'holding' or prior.get('started') or not now < _moment(prior['until'])
+    if (prior['state'] not in ('holding', 'expired') or prior.get('started')
             or prior['owner'] != 'compaction' or prior['request'] != request.id
             or not prior.get('boot') or prior['boot'] != (boot() or '')
             or message.id in prior['used']):
+        return
+    try:
+        if not (_moment(prior['launch']['at']) < _moment(current['at']) <= message.at):
+            return
+    except (TypeError, ValueError):
+        return
+    if (not isinstance(prior['launch'].get('pane'), str) or not isinstance(current.get('pane'), str)
+            or type(prior['launch'].get('pid')) is not int or type(current.get('pid')) is not int
+            or not isinstance(prior['launch'].get('at'), str) or not isinstance(current.get('at'), str)):
         return
     if (not isinstance(turn, dict) or turn.get('input_at') is None
             or not isinstance(turn.get('start'), str) or not turn['start']
@@ -612,6 +647,10 @@ def _publish_resume(runtime, store, seat, message, request, owner, turn, *, now)
         return
     journal = compaction.load(runtime, seat.name)
     if not handoff_refresh.threshold_reserves(seat, request, message, journal):
+        return
+    source = journal.get('source') if isinstance(journal, dict) else None
+    conversation = source.get('conversation') if isinstance(source, dict) else None
+    if not isinstance(conversation, str) or not conversation or turn.get('conversation') != conversation:
         return
     if (not handoff_refresh.resume_transition(runtime, seat.name, journal, current, request, message)
             or not handoff_refresh.resume_carried(seat, launched, request, message)):

@@ -243,24 +243,44 @@ def _missing_words(program):
     return f'{program} release wave needs a human: a referenced release is missing from the ship declaration'
 
 
-def launch_held(seat, *, alarm=False):
+def launch_held(seat, *, alarm=False, destination=None, pool=None):
+    """Why this launch is held, or None.
+
+    ``destination`` is the fresh start this act already selected. With it, only that program is read, and the
+    open wave is resolved on that destination and pool. Without it, the seat's own program and every pool it
+    declares are read, as before.
+    """
     if _IN_HAND.get() is seat:
         return None
     if not hasattr(getattr(seat, 'ship', None), 'artifact'):
         return None
-    declaration = seat.ship.seats.get(seat.name)
-    programs = {seat.spec.harness}
-    if declaration is not None:
-        programs.update(declaration.for_pool(pool).harness for pool in declaration.pools)
+    if destination is not None:
+        programs = {destination.harness}
+        open_program = destination.harness
+    else:
+        declaration = seat.ship.seats.get(seat.name)
+        programs = {seat.spec.harness}
+        if declaration is not None:
+            programs.update(declaration.for_pool(name).harness for name in declaration.pools)
+        open_program = seat.spec.harness
     for program in _programs(seat.ship, programs):
         state = _state(seat.ship, program)
         if state is None:
             continue
-        if program == seat.spec.harness and not state.get('closed'):
+        if program == open_program and not state.get('closed'):
             try:
-                selected_pin(seat.ship, program, seat.name)
+                if destination is not None:
+                    chosen = pool or seat.pool
+                    selected_pin(seat.ship, program, seat.name,
+                                 fresh_route=lambda chosen=chosen: (destination, chosen))
+                else:
+                    selected_pin(seat.ship, program, seat.name)
             except MissingDeclaration:
                 return _missing_words(program)
+            except FreshRouteHeld as error:
+                if destination is None:
+                    raise
+                return str(error)
         if intent := _held_move(state):
             if intent['seat'] == seat.name and (
                     not state.get('preparing') or not _origin_running(seat, intent)):
@@ -283,8 +303,13 @@ def _hold_words(intent):
     return f'release move has an unresolved outcome and needs a human at {boundary}'
 
 
-def require_launch(seat):
-    if reason := launch_held(seat):
+def require_launch(seat, *, destination=None, pool=None):
+    """Refuse a knowable release hold before a launch.
+
+    Default callers stay on the seat's own program. A fresh start passes the destination it selected, and
+    only that program is held against.
+    """
+    if reason := launch_held(seat, destination=destination, pool=pool):
         raise Held(f'{seat.name}: {reason}')
 
 

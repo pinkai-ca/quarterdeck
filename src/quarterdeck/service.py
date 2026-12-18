@@ -2723,6 +2723,8 @@ class Service:
             self.request_own = False
             refusal = counted_approval.dispatch_refusal(self, data, meta)
             name = data['seat'] if isinstance(data.get('seat'), str) else '?'
+            if refusal is not None:
+                return f'refused: {name}: {refusal}'
             seat = None
             try:
                 seat = self.seat(data['seat'])
@@ -2734,10 +2736,7 @@ class Service:
                 self.request_own = request_queue.proved_own(name, merged, origin)
             except Exception:
                 self.request_own = False
-                if refusal is None:
-                    refusal = counted_approval.REFUSED
-            if refusal is not None:
-                return f'refused: {name}: {refusal}'
+                return f'refused: {name}: {counted_approval.REFUSED}'
             expected = meta.get('expected_handoff')
             if seat is None or not isinstance(expected, str) or not expected:
                 return f'refused: {name}: {counted_approval.REFUSED}'

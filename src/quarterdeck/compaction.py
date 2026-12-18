@@ -1013,15 +1013,21 @@ def _resume_borne(seat, hold, proof, request, data, ending, launch) -> bool:
     counted = (data or {}).get('source_launch')
     if not isinstance(counted, dict) or any(counted.get(key) != launch[key] for key in LAUNCH_KEYS):
         return False
-    live = seat.launched()
-    if live is None or (live.pane, live.pid, live.at) != (launch['pane'], launch['pid'], launch['at']):
-        return False
     try:
         reply = post.Store(seat.ship.runtime).get(proof['handoff'])
     except (OSError, ShipError, ValueError, TypeError, KeyError):
         return False
-    return (handoff_refresh.resume_transition(seat.ship.runtime, seat.name, data, launch, request, reply)
-            and handoff_refresh.resume_carried(seat, live, request, reply))
+    live = seat.launched()
+    if live is not None:
+        if (live.pane, live.pid, live.at) != (launch['pane'], launch['pid'], launch['at']):
+            return False
+        if not handoff_refresh.resume_carried(seat, live, request, reply):
+            return False
+    elif ending is None:
+        return False
+    # After retirement the launch file is gone. The proved ending identity and the journal's transition
+    # carry the reply. The joined resume is required only while that launch is still up.
+    return handoff_refresh.resume_transition(seat.ship.runtime, seat.name, data, launch, request, reply)
 
 
 def current_reply(seat, store, roots, refused, *, journal=LIVE, hold=LIVE):
@@ -1396,22 +1402,30 @@ def tick(seat, *, store=None):
                 data['transition'] = dict(source=launch_key(seat), generation=data['generation'], handoff=data['reserved'],
                                           witness=data.get('witness'))
                 claimed_transition = dict(source=data['transition']['source'], generation=data['generation'],
-                                          handoff=data['reserved'])
+                                          handoff=data['reserved'], witness=data['transition'].get('witness'))
                 data['reason'] = 'fresh transition claimed; waiting for proved successor'
                 save(runtime, seat.name, data)
             # The post stays held: an arrival waits (qd post's drop is saved at once) and belongs to the successor.
             from . import relaunch_intent
             seat.bound_handoff = data['reserved']  # the start carries this handoff or none
+            seat._retirement_attempted = False
             try:
                 with relaunch_intent.section(None, seat, 'compaction', resume=False):  # a stop waits out the down and up
-                    seat._accept_pool()  # a launch _up would refuse (a key missing or refused) leaves it running
-                    # No controller records a destination. The scope is this act's, and it unwinds with the block.
-                    with seat._scoped_destination(resume=False):
+                    # A knowable refusal here, including the pool the launch would accept, is the same preflight.
+                    # Once retirement may have started, the transition stays and the reading is unknown.
+                    try:
                         try:
+                            seat._accept_pool()  # a launch _up would refuse (a key missing or refused) leaves it running
+                        except ShipError as error:
+                            raise FreshPreflight(str(error)) from error
+                        # No controller records a destination. The scope is this act's, and it unwinds with the block.
+                        with seat._scoped_destination(resume=False):
                             seat._relaunch_down()
-                        except FreshPreflight as error:
-                            _release_preflight(seat, claimed_transition, error)
-                            return
+                    except FreshPreflight as error:
+                        if getattr(seat, '_retirement_attempted', False):
+                            raise
+                        _release_preflight(seat, claimed_transition, error)
+                        return
                     if refused := seat.relaunch_refused():
                         raise ShipError(refused)
                     seat._up(resume=False)
@@ -1448,12 +1462,13 @@ def tick(seat, *, store=None):
 
 
 def _release_preflight(seat, written, error):
-    """Clear only the transition this tick wrote, when the refusal is proved and the old launch is still up.
+    """Clear only the transition this tick wrote, when the refusal is proved and that same launch is still up.
 
-    A mismatch, a launch that is not that source, or a seat that is down leaves the transition. A failure to
-    read or write it leaves it too. This does not mark the reading unknown.
+    The witness is part of the transition. A mismatch, another session, a launch that is not that source, or a
+    seat that is down leaves the transition. A failure to read or write it leaves it too. This does not mark
+    the reading unknown.
     """
-    if not isinstance(written, dict):
+    if not isinstance(written, dict) or getattr(seat, '_retirement_attempted', False):
         return
     try:
         with post.admission(seat.ship.runtime, seat.name):
@@ -1461,9 +1476,9 @@ def _release_preflight(seat, written, error):
             if not isinstance(data, dict) or not isinstance(data.get('transition'), dict):
                 return
             live = data['transition']
-            if any(live.get(key) != written.get(key) for key in ('source', 'generation', 'handoff')):
+            if any(live.get(key) != written.get(key) for key in ('source', 'generation', 'handoff', 'witness')):
                 return
-            if key_for(seat.launched()) != written.get('source') or not seat.is_up:
+            if not live_identity(seat) or key_for(seat.launched()) != written.get('source') or not seat.is_up:
                 return
             data['transition'] = None
             data['reason'] = str(error)

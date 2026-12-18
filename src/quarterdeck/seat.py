@@ -1902,6 +1902,10 @@ class Seat:
         if resume and target is None and prior:
             self.harness.preflight_resume(spec, self.home, lambda: None)
         carriage = self._launch_carriage(resume_id)
+        indexed_request = None
+        if resume_id:
+            from . import launch_opening
+            indexed_request = launch_opening.indexed_request(self, carriage.rows, resume_id)
         # Plan after supplying the brief, while the last record is still pinned.
         if self._check_opening is not None and (resume_id or carriage.rows or carriage.carried):
             raise ShipError('task-only check needs a fresh empty carriage; no launch')
@@ -2044,7 +2048,7 @@ class Seat:
             attempt.mark_opened(pane.id, pane.pid, process_start(pane.pid))
             launched = self._gated_launch(pane, at, pool, resume_id, argv, version, prior, launch, route,
                                           records_prefix, carried, program_evidence=program_evidence, pin=pin,
-                                          handoff_prefix=prefix)
+                                          handoff_prefix=prefix, indexed_request=indexed_request)
             pool_plan.stage(self, launched, prior_plan, next_plan)
             self._go(attempt, pane, launched)
         except BaseException:
@@ -2092,6 +2096,9 @@ class Seat:
             attempt = attempts.open(message, self.name, pane.id, pane.pid, launched.at)
             attempts.close(attempt, "launch", IN_HAND_LAUNCH_DETAIL if carriage.in_hand
                            else post_threads.INDEXED_LAUNCH_DETAIL)
+        if launch.deferred_opening is None and indexed_request is not None:
+            from . import launch_opening
+            launch_opening.receipt_indexed(self, launched, indexed_request)
         if previous_scratch is not None:
             scratch_retention.started(self, previous_scratch, launched)
         how = f"resumed {resume_id[:8]}" if resume_id else "fresh"
@@ -2550,7 +2557,8 @@ class Seat:
                 pass  # a pane that is not that gate's any more is left as it is
 
     def _gated_launch(self, pane, at, pool, resume_id, argv, version, prior, launch, route, records_prefix,
-                      carried, *, program_evidence=None, pin=None, handoff_prefix=None) -> Launched:
+                      carried, *, program_evidence=None, pin=None, handoff_prefix=None,
+                      indexed_request=None) -> Launched:
         """The launch record of the gate's pane, written whole before its decision."""
         from . import program_rollout, relaunch_intent
         selected = relaunch_intent.explicit_pool(self, pool.name) if pool.paid_by_key else None
@@ -2562,7 +2570,8 @@ class Seat:
         if launch.deferred_opening is not None:
             from . import launch_opening
             try:
-                launch_opening.prepare(self, launched, launch.deferred_opening, carried=carried)
+                launch_opening.prepare(self, launched, launch.deferred_opening, carried=carried,
+                                       indexed_request=getattr(indexed_request, 'id', None))
             finally:
                 # Even failed journal publication leaves the live pane owned,
                 # with a missing-journal hold rather than an unrecorded program.
@@ -3146,9 +3155,9 @@ class Seat:
 
         The destination is the one this act scoped. ``program_holds.blocked`` stays with the callers that
         already read it. The automatic tick does not, so this check does not either. Version observation,
-        ``start_attempt.settle``, ``sandbox.check_own_work`` and ``seat_home.owner_only`` stay where they
-        already run: the first is slow and unread here, and the others write. What remains unknown until
-        after the stop is named on ``counted_approval``.
+        ``start_attempt.settle`` and ``seat_home.owner_only`` stay where they already run: the first is slow
+        and unread here, and the others write. A jailed destination's own work folder is refused here without
+        changing its mode. What remains unknown until after the stop is named on ``counted_approval``.
         """
         from . import carriage_plan, jail_end, program_rollout, recovery, seat_home, write_bound
         from .carriage_plan import ImpossibleBudget
@@ -3164,32 +3173,38 @@ class Seat:
                 from . import counted_approval
                 counted_approval.require_admission(self, acting)
             selected = self.declaration.for_pool(dest.pool)
+            if dest.harness != selected.harness:
+                selected = replace(selected, harness=dest.harness)
             pool = self.ship.pool(dest.pool)
-            program_rollout.require_launch(self)
+            program_rollout.require_launch(self, destination=selected, pool=pool)
             self._accept_pool(selected, pool)
             launchable = getattr(self.tmux, 'launchable', None)
             if launchable is not None:
                 launchable()
             recovery.require_clear(self)
             write_bound.require_clear(self)
-            if (sandbox := jail_end.held(self.trusted)) is not None:
-                raise ShipError(jail_end.words(self.name, sandbox) + "; the service's tick lifts it once they have")
-            reader = (self._adapter_for(selected, pool=pool) if self.fresh_only_reason()
-                      else self._adapter_for(selected))
+            if (held_sandbox := jail_end.held(self.trusted)) is not None:
+                raise ShipError(jail_end.words(self.name, held_sandbox) + "; the service's tick lifts it once they have")
+            fresh_only = self.fresh_only_reason() is not None
+            reader = (self._adapter_for(selected, pool=pool) if fresh_only else self._adapter_for(selected))
             if selected.remote_control and not getattr(reader, 'remote_control', False):
                 raise ShipError(f"{self.name}: remote_control = true, and {reader.name} has no Remote Control; "
                                 "select a harness that offers it or drop the key")
             seat_home.stated(self.home)
+            if self.ship.jailed(selected, pool):
+                from . import sandbox
+                sandbox.refuse_own_work(self.ship, self.name, self.adapter_spec(selected))
             journal, hold = self._carriage_projection()
-            preview = self.carriage_preview(journal=journal, hold=hold)
+            preview = self.carriage_preview(journal=journal, hold=hold, brief_at=datetime.now(timezone.utc))
             limit = getattr(self.ship, 'carry_bytes', shipmod.CARRY_BYTES)
             directory = self.folder / carriagemod.FOLDER / ('0' * 24)
             if preview.in_hand:
-                planned = carriage_plan.in_hand(preview.text, directory=directory, limit=limit)
+                planned = carriage_plan.in_hand(preview.text, directory=directory, limit=limit,
+                                                inline_limit=carriagemod.INLINE_BYTES)
             else:
                 planned = carriage_plan.build(preview.rows, handoff=preview.text or '', header=preview.header,
-                                              directory=directory, limit=limit, history=preview.history,
-                                              idle=self._idle_line())
+                                              directory=directory, limit=limit, inline_limit=carriagemod.INLINE_BYTES,
+                                              history=preview.history, idle=self._idle_line())
             carriage_plan.fits(planned)
         except FreshPreflight:
             raise
@@ -3199,6 +3214,12 @@ class Seat:
     def _end_down(self, launched, pane, program, tree, relaunch: bool) -> str:
         """The rest of down, while the sweep leaves this seat's sandbox to it."""
         from . import jail_end
+        # Retirement has not been attempted until the window is entered. A preflight refusal is before that.
+        self._retirement_attempted = False
+        if relaunch and getattr(self, '_act_destination', None) is None:
+            raise FreshPreflight(f'{self.name}: its fresh start has no destination')
+        if self._fresh_preflight_due(relaunch):
+            self._preflight_fresh(launched)  # knowable refusals, before the last end and idle checks
         explicit_fresh = False
         if (proving := getattr(self, '_end_proof', None)) is not None and not proving['ended']:
             from . import end_proof
@@ -3213,8 +3234,9 @@ class Seat:
             explicit_fresh = proving['verb'] == 'fresh'
             proving['ended'] = True  # proved once, for this act's one old program; a later down is not its to prove
         self._final_down_binding(launched)  # a guarded qd down's last check, before its window is closed
-        if self._fresh_preflight_due(relaunch):
-            self._preflight_fresh(launched)  # knowable refusals, before the window is closed
+        if (proving := getattr(self, '_end_proof', None)) is not None:
+            proving['retiring'] = True
+        self._retirement_attempted = True
         self._retire_window(launched)
         if self.launched() != launched:
             raise ShipError(f"{self.name}: launch identity changed during retirement; launch retained")

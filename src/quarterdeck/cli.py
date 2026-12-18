@@ -1159,7 +1159,12 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
     seat's own word that what it has running may be lost: only the seat itself can give it, for itself."""
     from . import counted_approval, request_queue, tended_access
     target = this_seat(ship, name)
-    if (approval_form or approval) and (cancel is not None or release):
+    approved = approval_form or approval is not None
+    if approved and (cancel is not None or release):
+        raise ShipError(counted_approval.REFUSED)
+    if approval_form and approval is not None:
+        raise ShipError(counted_approval.REFUSED)
+    if approval is not None and (not isinstance(approval, str) or not approval):
         raise ShipError(counted_approval.REFUSED)
     if (actor := tended_access.actor()) is not None:
         # A tended ship's actor is judged for this seat before anything below changes its state: a seat in a
@@ -1175,8 +1180,8 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
         return answer
     seat = seat_of(ship, target)
     if approval_form:
-        return counted_approval.render(ship, seat.name)
-    if approval:
+        return counted_approval.render(seat)
+    if approval is not None:
         # Always the service, including a seat that is idle. Nothing is lifted and the cached handoff is not used.
         return counted_approval.file_request(ship, seat, approval)
     if release and os.environ.get('QD_SEAT') != seat.name:

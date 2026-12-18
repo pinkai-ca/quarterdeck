@@ -23,14 +23,54 @@ def path_for(seat, launched):
     return seat.trusted / trusted_files.LAUNCH_OPENINGS / (hashlib.sha256(key).hexdigest() + '.json')
 
 
-def prepare(seat, launched, text, *, carried=()):
+def indexed_request(seat, rows, resume_id):
+    """The journal's compaction request when this resume's index rows name it, else None.
+
+    A row's id is that request when an open handoff descends from it. Nothing is invented when the request
+    is absent, and the request is not opened.
+    """
+    if not isinstance(resume_id, str) or not resume_id or not rows:
+        return None
+    from . import compaction
+    try:
+        data = compaction.load(seat.ship.runtime, seat.name)
+        request = compaction._request(seat.name, data)
+    except (OSError, ShipError, ValueError, TypeError, AttributeError):
+        return None
+    if request is None or request.id not in {getattr(row, 'id', None) for row in rows}:
+        return None
+    return request
+
+
+def receipt_indexed(seat, launched, request) -> None:
+    """One index receipt of this request on this resume launch. A missing request writes nothing.
+
+    The result is the launch's index detail. It does not claim delivery and it does not open the request.
+    """
+    if request is None or not getattr(launched, 'resume', None):
+        return
+    from . import post, post_threads
+    attempts = post.Attempts(seat.ship.runtime)
+    existing = [one for one in attempts.for_message(request.id)
+                if (one.seat, one.pane, one.pid, one.launched_at) ==
+                (seat.name, launched.pane, launched.pid, launched.at)]
+    if any(one.accepted for one in existing):
+        return
+    attempt = existing[-1] if existing else attempts.open(
+        request, seat.name, launched.pane, launched.pid, launched.at)
+    attempts.close(attempt, 'launch', post_threads.INDEXED_LAUNCH_DETAIL)
+
+
+def prepare(seat, launched, text, *, carried=(), indexed_request=None):
     path = path_for(seat, launched)
     if path.exists() or path.is_symlink():
         raise ShipError('launch opening already recorded; never overwritten or resent')
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    durable.replace_file(path, json.dumps(dict(identity=binding(seat, launched), payload=text,
-                                              phase='prepared', carried=[message.id for message in carried],
-                                              reason='launch opening not yet confirmed')) + '\n')
+    recorded = dict(identity=binding(seat, launched), payload=text, phase='prepared',
+                    carried=[message.id for message in carried], reason='launch opening not yet confirmed')
+    if isinstance(indexed_request, str) and indexed_request:
+        recorded['indexed_request'] = indexed_request
+    durable.replace_file(path, json.dumps(recorded) + '\n')
 
 
 class Owner:
@@ -166,6 +206,14 @@ def settle_carried(owner):
         attempt = existing[-1] if existing else attempts.open(
             message, seat.name, launched.pane, launched.pid, launched.at)
         attempts.close(attempt, 'launch', post_threads.INDEXED_LAUNCH_DETAIL)
+    identifier = owner.data.get('indexed_request')
+    if isinstance(identifier, str) and identifier and getattr(launched, 'resume', None):
+        try:
+            message = store.get(identifier)
+        except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError):
+            message = None
+        if message is not None:
+            receipt_indexed(seat, launched, message)
     owner.save(carried_closed=True)
 
 

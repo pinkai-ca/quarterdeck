@@ -851,7 +851,15 @@ def still_current(seat, handoff_id) -> bool:
         return False
     if (handoff.kind, handoff.sender, handoff.to) != ('order', seat.name, seat.name):
         return False
-    if delivery_hold.published_reply(hold) != handoff_id:
+    published = delivery_hold.published_reply(hold)
+    if published == handoff_id:
+        pass
+    elif published is None:
+        # An expired nested proof still names the reply. Expiry is not a delivery hold.
+        resume = delivery_hold.current_resume(hold)
+        if not isinstance(resume, dict) or resume.get('handoff') != handoff_id:
+            return False
+    else:
         return False
     launch = dict(pane=launched.pane, pid=launched.pid, at=launched.at)
     evidence = delivery_hold.publication(hold, handoff_id)
@@ -1028,6 +1036,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     explicit = getattr(acting, 'handoff', None)
     selected = None
     inventory = records(service.runtime)  # one fresh reading of every use for this one check, shared below
+    use_records = inventory  # attempts reuse the name later; the admission keeps this exact reading
     if explicit is not None:
         selected, why = explicit_handoff(seat, store, expected=explicit, own=own, uses=inventory)
         if why is not None:
@@ -1037,8 +1046,18 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     threshold = selected is not None and selected[2]['owner'] == 'compaction'
     if not threshold and not seat.spec.refresh:
         return None, 'its declaration does not set refresh = true'
-    uses = [use for use in inventory if use.get('order') != own
-            and not (use.get('phase') == 'refused' and use.get('unspent') is True)]
+    approved = getattr(acting, 'approval', None)
+    if approved:
+        from . import counted_approval
+        def precise(use, approved=approved):
+            return counted_approval.saved_use(use, order=order_id, handoff=explicit, approval=approved)
+        uses = [use for use in inventory
+                if not precise(use) and not (use.get('phase') == 'refused' and use.get('unspent') is True)]
+        if counted_approval.approval_used(inventory, approved, saved=precise):
+            return None, 'order already used'
+    else:
+        uses = [use for use in inventory if use.get('order') != own
+                and not (use.get('phase') == 'refused' and use.get('unspent') is True)]
     if any(use['phase'] == 'unknown' for use in uses):
         return None, 'a fresh start record cannot be read'
     try:
@@ -1050,10 +1069,6 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         return None, f'{order_id} is not a request to {seat.name} with the subject "{SUBJECT}"'
     if any(use.get('order') == order_id for use in uses):
         return None, f'request {order_id} was already used'
-    if getattr(acting, 'approval', None):
-        from . import counted_approval
-        if counted_approval.approval_used(uses, acting.approval, own=own):
-            return None, 'order already used'
     if any(use.get('seat') == seat.name and _open_use(use, seat) for use in uses):
         return None, f'an earlier fresh start of {seat.name} failed or is unsettled'
     reports = [reply for reply in store.replies(order) if reply.kind == 'report']
@@ -1206,9 +1221,16 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         return True
 
     if getattr(acting, 'approval', None):
-        # The ready branch itself. Readiness that has disappeared is a refusal, not an ordinary start.
+        # The ready branch itself, on this check's own candidate. Readiness that has disappeared is a refusal,
+        # not an ordinary start. The candidate and this reading are what the last admission uses.
         from . import counted_approval
-        if counted_approval.bound_refusal(seat, acting, store, screen) is not None:
+        if selected is None:
+            return None, counted_approval.REFUSED
+        acting.admission_candidate = selected
+        posted = selected[2] if isinstance(selected[2], dict) else {}
+        acting.admission_revision = posted.get('turn')
+        acting.admission_uses = use_records
+        if counted_approval.bound_refusal(seat, acting, store, screen, candidate=selected) is not None:
             return None, counted_approval.REFUSED
     if held := lifecycle_hold(seat, acting=acting, published=published, takeover=take_over if threshold else None):
         return None, f'it is held: {held}'
@@ -1585,6 +1607,30 @@ def _end(stage):
         steps.end(stage)
 
 
+def _approved_unspent(seat, saved_launch) -> bool:
+    """An approved refusal is unspent only before retirement, with that exact launch still running.
+
+    A retiring or retired proof, an attempt already begun, a launch that is gone or different, or any
+    failure to read it, is spent.
+    """
+    from . import compaction
+    from .seat import process_alive
+    try:
+        proof = getattr(seat, '_end_proof', None)
+        if isinstance(proof, dict) and (proof.get('retiring') or proof.get('retired')):
+            return False
+        if getattr(seat, '_retirement_attempted', False):
+            return False
+        old = seat.launched()
+        if old is None or not seat.is_up:
+            return False
+        if compaction.key_for(old) != saved_launch:
+            return False
+        return bool(process_alive(old.pid, old.start))
+    except Exception:
+        return False
+
+
 def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=None, acting=None,
                  explicit_start=None) -> str:
     """The act under its claim: every check, the one use, the notice, every check again, then the start.
@@ -1646,7 +1692,10 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     def settled(why):
         """Record the refusal; the words that say so when it could not be recorded, or ''."""
         if explicit_start is not None:
-            use['unspent'] = True  # a refused explicit fresh never used its handoff or cancelled its delivery hold
+            approved = isinstance(use.get('approval'), str) and bool(use.get('approval'))
+            # A refused explicit fresh that is not an approved act never used its handoff. An approved act is
+            # unspent only while that exact launch is still running and retirement has not been attempted.
+            use['unspent'] = _approved_unspent(seat, launch) if approved else True
         try:
             _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
         except Exception as error:
@@ -1713,12 +1762,17 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     except Exception as error:
         _end('start')
         try:  # the old launch still running proves that nothing was ended
-            old = seat.launched()
-            intact = (old is not None and compaction.key_for(old) == launch and seat.is_up
-                      and process_alive(old.pid, old.start))
-            if explicit_start is not None:
-                proof_state = seat._end_proof
-                intact = not proof_state['ended'] or not proof_state.get('retired') and intact
+            approved = explicit_start is not None and isinstance(use.get('approval'), str) and bool(use.get('approval'))
+            if approved:
+                # Not-ended is not itself intact. Uncertainty after retirement was attempted is spent.
+                intact = _approved_unspent(seat, launch)
+            else:
+                old = seat.launched()
+                intact = (old is not None and compaction.key_for(old) == launch and seat.is_up
+                          and process_alive(old.pid, old.start))
+                if explicit_start is not None:
+                    proof_state = seat._end_proof
+                    intact = not proof_state['ended'] or not proof_state.get('retired') and intact
         except Exception:
             intact = False
         if intact:
