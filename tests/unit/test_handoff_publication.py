@@ -197,21 +197,47 @@ def test_a_slow_filing_past_fifteen_seconds_is_confirmed_within_the_bound(postin
     assert 15 < clock[0] < delivery_hold.PUBLICATION_SECONDS
 
 
+def _recheck_at_deadline(w, monkeypatch, *, succeed):
+    """Install the deadline only after the service has really filed, on the final recheck."""
+    seen = []
+    filings = []
+    real = delivery_hold.proved
+    file_drops = post.file_drops
+
+    def at_deadline(runtime, message, proof, **kwargs):
+        # The service has already filed. This call is the final recheck, and it starts while time remains.
+        assert w.clock[0] < delivery_hold.PUBLICATION_SECONDS
+        seen.append(message.id)
+        if not succeed:
+            w.clock[0] = delivery_hold.PUBLICATION_SECONDS
+            return None
+        outcome = real(runtime, message, proof, **kwargs)
+        assert outcome is not None
+        w.clock[0] = delivery_hold.PUBLICATION_SECONDS
+        return outcome
+
+    def file_once(*args, **kwargs):
+        filings.append(1)
+        return file_drops(*args, **kwargs)
+
+    def install():
+        monkeypatch.setattr(delivery_hold, 'proved', at_deadline)
+
+    monkeypatch.setattr(post, 'file_drops', file_once)
+    w.after = install
+    return seen, filings
+
+
 def test_the_final_check_must_finish_inside_the_wait(posting, monkeypatch):
     w = posting
-    clock = [0.0]
-    monkeypatch.setattr(delivery_hold, 'monotonic', lambda: clock[0])
-    monkeypatch.setattr(delivery_hold, 'sleep', _file_when(w, clock, 0))
-    real = delivery_hold.proved
-
-    def at_deadline(*args, **kwargs):
-        clock[0] = delivery_hold.PUBLICATION_SECONDS
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(delivery_hold, 'proved', at_deadline)
+    seen, filings = _recheck_at_deadline(w, monkeypatch, succeed=True)
     result = w.send('Synthetic notes at the deadline')
+    own = result.split()[3]
+    assert seen == [own] and state(w)['handoff'] == own
+    assert filings == [1] and w.clock[0] == delivery_hold.PUBLICATION_SECONDS
     assert result.startswith('filing pending for ') and f'qd thread {w.request.id}' in result
-    assert 'post the handoff again' not in result and 'Protected work' not in result
+    assert 'unproved' not in result and 'post the handoff again' not in result
+    assert 'Protected work' not in result and 'published' not in result
 
 
 def test_identical_marked_and_unmarked_replies_name_the_earliest_and_grant_no_clearance(posting):
@@ -309,31 +335,83 @@ def test_the_earliest_pending_or_filed_copy_is_the_match(posting):
 
 def test_a_filing_between_the_drop_read_and_the_store_read_still_matches(posting, monkeypatch):
     w = posting
-    message = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic crossing notes', re=w.request.id)
+    body = 'Synthetic crossing notes'
+    message = w.svc.store.prepare('order', w.seat.name, w.seat.name, body, re=w.request.id)
     post.write_drop(w.svc.runtime, message)
-    real = w.svc.store._load_current
+    # prepare calls get and _shorts through _loaded. Do that before the store hook exists.
+    candidate = w.svc.store.prepare('order', w.seat.name, w.seat.name, body, re=w.request.id)
+    real = post.Store._load_current
+    real_drops = post._own_drops
     calls = []
 
-    def load_current():
+    def load_current(store):
+        if store.dir != w.svc.store.dir:
+            return real(store)
         calls.append('store')
-        snapshot = real()
-        monkeypatch.setattr(w.svc.store, '_load_current', real)
+        snapshot = real(store)
+        monkeypatch.setattr(post.Store, '_load_current', real)
         monkeypatch.setattr(post, '_own_drops', real_drops)
+        calls.append(tuple(item.id for item in snapshot[1].get(message.re, ())))
         post.file_drops(post.Store(w.svc.ship.runtime), w.svc.ship)
         return snapshot
 
-    real_drops = post._own_drops
-
     def own(*args, **kwargs):
         calls.append('drops')
-        return real_drops(*args, **kwargs)
+        found = real_drops(*args, **kwargs)
+        calls.append(tuple(item.id for item in found))
+        return found
 
-    monkeypatch.setattr(w.svc.store, '_load_current', load_current)
+    monkeypatch.setattr(post.Store, '_load_current', load_current)
     monkeypatch.setattr(post, '_own_drops', own)
-    candidate = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic crossing notes', re=w.request.id)
-    found = post.same_handoff(w.svc.store, candidate)
-    assert calls == ['drops', 'store']
-    assert found is not None and found.id == message.id
+    wrote = []
+    found = post.claim_same_handoff(
+        w.svc.store, candidate, lambda: wrote.append(post.write_drop(w.svc.runtime, candidate)))
+    assert calls[:2] == ['drops', (message.id,)]
+    assert calls[2] == 'store' and message.id not in calls[3]
+    assert found is not None and found.id == message.id and wrote == []
+    assert not (post.drop_dir(w.svc.runtime, w.seat.name) / f'{candidate.id}.json').exists()
+
+
+def test_a_drop_filed_after_the_store_read_and_before_the_drop_scan_is_named_from_the_fresh_store(
+        posting, monkeypatch):
+    w = posting
+    body = 'Synthetic missing drop'
+    monkeypatch.setattr(delivery_hold, 'PUBLICATION_SECONDS', 0)
+    first = w.send(body)
+    own = first.split()[3]
+    assert first.startswith('filing pending for ')
+    real_drops = post._own_drops
+    real_load = post.Store._load_current
+    phase = {'filed': False, 'ready': False}
+    seen = {}
+
+    def own_drops(runtime, seat, **kwargs):
+        if not phase['filed']:
+            phase['filed'] = True
+            # The planning read has already run. File before this scan can see the drop.
+            post.file_drops(post.Store(w.svc.ship.runtime), w.svc.ship)
+            found = real_drops(runtime, seat, **kwargs)
+            phase['ready'] = True
+            seen['drops'] = [item.id for item in found]
+            return found
+        return real_drops(runtime, seat, **kwargs)
+
+    def load_current(store):
+        loaded = real_load(store)
+        if phase['ready'] and store.dir == w.svc.store.dir and 'store' not in seen:
+            seen['store'] = [item.id for item in loaded[1].get(w.request.id, ())]
+        return loaded
+
+    monkeypatch.setattr(post, '_own_drops', own_drops)
+    monkeypatch.setattr(post.Store, '_load_current', load_current)
+    proofs = {path.name for path in delivery_hold.proofs(w.svc.runtime).glob('*.json')}
+    again = w.send(body, marked=True)
+    assert own not in seen['drops'] and own in seen['store']
+    assert post.short_of(own) in again and 'not posted again' in again
+    assert 'published' not in again and 'Protected work' not in again
+    assert {path.name for path in delivery_hold.proofs(w.svc.runtime).glob('*.json')} == proofs
+    assert [path.name for path in post.drop_dir(w.svc.runtime, w.seat.name).glob('*.json')] == []
+    assert post.Store(w.svc.ship.runtime).get(own).body == body
 
 
 def test_concurrent_identical_replies_write_one_drop(posting):
@@ -366,16 +444,11 @@ def test_concurrent_identical_replies_write_one_drop(posting):
 
 def test_a_failed_final_check_at_the_deadline_is_pending(posting, monkeypatch):
     w = posting
-    clock = [0.0]
-    monkeypatch.setattr(delivery_hold, 'monotonic', lambda: clock[0])
-    monkeypatch.setattr(delivery_hold, 'sleep', _file_when(w, clock, 0))
-
-    def at_deadline(*args, **kwargs):
-        clock[0] = delivery_hold.PUBLICATION_SECONDS
-        return None
-
-    monkeypatch.setattr(delivery_hold, 'proved', at_deadline)
+    seen, filings = _recheck_at_deadline(w, monkeypatch, succeed=False)
     result = w.send('Synthetic notes refused at the deadline')
+    own = result.split()[3]
+    assert seen == [own] and state(w)['handoff'] == own
+    assert filings == [1] and w.clock[0] == delivery_hold.PUBLICATION_SECONDS
     assert result.startswith('filing pending for ') and f'qd thread {w.request.id}' in result
     assert 'unproved' not in result and 'post the handoff again' not in result
     assert 'Protected work' not in result and 'published' not in result
@@ -421,6 +494,95 @@ def test_an_unreadable_pending_drop_is_not_treated_as_absent(posting, monkeypatc
     assert 'post the handoff again' not in result and 'published' not in result and 'Protected work' not in result
     assert f'{pending.id}.json' in names and f'{own}.json' not in names
     assert w.clock[0] == 0
+
+
+def test_a_present_drop_that_is_not_a_message_is_not_absence(posting):
+    w = posting
+    folder = post.drop_dir(w.svc.runtime, w.seat.name)
+    post.post_dir.ensure_directory(folder)
+    bad = folder / f'ord-20261218-0104-{w.seat.name}-dddddd.json'
+    bad.write_text('{')
+    assert post._own_drops(w.svc.runtime, w.seat.name) == []
+    with pytest.raises(post.HandoffUnchecked, match='pending drops could not be read'):
+        post._own_drops(w.svc.runtime, w.seat.name, strict=True)
+    result = w.send('Synthetic hidden notes')
+    own = result.split()[3]
+    names = sorted(path.name for path in folder.glob('*.json'))
+    assert result.startswith('publication unproved for ') and 'nothing was written' in result
+    assert 'post the handoff again' not in result and 'published' not in result and 'Protected work' not in result
+    assert bad.name in names and f'{own}.json' not in names
+    assert list(delivery_hold.proofs(w.svc.runtime).glob('*.json')) == []
+    assert w.clock[0] == 0
+
+
+def test_a_present_drop_that_cannot_be_read_is_not_absence(posting, monkeypatch):
+    w = posting
+    body = 'Synthetic unreadable notes'
+    seat = w.seat.name
+    pending = w.svc.store.prepare('order', seat, seat, body, re=w.request.id)
+    post.write_drop(w.svc.runtime, pending)
+    real = post.post_dir.read_text
+
+    def read(path, *args, **kwargs):
+        if Path(path).name == f'{pending.id}.json':
+            raise OSError('synthetic unreadable drop')
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(post.post_dir, 'read_text', read)
+    assert all(item.id != pending.id for item in post._own_drops(w.svc.runtime, seat))
+    with pytest.raises(post.HandoffUnchecked, match='pending drops could not be read'):
+        post._own_drops(w.svc.runtime, seat, strict=True)
+    result = w.send(body)
+    own = result.split()[3]
+    names = sorted(path.name for path in post.drop_dir(w.svc.runtime, seat).glob('*.json'))
+    assert result.startswith('publication unproved for ') and 'nothing was written' in result
+    assert 'post the handoff again' not in result and 'published' not in result and 'Protected work' not in result
+    assert f'{pending.id}.json' in names and f'{own}.json' not in names
+    assert list(delivery_hold.proofs(w.svc.runtime).glob('*.json')) == []
+    assert w.clock[0] == 0
+
+
+def test_a_drop_gone_between_the_listing_and_the_read_is_named_from_the_store(posting, monkeypatch):
+    w = posting
+    body = 'Synthetic gone notes'
+    seat = w.seat.name
+    message = w.svc.store.prepare('order', seat, seat, body, re=w.request.id)
+    w.svc.store.write(message)
+    post.write_drop(w.svc.runtime, message)
+    candidate = w.svc.store.prepare('order', seat, seat, body, re=w.request.id)
+    folder = post.drop_dir(w.svc.runtime, seat)
+    real = post.post_dir.list_children
+
+    def listing(directory, *args, **kwargs):
+        found = real(directory, *args, **kwargs)
+        if Path(directory) == folder:
+            (folder / f'{message.id}.json').unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(post.post_dir, 'list_children', listing)
+    wrote = []
+    found = post.claim_same_handoff(
+        w.svc.store, candidate, lambda: wrote.append(post.write_drop(w.svc.runtime, candidate)))
+    assert found is not None and found.id == message.id and wrote == []
+    assert not (folder / f'{candidate.id}.json').exists()
+    assert w.svc.store.get(message.id).body == body
+
+
+def test_an_incomplete_store_listing_is_not_absence(posting):
+    w = posting
+    decoy = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic other body', re=w.request.id)
+    (w.svc.store.dir / 'other.json').write_text(decoy.to_json())
+    result = w.send('Synthetic unseen notes')
+    own = result.split()[3]
+    assert result.startswith('publication unproved for ') and 'nothing was written' in result
+    assert 'post the handoff again' not in result and 'published' not in result and 'Protected work' not in result
+    names = [path.name for path in post.drop_dir(w.svc.runtime, w.seat.name).glob('*.json')]
+    assert f'{own}.json' not in names
+    assert list(delivery_hold.proofs(w.svc.runtime).glob('*.json')) == []
+    assert w.clock[0] == 0
+    w.svc.store._cache_at = None
+    w.svc.store._load_current()
+    assert not w.svc.store.inventory_complete()
 
 
 def test_a_busy_handoff_lock_writes_nothing(posting, monkeypatch):

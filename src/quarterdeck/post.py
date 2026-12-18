@@ -1331,9 +1331,12 @@ def same_handoff(store: Store, message: Message) -> Message | None:
     """The earliest pending or filed order with this sender, addressee, request, kind and body.
 
     Drops are read first, then a fresh store listing, so a filing that removes the drop between the two
-    readings is still named. A failed read of the pending drops raises HandoffUnchecked and is not
-    treated as none. A newer order with a different body is not this one. Nothing is written,
-    and a message is not a repeat of itself.
+    readings is still named from the store. The fresh listing is this store read again, not the planning
+    snapshot: its cache stamp is cleared first. A failed read of the pending drops, including a present
+    file that is not a message, raises HandoffUnchecked and is not treated as none. A file that is gone
+    between the listing and the read is not a failed read. An incomplete store listing is not absence:
+    with no match it raises HandoffUnchecked rather than letting another drop be written. A newer order
+    with a different body is not this one. Nothing is written, and a message is not a repeat of itself.
     """
     if message.kind != 'order' or not message.re or message.sender != message.to:
         return None
@@ -1347,9 +1350,11 @@ def same_handoff(store: Store, message: Message) -> Message | None:
     store._cache_at = None  # a filing that just landed has to be visible across the drop's removal
     _stored, replies = store._load_current()
     same = [found for found in (*drops, *replies.get(message.re, ())) if match(found)]
-    if not same:
-        return None
-    return min(same, key=lambda found: (found.at, found.id))
+    if same:
+        return min(same, key=lambda found: (found.at, found.id))
+    if not store.inventory_complete():
+        raise HandoffUnchecked('the store listing is incomplete; nothing written')
+    return None
 
 
 class HandoffUnchecked(ShipError):
@@ -1393,8 +1398,9 @@ def claim_same_handoff(store: Store, message: Message, publish) -> Message | Non
     """Write this handoff only when no same one is pending or filed. Return the earlier one, or None.
 
     ``publish`` runs under the drop-directory flock, after the check, and is the only writer of this
-    drop. The flock ends before the caller waits on the service. A busy flock or a failed read of the
-    pending drops raises HandoffUnchecked and does not call ``publish``.
+    drop. The flock ends before the caller waits on the service. A busy flock, a failed read of the
+    pending drops, or an incomplete store listing with no earlier copy raises HandoffUnchecked and
+    does not call ``publish``.
     """
     with _handoff_post_lock(store.dir.parent.parent, message.sender):
         found = same_handoff(store, message)
@@ -1408,7 +1414,10 @@ def _own_drops(runtime: Path, seat: str, *, strict: bool = False) -> list[Messag
     """The messages still waiting in one seat's drop folder, by the no-follow walk; a name that is no message is skipped.
 
     A missing folder is none. With ``strict``, a failed read is HandoffUnchecked, never an empty list:
-    the handoff check must not treat an unreadable drop as absence and write another.
+    the handoff check must not treat an unreadable drop as absence and write another. A present file
+    that is not a message is a failed read in that mode. A file that is gone between the listing and
+    the read is not: the name was taken, and the store read is what can still name it. An ordinary
+    caller still skips a file that is not a message.
     """
     folder = drop_dir(runtime, seat)
     try:
@@ -1425,6 +1434,10 @@ def _own_drops(runtime: Path, seat: str, *, strict: bool = False) -> list[Messag
             continue
         try:
             text = _read_regular(folder / name)
+        except UnicodeDecodeError as error:
+            if strict:
+                raise HandoffUnchecked('pending drops could not be read') from error
+            continue
         except post_dir.ReadLimit:
             raise
         if text is None:
@@ -1433,7 +1446,9 @@ def _own_drops(runtime: Path, seat: str, *, strict: bool = False) -> list[Messag
             continue
         try:
             found.append(Message.from_json(text))
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            if strict:
+                raise HandoffUnchecked('pending drops could not be read') from error
             continue
     return found
 
