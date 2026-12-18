@@ -291,11 +291,19 @@ def compaction_reply(runtime, message):
             and message.re == _compaction_request(runtime, message.to))
 
 
-PUBLICATION_SECONDS = 15
+# Monotonic seconds for this drop's publication and the final proof check, outside post admission.
+# The worst measured release upper bound was 30.2s; one further slowest handoff hold, under 10s,
+# is the recheck allowance, rounded up. A check that finishes at the deadline is not confirmation.
+PUBLICATION_SECONDS = 40
+FILING_PENDING = 'filing-pending'  # the wait ended before publication was proved; never a clearance
 
 
 def confirmed(runtime, message, proof):
-    """Wait outside admission. Only the service publishes. A prior reply is never evidence of this drop."""
+    """Wait outside admission. Only the service publishes. A prior reply is never evidence of this drop.
+
+    True when this drop is proved before the deadline. False when the proof is missing or refuses, which
+    grants no clearance. FILING_PENDING when the deadline, including the final check, arrives first.
+    """
     from . import compaction, handoff_refresh, post, request_queue
 
     if not proof or not proof['turn'].get('input_at') or not proof['turn'].get('start'):
@@ -310,7 +318,7 @@ def confirmed(runtime, message, proof):
                 break
             sleep(min(0.1, remaining))
         else:
-            return False
+            return FILING_PENDING
 
         origin = {key: proof['launch'][key] for key in compaction.LAUNCH_KEYS}
         if (not held['boot'] or held['boot'] != boot() or evidence['owner'] != 'compaction'
@@ -319,6 +327,7 @@ def confirmed(runtime, message, proof):
                 or _moment(evidence['at']) < message.at):
             return False
         # Rejoin once, after publication. Check both small journals again after that potentially slow read.
+        # The read holds no post admission. The deadline still has to be ahead when the check finishes.
         with post.reading_pass(fresh=True):
             seat = proved(runtime, message, proof)
             if seat is None:
@@ -326,15 +335,18 @@ def confirmed(runtime, message, proof):
             data = compaction.load(runtime, name)
             request = compaction._request(name, data) if data else None
             store = post.Store(runtime)
-            return (request is not None and request.id == message.re
-                    and _moment(origin['at']) <= request.at < message.at
-                    and data['source_launch'] == compaction.launch_key(seat)
-                    and post._same_stored(store, request, request.to_json()) == 'same'
-                    and post._same_stored(store, message, message.to_json()) == 'same'
-                    and request_queue.launch_binding(seat) == proof['launch']
-                    and load(runtime, name) == held
-                    and handoff_refresh.threshold_reserves(seat, request, message, compaction.load(runtime, name))
-                    and monotonic() < deadline)
+            proved_now = (request is not None and request.id == message.re
+                          and _moment(origin['at']) <= request.at < message.at
+                          and data['source_launch'] == compaction.launch_key(seat)
+                          and post._same_stored(store, request, request.to_json()) == 'same'
+                          and post._same_stored(store, message, message.to_json()) == 'same'
+                          and request_queue.launch_binding(seat) == proof['launch']
+                          and load(runtime, name) == held
+                          and handoff_refresh.threshold_reserves(seat, request, message,
+                                                                 compaction.load(runtime, name)))
+            if not proved_now:
+                return False
+            return True if monotonic() < deadline else FILING_PENDING
     except (ShipError, OSError, ValueError, TypeError, KeyError):
         return False
 

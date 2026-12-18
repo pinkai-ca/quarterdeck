@@ -2054,22 +2054,36 @@ def cmd_post(args: argparse.Namespace) -> str:
                                         subject=args.subject, due=args.due, speed=args.speed)
         return posted(root, f'group {to}', f'{count} body-identical copies · common id {root.id} · '
                       f'{delivery_note(ship, root.to)}')
-    if found := post.already_posted(store, message):
-        return not_posted_again(found)
-    threshold_reply = False
     if message.sender == seat_here and message.re:
         from . import delivery_hold
-        target = delivery_hold.prove(ship, message)  # before the drop exists: bind a handoff or threshold clearance
-        threshold_reply = delivery_hold.compaction_reply(ship.runtime, message)
-        if threshold_reply:
-            proof = delivery_hold.posting_proof(target, message) if target else None
-    post.write_drop(ship.runtime, message)  # law: can-post
-    if threshold_reply:
-        if not delivery_hold.confirmed(ship.runtime, message, proof):
+        if delivery_hold.compaction_reply(ship.runtime, message):
+            # Same body, marked or not: name the earliest pending or filed id. No second proof, no clearance.
+            # The claim flock is not post admission and is gone before the wait below.
+            proof = None
+
+            def publish():
+                nonlocal proof
+                target = delivery_hold.prove(ship, message)  # before the drop exists
+                proof = delivery_hold.posting_proof(target, message) if target else None
+                post.write_drop(ship.runtime, message)  # law: can-post
+
+            found = post.claim_same_handoff(store, message, publish)
+            if found is not None:
+                return not_posted_again(found)
+            outcome = delivery_hold.confirmed(ship.runtime, message, proof)
+            if outcome is True:
+                return (f'Handoff {message.id} published. For an explicit fresh start, only if no protected work is open, '
+                        f'post a report to ship on {message.re} in this same turn with exactly these two lines\n'
+                        f'Handoff: {message.id}\nProtected work: none open')
+            if outcome is delivery_hold.FILING_PENDING:
+                return filing_pending(message)
             return 'publication unconfirmed: post the handoff again or report'
-        return (f'Handoff {message.id} published. For an explicit fresh start, only if no protected work is open, '
-                f'post a report to ship on {message.re} in this same turn with exactly these two lines\n'
-                f'Handoff: {message.id}\nProtected work: none open')
+    if found := post.already_posted(store, message):
+        return not_posted_again(found)
+    if message.sender == seat_here and message.re:
+        from . import delivery_hold
+        delivery_hold.prove(ship, message)  # before the drop exists: bind a handoff or threshold clearance
+    post.write_drop(ship.runtime, message)  # law: can-post
     if message.kind == "ack":
         return posted(message, to, f"claims {post.short_of(message.re) if message.re else 'nothing'} for the ledger; an ack wakes nobody")
     if handoff:
@@ -2091,6 +2105,12 @@ def posted(message: post.Message, to: str, note: str) -> str:
 def not_posted_again(found: post.Message) -> str:
     """The answer to a report, answer or ack this seat already posted: nothing is written, and the command succeeds."""
     return f"Already posted as {found.short}; not posted again. Nothing more to do."
+
+
+def filing_pending(message: post.Message) -> str:
+    """This drop was not proved in time. Name it and the request, and do not ask for another post."""
+    return (f'filing pending for {message.id} on {message.re}: do not post again; '
+            f'check with qd thread {message.re}')
 
 
 def read_body(args: argparse.Namespace, *, preserve: bool = False) -> str:

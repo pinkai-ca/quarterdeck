@@ -14,6 +14,7 @@ from heapq import merge
 from collections.abc import Callable, Collection
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+import fcntl
 import os
 import secrets
 import shlex
@@ -1324,6 +1325,61 @@ def already_posted(store: Store, message: Message, *, seat: str | None = None) -
         if mine(found):
             return None  # a later claim moved the seat on: this ack moves it back
     return latest
+
+
+def same_handoff(store: Store, message: Message) -> Message | None:
+    """The earliest pending or filed order with this sender, addressee, request, kind and body.
+
+    Drops are read first, then a fresh store listing, so a filing that removes the drop between the two
+    readings is still named. A newer order with a different body is not this one. Nothing is written,
+    and a message is not a repeat of itself.
+    """
+    if message.kind != 'order' or not message.re or message.sender != message.to:
+        return None
+    runtime = store.dir.parent.parent
+
+    def match(found: Message) -> bool:
+        return (found.id != message.id and found.kind == message.kind and found.sender == message.sender
+                and found.to == message.to and found.re == message.re and found.body == message.body)
+
+    drops = [found for found in _own_drops(runtime, message.sender) if match(found)]
+    store._cache_at = None  # a filing that just landed has to be visible across the drop's removal
+    _stored, replies = store._load_current()
+    same = [found for found in (*drops, *replies.get(message.re, ())) if match(found)]
+    if not same:
+        return None
+    return min(same, key=lambda found: (found.at, found.id))
+
+
+@contextmanager
+def _handoff_post_lock(runtime: Path, sender: str):
+    """One seat's handoff check and drop write. Not post admission, so the service files meanwhile.
+
+    Released by the caller before any wait for publication. A link for the drop directory is a hold.
+    """
+    descriptor = post_dir.open_directory(drop_dir(runtime, sender), create=True)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def claim_same_handoff(store: Store, message: Message, publish) -> Message | None:
+    """Write this handoff only when no same one is pending or filed. Return the earlier one, or None.
+
+    ``publish`` runs under the drop-directory flock, after the check, and is the only writer of this
+    drop. The flock ends before the caller waits on the service.
+    """
+    with _handoff_post_lock(store.dir.parent.parent, message.sender):
+        found = same_handoff(store, message)
+        if found is not None:
+            return found
+        publish()
+        return None
 
 
 def _own_drops(runtime: Path, seat: str) -> list[Message]:

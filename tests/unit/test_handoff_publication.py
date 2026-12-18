@@ -1,5 +1,8 @@
 """The posting command waits for admission of its own threshold reply, in its own open turn."""
 
+from datetime import timedelta
+import threading
+
 import pytest
 
 from quarterdeck import cli, compaction, delivery_hold, post
@@ -52,7 +55,7 @@ def test_confirmation_and_split_carriage(posting, marked, repeat):
     w = posting
     body = 'Synthetic final notes'
     if repeat:
-        assert 'published' in w.send(body, marked=not marked)
+        assert 'published' in w.send('Synthetic earlier notes', marked=not marked)
         previous = state(w)
     with post.reading_pass(store=w.svc.store):
         w.svc.store.all()  # a caller's old view cannot answer the confirmation
@@ -78,7 +81,11 @@ def test_timeout_and_late_admission_cannot_borrow_the_prior_confirmation(posting
     w = posting
     old = handoff(w)
     monkeypatch.setattr(delivery_hold, 'PUBLICATION_SECONDS', 0)
-    assert w.send('Later synthetic notes') == UNCONFIRMED
+    result = w.send('Later synthetic notes')
+    assert result.startswith('filing pending for ')
+    assert f'on {w.request.id}:' in result and f'qd thread {w.request.id}' in result
+    assert 'do not post again' in result and 'post the handoff again' not in result
+    assert 'Protected work' not in result and 'published' not in result
     assert state(w)['handoff'] == old.id
     w.source[0].result()
     w.source[0].finish()
@@ -143,3 +150,190 @@ def test_reservation_replaced_while_rejoining_cannot_confirm(posting, monkeypatc
     w.after = lambda: monkeypatch.setattr(delivery_hold, 'open_turn', replace_during_read)
     assert w.send('Synthetic handoff') == UNCONFIRMED
     assert compaction.load(w.svc.runtime, w.seat.name)['reserved'] != state(w)['handoff']
+
+
+def _file_when(w, clock, ready):
+    def publish(seconds):
+        clock[0] += seconds
+        if clock[0] >= ready:
+            with post.reading_pass(fresh=True):
+                post.file_drops(post.Store(w.svc.ship.runtime), w.svc.ship)
+
+    return publish
+
+
+def test_a_slow_filing_past_fifteen_seconds_is_confirmed_within_the_bound(posting, monkeypatch):
+    w = posting
+    clock = [0.0]
+    monkeypatch.setattr(delivery_hold, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(delivery_hold, 'sleep', _file_when(w, clock, 15.1))
+    result = w.send('Synthetic slow filing')
+    assert 'published' in result and 'Protected work: none open' in result
+    assert 15 < clock[0] < delivery_hold.PUBLICATION_SECONDS
+
+
+def test_the_final_check_must_finish_inside_the_wait(posting, monkeypatch):
+    w = posting
+    clock = [0.0]
+    monkeypatch.setattr(delivery_hold, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(delivery_hold, 'sleep', _file_when(w, clock, 0))
+    real = delivery_hold.proved
+
+    def at_deadline(*args, **kwargs):
+        clock[0] = delivery_hold.PUBLICATION_SECONDS
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(delivery_hold, 'proved', at_deadline)
+    result = w.send('Synthetic notes at the deadline')
+    assert result.startswith('filing pending for ') and f'qd thread {w.request.id}' in result
+    assert 'post the handoff again' not in result and 'Protected work' not in result
+
+
+def test_identical_marked_and_unmarked_replies_name_the_earliest_and_grant_no_clearance(posting):
+    w = posting
+    body = 'Synthetic identical notes'
+    first = w.send(body, marked=False)
+    proofs = delivery_hold.proofs(w.svc.runtime)
+    before = set(proofs.glob('*.json'))
+    again = w.send(body, marked=False)
+    marked = w.send(body, marked=True)
+    short = post.short_of(state(w)['handoff'])
+    assert 'published' in first and short in again and short in marked
+    assert 'not posted again' in again and 'not posted again' in marked
+    assert 'Protected work' not in again and 'published' not in again
+    assert 'Protected work' not in marked and 'published' not in marked
+    assert set(proofs.glob('*.json')) == before
+
+
+def test_an_identical_reply_after_a_newer_body_names_the_earliest(posting):
+    w = posting
+    first = w.send('Synthetic original notes')
+    renewal = w.send('Synthetic renewed notes')
+    again = w.send('Synthetic original notes', marked=True)
+    original = next(line.split(': ', 1)[1] for line in first.splitlines() if line.startswith('Handoff: '))
+    renewed = state(w).get('publication', state(w))['handoff']
+    assert renewed != original and 'published' in renewal
+    assert post.short_of(original) in again and 'not posted again' in again
+    assert 'Protected work' not in again and state(w).get('publication', state(w))['handoff'] == renewed
+
+
+def test_a_timed_out_drop_grants_no_clearance_when_posted_again(posting, monkeypatch):
+    w = posting
+    monkeypatch.setattr(delivery_hold, 'PUBLICATION_SECONDS', 0)
+    body = 'Synthetic pending notes'
+    first = w.send(body)
+    proofs = delivery_hold.proofs(w.svc.runtime)
+    assert len(set(proofs.glob('*.json'))) == 1 and first.startswith('filing pending for ')
+    post.file_drops(w.svc.store, w.svc.ship)
+    left = set(proofs.glob('*.json'))
+    second = w.send(body, marked=True)
+    assert 'not posted again' in second and 'Protected work' not in second and 'published' not in second
+    assert set(proofs.glob('*.json')) == left
+    assert post.short_of(first.split()[3]) in second
+
+
+def test_another_request_sender_or_free_standing_handoff_is_posted_again(posting, monkeypatch):
+    w = posting
+    other = w.svc.store.new('order', 'someone', w.seat.name, 'Synthetic ordinary order')
+    alien = w.svc.store.prepare('order', 'someone', w.seat.name, 'Synthetic shared words', re=w.request.id)
+    w.svc.store.write(alien)
+    own = w.send('Synthetic shared words')
+    assert 'published' in own and 'not posted again' not in own
+    monkeypatch.setattr(delivery_hold, 'sleep', lambda seconds: pytest.fail('waited for an unrelated post'))
+
+    def posted_twice(first, second):
+        assert 'Nothing more to do' in first and 'Nothing more to do' in second
+        assert 'not posted again' not in first and 'not posted again' not in second
+        assert first.split()[1] != second.split()[1]
+
+    posted_twice(w.send('Ordinary synthetic answer', request=other),
+                 w.send('Ordinary synthetic answer', request=other))
+    posted_twice(w.send('Free-standing synthetic handoff', marked=True, request=other),
+                 w.send('Free-standing synthetic handoff', marked=True, request=other))
+    parser = cli.build_parser()
+
+    def plain():
+        args = parser.parse_args(['post', 'order', '--to', w.seat.name, 'Synthetic self order'])
+        return cli.cmd_post(args)
+
+    posted_twice(plain(), plain())
+
+
+def test_the_earliest_pending_or_filed_copy_is_the_match(posting):
+    w = posting
+    seat, req = w.seat.name, w.request.id
+    at = post.now()
+    early = post.Message(f'ord-20261218-0101-{seat}-aaaaaa', 'order', seat, seat, at,
+                         'Synthetic same body', re=req)
+    late = post.Message(f'ord-20261218-0102-{seat}-bbbbbb', 'order', seat, seat, at + timedelta(seconds=5),
+                        'Synthetic same body', re=req)
+    other = post.Message(f'ord-20261218-0103-{seat}-cccccc', 'order', seat, seat, at + timedelta(seconds=6),
+                         'Synthetic other body', re=req)
+    w.svc.store.write(early)
+    post.write_drop(w.svc.runtime, late)
+    post.write_drop(w.svc.runtime, other)
+    candidate = w.svc.store.prepare('order', seat, seat, 'Synthetic same body', re=req)
+    found = post.same_handoff(w.svc.store, candidate)
+    assert found is not None and found.id == early.id
+    stranger = w.svc.store.prepare('order', 'someone', 'someone', 'Synthetic same body', re=req)
+    assert post.same_handoff(w.svc.store, stranger) is None
+    elsewhere = w.svc.store.new('order', 'someone', seat, 'Synthetic elsewhere')
+    moved = w.svc.store.prepare('order', seat, seat, 'Synthetic same body', re=elsewhere.id)
+    assert post.same_handoff(w.svc.store, moved) is None
+
+
+def test_a_filing_between_the_drop_read_and_the_store_read_still_matches(posting, monkeypatch):
+    w = posting
+    message = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic crossing notes', re=w.request.id)
+    post.write_drop(w.svc.runtime, message)
+    real = w.svc.store._load_current
+    calls = []
+
+    def load_current():
+        calls.append('store')
+        snapshot = real()
+        monkeypatch.setattr(w.svc.store, '_load_current', real)
+        monkeypatch.setattr(post, '_own_drops', real_drops)
+        post.file_drops(post.Store(w.svc.ship.runtime), w.svc.ship)
+        return snapshot
+
+    real_drops = post._own_drops
+
+    def own(*args, **kwargs):
+        calls.append('drops')
+        return real_drops(*args, **kwargs)
+
+    monkeypatch.setattr(w.svc.store, '_load_current', load_current)
+    monkeypatch.setattr(post, '_own_drops', own)
+    candidate = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic crossing notes', re=w.request.id)
+    found = post.same_handoff(w.svc.store, candidate)
+    assert calls == ['drops', 'store']
+    assert found is not None and found.id == message.id
+
+
+def test_concurrent_identical_replies_write_one_drop(posting):
+    w = posting
+    body = 'Synthetic concurrent notes'
+    seat = w.seat.name
+    prepared = [w.svc.store.prepare('order', seat, seat, body, re=w.request.id) for _ in range(2)]
+    gate = threading.Barrier(2)
+    results = []
+    errors = []
+
+    def run(message):
+        try:
+            gate.wait()
+            results.append(post.claim_same_handoff(
+                w.svc.store, message, lambda message=message: post.write_drop(w.svc.runtime, message)))
+        except Exception as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(message,)) for message in prepared]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    drops = [found for found in post._own_drops(w.svc.runtime, seat) if found.body == body]
+    assert len(drops) == 1 and sum(item is None for item in results) == 1
+    assert next(item for item in results if item is not None).id == drops[0].id
