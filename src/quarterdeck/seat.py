@@ -3114,9 +3114,16 @@ class Seat:
                 self._act_destination = prior
 
     def _fresh_preflight_due(self, relaunch: bool) -> bool:
-        """A fresh relaunch whose destination is known. A resume, an ordinary down and a missing decision are not."""
+        """A fresh relaunch whose destination is known.
+
+        A true resume, an ordinary down and a missing decision are not. A destination that still says resume,
+        while this seat can only start fresh, is the fresh start _start will launch."""
         dest = getattr(self, '_act_destination', None)
-        return bool(relaunch and dest is not None and not dest.resume)
+        if not relaunch or dest is None:
+            return False
+        if dest.resume and self.fresh_only_reason() is None:
+            return False
+        return True
 
     def _carriage_projection(self):
         """The journal and hold an explicit fresh start's carriage will see after disarm. Live otherwise.
@@ -3173,8 +3180,6 @@ class Seat:
                 from . import counted_approval
                 counted_approval.require_admission(self, acting)
             selected = self.declaration.for_pool(dest.pool)
-            if dest.harness != selected.harness:
-                selected = replace(selected, harness=dest.harness)
             pool = self.ship.pool(dest.pool)
             program_rollout.require_launch(self, destination=selected, pool=pool)
             self._accept_pool(selected, pool)

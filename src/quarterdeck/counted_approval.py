@@ -232,21 +232,24 @@ def approval_used(records, approval, *, saved=None) -> bool:
 
 
 def _enqueue_seat(runtime, name):
-    """The named seat for the enqueue checks. The tmux object does not probe a server."""
+    """The named seat for the enqueue checks, on the server Tmux.for_ship selects.
+
+    The same resolution cli.seat_of uses. Neither path is hardcoded here."""
     from .seat import Seat
     from .ship import load
     from .tmux import Tmux
     ship = load(runtime.parent)
-    return Seat(ship, ship.seat(name), Tmux(socket=str(ship.runtime / 'tmux.sock'), ship=True))
+    return Seat(ship, ship.seat(name), Tmux.for_ship(ship))
 
 
 def prepare_enqueue(runtime, data, context) -> dict:
     """Validate a marked relaunch before any request file is written.
 
     An ordinary relaunch returns nothing. On this route the payload keeps the route literal and the proof
-    moves into the metadata returned here. The full order, the live binding, readiness and the operations
-    caller are checked before the proof is made. A partial marker, a conflicting cached handoff or any
-    failure refuses. It never becomes an ordinary relaunch.
+    moves into the metadata returned here. The target's live launch is the origin carried at enqueue, the
+    same full binding dispatch reads, and it is checked before either file is written. The full order, the
+    live binding, readiness and the operations caller are checked before the proof is made. A partial marker,
+    a conflicting cached handoff or any failure refuses. It never becomes an ordinary relaunch.
     """
     route = data.pop('route', None)
     approval = data.pop('approval', None)
@@ -269,6 +272,9 @@ def prepare_enqueue(runtime, data, context) -> dict:
         raise ShipError(REFUSED)
     try:
         seat = _enqueue_seat(runtime, data.get('seat'))
+        origin = request_queue.launch_binding(seat)
+        if origin is None or context.get('origin') != origin:
+            raise ShipError(REFUSED)
         operations, systems = sole(seat.ship)
         if data.get('seat') != systems or caller != operations:
             raise ShipError(REFUSED)

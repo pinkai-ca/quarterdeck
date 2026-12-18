@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,14 +16,16 @@ from quarterdeck import (
     idle, launch_opening, post, program_rollout, provenance, recovery, request_queue, sandbox,
     tended_access, trusted_files, write_bound,
 )
+from quarterdeck.door import Door
+from quarterdeck.harness.base import Screen
 from quarterdeck.post_threads import INDEXED_LAUNCH_DETAIL, index_rows
 from quarterdeck.seat import FreshPreflight
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError, load
-from quarterdeck.tmux import Tmux
+from quarterdeck.tmux import Tmux, ship_socket
 from tests.compaction_shapes import AT
 from . import test_restart_input_proof as restart_proof
-from .test_compaction_protocol import explicit_proved, ready, threshold, world
+from .test_compaction_protocol import cleared, explicit_proved, proved_handoff, ready, threshold, world
 from .test_restart_input_proof import publish_reply, stand_in, went_ahead
 
 
@@ -90,6 +93,37 @@ def clocked(monkeypatch):
     clock = [AT + timedelta(seconds=10)]
     monkeypatch.setattr(post, 'now', lambda: clock[0])
     return clock
+
+
+def _post_clock(monkeypatch, moment):
+    clock = [moment]
+    monkeypatch.setattr(post, 'now', lambda: clock[0])
+    return clock
+
+
+def _proof_stubs(monkeypatch, w):
+    """The pane-ancestry stand-in proved_handoff uses. The test process descends from no pane."""
+    monkeypatch.setattr(delivery_hold, '_seat', lambda ship, name: w.seat)
+    monkeypatch.setattr(delivery_hold, '_seat_at', lambda runtime, name: w.seat)
+    monkeypatch.setattr(request_queue, 'own_proof', lambda seat_name, origin: dict(
+        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='9'))
+
+
+def _indexed(w, root, launched):
+    """Receipt the journal request through the opening's index. Nothing is opened and nothing is invented."""
+    rows = index_rows(w.svc.store, (root,), (), frozenset(), seat=w.seat.name)
+    found = launch_opening.indexed_request(w.seat, rows, launched.resume)
+    assert found is not None and found.id == compaction._request(w.seat.name, compaction.load(
+        w.svc.runtime, w.seat.name)).id
+    launch_opening.prepare(w.seat, launched, 'synthetic opening', indexed_request=found.id)
+    launch_opening.settle_carried(launch_opening.Owner(w.seat, launched))
+    return found
+
+
+def _filing_clock(monkeypatch):
+    mono = [0.0]
+    monkeypatch.setattr(delivery_hold, 'monotonic', lambda: mono[0])
+    return mono
 
 
 def test_the_form_is_exact_and_a_short_text_fits_without_a_directory(tmp_path):
@@ -441,6 +475,11 @@ def _filed(runtime):
     return sorted(path.name for path in folder.glob('*')) if folder.exists() else []
 
 
+def _state_files(runtime):
+    folder = runtime / 'request-state'
+    return sorted(path.name for path in folder.glob('*')) if folder.exists() else []
+
+
 def _rebind(seat):
     """The ready binding after a post changed what the seat has incoming. The form's own fields do not move."""
     data = compaction.load(seat.ship.runtime, seat.name)
@@ -506,12 +545,13 @@ def test_a_lone_counted_handoff_is_an_ordinary_relaunch(tmp_path, monkeypatch):
     assert payload['counted_handoff'] == 'ord-reply'
 
 
-def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypatch):
+def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypatch, request):
     """The form, the recorded order, enqueue, the reloaded request and dispatch, through one admission.
 
     A missing approval, the wrong role, the wrong target and the wrong revision write nothing. The same order
     does not complete twice.
     """
+    keep = request.addfinalizer
     monkeypatch.setattr(restart_proof, 'ship_with', _ship_roles)
     monkeypatch.setenv('QD_SEAT', 'uhura')
     assert tended_access.actor() is None
@@ -530,7 +570,10 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
     def capture(self, *_args, **_kwargs):
         return live['text']
 
+    read_sockets = []
+
     def read_pane(self, ident, history=0, **_kwargs):
+        read_sockets.append(self.socket)
         found = pane(self, ident)
         return None if found is None or found.dead else (found, live['text'])
 
@@ -567,6 +610,18 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
         return dict(pane=caller_origin['pid'], pane_start=caller_origin['start'], filer=7, filer_start='9')
 
     monkeypatch.setattr(request_queue, 'own_proof', proof)
+    private = Tmux.private(Path('/tmp'), use_environment=False)
+    keep(private.close)
+    monkeypatch.setenv('QD_TMUX_SOCKET', private.socket)
+    seated = []
+    real_seat = counted_approval._enqueue_seat
+
+    def spy_seat(runtime_path, name):
+        seat = real_seat(runtime_path, name)
+        seated.append(seat)
+        return seat
+
+    monkeypatch.setattr(counted_approval, '_enqueue_seat', spy_seat)
     assert provenance.provider_route(r.seat.pool)  # the operations launch kept the worker's route beside it
     form = cli.relaunch(r.ship, 'worker', False, approval_form=True)
     fields = counted_approval.parse(form)
@@ -601,7 +656,31 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
     compaction.save(runtime, 'worker', journal)
     with pytest.raises(ShipError, match=counted_approval.REFUSED):
         ask(good.id, seat='kirk')
-    assert seen == [] and _filed(runtime) == []
+    assert seen == [] and _filed(runtime) == [] and _state_files(runtime) == []
+    bound = request_queue.launch_binding(r.seat)
+
+    def ask_origin(origin):
+        payload = dict(seat='worker', resume=False, route=counted_approval.ROUTE, approval=good.id, caller='uhura',
+                       caller_origin=origin_caller, expected_handoff=hand.id)
+        if origin is not None:
+            payload['origin'] = origin
+        request_queue.enqueue(runtime, 'relaunch', payload)
+
+    origin_caller = counted_approval._launch_origin(r.ship, 'uhura')
+    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+        ask_origin(None)
+    dropped = dict(bound)
+    dropped.pop('harness')
+    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+        ask_origin(dropped)
+    dropped = dict(bound)
+    dropped.pop('start')
+    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+        ask_origin(dropped)
+    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+        ask_origin(dict(bound, pane='%9'))
+    assert seen == [] and _filed(runtime) == [] and _state_files(runtime) == []
+    assert read_sockets == []
     filed = []
 
     def filing(runtime_path, kind, **data):
@@ -612,6 +691,10 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
     monkeypatch.setattr(servicemod, 'request', filing)
     assert cli.relaunch(r.ship, 'worker', False, approval=good.id) == filed[0].name
     assert seen == ['uhura']
+    chosen = Tmux.for_ship(r.ship).socket
+    assert seated and all(one.tmux.socket == chosen for one in seated)
+    assert chosen != str(runtime / 'tmux.sock') and chosen != str(ship_socket(r.ship))
+    assert read_sockets == [chosen]
     path = filed[0]
     payload = json.loads(path.read_text())
     meta = request_queue.metadata(path)
@@ -732,18 +815,262 @@ def test_a_cancelled_hold_does_not_take_a_resume_publication(world, monkeypatch)
     assert delivery_hold.published_reply(hold) is None
 
 
-def test_an_older_request_with_no_hold_is_refused_without_waiting(world, monkeypatch):
-    w = world
+def _renewal_drop(w, monkeypatch, *, indexed):
+    """An open request older than this resume, and a proved handoff that has not been filed yet."""
+    clock = _post_clock(monkeypatch, AT + timedelta(seconds=10))
     request = threshold(w)
-    launched = w.seat.launched()
-    replace(launched, at=(request.at + timedelta(hours=1)).isoformat()).write(w.seat.trusted / 'launch.json')
-    message = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic unposted handoff', re=request.id)
-    slept = []
-    monkeypatch.setattr(delivery_hold, 'sleep', lambda *_args, **_kwargs: slept.append(True))
-    proof = dict(turn=dict(input_at=request.at.isoformat(), start='1'))
+    assert w.svc.store.is_open(request) and request.at == AT + timedelta(seconds=10)
+    w.source[0].call()
+    launched = retarget(w, monkeypatch, AT + timedelta(seconds=30))
+    if indexed:
+        clock[0] = AT + timedelta(seconds=40)
+        _indexed(w, request, launched)
+    clock[0] = AT + timedelta(seconds=50)
+    _proof_stubs(monkeypatch, w)
+    message = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic filed renewal', re=request.id)
+    assert delivery_hold.prove(w.svc.ship, message) is not None
+    proof = delivery_hold.posting_proof(delivery_hold.proofs(w.svc.runtime) / f'{message.id}.json', message)
+    assert proof is not None and delivery_hold.load(w.svc.runtime, w.seat.name) is None
+    return request, message, proof
+
+
+def _file_on_first_sleep(monkeypatch, w, message):
+    mono = _filing_clock(monkeypatch)
+    filed = []
+
+    def sleep(seconds):
+        mono[0] += seconds
+        if not filed:
+            filed.append(True)
+            w.svc.store.write(message)
+
+    monkeypatch.setattr(delivery_hold, 'sleep', sleep)
+    return mono
+
+
+def test_a_first_publication_renewal_confirms_while_it_is_filing(world, monkeypatch):
+    """No hold before the drop is not a refusal. Filing may still arm the first one.
+
+    The request is older than this launch, so only the proved indexed same-conversation renewal confirms it.
+    """
+    w = world
+    request, message, proof = _renewal_drop(w, monkeypatch, indexed=True)
+    mono = _file_on_first_sleep(monkeypatch, w, message)
+    assert delivery_hold.confirmed(w.svc.runtime, message, proof) is True
+    assert 0 < mono[0] < delivery_hold.PUBLICATION_SECONDS
+    hold = delivery_hold.load(w.svc.runtime, w.seat.name)
+    assert 'publication' not in hold and 'kind' not in hold
+    assert (hold['handoff'], hold['request'], hold['state']) == (message.id, request.id, 'holding')
+
+
+def test_a_missing_receipt_is_not_confirmation(world, monkeypatch):
+    """A first hold filed during the wait, with no index receipt, stays unconfirmed while time remains."""
+    w = world
+    _request, message, proof = _renewal_drop(w, monkeypatch, indexed=False)
+    mono = _file_on_first_sleep(monkeypatch, w, message)
     assert delivery_hold.confirmed(w.svc.runtime, message, proof) is False
-    assert slept == []
+    assert mono[0] < delivery_hold.PUBLICATION_SECONDS
+    hold = delivery_hold.load(w.svc.runtime, w.seat.name)
+    assert hold is not None and hold['handoff'] == message.id and hold['state'] == 'holding'
+
+
+def test_an_unfiled_renewal_stays_pending_at_the_deadline(world, monkeypatch):
+    """Nothing was published. The deadline ends the wait as pending and writes no hold."""
+    w = world
+    _request, message, proof = _renewal_drop(w, monkeypatch, indexed=True)
+    mono = _filing_clock(monkeypatch)
+
+    def sleep(_seconds):
+        mono[0] = delivery_hold.PUBLICATION_SECONDS
+
+    monkeypatch.setattr(delivery_hold, 'sleep', sleep)
+    assert delivery_hold.confirmed(w.svc.runtime, message, proof) is delivery_hold.FILING_PENDING
     assert delivery_hold.load(w.svc.runtime, w.seat.name) is None
+
+
+def test_a_confirmation_that_finishes_at_the_deadline_is_pending(world, monkeypatch):
+    """The renewal would pass, and the last check finishes as the deadline does. Pending wins."""
+    w = world
+    request, message, proof = _renewal_drop(w, monkeypatch, indexed=True)
+    mono = _file_on_first_sleep(monkeypatch, w, message)
+    real = delivery_hold.proved
+
+    def late(*args, **kwargs):
+        found = real(*args, **kwargs)
+        mono[0] = delivery_hold.PUBLICATION_SECONDS
+        return found
+
+    monkeypatch.setattr(delivery_hold, 'proved', late)
+    assert delivery_hold.confirmed(w.svc.runtime, message, proof) is delivery_hold.FILING_PENDING
+    hold = delivery_hold.load(w.svc.runtime, w.seat.name)
+    assert hold['handoff'] == message.id and hold['request'] == request.id
+
+
+def test_a_resume_publication_is_typed_when_it_is_read(world, monkeypatch):
+    """Reading a nested publication requires typed, ordered launches and a compaction owner.
+
+    A string pid, equal launch times and a refresh owner are unreadable. The same bytes, put back, still name the
+    renewed handoff.
+    """
+    w = world
+    clock = clocked(monkeypatch)
+    request, _first = explicit_proved(w, monkeypatch)
+    launched = retarget(w, monkeypatch, AT + timedelta(seconds=30))
+    clock[0] = AT + timedelta(seconds=40)
+    receipt(w, request, launched)
+    clock[0] = AT + timedelta(seconds=50)
+    second = second_proved(w, request)
+    target = delivery_hold.path(w.svc.runtime, w.seat.name)
+    raw = target.read_bytes()
+
+    def reject(mutate):
+        data = json.loads(raw)
+        mutate(data)
+        target.write_text(json.dumps(data) + '\n')
+        try:
+            with pytest.raises(ShipError, match='delivery hold unreadable'):
+                delivery_hold.load(w.svc.runtime, w.seat.name)
+        finally:
+            target.write_bytes(raw)
+
+    def string_pid(data):
+        data['publication']['launch']['pid'] = '9'
+
+    def equal_times(data):
+        data['publication']['launch']['at'] = data['publication']['prior_launch']['at']
+
+    def refresh_owners(data):
+        data['owner'] = 'refresh'
+        data['publication']['owner'] = 'refresh'
+
+    reject(string_pid)
+    reject(equal_times)
+    reject(refresh_owners)
+    restored = delivery_hold.load(w.svc.runtime, w.seat.name)
+    assert restored['publication']['handoff'] == second.id
+    assert target.read_bytes() == raw
+
+
+def _stand_counted(seat):
+    """The one systems seat, the one operations seat, and a captain who can send the approval."""
+    spec = seat.ship.seats[seat.name]
+    systems = replace(spec, role='systems')
+    seat.ship.seats[seat.name] = systems
+    seat.spec = systems
+    seat.ship.seats['uhura'] = replace(spec, name='uhura', role='operations')
+    seat.ship.seats['kirk'] = replace(spec, name='kirk', role='captain')
+    caller = replace(seat.launched(), pane='%2', pid=202, start='9')
+    caller.write(trusted_files.path(seat.ship.runtime, 'uhura', trusted_files.LAUNCH))
+    return systems
+
+
+def test_a_renewed_handoff_confirms_and_retires_through_its_index(world, monkeypatch):
+    """Indexed carriage, admission and confirmation of a renewal, then the counted fresh start that retires it.
+
+    A report that names the first handoff does not clear the nested proof. A missing receipt and a check that
+    finishes on the deadline are the other tests. The ordinary carriage test keeps the manual receipt.
+    """
+    w = world
+    clock = _post_clock(monkeypatch, AT + timedelta(seconds=1))
+    request = threshold(w)
+    assert w.svc.store.is_open(request) and request.at == AT + timedelta(seconds=1)
+    w.source[0].call()
+    clock[0] = AT + timedelta(seconds=2)
+    _proof_stubs(monkeypatch, w)
+    first = proved_handoff(w, request, monkeypatch, body='Synthetic first handoff')
+    cleared(w, request, first)
+    assert w.svc.store.is_open(request) is False and w.svc.store.is_open(first)
+    armed = delivery_hold.load(w.svc.runtime, w.seat.name)
+    assert armed['handoff'] == first.id and 'publication' not in armed and armed.get('clear_report')
+    original = dict(armed['launch'])
+    parent_clear = armed['clear_report']
+    launched = retarget(w, monkeypatch, AT + timedelta(seconds=3))
+    clock[0] = AT + timedelta(seconds=3.5)
+    assert _indexed(w, first, launched).id == request.id
+    clock[0] = AT + timedelta(seconds=4)
+    second = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic indexed renewal', re=request.id)
+    assert delivery_hold.prove(w.svc.ship, second) is not None
+    proof = delivery_hold.posting_proof(delivery_hold.proofs(w.svc.runtime) / f'{second.id}.json', second)
+    assert proof is not None and 'publication' not in delivery_hold.load(w.svc.runtime, w.seat.name)
+    mono = _file_on_first_sleep(monkeypatch, w, second)
+    assert delivery_hold.confirmed(w.svc.runtime, second, proof) is True
+    assert 0 < mono[0] < delivery_hold.PUBLICATION_SECONDS
+    hold = delivery_hold.load(w.svc.runtime, w.seat.name)
+    assert hold['launch'] == original and hold['handoff'] == first.id and hold['state'] == 'holding'
+    assert hold['publication']['kind'] == delivery_hold.RESUME_KIND
+    assert hold['publication']['handoff'] == second.id and 'clear_report' not in hold['publication']
+    assert hold.get('clear_report') == parent_clear
+    stale = w.svc.store.prepare('report', w.seat.name, post.SHIP,
+                                f'Handoff: {first.id}\nProtected work: none open', re=request.id)
+    assert delivery_hold.prove(w.svc.ship, stale) is not None
+    w.svc.store.write(stale)
+    stayed = delivery_hold.load(w.svc.runtime, w.seat.name)
+    assert 'clear_report' not in stayed['publication'] and stayed.get('clear_report') == parent_clear
+    clock[0] = AT + timedelta(seconds=4.5)
+    fresh = cleared(w, request, second)
+    published = delivery_hold.load(w.svc.runtime, w.seat.name)
+    fresh_clear = delivery_hold.digest(fresh)
+    assert published['publication']['clear_report'] == fresh_clear
+    assert fresh_clear != delivery_hold.digest(stale) and fresh_clear != parent_clear
+    assert published.get('clear_report') == parent_clear and w.svc.store.is_open(second)
+    chosen, why = handoff_refresh.explicit_handoff(w.seat)
+    assert why is None and chosen[1].id == second.id and chosen[2]['kind'] == delivery_hold.RESUME_KIND
+    assert chosen[2]['clear_report'] == fresh_clear
+    monkeypatch.setattr(Door, 'screen', lambda _self: Screen('synthetic', '', working=False))
+    act = compaction.prepare_ready(w.seat, request.id, second.id)
+    assert compaction.arm(w.seat, **act)
+    w.source[0].result()
+    w.source[0].finish()
+    execution = idle.execution
+
+    def tools(seat, state):
+        return replace(execution(seat, state), pending_tools=None)
+
+    monkeypatch.setattr(idle, 'execution', tools)
+    compaction.tick(w.seat)
+    data = compaction.load(w.svc.runtime, w.seat.name)
+    assert data['manual'].startswith(compaction.GATE_UNKNOWN) and data.get('ready') and data['transition'] is None
+    assert w.calls == []
+    _stand_counted(w.seat)
+    _rebind(w.seat)
+    again, why = handoff_refresh.explicit_handoff(w.seat)
+    assert why is None and again[1].id == second.id and again[2]['turn'] == chosen[2]['turn']
+    form = counted_approval.render(w.seat)
+    good = w.svc.store.new('order', 'kirk', post.SHIP, form)
+    assert counted_approval.order_matches(w.seat, good)
+    origin = counted_approval._launch_origin(w.seat.ship, 'uhura')
+    caller_proof = dict(pane=origin['pid'], pane_start=origin['start'], filer=7, filer_start='9')
+    acting = SimpleNamespace(
+        approval=good.id, handoff=second.id, admission_candidate=again, admission_revision=again[2]['turn'],
+        admission_uses=[], metadata=dict(
+            route=counted_approval.ROUTE, approval=good.id, caller='uhura', caller_origin=origin,
+            caller_proof=caller_proof, expected_handoff=second.id))
+    screen = Door(w.seat).screen()
+    assert counted_approval.takeover_allowed(w.seat, acting)
+    assert counted_approval.bound_refusal(w.seat, acting, w.svc.store, screen, again) is None
+    counted_approval.require_admission(w.seat, acting)
+    w.seat._counted_act = acting
+    seen = {}
+    real = w.seat.carriage_preview
+
+    def preview(*args, **kwargs):
+        result = real(*args, **kwargs)
+        seen['brief_at'] = kwargs.get('brief_at')
+        seen['text'] = result.text
+        return result
+
+    monkeypatch.setattr(w.seat, 'carriage_preview', preview)
+    _stub_known_gates(monkeypatch, w.seat)
+    killed = _install_kill(monkeypatch, w.seat)
+    pane = w.seat.tmux.pane(w.seat.launched().pane)
+    with w.seat._scoped_destination(resume=False):
+        proof_line = w.seat._end_down(w.seat.launched(), pane, None, {}, True)
+    assert 'Synthetic indexed renewal' in seen['text']
+    assert isinstance(seen['brief_at'], datetime)
+    assert killed == ['%1']
+    assert w.seat._retirement_attempted is True
+    assert 'down' in proof_line
+    assert w.calls == []
 
 
 def test_an_opening_that_cannot_fit_refuses_before_retirement(world, monkeypatch):
@@ -785,6 +1112,65 @@ def test_a_jailed_destinations_own_work_refuses_before_retirement(world, monkeyp
         with seat._scoped_destination(resume=False):
             seat._end_down(seat.launched(), None, None, {}, True)
     assert calls == [(seat.name, seat.spec.harness)]
+    assert path.read_bytes() == before
+    assert seat._retirement_attempted is False
+
+
+def test_a_fresh_only_conversion_is_preflighted_as_the_declaration(world, monkeypatch):
+    """A destination that still says resume, while the seat can only start fresh, is preflighted.
+
+    The harness is the declaration's. An unchecked destination string does not replace it. An ordinary resume and a
+    down stay as they were.
+    """
+    seat = world.seat
+    with seat._scoped_destination(resume=True):
+        assert seat._fresh_preflight_due(True) is False
+    monkeypatch.setattr(seat, 'fresh_only_reason', lambda: 'a hand starts fresh on every launch')
+    seen = []
+
+    def require(_seat, *, destination=None, pool=None):
+        seen.append(destination.harness)
+        raise ShipError('release held')
+
+    monkeypatch.setattr(program_rollout, 'require_launch', require)
+    monkeypatch.setattr(type(seat), '_retire_window', _forbid('window retired'))
+    declared = seat.declaration.for_pool(seat.pool.name).harness
+    with pytest.raises(FreshPreflight, match='release held'):
+        with seat._scoped_destination(resume=True, harness='unchecked-string'):
+            assert seat._fresh_preflight_due(True) is True
+            seat._end_down(seat.launched(), None, None, {}, True)
+    assert seen == [declared]
+    assert seat._retirement_attempted is False
+    assert seat._fresh_preflight_due(False) is False
+
+
+def test_a_fresh_only_disagreement_keeps_the_declaration_harness(world, monkeypatch):
+    """The jailed check and the adapter read the harness that will launch, not the destination string."""
+    seat = world.seat
+    _stub_known_gates(monkeypatch, seat)
+    monkeypatch.setattr(seat, 'fresh_only_reason', lambda: 'a hand starts fresh on every launch')
+    monkeypatch.setattr(seat.ship, 'jailed', lambda *_args, **_kwargs: True)
+    calls, read = [], []
+    real = seat._adapter_for
+
+    def adapter(spec, *, pool=None):
+        read.append(spec.harness)
+        return real(spec, pool=pool)
+
+    def refuse(_ship, name, spec):
+        calls.append((name, spec.harness))
+        raise ShipError('jailed work')
+
+    monkeypatch.setattr(seat, '_adapter_for', adapter)
+    monkeypatch.setattr(sandbox, 'refuse_own_work', refuse)
+    path = seat.trusted / 'launch.json'
+    before = path.read_bytes()
+    declared = seat.declaration.for_pool(seat.pool.name).harness
+    with pytest.raises(FreshPreflight, match='jailed work'):
+        with seat._scoped_destination(resume=True, harness='unchecked-string'):
+            seat._end_down(seat.launched(), None, None, {}, True)
+    assert calls == [(seat.name, declared)]
+    assert read == [declared]
     assert path.read_bytes() == before
     assert seat._retirement_attempted is False
 

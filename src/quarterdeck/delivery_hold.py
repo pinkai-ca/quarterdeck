@@ -97,13 +97,24 @@ def _launch_shape(value):
         raise ValueError('delivery hold resume publication')
 
 
+def _typed_launch(value):
+    """A launch identity in the form publication writes: a string pane, an int pid and a zoned time."""
+    _launch_shape(value)
+    if (not isinstance(value.get('pane'), str) or type(value.get('pid')) is not int
+            or not isinstance(value.get('at'), str)):
+        raise ValueError('delivery hold resume publication')
+    return _moment(value['at'])
+
+
 def _resume_form(data, proof):
     """The one nested compaction-resume publication, or ValueError. A same-launch publication has no kind.
 
     The keys are the discriminator, the handoff, the request, the owner, the new launch, the prior launch, the
     digest, the time and the posting turn. A nonempty clearance digest may be added later, and nothing else.
-    The prior launch is the hold's own launch and differs from the new one. The turn names its start, its input
-    time, its record and its conversation. This reads no boot: a reboot must not make an ordinary hold unreadable.
+    The prior launch is the hold's own launch and differs from the new one. Both launches are typed and ordered,
+    and both owners are compaction, the same rule publication already requires. The turn names its start, its
+    input time, its record and its conversation. This reads no boot: a reboot must not make an ordinary hold
+    unreadable.
     """
     keys = {'kind', 'handoff', 'request', 'owner', 'launch', 'prior_launch', 'digest', 'at', 'turn'}
     present = set(proof)
@@ -113,11 +124,13 @@ def _resume_form(data, proof):
         raise ValueError('delivery hold resume publication')
     if 'clear_report' in proof and (not isinstance(proof.get('clear_report'), str) or not proof['clear_report']):
         raise ValueError('delivery hold resume publication')
-    _launch_shape(proof.get('launch'))
-    _launch_shape(proof.get('prior_launch'))
+    if _typed_launch(proof.get('prior_launch')) >= _typed_launch(proof.get('launch')):
+        raise ValueError('delivery hold resume publication')
     if proof['prior_launch'] != data['launch'] or proof['launch'] == data['launch']:
         raise ValueError('delivery hold resume publication')
     if proof.get('request') != data['request'] or proof.get('owner') != data['owner']:
+        raise ValueError('delivery hold resume publication')
+    if data.get('owner') != 'compaction' or proof.get('owner') != 'compaction':
         raise ValueError('delivery hold resume publication')
     if not isinstance(proof.get('handoff'), str) or not proof['handoff'] or proof['handoff'] in data['used']:
         raise ValueError('delivery hold resume publication')
@@ -368,6 +381,10 @@ def confirmed(runtime, message, proof):
     Either refusal ends the wait at once and grants no clearance. FILING_PENDING when this drop's publication
     is not observed before the deadline, and when a check finishes only as the deadline passes: the deadline
     wins over that late failure. Another id, or the drop merely sitting in the store, is not a refusal.
+
+    A first publication on this launch still needs the request at or after the launch. The same proved indexed
+    same-conversation renewal may confirm that first publication when the request is earlier. A nested
+    publication is that renewal alone. Absence of a hold, a receipt or either check is not confirmation.
     """
     from . import compaction, handoff_refresh, post, request_queue
 
@@ -375,34 +392,6 @@ def confirmed(runtime, message, proof):
     if not proof or not proof['turn'].get('input_at') or not proof['turn'].get('start'):
         return False
     name = message.sender
-    # A request older than this launch has no hold that can carry its proof. Evaluate the resume
-    # predicate and refuse at once. Never wait the deadline, and never confirm without a publication.
-    try:
-        held_now = load(runtime, name)
-    except ShipError:
-        held_now = 'unreadable'
-    if held_now is None and getattr(message, 're', None):
-        older = False
-        try:
-            request = post.Store(runtime).get(message.re)
-            current = launch(runtime, name)
-            older = (request is not None and isinstance(current, dict) and isinstance(current.get('at'), str)
-                     and _moment(request.at) < _moment(current['at']))
-        except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
-            older = False
-        if older:
-            try:
-                with post.reading_pass(fresh=True):
-                    seat = proved(runtime, message, proof)
-                    data = compaction.load(runtime, name) if seat is not None else None
-                    live = seat.launched() if seat is not None else None
-                    if seat is not None and live is not None:
-                        handoff_refresh.resume_carried(seat, live, request, message)
-                    if seat is not None:
-                        handoff_refresh.resume_transition(runtime, name, data, current, request, message)
-            except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
-                return False
-            return False
     deadline = monotonic() + PUBLICATION_SECONDS
 
     def unfinished():
@@ -435,22 +424,32 @@ def confirmed(runtime, message, proof):
             data = compaction.load(runtime, name)
             request = compaction._request(name, data) if data else None
             store = post.Store(runtime)
-            # A renewed publication is posted on the later launch, after the request. The original launch's
-            # reply keeps the request-after-launch rule. Both still finish inside this same deadline.
-            resume_kind = evidence.get('kind') == RESUME_KIND
-            if resume_kind:
-                launch_at = _moment(evidence['launch']['at'])
+            # One deadline for every publication of this drop. A nested publication is the proved renewal
+            # alone. A first publication on this launch is the ordinary request-after-launch rule, or that
+            # same renewal when the request is earlier. A same-launch replacement keeps only the ordinary
+            # rule and does not consult the resume checks. A missing hold is not a refusal while filing
+            # can still arm one, and absent evidence is not confirmation.
+            launch_at = _moment(evidence['launch']['at'])
+            kind = evidence.get('kind')
+            if kind == RESUME_KIND:
                 live = seat.launched()
-                posted_in_time = request is not None and request.at < launch_at <= message.at
-                resumed = (posted_in_time and live is not None and evidence.get('prior_launch') == held['launch']
-                           and handoff_refresh.resume_transition(
-                               runtime, name, data, evidence['launch'], request, message)
-                           and handoff_refresh.resume_carried(seat, live, request, message))
+                posted = (request is not None and request.at < launch_at <= message.at and live is not None
+                          and evidence.get('prior_launch') == held['launch']
+                          and handoff_refresh.resume_transition(
+                              runtime, name, data, evidence['launch'], request, message)
+                          and handoff_refresh.resume_carried(seat, live, request, message))
+            elif kind is None and 'publication' not in held:
+                if request is not None and launch_at <= request.at < message.at:
+                    posted = True
+                else:
+                    live = seat.launched()
+                    posted = (request is not None and request.at < launch_at <= message.at and live is not None
+                              and handoff_refresh.resume_transition(
+                                  runtime, name, data, evidence['launch'], request, message)
+                              and handoff_refresh.resume_carried(seat, live, request, message))
             else:
-                posted_in_time = request is not None and _moment(origin['at']) <= request.at < message.at
-                resumed = True
-            proved_now = (request is not None and request.id == message.re
-                          and posted_in_time and resumed
+                posted = request is not None and launch_at <= request.at < message.at
+            proved_now = (request is not None and request.id == message.re and posted
                           and data['source_launch'] == compaction.launch_key(seat)
                           and post._same_stored(store, request, request.to_json()) == 'same'
                           and post._same_stored(store, message, message.to_json()) == 'same'
