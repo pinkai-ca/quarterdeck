@@ -2309,6 +2309,7 @@ class BackgroundBash:
         self.monitor_tasks = {}  # a Monitor's task id, from its own result, to its call
         self.linked_monitors = {}  # 2.1.331 root Monitor calls, by call id: a MonitorStart, or None where unproved
         self.linked_monitor_tasks = {}  # their acknowledged task ids to the call; None where two claim one task
+        self.stop_claims = {}  # TaskStop call -> (the linked Monitor owning its task at the call, whether it is dated)
         self.monitor_lineage = set()  # linked Monitor calls recorded before a later resume lineage
         # Notifications met before their call's own rows, by root call id, in file order. When the inbox watch
         # returns at once, Claude Code writes the notification's enqueue first. Each binds when its call's result
@@ -2383,6 +2384,9 @@ class BackgroundBash:
             self.named_by_command.add(call)
         self.calls[call] = name, wanted, at, version, watch, linked, command, description, row_uuid
         self.call_ordinals[call] = self.ordinal
+        if name == 'TaskStop' and isinstance(wanted, str) and wanted in self.linked_monitor_tasks:
+            # The owner as the record stands at the stop's own call: a result can never lend it one acknowledged later.
+            self.stop_claims[call] = self.monitor_owner(wanted, None), dated
         if self.carrier_of is not None and (carrier := self.carrier_of(row_uuid)) is not None:
             self.call_carriers[call] = carrier
         gate = 'watch' if watch else 'background-stop'
@@ -2406,6 +2410,7 @@ class BackgroundBash:
         if info is None:
             return
         name, wanted, called_at, version, watch, own_call, command, description, call_row = info
+        stop_claim = self.stop_claims.pop(call, None)
         result = entry.get('toolUseResult')
         allowed = BACKGROUND_CALL_VERSIONS if name == 'Bash' else STOP_VERSIONS
         gate = 'watch' if watch else 'background-stop'
@@ -2489,7 +2494,8 @@ class BackgroundBash:
             if wanted in self.monitor_tasks:
                 self.stopped_monitors.add(wanted)
                 return  # the known Monitor owns this local_bash success, never a Bash task
-            if linked_claim and self.stop_linked_monitor(wanted, version, called_at, at):
+            if linked_claim and self.stop_linked_monitor(wanted, version, called_at, at, stop_claim,
+                                                         dated_row(at, entry) is not None):
                 return  # the one acknowledged linked Monitor owns this local_bash success, never a Bash task
             self.unbound = True
             return
@@ -2521,17 +2527,21 @@ class BackgroundBash:
         else:
             self.linked_monitor_tasks[start.task] = start.call
 
-    def stop_linked_monitor(self, task, version, called_at, at) -> bool:
+    def stop_linked_monitor(self, task, version, called_at, at, claim, dated_result) -> bool:
         """Settle the one acknowledged linked Monitor that a measured successful TaskStop names, as the 2.1.317 path
         settles its own Monitor: measured on literal 2.1.331 alone (the stop, its result and the Monitor's call in the
         one recorded sequence), after every check of the stop above has passed. The owner is monitor_owner's alone,
         so two claims, a poisoned or unacknowledged start, and a task that is also a Bash task or a legacy Monitor's
-        never settle. The stop comes strictly after the acknowledgement, within one resume lineage, and only once:
-        a second stop of the same task holds. Only that Monitor's stopped_at is set; nothing else changes."""
+        never settle. CLAIM is (the owner at the stop's own call, whether that call row is dated): the same owner must
+        already stand, acknowledged, when the stop is called in file order and still be the unique one at its result,
+        and both stop rows must carry an explicit offset (DATED_RESULT for the result), never a time read as UTC. The
+        stop comes strictly after the acknowledgement, within one resume lineage, and only once: a second stop of the
+        same task holds. Only that Monitor's stopped_at is set; nothing else changes."""
         if version != LINKED_VERSION or self.binding.measured('background-stop', version) != LINKED_VERSION:
             return False
         start = self.monitor_owner(task, None)
-        if (start is None or start.stopped_at is not None or start.call in self.monitor_lineage
+        if (start is None or claim is None or claim[0] is not start or claim[1] is not True or dated_result is not True
+                or start.stopped_at is not None or start.call in self.monitor_lineage
                 or called_at is None or at is None or not start.acknowledged_at < called_at <= at):
             return False
         start.stopped_at = at
