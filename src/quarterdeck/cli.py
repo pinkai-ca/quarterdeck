@@ -1158,14 +1158,19 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
     """Retain known-idle manual recovery; working seats use the service's queued proof. ``release`` is the
     seat's own word that what it has running may be lost: only the seat itself can give it, for itself."""
     from . import counted_approval, request_queue, tended_access
-    target = this_seat(ship, name)
     approved = approval_form or approval is not None
+    try:
+        target = this_seat(ship, name)
+    except ShipError:
+        if approved:
+            raise counted_approval.Refused('seat') from None
+        raise
     if approved and (cancel is not None or release):
-        raise ShipError(counted_approval.REFUSED)
+        raise counted_approval.Refused('options')
     if approval_form and approval is not None:
-        raise ShipError(counted_approval.REFUSED)
+        raise counted_approval.Refused('both')
     if approval is not None and (not isinstance(approval, str) or not approval):
-        raise ShipError(counted_approval.REFUSED)
+        raise counted_approval.Refused('id')
     if (actor := tended_access.actor()) is not None:
         # A tended ship's actor is judged for this seat before anything below changes its state: a seat in a
         # human's session keeps its hold and its intent. The service judges the request again when it comes.

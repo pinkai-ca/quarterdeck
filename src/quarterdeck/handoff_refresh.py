@@ -470,17 +470,27 @@ def resume_carried(seat, launched, order, handoff, attempts=None) -> bool:
     the launch and the request and at or before the handoff. A fresh launch, another conversation, another launch
     or another seat does not count.
     Door results stay what they are: this is not request delivery for ``_request_delivery``."""
+    return _resume_refusal(seat, launched, order, handoff, attempts) is None
+
+
+def _resume_refusal(seat, launched, order, handoff, attempts=None):
+    """One reading distinguishes the joined conversation from its request receipt."""
+    from . import approval_words
     resume = getattr(launched, 'resume', None)
-    if not isinstance(resume, str) or not resume or datetime.fromisoformat(launched.at) > handoff.at:
-        return False
+    if not isinstance(resume, str) or not resume:
+        return approval_words.NEW_SESSION
+    if datetime.fromisoformat(launched.at) > handoff.at:
+        return 'its counted handoff is stale: the posting launch is no longer current'
     try:
         record = seat.record()
         session = seat.harness.session_id(record) if record is not None else None
     except (OSError, ValueError, AttributeError, ShipError):
-        return False
+        return approval_words.SESSION_UNPROVED
     if session != resume:
-        return False
-    return indexed_attempt(seat.ship.runtime, seat.name, launched, order, before=handoff.at, attempts=attempts)
+        return approval_words.RESUME_CHANGED if session else approval_words.SESSION_UNPROVED
+    if not indexed_attempt(seat.ship.runtime, seat.name, launched, order, before=handoff.at, attempts=attempts):
+        return approval_words.RESUME_UNPROVED
+    return None
 
 
 def resume_transition(runtime, name, data, launch, request, reply) -> bool:
@@ -700,9 +710,11 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
         launch_at = datetime.fromisoformat(launch.at)
         # The request may predate a resume that indexed it. The handoff is still posted on this launch, after the
         # request, and the receipt is that index, not a later attempt.
-        if not (order.at < handoff.at and launch_at <= handoff.at and (
-                launch_at <= order.at or resume_carried(seat, launch, order, handoff))):
+        if not (order.at < handoff.at and launch_at <= handoff.at):
             return None, 'its counted handoff is stale: the posting launch is no longer current'
+        if order.at < launch_at:
+            if why := _resume_refusal(seat, launch, order, handoff):
+                return None, why
         if held is not None and held['request'] == order.id:
             if held['state'] in ('taken', 'failed') or held.get('started') and held['state'] == 'cancelled':
                 return None, COUNTED_UNSETTLED
@@ -724,9 +736,11 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
             # The nested proof is this launch's reply. The original publication is not a fallback.
             ending = dict(pane=launch.pane, pid=launch.pid, at=launch.at)
             if (evidence.get('prior_launch') != held['launch'] or not isinstance(data, dict)
-                    or not resume_transition(runtime, seat.name, data, ending, order, handoff)
-                    or not resume_carried(seat, launch, order, handoff)):
-                return None, 'its counted handoff is stale: the posting launch is no longer current'
+                    or not resume_transition(runtime, seat.name, data, ending, order, handoff)):
+                from .approval_words import TRANSITION
+                return None, TRANSITION
+            if why := _resume_refusal(seat, launch, order, handoff):
+                return None, why
         if datetime.fromisoformat(evidence['at']) < handoff.at:
             return None, 'its counted handoff has no proved publication after its post'
         return (order, handoff, evidence), None
@@ -1030,19 +1044,27 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
     whose own relaunch intent and request (lifecycle_hold) do not count against it. The act's evidence list
     receives the exact Remote Control rows if this check used that permission."""
+    explicit = getattr(acting, 'handoff', None)
+    inventory = records(service.runtime)  # one fresh reading of every use for this one check
+    selected = why = found = None
+    if explicit is not None:
+        selected, why = explicit_handoff(seat, store, expected=explicit, own=own, uses=inventory)
+        if why is None and selected[0].id != order_id:
+            why = 'its counted handoff no longer answers the same request'
+    if why is None:
+        found, why = _check(service, seat, order_id, store, own=own, acting=acting, evidence=evidence,
+                            explicit=explicit, selected=selected, inventory=inventory)
+    if why is not None and getattr(acting, 'approval', None):
+        from .approval_words import checked
+        return found, checked(why)
+    return found, why
+
+
+def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory):
     from . import pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
-    explicit = getattr(acting, 'handoff', None)
-    selected = None
-    inventory = records(service.runtime)  # one fresh reading of every use for this one check, shared below
     use_records = inventory  # attempts reuse the name later; the admission keeps this exact reading
-    if explicit is not None:
-        selected, why = explicit_handoff(seat, store, expected=explicit, own=own, uses=inventory)
-        if why is not None:
-            return None, why
-        if selected[0].id != order_id:
-            return None, 'its counted handoff no longer answers the same request'
     threshold = selected is not None and selected[2]['owner'] == 'compaction'
     if not threshold and not seat.spec.refresh:
         return None, 'its declaration does not set refresh = true'
@@ -1108,9 +1130,11 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     launch_at = datetime.fromisoformat(launched.at) if launched is not None else None
     # A request indexed by this launch's resume may predate the launch. The handoff is still of this launch, and
     # the receipt has to precede it. Any other earlier request is not addressed to the launch that runs now.
-    if (launched is None or not seat.is_up or launch_at > handoff.at or (
-            launch_at > order.at and not resume_carried(seat, launched, order, handoff, attempts))):
+    if launched is None or not seat.is_up or launch_at > handoff.at:
         return None, 'the request is not addressed to the launch that runs now'
+    if launch_at > order.at:
+        if why := _resume_refusal(seat, launched, order, handoff, attempts):
+            return None, why if approved else 'the request is not addressed to the launch that runs now'
     record = seat.record()
     if record is None:
         return None, 'its record is not joined to this launch'
@@ -1211,11 +1235,15 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     # A threshold request and its handoff were read as exact immutable posts above. Their publication intents
     # may still await the journal's next housekeeping pass, but neither can publish anything different.
     published = (order.to_json(), handoff.to_json()) if threshold else ()
-    verified = None
+    verified = takeover_problem = None
 
     def take_over(data):
-        nonlocal verified
-        if not _counted_takeover(seat, acting, data, store, selected, screen):
+        nonlocal verified, takeover_problem
+        if approved:
+            takeover_problem = _takeover_problem(seat, acting, data, store, selected, screen)
+            if takeover_problem is not None:
+                return False
+        elif not _counted_takeover(seat, acting, data, store, selected, screen):
             return False
         verified = data['attestation']
         return True
@@ -1225,15 +1253,16 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         # not an ordinary start. The candidate and this reading are what the last admission uses.
         from . import counted_approval
         if selected is None:
-            return None, counted_approval.REFUSED
+            return None, counted_approval.words('publication')
         acting.admission_candidate = selected
         posted = selected[2] if isinstance(selected[2], dict) else {}
         acting.admission_revision = posted.get('turn')
         acting.admission_uses = use_records
-        if counted_approval.bound_refusal(seat, acting, store, screen, candidate=selected) is not None:
-            return None, counted_approval.REFUSED
+        why = counted_approval.bound_refusal(seat, acting, store, screen, candidate=selected)
+        if why is not None:
+            return None, why
     if held := lifecycle_hold(seat, acting=acting, published=published, takeover=take_over if threshold else None):
-        return None, f'it is held: {held}'
+        return None, takeover_problem or f'it is held: {held}'
     if explicit is not None:
         # Keep the same automatic revision through the notice, the lifecycle claim and the admitted last check.
         if getattr(acting, 'takeover', verified) != verified:
@@ -1464,13 +1493,23 @@ def act(service, data) -> str:
 def _counted_takeover(seat, acting, data, store, selected, screen) -> bool:
     """The counted recheck's takeover decision (check's take_over), as before: the act may take over, and
     manual_ready's proof holds. Where it refuses, the fixed label of what refused is logged from this same evaluation."""
-    from . import compaction
-    refused = ('takeover-not-allowed' if not _can_take_over(seat, acting)
-               else compaction.manual_ready_refusal(seat, data, store, selected, screen))
+    return _takeover_problem(seat, acting, data, store, selected, screen) is None
+
+
+def _takeover_problem(seat, acting, data, store, selected, screen):
+    from . import compaction, counted_approval
+    if getattr(acting, 'approval', None):
+        why = counted_approval.takeover_refusal(seat, acting)
+    else:
+        why = None if _can_take_over(seat, acting) else 'takeover-not-allowed'
+    if why is not None:
+        _log_counted_refusal(seat, 'takeover-not-allowed')
+        return why
+    refused = compaction.manual_ready_refusal(seat, data, store, selected, screen)
     if refused is not None:
         _log_counted_refusal(seat, refused)
-        return False
-    return True
+        return counted_approval.words(refused)
+    return None
 
 
 def _log_counted_refusal(seat, label: str) -> None:
@@ -1536,7 +1575,10 @@ def first_check(service, seat, name, order_id, store, *, acting=None, evidence=N
         options = {'acting': acting} if acting is not None else {}
         handoff, why = check(service, seat, order_id, store, evidence=[] if evidence is None else evidence, **options)
     except Exception as error:
-        handoff, why = None, f'a check could not be made ({error})'
+        from . import approval_words
+        handoff = None
+        why = (approval_words.failure(error, 'unknown') if getattr(acting, 'approval', None)
+               else f'a check could not be made ({error})')
     if why is not None:
         return None, f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
     return handoff, None
@@ -1646,6 +1688,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     The notices go to the desk, never to the old conversation of the seat being started: where that seat is the desk
     itself, they are kept in the use record (its status line shows them) and staged into the fresh desk's opening.
     ``count`` is set where the ship asked by itself, after that many compactions."""
+    from . import approval_words
+    approved_act = bool(getattr(acting, 'approval', None))
     words = given(reason, count)
     automatic = count is not None
     own = name == desk  # the desk's own start: no post to its old conversation, whose watch would print it
@@ -1683,6 +1727,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         _save(service.runtime, use)  # one use, saved before the notice and the stop
     except Exception as error:
         _end('notice')
+        if approved_act:
+            return f'refused: {name}: {approval_words.words("save")}'
         return (f'refused: {name}: not started fresh on request {order_id}: the record of this fresh start could not '
                 f'be saved ({error}); nothing was ended')
     # Keep the use before the notice so a cut-short start cannot be replayed. Only a proved pre-stop refusal of
@@ -1713,6 +1759,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         try:
             _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
         except Exception as error:
+            if approved_act:
+                return approval_words.words('save')
             return f'Its refusal could not be recorded ({error}), so its record still reads as starting.'
         use.update(phase='refused', state=why)  # so a notice the use record keeps saves this phase, never 'starting'
         return ''
@@ -1734,6 +1782,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     except Exception as error:
         _end('notice')
         unsaved = settled('the notice could not be posted')
+        if approved_act:
+            return f'refused: {name}: {approval_words.words("notice")} {unsaved}'.rstrip()
         return (f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended; '
                 f'{used_up}' + (f'. {unsaved}' if unsaved else ''))
     _end('notice')
@@ -1742,12 +1792,13 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     try:
         _, why = check(service, seat, order_id, store, own=order_id, evidence=rechecked, **options)
     except Exception as error:
-        why = f'a check could not be made ({error})'
+        why = approval_words.failure(error, 'unknown') if approved_act else f'a check could not be made ({error})'
     _end('recheck')
     if why is not None:
         return not_started(why)
     if rechecked != evidence:
-        return not_started('its Remote Control evidence changed while its fresh start was being prepared')
+        return not_started(approval_words.words('remote') if approved_act else
+                           'its Remote Control evidence changed while its fresh start was being prepared')
     seat.bound_handoff = handoff.id
     if own:  # the fresh desk finds both lines in its opening; the second is true wherever that opening is read
         seat.staged_notices = (use['notices'][0], started_unconfirmed(name, start, remote_input=remote_input))
@@ -1790,8 +1841,11 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
                     intact = not proof_state['ended'] or not proof_state.get('retired') and intact
         except Exception:
             intact = False
+        detail = approval_words.failure(error, 'preflight') if approved else str(error)
         if intact:
-            return not_started(f'its start was refused before the stop ({error})', earlier=True)
+            return not_started(f'its start was refused before the stop ({detail})', earlier=True)
+        if approved:
+            detail = approval_words.words('after-stop')
         state = _state(seat, store, handoff)
         try:
             _save(service.runtime, {**use, 'phase': 'failed', 'state': state})
@@ -1799,11 +1853,11 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         except Exception:
             with post.shared_limit(POST_LIMIT):
                 tell(f'{unknown_line(name, start, post.now())} (request {order_id}, {words})')
-            return (f'unknown: {name}: its fresh start on request {order_id} failed after it began ({error}), and '
+            return (f'unknown: {name}: its fresh start on request {order_id} failed after it began ({detail}), and '
                     f'that could not be saved, so its result is unknown. {state}')
         with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
-            tell(f'{failed_line(name, f"{error}. {state}", start, post.now())} (request {order_id}, {words})')
-        return f'failed: {name}: its fresh start on request {order_id} failed after it began: {error}. {state}'
+            tell(f'{failed_line(name, f"{detail}. {state}", start, post.now())} (request {order_id}, {words})')
+        return f'failed: {name}: its fresh start on request {order_id} failed after it began: {detail}. {state}'
     finally:
         seat.bound_handoff = None
         seat.staged_notices = ()

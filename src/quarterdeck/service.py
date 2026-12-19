@@ -2722,9 +2722,11 @@ class Service:
         if counted_approval.marked(data, meta):
             self.request_own = False
             refusal = counted_approval.dispatch_refusal(self, data, meta)
-            name = data['seat'] if isinstance(data.get('seat'), str) else '?'
+            name = data.get('seat')
             if refusal is not None:
-                return f'refused: {name}: {refusal}'
+                declared = getattr(getattr(self, 'ship', None), 'seats', {})
+                target = name if isinstance(name, str) and name in declared else '?'
+                return f'refused: {target}: {refusal}'
             seat = None
             try:
                 seat = self.seat(data['seat'])
@@ -2736,15 +2738,15 @@ class Service:
                 self.request_own = request_queue.proved_own(name, merged, origin)
             except Exception:
                 self.request_own = False
-                return f'refused: {name}: {counted_approval.REFUSED}'
+                return f'refused: {name}: {counted_approval.words("launch")}'
             expected = meta.get('expected_handoff')
             if seat is None or not isinstance(expected, str) or not expected:
-                return f'refused: {name}: {counted_approval.REFUSED}'
+                return f'refused: {name}: {counted_approval.words("metadata")}'
             from . import handoff_refresh
             if 'counted_record' not in meta:
                 record = handoff_refresh.joined_record(seat)
                 if record is None:
-                    return f'refused: {name}: {counted_approval.REFUSED}'
+                    return f'refused: {name}: {counted_approval.words("source-record")}'
                 meta['counted_record'] = record
             return self.relaunch(seat, False, counted=expected, counted_record=meta['counted_record'])
         # Who asked, and the proof that it was the seat itself, are read from the metadata enqueue wrote, never from
@@ -3108,19 +3110,21 @@ class Service:
         witness = idle.RECORD
         candidate = None
         if counted is not None:
-            from . import handoff_refresh
+            from . import approval_words, counted_approval, handoff_refresh
+            metadata = getattr(self, 'request_metadata', None)
+            approved = isinstance(metadata, dict) and metadata.get('route') == counted_approval.ROUTE
             candidate, why = handoff_refresh.explicit_handoff(seat, expected=counted)
             if candidate is None:
+                if approved:
+                    why = approval_words.words(approval_words.handoff_reason(why))
                 return f'refused: {seat.name}: {why}; no deferred fresh start'
             if counted_record is not None and handoff_refresh.joined_record(seat) != counted_record:
-                return f'refused: {seat.name}: its joined record changed; no deferred fresh start'
+                why = approval_words.words('source-record') if approved else 'its joined record changed'
+                return f'refused: {seat.name}: {why}; no deferred fresh start'
             acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=counted,
-                                     counted_record=counted_record, metadata=getattr(self, 'request_metadata', None))
-            from . import counted_approval
-            approval = (acting.metadata or {}).get('approval') if isinstance(acting.metadata, dict) else None
-            if (isinstance(acting.metadata, dict) and acting.metadata.get('route') == counted_approval.ROUTE
-                    and isinstance(approval, str) and approval):
-                acting.approval = approval
+                                     counted_record=counted_record, metadata=metadata)
+            if approved and isinstance(metadata.get('approval'), str) and metadata['approval']:
+                acting.approval = metadata['approval']
         if pane is not None and not pane.dead:
             proved = reading if reading is not None else idle.reading(seat, explicit=True, relaunch=True)
             state, hold = proved

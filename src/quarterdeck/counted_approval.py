@@ -32,11 +32,11 @@ from __future__ import annotations
 import json
 
 from . import post
+from .approval_words import REFUSED, Refused, handoff_reason, words
 from .ship import ShipError
 
 ROUTE = 'counted-start-approval'
 PURPOSE = ROUTE
-REFUSED = 'approved fresh start refused'
 FIELDS = ('caller', 'target', 'request', 'reply', 'revision', 'pane', 'pid', 'at', 'start', 'harness')
 _ROLES = ('captain', 'desk')
 
@@ -47,7 +47,7 @@ def canonical(fields: dict) -> str:
     for name in FIELDS:
         value = fields.get(name)
         if not isinstance(value, str) or not value or '\n' in value:
-            raise ShipError(REFUSED)
+            raise Refused('fields')
         lines.append(f'{name} {value}')
     return '\n'.join(lines)
 
@@ -56,15 +56,15 @@ def parse(body: str) -> dict:
     """The canonical body, or a refusal. Leading or trailing whitespace, a trailing newline, an extra line,
     a field out of order and an empty value all refuse."""
     if not isinstance(body, str) or body != body.strip():
-        raise ShipError(REFUSED)
+        raise Refused('fields')
     lines = body.split('\n')
     if len(lines) != 1 + len(FIELDS) or lines[0] != PURPOSE:
-        raise ShipError(REFUSED)
+        raise Refused('fields')
     found = {}
     for line, name in zip(lines[1:], FIELDS):
         key, sep, value = line.partition(' ')
         if key != name or not sep or not value:
-            raise ShipError(REFUSED)
+            raise Refused('fields')
         found[name] = value
     return found
 
@@ -75,7 +75,7 @@ def sole(ship) -> tuple[str, str]:
     operations = [name for name, spec in seats.items() if getattr(spec, 'role', None) == 'operations']
     systems = [name for name, spec in seats.items() if getattr(spec, 'role', None) == 'systems']
     if len(operations) != 1 or len(systems) != 1:
-        raise ShipError(REFUSED)
+        raise Refused('roles')
     return operations[0], systems[0]
 
 
@@ -100,33 +100,57 @@ def binding(seat) -> dict:
     from . import compaction, record_owner
     _operations, systems = sole(seat.ship)
     if seat.name != systems:
-        raise ShipError(REFUSED)
+        raise Refused('target')
     try:
         data = compaction.load(seat.ship.runtime, seat.name)
-    except ShipError:
-        raise ShipError(REFUSED) from None
-    intent = (data or {}).get('attestation') or {}
-    ready = (data or {}).get('ready')
-    if (not data or not ready or not intent or intent.get('binding') != ready
-            or not intent.get('revision') or data.get('manual_revision') != intent.get('revision')):
-        raise ShipError(REFUSED)
-    launched = seat.launched()
-    harness = record_owner.launch_reader(launched) if launched is not None else None
+    except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise Refused('journal') from None
+    if not data:
+        raise Refused('request')
+    intent = data.get('attestation') or {}
+    ready = data.get('ready')
+    if not ready or not intent:
+        # Explain the first prerequisite already visible in the same journal. No extra store read.
+        if not data.get('request'):
+            raise Refused('request')
+        if not data.get('reserved'):
+            raise Refused('threshold-not-reserved')
+        if intent.get('refused'):
+            raise Refused('attestation-refused')
+        raise Refused('no-attestation' if not intent else 'not-ready')
+    if intent.get('binding') != ready:
+        raise Refused('binding-not-ready')
+    if not intent.get('revision'):
+        raise Refused('no-revision')
+    if data.get('manual_revision') != intent.get('revision'):
+        raise Refused('manual-revision')
+    try:
+        launched = seat.launched()
+        harness = record_owner.launch_reader(launched) if launched is not None else None
+    except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise Refused('launch') from None
     source = data.get('source_launch')
-    if (launched is None or not getattr(launched, 'start', None) or not harness
-            or not isinstance(source, dict)
+    if launched is None or not getattr(launched, 'start', None) or not harness:
+        raise Refused('launch')
+    if (not isinstance(source, dict)
             or (source.get('pane'), source.get('pid'), source.get('at')) != (launched.pane, launched.pid, launched.at)):
-        raise ShipError(REFUSED)
+        raise Refused('source-launch')
     request = compaction._request(seat.name, data)
     reserved = data.get('reserved')
-    if request is None or not isinstance(reserved, str) or not reserved:
-        raise ShipError(REFUSED)
+    if request is None:
+        raise Refused('request')
+    if not isinstance(reserved, str) or not reserved:
+        raise Refused('threshold-not-reserved')
     try:
         handoff = post.Store(seat.ship.runtime).get(reserved)
-    except ShipError:
-        raise ShipError(REFUSED) from None
-    if handoff.re != request.id or not compaction.open_self_handoff(post.Store(seat.ship.runtime), seat.name, handoff):
-        raise ShipError(REFUSED)
+        if handoff.re != request.id:
+            raise Refused('reply-wrong')
+        if not compaction.open_self_handoff(post.Store(seat.ship.runtime), seat.name, handoff):
+            raise Refused('reply-closed')
+    except Refused:
+        raise
+    except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise Refused('reply-read') from None
     return dict(caller=_operations, target=systems, request=request.id, reply=handoff.id,
                 revision=str(intent['revision']), pane=str(launched.pane), pid=str(launched.pid),
                 at=str(launched.at), start=str(launched.start), harness=str(harness))
@@ -139,18 +163,24 @@ def render(seat) -> str:
 
 def order_matches(seat, message, fields=None) -> bool:
     """The stored order is an order to ship, from a captain or a desk, and its body is this seat's live form."""
-    if getattr(message, 'kind', None) != 'order' or not isinstance(getattr(message, 'id', None), str) or not message.id:
-        return False
-    if getattr(message, 'to', None) != post.SHIP:
-        return False
-    spec = seat.ship.seats.get(message.sender)
-    if spec is None or spec.role not in _ROLES:
-        return False
     try:
-        fields = binding(seat) if fields is None else fields
-        return message.body == canonical(fields)
+        _require_order(seat, message, fields)
     except ShipError:
         return False
+    return True
+
+
+def _require_order(seat, message, fields):
+    if (getattr(message, 'kind', None) != 'order' or not isinstance(getattr(message, 'id', None), str)
+            or not message.id or getattr(message, 'to', None) != post.SHIP):
+        raise Refused('address')
+    spec = seat.ship.seats.get(message.sender)
+    if spec is None or spec.role not in _ROLES:
+        raise Refused('issuer')
+    if message.body != canonical(binding(seat) if fields is None else fields):
+        # Distinguish a malformed order from a valid form for an older binding only on refusal.
+        parse(message.body)
+        raise Refused('form')
 
 
 def marked(data, meta) -> bool:
@@ -257,49 +287,82 @@ def prepare_enqueue(runtime, data, context) -> dict:
     if route is None and approval is None and caller_origin is None and 'caller_proof' not in context:
         return {}
     if incompatible(data) or _smuggled(data):
-        raise ShipError(REFUSED)
+        raise Refused('incompatible')
     caller = context.get('caller')
     expected = context.get('expected_handoff')
-    if (route != ROUTE or not isinstance(approval, str) or not approval
-            or not isinstance(caller_origin, dict) or not isinstance(caller, str) or not caller or '@' in caller
-            or not isinstance(expected, str) or not expected):
-        raise ShipError(REFUSED)
+    if route != ROUTE:
+        raise Refused('route')
+    if not isinstance(approval, str) or not approval:
+        raise Refused('id')
+    if not isinstance(caller_origin, dict) or not isinstance(caller, str) or not caller or '@' in caller:
+        raise Refused('caller')
+    if not isinstance(expected, str) or not expected:
+        raise Refused('metadata')
     if 'counted_handoff' in data and data.pop('counted_handoff') != expected:
-        raise ShipError(REFUSED)
-    from . import compaction, handoff_refresh, request_queue
-    from .door import Door
-    if approval_used(handoff_refresh.records(runtime), approval):
-        raise ShipError(REFUSED)
+        raise Refused('changed')
+    from . import handoff_refresh, request_queue
+    stage = 'uses'
     try:
+        if approval_used(handoff_refresh.records(runtime), approval):
+            raise Refused('spent')
+        stage = 'seat'
         seat = _enqueue_seat(runtime, data.get('seat'))
+        stage = 'launch'
         origin = request_queue.launch_binding(seat)
-        if origin is None or context.get('origin') != origin:
-            raise ShipError(REFUSED)
+        if origin is None:
+            raise Refused('launch')
+        if context.get('origin') != origin:
+            raise Refused('origin')
         operations, systems = sole(seat.ship)
-        if data.get('seat') != systems or caller != operations:
-            raise ShipError(REFUSED)
+        if data.get('seat') != systems:
+            raise Refused('target')
+        if caller != operations:
+            raise Refused('caller')
         fields = binding(seat)
         message, live = _live_order(seat, approval)
         if live != fields or message.id != approval or not order_matches(seat, message, fields):
-            raise ShipError(REFUSED)
+            raise Refused('form')
         if fields['reply'] != expected:
-            raise ShipError(REFUSED)
-        store = post.Store(seat.ship.runtime)
-        candidate, _why = handoff_refresh.explicit_handoff(seat, store, expected=fields['reply'])
-        screen = Door(seat).screen()
-        journal = compaction.load(seat.ship.runtime, seat.name)
-        if (candidate is None or screen is None
-                or compaction.manual_ready_refusal(seat, journal, store, candidate, screen) is not None):
-            raise ShipError(REFUSED)
+            raise Refused('changed')
+        _require_ready(seat, expected)
+        stage = 'caller-proof'
         proof = request_queue.own_proof(caller, caller_origin)
         if not operations_current(seat.ship, caller, caller_origin, proof):
-            raise ShipError(REFUSED)
-    except AssertionError:
+            raise Refused('caller-proof')
+    except Refused:
         raise
     except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError):
-        raise ShipError(REFUSED) from None
+        raise Refused(stage) from None
     data['route'] = ROUTE
     return dict(route=ROUTE, approval=approval, caller_origin=caller_origin, caller_proof=proof)
+
+
+def _require_ready(seat, expected):
+    from . import compaction, handoff_refresh
+    from .door import Door
+
+    stage = 'evidence'
+    try:
+        store = post.Store(seat.ship.runtime)
+        candidate, why = handoff_refresh.explicit_handoff(seat, store, expected=expected)
+        if candidate is None:
+            raise Refused(handoff_reason(why))
+        stage = 'screen-unknown'
+        screen = Door(seat).screen()
+        if screen is None:
+            raise Refused(stage)
+        stage = 'journal'
+        journal = compaction.load(seat.ship.runtime, seat.name)
+        if journal is None:
+            raise Refused('request')
+        stage = 'reading-unknown'
+        why = compaction.manual_ready_refusal(seat, journal, store, candidate, screen)
+        if why is not None:
+            raise Refused(why)
+    except Refused:
+        raise
+    except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError):
+        raise Refused(stage) from None
 
 
 def operations_current(ship, caller, caller_origin, caller_proof) -> bool:
@@ -320,135 +383,144 @@ def operations_current(ship, caller, caller_origin, caller_proof) -> bool:
 
 
 def _live_order(seat, approval):
-    message = post.Store(seat.ship.runtime).get(approval)
+    try:
+        message = post.Store(seat.ship.runtime).get(approval)
+    except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError):
+        raise Refused('order') from None
     if message.id != approval:
-        raise ShipError(REFUSED)
+        raise Refused('short')
     fields = binding(seat)
-    if not order_matches(seat, message, fields):
-        raise ShipError(REFUSED)
+    _require_order(seat, message, fields)
     return message, fields
 
 
 def takeover_allowed(seat, acting) -> bool:
     """True only when this act's approval matches the live form and the operations caller. A marked act that
     does not match is false, and is not an ordinary systems takeover."""
-    meta = getattr(acting, 'metadata', None) or {}
+    return takeover_refusal(seat, acting) is None
+
+
+def takeover_refusal(seat, acting):
+    meta = getattr(acting, 'metadata', None)
+    if not isinstance(meta, dict):
+        return words('metadata')
     approval = meta.get('approval')
     if meta.get('route') != ROUTE or not isinstance(approval, str) or not approval:
-        return False
+        return words('metadata')
     if not isinstance(meta.get('caller_proof'), dict):
-        return False
-    named = getattr(acting, 'approval', None)
-    if named not in (None, approval):
-        return False
+        return words('caller-proof')
+    if getattr(acting, 'approval', None) not in (None, approval):
+        return words('route')
     try:
         if not operations_current(seat.ship, meta.get('caller'), meta.get('caller_origin'), meta.get('caller_proof')):
-            return False
+            return words('caller-proof')
         _operations, systems = sole(seat.ship)
         if seat.name != systems:
-            return False
+            return words('target')
         _message, fields = _live_order(seat, approval)
-        if meta.get('expected_handoff') != fields['reply']:
-            return False
-        if getattr(acting, 'handoff', None) not in (None, fields['reply']):
-            return False
+        if meta.get('expected_handoff') != fields['reply'] or getattr(acting, 'handoff', None) not in (None, fields['reply']):
+            return words('changed')
+    except Refused as refusal:
+        return str(refusal)
     except Exception:
-        return False
-    return True
+        return words('unknown')
+    return None
 
 
 def bound_refusal(seat, acting, store, screen, candidate=None) -> str | None:
-    """The ready branch itself, on the candidate the check already selected, or the refusal.
-
-    A missing ready branch refuses here even when nothing else holds the seat. The candidate is that check's
-    own selection. This does not select again.
-    """
-    if screen is None or not takeover_allowed(seat, acting):
-        return REFUSED
+    """The admitted check's own candidate and revision. Never select a replacement."""
+    if screen is None:
+        return words('screen-unknown')
+    if why := takeover_refusal(seat, acting):
+        return why
     if not isinstance(candidate, tuple) or len(candidate) != 3:
-        return REFUSED
+        return words('publication')
     from . import compaction
     try:
         fields = binding(seat)
         order, handoff, evidence = candidate
         if order.id != fields['request'] or handoff.id != fields['reply']:
-            return REFUSED
+            return words('changed')
         revision = getattr(acting, 'admission_revision', None)
         live = evidence.get('turn') if isinstance(evidence, dict) else None
         if revision != live:
-            return REFUSED
+            return words('posting-turn')
         data = compaction.load(seat.ship.runtime, seat.name)
-    except (OSError, ShipError, ValueError, TypeError, AttributeError):
-        return REFUSED
-    if compaction.manual_ready_refusal(seat, data, store, candidate, screen) is not None:
-        return REFUSED
-    return None
+        if data is None:
+            return words('request')
+        why = compaction.manual_ready_refusal(seat, data, store, candidate, screen)
+    except Refused as refusal:
+        return str(refusal)
+    except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError):
+        return words('reading-unknown')
+    return words(why) if why is not None else None
 
 
 def dispatch_refusal(service, data, meta) -> str | None:
-    """``REFUSED`` when a marked relaunch must not run, else None.
-
-    A conflict or an incompatible option is decided before any seat is used. Every later failure uses the
-    same phrase, including a seat that cannot be found, so the readiness label is not the answer.
-    """
+    """Verify the two halves before looking up a seat. Return only fixed explanations."""
     meta = meta if isinstance(meta, dict) else {}
-    if halves_conflict(data, meta) or incompatible(data) or _smuggled(meta) or not _complete(meta):
-        return REFUSED
+    if halves_conflict(data, meta):
+        return words('route')
+    if incompatible(data) or _smuggled(meta):
+        return words('incompatible')
+    if not _complete(meta):
+        return words('metadata')
     if 'counted_handoff' in meta and meta.get('counted_handoff') != meta.get('expected_handoff'):
-        return REFUSED
+        return words('changed')
     try:
         seat = service.seat(data['seat'])
     except Exception:
-        return REFUSED
-    from . import compaction, handoff_refresh, request_queue
-    from .door import Door
+        return words('seat')
+    from . import handoff_refresh, request_queue
     try:
         origin = request_queue.launch_binding(seat)
-        if origin is None or meta.get('origin') != origin:
-            return REFUSED
+        if origin is None:
+            return words('launch')
+        if meta.get('origin') != origin:
+            return words('origin')
         if not operations_current(seat.ship, meta.get('caller'), meta.get('caller_origin'), meta.get('caller_proof')):
-            return REFUSED
+            return words('caller-proof')
         _message, fields = _live_order(seat, meta['approval'])
         if fields['reply'] != meta.get('expected_handoff'):
-            return REFUSED
+            return words('changed')
         if approval_used(handoff_refresh.records(seat.ship.runtime), meta['approval']):
-            return REFUSED
-        store = post.Store(seat.ship.runtime)
-        candidate, _why = handoff_refresh.explicit_handoff(seat, store, expected=fields['reply'])
-        screen = Door(seat).screen()
-        journal = compaction.load(seat.ship.runtime, seat.name)
-        if (candidate is None or screen is None
-                or compaction.manual_ready_refusal(seat, journal, store, candidate, screen) is not None):
-            return REFUSED
+            return words('spent')
+        _require_ready(seat, fields['reply'])
+    except Refused as refusal:
+        return str(refusal)
     except Exception:
-        return REFUSED
+        return words('unknown')
     return None
 
 
 def require_admission(seat, acting) -> None:
-    """The last admission, on the candidate and the use reading the check already made.
-
-    The order, the form and the ready branch are read again. The use records are not: a missing candidate or
-    a missing reading refuses.
-    """
+    """Recheck the order and readiness against this check's exact candidate and use reading."""
     from .door import Door
     approval = getattr(acting, 'approval', None)
     candidate = getattr(acting, 'admission_candidate', None)
     uses = getattr(acting, 'admission_uses', None)
-    if (not isinstance(approval, str) or not approval or not takeover_allowed(seat, acting)
-            or not isinstance(candidate, tuple) or len(candidate) != 3 or not isinstance(uses, list)):
-        raise ShipError(REFUSED)
+    if not isinstance(approval, str) or not approval:
+        raise Refused('id')
+    if why := takeover_refusal(seat, acting):
+        raise ShipError(why)
+    if not isinstance(candidate, tuple) or len(candidate) != 3:
+        raise Refused('publication')
+    if not isinstance(uses, list):
+        raise Refused('uses')
     order, handoff, _evidence = candidate
     store = post.Store(seat.ship.runtime)
     _message, fields = _live_order(seat, approval)
     if fields['request'] != order.id or fields['reply'] != handoff.id or fields['reply'] != getattr(acting, 'handoff', None):
-        raise ShipError(REFUSED)
-    screen = Door(seat).screen()
-    if bound_refusal(seat, acting, store, screen, candidate=candidate) is not None:
-        raise ShipError(REFUSED)
+        raise Refused('changed')
+    try:
+        screen = Door(seat).screen()
+    except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError):
+        raise Refused('screen-unknown') from None
+    if why := bound_refusal(seat, acting, store, screen, candidate=candidate):
+        raise ShipError(why)
     if approval_used(uses, approval, saved=lambda use: saved_use(
             use, order=order.id, handoff=handoff.id, approval=approval)):
-        raise ShipError(REFUSED)
+        raise Refused('spent')
 
 
 def file_request(ship, seat, approval: str) -> str:

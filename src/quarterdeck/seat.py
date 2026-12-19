@@ -3562,6 +3562,8 @@ class Seat:
         _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), self, proving['order'],
                                        post.Store(runtime), own=proving['order'], acting=proving['acting'])
         if why is not None:
+            if getattr(proving['acting'], 'approval', None):
+                raise end_proof.Held(why)  # keep the fixed reason through the final pre-stop refusal
             raise end_proof.Held(end_proof.words(self, 'fresh', why, look=False))
 
     def _proved_line(self, verb: str, proof: str) -> str:
@@ -3608,6 +3610,9 @@ class Seat:
                     if candidate is not None:
                         proof = self._fresh_with_counted_handoff(store, candidate, start, counted_record, counted_act)
                     elif counted is not None or why == handoff_refresh.COUNTED_UNSETTLED:
+                        if getattr(counted_act, 'approval', None):
+                            from . import approval_words
+                            why = approval_words.words(approval_words.handoff_reason(why)).rstrip('.')
                         raise end_proof.Held(end_proof.words(self, 'fresh', why, look=False))
                     else:
                         proof = self._proved_line('fresh', start())

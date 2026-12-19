@@ -23,7 +23,8 @@ from .test_restart_input_proof import publish_reply
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
-STALE = 'its counted handoff is stale: the posting launch is no longer current'
+INDEX_UNPROVED = ('The request predates this launch. No matching index receipt proves it was included '
+                  'before the handoff. Have Operations verify the resumed opening or obtain a current request.')
 FALLBACK = 'is not proved by its publication for this fresh start'
 
 
@@ -60,6 +61,13 @@ def resumed(r, monkeypatch, *, receipt='indexed', close=True):
     elif receipt == 'other-seat':
         attempt = attempts.open(order, 'kirk', launched.pane, launched.pid, launched.at)
         attempts.close(attempt, 'launch', INDEXED_LAUNCH_DETAIL)
+    elif receipt in ('other-launch', 'wrong-detail', 'early'):
+        with monkeypatch.context() as context:
+            if receipt == 'early':
+                context.setattr(post, 'now', lambda: order.at)
+            launch = previous if receipt == 'other-launch' else launched
+            attempt = attempts.open(order, 'worker', launch.pane, launch.pid, launch.at)
+            attempts.close(attempt, 'launch', 'other' if receipt == 'wrong-detail' else INDEXED_LAUNCH_DETAIL)
     reply = publish_reply(r, store, order, monkeypatch)
     if close:
         r.source.end('Synthetic final answer')
@@ -118,21 +126,21 @@ def test_the_resume_index_passes_check_and_the_receipt_is_at_or_after_the_launch
     assert FALLBACK not in (why or '')
 
 
-@pytest.mark.parametrize('receipt', ['none', 'after', 'other-seat'])
+@pytest.mark.parametrize('receipt', ['none', 'after', 'other-seat', 'other-launch', 'wrong-detail', 'early'])
 def test_a_bare_index_a_late_attempt_or_another_seats_attempt_does_not_count(tmp_path, monkeypatch, receipt):
     r = codex(tmp_path, monkeypatch, threshold=True)
     order, reply, launched = resumed(r, monkeypatch, receipt=receipt)
     assert not handoff_refresh.resume_carried(r.seat, r.seat.launched(), order, reply)
     _candidate, why = handoff_refresh._explicit_handoff(r.seat, post.Store(r.ship.runtime),
                                                        expected=reply.id, own=None)
-    assert why == STALE
+    assert why == INDEX_UNPROVED
     data = compaction.load(r.ship.runtime, 'worker')
     assert data['ready'] is None and data['attestation'] is None and data['transition'] is None
     store = post.Store(r.ship.runtime)
     candidate, wrapped = handoff_refresh.explicit_handoff(r.seat, store)
-    assert candidate is None and wrapped == STALE
+    assert candidate is None and wrapped == INDEX_UNPROVED
     named, named_why = handoff_refresh.explicit_handoff(r.seat, store, expected=reply.id)
-    assert named is None and named_why == STALE
+    assert named is None and named_why == INDEX_UNPROVED
     trace = disarm_trace(r, monkeypatch, reply.id)
     stop(r, monkeypatch, launched)
     step = trace['steps'][0]
@@ -146,7 +154,7 @@ def test_a_bare_index_a_late_attempt_or_another_seats_attempt_does_not_count(tmp
     assert reply.body not in opening and r.seat.planned_launch == (None, opening)
 
 
-@pytest.mark.parametrize('receipt', ['none', 'after', 'other-seat'])
+@pytest.mark.parametrize('receipt', ['none', 'after', 'other-seat', 'other-launch', 'wrong-detail', 'early'])
 def test_an_armed_reply_without_a_valid_index_holds_before_anything_ends(tmp_path, monkeypatch, receipt):
     """Readiness is armed on the open posting turn, then that turn ends. The selection is still stale, and the
     notice holds because the reply is armed: the unarmed journal above does not."""
@@ -160,7 +168,7 @@ def test_an_armed_reply_without_a_valid_index_holds_before_anything_ends(tmp_pat
     r.source.end('Synthetic final answer')
     _candidate, why = handoff_refresh._explicit_handoff(r.seat, post.Store(r.ship.runtime),
                                                        expected=reply.id, own=None)
-    assert why == STALE
+    assert why == INDEX_UNPROVED
     with pytest.raises(end_proof.Held, match=FALLBACK):
         handoff_refresh.explicit_handoff(r.seat, post.Store(r.ship.runtime))
     assert compaction.load(r.ship.runtime, 'worker')['ready'] is not None
@@ -174,7 +182,8 @@ def test_another_conversation_does_not_count_after_the_journal_transition(tmp_pa
     assert not handoff_refresh.resume_carried(r.seat, r.seat.launched(), order, reply)
     _candidate, why = handoff_refresh._explicit_handoff(r.seat, post.Store(r.ship.runtime),
                                                        expected=reply.id, own=None)
-    assert why == STALE
+    assert why == ('The saved resume and the joined conversation differ. '
+                   'Have Operations verify the session record first.')
 
 
 def test_a_resume_index_and_an_override_carry_the_same_reply(tmp_path, monkeypatch):

@@ -12,7 +12,7 @@ import pytest
 import quarterdeck.seat as seatmod
 import quarterdeck.service as servicemod
 from quarterdeck import (
-    carriage_plan, cli, compaction, counted_approval, credential, delivery_hold, end_proof, handoff_refresh,
+    approval_words, carriage_plan, cli, compaction, counted_approval, credential, delivery_hold, end_proof, handoff_refresh,
     idle, launch_opening, post, program_rollout, provenance, recovery, request_queue, sandbox,
     start_attempt, tended_access, trusted_files, write_bound,
 )
@@ -129,6 +129,9 @@ def _filing_clock(monkeypatch):
 def test_the_form_is_exact_and_a_short_text_fits_without_a_directory(tmp_path):
     fields = {name: f'value-{name}' for name in counted_approval.FIELDS}
     body = counted_approval.canonical(fields)
+    assert body == ('counted-start-approval\ncaller value-caller\ntarget value-target\nrequest value-request\n'
+                    'reply value-reply\nrevision value-revision\npane value-pane\npid value-pid\nat value-at\n'
+                    'start value-start\nharness value-harness')
     assert not body.endswith('\n')
     assert counted_approval.parse(body) == fields
     with pytest.raises(ShipError, match=counted_approval.REFUSED):
@@ -168,8 +171,9 @@ def test_an_incompatible_approval_refuses_before_a_file(tmp_path, monkeypatch, e
 def test_approval_with_cancel_refuses_before_cancel(monkeypatch):
     monkeypatch.setattr(request_queue, 'cancel', _forbid('cancel'))
     ship = SimpleNamespace(seat=lambda name: SimpleNamespace(name=name))
-    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+    with pytest.raises(ShipError, match=counted_approval.REFUSED) as error:
         cli.relaunch(ship, 'spock', False, cancel='*', approval='ord-approval')
+    assert str(error.value) == approval_words.words('options')
 
 
 def test_an_ordinary_relaunch_carries_no_approval(tmp_path, monkeypatch):
@@ -219,9 +223,11 @@ def test_a_spent_approval_refuses_and_an_unspent_refusal_without_a_binding_write
 
 def test_dispatch_returns_before_the_seat_is_read():
     called = []
-    service = SimpleNamespace(seat=lambda name: called.append(name))
+    service = SimpleNamespace(seat=lambda name: called.append(name), ship=SimpleNamespace(seats={'spock': None}))
     answer = Service.relaunch_request(service, dict(seat='spock', resume=False, route='other'))
-    assert answer == f'refused: spock: {counted_approval.REFUSED}'
+    assert answer == f'refused: spock: {approval_words.words("route")}'
+    unknown = Service.relaunch_request(service, dict(seat='private-sentinel', resume=False, route='other'))
+    assert unknown == f'refused: ?: {approval_words.words("route")}'
     assert called == []
 
 
@@ -236,13 +242,13 @@ def test_dispatch_refuses_a_bad_route_before_the_seat():
     meta = dict(route=counted_approval.ROUTE, approval='ord-approval', caller_proof=dict(pane=1),
                 caller_origin=dict(pane=1), expected_handoff='ord-reply')
     assert counted_approval.dispatch_refusal(
-        service, dict(seat='spock', resume=False, route='other'), meta) == counted_approval.REFUSED
+        service, dict(seat='spock', resume=False, route='other'), meta) == approval_words.words('route')
     assert counted_approval.dispatch_refusal(
-        service, dict(seat='spock', resume=True, route=counted_approval.ROUTE), meta) == counted_approval.REFUSED
+        service, dict(seat='spock', resume=True, route=counted_approval.ROUTE), meta) == approval_words.words('incompatible')
     incomplete = dict(meta)
     del incomplete['expected_handoff']
     assert counted_approval.dispatch_refusal(
-        service, dict(seat='spock', resume=False, route=counted_approval.ROUTE), incomplete) == counted_approval.REFUSED
+        service, dict(seat='spock', resume=False, route=counted_approval.ROUTE), incomplete) == approval_words.words('metadata')
     assert called == []
 
 
@@ -255,7 +261,7 @@ def test_a_marked_act_does_not_fall_through_to_the_direct_caller(monkeypatch):
                              metadata=dict(route=counted_approval.ROUTE, approval='ord-approval'))
     assert handoff_refresh._can_take_over(seat, marked) is False
     assert handoff_refresh._can_take_over(seat, SimpleNamespace(direct=True, metadata={})) is True
-    assert counted_approval.bound_refusal(seat, marked, None, object()) == counted_approval.REFUSED
+    assert counted_approval.bound_refusal(seat, marked, None, object()) == approval_words.words('caller-proof')
 
 
 def test_a_renewed_handoff_on_a_later_launch_is_a_nested_publication(world, monkeypatch):
@@ -506,10 +512,12 @@ def _stub_known_gates(monkeypatch, seat):
 def test_empty_approval_and_both_flags_refuse_before_the_seat(monkeypatch):
     monkeypatch.setattr(cli, 'seat_of', _forbid('seat'))
     ship = SimpleNamespace(seat=lambda name: SimpleNamespace(name=name))
-    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+    with pytest.raises(ShipError, match=counted_approval.REFUSED) as error:
         cli.relaunch(ship, 'spock', False, approval='')
-    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+    assert str(error.value) == approval_words.words('id')
+    with pytest.raises(ShipError, match=counted_approval.REFUSED) as error:
         cli.relaunch(ship, 'spock', False, approval_form=True, approval='ord-approval')
+    assert str(error.value) == approval_words.words('both')
 
 
 @pytest.mark.parametrize('shape', ['route only', 'approval only', 'origin only', 'empty approval',
@@ -643,8 +651,9 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
             caller_origin=origin, expected_handoff=hand.id))
     assert seen == [] and _filed(runtime) == []
     bad = store.new('order', 'worker', post.SHIP, form)
-    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+    with pytest.raises(ShipError, match=counted_approval.REFUSED) as error:
         ask(bad.id)
+    assert str(error.value) == approval_words.words('issuer')
     assert seen == [] and _filed(runtime) == []
     _rebind(r.seat)
     good = store.new('order', 'kirk', post.SHIP, form)
@@ -653,8 +662,9 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
     kept = journal['manual_revision']
     journal['manual_revision'] = 'not-this-revision'
     compaction.save(runtime, 'worker', journal)
-    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+    with pytest.raises(ShipError, match=counted_approval.REFUSED) as error:
         ask(good.id)
+    assert str(error.value) == approval_words.words('manual-revision')
     assert seen == [] and _filed(runtime) == []
     journal = compaction.load(runtime, 'worker')
     journal['manual_revision'] = kept
@@ -682,11 +692,12 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
     dropped.pop('start')
     with pytest.raises(ShipError, match=counted_approval.REFUSED):
         ask_origin(dropped)
-    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+    with pytest.raises(ShipError, match=counted_approval.REFUSED) as error:
         ask_origin(dict(bound, pane='%9'))
+    assert str(error.value) == approval_words.words('origin')
     assert seen == [] and _filed(runtime) == [] and _state_files(runtime) == []
     assert read_sockets == []
-    # Diagnose a stale turn or binding here, before enqueue reduces refusals to one public line.
+    # Check the same turn and binding that filing will read.
     candidate, why = handoff_refresh.explicit_handoff(r.seat, store, expected=hand.id)
     assert candidate is not None, why
     assert compaction.manual_ready_refusal(r.seat, compaction.load(runtime, 'worker'), store,
@@ -734,14 +745,15 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
         assert (use['phase'], use['order'], use['handoff'], use['approval']) == (
             'done', hand.re, hand.id, good.id)
         again = service.relaunch_request(payload)
-        assert again == f'refused: worker: {counted_approval.REFUSED}'
+        assert again == f'refused: worker: {approval_words.words("origin")}'
         assert live['killed'] == ['%1'] and len(r.launches) == 1
     finally:
         service.ledger.close()
     seen.clear()
     before = _filed(runtime)
-    with pytest.raises(ShipError, match=counted_approval.REFUSED):
+    with pytest.raises(ShipError, match=counted_approval.REFUSED) as error:
         ask(good.id)
+    assert str(error.value) == approval_words.words('spent')
     assert seen == [] and _filed(runtime) == before
 
 
@@ -1351,7 +1363,9 @@ def test_both_refusal_paths_require_the_admitted_start(world, monkeypatch):
 
     answer, use = explode(lambda: None)
     assert 'its start was refused before the stop' in answer and use['unspent'] is True
+    assert approval_words.words('preflight') in answer and 'stopped' not in answer
     answer, use = explode(changed)
+    assert approval_words.words('after-stop') in answer and 'stopped' not in answer
     assert answer.startswith('failed:') and use['phase'] == 'failed' and use.get('unspent') is not True
     answer, use = explode(unreadable)
     assert answer.startswith('failed:') and use['phase'] == 'failed' and use.get('unspent') is not True
@@ -1470,3 +1484,272 @@ def test_a_renewed_handoff_is_carried_through_the_real_retirement(world, monkeyp
     assert w.seat._retirement_attempted is True
     assert 'down' in proof
     assert w.calls == []
+
+
+def test_earlier_delivery_and_intermediate_reply_index_do_not_receipt_the_request(world, monkeypatch):
+    w = world
+    seat, runtime = w.seat, w.svc.runtime
+    clock = _post_clock(monkeypatch, AT + timedelta(seconds=1))
+    request = threshold(w)
+    old = seat.launched()
+    attempts = post.Attempts(runtime)
+    delivered = attempts.open(request, seat.name, old.pane, old.pid, old.at)
+    attempts.close(delivered, 'delivered')
+    w.source[0].call()
+    clock[0] = AT + timedelta(seconds=2)
+    first = proved_handoff(w, request, monkeypatch)
+    cleared(w, request, first)
+    assert not w.svc.store.is_open(request) and w.svc.store.is_open(first)
+    delivery_hold.end(runtime, seat.name, 'expired', handoff=first.id)
+    middle = retarget(w, monkeypatch, AT + timedelta(seconds=2.5))
+    clock[0] = AT + timedelta(seconds=2.75)
+    receipt(w, first, middle)  # the reply only
+    current = retarget(w, monkeypatch, AT + timedelta(seconds=3))
+    clock[0] = AT + timedelta(seconds=4)
+    second = second_proved(w, request)
+    assert request.at < datetime.fromisoformat(current.at) < second.at
+    assert current.resume == seat.harness.session_id(seat.record())
+    hold = delivery_hold.load(runtime, seat.name)
+    assert hold['state'] == 'expired' and hold['handoff'] == first.id and 'publication' not in hold
+    monkeypatch.setattr(Door, 'screen', lambda _self: Screen('synthetic', '', working=False))
+    assert compaction.arm(seat, **compaction.prepare_ready(seat, request.id, second.id))
+    w.source[0].result()
+    w.source[0].finish()
+    execution = idle.execution
+    monkeypatch.setattr(idle, 'execution', lambda seat, state: replace(execution(seat, state), pending_tools=None))
+    compaction.tick(seat)
+    _stand_counted(seat)
+    _rebind(seat)
+    form = counted_approval.render(seat)
+    assert counted_approval.parse(form)['reply'] == second.id
+    good = w.svc.store.new('order', 'kirk', post.SHIP, form)
+    monkeypatch.setattr(counted_approval, '_enqueue_seat', lambda *_: seat)
+    monkeypatch.setattr(request_queue, 'own_proof', _forbid('filing proof'))
+    monkeypatch.setattr(Door, 'screen', _forbid('screen after missing receipt'))
+    paths = [compaction.path(runtime, seat.name), delivery_hold.path(runtime, seat.name), seat.trusted / 'launch.json']
+    before = [path.read_bytes() for path in paths]
+    assert handoff_refresh.explicit_handoff(seat, expected=second.id) == (None, approval_words.RESUME_UNPROVED)
+    with pytest.raises(ShipError) as error:
+        request_queue.enqueue(runtime, 'relaunch', dict(
+            seat=seat.name, resume=False, route=counted_approval.ROUTE, approval=good.id, caller='uhura',
+            caller_origin=counted_approval._launch_origin(seat.ship, 'uhura'), expected_handoff=second.id,
+            origin=request_queue.launch_binding(seat)))
+    assert str(error.value) == approval_words.words('resume')
+    assert [path.read_bytes() for path in paths] == before
+    assert not _filed(runtime) and not _state_files(runtime) and not handoff_refresh.records(runtime) and not w.calls
+
+
+
+# A refusal at any of the three boundaries must retain the first failed predicate.
+# The independent fragments check both the diagnosis and what the operator can do.
+@pytest.mark.parametrize('label,reason,action', [
+    ('human-session', 'human-owned', 'owner'),
+    ('seat-not-up', 'marked down', 'intended state'),
+    ('screen-unknown', 'screen cannot', 'clear screen'),
+    ('reading-unknown', 'reading is unknown', 'verify the session record'),
+    ('transition', 'already claimed', 'settle'),
+    ('not-ready', 'not armed', 'qd fresh-ready'),
+    ('no-attestation', 'not attested', 'qd fresh-ready'),
+    ('attestation-refused', 'statement was refused', 'new handoff'),
+    ('no-revision', 'no revision', 'new handoff'),
+    ('binding-not-ready', 'prepared handoff', 'new handoff'),
+    ('manual-revision', 'confirmed this revision', 'automatic check'),
+    ('manual-not-gate-unknown', 'uncertain tool activity', 'automatic check'),
+    ('threshold-not-reserved', 'No current handoff', 'open self-handoff'),
+    ('report-refused', 'report could not', 'new handoff'),
+    ('report-kind', 'not a report', 'new handoff'),
+    ('report-not-stored', 'stored post', 'publication'),
+    ('report-before-handoff', 'predates the handoff', 'new handoff'),
+    ('reading-incomplete', 'reading is incomplete', 'verify the session record'),
+    ('reading-no-turn', 'turn cannot', 'verify the session record'),
+    ('reading-no-input', 'input time', 'verify the session record'),
+    ('count-below-threshold', 'below the threshold', 'next threshold request'),
+    ('count-changed', 'count changed', 'new observation'),
+    ('source-launch', 'match this launch', 'to be observed'),
+    ('source-record', 'recorded source', 'verify the session record'),
+    ('record-prefix', 'earlier record history', 'verify the session record'),
+    ('binding-invalid', 'no longer current', 'new handoff'),
+    ('posting-turn', 'posting turn', 'new handoff'),
+    ('idle-not-tools-unknown', 'sole hold', 'ordinary readiness'),
+    ('active-tools', 'tool is still active', 'work to finish'),
+    ('open-tool', 'call is still open', 'work to finish'),
+    ('no-completed-turn', 'no completed turn', 'posting turn to finish'),
+    ('last-turn-open', 'no confirmed end', 'completion'),
+    ('report-after-turn', 'end of the posting turn', 'new handoff'),
+    ('second-reading', 'second reading', 'Check readiness again'),
+    ('private-sentinel', 'could not be completed', 'verify the filing'),
+])
+def test_first_readiness_reason_survives_filing_dispatch_and_last_admission(tmp_path, monkeypatch, label, reason, action):
+    seats = dict(spock=SimpleNamespace(role='systems'), uhura=SimpleNamespace(role='operations'),
+                 kirk=SimpleNamespace(role='captain'))
+    ship = SimpleNamespace(runtime=tmp_path, seats=seats)
+    seat = SimpleNamespace(name='spock', ship=ship, harness=None, tmux=None)
+    service = SimpleNamespace(seat=lambda name: seat)
+    fields = dict.fromkeys(counted_approval.FIELDS, 'private-sentinel')
+    fields.update(request='ord-request', reply='ord-reply')
+    message = SimpleNamespace(kind='order', id='ord-approval', to=post.SHIP, sender='kirk',
+                              body=counted_approval.canonical(fields))
+    candidate = (SimpleNamespace(id=fields['request']), SimpleNamespace(id=fields['reply']), dict(turn='turn'))
+    meta = _marked(caller_proof={}, origin={'pid': 8})
+    acting = SimpleNamespace(metadata=meta, approval=message.id, handoff=fields['reply'], admission_candidate=candidate,
+                             admission_revision='turn', admission_uses=[])
+    screen = object()
+    monkeypatch.setattr(counted_approval, '_enqueue_seat', lambda *_: seat)
+    monkeypatch.setattr(counted_approval, 'operations_current', lambda *_: True)
+    monkeypatch.setattr(counted_approval, 'binding', lambda _: fields)
+    monkeypatch.setattr(request_queue, 'launch_binding', lambda _: meta['origin'])
+    monkeypatch.setattr(request_queue, 'own_proof', _forbid('proof after refusal'))
+    monkeypatch.setattr(post.Store, 'get', lambda *_: message)
+    monkeypatch.setattr(handoff_refresh, 'explicit_handoff', lambda *a, **kw: (candidate, None))
+    monkeypatch.setattr(Door, 'screen', lambda _: screen)
+    monkeypatch.setattr(compaction, 'load', lambda *_: {})
+    calls = []
+
+    def refuse(target, journal, store, selected, shown):
+        assert target is seat and selected is candidate and shown is screen
+        calls.append(label)
+        return label
+
+    monkeypatch.setattr(compaction, 'manual_ready_refusal', refuse)
+    expected = approval_words.words(label)
+    assert expected.startswith('approved fresh start refused. ') and 'private-sentinel' not in expected
+    assert reason in expected and action in expected.split('. ', 2)[-1]
+    with pytest.raises(ShipError) as filed:
+        request_queue.enqueue(tmp_path, 'relaunch', _marked(resume=False, origin=meta['origin']))
+    assert str(filed.value) == expected and not _filed(tmp_path) and not _state_files(tmp_path)
+    data = dict(route=counted_approval.ROUTE, seat='spock', resume=False)
+    assert counted_approval.dispatch_refusal(service, data, meta) == expected
+    monkeypatch.setattr(handoff_refresh, 'explicit_handoff', _forbid('admission selected twice'))
+    with pytest.raises(ShipError) as admitted:
+        counted_approval.require_admission(seat, acting)
+    assert str(admitted.value) == expected and calls == [label] * 3
+    logged = []
+    monkeypatch.setattr(handoff_refresh, '_log_counted_refusal', lambda _, why: logged.append(why))
+    assert handoff_refresh._takeover_problem(seat, acting, {}, None, candidate, screen) == expected
+    assert calls == [label] * 4 and logged == [label]
+
+
+@pytest.mark.parametrize('reason', [
+    'roles', 'target', 'journal', 'request', 'threshold-not-reserved', 'no-attestation', 'not-ready',
+    'binding-not-ready', 'no-revision', 'manual-revision', 'launch', 'source-launch',
+    'reply-read', 'reply-wrong', 'reply-closed',
+])
+def test_form_reports_the_first_missing_prerequisite_without_probing_or_writing(tmp_path, monkeypatch, reason):
+    seats = dict(spock=SimpleNamespace(role='systems'), uhura=SimpleNamespace(role='operations'))
+    if reason == 'roles':
+        del seats['uhura']
+    ship = SimpleNamespace(runtime=tmp_path, seats=seats)
+    identity = dict(pane='%1', pid=7, at=AT.isoformat())
+    launch = SimpleNamespace(**identity, start='7', harness='claude')
+    seat = SimpleNamespace(ship=ship, name='uhura' if reason == 'target' else 'spock',
+                           launched=lambda: None if reason == 'launch' else launch)
+    monkeypatch.setattr('quarterdeck.record_owner.launch_reader', lambda _: 'claude')
+    monkeypatch.setattr(Door, 'screen', _forbid('screen on form'))
+    bound = dict(turn='private-sentinel')
+    journal = dict(request='ord-request', reserved='ord-reply', ready=bound, source_launch=identity,
+                   attestation=dict(binding=bound, revision='rev'), manual_revision='rev')
+    if reason in ('request', 'threshold-not-reserved', 'no-attestation', 'not-ready'):
+        journal['ready'] = None
+        if reason != 'not-ready':
+            journal['attestation'] = None
+        if reason != 'no-attestation' and reason != 'not-ready':
+            journal['reserved'] = None
+        if reason == 'request':
+            journal['request'] = None
+    elif reason == 'binding-not-ready':
+        journal['attestation']['binding'] = {}
+    elif reason == 'no-revision':
+        journal['attestation']['revision'] = ''
+    elif reason == 'manual-revision':
+        journal['manual_revision'] = 'previous'
+    elif reason == 'source-launch':
+        journal['source_launch'] = dict(identity, pid=99)
+
+    def broken(*_):
+        raise ShipError('private-sentinel')
+
+    monkeypatch.setattr(compaction, 'load', broken if reason == 'journal' else lambda *_: journal)
+    monkeypatch.setattr(compaction, '_request', lambda *_: SimpleNamespace(id='ord-request'))
+    hand = SimpleNamespace(id='ord-reply', re='other' if reason == 'reply-wrong' else 'ord-request')
+    monkeypatch.setattr(post.Store, 'get', broken if reason == 'reply-read' else lambda *_: hand)
+    monkeypatch.setattr(compaction, 'open_self_handoff', lambda *_: reason != 'reply-closed')
+    with pytest.raises(ShipError) as error:
+        counted_approval.render(seat)
+    assert str(error.value) == approval_words.words(reason)
+    assert 'private-sentinel' not in str(error.value)
+    assert not _filed(tmp_path) and not _state_files(tmp_path)
+
+
+@pytest.mark.parametrize('reason', ['order', 'short', 'address', 'issuer', 'fields', 'form'])
+def test_live_order_refuses_without_echoing_the_order_or_lookup_error(tmp_path, monkeypatch, reason):
+    ship = SimpleNamespace(runtime=tmp_path, seats=dict(kirk=SimpleNamespace(role='captain')))
+    seat = SimpleNamespace(ship=ship)
+    fields = dict.fromkeys(counted_approval.FIELDS, 'current')
+    message = SimpleNamespace(id='ord-current', kind='order', sender='kirk', to=post.SHIP,
+                              body=counted_approval.canonical(dict(fields, revision='private-sentinel')))
+    if reason == 'address':
+        message.to = 'private-sentinel'
+    elif reason == 'issuer':
+        message.sender = 'private-sentinel'
+    elif reason == 'fields':
+        message.body = 'private-sentinel'
+
+    def get(store, reference):
+        if reason == 'order':
+            raise ShipError('private-sentinel')
+        return message
+
+    monkeypatch.setattr(post.Store, 'get', get)
+    monkeypatch.setattr(counted_approval, 'binding', lambda _: fields)
+    with pytest.raises(ShipError) as error:
+        counted_approval._live_order(seat, 'current' if reason == 'short' else message.id)
+    assert str(error.value) == approval_words.words(reason)
+    assert 'private-sentinel' not in str(error.value)
+
+
+@pytest.mark.parametrize('problem,code', [
+    ('order already used', 'spent'),
+    ('a fresh start record cannot be read', 'uses'),
+    ('its counted handoff has already been used or released', 'used'),
+    ('its counted handoff is stale: the posting launch is no longer current', 'launch'),
+    (handoff_refresh.COUNTED_UNSETTLED, 'unsettled'),
+    ('its counted handoff no longer has the exact posting proof', 'publication'),
+    ('its delivery proof is bound to another handoff or launch', 'publication-launch'),
+    ('its counted handoff has no proved publication after its post', 'publication-time'),
+    ('its counted handoff evidence cannot be read', 'evidence'),
+    ('its report says that protected work is open', 'work'),
+    ('its threshold report does not prove that protected work is clear on this handoff', 'clearance'),
+    ('its delivery attempts cannot all be read', 'delivery'),
+    ('its handoff is stale: a later turn began at private-sentinel', 'turn'),
+    ('it is held: private-sentinel', 'lifecycle'),
+    ('it is held: its write bound', 'write-bound'),
+    ('it is held: its provider refused this conversation', 'provider'),
+    ('it is held: a compaction fresh start of it is claimed or unresolved', 'transition'),
+    ('it is held: its compaction record cannot be read', 'journal'),
+    ('private-sentinel', 'unknown'),
+])
+def test_late_approval_reasons_are_fixed_and_ordinary_diagnostics_stay_intact(monkeypatch, problem, code):
+    monkeypatch.setattr(handoff_refresh, '_check', lambda *a, **kw: (None, problem))
+    acting = SimpleNamespace(approval='private-sentinel')
+    service = SimpleNamespace(runtime=None)
+    monkeypatch.setattr(handoff_refresh, 'records', lambda _: [])
+    expected = approval_words.words(code)
+    assert handoff_refresh.check(service, None, None, None, acting=acting) == (None, expected)
+    assert 'private-sentinel' not in expected
+    assert handoff_refresh.check(service, None, None, None) == (None, problem)
+
+
+def test_admission_recheck_preserves_only_known_approval_words(world, monkeypatch):
+    seat = world.seat
+    acting = SimpleNamespace(approval='ord-approval')
+    monkeypatch.setattr(write_bound, 'require_clear', lambda _: None)
+    why = approval_words.words('manual-revision')
+    monkeypatch.setattr(handoff_refresh, 'check', lambda *args, **kwargs: (None, why))
+    with pytest.raises(end_proof.Held) as error:
+        seat._require_counted_handoff(dict(order='ord-request', acting=acting))
+    assert approval_words.failure(error.value, 'preflight') == why
+    problem = FreshPreflight('private-sentinel')
+    problem.__cause__ = ShipError(why)
+    assert approval_words.failure(problem, 'preflight') == why
+    problem.__cause__ = ShipError('private-sentinel')
+    assert approval_words.failure(problem, 'preflight') == approval_words.words('preflight')
