@@ -178,6 +178,11 @@ class Proof:
     def save(self, **fields: Any) -> None:
         previous_phase = self.data.get("phase")
         merged = {**self.data, **fields}
+        if ("record" in fields and "record_window" not in fields and fields["record"] != self.data.get("record")):
+            # A window is the place of the record the delivery was prepared against, and of no other. Clearing or
+            # replacing that record takes its window with it; a later join binds a record with no window, as a
+            # delivery prepared before the join had none. Nothing here invents one: the look then holds.
+            merged.pop("record_window", None)
         text = json.dumps(merged, indent=2) + "\n"
         encoding = locale.getpreferredencoding(False)
         try:
@@ -1088,8 +1093,9 @@ def detached(seat: Seat) -> list[str]:
 # journalled against, the same file it saw and no shorter (record_window), on a program whose adapter argues its
 # record is never truncated and grown again (capabilities.append_only_record; none by default), read whole and the
 # same before and after, ending on a whole line, with no input row its reader skipped as unreadable or unmeasured
-# and no matching input at all: the delivery's window read, and empty (_record_look). A record it cannot read so holds the look with what to do. Anything else stays held. The look
-# is journalled, and the door never types that message again by itself.
+# and no matching input at all: the delivery's window read, and empty (_record_look). A record it cannot read so
+# holds the look with what to do. Anything else stays held. The look is journalled, and the door never types that
+# message again by itself.
 #
 # Typed once more is proved by the second delivery's own journal, never by what the delivery returned: the
 # door saves its phase "pasting" just before it sends the paste, and "cancelled" only for a delivery that never
