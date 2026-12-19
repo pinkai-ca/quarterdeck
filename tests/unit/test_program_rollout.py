@@ -208,6 +208,7 @@ sandbox = false
         _transition = lambda self: nullcontext()
         _walled_now = _screened = lambda self: False
         _never_resumed = seats.Seat._never_resumed
+        _scoped_destination = seats.Seat._scoped_destination
         fresh_only_reason = seats.Seat.fresh_only_reason
         _accept_pool = _admit_transition = lambda self: None
         _launch_carriage = seats.Seat._launch_carriage
@@ -227,6 +228,9 @@ sandbox = false
             return version_reading.Observation(self._adapter_for(self.spec).version()), None
 
         def _relaunch_down(self):
+            assert self._act_destination.resume is True
+            assert self._act_destination.pool == self.pool.name
+            assert self._act_destination.harness == self.spec.harness
             state = rollout._state(origin, PROGRAM)
             assert state['preparing']['stage'] == 'retiring' and state['pending'] is None
             if self.interruption == 'nothing ended':

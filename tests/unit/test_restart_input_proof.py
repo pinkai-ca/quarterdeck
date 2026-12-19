@@ -454,14 +454,24 @@ def test_the_final_proof_runs_once_for_the_act_and_never_for_a_later_down(claude
 
 def test_the_pin_restart_branch_reaches_the_final_proof(claude_seat, monkeypatch):
     r = claude_seat
-    monkeypatch.setattr(Seat, '_strict_restart', lambda self, program, digest: self._relaunch_down())
+
+    def strict_restart(self, program, digest):
+        with self._scoped_destination(resume=True):
+            return self._relaunch_down()
+
+    monkeypatch.setattr(Seat, '_strict_restart', strict_restart)
     r.live['screens'] = [RESTING, RESTING, Screen('', '', working=False, queued=1)]
     held_unchanged(r, lambda: r.seat.restart(strict=('claude', '0' * 64)), 'Its screen shows input waiting')
 
 
 def test_the_off_wall_move_inside_a_restart_reaches_the_final_proof(claude_seat, monkeypatch):
     r = claude_seat
-    monkeypatch.setattr(Seat, '_relaunch_off_wall', lambda self, *, resume: self._relaunch_down())
+
+    def off_wall(self, *, resume):
+        with self._scoped_destination(resume=resume):
+            return self._relaunch_down()
+
+    monkeypatch.setattr(Seat, '_relaunch_off_wall', off_wall)
     r.live['screens'] = [RESTING, RESTING, Screen('', '', working=False, queued=1)]
     held_unchanged(r, r.seat.restart, 'Its screen shows input waiting')
 

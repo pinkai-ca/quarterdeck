@@ -12,7 +12,7 @@ from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.synthetic_record import ClaudeShape
 from quarterdeck.seat import Launched, Seat
 from quarterdeck.service import Service
-from quarterdeck.ship import Pool
+from quarterdeck.ship import Pool, SeatSpec
 from quarterdeck.tmux import Pane
 
 
@@ -20,9 +20,10 @@ class SyntheticSeat(Seat):
     """Real join/lifecycle methods; only the native process and configuration are stand-ins."""
 
     def __init__(self, runtime, name):
-        self.spec = SimpleNamespace(name=name, harness='claude', pool_choices=False, role='worker', pools=('claude',))
         paid = Pool('synthetic-pool', 'anthropic')
+        self.spec = SeatSpec(name, 'crew', 'worker', 'claude', (paid.name,))
         self.ship = SimpleNamespace(runtime=runtime, code='checkout', pool=lambda name: paid,
+                                    jailed=lambda spec, pool: False,
                                     session_of=lambda spec: SimpleNamespace(human=False))
         self.folder = runtime / 'seats' / name
         self.trusted = runtime / 'trusted' / name
@@ -42,8 +43,9 @@ class SyntheticSeat(Seat):
                  provider_route=provenance.provider_route(self.ship.pool('synthetic-pool'))).write(
                      self.trusted / 'launch.json')
 
-    def _accept_pool(self):
-        pass
+    def _accept_pool(self, spec=None, pool=None):
+        if spec is not None:
+            assert spec == self.spec and pool == self.pool
 
     def _observe_selection(self):
         return 'synthetic', None

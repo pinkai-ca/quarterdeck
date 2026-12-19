@@ -3136,12 +3136,13 @@ class Seat:
         if proving is None or proving.get('verb') != 'fresh':
             return compaction.LIVE, compaction.LIVE
         try:
-            data = compaction.load(self.ship.runtime, self.name)
-        except ShipError as error:
-            raise FreshPreflight(str(error)) from error
-        journal = None
-        if data is not None:
-            journal = copy.deepcopy(data)
+            journal = compaction.load(self.ship.runtime, self.name)
+        except ShipError:
+            # disarm_locked leaves it in place. Preview must apply current_reply's unknown-journal
+            # rule, including the hold on an open reply or publication of this launch.
+            journal = compaction.UNREADABLE
+        if isinstance(journal, dict):
+            journal = copy.deepcopy(journal)
             compaction.release(journal, 'ordinary lifecycle action; prepare a current handoff')
             journal.pop('manual', None)
             journal.pop('manual_attestation', None)
@@ -3166,7 +3167,7 @@ class Seat:
         and unread here, and the others write. A jailed destination's own work folder is refused here without
         changing its mode. What remains unknown until after the stop is named on ``counted_approval``.
         """
-        from . import carriage_plan, jail_end, program_rollout, recovery, seat_home, write_bound
+        from . import carriage_plan, compaction, jail_end, program_rollout, recovery, seat_home, write_bound
         from .carriage_plan import ImpossibleBudget
         dest = self._act_destination
         acting = None
@@ -3211,10 +3212,22 @@ class Seat:
                                               directory=directory, limit=limit, inline_limit=carriagemod.INLINE_BYTES,
                                               history=preview.history, idle=self._idle_line())
             carriage_plan.fits(planned)
+        except compaction.ReplyHeld as error:
+            # An ordinary fresh start can already be held by a claim, an unproved reply or waiting
+            # input. Preserve that specific refusal. Even a clear input proof cannot clear carriage.
+            if (proving is not None and proving['verb'] == 'fresh' and not proving['ended']
+                    and proving.get('handoff') is None):
+                self._ordinary_fresh_proof(proving)
+            raise FreshPreflight(str(error)) from error
         except FreshPreflight:
             raise
         except (ShipError, ImpossibleBudget) as error:
             raise FreshPreflight(str(error)) from error
+
+    def _ordinary_fresh_proof(self, proving):
+        from . import end_proof, handoff_refresh
+        proving['compaction_note'] = handoff_refresh.ordinary_fresh_notice(self)
+        proving['blind'] = end_proof.require(self, 'fresh').blind
 
     def _end_down(self, launched, pane, program, tree, relaunch: bool) -> str:
         """The rest of down, while the sweep leaves this seat's sandbox to it."""
@@ -3231,9 +3244,9 @@ class Seat:
             # the last step, after every other hold: nothing has ended yet
             if proving.get('handoff') is None:
                 if proving['verb'] == 'fresh':
-                    from . import handoff_refresh
-                    proving['compaction_note'] = handoff_refresh.ordinary_fresh_notice(self)
-                proving['blind'] = end_proof.require(self, proving['verb']).blind
+                    self._ordinary_fresh_proof(proving)
+                else:
+                    proving['blind'] = end_proof.require(self, proving['verb']).blind
             else:
                 self._require_counted_handoff(proving)
             explicit_fresh = proving['verb'] == 'fresh'

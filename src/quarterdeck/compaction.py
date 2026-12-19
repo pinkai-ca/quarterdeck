@@ -998,6 +998,11 @@ class ReplyChoice:
 
 LAUNCH_KEYS = ('pane', 'pid', 'at')
 LIVE = object()  # current_reply loads the live journal and hold; None is a real projected absence
+UNREADABLE = object()  # disarm retains an unreadable journal, including its ordinary recovery rules
+
+
+class ReplyHeld(ShipError):
+    """Carriage cannot establish which compaction reply this launch may carry."""
 
 
 def _resume_borne(seat, hold, proof, request, data, ending, launch) -> bool:
@@ -1045,8 +1050,10 @@ def current_reply(seat, store, roots, refused, *, journal=LIVE, hold=LIVE):
     handoff, and a refused reply is not typed; a note says so. No other order stands in. A reply to a compaction
     request is never the ordinary choice; where the journal cannot be read or the launch now ending cannot be
     identified, an open one holds the start, since whether it is current is unknown. With no request and no such
-    evidence the ordinary choice stands. ``journal`` and ``hold`` of ``LIVE`` read the files. None is a projected
-    absence, not an unreadable file. A dict is the preflight's view of one explicit fresh start after disarm."""
+    evidence the ordinary choice stands. ``journal`` and ``hold`` of ``LIVE`` read the files. None projects absence.
+    ``UNREADABLE`` projects a retained unreadable journal. A dict projects the state after disarm."""
+    if journal is UNREADABLE:
+        return unreadable_journal_reply(seat, store, roots, hold=hold)
     if journal is LIVE:
         try:
             data = load(seat.ship.runtime, seat.name)
@@ -1068,7 +1075,7 @@ def _choose_reply(seat, store, roots, refused, data, unknown, *, hold=LIVE):
     runtime, name = seat.ship.runtime, seat.name
 
     def held(why):
-        return ShipError(REPLY_HELD.format(name=name, why=why))
+        return ReplyHeld(REPLY_HELD.format(name=name, why=why))
 
     asked = _compaction_requests(store, name, data)
     replies = [m for m in store.all() if m.kind == 'order' and m.sender == name and m.to == name and m.re in asked]

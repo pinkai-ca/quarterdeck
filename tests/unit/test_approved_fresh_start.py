@@ -12,9 +12,9 @@ import pytest
 import quarterdeck.seat as seatmod
 import quarterdeck.service as servicemod
 from quarterdeck import (
-    carriage_plan, cli, compaction, counted_approval, credential, delivery_hold, handoff_refresh,
+    carriage_plan, cli, compaction, counted_approval, credential, delivery_hold, end_proof, handoff_refresh,
     idle, launch_opening, post, program_rollout, provenance, recovery, request_queue, sandbox,
-    tended_access, trusted_files, write_bound,
+    start_attempt, tended_access, trusted_files, write_bound,
 )
 from quarterdeck.door import Door
 from quarterdeck.harness.base import Screen
@@ -362,6 +362,7 @@ def test_a_knowable_refusal_leaves_the_launch_up(world, monkeypatch):
     with pytest.raises(FreshPreflight, match='write bound'):
         with seat._scoped_destination(resume=False):
             seat._end_down(launched, None, None, {}, True)
+    assert seat._act_destination is None
     assert path.read_bytes() == before
     assert seat.launched() == launched
 
@@ -421,13 +422,16 @@ def test_only_this_ticks_transition_clears_while_the_launch_is_up(world, monkeyp
 def test_the_preflight_admits_the_scoped_pool(world, monkeypatch):
     seat = world.seat
     seen = []
+    other = replace(seat.pool, name='other')
+    monkeypatch.setattr(seat, 'ship', replace(seat.ship, pools={**seat.ship.pools, other.name: other}))
+    monkeypatch.setattr(seat, 'spec', replace(seat.spec, pools=(*seat.spec.pools, other.name)))
+    select = type(seat.spec).for_pool
 
     def for_pool(self, name):
         seen.append(name)
-        return self
+        return select(self, name)
 
     monkeypatch.setattr(type(seat.spec), 'for_pool', for_pool)
-    monkeypatch.setattr(seat.ship, 'pool', lambda name: SimpleNamespace(name=name))
     calls = []
 
     def require(_seat, *, destination=None, pool=None):
@@ -589,6 +593,7 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
     data['manual'] = compaction.GATE_UNKNOWN + ' (tool state unknown); choose an idle break'
     compaction.save(runtime, 'worker', data)
     hand = publish_reply(r, store, request, monkeypatch)
+    assert request.at < hand.at
     compaction.arm(r.seat, **compaction.prepare_ready(r.seat, request.id, hand.id))
     r.source.assistant([dict(type='text', text='done')], 'end_turn')
     r.source.entry('system', {}, subtype='turn_duration', durationMs=1)
@@ -681,6 +686,11 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
         ask_origin(dict(bound, pane='%9'))
     assert seen == [] and _filed(runtime) == [] and _state_files(runtime) == []
     assert read_sockets == []
+    # Diagnose a stale turn or binding here, before enqueue reduces refusals to one public line.
+    candidate, why = handoff_refresh.explicit_handoff(r.seat, store, expected=hand.id)
+    assert candidate is not None, why
+    assert compaction.manual_ready_refusal(r.seat, compaction.load(runtime, 'worker'), store,
+                                           candidate, live['screens'][0]) is None
     filed = []
 
     def filing(runtime_path, kind, **data):
@@ -1098,7 +1108,7 @@ def test_an_opening_that_cannot_fit_refuses_before_retirement(world, monkeypatch
 def test_a_jailed_destinations_own_work_refuses_before_retirement(world, monkeypatch):
     seat = world.seat
     _stub_known_gates(monkeypatch, seat)
-    monkeypatch.setattr(seat.ship, 'jailed', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(seat, 'spec', replace(seat.spec, sandbox=True))
     calls = []
 
     def refuse(ship, name, spec):
@@ -1149,7 +1159,7 @@ def test_a_fresh_only_disagreement_keeps_the_declaration_harness(world, monkeypa
     seat = world.seat
     _stub_known_gates(monkeypatch, seat)
     monkeypatch.setattr(seat, 'fresh_only_reason', lambda: 'a hand starts fresh on every launch')
-    monkeypatch.setattr(seat.ship, 'jailed', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(seat, 'spec', replace(seat.spec, sandbox=True))
     calls, read = [], []
     real = seat._adapter_for
 
@@ -1369,15 +1379,51 @@ def test_an_automatic_pool_refusal_releases_the_transition(world, monkeypatch):
     assert w.calls == []
 
 
+@pytest.mark.parametrize('state', ['holding', 'taken', 'failed'])
+def test_clear_input_cannot_override_a_reply_in_an_unsettled_start(world, monkeypatch, state):
+    w, seat = world, world.seat
+    _request, reply = explicit_proved(w, monkeypatch)
+    if state != 'holding':
+        assert delivery_hold.take_over(w.svc.runtime, w.svc.store, seat.name, now=post.now())
+    if state == 'failed':
+        assert delivery_hold.end(w.svc.runtime, seat.name, state, handoff=reply.id)
+    before = compaction.load(w.svc.runtime, seat.name)
+    hold = delivery_hold.load(w.svc.runtime, seat.name)
+    assert hold['state'] == state and before['reserved'] == reply.id
+    _stub_known_gates(monkeypatch, seat)
+    monkeypatch.setattr(end_proof, 'require', lambda *_args: SimpleNamespace(blind=None))
+    monkeypatch.setattr(seat, '_retire_window', _forbid('retirement'))
+    with seat._input_proved('fresh'), seat._scoped_destination(resume=False):
+        journal, projected = seat._carriage_projection()
+        assert journal['reserved'] is None and reply.id in journal['used']
+        if state == 'holding':
+            assert projected['state'] == 'taken'
+        else:
+            assert projected is compaction.LIVE
+        with pytest.raises(FreshPreflight, match='start not yet settled') as caught:
+            seat._end_down(seat.launched(), None, None, {}, True)
+        assert isinstance(caught.value.__cause__, compaction.ReplyHeld)
+    assert seat._retirement_attempted is False and seat._act_destination is None
+    assert compaction.load(w.svc.runtime, seat.name) == before
+    assert delivery_hold.load(w.svc.runtime, seat.name) == hold
+
+
 def _install_kill(monkeypatch, seat):
+    # Give the synthetic launch the matching start decision real carriage needs after retirement.
+    launch = seat.launched()
+    attempt = start_attempt.begin(seat.trusted, seat.name, server=None, copy=None)
+    attempt.decide(start_attempt.GO, dict(launch=start_attempt.launch_digest(seat.trusted), pane=launch.pane,
+                                          pid=launch.pid, start=launch.start, at=launch.at,
+                                          boot=start_attempt.boot_id()))
     killed = []
-    live = {'pane': seat.tmux.pane(seat.launched().pane)}
+    live = {'pane': seat.tmux.pane(launch.pane)}
 
     def kill_window(ident, *, expected_pid=None):
+        assert (ident, expected_pid) == (live['pane'].id, live['pane'].pid)
         killed.append(ident)
         live['pane'] = None
 
-    monkeypatch.setattr(seat.tmux, 'kill_window', kill_window)
+    monkeypatch.setattr(seat, 'tmux', SimpleNamespace(**vars(seat.tmux), kill_window=kill_window))
     monkeypatch.setattr(seat.tmux, 'pane', lambda _ident: live['pane'])
     return killed
 
@@ -1417,6 +1463,8 @@ def test_a_renewed_handoff_is_carried_through_the_real_retirement(world, monkeyp
     with w.seat._scoped_destination(resume=False):
         proof = w.seat._end_down(w.seat.launched(), pane, None, {}, True)
     assert 'Synthetic renewed handoff' in seen['text']
+    assert w.seat.launched() is None
+    assert w.seat._launch_carriage(None).text == seen['text']
     assert isinstance(seen['brief_at'], datetime)
     assert killed == ['%1']
     assert w.seat._retirement_attempted is True
