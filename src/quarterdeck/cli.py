@@ -2075,7 +2075,7 @@ def cmd_post(args: argparse.Namespace) -> str:
     if message.sender == seat_here and message.re:
         from . import delivery_hold
         if delivery_hold.compaction_reply(ship.runtime, message):
-            # Same body, marked or not: name the earliest pending or filed id. No second proof, no clearance.
+            # Same body, marked or not. Only a pending or currently proved copy blocks a new attempt.
             # The claim flock is not post admission and is gone before the wait below.
             proof = None
 
@@ -2089,17 +2089,21 @@ def cmd_post(args: argparse.Namespace) -> str:
                 found = post.claim_same_handoff(store, message, publish)
             except post.HandoffUnchecked:
                 return publication_unproved(message, written=False)
+            note = ''
             if found is not None:
-                return not_posted_again(found)
+                note = f'Handoff {found.earlier.short} ({found.earlier.id}) {found.reason}. '
+                if found.blocks:
+                    return note + f'Handoff not posted again. Check qd thread {message.re}.'
+                note += 'New attempt follows.\n'
             # Only True is confirmation. FILING_PENDING is falsy and is not success.
             outcome = delivery_hold.confirmed(ship.runtime, message, proof)
             if outcome is True:
-                return (f'Handoff {message.id} published. For an explicit fresh start, only if no protected work is open, '
+                return (note + f'Handoff {message.id} published. For an explicit fresh start, only if no protected work is open, '
                         f'post a report to ship on {message.re} in this same turn with exactly these two lines\n'
                         f'Handoff: {message.id}\nProtected work: none open')
             if outcome is delivery_hold.FILING_PENDING:
-                return filing_pending(message)
-            return publication_unproved(message)
+                return note + filing_pending(message)
+            return note + publication_unproved(message)
     if found := post.already_posted(store, message):
         return not_posted_again(found)
     if message.sender == seat_here and message.re:
@@ -2136,9 +2140,11 @@ def filing_pending(message: post.Message) -> str:
 
 
 def publication_unproved(message: post.Message, *, written: bool = True) -> str:
-    """This drop's proof is missing or refused. Name it and the request, and do not ask for another post."""
-    note = '' if written else ' nothing was written;'
-    return (f'publication unproved for {message.id} on {message.re}:{note} do not post again; '
+    """Only a written drop has a post id to check and a reason to wait."""
+    if not written:
+        return (f'The handoff check could not finish and nothing was written. '
+                f'Check qd thread {message.re}, then post the handoff once more.')
+    return (f'publication unproved for {message.id} on {message.re}: do not post again; '
             f'check with qd thread {message.re}')
 
 

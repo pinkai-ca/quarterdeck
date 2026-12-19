@@ -1327,16 +1327,18 @@ def already_posted(store: Store, message: Message, *, seat: str | None = None) -
     return latest
 
 
-def same_handoff(store: Store, message: Message) -> Message | None:
-    """The earliest pending or filed order with this sender, addressee, request, kind and body.
+@dataclass(frozen=True)
+class HandoffMatch:
+    earlier: Message
+    reason: str
+    blocks: bool
 
-    Drops are read first, then a fresh store listing, so a filing that removes the drop between the two
-    readings is still named from the store. The fresh listing is this store read again, not the planning
-    snapshot: its cache stamp is cleared first. A failed read of the pending drops, including a present
-    file that is not a message, raises HandoffUnchecked and is not treated as none. A file that is gone
-    between the listing and the read is not a failed read. An incomplete store listing is not absence:
-    with no match it raises HandoffUnchecked rather than letting another drop be written. A newer order
-    with a different body is not this one. Nothing is written, and a message is not a repeat of itself.
+
+def same_handoff(store: Store, message: Message) -> HandoffMatch | None:
+    """Check an active threshold reply. A drop can overlap its filing, or vanish during the scan.
+
+    Keep positive pending evidence across the fresh store read. Only after removal can we use
+    the absence of publication proof to retry a filed copy.
     """
     if message.kind != 'order' or not message.re or message.sender != message.to:
         return None
@@ -1348,13 +1350,18 @@ def same_handoff(store: Store, message: Message) -> Message | None:
 
     drops = [found for found in _own_drops(runtime, message.sender, strict=True) if match(found)]
     store._cache_at = None  # a filing that just landed has to be visible across the drop's removal
-    _stored, replies = store._load_current()
-    same = [found for found in (*drops, *replies.get(message.re, ())) if match(found)]
-    if same:
-        return min(same, key=lambda found: (found.at, found.id))
-    if not store.inventory_complete():
-        raise HandoffUnchecked('the store listing is incomplete; nothing written')
-    return None
+    with reading_pass(store=store, fresh=True):
+        _stored, replies = store._loaded()
+        if drops:
+            return HandoffMatch(min(drops, key=lambda found: (found.at, found.id)), 'is pending', True)
+        if not store.inventory_complete():
+            raise HandoffUnchecked('the store listing is incomplete; nothing written')
+        same = [found for found in replies.get(message.re, ()) if match(found)]
+        if not same:
+            return None
+        from . import delivery_hold
+        earlier, reason = delivery_hold.check_filed_handoffs(store, message, same)
+        return HandoffMatch(earlier, reason or 'has the current publication', reason is None)
 
 
 class HandoffUnchecked(ShipError):
@@ -1373,7 +1380,10 @@ def _handoff_post_lock(runtime: Path, sender: str):
     HANDOFF_LOCK_WAIT. Released by the caller before any wait for publication. A link for the drop
     directory is a hold. Contention raises HandoffUnchecked and the caller does not write.
     """
-    descriptor = post_dir.open_directory(drop_dir(runtime, sender), create=True)
+    try:
+        descriptor = post_dir.open_directory(drop_dir(runtime, sender), create=True)
+    except (OSError, ShipError) as error:
+        raise HandoffUnchecked('handoff lock unavailable') from error
     try:
         deadline = time.monotonic() + max(0.0, HANDOFF_LOCK_WAIT)
         while True:
@@ -1386,6 +1396,8 @@ def _handoff_post_lock(runtime: Path, sender: str):
                     raise HandoffUnchecked(
                         f'handoff check busy: lock still held after {HANDOFF_LOCK_WAIT:g}s; nothing written') from None
                 time.sleep(min(ship_locks.POLL, remaining))
+            except OSError as error:
+                raise HandoffUnchecked('handoff lock unavailable') from error
         try:
             yield
         finally:
@@ -1394,20 +1406,18 @@ def _handoff_post_lock(runtime: Path, sender: str):
         os.close(descriptor)
 
 
-def claim_same_handoff(store: Store, message: Message, publish) -> Message | None:
-    """Write this handoff only when no same one is pending or filed. Return the earlier one, or None.
-
-    ``publish`` runs under the drop-directory flock, after the check, and is the only writer of this
-    drop. The flock ends before the caller waits on the service. A busy flock, a failed read of the
-    pending drops, or an incomplete store listing with no earlier copy raises HandoffUnchecked and
-    does not call ``publish``.
-    """
+def claim_same_handoff(store: Store, message: Message, publish) -> HandoffMatch | None:
+    """Check and write under one bounded sender flock. Never classify a failed write as an unchecked claim."""
     with _handoff_post_lock(store.dir.parent.parent, message.sender):
-        found = same_handoff(store, message)
-        if found is not None:
-            return found
-        publish()
-        return None
+        try:
+            found = same_handoff(store, message)
+        except HandoffUnchecked:
+            raise
+        except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError) as error:
+            raise HandoffUnchecked('handoff check incomplete') from error
+        if found is None or not found.blocks:
+            publish()
+        return found
 
 
 def _own_drops(runtime: Path, seat: str, *, strict: bool = False) -> list[Message]:
@@ -1430,7 +1440,11 @@ def _own_drops(runtime: Path, seat: str, *, strict: bool = False) -> list[Messag
         return []
     found = []
     for name, kind in sorted(files):
-        if not stat.S_ISREG(kind) or not name.endswith(".json") or name.endswith(".group.json"):
+        if not name.endswith(".json") or name.endswith(".group.json"):
+            continue
+        if not stat.S_ISREG(kind):
+            if strict:
+                raise HandoffUnchecked('pending drops could not be read')
             continue
         try:
             text = _read_regular(folder / name)
@@ -1445,7 +1459,15 @@ def _own_drops(runtime: Path, seat: str, *, strict: bool = False) -> list[Messag
                 raise HandoffUnchecked('pending drops could not be read')
             continue
         try:
-            found.append(Message.from_json(text))
+            item = Message.from_json(text)
+            if strict and (name != f'{item.id}.json' or item.kind not in KINDS
+                           or not item.id.startswith(item.kind[:3] + '-') or id_sender(item.id) != item.sender
+                           or item.sender not in _drop_senders(runtime, seat) or item.at.tzinfo is None
+                           or not isinstance(item.to, str) or not isinstance(item.body, str)
+                           or any(value is not None and not isinstance(value, str)
+                                  for value in (item.re, item.subject, item.due, item.speed))):
+                raise HandoffUnchecked('pending drops could not be read')
+            found.append(item)
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             if strict:
                 raise HandoffUnchecked('pending drops could not be read') from error

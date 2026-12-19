@@ -354,6 +354,97 @@ def compaction_reply(runtime, message):
             and message.re == _compaction_request(runtime, message.to))
 
 
+def check_filed_handoffs(store, message, copies):
+    """Return the relevant filed copy and why it may be replaced, or None for a current publication.
+
+    The sender flock excludes another poster, not admission. The drop scan has already ruled
+    out pending copies. Only the one reserved id can be current, regardless of filing order.
+    """
+    from . import compaction, post
+    runtime, name = store.dir.parent.parent, message.sender
+    data = compaction.load(runtime, name)
+    request = compaction._request(name, data) if data else None
+    if (request is None or request.id != message.re or data.get('disabled')
+            or post._same_stored(store, request, request.to_json()) != 'same'):
+        raise post.HandoffUnchecked('compaction request cannot be verified')
+    held = load(runtime, name)
+    reserved = next((copy for copy in copies if copy.id == data['reserved']), None)
+    if reserved is None:
+        earlier = max(copies, key=lambda copy: (copy.at, copy.id))
+        reason = 'is no longer reserved'
+    else:
+        earlier = reserved
+        if post._same_stored(store, earlier, earlier.to_json()) != 'same':
+            raise post.HandoffUnchecked('filed handoff cannot be verified')
+        evidence = publication(held, earlier.id)
+        reason = ('has no accepted publication' if evidence is None else
+                  _replacement_reason(runtime, data, request, earlier, held, evidence))
+    if compaction.load(runtime, name) != data or load(runtime, name) != held:
+        raise post.HandoffUnchecked('handoff evidence changed during the check')
+    return earlier, reason
+
+
+def _replacement_reason(runtime, data, request, message, held, evidence):
+    """Check this id's publication against the open posting turn. Never wait for a filed copy."""
+    from . import compaction, handoff_refresh, override_stop, post
+    name = message.sender
+    seat = _seat_at(runtime, name)
+    live = seat.launched()
+    current_boot = boot()
+    if live is None or not current_boot or not held['boot'] or not data['source_launch']:
+        raise post.HandoffUnchecked('posting launch cannot be read')
+    launch = compaction.key_for(live)
+    _typed_launch({key: data['source_launch'][key] for key in compaction.LAUNCH_KEYS})
+    _typed_launch(evidence['launch'])
+    if (held['boot'] != current_boot or data['source_launch'] != launch
+            or evidence['launch'] != {key: launch[key] for key in compaction.LAUNCH_KEYS}):
+        return 'belongs to a stale launch'
+    if (evidence['owner'] != 'compaction' or evidence['request'] != request.id
+            or evidence['digest'] != digest(message) or _moment(evidence['at']) < message.at):
+        return 'failed the publication check'
+    if not handoff_refresh.threshold_reserves(seat, request, message, data):
+        override_stop.load(runtime, name)  # counts also returns False for an unreadable override
+        return 'no longer has a valid reservation'
+    turn = open_turn(seat)
+    if (not turn or not turn.get('start') or not turn.get('input_at') or seat.launched() != live):
+        raise post.HandoffUnchecked('open posting turn cannot be verified')
+    if evidence.get('turn') != turn:
+        return 'belongs to a stale posting turn'
+    attempts = post.Attempts(runtime)
+    with post.reading_pass(attempts=attempts, fresh=True):
+        if _posted_on_launch(seat, data, request, message, held, evidence):
+            return None
+        if (request.at >= message.at or _moment(live.at) > message.at
+                or 'publication' in held and evidence.get('kind') != RESUME_KIND):
+            return 'failed the posting time check'
+        # A first publication can have armed a hold before the resume receipt was checked.
+        # Only a complete inventory proves absence. Reuse the same attempt reading.
+        if (not handoff_refresh.indexed_attempt(runtime, name, live, request, before=message.at, attempts=attempts)
+                and attempts.inventory_complete()):
+            return 'has no index receipt on this launch'
+        raise post.HandoffUnchecked('posting history cannot be verified')
+
+
+def _posted_on_launch(seat, data, request, message, held, evidence):
+    """The request followed the launch, or its indexed same-conversation resume carried it."""
+    from . import handoff_refresh
+    if request is None:
+        return False
+    launch = evidence['launch']
+    launch_at = _moment(launch['at'])
+    if evidence.get('kind') == RESUME_KIND:
+        if evidence.get('prior_launch') != held['launch']:
+            return False
+    elif launch_at <= request.at < message.at:
+        return True
+    elif evidence.get('kind') is not None or 'publication' in held:
+        return False
+    live = seat.launched()
+    return (request.at < launch_at <= message.at and live is not None
+            and handoff_refresh.resume_transition(seat.ship.runtime, seat.name, data, launch, request, message)
+            and handoff_refresh.resume_carried(seat, live, request, message))
+
+
 # Monotonic seconds for this drop's publication and the final proof check, outside post admission.
 # The worst measured release upper bound was 30.2s; one further slowest handoff hold, under 10s,
 # is the recheck allowance, rounded up. A check that finishes at the deadline is not confirmation.
@@ -429,26 +520,7 @@ def confirmed(runtime, message, proof):
             # same renewal when the request is earlier. A same-launch replacement keeps only the ordinary
             # rule and does not consult the resume checks. A missing hold is not a refusal while filing
             # can still arm one, and absent evidence is not confirmation.
-            launch_at = _moment(evidence['launch']['at'])
-            kind = evidence.get('kind')
-            if kind == RESUME_KIND:
-                live = seat.launched()
-                posted = (request is not None and request.at < launch_at <= message.at and live is not None
-                          and evidence.get('prior_launch') == held['launch']
-                          and handoff_refresh.resume_transition(
-                              runtime, name, data, evidence['launch'], request, message)
-                          and handoff_refresh.resume_carried(seat, live, request, message))
-            elif kind is None and 'publication' not in held:
-                if request is not None and launch_at <= request.at < message.at:
-                    posted = True
-                else:
-                    live = seat.launched()
-                    posted = (request is not None and request.at < launch_at <= message.at and live is not None
-                              and handoff_refresh.resume_transition(
-                                  runtime, name, data, evidence['launch'], request, message)
-                              and handoff_refresh.resume_carried(seat, live, request, message))
-            else:
-                posted = request is not None and launch_at <= request.at < message.at
+            posted = _posted_on_launch(seat, data, request, message, held, evidence)
             proved_now = (request is not None and request.id == message.re and posted
                           and data['source_launch'] == compaction.launch_key(seat)
                           and post._same_stored(store, request, request.to_json()) == 'same'

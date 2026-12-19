@@ -1,5 +1,6 @@
 """The posting command waits for admission of its own threshold reply, in its own open turn."""
 
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 import fcntl
@@ -247,7 +248,7 @@ def test_the_final_check_must_finish_inside_the_wait(posting, monkeypatch):
     assert 'Protected work' not in result and 'published' not in result
 
 
-def test_identical_marked_and_unmarked_replies_name_the_earliest_and_grant_no_clearance(posting):
+def test_identical_marked_and_unmarked_replies_name_the_current_copy_and_grant_no_clearance(posting):
     w = posting
     body = 'Synthetic identical notes'
     first = w.send(body, marked=False)
@@ -258,21 +259,153 @@ def test_identical_marked_and_unmarked_replies_name_the_earliest_and_grant_no_cl
     short = post.short_of(state(w)['handoff'])
     assert 'published' in first and short in again and short in marked
     assert 'not posted again' in again and 'not posted again' in marked
+    assert 'current publication' in again and 'current publication' in marked
     assert 'Protected work' not in again and 'published' not in again
     assert 'Protected work' not in marked and 'published' not in marked
     assert set(proofs.glob('*.json')) == before
 
 
-def test_an_identical_reply_after_a_newer_body_names_the_earliest(posting):
+def test_an_identical_reply_after_a_newer_body_needs_a_new_publication(posting):
     w = posting
     first = w.send('Synthetic original notes')
     renewal = w.send('Synthetic renewed notes')
-    again = w.send('Synthetic original notes', marked=True)
     original = next(line.split(': ', 1)[1] for line in first.splitlines() if line.startswith('Handoff: '))
-    renewed = state(w).get('publication', state(w))['handoff']
+    renewed = state(w)['publication']['handoff']
     assert renewed != original and 'published' in renewal
-    assert post.short_of(original) in again and 'not posted again' in again
-    assert 'Protected work' not in again and state(w).get('publication', state(w))['handoff'] == renewed
+    again = w.send('Synthetic original notes', marked=True)
+    current = state(w)['publication']['handoff']
+    assert current not in (original, renewed)
+    assert original in again and 'no longer reserved' in again
+    assert again.endswith(f'Handoff: {current}\nProtected work: none open')
+    assert compaction.load(w.svc.runtime, w.seat.name)['reserved'] == current
+    blocked = w.send('Synthetic original notes')
+    assert current in blocked and original not in blocked and 'not posted again' in blocked
+    assert 'Protected work' not in blocked
+
+
+@pytest.mark.parametrize('change', ['before filing', 'after filing'])
+def test_refused_or_stale_copy_allows_one_identical_repost_with_its_own_proof(posting, monkeypatch, change):
+    w = posting
+    body = 'Synthetic unchanged notes'
+    proved = []
+    prove = delivery_hold.prove
+
+    def spy(ship, message):
+        target = prove(ship, message)
+        proved.append(delivery_hold.posting_proof(target, message))
+        return target
+
+    def advance():
+        w.before = w.after = None
+        source = w.source[0]
+        source.result()
+        source.finish()
+        source.begin('Synthetic next input')
+        source.call()
+
+    monkeypatch.setattr(delivery_hold, 'prove', spy)
+    if change == 'before filing':
+        w.before = advance
+    else:
+        w.after = advance
+    first = w.send(body)
+    original = proved[0]['drop']
+    assert original in first and 'Protected work' not in first
+    assert w.svc.store.get(original).body == body
+    assert compaction.load(w.svc.runtime, w.seat.name)['reserved'] == original
+    prior = state(w)
+    if change == 'before filing':
+        assert prior is None and first.startswith('filing pending')
+    else:
+        assert prior['handoff'] == original and first.startswith('publication unproved')
+    again = w.send(body, marked=True)
+    assert original in again and ('no accepted publication' if prior is None else 'stale posting turn') in again
+    current = proved[1]['drop']
+    assert current != original and proved[1]['turn'] != proved[0]['turn']
+    assert delivery_hold.publication(state(w), current)['turn'] == proved[1]['turn']
+    assert again.endswith(f'Handoff: {current}\nProtected work: none open')
+    if prior:
+        assert state(w)['until'] == prior['until']
+    blocked = w.send(body)
+    assert current in blocked and original not in blocked and 'current publication' in blocked
+    assert 'Protected work' not in blocked and len(proved) == 2
+
+
+def test_identical_renewal_after_indexed_resume_uses_only_the_nested_publication(posting, monkeypatch):
+    from .test_approved_fresh_start import receipt, retarget
+    w = posting
+    body = 'Synthetic indexed handoff'
+    assert 'published' in w.send(body)
+    prior = state(w)
+    launched = retarget(w, monkeypatch, post.now())
+    receipt(w, w.request, launched)
+    again = w.send(body, marked=True)
+    hold = state(w)
+    renewed = hold['publication']
+    assert prior['handoff'] in again and 'stale launch' in again
+    assert renewed['kind'] == delivery_hold.RESUME_KIND and renewed['handoff'] != prior['handoff']
+    assert hold['launch'] == prior['launch'] and hold['until'] == prior['until']
+    assert again.endswith(f"Handoff: {renewed['handoff']}\nProtected work: none open")
+    blocked = w.send(body)
+    assert renewed['handoff'] in blocked and prior['handoff'] not in blocked
+    assert 'current publication' in blocked and 'Protected work' not in blocked and state(w) == hold
+
+
+@pytest.mark.parametrize('complete', [False, True])
+def test_missing_resume_receipt_needs_complete_inventory_to_retry(posting, monkeypatch, complete):
+    from .test_approved_fresh_start import retarget
+    w = posting
+    retarget(w, monkeypatch, post.now())
+    first = handoff(w)
+    assert state(w)['handoff'] == first.id
+    if not complete:
+        monkeypatch.setattr(post.Attempts, 'inventory_complete', lambda _: False)
+    monkeypatch.setattr(delivery_hold, 'PUBLICATION_SECONDS', 0)
+    result = w.send(first.body)
+    drops = post._own_drops(w.svc.runtime, w.seat.name)
+    if complete:
+        [second] = drops
+        assert first.id in result and 'no index receipt' in result
+        assert f'filing pending for {second.id}' in result and 'Protected work' not in result
+    else:
+        assert_unchecked(w, result)
+        assert drops == []
+
+
+@pytest.mark.parametrize('field', ['owner', 'request', 'digest', 'handoff_digest'])
+def test_matching_text_with_invalid_publication_or_reservation_cannot_block(posting, monkeypatch, field):
+    w = posting
+    old = handoff(w)
+    if field == 'handoff_digest':
+        data = compaction.load(w.svc.runtime, w.seat.name)
+        data[field] = 'different'
+        compaction.save(w.svc.runtime, w.seat.name, data)
+    else:
+        held = state(w)
+        held[field] = 'refresh' if field == 'owner' else 'different'
+        delivery_hold.save(w.svc.runtime, w.seat.name, held)
+    monkeypatch.setattr(delivery_hold, 'PUBLICATION_SECONDS', 0)
+    result = w.send(old.body)
+    [pending] = post._own_drops(w.svc.runtime, w.seat.name)
+    assert old.id in result and pending.id != old.id and f'filing pending for {pending.id}' in result
+    assert 'Protected work' not in result
+
+
+@pytest.mark.parametrize('outcome', ['timeout', 'refused'])
+def test_retry_never_borrows_clearance_from_the_previous_copy(posting, monkeypatch, outcome):
+    w = posting
+    old = handoff(w)
+    compaction.disarm(w.seat)
+    if outcome == 'timeout':
+        monkeypatch.setattr(delivery_hold, 'PUBLICATION_SECONDS', 0)
+    else:
+        monkeypatch.setattr(delivery_hold, 'prove', lambda *args: None)
+    result = w.send(old.body)
+    [pending] = post._own_drops(w.svc.runtime, w.seat.name)
+    assert pending.id != old.id and old.id in result and 'no longer reserved' in result
+    prefix = 'filing pending' if outcome == 'timeout' else 'publication unproved'
+    assert f'{prefix} for {pending.id}' in result and 'do not post again' in result
+    assert 'Protected work' not in result and 'published' not in result
 
 
 def test_a_timed_out_drop_grants_no_clearance_when_posted_again(posting, monkeypatch):
@@ -317,7 +450,7 @@ def test_another_request_sender_or_free_standing_handoff_is_posted_again(posting
     posted_twice(plain(), plain())
 
 
-def test_the_earliest_pending_or_filed_copy_is_the_match(posting):
+def test_a_pending_copy_wins_over_an_earlier_filed_one(posting):
     w = posting
     seat, req = w.seat.name, w.request.id
     at = post.now()
@@ -332,7 +465,7 @@ def test_the_earliest_pending_or_filed_copy_is_the_match(posting):
     post.write_drop(w.svc.runtime, other)
     candidate = w.svc.store.prepare('order', seat, seat, 'Synthetic same body', re=req)
     found = post.same_handoff(w.svc.store, candidate)
-    assert found is not None and found.id == early.id
+    assert found.blocks and found.earlier.id == late.id and 'pending' in found.reason
     stranger = w.svc.store.prepare('order', 'someone', 'someone', 'Synthetic same body', re=req)
     assert post.same_handoff(w.svc.store, stranger) is None
     elsewhere = w.svc.store.new('order', 'someone', seat, 'Synthetic elsewhere')
@@ -375,7 +508,7 @@ def test_a_filing_between_the_drop_read_and_the_store_read_still_matches(posting
         w.svc.store, candidate, lambda: wrote.append(post.write_drop(w.svc.runtime, candidate)))
     assert calls[:2] == ['drops', (message.id,)]
     assert calls[2] == 'store' and message.id not in calls[3]
-    assert found is not None and found.id == message.id and wrote == []
+    assert found.blocks and found.earlier.id == message.id and wrote == []
     assert not (post.drop_dir(w.svc.runtime, w.seat.name) / f'{candidate.id}.json').exists()
 
 
@@ -439,6 +572,7 @@ def test_concurrent_identical_replies_write_one_drop(posting):
     body = 'Synthetic concurrent notes'
     seat = w.seat.name
     prepared = [w.svc.store.prepare('order', seat, seat, body, re=w.request.id) for _ in range(2)]
+    prepared[1] = replace(prepared[1], speed=post.HANDOFF_SPEED)
     gate = threading.Barrier(2)
     results = []
     errors = []
@@ -459,7 +593,8 @@ def test_concurrent_identical_replies_write_one_drop(posting):
     assert errors == []
     drops = [found for found in post._own_drops(w.svc.runtime, seat) if found.body == body]
     assert len(drops) == 1 and sum(item is None for item in results) == 1
-    assert next(item for item in results if item is not None).id == drops[0].id
+    blocked = next(item for item in results if item is not None)
+    assert blocked.blocks and blocked.earlier.id == drops[0].id
 
 
 def test_a_failed_final_check_at_the_deadline_is_pending(posting, monkeypatch):
@@ -486,10 +621,66 @@ def test_a_pending_duplicate_is_named_at_the_command_before_filing(posting):
     drops = post.drop_dir(w.svc.runtime, seat)
     result = w.send(body, marked=True)
     assert post.short_of(pending.id) in result and 'not posted again' in result
+    assert 'is pending' in result
     assert 'published' not in result and 'Protected work' not in result and 'filing pending' not in result
     assert {path.name for path in proofs.glob('*.json')} == before
     assert sorted(path.name for path in drops.glob('*.json')) == [f'{pending.id}.json']
     assert w.clock[0] == 0
+
+
+def test_pending_wins_while_the_store_and_reservation_are_visible_before_publication(posting, monkeypatch):
+    w = posting
+    message = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic overlap', re=w.request.id)
+    assert delivery_hold.prove(w.svc.ship, message)
+    post.write_drop(w.svc.runtime, message)
+    admitting = delivery_hold.admitting
+    seen = []
+
+    def overlap(runtime, store, filed):
+        assert filed == message and compaction.load(runtime, filed.to)['reserved'] == filed.id
+        assert post._same_stored(store, filed, filed.to_json()) == 'same' and state(w) is None
+        seen.append(w.send(filed.body, marked=True))
+        admitting(runtime, store, filed)
+
+    monkeypatch.setattr(delivery_hold, 'admitting', overlap)
+    monkeypatch.setattr(delivery_hold, 'prove', lambda *_: pytest.fail('second proof during filing'))
+    post.file_drops(w.svc.store, w.svc.ship)
+    [result] = seen
+    assert message.id in result and 'is pending' in result and 'Protected work' not in result
+    assert state(w)['handoff'] == message.id and w.clock[0] == 0
+    assert post._own_drops(w.svc.runtime, w.seat.name) == []
+
+
+def assert_unchecked(w, result):
+    assert 'nothing was written' in result and f'qd thread {w.request.id}' in result
+    assert 'post the handoff once more' in result and 'do not post again' not in result
+    assert 'published' not in result and 'Protected work' not in result
+    assert 'ord-' not in result.replace(w.request.id, '')  # no invented post to look up
+    assert list(delivery_hold.proofs(w.svc.runtime).glob('*.json')) == []
+    assert w.clock[0] == 0
+
+
+@pytest.mark.parametrize('damage', ['hold', 'turn', 'inventory', 'changed'])
+def test_indeterminate_publication_never_licenses_a_repost(posting, monkeypatch, damage):
+    w = posting
+    old = handoff(w)
+    if damage == 'hold':
+        delivery_hold.path(w.svc.runtime, w.seat.name).write_text('{')
+    elif damage == 'inventory':
+        (w.svc.store.dir / 'other.json').write_text(old.to_json())
+    elif damage == 'turn':
+        monkeypatch.setattr(delivery_hold, 'open_turn', lambda _: None)
+    else:
+        original = delivery_hold.open_turn
+
+        def change(seat):
+            compaction.disarm(seat)
+            return original(seat)
+
+        monkeypatch.setattr(delivery_hold, 'open_turn', change)
+    monkeypatch.setattr(delivery_hold, 'prove', lambda *_: pytest.fail('unverified replacement proof'))
+    assert_unchecked(w, w.send(old.body))
+    assert not post._own_drops(w.svc.runtime, w.seat.name)
 
 
 def test_an_unreadable_pending_drop_is_not_treated_as_absent(posting, monkeypatch):
@@ -507,13 +698,10 @@ def test_an_unreadable_pending_drop_is_not_treated_as_absent(posting, monkeypatc
 
     monkeypatch.setattr(post.post_dir, 'list_children', listing)
     result = w.send(body)
-    own = result.split()[3]
     drops = post.drop_dir(w.svc.runtime, seat)
     names = sorted(path.name for path in drops.glob('*.json'))
-    assert result.startswith('publication unproved for ') and 'nothing was written' in result
-    assert 'post the handoff again' not in result and 'published' not in result and 'Protected work' not in result
-    assert f'{pending.id}.json' in names and f'{own}.json' not in names
-    assert w.clock[0] == 0
+    assert_unchecked(w, result)
+    assert names == [f'{pending.id}.json']
 
 
 def test_a_present_drop_that_is_not_a_message_is_not_absence(posting):
@@ -526,13 +714,17 @@ def test_a_present_drop_that_is_not_a_message_is_not_absence(posting):
     with pytest.raises(post.HandoffUnchecked, match='pending drops could not be read'):
         post._own_drops(w.svc.runtime, w.seat.name, strict=True)
     result = w.send('Synthetic hidden notes')
-    own = result.split()[3]
     names = sorted(path.name for path in folder.glob('*.json'))
-    assert result.startswith('publication unproved for ') and 'nothing was written' in result
-    assert 'post the handoff again' not in result and 'published' not in result and 'Protected work' not in result
-    assert bad.name in names and f'{own}.json' not in names
-    assert list(delivery_hold.proofs(w.svc.runtime).glob('*.json')) == []
-    assert w.clock[0] == 0
+    assert_unchecked(w, result)
+    assert names == [bad.name]
+
+
+def test_malformed_pending_fields_are_not_an_empty_drop_scan(posting):
+    w = posting
+    item = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic notes', re=w.request.id)
+    path = post.write_drop(w.svc.runtime, replace(item, body=None))
+    assert_unchecked(w, w.send(item.body))
+    assert list(path.parent.glob('*.json')) == [path]
 
 
 def test_a_present_drop_that_cannot_be_read_is_not_absence(posting, monkeypatch):
@@ -553,21 +745,17 @@ def test_a_present_drop_that_cannot_be_read_is_not_absence(posting, monkeypatch)
     with pytest.raises(post.HandoffUnchecked, match='pending drops could not be read'):
         post._own_drops(w.svc.runtime, seat, strict=True)
     result = w.send(body)
-    own = result.split()[3]
     names = sorted(path.name for path in post.drop_dir(w.svc.runtime, seat).glob('*.json'))
-    assert result.startswith('publication unproved for ') and 'nothing was written' in result
-    assert 'post the handoff again' not in result and 'published' not in result and 'Protected work' not in result
-    assert f'{pending.id}.json' in names and f'{own}.json' not in names
-    assert list(delivery_hold.proofs(w.svc.runtime).glob('*.json')) == []
-    assert w.clock[0] == 0
+    assert_unchecked(w, result)
+    assert names == [f'{pending.id}.json']
 
 
-def test_a_drop_gone_between_the_listing_and_the_read_is_named_from_the_store(posting, monkeypatch):
+@pytest.mark.parametrize('proved', [False, True])
+def test_a_drop_gone_between_listing_and_read_uses_the_filed_proof(posting, monkeypatch, proved):
     w = posting
     body = 'Synthetic gone notes'
     seat = w.seat.name
-    message = w.svc.store.prepare('order', seat, seat, body, re=w.request.id)
-    w.svc.store.write(message)
+    message = handoff(w, body=body, proof=proved)
     post.write_drop(w.svc.runtime, message)
     candidate = w.svc.store.prepare('order', seat, seat, body, re=w.request.id)
     folder = post.drop_dir(w.svc.runtime, seat)
@@ -583,8 +771,9 @@ def test_a_drop_gone_between_the_listing_and_the_read_is_named_from_the_store(po
     wrote = []
     found = post.claim_same_handoff(
         w.svc.store, candidate, lambda: wrote.append(post.write_drop(w.svc.runtime, candidate)))
-    assert found is not None and found.id == message.id and wrote == []
-    assert not (folder / f'{candidate.id}.json').exists()
+    assert found.earlier.id == message.id and found.blocks is proved
+    assert len(wrote) == int(not proved)
+    assert (folder / f'{candidate.id}.json').exists() is not proved
     assert w.svc.store.get(message.id).body == body
 
 
@@ -593,13 +782,8 @@ def test_an_incomplete_store_listing_is_not_absence(posting):
     decoy = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic other body', re=w.request.id)
     (w.svc.store.dir / 'other.json').write_text(decoy.to_json())
     result = w.send('Synthetic unseen notes')
-    own = result.split()[3]
-    assert result.startswith('publication unproved for ') and 'nothing was written' in result
-    assert 'post the handoff again' not in result and 'published' not in result and 'Protected work' not in result
-    names = [path.name for path in post.drop_dir(w.svc.runtime, w.seat.name).glob('*.json')]
-    assert f'{own}.json' not in names
-    assert list(delivery_hold.proofs(w.svc.runtime).glob('*.json')) == []
-    assert w.clock[0] == 0
+    assert_unchecked(w, result)
+    assert list(post.drop_dir(w.svc.runtime, w.seat.name).glob('*.json')) == []
     w.svc.store._cache_at = None
     w.svc.store._load_current()
     assert not w.svc.store.inventory_complete()
@@ -616,10 +800,12 @@ def test_a_busy_handoff_lock_writes_nothing(posting, monkeypatch):
     finally:
         fcntl.flock(descriptor, fcntl.LOCK_UN)
         os.close(descriptor)
-    own = result.split()[3]
-    names = sorted(path.name for path in folder.glob('*.json'))
-    proofs = list(delivery_hold.proofs(w.svc.runtime).glob('*.json'))
-    assert result.startswith('publication unproved for ') and 'nothing was written' in result
-    assert 'post the handoff again' not in result and 'published' not in result and 'Protected work' not in result
-    assert f'{own}.json' not in names and proofs == []
-    assert w.clock[0] == 0
+    assert_unchecked(w, result)
+    assert list(folder.glob('*.json')) == []
+
+    def during_confirmation():
+        with post._handoff_post_lock(w.svc.runtime, w.seat.name):
+            pass  # the sender flock is already available before the wait
+
+    w.before = during_confirmation
+    assert 'Protected work: none open' in w.send('Synthetic locked notes')
