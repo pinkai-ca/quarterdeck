@@ -4624,7 +4624,11 @@ class _Reader(JsonLinesReader):
             key = message.get("id") or entry.get("requestId") or entry.get("uuid") or ('row', len(self.unassigned))
             measured = usage_tokens(message.get("usage"))
             if key not in self.turn_steps and (key not in self.unassigned or measured.complete):
-                self.unassigned[key] = measured, when(entry.get("timestamp")), self.model
+                # Only this row's own model, never one carried from an earlier turn: an unknown model is never priced
+                # at another model's rate.
+                own = message.get("model")
+                model = own if isinstance(own, str) and own and not _synthetic_model(entry, message) else None
+                self.unassigned[key] = measured, when(entry.get("timestamp")), model
             return
         answer_end = (message.get('stop_reason') == 'end_turn' and message.get('role') == 'assistant'
                       and entry.get('error') is None and self.content_known(content, 'assistant'))

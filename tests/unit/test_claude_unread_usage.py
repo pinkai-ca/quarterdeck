@@ -88,6 +88,20 @@ def test_an_assistant_row_outside_every_turn_keeps_its_usage_unattributed(tmp_pa
     assert outside.started == outside.ended == AT + timedelta(seconds=3)
 
 
+def test_usage_outside_a_turn_never_takes_an_earlier_turns_model_or_its_price(tmp_path):
+    from quarterdeck.harness.key_prices import priced
+    nameless = answer(3, 'msg-outside', OTHER)
+    del nameless['message']['model']
+    rows = (prompt(0), answer(1, 'msg-one'), duration(2), nameless)
+    state, turns = claude.read(record_of(tmp_path, *rows))
+    (outside,) = unassigned(state)
+    assert turns[0].model == 'claude-synthetic' and outside.model is None
+    rate = dict(currency='USD', unit='million_tokens', input=3.0, output=15.0, cache_read=0.3, cache_write=3.75)
+    launch_price = dict(key_rates={'claude-synthetic': rate}, basis='key')
+    assert priced(turns[0], launch_price).cost is not None  # the earlier turn is priced at its own model's rate
+    assert priced(outside, launch_price).cost is None  # the unknown model stays unpriced, never at that rate
+
+
 def test_repeated_rows_of_one_step_outside_a_turn_count_once(tmp_path):
     rows = (prompt(0), answer(1, 'msg-one'), duration(2), answer(3, 'msg-outside', OTHER),
             answer(3.1, 'msg-outside', OTHER))
