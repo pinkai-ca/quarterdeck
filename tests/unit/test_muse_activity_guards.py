@@ -5,6 +5,7 @@ typing path through a synthetic pane whose activity a test turns unknown from a 
 Once a frame of the action has been unknown, no later key or paste may follow it.
 """
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +29,7 @@ from .test_pending_delivery import setup  # noqa: F401
 NEVER = None
 FRAMES = list(range(10)) + [NEVER]  # a whole ordinary delivery reads fewer frames than this
 # The cases whose first unknown frame follows the paste: the box wait reads on to its PASTE_SHOWN_SECONDS safety stop.
+# Their first delivery alone runs on the terminal's simulated clock.
 WAITED_DELIVERIES = {(3, True), (3, False)}  # (unknown_from, activity)
 WAITED_SEND_NOW = {2}  # unknown_from
 
@@ -36,14 +38,22 @@ WAITED_SEND_NOW = {2}  # unknown_from
 def terminal(setup, monkeypatch):
     """The shared pane, with every frame's activity set by the test and every action recorded in order.
 
-    The Door's box wait reads its own clock pair (door._clock, door._sleep): here a clock that moves only by each
-    sleep, so a wait runs its whole bound frame by frame without its wall time. Every other wait stays real."""
+    ``simulated()`` is for one call alone: inside it, every Door wait that reads the module's clock pair
+    (door._clock and door._sleep: the box wait and the activity wait) runs on a clock that moves only by each sleep,
+    so such a wait reads frame by frame to its whole bound without its wall time. Only the measured cases' first
+    delivery runs inside it; every other case and call, a later deliveries() pass included, runs on ordinary time."""
     svc, seat, live, record = setup
     events = []
     clock = [0.0]
     pasted_at = []
-    monkeypatch.setattr(doormod, "_clock", lambda: clock[0])
-    monkeypatch.setattr(doormod, "_sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    @contextmanager
+    def simulated():
+        with monkeypatch.context() as patch:
+            patch.setattr(doormod, "_clock", lambda: clock[0])
+            patch.setattr(doormod, "_sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+            yield
+
     plan = dict(activity=True, unknown_from=NEVER)
     real = CodexHarness.screen
 
@@ -69,7 +79,8 @@ def terminal(setup, monkeypatch):
     monkeypatch.setattr(CodexHarness, "screen", screen)
     monkeypatch.setattr(svc.tmux, "paste", paste)
     monkeypatch.setattr(svc.tmux, "keys", keys)
-    return SimpleNamespace(svc=svc, seat=seat, live=live, events=events, plan=plan, clock=clock, pasted_at=pasted_at)
+    return SimpleNamespace(svc=svc, seat=seat, live=live, events=events, plan=plan, clock=clock, pasted_at=pasted_at,
+                           simulated=simulated)
 
 
 def waited_out_the_paste(terminal) -> bool:
@@ -100,9 +111,11 @@ def test_no_paste_or_key_follows_an_unknown_frame_of_one_delivery(terminal, acti
     terminal.plan.update(activity=activity, unknown_from=unknown_from)
     svc, seat, live = terminal.svc, terminal.seat, terminal.live
     message = svc.store.new("order", "issuer", seat.name, "Synthetic task\nexact  body")
-    svc.deliver(seat, [message])
+    measured = (unknown_from, activity) in WAITED_DELIVERIES
+    with terminal.simulated() if measured else nullcontext():
+        svc.deliver(seat, [message])
     result = svc.attempts.latest().get(message.id)
-    if (unknown_from, activity) in WAITED_DELIVERIES:  # measured: the box wait reads on to its safety stop
+    if measured:  # the box wait read on to its safety stop, on the simulated clock
         assert waited_out_the_paste(terminal), "a paste, a later unknown frame and no submit"
         (pasted,) = terminal.pasted_at
         assert terminal.clock[0] - pasted >= doormod.PASTE_SHOWN_SECONDS, "the box wait ran its whole bound"
@@ -128,8 +141,10 @@ def test_send_now_needs_a_known_working_frame_after_submit(terminal, monkeypatch
     seat = terminal.seat
     monkeypatch.setattr(seat.harness, "keys", Keys(submit="Enter", send_now=("C-x", "C-s"), interrupt="Escape"))
     text = post.typed([terminal.svc.store.new("order", "issuer", seat.name, "Synthetic urgent task")])
-    delivery = Door(seat).deliver(text, "now", confirm=False)
-    if unknown_from in WAITED_SEND_NOW:  # measured: the box wait reads on to its safety stop
+    measured = unknown_from in WAITED_SEND_NOW
+    with terminal.simulated() if measured else nullcontext():
+        delivery = Door(seat).deliver(text, "now", confirm=False)
+    if measured:  # the box wait read on to its safety stop, on the simulated clock
         assert waited_out_the_paste(terminal), "a paste, a later unknown frame and no submit"
         (pasted,) = terminal.pasted_at
         assert terminal.clock[0] - pasted >= doormod.PASTE_SHOWN_SECONDS, "the box wait ran its whole bound"
