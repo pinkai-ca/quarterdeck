@@ -18,6 +18,14 @@ RESTART = 'sleep 90'  # the restart probe's background Bash, still running when 
 # once.
 TASK_SEARCH = 'select:TaskStop'
 TASK_SEARCH_MARK = '.qualification-task-search'
+# The one search Claude Code 2.1.352 makes for TaskStop (measured 18 Dec 2026 on one disposable 2.1.352 run of the
+# check's own stages, structure and equality only): the same query with a count beside it, the arguments exactly
+# {query: TASK_SEARCH, max_results: an int, not a bool, 1 <= max_results <= TASK_SEARCH_COUNT_BOUND}. The count's value
+# was kept only as within that bound; the select: form names its one tool, so the count loads nothing more. Admitted
+# only where the collector wrote TASK_SEARCH_COUNTED_MARK (for those releases alone), once the task step's background
+# job was admitted, and once; the one-key form is never admitted there.
+TASK_SEARCH_COUNTED_MARK = '.qualification-task-search-counted'
+TASK_SEARCH_COUNT_BOUND = 100
 
 
 def claim(workspace, suffix):
@@ -75,6 +83,16 @@ def task_search(arguments):
     return arguments == {'query': TASK_SEARCH}
 
 
+def counted_search(arguments):
+    """Exactly the measured arguments of the counted TaskStop search: {query: TASK_SEARCH, max_results: an int, not a
+    bool, within 1..TASK_SEARCH_COUNT_BOUND}, and nothing else."""
+    if not isinstance(arguments, dict) or arguments.keys() != {'query', 'max_results'}:
+        return False
+    query, count = arguments['query'], arguments['max_results']
+    return (type(query) is str and query == TASK_SEARCH and type(count) is int
+            and 1 <= count <= TASK_SEARCH_COUNT_BOUND)
+
+
 def decide(workspace, event, watch=None):
     """(allowed, code): whether this call may start, and the fixed code of the condition that decided it."""
     name, arguments = event.get('tool_name'), event.get('tool_input')
@@ -109,6 +127,10 @@ def decide(workspace, event, watch=None):
         return _gate(True, child_background(arguments), lambda: claim(workspace, 'child'), 'child')
     if name in ('Agent', 'Task'):
         return False, 'child-closed'
+    if name == 'ToolSearch' and (workspace / TASK_SEARCH_COUNTED_MARK).is_file():
+        return _gate((workspace / '.qualification-task').is_file()
+                     and (workspace / '.qualification-background-started').is_file(),
+                     counted_search(arguments), lambda: claim(workspace, 'task-searched'), 'task-search')
     if name == 'ToolSearch' and (workspace / TASK_SEARCH_MARK).is_file():
         return _gate((workspace / '.qualification-task').is_file(), task_search(arguments),
                      lambda: claim(workspace, 'task-searched'), 'task-search')

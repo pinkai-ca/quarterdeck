@@ -13,7 +13,7 @@ from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refu
                      prompt_text,
                      reactive_auto_boundary_shape, terminal_api_error_shape, typed_paste_shape, unwrap,
                      usage_refusal_attachment_shape, usage_tokens)
-from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, TASK_SEARCH, WATCH
+from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, TASK_SEARCH, WATCH, counted_search
 from .claude_background import (ABSORBED_LEAD, BRIDGE_EVENT_ID, LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS,
                                 WatchOrigin, absorbed_input_attachment, absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
                                 bridge_status_shape, cost_checkpoint, late_bookkeeping, linked_notice_origin, linked_root,
@@ -707,29 +707,48 @@ def _timed_shell(chain, judge=PLAIN):
 # put the search after the job's acknowledgement, in a row of its own). On every other release the task chain reads as
 # before.
 TASK_SEARCH_VERSIONS = frozenset({'2.1.348'})
+# The releases whose task step makes the counted search (claude_qualification_hook.counted_search; measured 18 Dec 2026
+# on one disposable 2.1.352 run of the check's own stages, structure and equality only). There the transcript put the
+# search after the job's acknowledgement, in a row of its own, and its one result block had exactly the keys type,
+# tool_use_id and content (a list), with no is_error at all; the stop followed, bound to the job. On these releases
+# the search is required, and the one-key form of TASK_SEARCH_VERSIONS is not read.
+TASK_SEARCH_COUNTED_VERSIONS = frozenset({'2.1.352'})
+COUNTED_RESULT_KEYS = frozenset({'type', 'tool_use_id', 'content'})
 
 
 def _searched_stop(chain, job, started, stop, version):
     """On TASK_SEARCH_VERSIONS: no ToolSearch call in the task chain (the direct stop), or exactly the measured search
     in the measured transcript order: the job's call row (JOB), then its acknowledgement (STARTED), then the search's own
     call row, then its one result, not an error, then the TaskStop call row (STOP). One call block and one result block
-    of the search's id; its arguments exactly {query: TASK_SEARCH}. No other order, batching or form is read."""
-    if version not in TASK_SEARCH_VERSIONS:
+    of the search's id; its arguments exactly {query: TASK_SEARCH}. No other order, batching or form is read.
+
+    On TASK_SEARCH_COUNTED_VERSIONS: the same order and the same single blocks, but the search is required, its
+    arguments are exactly the counted form, and its one result block has exactly COUNTED_RESULT_KEYS with a list for
+    content: no is_error key at all, so an is_error of any value, false included, holds."""
+    counted = version in TASK_SEARCH_COUNTED_VERSIONS
+    if version not in TASK_SEARCH_VERSIONS and not counted:
         return True
     calls = [(row, block) for row in chain for block in blocks(row, 'tool_use') if block.get('name') == 'ToolSearch']
     if not calls:
-        return True
+        return not counted
     if len(calls) != 1:
         return False
     row, call = calls[0]
     ident = call.get('id')
-    if not (native_task_id(ident) and call.get('input') == {'query': TASK_SEARCH}
+    form = counted_search(call.get('input')) if counted else call.get('input') == {'query': TASK_SEARCH}
+    if not (native_task_id(ident) and form
             and sum(block.get('id') == ident for item in chain for block in blocks(item, 'tool_use')) == 1
             and len(blocks(row, 'tool_use')) == 1):
         return False
     results = [(item, block) for item in chain for block in blocks(item, 'tool_result')
                if block.get('tool_use_id') == ident]
-    if len(results) != 1 or results[0][1].get('is_error', False) is not False:
+    if len(results) != 1:
+        return False
+    found = results[0][1]
+    if counted:
+        if found.keys() != COUNTED_RESULT_KEYS or not isinstance(found['content'], list):
+            return False
+    elif found.get('is_error', False) is not False:
         return False
     result = results[0][0]
     position = {id(item): n for n, item in enumerate(chain)}

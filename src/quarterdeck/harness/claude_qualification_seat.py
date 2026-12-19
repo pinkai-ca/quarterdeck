@@ -35,7 +35,7 @@ from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, PRIVATE_PATH_
                                    WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, capture_bound, private_seat
 from . import claude_qualification as qualification
-from .claude_qualification_hook import FOREGROUND, TASK_SEARCH_MARK
+from .claude_qualification_hook import FOREGROUND, TASK_SEARCH_COUNTED_MARK, TASK_SEARCH_MARK
 from .claude_children import child_paths
 from .record_file import MiB, PastBound, open_record, read_bytes
 
@@ -1215,8 +1215,11 @@ class Collector:
         if self.wait(ticket, self.ready) is None:
             raise Stop('working tool unconfirmed')
         search = self.seat.ship.workspace / TASK_SEARCH_MARK
+        counted = self.seat.ship.workspace / TASK_SEARCH_COUNTED_MARK
         if self.candidate.version in evidence.TASK_SEARCH_VERSIONS:
             search.touch(exist_ok=False)  # the hook admits the measured TaskStop search for this release alone
+        elif self.candidate.version in evidence.TASK_SEARCH_COUNTED_VERSIONS:
+            counted.touch(exist_ok=False)  # the measured counted search, for these releases alone
         (self.seat.ship.workspace / '.qualification-task').touch(exist_ok=False)
         try:
             self.press_input(ticket)
@@ -1229,6 +1232,7 @@ class Collector:
         finally:
             (self.seat.ship.workspace / '.qualification-task').unlink(missing_ok=True)
             search.unlink(missing_ok=True)
+            counted.unlink(missing_ok=True)
 
     def child_seen(self, record):
         """What child_paths sees beside this root record, in fixed words: kept for the record shapes, so that a held

@@ -6,7 +6,9 @@ equality only), each bound to that release alone; every other release reads exac
 2. The TaskStop search: TaskStop is offered only deferred, and the task step searches for it once, with exactly the
    arguments {query: select:TaskStop}. The hook admits that search on a measured release only; the reader takes it only
    in the measured transcript order (job call, its acknowledgement, the search in a row of its own, its one successful
-   result, the stop) and still requires the bound stop. A stop with no search reads as before.
+   result, the stop) and still requires the bound stop. A stop with no search reads as before. On 2.1.352 the search
+   carries a count beside the query, {query: select:TaskStop, max_results: an int}; there the search is required and
+   its one result block has no is_error key at all, and the one-key form is not read.
 3. The finished agent notice names the Agent call: its header carries tool-use-id, equal to the Agent call's id. Every
    other requirement of the finished form stays.
 
@@ -38,9 +40,12 @@ FIVE = ('root-turn', 'bash-timed', 'busy-watch', 'queue-settlement', 'own-watch'
 
 def test_each_read_is_bound_to_its_measured_releases_alone():
     """The request copies and the finished header were measured on 2.1.348 and again, the same, on 2.1.351 and on
-    2.1.352; the TaskStop search on 2.1.348 alone (2.1.351 stops without it, and 2.1.352's search is unmeasured)."""
+    2.1.352; the one-key TaskStop search on 2.1.348 alone (2.1.351 stops without it), and the counted search on 2.1.352
+    alone."""
     assert native.REQUEST_COPY_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352'})
     assert native.TASK_SEARCH_VERSIONS == frozenset({'2.1.348'})
+    assert native.TASK_SEARCH_COUNTED_VERSIONS == frozenset({'2.1.352'})
+    assert hook.TASK_SEARCH_COUNT_BOUND == 100
     assert background.FINISHED_CALL_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352'})
     assert CANDIDATE_VERSION not in ('2.1.348', '2.1.351', '2.1.352')  # unmeasured unless a test names it
 
@@ -402,6 +407,169 @@ def test_a_competing_result_or_a_repeated_search_block_holds(world, searched):
     search = next(item for item in rows if item.get('uuid') == 'search-0')
     search['message']['content'].append(deepcopy(search['message']['content'][0]))
     assert task_reason(world, rows)[0] is False
+
+
+# -- 2b. the counted TaskStop search of 2.1.352: the hook ----------------------------------------------------------
+
+COUNTED_SEARCH = dict(query=hook.TASK_SEARCH, max_results=5)
+
+
+def counted_marked(folder, *, task=True, started=True, release=True):
+    if task:
+        (folder / '.qualification-task').touch()
+    if started:
+        (folder / '.qualification-background-started').touch()
+    if release:
+        (folder / hook.TASK_SEARCH_COUNTED_MARK).touch()
+    return folder
+
+
+@pytest.mark.parametrize('count', [1, 5, hook.TASK_SEARCH_COUNT_BOUND])
+def test_the_counted_search_is_admitted_once_after_the_job(tmp_path, count):
+    counted_marked(tmp_path)
+    event = search_event(query=hook.TASK_SEARCH, max_results=count)
+    assert [hook.decide(tmp_path, event) for _ in range(2)] == [(True, 'task-search'), (False, 'task-search-claimed')]
+
+
+@pytest.mark.parametrize('arguments', [
+    MEASURED_SEARCH,  # the one-key form of 2.1.348 is not admitted under the counted mark
+    dict(query=hook.TASK_SEARCH, max_results=True), dict(query=hook.TASK_SEARCH, max_results=False),
+    dict(query=hook.TASK_SEARCH, max_results=0), dict(query=hook.TASK_SEARCH, max_results=-1),
+    dict(query=hook.TASK_SEARCH, max_results=hook.TASK_SEARCH_COUNT_BOUND + 1),
+    dict(query=hook.TASK_SEARCH, max_results='5'), dict(query=hook.TASK_SEARCH, max_results=5.0),
+    dict(query=hook.TASK_SEARCH, max_results=None), dict(query='TaskStop', max_results=5),
+    dict(query='select:TaskStop,Bash', max_results=5), dict(query=hook.TASK_SEARCH, max_results=5, other=2),
+    dict(max_results=5), dict(query=None, max_results=5),
+])
+def test_any_other_counted_search_is_refused(tmp_path, arguments):
+    assert hook.decide(counted_marked(tmp_path), search_event(**arguments)) == (False, 'task-search-mode')
+    assert not (tmp_path / '.qualification-task-searched').exists()
+
+
+@pytest.mark.parametrize('task, started', [(False, True), (True, False), (False, False)])
+def test_the_counted_search_is_closed_outside_the_task_step_or_before_the_job(tmp_path, task, started):
+    counted_marked(tmp_path, task=task, started=started)
+    assert hook.decide(tmp_path, search_event(**COUNTED_SEARCH)) == (False, 'task-search-closed')
+    assert not (tmp_path / '.qualification-task-searched').exists()
+
+
+def test_without_the_counted_mark_the_counted_search_is_refused_as_before(tmp_path):
+    assert hook.decide(counted_marked(tmp_path, release=False), search_event(**COUNTED_SEARCH)) == (
+        False, 'tool-not-admitted')
+    assert hook.decide(marked(tmp_path), search_event(**COUNTED_SEARCH)) == (False, 'task-search-mode')
+
+
+@pytest.mark.parametrize('version, mark, counted', [
+    ('2.1.348', True, False), ('2.1.352', False, True), ('2.1.351', False, False), ('2.1.353', False, False),
+    ('2.1.352-1', False, False), ('2.1.352.0', False, False), ('2.1.3520', False, False),
+    (CANDIDATE_VERSION, False, False),
+])
+def test_the_collector_marks_each_search_for_its_measured_release_alone(tmp_path, version, mark, counted):
+    seen = []
+    waits = iter([True, None, None])
+    fake = SimpleNamespace(seat=SimpleNamespace(ship=SimpleNamespace(workspace=tmp_path)),
+                           candidate=forms.Artifact(version, '1' * 64), ready=None, child_capture=None,
+                           wait=lambda ticket, observe: next(waits), record_capture=lambda name: None)
+    fake.press_input = lambda ticket: seen.append(((tmp_path / hook.TASK_SEARCH_MARK).exists(),
+                                                   (tmp_path / hook.TASK_SEARCH_COUNTED_MARK).exists()))
+    assert list(seats.Collector.task_input(fake, SimpleNamespace(children=1))) == []
+    assert seen == [(mark, counted)]
+    assert not (tmp_path / hook.TASK_SEARCH_MARK).exists() and not (tmp_path / hook.TASK_SEARCH_COUNTED_MARK).exists()
+
+
+# -- 2b. the counted TaskStop search of 2.1.352: the reader --------------------------------------------------------
+
+@pytest.fixture
+def counted(monkeypatch):
+    monkeypatch.setattr(native, 'TASK_SEARCH_COUNTED_VERSIONS', frozenset({CANDIDATE_VERSION}))
+
+
+MEASURED_RESULT = [dict(type='tool_reference', tool_name='TaskStop')]  # generated; only its being a list is read
+
+
+def counted_rows(*, search=COUNTED_SEARCH, result=None, drop=(), **options):
+    """task_rows with the counted search, its one result block in the measured 2.1.352 shape (exactly type,
+    tool_use_id and a list for content, no is_error), changed by RESULT and DROP."""
+    rows = task_rows(search=search, **options)
+    for item in rows:
+        if str(item.get('uuid', '')).startswith('search-') and item['uuid'].endswith('-result'):
+            block = item['message']['content'][0]
+            block.pop('is_error', None)
+            block['content'] = deepcopy(MEASURED_RESULT)
+            block.update(result or {})
+            for key in drop:
+                del block[key]
+    return rows
+
+
+def searched_stop(rows, version):
+    by = {item.get('uuid'): item for item in rows}
+    return native._searched_stop(rows, by['job'], by['job-ack'], by['stop'], version)
+
+
+def test_the_counted_search_then_the_bound_stop_is_read_on_its_release(world, counted):
+    assert task_reason(world, counted_rows()) == (True, None)
+    for count in (1, hook.TASK_SEARCH_COUNT_BOUND):
+        assert task_reason(world, counted_rows(search=dict(query=hook.TASK_SEARCH, max_results=count))) == (True, None)
+
+
+@pytest.mark.parametrize('rows', [
+    lambda: counted_rows(search=None),  # the search is required here: a direct stop holds
+    lambda: counted_rows(search=MEASURED_SEARCH),  # the one-key form of 2.1.348
+    lambda: counted_rows(result=dict(is_error=False)),  # absent alone: an explicit false holds
+    lambda: counted_rows(result=dict(is_error=True)),
+    lambda: counted_rows(result=dict(is_error=None)),
+    lambda: counted_rows(result=dict(is_error='false')),
+    lambda: counted_rows(result=dict(is_error=0)),
+    lambda: counted_rows(result=dict(content='synthetic')),
+    lambda: counted_rows(result=dict(content=None)),
+    lambda: counted_rows(drop=('content',)),
+    lambda: counted_rows(result=dict(other=1)),
+    lambda: counted_rows(search=dict(query=hook.TASK_SEARCH, max_results=True)),
+    lambda: counted_rows(search=dict(query=hook.TASK_SEARCH, max_results=0)),
+    lambda: counted_rows(search=dict(query=hook.TASK_SEARCH, max_results=hook.TASK_SEARCH_COUNT_BOUND + 1)),
+    lambda: counted_rows(search=dict(query=hook.TASK_SEARCH, max_results='5')),
+    lambda: counted_rows(search=dict(query=hook.TASK_SEARCH, max_results=5.0)),
+    lambda: counted_rows(search=dict(query='TaskStop', max_results=5)),
+    lambda: counted_rows(search=dict(query=hook.TASK_SEARCH, max_results=5, other=2)),
+    lambda: counted_rows(searches=2),
+    lambda: counted_rows(place='after stop'),
+])
+def test_any_other_counted_search_result_or_order_holds(world, counted, rows):
+    assert task_reason(world, rows()) == (False, 'task search')
+
+
+def test_a_counted_search_before_the_jobs_acknowledgement_holds(world, counted):
+    rows = counted_rows()
+    job, ack, search, result = rows[1:5]
+    search['parentUuid'], ack['parentUuid'], result['parentUuid'] = 'job', 'search-0-result', 'search-0'
+    rows[1:5] = [job, search, result, ack]
+    stop = next(item for item in rows if item.get('uuid') == 'stop')
+    stop['parentUuid'] = 'job-ack'
+    for second, item in zip((22, 22.5, 22.7, 23), rows[1:5]):
+        item['timestamp'] = moment(second)
+    assert task_reason(world, rows) == (False, 'task search')
+
+
+def test_the_counted_rule_is_bound_to_its_literal_release():
+    """2.1.352 takes the counted form and requires it; 2.1.348 keeps its one-key rule and refuses the counted form;
+    an unlisted neighbour has no search rule at all, exactly as before this change."""
+    assert searched_stop(counted_rows(), '2.1.352') is True
+    assert searched_stop(counted_rows(search=None), '2.1.352') is False
+    assert searched_stop(counted_rows(result=dict(is_error=False)), '2.1.352') is False
+    assert searched_stop(counted_rows(search=MEASURED_SEARCH), '2.1.352') is False
+    assert searched_stop(counted_rows(), '2.1.348') is False
+    assert searched_stop(task_rows(), '2.1.348') is True
+    assert searched_stop(task_rows(search=None), '2.1.348') is True
+    for neighbour in ('2.1.351', '2.1.353', '2.1.352-1', '2.1.352.0', '2.1.3520', '2.1.331'):
+        assert searched_stop(counted_rows(search=None), neighbour) is True  # no rule there: not required
+        assert searched_stop(counted_rows(result=dict(is_error=True)), neighbour) is True
+
+
+def test_an_unlisted_release_reads_the_counted_chain_as_before(world):
+    """Without its gate, the counted chain is read on the world's unlisted release with no search rule, as before."""
+    assert native.TASK_SEARCH_COUNTED_VERSIONS == frozenset({'2.1.352'}) and CANDIDATE_VERSION != '2.1.352'
+    assert task_reason(world, counted_rows()) == (True, None)
 
 
 # -- 3. the finished agent notice that names its Agent call ------------------------------------------------------
