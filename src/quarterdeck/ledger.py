@@ -389,6 +389,9 @@ class Row:
     unjudged: int = 0  # turns with a tool call whose failure is unknown
     unpriced: int = 0  # turns whose cost is not established, plus unreadable records
     cpu_measured_turns: int = 0
+    # Of ``turns``, the entries of usage a record holds outside every turn (a negative turn index): in every sum and
+    # flag above, never a turn of a conversation, never timed, never measured for CPU and attributed to no order.
+    outside: int = 0
 
 
 def figure(value, flagged: int, form: str = "") -> str:
@@ -1070,7 +1073,7 @@ class Ledger:
             f"SUM(COALESCE(cache_written, 0)), SUM(COALESCE(written, 0)), SUM(CASE WHEN {known_cost} THEN cost END), SUM(tool_calls), "
             f"SUM(COALESCE(tool_failures, 0)), SUM(COALESCE(seconds, 0)) / 60.0, SUM({cpu}), SUM(write_bytes), "
             f"SUM(CASE WHEN {PARTLY_UNMEASURED} THEN 1 ELSE 0 END), SUM(seconds IS NULL), SUM(tool_failures IS NULL), "
-            f"SUM(CASE WHEN {self.costs.complete()} THEN 0 ELSE 1 END), COUNT({cpu}) "
+            f"SUM(CASE WHEN {self.costs.complete()} THEN 0 ELSE 1 END), COUNT({cpu}), SUM(turn < 0) "
             f"FROM turns GROUP BY {column} ORDER BY {column}"
         ).fetchall()
         by_key = {r[0]: Row(*r[:11], r[11] or 0, *r[12:]) for r in rows}
@@ -1113,10 +1116,21 @@ class Ledger:
                               (pool, since.astimezone().isoformat())).fetchone()
         return row[0], row[1] or 0
 
+    @staticmethod
+    def _key_pools(ship, choice) -> list[str]:
+        return ([pool.name for pool in ship.pools.values() if pool.api_key == choice.api_key]
+                if choice.api_key else [choice.name])
+
+    def key_unpriced_outside(self, ship, choice, since: datetime) -> int:
+        """Of key_spend's count of entries with no cost, those of usage outside every turn (OUTSIDE_NOTE)."""
+        return sum(self.db.execute(f"SELECT COALESCE(SUM(CASE WHEN {self.costs.complete()} THEN 0 ELSE 1 END), 0) "
+                                   "FROM turns WHERE pool = ? AND ended >= ? AND turn < 0",
+                                   (name, since.astimezone().isoformat())).fetchone()[0]
+                   for name in self._key_pools(ship, choice))
+
     def key_spend(self, ship, choice, since: datetime) -> tuple[float | None, int]:
         """What the key this pool names has cost since a moment, over every pool of the ship that names the same key."""
-        names = ([pool.name for pool in ship.pools.values() if pool.api_key == choice.api_key]
-                 if choice.api_key else [choice.name])
+        names = self._key_pools(ship, choice)
         readings = [self.spend(name, since) for name in names]
         known = [cost for cost, _ in readings if cost is not None]
         return (sum(known) if known else None), sum(unpriced for _, unpriced in readings)
@@ -1199,6 +1213,8 @@ def attribution(store: Store, seat: str, turn: Turn) -> str:
 
 
 PLUS_NOTE = "a figure with + has turns beside it that the record did not measure: at least this much"
+OUTSIDE_NOTE = ("usage a record holds outside every turn: in the token and cost sums, never counted as a turn, "
+                "timed or measured for CPU, and attributed to no order")
 
 
 def _current_projection_stamp(record):

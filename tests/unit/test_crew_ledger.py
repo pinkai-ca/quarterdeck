@@ -152,7 +152,8 @@ def test_a_desk_reads_each_crew_row_for_row_as_the_crews_own_ledger_reads(fleet,
         assert all(set(r) <= set(crew_ledger.ROW_FIELDS) | {'subject'} for r in rows)
     alpha = found['alpha']
     assert alpha['available'] is True and alpha['last_accounting'] is None and alpha['running_read'] is False
-    assert alpha['gaps'] == dict(unknown_pool_turns=0, unreadable_records=0, unread_spans=0, stream_row_limits=0)
+    assert alpha['gaps'] == dict(unknown_pool_turns=0, unknown_pool_outside=0, unreadable_records=0, unread_spans=0,
+                                 stream_row_limits=0)
     if by == 'order':
         labelled = {r['key']: r.get('subject') for r in alpha['rows']}
         assert labelled[fleet['desk_order'].id] == DESK_SUBJECT

@@ -36,7 +36,7 @@ ROLLUPS = ('order', 'seat')
 # The rollup figures a row carries, by name. Every other part of the ledger stays out.
 ROW_FIELDS = ('key', 'turns', 'read_cached', 'read_uncached', 'cache_written', 'written', 'cost', 'tool_calls',
               'tool_failures', 'minutes', 'cpu_seconds', 'cpu_measured_turns', 'write_bytes', 'unmeasured', 'untimed',
-              'unjudged', 'unpriced')
+              'unjudged', 'unpriced', 'outside')
 ATTRIBUTION_COUNTED = ('shared', 'unresolved', 'pending', 'unassociated')
 NOT_RUNNING = "whether the crew is running is not read"
 NO_TIME = COMPLETION_NONE
@@ -217,15 +217,23 @@ def _readings(book: Ledger, by: str) -> dict:
     rows = book.rollup(by)
     gaps = dict(unknown_pool_turns=book.db.execute("SELECT COUNT(*) FROM turns WHERE pool = ?",
                                                    (UNKNOWN,)).fetchone()[0],
+                # of those, the entries of usage outside every turn (ledger.OUTSIDE_NOTE)
+                unknown_pool_outside=book.db.execute("SELECT COUNT(*) FROM turns WHERE pool = ? AND turn < 0",
+                                                     (UNKNOWN,)).fetchone()[0],
                 unreadable_records=len(book.incomplete_records()),
                 unread_spans=len(book.unread_spans()),
                 stream_row_limits=len(book.projection_refusals()))
-    attribution = None
+    attribution = attribution_outside = None
     if by == 'order':
-        statuses = [item['status'] for item in book.attributions.details()]
+        details = book.attributions.details()
+        statuses = [item['status'] for item in details]
         attribution = {status: statuses.count(status) for status in ATTRIBUTION_COUNTED}
-    return dict(rows=rows, gaps=gaps, attribution=attribution, pending=_pending(book), newest=_newest(book),
-                completion=book.last_completion())
+        # of those counted, the entries of usage outside every turn: no turn, so said apart
+        attribution_outside = {status: sum(1 for item in details if item['status'] == status
+                                           and isinstance(item.get('turn'), int) and item['turn'] < 0)
+                               for status in ATTRIBUTION_COUNTED}
+    return dict(rows=rows, gaps=gaps, attribution=attribution, attribution_outside=attribution_outside,
+                pending=_pending(book), newest=_newest(book), completion=book.last_completion())
 
 
 def collect(office: shipmod.Ship, *, by: str | None = None, crew: str | None = None,
@@ -269,12 +277,16 @@ def collect(office: shipmod.Ship, *, by: str | None = None, crew: str | None = N
                         rows=[_row(row, subjects.get(row.key)) for row in read['rows']])
             if read['attribution'] is not None:
                 item['attribution'] = read['attribution']
+                item['attribution_outside'] = read['attribution_outside']
         crews.append(item)
     return dict(kind='crews', by=by, office=office.name, crews=crews)
 
 
 def _gap_line(gaps: dict) -> str | None:
-    parts = [f"{gaps['unknown_pool_turns']} turns with unknown pool" if gaps['unknown_pool_turns'] else None,
+    outside = gaps.get('unknown_pool_outside', 0)
+    unknown = gaps['unknown_pool_turns'] - outside
+    parts = [f"{unknown} turns with unknown pool" if unknown else None,
+             f"{outside} outside turns with unknown pool" if outside else None,
              f"{gaps['unreadable_records']} unreadable records" if gaps['unreadable_records'] else None,
              f"{gaps['unread_spans']} unread spans: their turns unknown" if gaps['unread_spans'] else None,
              f"{gaps['stream_row_limits']} rows past a stream limit" if gaps['stream_row_limits'] else None]
@@ -308,13 +320,17 @@ def render(data: dict) -> list[str]:
         if gap := _gap_line(item['gaps']):
             lines.append(gap)
         if attribution := item.get('attribution'):
-            if counted := [f"{count} {status}" for status, count in attribution.items() if count]:
+            outside = item.get('attribution_outside') or {}
+            if counted := [f"{count - outside.get(status, 0)} {status}" for status, count in attribution.items()
+                           if count - outside.get(status, 0)]:
                 lines.append('attribution: ' + ' · '.join(counted) + ' (turns)')
+            if apart := [f"{count} {status}" for status, count in outside.items() if count]:
+                lines.append('attribution: ' + ' · '.join(apart) + ' (outside turns)')
     return lines
 
 
 def _as_row(item: dict) -> Row:
-    shown = {name: item[name] for name in ROW_FIELDS}
+    shown = {name: item.get(name, 0) if name == 'outside' else item[name] for name in ROW_FIELDS}
     if shown['key'] is None:
         shown['key'] = '[no key]'  # a NULL key from an old book; the JSON keeps it null, as the book does
     if shown['tool_calls'] is None:
