@@ -4080,7 +4080,7 @@ class Service:
                     else:
                         source_walls(record, seat.name, state.walls, post.now(), extra)
                     incomplete = "incomplete turn state in record" if (state.turns is None or state.turn_open is None) else None
-                    # Usage the reader found outside every turn (Claude's unassigned_usage): unattributed ledger turns,
+                    # Usage the reader found outside every turn (its unassigned_usage): unattributed ledger turns,
                     # priced as any turn is, filed before the conversation's own turns so its last turn stays last.
                     unassigned = list(getattr(state, 'unassigned_usage', ()) or ())
                     if turns or unassigned:
