@@ -117,9 +117,10 @@ SERVICE = 'src/quarterdeck/service.py'
 
 # Queue settlement and the door's one look: every test file that calls the look (one_look, Service.looks), begins a
 # delivery journal (Proof.begin), or reads a visible queue's evidence (screen_queue, holds_screen_queue, native_queue),
-# but those standing above or run on Claude alone. Standing only where the target's pending.py may have changed
-# (pending_changed), so that a focused selection for a change to it never omits them. Kept whole by
-# test_standing_delivery_callers.
+# but those in FILES (always standing) or run on Claude alone. A slow caller of the service is here too, since its own
+# set stands only where the service may have changed: each such file stands on either change, once on both (ordinary).
+# Standing only where the target's pending.py may have changed (pending_changed), so that a focused selection for a
+# change to it never omits them. Kept whole by test_standing_delivery_callers.
 PENDING_CHANGED = (
     'tests/contract/test_grok_native_queue.py',
     'tests/integration/test_drill.py',
@@ -132,6 +133,7 @@ PENDING_CHANGED = (
     'tests/unit/test_delivery_boundary_settle.py',
     'tests/unit/test_door_box_waits.py',
     'tests/unit/test_door_one_look.py',
+    'tests/unit/test_door_unread_screen.py',  # also a slow service caller (SERVICE_CHANGED)
     'tests/unit/test_grok_queue_hold_gates.py',
     'tests/unit/test_grok_queue_row.py',
     'tests/unit/test_grok_queue_settlement.py',

@@ -264,12 +264,15 @@ def look_callers(top=TOP):
             if any(word in path.read_text() for word in LOOK)}
 
 
-def test_every_look_and_queue_test_is_standing_in_exactly_one_set():
+def test_every_look_and_queue_test_stands_on_a_change_to_pending_alone():
+    """With the service unchanged, every look and queue test still stands: those in FILES always, the rest by
+    PENDING_CHANGED, the service's slow callers among them; only the Claude-only ones wait for --claude-standing."""
     found = look_callers()
-    others = set(standing.FILES) | set(standing.SERVICE_CHANGED) | set(standing.CLAUDE_ONLY)
-    assert set(standing.PENDING_CHANGED) == found - others, 'kept whole, and nothing else in it'
-    assert len(standing.PENDING_CHANGED) == len(set(standing.PENDING_CHANGED)) == 32
-    assert not set(standing.PENDING_CHANGED) & others, 'never in two sets'
+    always = set(standing.FILES) | set(standing.CLAUDE_ONLY)
+    assert set(standing.PENDING_CHANGED) == found - always, 'kept whole, and nothing else in it'
+    assert len(standing.PENDING_CHANGED) == len(set(standing.PENDING_CHANGED)) == 33
+    assert not set(standing.PENDING_CHANGED) & always, 'never beside an unconditional set'
+    assert set(standing.PENDING_CHANGED) & set(standing.SERVICE_CHANGED) == {'tests/unit/test_door_unread_screen.py'}
     assert 'tests/unit/test_grok_queue_settlement.py' in standing.PENDING_CHANGED  # the case a selection once omitted
     assert all((TOP / name).is_file() for name in standing.PENDING_CHANGED)
 
@@ -298,7 +301,15 @@ def test_a_change_to_pending_anywhere_in_the_stack_takes_the_look_and_queue_test
     pending_project.commit(standing.PENDING, '# changed\n', 'pending')
     pending_project.commit('README', 'later\n', 'later')
     assert standing.pending_changed(pending_project.top) and not standing.service_changed(pending_project.top)
-    assert chosen(pending_project.top, OTHER) == [OTHER, *standing.FILES, *standing.PENDING_CHANGED]
+    targets = chosen(pending_project.top, OTHER)
+    assert targets == [OTHER, *standing.FILES, *standing.PENDING_CHANGED]
+    assert targets.count('tests/unit/test_door_unread_screen.py') == 1, 'the slow look caller, on pending alone'
+
+
+def test_a_change_to_the_service_alone_takes_its_slow_callers_as_before(pending_project):
+    pending_project.commit(standing.SERVICE, '# changed\n', 'service')
+    assert standing.service_changed(pending_project.top) and not standing.pending_changed(pending_project.top)
+    assert chosen(pending_project.top, OTHER) == [OTHER, *standing.FILES, *standing.SERVICE_CHANGED]
 
 
 def test_a_stack_that_leaves_pending_unchanged_goes_without_them(pending_project):
@@ -313,8 +324,9 @@ def test_with_the_service_also_changed_both_sets_come_in_order_each_file_once(pe
     pending_project.commit(standing.SERVICE, '# changed\n', 'service')
     pending_project.commit(standing.PENDING, '# changed\n', 'pending')
     targets = chosen(pending_project.top, OTHER)
-    assert targets == [OTHER, *standing.FILES, *standing.SERVICE_CHANGED, *standing.PENDING_CHANGED]
-    assert len(targets) == len(set(targets))
+    assert targets == [OTHER, *standing.FILES, *standing.SERVICE_CHANGED,
+                       *(name for name in standing.PENDING_CHANGED if name not in standing.SERVICE_CHANGED)]
+    assert len(targets) == len(set(targets)) and targets.count('tests/unit/test_door_unread_screen.py') == 1
 
 
 @pytest.mark.parametrize('broken', ['no git', 'no main'])
@@ -324,8 +336,9 @@ def test_anything_that_cannot_prove_pending_unchanged_takes_them(pending_project
         shutil.rmtree(pending_project.top / '.git')
     else:
         git(pending_project.top, 'branch', '-D', 'main')
-    assert standing.pending_changed(pending_project.top)
-    assert chosen(pending_project.top, OTHER)[-len(standing.PENDING_CHANGED):] == list(standing.PENDING_CHANGED)
+    assert standing.pending_changed(pending_project.top) and standing.service_changed(pending_project.top)
+    assert chosen(pending_project.top, OTHER) == [OTHER, *standing.FILES, *standing.SERVICE_CHANGED,
+                                                  *(n for n in standing.PENDING_CHANGED if n not in standing.SERVICE_CHANGED)]
 
 
 def test_main_itself_takes_them(pending_project):
