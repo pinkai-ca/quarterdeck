@@ -119,15 +119,15 @@ def complete_box_wrap_slack(harness: str, default: int) -> int:
     return default
 
 
-def complete_box_wrap_rule(harness: str):
-    """An optional whole-composer rule and the exact release that establishes it."""
+def complete_box_wrap_rules(harness: str) -> tuple:
+    """Optional whole-composer rules, each with the exact release that establishes it; none for most programs."""
     if harness == 'codex':
-        from .codex_editor import matches
-        return '0.166.0', matches
+        from .codex_editor import en_dash_matches, matches
+        return ('0.166.0', matches), ('0.177.1', en_dash_matches)
     if harness == 'pi':
         from .pi_editor import matches
-        return '0.79.0', matches
-    return None
+        return (('0.79.0', matches),)
+    return ()
 
 
 def held_box_wrap_rule(harness: str):

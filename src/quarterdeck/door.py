@@ -35,7 +35,7 @@ from pathlib import Path
 
 from . import durable, ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
-from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rule, complete_box_wrap_slack,
+from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rules, complete_box_wrap_slack,
                                    held_box_wrap_rule, known_holds, persistent_screen_queue,
                                    plain_capture_reader, provider_wait_reader, screen_forms, startup_animation_reader)
 from .harness.types import _cells, held_box_matches
@@ -1225,19 +1225,19 @@ class Door:
         if box.matches(shown, columns, slack):
             return True
         unmatched = False
-        if (pane is not None and same_capture and columns is not None
-                and (extra := complete_box_wrap_rule(self.harness.name)) is not None):
-            version, compare = extra
-            if compare(box.text, shown, columns):
-                if read_launch is None:
-                    unmatched = None  # the extra rule needs a launch observation this frame does not carry
-                else:
-                    try:
-                        launch = read_launch()
-                    except (OSError, ValueError, ShipError):
-                        launch = None
-                    if launch is not None and (launch.version, launch.pane, launch.pid) == (version, pane.id, pane.pid):
-                        return True
+        checkable = pane is not None and same_capture and columns is not None
+        for version, compare in complete_box_wrap_rules(self.harness.name) if checkable else ():
+            if not compare(box.text, shown, columns):
+                continue
+            if read_launch is None:
+                unmatched = None  # the extra rule needs a launch observation this frame does not carry
+                continue
+            try:
+                launch = read_launch()
+            except (OSError, ValueError, ShipError):
+                launch = None
+            if launch is not None and (launch.version, launch.pane, launch.pid) == (version, pane.id, pane.pid):
+                return True
         scroll = getattr(self.harness, 'box_scroll', None)
         height = getattr(pane, 'height', None)
         return bool(scroll and self.harness.box_geometry_known and type(height) is int

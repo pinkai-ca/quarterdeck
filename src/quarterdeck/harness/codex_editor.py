@@ -1,4 +1,4 @@
-"""Additional whole-composer wraps measured on Codex 0.166.0."""
+"""Additional whole-composer wraps: curly quotes measured on Codex 0.166.0, the en dash on Codex 0.177.1."""
 
 import re
 
@@ -72,3 +72,27 @@ def matches(text: str, shown: str | None, columns: int) -> bool:
         else:
             return False
     return related_to_quote and next(rows, None) is None
+
+
+EN_DASH = '\u2013'
+STAND_IN = '|'  # one cell and class BA in the established table, as unicode-linebreak 0.1.5 classes U+2013
+
+
+def en_dash_matches(text: str, shown: str | None, columns: int) -> bool:
+    """Codex 0.177.1's whole composer where a row breaks directly after an en dash.
+
+    Measured twice on 0.177.1 at 316 text columns (the same frame, two pastes): a row ended
+    directly after U+2013 between two digits, with no space, because the next piece did not fit.
+    unicode-linebreak 0.1.5 gives U+2013 the class BA, which allows a break after it; the established table
+    has no class for it, so the ordinary comparison refuses that break. Here each en dash stands in as '|',
+    the established table's one-cell BA, and the ordinary first-fit comparison runs unchanged. That is
+    one-to-one only where neither side holds a '|' already, so either side holding one refuses. No other
+    character gains a class, and the shared table that other programs read is untouched.
+    """
+    if not shown or type(columns) is not int or columns < 1 or EN_DASH not in text:
+        return False
+    if STAND_IN in text or STAND_IN in shown:
+        return False
+    from .codex import EditorBox
+    return EditorBox(text.replace(EN_DASH, STAND_IN), textwrap_ascii=True).matches(
+        shown.replace(EN_DASH, STAND_IN), columns)
