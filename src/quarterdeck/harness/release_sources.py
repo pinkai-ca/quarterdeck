@@ -42,6 +42,7 @@ class SourceProof:
 
 
 SOURCE_PROOFS = {'grok': SourceProof(signed=False, independent=False),
+                 'muse': SourceProof(signed=False, independent=False),
                  'antigravity': SourceProof(signed=False, independent=False)}  # the updater's manifest alone
 
 
@@ -50,6 +51,9 @@ def confirmed_recovery(runtime, program, look, identity):
     if program == 'grok':
         from . import grok_release
         return grok_release.confirmed_recovery(runtime, look, identity)
+    if program == 'muse':
+        from . import muse_release
+        return muse_release.confirmed_recovery(runtime, look, identity)
     if program == 'antigravity':
         from . import antigravity_release
         return antigravity_release.confirmed_recovery(runtime, look, identity)

@@ -123,6 +123,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `muse_home.py` | Muse's native HOME/XDG layout kept to its owner alone (0700, set through descriptors), contributor-off settings seed and same-home startup proof |
 | `muse_program.py` | the selected Muse installation's versioned executable, without running its updating launcher |
 | `muse_record.py` | Muse's typed session records, root turn boundaries and exact accepted/materialized input links |
+| `muse_release.py` | dormant Muse release checks with generated source and default callbacks, a day from first sight, recovery of unspent misses at the next daily look, one minimal Wonder input after current contributor-off proof, and a day of hourly checks tied to the published generation |
 | `muse_screen.py` | Muse's measured styled composer and activity; unmeasured input forms stay unsupported |
 | `muse_usage.py` | Muse's native allowance decoded without a provider request |
 | `opencode_record.py` | the OpenCode database read session by session: the latest root session is the seat's, and a task's child sessions are accounted on their own |
