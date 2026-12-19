@@ -22,7 +22,7 @@ from quarterdeck.harness import grok_screen
 from quarterdeck.harness.grok import GrokHarness
 from quarterdeck.harness.types import Screen
 from tests.conftest import FIXTURES
-from tests.unit.test_door_one_look import looks, unconfirmed
+from tests.unit.test_door_one_look import NO_APPEND_ONLY, looks, unconfirmed
 from tests.unit.test_pending_delivery import setup  # noqa: F401
 from tests.unit.test_grok_empty_box import ordinary  # noqa: F401
 from tests.unit.test_grok_seeded_composer import seeded  # noqa: F401
@@ -303,8 +303,10 @@ def test_the_one_look_presses_held_draft_evidence_only_where_it_proves_contents(
     if proves:
         assert len(lines) == 1 and "submitted from the box" in lines[0] and live["submitted"] == 2
     else:
-        assert lines == [] and looks(proof)["outcome"] == "held"
+        assert lines == [f"{message.short} to {seat.name}: held · {NO_APPEND_ONLY}"]
+        assert looks(proof)["outcome"] == "held" and looks(proof)["saw"] == NO_APPEND_ONLY[:200]
         assert live["submitted"] == 1 and live["pasted"] == 1, "nothing typed or pressed"
+        assert pending.one_look(svc, seat) == [] and live["submitted"] == 1 and live["pasted"] == 1
         assert proof.reading(seat, None)[1] == "needs a human"
 
 

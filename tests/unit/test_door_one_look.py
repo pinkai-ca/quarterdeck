@@ -22,6 +22,20 @@ def looks(proof):
     return pending.Proof(proof.path, json.loads(proof.path.read_text())).data.get("look")
 
 
+# The look's fixed reason on every real program today: no adapter argues that its record only ever grows.
+NO_APPEND_ONLY = ("its program's reader makes no argument that its record is never truncated and grown again, so the "
+                  "delivery's window is not proved covered; confirm it in the seat, or deliver it by hand")
+
+
+def held_silently_after(svc, seat, live, proof, message, reason):
+    """The one look held once with REASON, journalled it, typed and pressed nothing, and never acts again by itself."""
+    typed = (live["pasted"], live["submitted"])
+    assert pending.one_look(svc, seat) == [f"{message.short} to {seat.name}: held · {reason}"]
+    assert looks(proof)["outcome"] == "held" and looks(proof)["saw"] == reason[:200]
+    assert (live["pasted"], live["submitted"]) == typed, "nothing typed or pressed"
+    assert pending.one_look(svc, seat) == [] and (live["pasted"], live["submitted"]) == typed, "never again by itself"
+
+
 def argues_append_only(seat, monkeypatch):
     """The synthetic seat's adapter states the explicit argument a retype needs: its record only ever grows."""
     monkeypatch.setattr(seat.harness, "append_only_record", "synthetic: this stand-in record is only appended to",
@@ -128,10 +142,21 @@ def test_a_record_that_changes_while_read_holds_the_look(setup, monkeypatch):
     held_once(svc, seat, live, proof, "its record changed while it was read")
 
 
-def test_a_record_truncated_since_the_delivery_holds_the_look(setup, monkeypatch):
+def test_an_emptied_record_s_own_skip_is_said_before_its_truncation(setup, monkeypatch):
+    """Diagnostics first: the reader counts an emptied record itself, and that count is the reason."""
     svc, seat, live, record, message, proof = empty_and_idle(setup, monkeypatch)
-    assert proof.data["record_window"]["size"] > 0
-    record.write_text("")  # the same file, shorter than the delivery saw it: its window is gone
+    record.write_text("")
+    line = held_once(svc, seat, live, proof, "its record holds 1 input row(s) the reader could not read")
+    assert "(record: no recognized native history x1)" in line and "truncated" not in line
+
+
+def test_a_record_truncated_since_the_delivery_holds_the_look(setup, monkeypatch):
+    """With a clean skip account and the stand-in's explicit append-only argument, a shorter record holds."""
+    svc, seat, live, record, message, proof = empty_and_idle(setup, monkeypatch)
+    size = proof.data["record_window"]["size"]
+    row = json.loads(record.read_text().splitlines()[0])
+    record.write_text(json.dumps(row, separators=(",", ":")) + "\n")  # the same file and row, fewer bytes
+    assert 0 < record.stat().st_size < size
     held_once(svc, seat, live, proof, "its record was replaced or truncated since it was delivered")
 
 
@@ -148,11 +173,22 @@ def test_a_program_whose_reader_makes_no_append_only_argument_holds_the_look(set
     held_once(svc, seat, live, proof, "its program's reader makes no argument that its record is never truncated")
 
 
-def test_a_record_ending_on_a_partial_line_holds_the_look(setup, monkeypatch):
+def test_a_partial_last_row_the_reader_counts_is_said_first(setup, monkeypatch):
     svc, seat, live, record, message, proof = empty_and_idle(setup, monkeypatch)
     with record.open("a") as stream:
         stream.write('{"type": "event_msg", "timestamp": "')  # a row still being written
-    held_once(svc, seat, live, proof, "does not end on a whole line")
+    line = held_once(svc, seat, live, proof, "its record holds 1 input row(s) the reader could not read")
+    assert "(json: invalid JSON x1)" in line and "whole line" not in line
+
+
+def test_a_record_ending_on_a_partial_line_holds_the_look(setup, monkeypatch):
+    """With a clean skip account and the stand-in's explicit append-only argument, a partial last line holds."""
+    from quarterdeck.harness.types import Inputs
+    svc, seat, live, record, message, proof = empty_and_idle(setup, monkeypatch)
+    with record.open("a") as stream:
+        stream.write('{"type": "event_msg", "timestamp": "')
+    monkeypatch.setattr(pending.input_receipt, "receipt", lambda *args, **kwargs: (None, Inputs()))
+    held_once(svc, seat, live, proof, "its record does not end on a whole line")
 
 
 def test_a_matching_input_without_a_fresh_timed_receipt_holds_the_look(setup, monkeypatch):
@@ -273,8 +309,8 @@ def test_anything_else_stays_held_and_the_look_is_journalled(setup, monkeypatch)
     svc, seat, live, record = setup
     message, proof = unconfirmed(svc, seat, monkeypatch)
     live["box"] = "synthetic foreign draft"
-    assert pending.one_look(svc, seat) == []
-    assert looks(proof)["outcome"] == "held" and live["pasted"] == 1 and live["submitted"] == 1
+    held_silently_after(svc, seat, live, proof, message, NO_APPEND_ONLY)
+    assert live["pasted"] == 1 and live["submitted"] == 1
     assert proof.reading(seat, None)[1] == "needs a human", "held as today"
 
 

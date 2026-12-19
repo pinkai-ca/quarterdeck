@@ -15,6 +15,7 @@ from quarterdeck import door as doormod
 from quarterdeck import paste_refusal, pending, post
 from quarterdeck.door import cannot_become, fold_head
 from quarterdeck.harness.types import Box
+from .test_door_one_look import NO_APPEND_ONLY
 from .test_pending_delivery import input_row, setup  # noqa: F401
 
 
@@ -278,9 +279,11 @@ def test_manual_submit_keeps_the_automatic_decision_separately(drawn, monkeypatc
     proof, = pending.active(seat)
     automatic_at = post.now() + timedelta(seconds=pending.WAIT_SECONDS + 1)
     monkeypatch.setattr(post, 'now', lambda: automatic_at)
-    assert pending.one_look(svc, seat) == []
+    typed = (live['pasted'], live['submitted'])
+    assert pending.one_look(svc, seat) == [f'{message.short} to {seat.name}: held · {NO_APPEND_ONLY}']
     after_look = json.loads(proof.path.read_text())
-    assert after_look['look']['outcome'] == 'held'
+    assert after_look['look']['outcome'] == 'held' and after_look['look']['saw'] == NO_APPEND_ONLY[:200]
+    assert pending.one_look(svc, seat) == [] and (live['pasted'], live['submitted']) == typed, 'nothing typed again'
     if failed_observation != 'automatic_look':
         assert after_look['automatic_look'] == dict(at=automatic_at.isoformat(), outcome='held')
     else:

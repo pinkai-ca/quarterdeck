@@ -125,8 +125,9 @@ def test_empty_idle_composer_with_no_record_holds_and_never_repeats(transport, m
 def test_empty_idle_composer_with_a_proved_absence_can_repeat_once(transport, monkeypatch):
     trial = transport
     # Joined before the delivery, which journalled its window: one earlier input of another text, read whole.
-    trial.record.write_text(json.dumps(dict(type='message', timestamp=post.now().isoformat(), message=dict(
-        role='user', content=[dict(type='text', text='An earlier synthetic input.')]))) + '\n')
+    seed = json.dumps(dict(type='message', timestamp=post.now().isoformat(), message=dict(
+        role='user', content=[dict(type='text', text='An earlier synthetic input.')])))
+    trial.record.write_text(seed + '\n')
     trial.proof.save(record=str(trial.record), record_window=pending.record_window(trial.record))
     monkeypatch.setattr(trial.seat.harness, 'append_only_record', 'synthetic: this stand-in record is only appended to',
                         raising=False)  # the explicit argument a retype needs
@@ -155,7 +156,12 @@ def test_empty_idle_composer_with_a_proved_absence_can_repeat_once(transport, mo
     pending.one_look(trial.service, trial.seat)
     trial.service._deliver_claimed.assert_called_once()
     assert saved(trial)['look']['outcome'] == 'retyped'
-    assert len(trial.record.read_text().splitlines()) == 1
+    lines = trial.record.read_text().splitlines()
+    assert len(lines) == 2 and lines[0] == seed, 'the seed survives unchanged'
+    repeated = json.loads(lines[1])
+    assert repeated['message']['role'] == 'user'
+    assert repeated['message']['content'] == [dict(type='text', text=post.delivered_forms(trial.order)[1])], \
+        'exactly one new input: the order once more, in its second-delivery form'
 
 
 def test_first_delivery_submit_raise_goes_through_the_same_settlement(transport, monkeypatch):

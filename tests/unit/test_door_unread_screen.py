@@ -238,8 +238,11 @@ def test_recovery_never_retypes_into_a_screen_it_cannot_read(crew, monkeypatch):
     message, proof = unconfirmed_unread(crew, monkeypatch)
     live['box'] = ''
     monkeypatch.setattr(idle, 'reading', lambda seat, **kwargs: (None, None))
-    assert pending.one_look(svc, seat) == []
-    pending.one_look(svc, seat)
+    from .test_door_one_look import NO_APPEND_ONLY
+    assert pending.one_look(svc, seat) == [f'{message.short} to {seat.name}: held · {NO_APPEND_ONLY}']
+    look = json.loads(proof.path.read_text())['look']
+    assert look['outcome'] == 'held' and look['saw'] == NO_APPEND_ONLY[:200]
+    assert pending.one_look(svc, seat) == [], 'never again by itself'
     assert live['pasted'] == live['submitted'] == 1
     assert proof.reading(seat, None)[1] == 'needs a human'
 
