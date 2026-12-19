@@ -551,6 +551,78 @@ def test_a_counted_search_before_the_jobs_acknowledgement_holds(world, counted):
     assert task_reason(world, rows) == (False, 'task search')
 
 
+def with_extra(rows, *extra):
+    """EXTRA rows linked into the chain just before the reply, which then follows the last of them."""
+    rows = list(rows)
+    reply = next(item for item in rows if item.get('uuid') == 'reply')
+    parent = reply['parentUuid']
+    for item in extra:
+        item['parentUuid'] = parent
+        parent = item['uuid']
+    reply['parentUuid'] = parent
+    at = rows.index(reply)
+    rows[at:at] = list(extra)
+    return rows
+
+
+def extra_stop(error):
+    second = call(25.6, 'stop-2', None, 'TaskStop', 'toolu_SynthStop2', task_id=TASK)
+    return [second] + ([answer(25.7, 'stop-2-result', 'stop-2', 'toolu_SynthStop2', block=dict(is_error=True))]
+                       if error else [])
+
+
+def doubled_mirror_block():
+    rows = counted_rows()
+    mirror = next(item for item in rows if item.get('uuid') == 'stop-result')
+    mirror['message']['content'].append(deepcopy(mirror['message']['content'][0]))
+    return rows
+
+
+@pytest.mark.parametrize('rows', [
+    lambda: with_extra(counted_rows(), *extra_stop(error=False)),  # a second stop, unanswered
+    lambda: with_extra(counted_rows(), *extra_stop(error=True)),  # a second stop, answered by an error
+    lambda: with_extra(counted_rows(), call(25.6, 'job-2', None, 'Bash', 'toolu_SynthShell2',
+                                            command=native.BACKGROUND, run_in_background=True)),  # a second job
+    lambda: with_extra(counted_rows(), call(25.6, 'job-2', None, 'Bash', 'toolu_SynthShell2',
+                                            command=native.BACKGROUND)),  # the command again, not in the background
+    lambda: with_extra(counted_rows(), answer(25.6, 'stop-error', None, 'toolu_SynthStop',
+                                              block=dict(is_error=True))),  # an error result beside the stop's
+    lambda: with_extra(counted_rows(), answer(25.6, 'job-error', None, SHELL,
+                                              block=dict(is_error=True))),  # an error result beside the job's
+    doubled_mirror_block,  # two result blocks of the stop in its one mirror row
+])
+def test_an_extra_job_stop_or_result_block_holds_on_the_counted_release(world, counted, rows):
+    """_tool_pairs passes over a call with no qualifying result and counts result rows, not blocks: on the counted
+    release the chain's actual blocks are counted instead (_sole_job_and_stop)."""
+    assert task_reason(world, rows()) == (False, 'sole job and stop')
+
+
+def mirror_before_stop():
+    rows = counted_rows()
+    stop = next(item for item in rows if item.get('uuid') == 'stop')
+    mirror = next(item for item in rows if item.get('uuid') == 'stop-result')
+    mirror['timestamp'] = stop['timestamp']
+    a, b = rows.index(stop), rows.index(mirror)
+    rows[a], rows[b] = rows[b], rows[a]
+    return rows, stop, mirror
+
+
+def test_the_mirror_follows_its_stop_in_the_chain_even_at_an_equal_time(world, counted):
+    rows = counted_rows()
+    by = {item.get('uuid'): item for item in rows}
+    assert native._sole_job_and_stop(rows, by['job'], by['job-ack'], by['stop'], by['stop-result']) is True
+    swapped, stop, mirror = mirror_before_stop()
+    by = {item.get('uuid'): item for item in swapped}
+    assert native._sole_job_and_stop(swapped, by['job'], by['job-ack'], stop, mirror) is False
+    assert task_reason(world, swapped)[0] is False
+
+
+def test_the_sole_job_and_stop_rule_is_the_counted_releases_alone(world, searched):
+    """2.1.348 and every other release keep _tool_pairs' reading unchanged: this records that the rule above was not
+    widened, not that the extra stop is sound there."""
+    assert task_reason(world, with_extra(task_rows(), *extra_stop(error=False))) == (True, None)
+
+
 def test_the_counted_rule_is_bound_to_its_literal_release():
     """2.1.352 takes the counted form and requires it; 2.1.348 keeps its one-key rule and refuses the counted form;
     an unlisted neighbour has no search rule at all, exactly as before this change."""

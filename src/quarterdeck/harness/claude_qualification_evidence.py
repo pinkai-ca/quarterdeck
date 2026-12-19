@@ -760,6 +760,29 @@ def _searched_stop(chain, job, started, stop, version):
     return places == sorted(set(places)) and len(set(places)) == 5 and times == sorted(times)
 
 
+def _sole_job_and_stop(chain, job, started, stop, mirror):
+    """On TASK_SEARCH_COUNTED_VERSIONS, by the chain's actual blocks rather than its answered pairs: exactly one Bash
+    call block of the measured background command, in background mode, and it is JOB's; exactly one TaskStop call
+    block, and it is STOP's; for each, exactly one result block of its id in the whole chain, in STARTED and in
+    MIRROR, each after its call's row in the chain, whatever their times. An extra job or stop, answered or not, an
+    error result beside a success, or a mirror placed before its stop holds."""
+    tool_uses = [(n, block) for n, row in enumerate(chain) for block in blocks(row, 'tool_use')]
+    results = [(n, block) for n, row in enumerate(chain) for block in blocks(row, 'tool_result')]
+    jobs = [(n, block) for n, block in tool_uses if block.get('name') == 'Bash'
+            and isinstance(block.get('input'), dict) and block['input'].get('command') == BACKGROUND]
+    stops = [(n, block) for n, block in tool_uses if block.get('name') == 'TaskStop']
+    if len(jobs) != 1 or len(stops) != 1 or jobs[0][1]['input'].get('run_in_background') is not True:
+        return False
+    position = {id(row): n for n, row in enumerate(chain)}
+    for (called, block), call_row, answer in ((jobs[0], job, started), (stops[0], stop, mirror)):
+        ident = block.get('id')
+        answered = [n for n, item in results if item.get('tool_use_id') == ident]
+        if not (native_task_id(ident) and position.get(id(call_row)) == called
+                and answered == [position.get(id(answer))] and answered[0] > called):
+            return False
+    return True
+
+
 def _stopped_task(chain, judge=PLAIN, version=None):
     judge.saw(chain)
     shells = [(row, call, result) for row, call, result in _tool_pairs(chain, 'Bash')
@@ -773,11 +796,14 @@ def _stopped_task(chain, judge=PLAIN, version=None):
         return False
     task = started.get('toolUseResult', {}).get('backgroundTaskId')
     mirror = result.get('toolUseResult', {})
-    return judge.need('stopped task', bool(
-        native_task_id(task) and call.get('input', {}).get('task_id') == task == mirror.get('task_id')
-        and mirror.get('task_type') == 'local_bash' and mirror.get('command') == BACKGROUND
-        and mirror.get('message') == f'Successfully stopped task: {task} ({BACKGROUND})'
-        and when(started['timestamp']) <= when(at['timestamp'])))
+    if not judge.need('stopped task', bool(
+            native_task_id(task) and call.get('input', {}).get('task_id') == task == mirror.get('task_id')
+            and mirror.get('task_type') == 'local_bash' and mirror.get('command') == BACKGROUND
+            and mirror.get('message') == f'Successfully stopped task: {task} ({BACKGROUND})'
+            and when(started['timestamp']) <= when(at['timestamp']))):
+        return False
+    return (version not in TASK_SEARCH_COUNTED_VERSIONS
+            or judge.need('sole job and stop', _sole_job_and_stop(chain, job, started, at, result)))
 
 
 def _child(chain, data, launch, rows, judge=PLAIN):
