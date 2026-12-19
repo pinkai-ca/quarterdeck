@@ -4080,16 +4080,24 @@ class Service:
                     else:
                         source_walls(record, seat.name, state.walls, post.now(), extra)
                     incomplete = "incomplete turn state in record" if (state.turns is None or state.turn_open is None) else None
-                    if turns:
+                    # Usage the reader found outside every turn (Claude's unassigned_usage): unattributed ledger turns,
+                    # priced as any turn is, filed before the conversation's own turns so its last turn stays last.
+                    unassigned = list(getattr(state, 'unassigned_usage', ()) or ())
+                    if turns or unassigned:
                         qualify = getattr(reader, "price_turn", lambda turn, price: turn)
                         from .harness import key_prices
-                        launch_prices = [book.provenance.price(record, t.started, t.ended) for t in turns]
-                        turns = [key_prices.priced(qualify(t, price), price) for t, price in zip(turns, launch_prices)]
-                        measure = live and record == current and meter is not None and state.turn_open is False
+
+                        def priced(items):
+                            prices = [book.provenance.price(record, t.started, t.ended) for t in items]
+                            return [key_prices.priced(qualify(t, price), price) for t, price in zip(items, prices)]
+                        turns, unassigned = priced(turns), priced(unassigned)
+                        measure = (live and record == current and meter is not None and state.turn_open is False
+                                   and bool(turns))
                         figures = meter.result(turn_started=turns[-1].started) if measure else None
-                        written = book.ingest(seat.name, UNKNOWN, record, turns, self.store, figures, commit=False)
+                        written = book.ingest(seat.name, UNKNOWN, record, [*unassigned, *turns], self.store, figures,
+                                              commit=False)
                         if written:
-                            if live and record == current:
+                            if live and record == current and turns:
                                 meters[seat.name] = meter.next_turn(turns[-1].started, turns[-1].ended)
                             notices.append(("ledger", dict(seat=seat.name, record=record.name, turns=written)))
                     if incomplete or not span_remains:

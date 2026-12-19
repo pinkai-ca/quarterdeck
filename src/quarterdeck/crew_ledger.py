@@ -121,7 +121,7 @@ def _newest(book: Ledger) -> tuple[str | None, str | None]:
     """The latest end of a closed turn, compared as an instant across offsets; an open turn has no end and is left out.
     Any end that is not a time with an offset leaves the latest unknown, so it is unavailable rather than guessed."""
     latest = None
-    for (ended,) in book.db.execute("SELECT ended FROM turns WHERE ended IS NOT NULL"):
+    for (ended,) in book.db.execute("SELECT ended FROM turns WHERE ended IS NOT NULL AND turn >= 0"):  # a turn of a conversation
         try:
             at = datetime.fromisoformat(ended) if isinstance(ended, str) else None
         except ValueError:

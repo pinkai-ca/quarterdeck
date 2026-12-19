@@ -990,9 +990,11 @@ class Ledger:
             f"SELECT {', '.join(TURN_COLUMNS)} FROM turns WHERE record = ?", (str(record),))}
         if isinstance(machine, Machine):
             # The service meter covers the interval since the last ingest. It cannot split CPU among coalesced turns.
-            if sum(turn.index not in known for turn in turns) > 1:
+            # Unattributed usage outside every turn (a negative index) is no turn of the program: it takes no CPU.
+            own = [turn for turn in turns if turn.index >= 0]
+            if sum(turn.index not in known for turn in own) > 1:
                 machine = replace(machine, cpu_seconds=None, cpu_measured=False, program_cpu={}, earlier_child=False)
-            machine = {turns[-1].index: machine} if turns else {}
+            machine = {own[-1].index: machine} if own else {}
         changed = 0
         for turn in turns:
             previous = known.get(turn.index)
@@ -1181,8 +1183,8 @@ class Ledger:
 def attribution(store: Store, seat: str, turn: Turn) -> str:
     """The order a turn is charged to: the one closed by a report sent in the turn, the one claimed
     with an ack, else the seat's only open order at the time; failing all, unattributed."""
-    if turn.ended is None:
-        return UNATTRIBUTED  # law: every-turn-accounted
+    if turn.ended is None or turn.index < 0:
+        return UNATTRIBUTED  # law: every-turn-accounted; usage outside every turn (a negative index) has no order proved
     messages = store.all()
     closing = [m for m in messages if m.kind == "report" and m.sender == seat and m.re
                and turn.started is not None and turn.started <= m.at <= turn.ended]

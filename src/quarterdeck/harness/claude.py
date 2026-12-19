@@ -3109,6 +3109,9 @@ class _ClaudeState(State):
     own_watch_completion: datetime | None = None
     unrecorded_hold: str | None = None  # queued input whose text is not recorded waits (QueueHold)
     unrecorded_queued: int = 0  # how many of queued are that input (idle: queue-unrecorded when they are all of it)
+    # Usage the record holds outside any turn this reader opened, or an unreadable line there, as unattributed ledger
+    # turns (_Reader.unassigned_turns): negative indexes, never a turn of the conversation, never charged to an order.
+    unassigned_usage: tuple[Turn, ...] = ()
 
 
 def own_watch_completion(state, task_queue, background) -> datetime | None:
@@ -3344,6 +3347,11 @@ class _Reader(JsonLinesReader):
         self.mixed_remote = False  # the measured mixed Remote Control input row: a named hold for the record's life
         self.walls = []
         self.extra_usage = []
+        # Usage outside any open turn, by its step's key in first-seen order: (tokens, time, model). An unreadable line
+        # there is one step of unknown usage. Never added to a turn of the conversation (law: every-turn-accounted).
+        self.unassigned = {}
+        self.unread_steps = 0  # unreadable lines and rows not taken, each one step of unknown usage
+        self.turn_steps = set()  # every step key a turn has counted: never counted again outside it
         self.notice_input = None  # accounting candidate only: a notice cannot open a turn
         self.chain_tip = None  # (uuid, time) of the last complete main-chain row of this session, where proved
         self.chain_parent = None  # the chain tip before the row being taken
@@ -3516,12 +3524,14 @@ class _Reader(JsonLinesReader):
             state = replace(state, active_tools=native.active_tools,
                             pending_tools=state.pending_tools if tools_held or state.pending_tools != base_pending
                             else native.pending_tools)
-        if self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold or unrecorded:
+        if (self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold or unrecorded
+                or self.unassigned):
             state = _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
                                  input_hold=held, queue_holds=queue_holds, error_hold=error_hold,
                                  own_watch_completion=own_completion,
                                  unrecorded_hold=unrecorded,
-                                 unrecorded_queued=(state.queued or ()).count(UNRECORDED) if unrecorded else 0)
+                                 unrecorded_queued=(state.queued or ()).count(UNRECORDED) if unrecorded else 0,
+                                 unassigned_usage=self.unassigned_turns())
         if (closed is not None and state.turn_open is False and state.queued == () and error_hold is None
                 and held is None and absorbed is None and own_completion is None
                 and state.queue_error == closed.reason
@@ -4205,10 +4215,25 @@ class _Reader(JsonLinesReader):
             self.unknown_tools(*gap)
             gap = next(diagnostics, None)
 
+    def unassigned_turns(self) -> tuple:
+        """Each step of usage outside any open turn as one ledger turn: a negative index in first-seen order (stable
+        as the record grows; an entry a turn later claimed keeps its place, empty), its own row's time as start and
+        end, or none (no duration either way), no input, so it is charged to no order."""
+        return tuple(Turn(index=-(position + 1), started=at, ended=at, input='', reply='', model=model, tokens=tokens,
+                          timed=False)
+                     for position, (tokens, at, model) in enumerate(self.unassigned.values()))
+
     def unknown_tools(self, *diagnostic) -> None:
         """A complete line of the record that could not be read, or a row not taken: it may have been an enqueue or a
-        departure, so an open hold can no longer close, and one opened later cannot either."""
+        departure, so an open hold can no longer close, and one opened later cannot either. It may also have carried
+        usage: one step of unknown usage, on the open turn, or outside every turn as unattributed (never zero)."""
         super().unknown_tools(*diagnostic)
+        step = ('unread', self.unread_steps)
+        self.unread_steps += 1
+        if self.open is not None:
+            self.open["usage"][step] = Tokens.unknown()
+        else:
+            self.unassigned[step] = Tokens.unknown(), None, None  # no time, model or pool is inferred for it
         self.queued_compaction = self.plan_limit_at = None
         self.chain_tip = None  # an unread line, or a row not taken, may have been the chain's next row
         self.unaccountable('an unreadable row')
@@ -4594,6 +4619,12 @@ class _Reader(JsonLinesReader):
         if self.open is None:
             if any(block.get('type') == 'tool_use' for block in message.get('content') or []):
                 self.tools_known = False  # an out-of-turn call is not absent execution
+            # Its usage is kept, as a turn's own steps are, but outside every turn: unattributed, never discarded.
+            # A step a turn already counted is never counted again here. Its time is its own row's, or none.
+            key = message.get("id") or entry.get("requestId") or entry.get("uuid") or ('row', len(self.unassigned))
+            measured = usage_tokens(message.get("usage"))
+            if key not in self.turn_steps and (key not in self.unassigned or measured.complete):
+                self.unassigned[key] = measured, when(entry.get("timestamp")), self.model
             return
         answer_end = (message.get('stop_reason') == 'end_turn' and message.get('role') == 'assistant'
                       and entry.get('error') is None and self.content_known(content, 'assistant'))
@@ -4618,6 +4649,12 @@ class _Reader(JsonLinesReader):
         measured = usage_tokens(message.get("usage"))
         if key not in self.open["usage"] or measured.complete:
             self.open["usage"][key] = measured
+        self.turn_steps.add(key)
+        if key in self.unassigned:
+            # First seen outside every turn, now proved this turn's step: the turn counts it, and the outside entry
+            # keeps its place (its index never moves) with nothing in it, so the step is never counted twice.
+            _, at, model = self.unassigned[key]
+            self.unassigned[key] = Tokens(), at, model
         for block in message.get("content") or []:
             if block.get("type") == "tool_use":
                 name = block.get('name', '?')

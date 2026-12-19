@@ -15,6 +15,8 @@ from .harness import reader_stamp
 from .harness.base import record_fingerprint
 from .order_attribution import Threads, Verdict, moment
 
+OUTSIDE_TURNS = 'usage the record holds outside every turn: no order is proved for it'
+
 OUTSIDE_RUNTIME = 'legacy binding outside the runtime, no saved fingerprint'
 
 
@@ -230,7 +232,8 @@ class Attribution:
         by_record, by_seat = defaultdict(list), defaultdict(list)
         for row in rows:
             by_record[row['record']].append(row)
-            by_seat[row['seat']].append(row)
+            if row['turn'] >= 0:  # usage outside every turn is no turn interval of its seat
+                by_seat[row['seat']].append(row)
         excluded = {record for record in by_record
                     if not Path(abspath(record)).is_relative_to(Path(abspath(runtime)))}
         graph = Threads(store) if framework is not None else None
@@ -342,7 +345,8 @@ class Attribution:
         for values in self.db.execute('SELECT record,turn,seat,started,ended FROM turns ORDER BY record,turn'):
             row = dict(zip(('record', 'turn', 'seat', 'started', 'ended'), values))
             by_record[row['record']].append(row)
-            by_seat[row['seat']].append(row)
+            if row['turn'] >= 0:  # usage outside every turn is no turn interval of its seat
+                by_seat[row['seat']].append(row)
         invalid = {row[0] for row in self.db.execute('''SELECT DISTINCT t.record FROM turns t
             LEFT JOIN turn_attribution a ON a.record=t.record AND a.turn=t.turn
             WHERE a.valid IS NULL OR a.valid=0''')}
@@ -403,6 +407,9 @@ class Attribution:
         return written
 
     def replay_row(self, record, row, turns, by_seat, graph, inputs, error, *, bounds=None):
+        if row['turn'] < 0:  # usage the record holds outside every turn: no order is proved for it
+            return self.put(row, [], Verdict('unassociated', (), OUTSIDE_TURNS))
+        turns = [t for t in turns if t['turn'] >= 0]  # nor does it bound a turn's interval
         received = []
         overlap = False
         a,b = moment(row['started']), moment(row['ended'])
