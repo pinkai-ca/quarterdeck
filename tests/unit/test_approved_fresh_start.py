@@ -18,6 +18,7 @@ from quarterdeck import (
 )
 from quarterdeck.door import Door
 from quarterdeck.harness.base import Screen
+from quarterdeck.harness.types import ActiveTool
 from quarterdeck.post_threads import INDEXED_LAUNCH_DETAIL, index_rows
 from quarterdeck.seat import FreshPreflight
 from quarterdeck.service import Service
@@ -636,7 +637,11 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
 
     monkeypatch.setattr(counted_approval, '_enqueue_seat', spy_seat)
     assert provenance.provider_route(r.seat.pool)  # the operations launch kept the worker's route beside it
+    chosen = Tmux.for_ship(r.ship).socket
+    assert read_sockets == []
     form = cli.relaunch(r.ship, 'worker', False, approval_form=True)
+    assert read_sockets == [chosen] and not seen and not _filed(runtime)
+    assert not _state_files(runtime) and not handoff_refresh.records(runtime)
     fields = counted_approval.parse(form)
     assert (fields['caller'], fields['target'], fields['reply']) == ('uhura', 'worker', hand.id)
 
@@ -696,7 +701,7 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
         ask_origin(dict(bound, pane='%9'))
     assert str(error.value) == approval_words.words('origin')
     assert seen == [] and _filed(runtime) == [] and _state_files(runtime) == []
-    assert read_sockets == []
+    assert read_sockets == [chosen]  # no additional screen for rejected orders
     # Check the same turn and binding that filing will read.
     candidate, why = handoff_refresh.explicit_handoff(r.seat, store, expected=hand.id)
     assert candidate is not None, why
@@ -712,10 +717,9 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
     monkeypatch.setattr(servicemod, 'request', filing)
     assert cli.relaunch(r.ship, 'worker', False, approval=good.id) == filed[0].name
     assert seen == ['uhura']
-    chosen = Tmux.for_ship(r.ship).socket
     assert seated and all(one.tmux.socket == chosen for one in seated)
     assert chosen != str(runtime / 'tmux.sock') and chosen != str(ship_socket(r.ship))
-    assert read_sockets == [chosen]
+    assert read_sockets == [chosen, chosen]  # filing must obtain its own reading
     path = filed[0]
     payload = json.loads(path.read_text())
     meta = request_queue.metadata(path)
@@ -1057,7 +1061,12 @@ def test_a_renewed_handoff_confirms_and_retires_through_its_index(world, monkeyp
     _rebind(w.seat)
     again, why = handoff_refresh.explicit_handoff(w.seat)
     assert why is None and again[1].id == second.id and again[2]['turn'] == chosen[2]['turn']
-    form = counted_approval.render(w.seat)
+    with monkeypatch.context() as preview:
+        preview.setattr(w.seat, 'join', _forbid('publish join'))
+        preview.setattr(w.seat, 'record', _forbid('discover resume record'))
+        preview.setattr('quarterdeck.record_owner.register', _forbid('register record'))
+        form = counted_approval.render(w.seat)
+    assert form == counted_approval.canonical(counted_approval.binding(w.seat))
     good = w.svc.store.new('order', 'kirk', post.SHIP, form)
     assert counted_approval.order_matches(w.seat, good)
     origin = counted_approval._launch_origin(w.seat.ship, 'uhura')
@@ -1070,6 +1079,14 @@ def test_a_renewed_handoff_confirms_and_retires_through_its_index(world, monkeyp
     screen = Door(w.seat).screen()
     assert counted_approval.takeover_allowed(w.seat, acting)
     assert counted_approval.bound_refusal(w.seat, acting, w.svc.store, screen, again) is None
+    # A form and a matching order cannot preserve readiness past a changed final reading.
+    with monkeypatch.context() as drift:
+        drift.setattr(idle, 'execution', lambda seat, state: replace(
+            tools(seat, state), active_tools=(ActiveTool('private-sentinel'),)))
+        with pytest.raises(ShipError) as error:
+            counted_approval.require_admission(w.seat, acting)
+        assert str(error.value) == approval_words.words('active-tools')
+        assert not handoff_refresh.records(w.svc.runtime) and not w.calls
     counted_approval.require_admission(w.seat, acting)
     w.seat._counted_act = acting
     seen = {}
@@ -1520,7 +1537,8 @@ def test_earlier_delivery_and_intermediate_reply_index_do_not_receipt_the_reques
     compaction.tick(seat)
     _stand_counted(seat)
     _rebind(seat)
-    form = counted_approval.render(seat)
+    # Even a previously issued order matching every saved field cannot make up for the missing receipt.
+    form = counted_approval.canonical(counted_approval.binding(seat))
     assert counted_approval.parse(form)['reply'] == second.id
     good = w.svc.store.new('order', 'kirk', post.SHIP, form)
     monkeypatch.setattr(counted_approval, '_enqueue_seat', lambda *_: seat)
@@ -1529,6 +1547,9 @@ def test_earlier_delivery_and_intermediate_reply_index_do_not_receipt_the_reques
     paths = [compaction.path(runtime, seat.name), delivery_hold.path(runtime, seat.name), seat.trusted / 'launch.json']
     before = [path.read_bytes() for path in paths]
     assert handoff_refresh.explicit_handoff(seat, expected=second.id) == (None, approval_words.RESUME_UNPROVED)
+    with pytest.raises(ShipError) as preview:
+        counted_approval.render(seat)
+    assert str(preview.value) == approval_words.words('resume')
     with pytest.raises(ShipError) as error:
         request_queue.enqueue(runtime, 'relaunch', dict(
             seat=seat.name, resume=False, route=counted_approval.ROUTE, approval=good.id, caller='uhura',
@@ -1540,7 +1561,7 @@ def test_earlier_delivery_and_intermediate_reply_index_do_not_receipt_the_reques
 
 
 
-# A refusal at any of the three boundaries must retain the first failed predicate.
+# A refusal at any approval boundary must retain the first failed predicate.
 # The independent fragments check both the diagnosis and what the operator can do.
 @pytest.mark.parametrize('label,reason,action', [
     ('human-session', 'human-owned', 'owner'),
@@ -1571,8 +1592,8 @@ def test_earlier_delivery_and_intermediate_reply_index_do_not_receipt_the_reques
     ('binding-invalid', 'no longer current', 'new handoff'),
     ('posting-turn', 'posting turn', 'new handoff'),
     ('idle-not-tools-unknown', 'sole hold', 'ordinary readiness'),
-    ('active-tools', 'tool is still active', 'work to finish'),
-    ('open-tool', 'call is still open', 'work to finish'),
+    ('active-tools', 'lists an active tool', 'work to finish'),
+    ('open-tool', 'lists an open tool call', 'work to finish'),
     ('no-completed-turn', 'no completed turn', 'posting turn to finish'),
     ('last-turn-open', 'no confirmed end', 'completion'),
     ('report-after-turn', 'end of the posting turn', 'new handoff'),
@@ -1605,8 +1626,9 @@ def test_first_readiness_reason_survives_filing_dispatch_and_last_admission(tmp_
     monkeypatch.setattr(compaction, 'load', lambda *_: {})
     calls = []
 
-    def refuse(target, journal, store, selected, shown):
+    def refuse(target, journal, store, selected, shown, *, read_only=False):
         assert target is seat and selected is candidate and shown is screen
+        assert read_only == (not calls)  # form only
         calls.append(label)
         return label
 
@@ -1614,6 +1636,9 @@ def test_first_readiness_reason_survives_filing_dispatch_and_last_admission(tmp_
     expected = approval_words.words(label)
     assert expected.startswith('approved fresh start refused. ') and 'private-sentinel' not in expected
     assert reason in expected and action in expected.split('. ', 2)[-1]
+    with pytest.raises(ShipError) as preview:
+        counted_approval.render(seat)
+    assert str(preview.value) == expected and not handoff_refresh.records(tmp_path)
     with pytest.raises(ShipError) as filed:
         request_queue.enqueue(tmp_path, 'relaunch', _marked(resume=False, origin=meta['origin']))
     assert str(filed.value) == expected and not _filed(tmp_path) and not _state_files(tmp_path)
@@ -1622,11 +1647,11 @@ def test_first_readiness_reason_survives_filing_dispatch_and_last_admission(tmp_
     monkeypatch.setattr(handoff_refresh, 'explicit_handoff', _forbid('admission selected twice'))
     with pytest.raises(ShipError) as admitted:
         counted_approval.require_admission(seat, acting)
-    assert str(admitted.value) == expected and calls == [label] * 3
+    assert str(admitted.value) == expected and calls == [label] * 4
     logged = []
     monkeypatch.setattr(handoff_refresh, '_log_counted_refusal', lambda _, why: logged.append(why))
     assert handoff_refresh._takeover_problem(seat, acting, {}, None, candidate, screen) == expected
-    assert calls == [label] * 4 and logged == [label]
+    assert calls == [label] * 5 and logged == [label]
 
 
 @pytest.mark.parametrize('reason', [
@@ -1753,3 +1778,77 @@ def test_admission_recheck_preserves_only_known_approval_words(world, monkeypatc
     assert approval_words.failure(problem, 'preflight') == why
     problem.__cause__ = ShipError('private-sentinel')
     assert approval_words.failure(problem, 'preflight') == approval_words.words('preflight')
+
+
+@pytest.mark.parametrize('problem,expected', [
+    ('unknown plus active', 'The record still lists an active tool. Wait for the work to finish and check readiness again.'),
+    ('unknown plus open', 'The record still lists an open tool call. Wait for the work to finish and check readiness again.'),
+    ('no pin', 'The compaction reading is unknown. Have Operations verify the session record first.'),
+    ('unreadable', 'The compaction reading is unknown. Have Operations verify the session record first.'),
+    ('no screen', 'The current screen cannot be verified. Wait for a clear screen and check again.'),
+    ('changed revision', 'Readiness changed while preparing the form. Check the current request and readiness again.'),
+    ('unknown alone', None),
+])
+def test_form_reads_current_tools_and_screen_without_registering_or_spending(world, monkeypatch, problem, expected):
+    seat, runtime = world.seat, world.svc.runtime
+    request, handoff = explicit_proved(world, monkeypatch)
+    screen = Screen('synthetic', '', working=False)
+    monkeypatch.setattr(Door, 'screen', lambda _: screen)
+    assert compaction.arm(seat, **compaction.prepare_ready(seat, request.id, handoff.id))
+    world.source[0].result()
+    world.source[0].finish()
+    execution = idle.execution
+
+    def unknown(target, state):
+        return replace(execution(target, state), pending_tools=None, active_tools=(), open_tool=None)
+
+    monkeypatch.setattr(idle, 'execution', unknown)
+    compaction.tick(seat)
+    _stand_counted(seat)
+    _rebind(seat)
+    fields = counted_approval.binding(seat)
+    assert fields['reply'] == handoff.id and fields['request'] == request.id
+    paths = [compaction.path(runtime, seat.name), delivery_hold.path(runtime, seat.name),
+             seat.trusted / 'launch.json', seat.trusted / 'record']
+    before = [path.read_bytes() for path in paths]
+    captured = []
+
+    def capture(door):
+        captured.append(door.seat)
+        return None if problem == 'no screen' else screen
+
+    def current_tools(target, state):
+        state = unknown(target, state)
+        if problem == 'unknown plus active':
+            return replace(state, active_tools=(ActiveTool('private-sentinel'),))
+        if problem == 'unknown plus open':
+            return replace(state, open_tool='private-sentinel')
+        return state
+
+    def unreadable():
+        raise OSError('private-sentinel')
+
+    monkeypatch.setattr(idle, 'execution', current_tools)
+    monkeypatch.setattr(Door, 'screen', capture)
+    monkeypatch.setattr(seat, 'join', _forbid('discovered a record'))
+    monkeypatch.setattr(seat, 'record', _forbid('published a record'))
+    monkeypatch.setattr('quarterdeck.record_owner.register', _forbid('registered a reader'))
+    monkeypatch.setattr(post.Store, 'write', _forbid('posted'))
+    monkeypatch.setattr(request_queue, 'enqueue', _forbid('filed'))
+    monkeypatch.setattr(handoff_refresh, '_save', _forbid('spent'))
+    if problem == 'no pin':
+        monkeypatch.setattr(seat, 'lookup_record', lambda: None)
+    elif problem == 'unreadable':
+        monkeypatch.setattr(seat, 'lookup_record', unreadable)
+    elif problem == 'changed revision':
+        monkeypatch.setattr(counted_approval, 'binding', lambda _: dict(fields, revision='previous'))
+
+    if expected is None:
+        assert counted_approval.render(seat) == counted_approval.canonical(fields)
+    else:
+        with pytest.raises(ShipError) as error:
+            counted_approval.render(seat)
+        assert str(error.value) == 'approved fresh start refused. ' + expected
+    assert captured == [seat]
+    assert [path.read_bytes() for path in paths] == before
+    assert not handoff_refresh.records(runtime) and not world.calls

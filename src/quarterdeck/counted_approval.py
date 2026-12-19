@@ -95,8 +95,7 @@ def _launch_origin(ship, name):
 
 
 def binding(seat) -> dict:
-    """The live ready binding the form has to match. Rendering reads these fields and nothing past them.
-    Dispatch and the last admission run the full readiness refusal on top of this."""
+    """The fields shared by the form, the stored order and each independent readiness check."""
     from . import compaction, record_owner
     _operations, systems = sole(seat.ship)
     if seat.name != systems:
@@ -157,8 +156,10 @@ def binding(seat) -> dict:
 
 
 def render(seat) -> str:
-    """The form for the live ready binding of the seat the command already holds. Nothing is posted."""
-    return canonical(binding(seat))
+    """Offer the form only for a proved ready reply. No registration, filing or use."""
+    fields = binding(seat)
+    _require_ready(seat, fields['reply'], form=fields)
+    return canonical(fields)
 
 
 def order_matches(seat, message, fields=None) -> bool:
@@ -337,14 +338,17 @@ def prepare_enqueue(runtime, data, context) -> dict:
     return dict(route=ROUTE, approval=approval, caller_origin=caller_origin, caller_proof=proof)
 
 
-def _require_ready(seat, expected):
+def _require_ready(seat, expected, *, form=None):
     from . import compaction, handoff_refresh
     from .door import Door
+    from .tmux import TmuxError
 
+    # Printing may consult a retained record, never discover or publish a join.
+    options = {'read_only': True} if form is not None else {}
     stage = 'evidence'
     try:
         store = post.Store(seat.ship.runtime)
-        candidate, why = handoff_refresh.explicit_handoff(seat, store, expected=expected)
+        candidate, why = handoff_refresh.explicit_handoff(seat, store, expected=expected, **options)
         if candidate is None:
             raise Refused(handoff_reason(why))
         stage = 'screen-unknown'
@@ -356,12 +360,15 @@ def _require_ready(seat, expected):
         if journal is None:
             raise Refused('request')
         stage = 'reading-unknown'
-        why = compaction.manual_ready_refusal(seat, journal, store, candidate, screen)
+        why = compaction.manual_ready_refusal(seat, journal, store, candidate, screen, **options)
         if why is not None:
             raise Refused(why)
+        if form is not None and (candidate[0].id != form['request']
+                                 or journal['attestation']['revision'] != form['revision']):
+            raise Refused('form-changed')
     except Refused:
         raise
-    except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ShipError, TmuxError, ValueError, TypeError, KeyError, AttributeError):
         raise Refused(stage) from None
 
 

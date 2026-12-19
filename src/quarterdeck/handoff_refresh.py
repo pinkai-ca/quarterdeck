@@ -473,7 +473,7 @@ def resume_carried(seat, launched, order, handoff, attempts=None) -> bool:
     return _resume_refusal(seat, launched, order, handoff, attempts) is None
 
 
-def _resume_refusal(seat, launched, order, handoff, attempts=None):
+def _resume_refusal(seat, launched, order, handoff, attempts=None, *, read_only=False):
     """One reading distinguishes the joined conversation from its request receipt."""
     from . import approval_words
     resume = getattr(launched, 'resume', None)
@@ -482,7 +482,7 @@ def _resume_refusal(seat, launched, order, handoff, attempts=None):
     if datetime.fromisoformat(launched.at) > handoff.at:
         return 'its counted handoff is stale: the posting launch is no longer current'
     try:
-        record = seat.record()
+        record = seat.lookup_record() if read_only else seat.record()
         session = seat.harness.session_id(record) if record is not None else None
     except (OSError, ValueError, AttributeError, ShipError):
         return approval_words.SESSION_UNPROVED
@@ -589,11 +589,11 @@ def threshold_reserves(seat, request, handoff, data):
             and override_stop.counts(seat.ship.runtime, seat.name, handoff))
 
 
-def explicit_handoff(seat, store=None, *, expected=None, own=None, uses=None):
+def explicit_handoff(seat, store=None, *, expected=None, own=None, uses=None, read_only=False):
     """Select from the live requests, then require this exact handoff's durable posting proof. ``uses`` is the
     calling check's own fresh reading of every use record, read once for that one check. A reply that disarm
     has released stays used here, including when ``expected`` names it. The stop's own check is ``published_keep``."""
-    candidate, why = _explicit_handoff(seat, store, expected=expected, own=own, uses=uses)
+    candidate, why = _explicit_handoff(seat, store, expected=expected, own=own, uses=uses, read_only=read_only)
     if candidate is None and expected is None and getattr(getattr(seat, 'spec', None), 'fresh_after_compactions', None):
         ordinary_fresh_notice(seat)  # refuse before choosing ordinary recovery; check again under admission
     return candidate, why
@@ -658,7 +658,7 @@ def _reply_proved_before_disarm(seat, expected) -> bool:
     return expected in [item for item in act.get('preserved') or () if isinstance(item, str)]
 
 
-def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authority=False):
+def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authority=False, read_only=False):
     from . import compaction, delivery_hold
 
     try:
@@ -713,7 +713,7 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
         if not (order.at < handoff.at and launch_at <= handoff.at):
             return None, 'its counted handoff is stale: the posting launch is no longer current'
         if order.at < launch_at:
-            if why := _resume_refusal(seat, launch, order, handoff):
+            if why := _resume_refusal(seat, launch, order, handoff, read_only=read_only):
                 return None, why
         if held is not None and held['request'] == order.id:
             if held['state'] in ('taken', 'failed') or held.get('started') and held['state'] == 'cancelled':
@@ -739,7 +739,7 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
                     or not resume_transition(runtime, seat.name, data, ending, order, handoff)):
                 from .approval_words import TRANSITION
                 return None, TRANSITION
-            if why := _resume_refusal(seat, launch, order, handoff):
+            if why := _resume_refusal(seat, launch, order, handoff, read_only=read_only):
                 return None, why
         if datetime.fromisoformat(evidence['at']) < handoff.at:
             return None, 'its counted handoff has no proved publication after its post'

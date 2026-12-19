@@ -465,8 +465,10 @@ brief and the open messages. Nothing is typed to clear a seat.
 
 One counted fresh start of the sole systems seat can be approved once by a prior
 order to ship from the captain or the desk. The sole operations seat files that
-order. `qd fresh <systems-seat> --approval-form` prints the live form and posts
-nothing. `qd fresh <systems-seat> --approval <full-order-id>` files that order
+order. `qd fresh <systems-seat> --approval-form` prints the live form only
+when the exact reserved handoff and the current manual readiness checks pass.
+It reads the existing record and screen without registering a record or posting
+anything. `qd fresh <systems-seat> --approval <full-order-id>` files that order
 through the service. An empty `--approval`, both flags together, `--release`,
 `--cancel` or a program pin is refused before anything is written. The service
 checks the full order, the live binding, readiness and the operations caller

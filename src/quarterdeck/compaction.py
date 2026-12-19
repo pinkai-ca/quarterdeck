@@ -408,22 +408,24 @@ class UnfinishedStart(ShipError):
     """The gate holds an earlier start of the seat (its launch is refused): a hold, never a failed reading."""
 
 
-def current(seat):
+def current(seat, *, read_only=False):
+    """Read the same launch and conversation. A form can only use an existing pin."""
     from .seat import LaunchUnreadable
     try:
         launched = seat.launched()
     except LaunchUnreadable:
         raise UnfinishedStart(UNFINISHED) from None
     try:
-        joined = seat.join()
-        if joined.record is None or record_owner.pinned_reader(seat, joined.record) != seat.spec.harness:
+        record = seat.lookup_record() if read_only else seat.join().record
+        reader = record_owner.lookup_reader if read_only else record_owner.pinned_reader
+        if record is None or reader(seat, record) != seat.spec.harness:
             raise ShipError('current owned record identity not proved')
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise ShipError('current launch/record identity unreadable') from error
     from .harness.claude_trial_proof import visible_hold
     if visible_hold(seat, launched):
         raise ShipError('compaction count unknown: reactive-compact held')
-    reading = seat.harness.compactions(joined.record)
+    reading = seat.harness.compactions(record)
     if reading.reason or reading.count is None or reading.state is None:
         raise ShipError(reading.reason or 'compaction count unknown')
     from . import idle
@@ -432,7 +434,7 @@ def current(seat):
         raise ShipError('saved resume does not name the joined native conversation')
     if seat.launched() != launched:
         raise ShipError('launch changed during compaction read')
-    return joined.record, reading, launched
+    return record, reading, launched
 
 
 class _PrefixUnproved(ShipError):
@@ -877,7 +879,7 @@ def manual_ready(seat, data, store, selected, screen):
     return manual_ready_refusal(seat, data, store, selected, screen) is None
 
 
-def manual_ready_refusal(seat, data, store, selected, screen):
+def manual_ready_refusal(seat, data, store, selected, screen, *, read_only=False):
     """manual_ready's proof, as the fixed label of the first predicate that differed, or None where it is proved.
 
     The predicates are evaluated in manual_ready's order, each only once and only where every earlier one held, so
@@ -923,7 +925,7 @@ def manual_ready_refusal(seat, data, store, selected, screen):
         return 'report-not-stored'
     if report.at < handoff.at:
         return 'report-before-handoff'
-    record, reading, launched = current(seat)
+    record, reading, launched = current(seat, read_only=True) if read_only else current(seat)
     if not reading.complete:
         return 'reading-incomplete'
     if not reading.turn:
