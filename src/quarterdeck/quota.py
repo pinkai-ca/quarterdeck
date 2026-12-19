@@ -177,6 +177,16 @@ def window_applies(scope, pool: str, group: str | None):
     return scope(group) if scope is not None and getattr(scope, "pool", pool) == pool else True
 
 
+def live_limit(seat):
+    """A launch-bound refusal without a reset. Only the current frame can speak for it."""
+    if getattr(getattr(seat, 'harness', None), 'limit_dialog', None) is None:
+        return None
+    from .door import Door
+
+    screen = Door(seat).screen()
+    return screen if screen is not None and screen.quota else None
+
+
 def current_walls(seat, book) -> list[str]:
     """Model-scoped wall reasons for display, without publishing the observed record join."""
     pool = seat.pool.name
@@ -507,7 +517,8 @@ def observe_screen(book, seat, screen, launched, now: datetime | None = None, *,
     The record's own quota errors are persisted beside it when the record is read; a banner the
     book already knows, from the record or from an earlier look, is not a new event.
     """
-    if screen is None or not screen.quota:
+    # A dialog without reset evidence would otherwise permanently close the entire pool.
+    if screen is None or not screen.quota or getattr(seat.harness, 'limit_dialog', None) is not None:
         return
     now = now or datetime.now(timezone.utc)
     event = seat.harness.quota_wall(screen.quota, now)

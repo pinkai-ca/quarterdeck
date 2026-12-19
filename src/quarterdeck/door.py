@@ -245,6 +245,14 @@ class Door:
     def read_frame(self, pane, text: str) -> Screen:
         """Interpret the captured frame with evidence specific to its launch."""
         read_launch = getattr(self.seat, 'launched', None)
+        dialog = getattr(self.harness, 'limit_dialog', None)
+        if read_launch is not None and dialog is not None:
+            launch = read_launch()
+            if (limit := dialog(text, pane, launch)) is not None:
+                pool = self.seat.pool
+                if (launch.pool == pool.name and pool.kind == 'subscription'
+                        and pool.provider == self.harness.native_provider):
+                    return limit
         if read_launch is not None and (wait_reader := provider_wait_reader(self.harness.name)):
             if wait := wait_reader(text, pane, read_launch):
                 return wait
@@ -423,6 +431,8 @@ class Door:
         default = UNKNOWN if getattr(self.seat, 'withdrawn_pool', None) is not None else self.seat.pool.name
         pool = declared_launch_pool(self.seat, launched, default)
         shown = self.harness.quota_wall(screen.quota, datetime.now(timezone.utc)) if screen and screen.quota else None
+        if shown is not None and getattr(self.harness, 'limit_dialog', None) is not None:
+            return f'{pool} {shown.reason} · reset unknown'
         # The service visits every door before it can file more post. Never spend
         # a busy timeout per seat before falling back to the visible banner.
         book = ledgermod.Ledger.reading(self.seat.ship.runtime / "ledger.sqlite", timeout=0)

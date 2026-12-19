@@ -21,7 +21,7 @@ from .. import durable
 from .base import Harness, program_version
 from .home import credential, key_environment, merged, ship_template
 from .json_record import when
-from .limits import Usage
+from .limits import Usage, Wall
 from .types import Box, Control, Credential, Interruption, Keys, Launch, Screen, Turn, _line_class
 from . import grok_models, grok_notice, grok_record, grok_screen, grok_usage, grok_workspace
 
@@ -568,6 +568,14 @@ class GrokHarness(Harness):
         except ShipError as error:
             return Usage((), datetime.now(timezone.utc), str(error), called=False)
         return grok_usage.billing(str(program or self.selected_program() or self.program), home, private_environment(home))
+
+    limit_dialog = staticmethod(grok_screen.weekly_dialog)
+    limit_reader = staticmethod(grok_record.LimitReader.read)
+
+    def quota_wall(self, text: str, at: datetime) -> Wall | None:
+        if text == grok_screen.WEEKLY:
+            return Wall('weekly', at, None, reason=text)
+        return None
 
     def screen(self, text: str) -> Screen:
         screen = grok_screen.read(text)

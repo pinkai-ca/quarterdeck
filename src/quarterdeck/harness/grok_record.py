@@ -235,7 +235,7 @@ class Reader(JsonLinesReader):
             self.end(at, event, ticks=ticks)
         elif kind == "retry_state":
             # A rate-limited retry names no window and no reset, and the program retries it: it does
-            # not prove the subscription spent, so it is no wall. Grok's spent allowance is its meter.
+            # not prove the subscription spent. The live weekly dialog and the meter are separate evidence.
             pass
         elif kind == "config_option_update":
             for option in event.get("configOptions", []):
@@ -293,3 +293,67 @@ class Reader(JsonLinesReader):
         if self.open is None and self.live_tools:
             state = replace(state, pending_tools=None)  # ended root does not supply a missing tool result
         return replace(state, turn_open=self.open is not None if self.execution_seen else None)
+
+
+# The three consecutive 1.0.77 updates while a tool is running. Paths are opaque
+# strings. Neither a checkpoint nor the end of compaction ends a tool or a turn.
+_COMPACT = (
+    ('auto_compact_started', dict(context_window=int, percentage=int, tokens_used=int, reason=str)),
+    ('compaction_checkpoint', dict(checkpoint_file=str, checkpoint_id=str, created_at=str,
+                                   prompt_index_at_compaction=int, schema_version=int)),
+    ('auto_compact_completed', dict(elapsed_ms=int, tokens_after=int, tokens_before=int, summary_preview=type(None))),
+)
+
+
+class LimitReader(Reader):
+    """A separate incremental proof for a covered composer. Do not broaden ordinary idle or billing."""
+
+    def __init__(self, record, snapshot=None):
+        self.step = 0
+        super().__init__(record, snapshot)
+
+    @classmethod
+    def read_snapshot(cls, record, snapshot):
+        state, turns = super().read_snapshot(record, snapshot)
+        if not snapshot.ends_newline or snapshot.line_count != len(snapshot.rows):
+            state = replace(state, pending_tools=None)
+        return state, turns
+
+    def take(self, row):
+        event = update(row) or {}
+        kind = event.get('sessionUpdate')
+        if not event or row['params'].get('sessionId') != self.record.parent.name:
+            self.tools_known = False
+        if self.step or kind == _COMPACT[0][0]:
+            expected, fields = _COMPACT[self.step]
+            if (kind == expected and self.open is not None and len(self.live_tools) == 1
+                    and self.pending.keys() == self.live_tools.keys()
+                    and event.keys() == fields.keys() | {'sessionUpdate'}
+                    and all(type(event[name]) is typ for name, typ in fields.items())):
+                self.step = (self.step + 1) % len(_COMPACT)
+                return
+            self.tools_known = False
+            self.step = 0
+        if kind in ('tool_call', 'tool_call_update'):
+            call = event.get('toolCallId')
+            item = self.calls.get(call) if isinstance(call, str) else None
+            if (not isinstance(call, str) or not call.strip()
+                    or kind == 'tool_call_update' and item is None
+                    or item and 'title' in event and event['title'] != item.result.name
+                    or item and item.finished and (kind == 'tool_call'
+                                                   or event.get('status') not in ('completed', 'failed'))):
+                self.tools_known = False
+        if kind == 'agent_message_chunk' and text_content(event.get('content')) is None:
+            self.tools_known = False
+        if kind == 'turn_completed' and self.open is None:
+            self.tools_known = False
+        super().take(row)
+
+    def state(self):
+        state = super().state()
+        if self.step:
+            state = replace(state, pending_tools=None)
+        if (not self.turns or any(not t.timed or t.started is None or t.ended is None
+                                  or not t.input or t.ended < t.started for t in self.turns)):
+            state = replace(state, queue_error='input or turn completion unproved')
+        return state

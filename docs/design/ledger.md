@@ -143,7 +143,7 @@ Native refusals live in `wall_events` with pool, reset and group; `wall_scopes` 
 | Claude Code 2.1.317 | API-error usage_limit_reached, rate_limit/rejected, future integer reset and known five_hour, seven_day, seven_day_sonnet or seven_day_opus type. Other rate errors/credits/overage remain unknown. |
 | Antigravity 1.5.x | Individual quota reached with its stated reset; other errors remain unknown. |
 | Codex 0.166.0 | Meter only; usage_limit_exceeded lacks a window/reset. |
-| Grok 1.0.77 | Meter only; retrying rate_limited lacks a window/reset. |
+| Grok 1.0.77 | Meter or the complete weekly limit dialog on the running subscription. The dialog gives no reset time, so it creates no lasting ledger event. A rate-limited retry alone proves neither the window nor exhaustion. |
 
 The paying adapter's `quota_scope(event, model)` decides applicability. General Claude windows/refusals constrain all models, named families only proved members. Google requires explicit model/group relations or all-model statements; its unestablished membership tables supply no guessed room/wall. An unplaced Google refusal holds its own observed model/execution, never the whole pool. Record model evidence precedes screen evidence. Downgrades that ignore saved Google scope restore their older whole-pool policy while running.
 

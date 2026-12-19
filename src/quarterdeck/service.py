@@ -4219,6 +4219,16 @@ class Service:
         if not seat.is_up:
             Service._clear_relaunch_retry(self, seat, 'pool move', keep_down=True)
             return
+        from .limit_dialog import Move
+        if (dialog := Move.observe(self, seat)) is not None:
+            if dialog.ready():
+                def move():
+                    if (proof := dialog.apply()) is not None:
+                        self._report_failover(seat, dialog.target, dialog.launch.pool, proof, returning=False,
+                                              cause=dialog.screen.quota)
+
+                Service._automatic_transition(self, seat, 'pool move', move, target=dialog.target)
+            return
         retry = self.__dict__.get('relaunch_retries', {}).get((seat.name, 'pool move'))
         if retry is not None and (retry.down or retry.inputs[0] != Service._relaunch_inputs(seat)):
             Service._clear_relaunch_retry(self, seat, 'pool move')
@@ -4847,15 +4857,21 @@ class Service:
                 return f'{seat.name} is already on {pool}, saved for later starts'
         if pool not in seat.declaration.pools or pool == seat.pool.name:
             return self.select(seat, pool)
-        if reason := relaunch_intent.held(seat):
-            return f'{seat.name} not moved: {reason}'
-        seat._accept_pool(seat.declaration.for_pool(pool), self.ship.pool(pool))
-        proved_record = None
 
         def wait(dimension, reason):
             meta.update(select_wait=True, select_origin=origin)
             self.request_wait = (dimension, f'move to pool {pool}: {reason}')
             return False
+
+        from .limit_dialog import Move
+        dialog = Move.observe(self, seat, pool)
+        if reason := relaunch_intent.held(seat):
+            if dialog is not None:
+                wait('limit-dialog', reason)
+                return None
+            return f'{seat.name} not moved: {reason}'
+        seat._accept_pool(seat.declaration.for_pool(pool), self.ship.pool(pool))
+        proved_record = None
 
         def ready():
             nonlocal proved_record
@@ -4881,7 +4897,17 @@ class Service:
             return True
 
         try:
-            return self.select(seat, pool, ready=ready)
+            if dialog is None:
+                return self.select(seat, pool, ready=ready)
+            if request_queue.launch_binding(seat) != origin:
+                return f'{seat.name} not moved: its launch changed or ended'
+            proof = dialog.apply() if dialog.ready() else None
+            if proof is None:
+                wait('limit-dialog', dialog.hold or 'limit move not admitted')
+                return None
+            self.report_pool_move(seat, f'moved to pool {pool} from {dialog.launch.pool} by qd set at its limit')
+            self.log('select', seat=seat.name, pool=pool, came_from=dialog.launch.pool, usage_unknown=False, proof=proof)
+            return f'{seat.name} moved to {pool} from {dialog.launch.pool} at its limit\n{proof}'
         except lifecycle.Busy:
             wait('lifecycle-busy', 'another lifecycle transition is in progress')
             return None

@@ -1135,8 +1135,11 @@ def limit_state(ship: Ship, selected: list[Seat | UnresolvedSeat], *, show_moves
                 if getattr(seat, 'withdrawn_pool', None) is not None:
                     continue  # its declared-source hold is reported independently of any wall
                 try:
+                    dialog = quota.live_limit(seat)
                     reasons = quota.current_walls(seat, book) if show_moves else None
-                    if not (quota.current_walled(seat, book) if reasons is None else reasons):
+                    if dialog and show_moves:
+                        reasons.insert(0, f'{seat.pool.name} {dialog.quota} · reset unknown')
+                    if not dialog and not (quota.current_walled(seat, book) if reasons is None else reasons):
                         continue
                 except ShipError:
                     continue  # a seat whose own record is refused: its own line names it
@@ -1161,8 +1164,13 @@ def limit_state(ship: Ship, selected: list[Seat | UnresolvedSeat], *, show_moves
                     if message := (program.blocked(seat.name, None)
                                    or program_holds.preview(seat.name, hold, source, chosen)):
                         moves.append(message)
-                if show_moves and len(seat.spec.pools) > 1:
+                if show_moves and (dialog or len(seat.spec.pools) > 1):
                     decision, observed = move_hold.wall_reading(seat)
+                    if dialog:
+                        destination = f'next eligible pool {chosen}' if chosen else 'no eligible destination'
+                        detail = f' · {decision}' if decision else ''
+                        moves.append(f'{seat.name} at limit ({reasons[0]}) · {destination}{detail}')
+                        continue
                     if decision and observed:
                         cap = '; '.join(dict.fromkeys(reason.split(' · ', 1)[0] for reason in reasons))
                         moves.append(f'{seat.name} at limit ({cap}) · {decision}')

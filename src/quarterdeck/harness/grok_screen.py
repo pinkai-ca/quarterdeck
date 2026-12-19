@@ -878,3 +878,41 @@ def question_cleared(text: str) -> bool:
     prompt = rows[footer_at - 1].rstrip(" ")
     return (prompt.startswith("  │ ❯ ") and prompt.endswith("│")
             and not prompt[len("  │ ❯ "):-1].strip())
+
+
+WEEKLY = 'weekly limit reached'
+_WEEKLY_ROWS = (
+    '  ┃',
+    '  ┃  You hit your weekly limit.',
+    '  ┃',
+    '  ┃',
+    '  ┃  1 (○) Upgrade tier      Upgrade to a higher tier for more usage',
+    '  ┃  2 (○) Buy more credits  Purchase credits to keep using Grok Build',
+    '  ┃  3 (○) Try Again         Resubmit the last prompt once you have usage again',
+    '  ┃',
+    '  ┃  ↑/↓ navigate · y copy'.ljust(301) + 'Enter:submit',
+    '  ┃',
+    '',
+    '  Tab:next answer  │  Esc:scrollback  │  Shift+x:dismiss',
+    '',
+)
+
+
+def weekly_dialog(text, pane, launch):
+    """The measured terminal bottom, including the final blank row and right-aligned submit hint."""
+    if (getattr(pane, 'width', None) != 319 or getattr(launch, 'version', None) != '1.0.77'
+            or getattr(launch, 'harness', None) != 'grok' or pane.id != launch.pane
+            or pane.pid != launch.pid or pane.dead is not False or pane.in_mode is not False):
+        return None
+    decoded = characters(text)
+    if decoded is None:
+        return None
+    plain, _ = decoded
+    rows = plain.removesuffix('\n').split('\n')
+    if (len(rows) != pane.height or not lf_layout(plain)
+            or any(len(row) > pane.width for row in rows[-len(_WEEKLY_ROWS):])
+            or tuple(row.rstrip(' ') for row in rows[-len(_WEEKLY_ROWS):]) != _WEEKLY_ROWS):
+        return None
+    # A visible queue still holds. No composer, no safe answer and no typing permission.
+    queued = any(row.lstrip().startswith('▾ Queued') for row in rows[:-len(_WEEKLY_ROWS)])
+    return Screen(plain, box=None, quota=WEEKLY, queued=int(queued))

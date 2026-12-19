@@ -143,6 +143,10 @@ def _transitional(method):
     return wrapper
 
 
+class _MoveChanged(Exception):
+    """A guarded pool move lost its proof before retirement."""
+
+
 class StrictResumeHeld(ShipError):
     """A strict restart (Seat.strict_resume) that would not continue the conversation on its program and pin."""
 
@@ -965,7 +969,7 @@ class Seat:
         finally:
             book.close()
 
-    def failover_to(self, pool: str, *, ready=None, key_rule: bool = False) -> str | None:
+    def failover_to(self, pool: str, *, ready=None, key_rule: bool = False, recheck=False) -> str | None:
         """Preserve the source before selecting another program or paying pool. ``key_rule``: an automatic move, whose
         key must still be admitted by the key rule when the destination is about to be committed."""
         from . import program_holds
@@ -973,6 +977,21 @@ class Seat:
         with self._lifecycle(automatic=ready is not None, resting_clear=True):
             if not program_holds.policy(self).permits(self, pool):
                 return None  # a set or lift ordered against the lifecycle claim may change the choice
+            if recheck:
+                if ready is None:
+                    raise ValueError('a final pool check requires a readiness proof')
+                with self._transition():
+                    self._admit_transition()  # exclude new selections before disarming any preparation
+                    if not ready():
+                        return None
+                    self._disarm_compaction()
+                    self._pool_recheck = ready
+                    try:
+                        return self._failover_to(pool, key_rule=key_rule)
+                    except _MoveChanged:
+                        return None
+                    finally:
+                        del self._pool_recheck
             if ready is not None:
                 if not ready():
                     return None
@@ -2912,6 +2931,13 @@ class Seat:
         that admission keeps every writer of a handoff, its reservation and its hold out until the stop. Here the
         launch must still be the guard's, and a handoff it did not see (none can appear) refuses, or under an
         override is voided too, before anything ends."""
+        # A covered-composer move also proves the very last frame, now under
+        # both the lifecycle claim and post admission, after preflight.
+        check = getattr(self, '_pool_recheck', None)
+        if check is not None:
+            if not check():
+                raise _MoveChanged()
+            self._pool_recheck = None  # only this old program, never a successor
         guard = getattr(self, '_down_guard', None)
         if guard is None or guard.get('checked'):
             return

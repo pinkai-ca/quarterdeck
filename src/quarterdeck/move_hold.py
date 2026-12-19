@@ -85,7 +85,7 @@ def _fresh(seat, target):
     return data
 
 
-NAMED = ('input-unknown', 'queue-unknown')  # holds whose exact name the wall reading shows
+NAMED = ('input-unknown', 'queue-unknown', 'limit-dialog')  # holds whose exact name the wall reading shows
 
 
 def _idle_reason(seat, data):
@@ -143,6 +143,8 @@ def wall_reading(seat):
         if category == 'record-missing':
             return 'record unavailable: no move weighed', True
         reason = _idle_reason(seat, data)
+        if category == 'limit-dialog':
+            return f'move held: {reason}', True
         return (f'{reason}: no move weighed' if reason else None), True
     except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError):
         # Other idle callers and older services only observed an idle guard, with no decision-stage evidence.
