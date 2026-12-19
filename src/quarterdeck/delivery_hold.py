@@ -384,6 +384,18 @@ def check_filed_handoffs(store, message, copies):
     return earlier, reason
 
 
+def _posting_identity(turn):
+    """Compare only identities recorded by open_turn. Never complete an older proof from the live join."""
+    from . import post
+    file_id = turn.get('file') if isinstance(turn, dict) else None
+    fields = ('record', 'conversation', 'turn', 'start', 'input_at')
+    if (not isinstance(file_id, list) or len(file_id) < 2
+            or any(type(value) is not int or value < 0 for value in file_id[:2])
+            or any(not isinstance(turn.get(key), str) or not turn[key] for key in fields)):
+        raise post.HandoffUnchecked('posting identity is incomplete')
+    return (turn['record'], file_id[:2], turn['conversation'], turn['turn'], turn['start'], _moment(turn['input_at']))
+
+
 def _replacement_reason(runtime, data, request, message, held, evidence):
     """Check this id's publication against the open posting turn. Never wait for a filed copy."""
     from . import compaction, handoff_refresh, override_stop, post
@@ -405,10 +417,11 @@ def _replacement_reason(runtime, data, request, message, held, evidence):
     if not handoff_refresh.threshold_reserves(seat, request, message, data):
         override_stop.load(runtime, name)  # counts also returns False for an unreadable override
         return 'no longer has a valid reservation'
-    turn = open_turn(seat)
-    if (not turn or not turn.get('start') or not turn.get('input_at') or seat.launched() != live):
+    posted = _posting_identity(evidence.get('turn'))
+    current = _posting_identity(open_turn(seat))
+    if seat.launched() != live:
         raise post.HandoffUnchecked('open posting turn cannot be verified')
-    if evidence.get('turn') != turn:
+    if posted != current:
         return 'belongs to a stale posting turn'
     attempts = post.Attempts(runtime)
     with post.reading_pass(attempts=attempts, fresh=True):

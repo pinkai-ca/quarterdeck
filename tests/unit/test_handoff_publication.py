@@ -660,6 +660,43 @@ def assert_unchecked(w, result):
     assert w.clock[0] == 0
 
 
+@pytest.mark.parametrize('damage', ['no turn', 'record', 'conversation', 'file', 'short file',
+                                    'invalid file', 'start', 'input_at', 'renewal file'])
+def test_incomplete_posting_identity_is_not_a_later_turn(posting, monkeypatch, damage):
+    w = posting
+    runtime, name = w.svc.runtime, w.seat.name
+    old = handoff(w)
+    if damage == 'renewal file':
+        from .test_approved_fresh_start import receipt, retarget
+        receipt(w, w.request, retarget(w, monkeypatch, post.now()))
+        old = handoff(w, body='Synthetic indexed renewal')
+    hold = state(w)
+    evidence = delivery_hold.publication(hold, old.id)
+    assert evidence['turn'] == delivery_hold.open_turn(w.seat)
+    if damage == 'no turn':
+        del evidence['turn']
+    elif damage == 'record':
+        evidence['turn']['record'] = ''
+    elif damage == 'short file':
+        evidence['turn']['file'].pop()
+    elif damage == 'invalid file':
+        evidence['turn']['file'][1] = None
+    elif damage == 'renewal file':
+        assert evidence['kind'] == delivery_hold.RESUME_KIND
+        del evidence['turn']['file']
+    else:
+        del evidence['turn'][damage]
+    delivery_hold.save(runtime, name, hold)
+    assert state(w) == hold  # general loading still accepts this older form
+    journal = compaction.load(runtime, name)
+    assert journal['reserved'] == old.id
+    monkeypatch.setattr(delivery_hold, 'prove', lambda *_: pytest.fail('second proof'))
+    monkeypatch.setattr(post, 'write_drop', lambda *_: pytest.fail('second drop'))
+    assert_unchecked(w, w.send(old.body, marked=True))
+    assert not post._own_drops(runtime, name)
+    assert state(w) == hold and compaction.load(runtime, name) == journal
+
+
 @pytest.mark.parametrize('damage', ['hold', 'turn', 'inventory', 'changed'])
 def test_indeterminate_publication_never_licenses_a_repost(posting, monkeypatch, damage):
     w = posting
