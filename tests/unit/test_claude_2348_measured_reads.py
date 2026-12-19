@@ -459,10 +459,17 @@ def test_without_the_counted_mark_the_counted_search_is_refused_as_before(tmp_pa
     assert hook.decide(marked(tmp_path), search_event(**COUNTED_SEARCH)) == (False, 'task-search-mode')
 
 
+@pytest.mark.parametrize('version', ['2.1.352-1', '2.1.352.0'])
+def test_a_malformed_neighbour_of_the_measured_release_is_refused_as_an_identity(version):
+    """Refused where the candidate is made (open_collector builds the collector's forms.Artifact), so no collector
+    ever holds one; the readers' own cases in this module keep these strings unread."""
+    with pytest.raises(ValueError, match='^invalid executable identity$'):
+        forms.Artifact(version, '1' * 64)
+
+
 @pytest.mark.parametrize('version, mark, counted', [
     ('2.1.348', True, False), ('2.1.352', False, True), ('2.1.351', False, False), ('2.1.353', False, False),
-    ('2.1.352-1', False, False), ('2.1.352.0', False, False), ('2.1.3520', False, False),
-    (CANDIDATE_VERSION, False, False),
+    ('2.1.3520', False, False), (CANDIDATE_VERSION, False, False),
 ])
 def test_the_collector_marks_each_search_for_its_measured_release_alone(tmp_path, version, mark, counted):
     seen = []
