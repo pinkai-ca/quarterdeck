@@ -105,7 +105,7 @@ def held(tmp_path, monkeypatch):
     def driver(*args):
         yield None, lambda case, *rest: case.encode()
 
-    def invoke(origin, program, scratch, qd, *, exercise, after_teardown, artifact, discovered):
+    def invoke(origin, program, scratch, qd, *, exercise, after_teardown, artifact, discovered, stopped_at=None):
         assert origin is ship and program == 'codex' and artifact == pin and discovered is True
         assert load(spend)['state'] == 'consumed' and load(spend)['qualification'] is None
         assert load(second)['result'] == 'attempting' and load(second)['teardown_pending'] is True

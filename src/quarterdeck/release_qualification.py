@@ -18,6 +18,23 @@ LABEL = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}')
 SHA256 = re.compile(r'[a-f0-9]{64}')
 FIXED_PREFIX = 'fixed-qualification-'
 REVIEWED_STATE = re.compile(r'reviewed-attempt-([1-9][0-9]*)\.json')
+# A held state's reason, from this closed set alone; null stays valid, as every state before them has it. The first
+# specific failure of an attempt stands; a new attempt starts with none. Only fixed words: no output, message or repr.
+CASE_UNKNOWN, OVERSIZED, PROVISIONAL = 'case outcome unknown', 'baseline record oversized', 'outcome not recorded'
+STAGE_REASONS = {  # daily_live.STAGES, each in the words the state keeps
+    'no-pool': 'no compatible pool', 'root': 'stopped at root', 'copy': 'stopped at copy',
+    'pool-changed': 'check pool changed', 'setup': 'stopped at setup', 'pool-staging': 'stopped at pool staging',
+    'fence': 'stopped at fence', 'stable-bundle': 'stopped at stable bundle',
+    'candidate': 'stopped at candidate installation', 'framework': 'stopped at framework installation',
+    'private-roots': 'stopped at private roots', 'server': 'stopped at private server',
+    'home': 'private home not in place', 'exercise': 'exercise did not finish', 'check': 'check did not finish',
+}
+DRIVER_EARLY, PREPARATION, DRIVER_LATE = ('driver failed before first case', 'case preparation failed',
+                                          'driver failed after cases')
+REFUSED, RETAINED, INCOMPLETE, UNCONFIRMED = ('refused before throwaway', 'throwaway retained', 'cases incomplete',
+                                              'teardown unconfirmed')
+REASONS = frozenset({CASE_UNKNOWN, OVERSIZED, PROVISIONAL, *STAGE_REASONS.values(), DRIVER_EARLY, PREPARATION,
+                     DRIVER_LATE, REFUSED, RETAINED, INCOMPLETE, UNCONFIRMED})
 
 
 class Held(ShipError):
@@ -117,7 +134,7 @@ def _checked_state(state, release, cases, measurement_contract, pool_route):
             or not isinstance(state.cases, dict) or not state.cases.keys() <= set(cases)
             or state.reserved is not None and state.reserved not in cases
             or state.used_date is not None and discovery.used_day(state.used_date) is None
-            or state.reason not in (None, 'baseline record oversized', 'case outcome unknown')
+            or state.reason is not None and state.reason not in REASONS
             or type(state.teardown_pending) is not bool
             or type(state.failures) is not int or not 0 <= state.failures <= 6
             or state.result not in ('', 'deferred', 'attempting', 'held', 'passed')):
@@ -311,40 +328,70 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                     return state.result
                 if state.failures or state.cases:
                     return 'unresolved'
-                save(replace(state, used_date=now.date().isoformat(), result='attempting', failures=1))
+                save(replace(state, used_date=now.date().isoformat(), result='attempting', failures=1, reason=None))
             elif state.reserved is not None or state.teardown_pending:
-                save(replace(state, result='held'))
+                # An attempt cut short: it holds, naming what it left open unless it already named its failure.
+                save(replace(state, result='held', reason=state.reason
+                             or (CASE_UNKNOWN if state.reserved is not None else UNCONFIRMED)))
                 return 'held'
             elif state.result == 'passed':
                 return 'passed'
-            elif (discovery.claim_day if claimed_day is None else _batch_claim(claimed_day, consume))(state, now, save) is None:
-                return 'deferred'
+            elif (discovery.claim_day if claimed_day is None else _batch_claim(claimed_day, consume))(
+                    state, now, lambda claim: save(replace(claim, reason=None) if claim.result == 'attempting'
+                                                   else claim)) is None:
+                return 'deferred'  # a new attempt never carries the last one's reason
+
+            stop = {}  # daily_live.invoke's first failure, as (stage, class), told before its teardown
+
+            def stopped_at(stage, kind):
+                stop.update(stage=stage, kind=kind)
+
+            def note(reason):
+                """The attempt's first specific failure, kept once; storage that fails never masks the failure."""
+                if state.reason is None:
+                    try:
+                        save(replace(state, reason=reason))
+                    except (OSError, ValueError, TypeError):
+                        pass
 
             def exercise(copied, tmux, executable, env):
-                with driver(copied, tmux, release, executable, env) as (prepare, measure, *diagnostics):
-                    for name in names:
-                        if name in state.cases:
-                            continue
-                        try:
-                            if prepare is not None:
-                                prepare(name, copied, tmux, executable, env)
-                            save(replace(state, reserved=name))
-                            observed = _evidence(measure(name, copied, tmux, executable, env))
-                        except BaseException as error:
-                            if state.reserved == name:
-                                reason = 'baseline record oversized' if isinstance(error, StartupOversized) else 'case outcome unknown'
-                                save(replace(state, result='held', reason=reason))
-                            if fixed and diagnostics and not os.path.lexists(folder.path / diagnostic):
-                                try:
-                                    discovery.write_record(folder.path, diagnostic, diagnostics[0](name, error))
-                                except (OSError, ValueError, TypeError):
-                                    pass  # diagnostic storage cannot replace the case failure or change its hold
-                            raise
-                        save(replace(state, reserved=None, cases={**state.cases, name: observed}))
+                entered = False
+                try:
+                    with driver(copied, tmux, release, executable, env) as (prepare, measure, *diagnostics):
+                        entered = True
+                        for name in names:
+                            if name in state.cases:
+                                continue
+                            try:
+                                if prepare is not None:
+                                    prepare(name, copied, tmux, executable, env)
+                                save(replace(state, reserved=name))
+                                observed = _evidence(measure(name, copied, tmux, executable, env))
+                            except BaseException as error:
+                                if state.reserved == name:
+                                    reason = OVERSIZED if isinstance(error, StartupOversized) else CASE_UNKNOWN
+                                    save(replace(state, result='held', reason=state.reason or reason))
+                                else:
+                                    note(PREPARATION)
+                                if fixed and diagnostics and not os.path.lexists(folder.path / diagnostic):
+                                    try:
+                                        discovery.write_record(folder.path, diagnostic, diagnostics[0](name, error))
+                                    except (OSError, ValueError, TypeError):
+                                        pass  # diagnostic storage cannot replace the case failure or change its hold
+                                raise
+                            save(replace(state, reserved=None, cases={**state.cases, name: observed}))
+                except BaseException:
+                    note(DRIVER_LATE if entered else DRIVER_EARLY)
+                    raise
 
             def teardown(removed):
                 outcome = 'attempting' if route is not None and removed else 'held'
-                save(replace(state, result=outcome, teardown_pending=not removed))
+                # The reason is written with the held result, so a cut after this write still names it.
+                reason = state.reason
+                if reason is None and outcome == 'held':
+                    reason = (STAGE_REASONS.get(stop.get('stage')) or (None if removed else RETAINED)
+                              or (INCOMPLETE if set(state.cases) != set(names) else PROVISIONAL))
+                save(replace(state, result=outcome, teardown_pending=not removed, reason=reason))
 
             try:
                 if discovered is None:
@@ -356,11 +403,12 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                     pin.verified()
                 save(replace(state, teardown_pending=True))
                 run = daily_live.invoke(origin, release.program, scratch, qd, exercise=exercise,
-                                        after_teardown=teardown, artifact=pin,
+                                        after_teardown=teardown, artifact=pin, stopped_at=stopped_at,
                                         **({'pool_name': pool} if pool else {}),
                                         **({'discovered': True} if discovered is not None else {}))
             except (OSError, ShipError):
-                outcome = replace(state, result='held')
+                outcome = replace(state, result='held',
+                                  reason=_kept(state.reason) or STAGE_REASONS.get(stop.get('stage')) or REFUSED)
                 if reviewed_attempt is not None:
                     publish(folder, state_name, asdict(outcome))
                 else:
@@ -369,7 +417,8 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
             _log_home(origin, release.program, run)
             passed = run.exit_code == 0 and run.retained is None and set(state.cases) == set(names)
             outcome = replace(state, result='passed' if passed else 'held', teardown_pending=run.retained is not None,
-                              failures=0 if passed else state.failures)
+                              failures=0 if passed else state.failures,
+                              reason=None if passed else _kept(state.reason) or _run_reason(run, state, names))
             if reviewed_attempt is not None:
                 publish(folder, state_name, asdict(outcome))
                 return outcome.result
@@ -377,13 +426,37 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
             return state.result
 
 
+def _kept(reason):
+    """An attempt's own specific reason, if it has one: the provisional word written at teardown is not one."""
+    return None if reason == PROVISIONAL else reason
+
+
+def _run_reason(run, state, names) -> str:
+    """Why a finished invocation did not pass, in fixed words, when its attempt named nothing more specific."""
+    stage = getattr(run, 'stopped', None)
+    if stage in STAGE_REASONS:
+        return STAGE_REASONS[stage]
+    home = getattr(run, 'home', None)
+    if isinstance(home, dict) and 'not private' in home.values():
+        return STAGE_REASONS['home']
+    if getattr(run, 'retained', None) is not None:
+        return RETAINED
+    if set(state.cases) != set(names):
+        return INCOMPLETE if getattr(run, 'exit_code', None) == 0 else STAGE_REASONS['exercise']
+    return STAGE_REASONS['exercise']
+
+
 def _log_home(origin, program, run) -> None:
-    """The qualification's private-home verdicts, by stage, in fixed words, into the service's log: its saved state
-    keeps its own format, and a 'not private' stage has already made the run fail (daily_live.invoke)."""
+    """The qualification's private-home verdicts, by stage, in fixed words, into the service's log, with where its
+    first failure stopped it and that failure's class (daily_live.STAGES, daily_live.FAILURE_CLASSES), never more: its
+    saved state keeps its own format, and a 'not private' stage has already made the run fail (daily_live.invoke)."""
     from .servicectl import append_log
+    stage, kind = getattr(run, 'stopped', None), getattr(run, 'stopped_class', None)
     try:
         append_log(origin.runtime, 'qualification-home', program=program, home=getattr(run, 'home', None),
-                   operator_home=bool(getattr(run, 'operator_home', False)))
+                   operator_home=bool(getattr(run, 'operator_home', False)),
+                   stage=stage if stage in daily_live.STAGES else None,
+                   failure=kind if kind in daily_live.FAILURE_CLASSES else None)
     except OSError:
         pass
 

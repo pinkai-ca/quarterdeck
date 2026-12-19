@@ -183,6 +183,8 @@ syncs the completed file before linking it at its final name without replacing
 an existing file, then syncs the containing directory. These two fixed syncs
 preserve the one-attempt claim and the paid-input reservations across a crash.
 
+A held qualification always names why, in fixed words from one closed set (`release_qualification.REASONS`); a state written before that set, with no reason, still reads as before. The first specific failure of an attempt stands, and a new attempt's claim starts with none. A case that cannot finish keeps `case outcome unknown` or `baseline record oversized`; a failure of the case driver outside any case, or of a case's preparation, names that. A stop before any case names the step of the throwaway's setup where `daily_live.invoke` stopped: no compatible pool, a changed pool, the root, the copy, the setup, the pool staging, the fence, the stable bundle, the candidate's installation, the framework's installation, the private roots, the private server or a home not in place. A throwaway left behind is named only when nothing earlier was. The teardown callback writes the reason together with the held result, so a stop cut short after it still says where it stopped. The service log's `qualification-home` line carries the same stage and the failure's class, both as fixed codes. Neither the state nor the log carries any output, message or repr, and a stop before any case never writes the first case's diagnostic record.
+
 A missing, active, overdue or imminent sweep reading
 defers the start. The guard reads the sweep again immediately before
 staging an action and before its one input. The exclusion starts five

@@ -64,6 +64,24 @@ class CheckRun:
     not_tested_tonight: bool = False
     home: dict[str, str] | None = None  # each stage's fixed verdict: 'private', 'not private' or 'not observed'
     operator_home: bool = False  # the named exception ran, in the operator's own home (OPERATOR_HOME)
+    stopped: str | None = None  # the STAGES code where its first failure ended it, or None
+    stopped_class: str | None = None  # that failure's FAILURE_CLASSES code, or None
+
+
+# Where an invocation's first failure ended it, in fixed codes: the pool choice, each setup step of the throwaway
+# before its private home, the private server, the home verdict, then the exercise or the check. Nothing else is
+# ever said of a failure here: its class is one of FAILURE_CLASSES, and no output, message or repr is carried.
+STAGES = ('no-pool', 'root', 'copy', 'pool-changed', 'setup', 'pool-staging', 'fence', 'stable-bundle', 'candidate',
+          'framework', 'private-roots', 'server', 'home', 'exercise', 'check')
+FAILURE_CLASSES = ('TmuxError', 'ShipError', 'OSError', 'other')
+
+
+def failure_class(error: BaseException) -> str:
+    """The fixed class of a failure: one of FAILURE_CLASSES, by type alone."""
+    for name, kind in (('TmuxError', TmuxError), ('ShipError', ShipError), ('OSError', OSError)):
+        if isinstance(error, kind):
+            return name
+    return 'other'
 
 
 # Every check's program runs in private roots of its own under its throwaway. The one exception is named, by program,
@@ -515,7 +533,7 @@ def week_used(program: str, runtime: Path) -> str | None:
 
 def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
            exercise=None, after_teardown=None, artifact=None, pool_name=None, discovered=False,
-           remote_test: str | None = None, remote_test_name: str | None = None) -> CheckRun:
+           remote_test: str | None = None, remote_test_name: str | None = None, stopped_at=None) -> CheckRun:
     """``qd check PROGRAM --minimal`` with every copied seat's workspace inside the throwaway.
 
     The workspace sits beside the copied ship, outside its folder and away from the originating project.
@@ -530,6 +548,9 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     remote control through this invocation's restarts and fresh Seats alone. Every exit closes it before the teardown
     and records the teardown on it apart; a close or a teardown record that fails makes the run unsuccessful. Without
     it, every seat of the throwaway launches with its remote control withheld.
+
+    ``stopped_at`` is told the first failure once, before the teardown, as (STAGES code, FAILURE_CLASSES code), so a
+    caller's teardown callback can keep it through a cut; the result carries the same pair.
     """
     from .check import check_pool
 
@@ -546,7 +567,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         raise ShipError('a discovered candidate needs a fixed exercise, the declared stable pin and its own digest')
     pool, _ = check_pool(scoped(origin), adapter)
     if pool is None:
-        return CheckRun(program, None, '', not_tested=_no_pool_reason(program))
+        return CheckRun(program, None, '', not_tested=_no_pool_reason(program), stopped='no-pool')
     parent = root / f"qd-daily-live-{secrets.token_hex(8)}"
     owned = None
     made = None  # the root this check made, by device and inode and creation token, carried to its removal
@@ -563,9 +584,12 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     ran = False
     claimed = None  # the agreed remote-control test this invocation holds, by its throwaway's token
     private = private_for(adapter)
+    stage = 'root'  # the step now running: a failure is told at this code, and the first one stands
+    stopped = None
     try:
         parent.mkdir(mode=0o700, parents=True, exist_ok=False)
         owned = parent
+        stage = 'copy'
         from . import pool_fence
         created_as = list(pool_fence._identity(parent.lstat()))  # the folder this check just made
         folder = parent / origin.folder.name
@@ -576,7 +600,9 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         original_layout = shipmod._from_text(declaration, origin.folder)
         if check_pool(scoped(original_layout), adapter)[0] != pool:
             not_tested = 'the declared check pool changed'
+            stage = 'pool-changed'
             raise ShipError(not_tested)
+        stage = 'setup'
         workspace = parent / 'workspace'
         workspace.mkdir(mode=0o700)  # a fresh writable folder, never the originating workspace
         declaration = shipmod.edit(declaration, 'ship', 'workspace', str(workspace))
@@ -594,16 +620,20 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
             remote.claim(origin, remote_test, remote_test_name or '', program, root=parent, token=creation["token"],
                          folder=folder)
             claimed = creation["token"]  # from here every exit closes it, before the teardown
+        stage = 'pool-staging'
         pool_fence.stage_copy(parent, folder, origin.folder, socket=None)  # before anything of it starts
         copied = shipmod.load(folder)
         # The copy left its runtime behind: make it as any ship's is made, fence first, before anything of it is
         # read or written. A private version home is made only inside a fenced runtime (_version_in_runtime).
+        stage = 'fence'
         shipmod.fence(copied)
+        stage = 'stable-bundle'
         if pool_name is not None and artifact is not None and origin.program_pins.get(program) == artifact:
             # A promoted route qualifies that artifact alone. Its former release may still be declared.
             shipmod._stage_program_pin(copied, program, artifact, copied.program_pins.get(program))
         else:
             shipmod.stage_program_pin(origin, copied, program)
+        stage = 'candidate'
         if discovered:
             staged = artifact.for_ship(folder)
             shipmod._stage_program_pin(copied, program, artifact, staged)
@@ -626,17 +656,20 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
                 declaration = shipmod.edit(declaration, section, 'sha256', pin.sha256)
             durable.replace_file(folder / 'ship.toml', declaration)
             copied = shipmod.load(folder)
+        stage = 'framework'
         if origin.code == "checkout":
             qd = qd or installed_qd(origin)
         else:
             qd = str(install.stage_disposable_copy(origin, copied))
         environment = None
+        stage = 'private-roots'
         if private:
             # After staging, with the origin's own HOME, so every pool resolves as it always has; before the server,
             # every probe and every program. They go with the throwaway at teardown.
             roots = private_roots(parent)
             environment = private_environment(parent, roots)
             home = {}
+        stage = 'server'
         tmux = open_private(parent, environment)
         socket = tmux.socket
         pool_fence.bind_socket(parent, folder, socket)  # the scratch names its server before the check starts
@@ -651,7 +684,9 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
             if exercise is None:
                 home['child'] = version_reading.private_verdict(env, roots, str(parent))
             if 'not private' in home.values():  # judged before anything runs: nothing runs outside its roots
+                stage = 'home'
                 raise ShipError('its private home was not in place before the check; nothing was run')
+        stage = 'check' if exercise is None else 'exercise'
         if exercise is None:
             completed = subprocess.run(
                 [qd, "--ship", str(folder), "check", program, "--minimal"],
@@ -670,12 +705,22 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
                         exercise(scoped(copied), tmux, qd, env)
             except Exception as error:
                 output = f'qualification exercise did not finish ({type(error).__name__})'
+                stopped = ('exercise', failure_class(error))
             else:
                 code = 0
     except (OSError, TmuxError, ShipError) as error:
         code = None
         output = _bounded(f"check did not finish: {error}")
+        stopped = stopped or (stage, failure_class(error))
+    except BaseException as error:  # not caught here; its stage is still told before the teardown below
+        stopped = stopped or (stage, failure_class(error))
+        raise
     finally:
+        if stopped is not None and stopped_at is not None:
+            try:  # told once, before the teardown, so the caller's teardown callback can keep it
+                stopped_at(*stopped)
+            except Exception:
+                pass  # a caller's record of the stop never keeps the throwaway from its cleanup below
         if folder is not None:
             try:
                 week = week_used(program, folder / shipmod.RUNTIME)  # read before the throwaway is removed
@@ -716,7 +761,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
             after_teardown(retained is None)
     return CheckRun(program, code, output, place=str(parent), socket=socket, retained=retained, week=week,
                     not_tested=not_tested, not_tested_tonight=not_tested is not None, home=home,
-                    operator_home=ran and not private)
+                    operator_home=ran and not private, stopped=None if stopped is None else stopped[0],
+                    stopped_class=None if stopped is None else stopped[1])
 
 
 def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRun],

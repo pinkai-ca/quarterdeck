@@ -1926,7 +1926,7 @@ def test_explicit_route_qualification_records_one_immediate_attempt(world, monke
 
         yield None, measure
 
-    def invoke(origin, program, scratch, qd, *, exercise, after_teardown, artifact, pool_name):
+    def invoke(origin, program, scratch, qd, *, exercise, after_teardown, artifact, pool_name, stopped_at=None):
         assert pool_name == 'local' and artifact == world.pins['candidate']
         runs.append(pool_name)
         if successful:
