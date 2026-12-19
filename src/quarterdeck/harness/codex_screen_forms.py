@@ -146,6 +146,15 @@ def plain_rest(screen, state, version, launched):
     status row indented two (STATUS_LINE, never the fast tier, the status line's own form by _status_wrapped) and the
     32-cell agents footer. No rule, count, terminal word, activity or activity time, working sign, interrupt marker,
     queue preview or item on any row, the status row included. Anything else is None: the record's unknown stands."""
+    if (state is None or state.turn_open is not False or state.pending_tools is not None or state.active_tools
+            or state.open_tool is not None or state.queued != () or state.queue_error):
+        return None
+    return () if plain_rest_capture(screen, version, launched) else None
+
+
+def plain_rest_capture(screen, version, launched) -> bool:
+    """Whether the Door's capture of the current launch is exactly 0.177.1's measured plain empty rest, as plain_rest
+    reads it, without the record: the launch, the capture's type, version and geometry, and every row (above)."""
     from .codex import (ACTIVITY, ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, FAST_STATUS_LINE, PLACEHOLDER,
                         STATUS_LINE, UNFRAMED_FOOTER, WORKING, _status_wrapped)
     from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
@@ -155,31 +164,28 @@ def plain_rest(screen, state, version, launched):
     if (version != PLAIN_REST_VERSION or type(screen) is not PlainRestCapture or screen.version != version
             or screen.frame_width != width or screen.box != '' or screen.working is not False or screen.unknown
             or screen.interruption is not None or screen.starting or screen.fresh is not None or screen.queued):
-        return None
+        return False
     current = launch_key(launched)
     if current is None or screen.launch_key != current or current[3] != version:
-        return None
-    if (state is None or state.turn_open is not False or state.pending_tools is not None or state.active_tools
-            or state.open_tool is not None or state.queued != () or state.queue_error):
-        return None
+        return False
     raw = screen.text.removesuffix('\n').split('\n')
     if len(raw) != height or any(row.rstrip(' ') != row.rstrip() for row in raw):
-        return None  # right padding other than ASCII spaces: not the measured form
+        return False  # right padding other than ASCII spaces: not the measured form
     if any(_cells(row) is None or _cells(row) > width for row in raw):
-        return None
+        return False
     rows = [row.rstrip(' ') for row in raw]
     blank, blank2, composer, gap, status, footer = rows[-6:]
     if blank or blank2 or gap or composer != '› ' + PLACEHOLDER:
-        return None
+        return False
     if footer != UNFRAMED_FOOTER or _cells(footer) != 32:
-        return None
+        return False
     if (not STATUS_LINE.match(status) or FAST_STATUS_LINE.match(status) or not status.startswith('  ')
             or status.startswith('   ') or not _status_wrapped([status], width)):
-        return None
+        return False
     for row in rows:
         if (COMPOSER_RULE.fullmatch(row.strip(' ')) or COUNT_FRAGMENT.search(row) or TERMINAL_WORD.search(row)
                 or ACTIVITY.match(row) or ACTIVITY_ELAPSED.search(row) or WORKING.search(row)
                 or 'esc to interrupt' in row or any(header in row for header in CODEX_PREVIEW)
                 or row.lstrip(' ').startswith(CODEX_ITEM)):
-            return None
-    return ()
+            return False
+    return True

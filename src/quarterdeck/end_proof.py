@@ -25,8 +25,10 @@ handoff proof in place of the waiting-input check. The other lifecycle checks st
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+import time
 
 from .harness import queue_witness as witnesses, record_file
+from .harness.json_record import RecordError
 from .ship import ShipError
 
 HUMAN = 'person'
@@ -236,8 +238,10 @@ def read(seat, verb: str) -> Reading:
         _held(seat, verb, 'Its screen is not at rest, so input may be waiting in its program')
     proved = ()
     if witness == witnesses.PREVIEW:
-        if (why := witnesses.preview(seat, screen, pane)) is not None:
+        if (why := witnesses.preview(seat, screen, pane, launched.version, state, launched)) is not None:
             _held(seat, verb, f'{why}, so input may be waiting')
+        if witnesses.record_first(program, launched.version):
+            _unconfirmed_hold(seat, verb)
         proved = witnesses.executables(launched)
         if proved is None:
             _held(seat, verb, witnesses.unproved(_act(verb)), look=False)
@@ -247,6 +251,18 @@ def read(seat, verb: str) -> Reading:
                    door.captured_text, proved, blind)
 
 
+def _unconfirmed_hold(seat, verb: str) -> None:
+    """A delivery the ship typed into this launch and has not yet settled may wait in the program unpreviewed."""
+    from . import pending
+    try:
+        open_journals = [proof for proof in pending.active(seat) if proof.same_launch(seat)]
+    except (RecordError, OSError, ValueError, KeyError, TypeError):
+        _held(seat, verb, 'Its pending deliveries cannot be read, so input may be waiting in its program')
+    if open_journals:
+        _held(seat, verb, 'A message the ship typed into it is not yet settled by its record, so input may be waiting '
+              'in its program')
+
+
 def require(seat, verb: str) -> Reading:
     """The proof, as the last step before the old window is closed, after every other hold of the act has passed:
     two whole readings, one after the other, must each show nothing waiting and must agree. Returns the reading, whose
@@ -254,6 +270,9 @@ def require(seat, verb: str) -> Reading:
     first = read(seat, verb)
     if (check := _LAST.get()) is not None:
         check(seat, verb)  # a route's own reading, between the two: the empty-input proof below stays the last step
+    launched = seat.launched()
+    if launched is not None and witnesses.record_first(launched.harness or seat.harness.name, launched.version):
+        time.sleep(witnesses.SETTLE_SECONDS)  # input the program holds unpreviewed surfaces in the second reading
     if read(seat, verb) != first:
         _held(seat, verb, 'What waits in its program changed while it was read, so input may be waiting',
               settle=True, look=False)

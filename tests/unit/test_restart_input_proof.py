@@ -561,7 +561,7 @@ def test_codex_whose_running_executable_is_not_proved_holds(codex_seat, monkeypa
 def test_codex_of_another_version_holds(tmp_path, monkeypatch):
     r = stand_in(tmp_path, monkeypatch, harness='codex', version='0.172.0')
     r.live['text'] = (FIXTURES / 'idle.txt').read_text()
-    held_unchanged(r, r.seat.restart, 'Codex 0.172.0', 'only Codex 0.166.0 has been read')
+    held_unchanged(r, r.seat.restart, 'Codex 0.172.0', 'only Codex 0.166.0 and Codex 0.177.1 have been read')
 
 
 def test_the_executable_proof_reads_the_bytes_the_process_runs(tmp_path, monkeypatch):
@@ -575,11 +575,71 @@ def test_the_executable_proof_reads_the_bytes_the_process_runs(tmp_path, monkeyp
     monkeypatch.setattr(queue_witness.os, 'readlink', lambda path: links.get(path) or real_readlink(path))
     monkeypatch.setattr(queue_witness.os, 'stat', lambda path, *a, **k: real_stat(links.get(path, path), *a, **k))
     monkeypatch.setattr(queue_witness, 'open', lambda path, mode: open(links.get(path, path), mode), raising=False)
-    assert queue_witness.executables(SimpleNamespace()) is None
+    launched = SimpleNamespace(version=queue_witness.CODEX_VERSION)
+    assert queue_witness.executables(launched) is None
     links['/proc/7/exe'] = str(fake) + ' (deleted)'
-    assert queue_witness.executables(SimpleNamespace()) is None
+    assert queue_witness.executables(launched) is None
     links['/proc/7/exe'] = str(tmp_path / 'bwrap')
-    assert queue_witness.executables(SimpleNamespace()) is None  # no Codex process runs: nothing is proved
+    assert queue_witness.executables(launched) is None  # no Codex process runs: nothing is proved
+
+
+# -- Codex 0.177.1: the record first, the ship's own unsettled deliveries, two readings a settle apart ---------------
+# Its screen forms are read in test_codex_177_queue_witness; here the witness's preview reading passes, so that only
+# the record-first steps decide.
+
+@pytest.fixture
+def codex_177_seat(tmp_path, monkeypatch):
+    r = stand_in(tmp_path, monkeypatch, harness='codex', version=queue_witness.CODEX_177, rows=77)
+    r.live['text'] = (FIXTURES / 'idle.txt').read_text()
+    monkeypatch.setattr(queue_witness, 'executables', lambda launched: ((4242, (1, 2, 3, 4, 5)),))
+    monkeypatch.setattr(queue_witness, 'preview', lambda *args: None)
+    r.sleeps = []
+    monkeypatch.setattr(end_proof, 'time', SimpleNamespace(sleep=r.sleeps.append))
+    return r
+
+
+def journals(monkeypatch, *found, error=None):
+    from quarterdeck import pending
+
+    def active(seat, include_terminal=False):
+        if error is not None:
+            raise error
+        return [SimpleNamespace(same_launch=lambda seat, same=same: same) for same in found]
+    monkeypatch.setattr(pending, 'active', active)
+
+
+def test_codex_0_177_1_with_nothing_unsettled_restarts_after_two_readings_a_settle_apart(codex_177_seat, monkeypatch):
+    r = codex_177_seat
+    journals(monkeypatch, False)  # a journal of an earlier launch is not this program's
+    proof = r.seat.restart()
+    assert r.live['killed'] == ['%1']
+    assert r.sleeps and set(r.sleeps) == {queue_witness.SETTLE_SECONDS}
+    assert 'input left in another Codex thread of the seat cannot be checked' in proof
+
+
+def test_codex_0_177_1_with_an_unsettled_delivery_of_its_launch_holds(codex_177_seat, monkeypatch):
+    journals(monkeypatch, True)
+    held_unchanged(codex_177_seat, codex_177_seat.seat.restart, 'not yet settled by its record')
+
+
+def test_codex_0_177_1_whose_deliveries_cannot_be_read_holds(codex_177_seat, monkeypatch):
+    from quarterdeck.harness.json_record import RecordError
+    journals(monkeypatch, error=RecordError('generated unreadable journal'))
+    held_unchanged(codex_177_seat, codex_177_seat.seat.restart, 'pending deliveries cannot be read')
+
+
+def test_codex_0_177_1_with_an_open_turn_holds(codex_177_seat, monkeypatch):
+    r = codex_177_seat
+    journals(monkeypatch)
+    r.source.begin('a turn still running', 'synthetic-model', 'high')
+    held_unchanged(r, r.seat.restart, 'may be waiting')
+
+
+def test_codex_0_166_0_keeps_its_readings_without_a_settle(codex_seat, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(end_proof, 'time', SimpleNamespace(sleep=sleeps.append))
+    codex_seat.seat.restart()
+    assert codex_seat.live['killed'] == ['%1'] and sleeps == []
 
 
 # -- the approved words for an open turn ------------------------------------------------------------------------------

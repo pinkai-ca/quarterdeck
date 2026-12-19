@@ -96,15 +96,18 @@ def test_each_measured_rest_settles_the_unknown_tool_state_to_nothing(cells):
 def test_the_existing_background_reading_is_unchanged_so_no_other_path_gains_a_rest():
     (_, _, _), events = second(seat_with(rows()))
     screen = events['screen']['screen']
-    # queue_witness.preview and the qualification diagnostics read background() alone: still nothing there.
+    # The qualification diagnostics read background() alone: still nothing there (queue_witness.preview reads it
+    # beside plain_rest_capture, which takes no record).
     assert NATIVE.background(screen, VERSION) is None and NATIVE.background_failure(screen, VERSION) == 'type'
     assert forms.plain_rest(screen, idle_state(), VERSION, current_launch()) == ()  # only with the record beside it
 
 
-def test_the_queue_hold_on_a_fresh_start_stays():
-    why = queue_witness.unread('codex', VERSION, 'a fresh start')
-    assert why is not None and 'does not show whether input is waiting' in why
+def test_the_queue_is_read_on_both_measured_releases_alone():
+    # 0.177.1's preview, record-first steps and executable digest: test_codex_177_queue_witness.
+    assert queue_witness.unread('codex', VERSION, 'a fresh start') is None
     assert queue_witness.unread('codex', '0.166.0', 'a fresh start') is None
+    why = queue_witness.unread('codex', '0.178.0', 'a fresh start')
+    assert why is not None and 'does not show whether input is waiting' in why
 
 
 def test_the_inbox_watch_alone_is_never_proved_by_this_form():
