@@ -684,7 +684,7 @@ def last(seat) -> dict | None:
 
 def describe(act: dict) -> str:
     what = {
-        "press": f"pressed {act.get('choice')!r}",
+        "press": f"pressed {act.get('choice')!r}" if act.get("outcome") == "pressed" else "press requested",
         "set-aside": f"set aside {act.get('journal')!r}",
         "credential-release": f"chose {act.get('choice')!r} for the credential review",
         "refuse-choices": f"refused a list of choices with {act.get('key')}",
@@ -746,40 +746,54 @@ def _checkpoint(service, seat):
                 service.log("error", step="act-checkpoint", error=type(error).__name__)
 
 
-def press(service, seat, choice: str, caller: str | None) -> str:
+def press(service, seat, choice: str, caller: str | None, *, receipt=None, target=None) -> str:
     """qd press: a named choice of the dialog on the screen, recorded before it is pressed."""
     from .door import ANSWER_SECONDS, PROVIDER_WAIT, SETTLE_SECONDS, Door, choice_cell
     from .harness.capabilities import ProviderWaitScreen
+    from . import press_outcome
+
+    def refuse(code, answer):
+        if receipt is not None and not receipt.save(code):
+            return answer + "; press receipt unavailable"
+        return answer
+
+    drift = "refused: intended launch changed or unverified; nothing is pressed"
     if reason := authority(service.ship, caller, seat, desk=True):
-        return reason
+        return refuse('authority', reason)
     as_desk = desk_caller(service.ship, caller)  # authority passed it: a declared desk, on a crew seat
     if not choice or not choice.strip() or "\n" in choice:
-        return "refused: name one choice as the screen shows it, on one line"
+        return refuse('invalid', "refused: name one choice as the screen shows it, on one line")
     launched = seat.launched()
     door = Door(seat)
     pane, screen = _frame(door)
     if launched is None or pane is None or screen is None:
-        return f"refused: {seat.name} is not up; nothing is pressed"
+        return refuse('down', f"refused: {seat.name} is not up; nothing is pressed")
     if isinstance(screen, ProviderWaitScreen):
-        return f"refused: {PROVIDER_WAIT}; nothing is pressed"
+        return refuse('wait', f"refused: {PROVIDER_WAIT}; nothing is pressed")
+    if receipt is not None and not press_outcome.matches(target, seat, pane):
+        return refuse('launch', drift)
     count = screen.text.count(choice)
     if count == 0:
-        return f"refused: no visible choice on {seat.name}'s screen is named {choice!r}; nothing is pressed"
+        return refuse('missing', f"refused: no visible choice on {seat.name}'s screen is named {choice!r}; "
+                                 "nothing is pressed")
     cell = choice_cell(screen.text, choice)
     if count > 1:
-        return f"refused: {choice!r} shows {count} times on {seat.name}'s screen, not once; nothing is pressed"
+        return refuse('multiple', f"refused: {choice!r} shows {count} times on {seat.name}'s screen, not once; "
+                                  "nothing is pressed")
     if cell is None:
-        return f"refused: the place of {choice!r} on {seat.name}'s screen cannot be measured; nothing is pressed"
+        return refuse('position', f"refused: the place of {choice!r} on {seat.name}'s screen cannot be measured; "
+                                  "nothing is pressed")
     if screen.box is not None and screen.box.strip():
-        return f"refused: {seat.name}'s box holds text; a key pressed now could submit it; nothing is pressed"
+        return refuse('box', f"refused: {seat.name}'s box holds text; a key pressed now could submit it; nothing is pressed")
     if as_desk:
         # the desk's one screen and only its one-time answers; anything else is refused and tells nobody
         if not desk_screen(screen, seat.harness.name) or not one_time(screen.text, choice):
-            return (f"refused: {caller} is a desk seat; it presses only the measured permission prompt on a crew "
-                    f"seat, and {seat.name}'s screen is not that; nothing is pressed")
+            return refuse('desk', f"refused: {caller} is a desk seat; it presses only the measured permission prompt "
+                                  f"on a crew seat, and {seat.name}'s screen is not that; nothing is pressed")
     elif reason := guard(screen, choice=choice, program=seat.harness.name):
         told, owner = tell(service, seat, launched, caller, f"press {choice!r}", reason, screen)
-        return _refusal(reason, owner, "pressed", told)
+        category = 'option' if " is not one a systems seat presses: a decline " in reason else 'guard'
+        return refuse(category, _refusal(reason, owner, "pressed", told))
     measured = as_desk or declines_once(screen, choice, seat.harness.name)  # the guard let it through, above
     terms = None if as_desk else accepts_terms(screen, choice, seat.harness.name)
     key = label_key(screen.text, choice) if screen.box is None else None  # a key into a drawn box would be typed
@@ -791,30 +805,44 @@ def press(service, seat, choice: str, caller: str | None) -> str:
         if modes and modes.get("sgr") and (modes.get("button") or modes.get("all") or modes.get("standard")):
             how = ("click", cell)
     if how is None:
-        return (f"refused: {choice!r} names no key of its own and {seat.name}'s program takes no mouse; "
-                "nothing is pressed")
+        return refuse('method', f"refused: {choice!r} names no key of its own and {seat.name}'s program takes no "
+                                "mouse; nothing is pressed")
     pane, screen = _settled(door, screen, countdown=measured)  # authorized, on its measured prompt, above
     if screen is None:
-        return f"refused: {seat.name}'s screen changed while it was read; nothing is pressed"
+        return refuse('changed', f"refused: {seat.name}'s screen changed while it was read; nothing is pressed")
     if isinstance(screen, ProviderWaitScreen):
-        return f"refused: {PROVIDER_WAIT}; nothing is pressed"
+        return refuse('wait', f"refused: {PROVIDER_WAIT}; nothing is pressed")
+    if receipt is not None and not press_outcome.matches(target, seat, pane):
+        return refuse('launch', drift)
     act = dict(act=uuid.uuid4().hex[:12], verb="press", at=_now(), caller=caller, seat=seat.name, choice=choice,
                by=f"key {how[1]}" if how[0] == "key" else f"click at {how[1][0]},{how[1][1]}",
                launch=dict(pane=launched.pane, pid=launched.pid, at=launched.at), screen=bounded(screen.text),
                outcome="pressing")
     if terms is not None:  # what it accepts, on the record before the key, as the screen shows it
         act["terms"] = dict(provider=_provider(seat), program=seat.harness.name, title=terms[0], date=terms[1])
+    if receipt is not None:
+        act["request"] = receipt.request
+        if not receipt.begin():
+            return refuse('record', "refused: the press receipt could not be recorded; nothing is pressed")
     try:
         write(seat, act)
     except (OSError, seat_files.LinkRefused) as error:
-        return f"refused: the act could not be recorded ({error}); nothing is pressed"  # law: one-door
+        return refuse('record', f"refused: the act could not be recorded ({error}); nothing is pressed")  # law: one-door
+    if receipt is not None and not press_outcome.matches(target, seat, seat.pane()):
+        answer = refuse('launch', drift)
+        _finish(seat, act, "refused", "intended launch changed")
+        return answer
     try:
         if how[0] == "key":
             door.tmux.keys(pane.id, how[1])
         else:
             door.tmux.click(pane.id, *how[1])
     except TmuxError as error:
+        if receipt is not None:
+            receipt.finish('transport')
+            return _finish(seat, act, "send unproved", "transport error, do not repeat")
         return _finish(seat, act, "not pressed", str(error))
+    saved = receipt is None or receipt.finish('sent')
     gone = False
     deadline = time.monotonic() + ANSWER_SECONDS
     while time.monotonic() < deadline and not gone:
@@ -825,7 +853,10 @@ def press(service, seat, choice: str, caller: str | None) -> str:
     outcome = "the choice is gone from the screen" if gone else "the choice still shows"
     if terms is not None and gone:
         outcome += "; " + tell_terms(service, seat, caller, act)
-    return _finish(seat, act, "pressed", outcome, service=service)
+    result = _finish(seat, act, "pressed", outcome, service=service)
+    if not saved and not receipt.finish('sent'):  # only the receipt, never the key
+        return result + "; press receipt incomplete"
+    return result
 
 
 def type_line(service, seat, line: str, caller: str | None) -> str:
@@ -887,14 +918,17 @@ def _finish(seat, act: dict, outcome: str, detail: str, *, service=None) -> str:
     from .pending import SECRET_SHAPES
     detail = SECRET_SHAPES.sub("[masked]", detail)  # before the record and the reply alike
     try:
-        write(seat, dict(act=act["act"], verb=act["verb"], at=_now(), outcome=outcome, detail=detail))
+        entry = dict(act=act["act"], verb=act["verb"], at=_now(), outcome=outcome, detail=detail)
+        if "request" in act:
+            entry["request"] = act["request"]
+        write(seat, entry)
         kept = ""
     except (OSError, seat_files.LinkRefused) as error:  # the act was sent: its outcome is named, never raised
         kept = f"; its outcome could not be recorded ({error})"
     if service is not None and outcome in ("pressed", "typed"):
         kept += _acted(service, seat, dict(act, outcome=outcome, detail=detail))
     what = f"pressed {act['choice']!r} by {act['by']}" if act["verb"] == "press" else f"typed {act['line']!r}"
-    if outcome.startswith("not "):
+    if outcome.startswith("not ") or outcome in ("send unproved", "refused"):
         what = f"{act['verb']} {act.get('choice', act.get('line'))!r}: {outcome}"
     return f"{seat.name}: {what} · {detail} · recorded in {path(seat).relative_to(seat.ship.runtime)}{kept}"
 

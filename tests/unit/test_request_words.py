@@ -111,6 +111,8 @@ def test_every_time_out_message_in_full_for_every_kind_and_state(client, kind, s
         assert words.startswith(f'recorded: synthetic waits: synthetic hold (request {name}); ')
         return  # its early answer, in full in test_select_accepted_words_do_not_promise_the_move
     expected = GENERAL.format(name=name, tick=' The service last checked in 47s ago.' if act == 'busy' else '')
+    if kind == 'press':
+        expected += f" Do not repeat an uncertain press. Check qd watch --press {name}"
     if kind in request_queue.SEAT_KINDS and names:
         row = request_queue.describe(request_queue.view(only(client.runtime)), cancel=False)
         expected += QUEUED.format(row=row)

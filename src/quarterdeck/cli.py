@@ -484,7 +484,9 @@ def build_parser() -> argparse.ArgumentParser:
                              help="with --json: dashboard status from the service, using an absolute privacy policy path")
     p = verb("watch", cmd_watch, "read a seat: activity from its record, the door from its screen")
     p.add_argument("seat", nargs="?")
-    p.add_argument("--save-screen", action="store_true", help="save the screen for the adapter's next fixture")
+    view = p.add_mutually_exclusive_group()
+    view.add_argument("--save-screen", action="store_true", help="save the screen for the adapter's next fixture")
+    view.add_argument("--press", metavar="ID|latest", help="read only a press outcome by request id or latest for a seat")
     p = verb("post", cmd_post, "send a message: order, report, question, answer or ack; or resend one")
     p.epilog = ("On success it says 'Posted <id> to <seat>. Nothing more to do'. A report, answer or ack that "
                 "carries a re is not posted again when this seat already posted one of the same kind with the "
@@ -1345,6 +1347,9 @@ def _act(args: argparse.Namespace, kind: str, **data) -> str:
     caller = tended_access.caller() or None
     if reason := acts.authority(ship, caller, seat, desk=kind == "press"):  # the service decides the desk's screen
         raise ShipError(reason)
+    if kind == "press":
+        from . import press_outcome
+        data["target_launch"] = press_outcome.binding(seat)
     return service.request(ship.runtime, kind, seat=seat.name, caller=caller, **data)
 
 
@@ -1827,6 +1832,10 @@ def _remaining_answers(ship) -> dict:
 
 def cmd_watch(args: argparse.Namespace) -> Reading | str:
     ship = load_ship(args)
+    if getattr(args, "press", None) is not None:
+        from . import press_outcome
+        seat = ship.seat(args.seat).name if args.seat else None
+        return Reading(press_outcome.lookup(ship.runtime, seat, args.press), press_outcome.describe)
     if not args.seat:
         from .presentation import fleet_reading
         return Reading({**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet_reading(ship)}, watch.render_table)

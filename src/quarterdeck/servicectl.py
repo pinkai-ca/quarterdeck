@@ -871,6 +871,8 @@ def unanswered(name: str, kind: str, late, row: str | None, hint: str | None = N
         words.append(f"The service last checked in {int(late)}s ago.")
     words.append("If its answer file remains, qd status may show the request id and age for up to an hour, "
                  "without its answer.")
+    if kind == 'press':
+        words.append(f"Do not repeat an uncertain press. Check qd watch --press {name}")
     if kind in request_queue.SEAT_KINDS and row:
         words += ["While it is queued, qd status shows it.", f"Now: {row.rstrip('.')}."]
     return ' '.join(words) + (f'\ncancel: {hint}' if hint else '')

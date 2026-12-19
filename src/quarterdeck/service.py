@@ -2539,7 +2539,11 @@ class Service:
         kind = data["kind"]
         from . import tended_access
         # A tended ship's qualified actor is proved here again, for this act and seat, by the tender's declaration.
-        if (refused := tended_access.service_refusal(self, data, getattr(self, 'request_metadata', None))) is not None:
+        refused = tended_access.service_refusal(self, data, getattr(self, 'request_metadata', None))
+        if kind == "press" and getattr(self, 'request_path', None) is not None:
+            from . import press_outcome
+            return press_outcome.dispatch(self, data, refused)
+        if refused is not None:
             return refused
         if kind == 'hold-program':
             from . import program_holds

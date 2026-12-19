@@ -22,7 +22,7 @@ from pathlib import Path
 from time import monotonic
 from types import MappingProxyType
 
-from . import delivery_hold, handoff_refresh, keyfile, override_stop, trusted_files
+from . import press_outcome, delivery_hold, handoff_refresh, keyfile, override_stop, trusted_files
 from . import post_retirement, accounting_health, acts, check_outcome, credential, idle, ledger, move_hold, server_recovery, pending as pending_delivery, post, post_dir, program_use, providers, quota, record_owner, recovery, request_queue, servicectl as service
 from .door import PROVIDER_WAIT_ALARM, Door, Reading
 from .harness.capabilities import provider_wait_reader, selection_label
@@ -680,6 +680,7 @@ def seat_reading(seat: Seat | UnresolvedSeat) -> dict:
                     receipt_skips=dict(total=0, counts=[], examples=[], omitted=0),
                     receipt_error=str(seat.error), record_absent=str(seat.error),
                     record_limits=None, screen=None, answered=[], act=None, usage=[],
+                    press=press_outcome.lookup(seat.ship.runtime, seat.name),
                     **providers.identities(seat.ship))
     record = seat.record()
     state, error = None, None
@@ -707,6 +708,7 @@ def seat_reading(seat: Seat | UnresolvedSeat) -> dict:
             "record_limits": getattr(seat.harness, "record_limits", None),
             "screen": screen, "answered": list((launched.answered or []) if (launched := seat.launched()) else []),
             "act": acts.last(seat),
+            "press": press_outcome.lookup(seat.ship.runtime, seat.name),
             "unread_delivery": unread_delivery(seat, launched),
             "launch_notice": launched.notice if launched else None,
             "usage": headline_readings(seat.ship, pools={r.pool}),
@@ -781,6 +783,8 @@ def render_full(data: dict) -> list[str]:
                      f"{done.get('at')} · {done.get('outcome')}")
     if data.get("act"):
         lines.append(f"  {acts.describe(data['act'])}")
+    if data.get('press'):
+        lines.append(f"  {press_outcome.describe(data['press'])}")
     screen = data["screen"]
     if screen:
         lines.append(f"  screen: box {screen.box!r} · working {'unknown, not seen' if screen.working is None else screen.working} · queued {screen.queued} · shows {screen.shows}")

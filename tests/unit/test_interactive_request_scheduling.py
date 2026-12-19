@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import acts, door, harness, lifecycle, post, request_queue, service, servicectl
+from quarterdeck import acts, cli, door, harness, lifecycle, post, press_outcome, request_queue, service, servicectl
+from quarterdeck.ship import ShipError
 from quarterdeck.harness.base import Screen
 
 
@@ -43,12 +44,12 @@ def owner(tmp_path, monkeypatch):
     found.ship = SimpleNamespace(name='sample', runtime=found.runtime,
                                  seats={n: SimpleNamespace(role=r) for n, r in roles.items()})
     pane = SimpleNamespace(id='%1', pid=17, width=100, height=30, in_mode=False)
-    launch = SimpleNamespace(pane=pane.id, pid=pane.pid, at='start')
+    launch = SimpleNamespace(pane=pane.id, pid=pane.pid, at='start', start='123', harness='fake')
     found.frame = lambda: Screen('[1] Skip', None) if clock.now < 0.5 else Screen('Ready', '')
     found.tmux = SimpleNamespace(pane=lambda _: pane)
     seats = {name: SimpleNamespace(name=name, ship=found.ship, spec=found.ship.seats[name],
                                    session=SimpleNamespace(human=False),
-                                   harness=harness.get('fake'), tmux=found.tmux, record=lambda: None,
+                                   harness=harness.get('fake'), tmux=found.tmux, record=lambda: None, lookup_record=lambda: None,
                                    pane=lambda: pane, launched=lambda: launch, read_pane=lambda: (pane, found.frame()),
                                    trusted=found.runtime / 'trusted' / name) for name in roles}
     found.seat = seats.__getitem__
@@ -62,6 +63,8 @@ def owner(tmp_path, monkeypatch):
 
 
 def enqueue(owner, kind='press', caller='operator', **fields):
+    if kind == 'press' and 'target_launch' not in fields:
+        fields['target_launch'] = press_outcome.binding(owner.seat('target'))
     return request_queue.enqueue(owner.runtime, kind, dict(seat='target', caller=caller, **fields))
 
 
@@ -343,3 +346,194 @@ def test_publication_time_precedes_dispatch_even_when_reader_runs_inside_publish
     rows = [json.loads(line) for line in owner.log_path.read_text().splitlines()]
     times = {row['phase']: datetime.fromisoformat(row['at']).timestamp() for row in rows}
     assert times == {'published': 1000, 'dispatched': 1001, 'answered': 1001}
+
+
+@pytest.mark.parametrize('decision', ['missing', 'option', 'sent'])
+def test_press_after_client_timeout_by_id_and_latest(owner, monkeypatch, decision):
+    from quarterdeck import tended_access
+
+    monkeypatch.setattr(cli, 'load_ship', lambda _: owner.ship)
+    monkeypatch.setattr(cli, 'seat_of', lambda ship, name: owner.seat(name))
+    monkeypatch.setattr(tended_access, 'caller', lambda: 'operator')
+    owner.ship.seat = owner.seat
+    monkeypatch.setattr(servicectl, 'alive', lambda _: True)
+    monkeypatch.setattr(servicectl, 'stale', lambda _: None)
+    monkeypatch.setattr(servicectl, 'time', owner.clock)
+    choice = 'Generated label' if decision != 'sent' else 'Skip'
+    reply = cli.cmd_press(SimpleNamespace(seat='target', choice=choice))
+    path, = (owner.runtime / 'requests').glob('*.json')
+    assert owner.clock.now >= 8 and 'stopped waiting' in reply and choice not in reply
+    assert f'qd watch --press {path.stem}' in reply
+    assert request_queue.load(path)['target_launch'] == press_outcome.binding(owner.seat('target'))
+    assert press_outcome.lookup(owner.runtime, None, path.stem)['outcome'] == 'unknown'
+    if decision == 'option':
+        reason = "the choice 'Generated label' is not one a systems seat presses: a decline or a move past a notice"
+        monkeypatch.setattr(acts, 'guard', lambda *a, **kw: reason)
+        monkeypatch.setattr(acts, 'tell', lambda *a: ('already told', 'captain'))
+    if decision != 'missing':
+        owner.frame = lambda: Screen('[1] ' + choice, None) if not owner.events else Screen('Ready', '')
+    owner.requests()
+    done = path.with_suffix('.done')
+    assert done.exists() and not path.exists()
+    parser = cli.build_parser()
+    reading = cli.cmd_watch(parser.parse_args(['watch', '--press', path.stem]))
+    result = reading.data
+    assert result == cli.cmd_watch(parser.parse_args(['watch', 'target', '--press', 'latest'])).data
+    assert result['outcome'] == ('acted' if decision == 'sent' else 'refused')
+    assert result['reason'] == press_outcome.REASONS[decision]
+    assert choice not in reading.render(result) + str(result)
+    assert choice not in (owner.runtime / 'press-outcomes' / path.stem).read_text()
+    assert done.exists() and len(owner.events) == int(decision == 'sent')
+    if decision == 'sent':
+        assert acts.last(owner.seat('target'))['request'] == path.stem
+    else:
+        assert acts.last(owner.seat('target')) is None
+    # A printed answer retires normally, then a later press replaces only the latest pointer.
+    monkeypatch.setattr(servicectl, '_printed', [])
+    proof = servicectl._answered(done, path, path.stem, final=True)
+    servicectl.answers_printed(proof)
+    assert not done.exists()
+    later = enqueue(owner, choice='Absent')
+    owner.requests()
+    assert press_outcome.lookup(owner.runtime, 'target')['request'] == later.stem
+    assert press_outcome.lookup(owner.runtime, None, path.stem) == result
+    assert press_outcome.lookup(owner.runtime, 'other', path.stem)['outcome'] == 'unknown'
+    assert len(owner.events) == int(decision == 'sent')
+
+
+@pytest.mark.parametrize('change', ['at', 'pane', 'pid', 'start', 'harness', 'record', 'unbound', 'after-intent'])
+def test_press_stays_with_the_launch_at_filing(owner, monkeypatch, change):
+    seat = owner.seat('target')
+    seat.lookup_record = lambda: owner.runtime / 'first'
+    path = enqueue(owner, choice='Skip', **({'target_launch': None} if change == 'unbound' else {}))
+    if change == 'record':
+        seat.lookup_record = lambda: owner.runtime / 'replacement'
+    elif change == 'after-intent':
+        write = acts.write
+
+        def changed(seat, entry):
+            write(seat, entry)
+            seat.launched().start = '456'
+
+        monkeypatch.setattr(acts, 'write', changed)
+    elif change != 'unbound':
+        setattr(seat.launched(), change, 18 if change == 'pid' else 'different')
+    owner.requests()
+    result = press_outcome.lookup(owner.runtime, 'target', path.stem)
+    assert result['outcome'] == 'refused' and result['reason'] == press_outcome.REASONS['launch']
+    assert not owner.events
+
+
+def test_press_without_an_initial_record_can_act_after_join(owner):
+    seat = owner.seat('target')
+    path = enqueue(owner, choice='Skip')
+    seat.lookup_record = lambda: owner.runtime / 'joined'
+    owner.requests()
+    assert press_outcome.lookup(owner.runtime, None, path.stem)['outcome'] == 'acted'
+    assert len(owner.events) == 1
+
+
+@pytest.mark.parametrize('failure', ['transport', 'interrupted', 'observation'])
+def test_no_second_press_when_the_effect_is_uncertain(owner, monkeypatch, failure):
+    path = enqueue(owner, choice='Skip')
+    calls = []
+
+    def send(*args):
+        calls.append(args)
+        assert press_outcome.lookup(owner.runtime, 'target')['reason'] == press_outcome.REASONS['attempt']
+        if failure == 'transport':
+            raise acts.TmuxError('generated transport detail')
+        if failure == 'interrupted':
+            raise service.TransitionBusy()
+        owner.frame = lambda: (_ for _ in ()).throw(service.TransitionBusy())
+
+    monkeypatch.setattr(owner.tmux, 'keys', send)
+    owner.requests()
+    owner.requests()
+    result = press_outcome.lookup(owner.runtime, 'target', path.stem)
+    assert result['outcome'] == ('acted' if failure == 'observation' else 'unknown')
+    assert result['reason'] == press_outcome.REASONS[dict(transport='transport', interrupted='attempt',
+                                                        observation='sent')[failure]]
+    assert 'generated transport detail' not in str(result)
+    assert len(calls) == 1 and not path.exists()
+
+
+def test_restart_with_only_press_intent_keeps_uncertainty(owner, monkeypatch):
+    path = enqueue(owner, choice='Skip')
+    data = request_queue.load(path)
+    request_queue.claim(path, path.read_text(), {})
+    assert press_outcome.Receipt(path, 'target').begin()
+    monkeypatch.setattr(request_queue, 'stale_claim', lambda *a, **kw: True)
+    assert owner.settle_stale_claims()
+    owner.requests()
+    result = press_outcome.lookup(owner.runtime, None, path.stem)
+    assert result['outcome'] == 'unknown' and result['reason'] == press_outcome.REASONS['attempt']
+    assert not path.exists() and not owner.events
+    assert path.with_suffix('.done').read_text().strip() == request_queue.RESTART_SETTLEMENT
+    owner.request_path = path
+    assert 'no repeat' in owner.answer(data)
+    assert not owner.events
+
+
+def test_retained_answers_are_read_only_and_never_quoted(tmp_path):
+    request = 'a' * 32
+    done = tmp_path / 'requests' / f'{request}.done'
+    done.parent.mkdir()
+    for code, answer in (
+        ('missing', "refused: no visible choice on target's screen is named 'Generated label'; nothing is pressed"),
+        ('option', "refused: the choice 'Generated label' is not one a systems seat presses: a decline or a notice; "
+                   "any other answer is the desk's; nothing is pressed; the captain was told already (example)"),
+        ('sent', "target: pressed 'Generated label' by key 1 · the choice still shows · recorded in example"),
+        ('unknown', "target: press 'Generated label': not pressed · generated failure"),
+        ('unknown', 'Generated label'),
+        ('restart', request_queue.RESTART_SETTLEMENT),
+    ):
+        done.write_text(answer + '\n')
+        result = press_outcome.lookup(tmp_path, None, request)
+        assert result['reason'] == press_outcome.REASONS[code]
+        assert 'Generated label' not in str(result) and done.read_text() == answer + '\n'
+        assert press_outcome.lookup(tmp_path, 'other', request)['outcome'] == 'unknown'
+    done.write_text(answer)
+    assert press_outcome.lookup(tmp_path, None, request)['outcome'] == 'unknown'
+    with pytest.raises(ShipError):
+        press_outcome.lookup(tmp_path, None, 'not an id')
+    with pytest.raises(ShipError):
+        press_outcome.lookup(tmp_path, None)
+
+
+def test_press_refused_before_dispatch_has_a_receipt(owner, monkeypatch):
+    from quarterdeck import tended_access
+
+    monkeypatch.setattr(tended_access, 'service_refusal', lambda *a: 'refused: generated explanation')
+    path = enqueue(owner, choice='Skip')
+    owner.requests()
+    result = press_outcome.lookup(owner.runtime, None, path.stem)
+    assert result['outcome'] == 'refused' and result['reason'] == press_outcome.REASONS['authority']
+    assert not owner.events and 'generated explanation' not in str(result)
+
+
+def test_press_retained_success_when_recording_the_completion_fails(owner, monkeypatch):
+    path = enqueue(owner, choice='Skip')
+    replace = request_queue.durable.replace_file
+
+    def unavailable(target, text, **kwargs):
+        if target.name == path.stem and target.parent.name == 'press-outcomes' and json.loads(text)['code'] == 'sent':
+            raise OSError('generated write failure')
+        replace(target, text, **kwargs)
+
+    monkeypatch.setattr(request_queue.durable, 'replace_file', unavailable)
+    owner.requests()
+    assert 'receipt incomplete' in path.with_suffix('.done').read_text()
+    assert press_outcome.lookup(owner.runtime, 'target')['outcome'] == 'acted'
+    assert len(owner.events) == 1
+
+
+def test_no_press_without_receipt_and_no_guess_on_corrupt_evidence(owner, monkeypatch):
+    path = enqueue(owner, choice='Skip')
+    monkeypatch.setattr(press_outcome.Receipt, 'begin', lambda receipt: False)
+    owner.requests()
+    assert press_outcome.lookup(owner.runtime, 'target')['outcome'] == 'refused'
+    saved = owner.runtime / 'press-outcomes' / path.stem
+    saved.write_text('{"code":"sent"}\n')
+    assert press_outcome.lookup(owner.runtime, 'target')['outcome'] == 'unknown'
+    assert not owner.events
