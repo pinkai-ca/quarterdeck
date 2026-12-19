@@ -250,6 +250,65 @@ def case_identity(nodeid: str, ordinal: int | None) -> dict:
             'ordinal': ordinal}
 
 
+def _fingerprint(rows):
+    data = json.dumps(sorted(rows), sort_keys=True, separators=(',', ':')).encode()
+    return [len(rows), hashlib.sha256(data).hexdigest()]
+
+
+def identity_check(events, workers, node_sets, complete):
+    """Only an agreed, unique collection with one legal phase sequence per ID proves coverage.
+
+    Keep the terminal categories by phase inside the digest. A teardown error may follow
+    a passing call. Neither receipt order nor the worker to which an item went matters.
+    """
+    main = events.get('main', [])
+    proof = dict(complete=False, workers=len(workers))
+    if (workers != node_sets.keys()
+            or sum(e['kind'] == 'node_collected' for e in main) != len(workers)):
+        return dict(proof, reason='worker inventory')
+    expected = None
+    for worker in workers or {'main'}:
+        rows = [e for e in events.get(worker, ()) if e['kind'] == 'collected']
+        if len(rows) != 1 or rows[0].get('complete') is not True:
+            return dict(proof, reason='missing or repeated collection')
+        ids = rows[0]['nodeids']
+        if (not isinstance(ids, list) or not ids or not all(isinstance(item, str) and item for item in ids)
+                or len(ids) != len(set(ids))):
+            return dict(proof, reason='empty or duplicate collection')
+        if (expected is not None and ids != expected) or (workers and ids != node_sets[worker]):
+            return dict(proof, reason='collection disagreement')
+        expected = ids
+    proof['collected'] = _fingerprint(expected)
+    reports = {key: {} for key in expected}
+    problems = set()
+    for event in main:
+        if event['kind'] != 'report':
+            continue
+        node = event.get('nodeid')
+        phases = reports.get(node) if isinstance(node, str) else None
+        phase, outcome = event['when'], event['outcome']
+        if phases is None:
+            problems.add('uncollected')
+        elif outcome == 'rerun':
+            problems.add('rerun')
+        elif phase not in ('setup', 'call', 'teardown') or outcome not in ('passed', 'skipped', 'failed'):
+            problems.add('invalid phase or outcome')
+        elif phase in phases:
+            problems.add('duplicate phase')
+        else:
+            phases[phase] = category(event) or outcome
+    for phases in reports.values():
+        if 'setup' not in phases or 'teardown' not in phases:
+            problems.add('missing phase')
+        elif ('call' in phases) != (phases['setup'] == 'passed'):
+            problems.add('unexpected call' if 'call' in phases else 'missing call')
+    if not complete:
+        problems.add('incomplete or filtered evidence')
+    if problems:
+        return dict(proof, problems=sorted(problems))
+    return dict(proof, complete=True, outcomes=_fingerprint(reports.items()))
+
+
 def cases(main: list[dict], collections: list[list[str]]) -> dict:
     """Per-case setup, call and teardown seconds from the controller's own reports, the same ones timing() sums; opt
     in only (run --case-timing). ``collections`` is each recorded collection in its order: every worker's, or the one
@@ -459,6 +518,8 @@ def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None, case_timin
     if case_timing:  # opt in only: the default receipt is unchanged
         recorded = list(node_sets.values()) if node_sets else [collected[-1]['nodeids']] if collected else []
         found_timing['cases'] = cases(main, recorded)  # every worker's collection, compared, never one alone
+        found_timing['cases']['identity_check'] = identity_check(
+            events, workers, node_sets, complete and not deselected and collection_known)
     return {
         'timing': found_timing,
         'complete': complete,

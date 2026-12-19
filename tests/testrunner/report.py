@@ -146,6 +146,10 @@ def selection_label(selected: dict | None) -> str:
     if selected['name'] in ('map-baseline', 'map-measure'):
         return selected['name'] + ' (tests, non-signing)'
     if selected['name'] == 'whole':
+        if trial := selected.get('quiet_machine'):
+            detail = f", fallback: {trial['reason']}" if trial['reason'] else ''
+            return (f"whole (non-signing, requested {trial['requested']}, actual {selected['workers']} workers, "
+                    f"{selected['slots']} slot(s){detail})")
         return 'whole' + (f' ({selected["reason"]})' if selected.get('reason') else '')
     return 'targets: ' + ', '.join(selected['targets'])
 
@@ -247,6 +251,8 @@ def render(result: dict, console: str, failures: list[dict]) -> str:
         out.append(f'- {key}: `{json.dumps(value, sort_keys=True)}`')
     for key, value in result.get('tools', {}).items():
         out.append(f'- {key}: `{json.dumps(value, sort_keys=True)}`')
+    if 'capacity_trial' in result:
+        out += ['', '## Capacity trial', '', block(json.dumps(result['capacity_trial'], indent=2, sort_keys=True))]
     out += ['', '## Working storage', '',
             'Disk fallback: ' + result['working_storage']['reason']
             if result.get('working_storage', {}).get('reason') else 'Working files use ' + result.get('working_storage', {}).get('kind', 'unrecorded storage'),

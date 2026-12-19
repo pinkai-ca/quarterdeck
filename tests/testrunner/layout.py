@@ -207,9 +207,12 @@ def write_json(dir_fd: int, name: str, data: dict) -> None:
     write_atomic(dir_fd, name, (json.dumps({'format': FORMAT, **data}, indent=2, sort_keys=True) + '\n').encode())
 
 
-def read_json(dir_fd: int, name: str, where) -> dict | None:
+def read_json(dir_fd: int, name: str, where, *, limit=None) -> dict | None:
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        if limit is not None:
+            flags |= os.O_NONBLOCK
+        fd = os.open(name, flags, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     except OSError as error:
@@ -221,7 +224,9 @@ def read_json(dir_fd: int, name: str, where) -> dict | None:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise Refused(f'{where} is not this user\'s regular file; nothing touched')
         with os.fdopen(os.dup(fd), 'rb') as handle:
-            raw = handle.read()
+            raw = handle.read() if limit is None else handle.read(limit + 1)
+            if limit is not None and len(raw) > limit:
+                raise Refused(f'{where} exceeds the reservation check bound')
     finally:
         os.close(fd)
     try:
@@ -295,11 +300,44 @@ class Slot:
             holders.append(f'slot {index + 1}: {note or "unknown holder"}')
         return '; '.join(holders)
 
-    def acquire(self, note: dict, wait: float = 0.0, *, count: int = 1) -> None:
+    def try_all(self, admit) -> bool:
+        """One provisional attempt. No notes or partial claims survive a fallback."""
+        acquired = []
+        try:
+            for fd in self.fds:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                acquired.append(fd)
+            if not admit():
+                return False
+            self.selected, self.fd = 0, acquired[0]
+            self.held = acquired
+            return True
+        finally:
+            if self.held is not acquired:
+                for fd in acquired:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def narrow(self, note):
+        """After setup retain the first lock continuously. Never clear a released peer's note."""
+        while len(self.held) > 1:
+            fd = self.held[-1]
+            os.ftruncate(fd, 0)
+            self.held.pop()
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        self.describe(note)
+
+    def acquire(self, note: dict, wait: float = 0.0, *, count: int = 1, deadline=None) -> None:
         if type(count) is not int or not 1 <= count <= SLOT_COUNT:
             raise Refused(f'a run needs 1 to {SLOT_COUNT} test slots')
-        deadline = time.monotonic() + max(wait, 0.0)
-        while True:
+        bounded = deadline is not None
+        if deadline is None:
+            deadline = time.monotonic() + max(wait, 0.0)
+        first = True
+        while first or not bounded or time.monotonic() < deadline:
+            first = False
             acquired = []
             try:
                 for index, fd in enumerate(self.fds):
@@ -318,13 +356,15 @@ class Slot:
                     # An unsuccessful attempt holds nothing while it waits for the complete set.
                     for index, fd in acquired:
                         fcntl.flock(fd, fcntl.LOCK_UN)
-            if time.monotonic() >= deadline:
-                reason = (f'all {SLOT_COUNT} test slots are busy' if count == 1 else
-                          f'{count} free test slots are needed together')
-                raise Refused(f'{reason}: {self.holder()}; '
-                              f'{"waited " + str(int(wait)) + " s; " if wait else ""}'
-                              'try again when one ends, or pass --wait SECONDS')
-            time.sleep(0.5)
+            remaining = deadline - time.monotonic()
+            if not remaining > 0:
+                break
+            time.sleep(min(0.5, remaining) if bounded else 0.5)
+        reason = (f'all {SLOT_COUNT} test slots are busy' if count == 1 else
+                  f'{count} free test slots are needed together')
+        raise Refused(f'{reason}: {self.holder()}; '
+                      f'{"waited " + str(int(wait)) + " s; " if wait else ""}'
+                      'try again when one ends, or pass --wait SECONDS')
 
     def describe(self, note: dict) -> None:
         """Publish the current run identity in every slot this caller already holds."""

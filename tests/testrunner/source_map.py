@@ -157,6 +157,8 @@ def passing(result):
             and found['terminal'] == found['expected'] and not found['deselected'] and not found['missing']
             and not found['collection_errors'] and not found['workers_lost'], 'incomplete or filtered run')
     # Both map arms and any signing samples must be ordinary isolated runs.
+    require('quiet_machine' not in result.get('selection', {}) and '--quiet-machine' not in result['runner'].get('argv', ()),
+            'non-signing quiet trial cannot be used for comparison')
     # An experimental receipt cannot qualify by claiming an isolated layout.
     require('experimental' not in result and '--ci-ordered' not in result['runner'].get('argv', ()),
             'experimental CI timing cannot be used for comparison')

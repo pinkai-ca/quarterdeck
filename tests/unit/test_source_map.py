@@ -263,3 +263,15 @@ def test_signing_timings_exclude_experimental_ci(monkeypatch):
     signing['runner']['argv'] = ['tests/testrun.py', 'run', '--ci-layout', '--ci-ordered', '--whole']
     with pytest.raises(Refused, match='experimental'):
         review.comparison(None, args)
+
+
+@pytest.mark.parametrize('marker', ['selection', 'argv'])
+def test_quiet_fallback_to_eight_is_still_non_signing(marker):
+    result = receipt('baseline')
+    result['selection'].update(name='whole', workers=8)
+    if marker == 'selection':
+        result['selection']['quiet_machine'] = {'requested': 24, 'actual': 8}
+    else:
+        result['runner']['argv'] = ['tests/testrun.py', 'run', '--whole', '--quiet-machine']
+    with pytest.raises(Refused, match='non-signing'):
+        maps.passing(result)

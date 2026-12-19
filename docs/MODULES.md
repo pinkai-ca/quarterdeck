@@ -416,6 +416,8 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `testrunner/source_map.py` | relates observations to ordinary collection and terminal reports and validates measurement pairs |
 | `testrunner/source_map_review.py` | times separate comparison runs and reports observed dependencies, additions and unknowns for review |
 | `testrunner/standing.py` | groups of standing tests and how fast and named runs include each file once; the Claude-only standing files and each run's record of them |
+| `testrunner/headroom.py` | bounded host and ancestor capacity readings and interval arithmetic |
+| `testrunner/quiet.py` | reserved whole-run admission, capacity evidence and wide trial stop rules |
 | `testrunner/run.py` | one run of a clean committed target, in fresh scratch the run owns |
 | `testrunner/gitops.py` | Git as the authority on what is tested |
 | `testrunner/environment.py` | the run's environment: the caller's own, less what changes where the target is imported from or how Python, pip, pytest and git start |

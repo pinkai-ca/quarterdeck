@@ -3,7 +3,7 @@
 Bounds: setup has its own 600 s, the wait for a slot not counted; ``--timeout`` bounds pytest alone, from its start;
 ``--wait`` alone bounds the wait for a slot.
 
-Stages: refuse a dirty target; hold one of four slots; recover this change's abandoned runs; make the run folder and
+Stages: refuse a dirty target; hold the selected slots; recover this change's abandoned runs; make the run folder and
 its lock; check out the exact commit detached; make a venv on the ordinary ``python3`` with the system's
 read-only test tools; install the checkout editable with no index; prove the imports; compile the run's own
 code and make its package folders read-only; run pytest in its own session with the evidence plugin; then
@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 
-from . import clean, environment, evidence, gitops, jail, owned, procs, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, standing, usersite
+from . import clean, environment, evidence, gitops, jail, owned, procs, quiet, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, standing, usersite
 from .layout import PLAIN_TEMP, RESULTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, Slot, git_environment, identity, remove_empty_run, reserve_run_id, write_json
 
 GRACE = 15.0
@@ -79,6 +79,7 @@ class FinalizationTimeout(BaseException):
 
 def selection(args, top: Path, *, head: str | None = None) -> dict:
     """Resolve a lane, including source readers when given the target's committed revision."""
+    quiet.validate(args)
     targets = list(args.targets)
     lane = getattr(args, 'lane', None)
     claude = bool(getattr(args, 'claude_standing', False))
@@ -152,6 +153,7 @@ class Runner:
         self.console = None
         self.last_exit = None
         self.started = time.time()
+        self.trial = None
         self.monitor = None
         self.storage_refused = False
         self.listed = None  # what the jail holds, once the run checkout exists
@@ -294,10 +296,12 @@ class Runner:
             argv = self.jailed(argv, cwd)
         self.console.write(f'\n## {title}\n$ {" ".join(map(str, argv))}\n')
         self.console.flush()
+        measuring = self.trial is not None and title == 'pytest'
+        apply_limits = quiet.priority if measuring and self.trial.wide else resources.apply_memory
         process = subprocess.Popen([str(part) for part in argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                    stdout=self.console, stderr=subprocess.STDOUT, start_new_session=True,
                                    pass_fds=(self.lock,),
-                                   preexec_fn=partial(resources.apply_memory, self.args.memory_mib)
+                                   preexec_fn=partial(apply_limits, self.args.memory_mib)
                                    if title == 'pytest' else None)
         handle = None
         try:
@@ -313,7 +317,13 @@ class Runner:
                               'retained for recovery')
             while not self.ended(process, handle):  # never Popen's poll: it would collect the leader
                 self.check()
+                if self.trial is not None:
+                    self.trial.observe('pytest' if measuring else 'setup')
+                    if measuring and self.trial.stop:
+                        raise Stop(self.trial.stop)
                 time.sleep(0.2)
+            if measuring:  # even an immediate exit has an observed boundary
+                self.trial.observe('pytest', boundary='exit')
         except (Stop, Refused):
             if handle is not None:
                 self.stop_group(process, handle)
@@ -353,7 +363,14 @@ class Runner:
                 self.selection = selection(args, target.top, head=getattr(target, 'head', None))
                 self.claude_standing = claude_standing(args, target.top, self.selection)
                 args.workers = self.selection['workers']
-                print('testrun: ' + report.selection_label(self.selection), flush=True)
+                requested = getattr(args, 'quiet_machine', False)
+                if requested or (getattr(args, 'case_timing', False) and self.selection['name'] == 'whole'
+                                 and getattr(args, 'lane', None) == 'whole' and args.workers == quiet.ORDINARY
+                                 and not self.ci_layout and not getattr(args, 'jail', False)):
+                    self.trial = quiet.Trial(requested)
+                label = ('whole (non-signing request for 24 workers, admission pending)'
+                         if requested else report.selection_label(self.selection))
+                print('testrun: ' + label, flush=True)
                 if readers := self.selection.get('inspected'):
                     print(f"testrun: {len(readers['files'])} required source readers "
                           f"({readers['reason'] or readers['base']}), {len(readers['warnings'])} warnings", flush=True)
@@ -391,7 +408,10 @@ class Runner:
                 self.run = None
             waiting = time.monotonic()  # the wait for a slot is governed by --wait alone, outside both bounds
             note = {'verb': 'run', 'run': self.run, 'change': change, 'seat': os.environ.get('QD_SEAT')}
-            if self.selection['slots'] == 1:
+            if self.trial is not None:
+                self.slot_note = note
+                self.trial.acquire(slot, note, args, self.selection, waiting)
+            elif self.selection['slots'] == 1:
                 slot.acquire(note, args.wait)
             else:
                 slot.acquire(note, args.wait, count=self.selection['slots'])
@@ -455,6 +475,8 @@ class Runner:
                   'working_storage': self.storage,
                   'runner': {'argv': sys.argv, 'executable': sys.executable},
                   'outcome': {'status': 'running', 'wrapper_exit': None}}
+        if self.trial is not None:
+            result['capacity_trial'] = self.trial.data
         write_json(results_fd, 'result.json', result)
         self.console = open(scratch / 'console.txt', 'a', encoding='utf-8', errors='replace')
         target_before = None
@@ -527,6 +549,11 @@ class Runner:
             if layout_problems:
                 found.update(complete=False, causes=[*layout_problems, *found['causes']],
                              counts=dict.fromkeys(evidence.CATEGORIES))
+        if self.trial is not None:
+            if 'exit' not in self.trial.data['phases'].get('pytest', {}):
+                self.trial.observe('cleanup', boundary='after_stop')
+            if self.trial.stop and not note:
+                note = self.trial.stop
         if note:
             found.update(complete=False, causes=[note, *found['causes']], counts=dict.fromkeys(evidence.CATEGORIES))
         status = 'refused' if self.storage_refused else decide(found, self.timed_out, self.signal)
@@ -565,6 +592,8 @@ class Runner:
                              'signal': self.signal, 'note': note, 'group_survivors_stopped': self.survivors}
         result['cleanup'] = {'outcome': 'pending'}
         report.write(results_fd, result, console, found['failures'])
+        if self.trial is not None:
+            self.trial.observe('cleanup', boundary='before_retirement')
         cleanup = clean.retire_run(root, runs_fd, run, self.state)
         if getattr(self, 'user_before', None) is not None:
             after = usersite.stamps(self.user['site'])
@@ -591,6 +620,8 @@ class Runner:
         result['drive_writes'] = storage.writes_since(root.project, self.disk_before, self.io_before)
         if cleanup['outcome'] == 'held' and status == 'passed':
             result['outcome']['wrapper_exit'] = CLEANUP_HELD
+        if self.trial is not None:
+            self.trial.finish(result)
         report.write(results_fd, result, console, found['failures'])
         for fd in (self.lock, results_fd, runs_fd, self.scratch_fd):
             os.close(fd)
@@ -818,10 +849,11 @@ class Runner:
         result['checkout']['readonly_package_dirs'] = readonly
         tracked, extra = self.read_checkout_manifest(checkout, target.head)
         self.checkout_before = {'tracked': tracked, 'extra': extra}
-        argv = pytest_argv(vpython, scratch, self.args.workers, targets, ci_layout=self.ci_layout)
-        if (self.selection or {}).get('name') == 'map-measure':
-            argv[3:3] = ['-p', 'qd_testrun_source_map']
-        result['argv'] = [str(part) for part in argv]
+        if self.trial is None:
+            argv = pytest_argv(vpython, scratch, self.args.workers, targets, ci_layout=self.ci_layout)
+            if (self.selection or {}).get('name') == 'map-measure':
+                argv[3:3] = ['-p', 'qd_testrun_source_map']
+            result['argv'] = [str(part) for part in argv]
         if self.ci_layout:
             result['ci_layout'] = {'pytest_cwd': str(checkout), 'testruns_run_present': 'TESTRUNS_RUN' in env,
                                    'registry_present': sessions.RECORD_ENV in env,
@@ -832,11 +864,24 @@ class Runner:
                                                        'TESTRUN_CI_SESSION_CONTEXT']}
             if 'TESTRUNS_RUN' in env or sessions.RECORD_ENV in env:
                 raise Refused('CI pytest must not inherit normal run/registry variables')
+        if self.trial is not None:
+            # Charge the reservation recheck to setup, even on a late fallback.
+            self.user_before = usersite.stamps(user['site']) if user['exists'] else None
+            argv = self.trial_argv(result, vpython, scratch, targets)
         self.state['stage'] = 'pytest'
         write_json(self.scratch_fd, 'state.json', self.state)
         self.bound(self.args.timeout, f'time limit of {self.args.timeout} s')  # pytest's own, from its start
-        self.user_before = usersite.stamps(user['site']) if user['exists'] else None
+        if self.trial is None:
+            self.user_before = usersite.stamps(user['site']) if user['exists'] else None
         return self.execute(argv, env=env, cwd=checkout, title='pytest', jailed=True)
+
+    def trial_argv(self, result, vpython, scratch, targets):
+        self.trial.prelaunch(self.slot, self.slot_note, self.args, result)
+        argv = pytest_argv(vpython, scratch, self.args.workers, targets)
+        result['argv'] = [str(part) for part in argv]
+        if self.trial.requested:
+            print('testrun: ' + report.selection_label(self.selection), flush=True)
+        return argv
 
     def arm_pin(self, mode: str, *, git_dir: str, common_dir: str, watch, source: str | None = None,
                 index: str | None = None) -> None:

@@ -175,3 +175,48 @@ def test_an_odd_phase_reaches_the_opted_in_receipt_without_breaking_it(tmp_path)
           {'kind': 'finish', 'exitstatus': 1})
     cases = evidence.analyse(tmp_path / 'e', 1, case_timing=True)['timing']['cases']
     assert cases['counts']['invalid'] == 1 and cases['longest'] == []
+
+
+def trial_identity(ids, reports, *, other=None, complete=True):
+    workers = {'gw0': ids, 'gw1': ids if other is None else other}
+    controller = [dict(kind='node_collected', node=k, nodeids=v) for k, v in workers.items()]
+    events = {k: [dict(kind='collected', nodeids=v, complete=True)] for k, v in workers.items()}
+    events['main'] = [*controller, *reports]
+    return evidence.identity_check(events, set(workers), workers, complete)
+
+
+def test_identity_check_canonical_and_binds_outcomes_to_the_actual_ids():
+    a, b = ORDER[:2]
+    rows = [*case(a), *case(b, skipped=True)]
+    proof = trial_identity([a, b], rows)
+    assert proof['complete'] and proof['workers'] == 2
+    assert proof['collected'] == [2, hashlib.sha256(json.dumps(sorted([a, b]), separators=(',', ':')).encode()).hexdigest()]
+    assert proof == trial_identity([b, a], list(reversed(rows)))
+    swapped = trial_identity([a, b], [*case(b), *case(a, skipped=True)])
+    assert proof['collected'] == swapped['collected'] and proof['outcomes'] != swapped['outcomes']
+    assert 'secret-word' not in json.dumps(proof) and 'test_slow' not in json.dumps(proof)
+
+
+def test_no_parity_for_incomplete_or_ambiguous_evidence():
+    a, b = ORDER[:2]
+    rows = [*case(a), *case(b)]
+    for proof in [trial_identity([a, b], rows, other=[b, a]), trial_identity([a, b], rows, complete=False),
+                  trial_identity([a, a], rows), trial_identity([a, b], rows[:-1]),
+                  trial_identity([a, b], rows + rows[:1]), trial_identity([a], rows),
+                  trial_identity([a], case(a, call=None)), trial_identity([a], [])]:
+        assert not proof['complete'] and 'outcomes' not in proof
+    rows[1]['outcome'] = 'rerun'
+    assert 'rerun' in trial_identity([a, b], rows)['problems']
+
+
+def test_outcome_categories_include_no_call_and_multiple_terminal_reports():
+    a = ORDER[0]
+    rows = [case(a), case(a, skipped=True), case(a, skipped=True), case(a), case(a), case(a), case(a)]
+    rows[2][0]['wasxfail'] = True
+    rows[3][1]['wasxfail'] = True
+    rows[4][1]['outcome'] = 'failed'
+    rows[5][2]['outcome'] = 'failed'
+    rows[6][1].update(outcome='skipped', wasxfail=True)
+    proofs = [trial_identity([a], events) for events in rows]
+    assert all(p['complete'] for p in proofs)
+    assert len({p['outcomes'][1] for p in proofs}) == len(rows)

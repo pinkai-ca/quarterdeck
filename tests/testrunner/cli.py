@@ -31,6 +31,9 @@ def parser() -> argparse.ArgumentParser:
                        help='existing unit/contract directories plus standing tests, 16 workers by default; neither: whole project at 8')
     lanes.add_argument('--whole', dest='lane', action='store_const', const='whole',
                        help='every test, 8 workers by default; required for a signing run')
+    p.add_argument('--quiet-machine', action='store_true',
+                   help='non-signing ordinary --whole only, without -n, in a confirmed quiet reservation through '
+                        'cleanup. Request 24 workers in four slots together, falling back to eight in one slot')
     p.add_argument('--case-timing', action='store_true',
                    help='also keep a bounded summary of case timing (setup, call, teardown: the longest cases and '
                         'every count) in result.json evidence.timing.cases (opt in; never for signing)')
@@ -135,6 +138,8 @@ def main(argv: list[str] | None, runner_files: list[Path]) -> int:
             print(json.dumps(result, indent=2, sort_keys=True))
             return 2 if any(entry['reason'] != 'project-present' for entry in result['kept']) else 0
         if args.verb == 'run':
+            if args.quiet_machine and not {'--whole', '--quiet-machine'}.issubset(sys.argv[1:] if argv is None else argv):
+                raise Refused('spell out --whole --quiet-machine for a reserved trial')
             if args.ci_ordered:
                 raise Refused(RETIRED_CI_ORDERED)
             if args.jail and args.ci_layout:

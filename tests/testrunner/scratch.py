@@ -100,13 +100,13 @@ def memory_root(project, base, *, create=True, name=None, physical=False):
     return path, child
 
 
-def record(root, run):
+def record(root, run, **bounds):
     try:
         fd = root.child(RESULTS, run, create=False)
     except FileNotFoundError:
         return None
     try:
-        data = read_json(fd, RECORD, root.path / RESULTS / run / RECORD)
+        data = read_json(fd, RECORD, root.path / RESULTS / run / RECORD, **bounds)
         if data is not None:
             valid = (data.get('run') == run and isinstance(data.get('base'), str)
                      and '\0' not in data['base'] and Path(data['base']).is_absolute()
@@ -214,22 +214,22 @@ def disk_fallback(root, run, reason):
 
 
 @contextmanager
-def reservation_lock(root):
+def reservation_lock(root, *, wait=True):
     # A fresh open description also serializes callers sharing a Root in one process.
     fd = os.open('.', DIRECTORY, dir_fd=root.fd)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)
 
 
-def released(root, data):
+def released(root, data, **bounds):
     """An ending applies only to the exact promise. The locator remains usable by older runners."""
     run = data['run']
     fd = root.child(RESULTS, run, create=False)
     try:
-        note = read_json(fd, RELEASE, root.path / RESULTS / run / RELEASE)
+        note = read_json(fd, RELEASE, root.path / RESULTS / run / RELEASE, **bounds)
         if note is None:
             return False
         if note.get('storage') != data or not note.get('reason'):
@@ -251,6 +251,37 @@ def end_reservation(root, guard, data, reason):
             write_json(guard.fd, RELEASE, {'storage': data, 'reason': reason})
         finally:
             os.close(current)
+
+
+def other_promises(root, own):
+    """Nonblocking admission snapshot across memory devices. No release or recovery here."""
+    with reservation_lock(root, wait=False):
+        try:
+            fd = root.child(RESULTS, create=False)
+        except FileNotFoundError:
+            return 0
+        try:
+            total = 0
+            deadline = time.monotonic() + 1.0
+            with os.scandir(fd) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 16384 or time.monotonic() >= deadline:
+                        raise Refused('reservation inventory too large')
+                    try:
+                        run = layout.run_name(entry.name)
+                    except Refused:
+                        continue
+                    if run == own:
+                        continue
+                    data = record(root, run, limit=65536)
+                    if data is not None and not released(root, data, limit=65536):
+                        bound = data.get('bound_bytes', BOUND)
+                        if type(bound) is not int or bound <= 0:
+                            raise Refused('unknown reservation size')
+                        total += bound
+            return total
+        finally:
+            os.close(fd)
 
 
 def reserved(root, device):
