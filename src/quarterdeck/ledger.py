@@ -1118,11 +1118,13 @@ class Ledger:
 
     def spend_triple(self, pool: str, since: datetime) -> tuple[float | None, int, int]:
         """A pool's stated cost since a moment, how many of its entries stated no cost, and of those the usage
-        outside every turn (OUTSIDE_NOTE): one aggregate, so the three come from one snapshot."""
+        outside every turn (OUTSIDE_NOTE): one aggregate, so the three come from one snapshot. The subset takes the
+        same inclusive CASE as the count, so an undecided completeness (an old book's cost > 0 on a NULL cost)
+        counts as unpriced in both."""
         known_cost, complete = self.known_cost(), self.costs.complete()
         row = self.db.execute(f"SELECT SUM(CASE WHEN {known_cost} THEN cost END), "
                               f"SUM(CASE WHEN {complete} THEN 0 ELSE 1 END), "
-                              f"SUM(CASE WHEN turn < 0 AND NOT ({complete}) THEN 1 ELSE 0 END) "
+                              f"SUM(CASE WHEN turn >= 0 THEN 0 WHEN {complete} THEN 0 ELSE 1 END) "
                               "FROM turns WHERE pool = ? AND ended >= ?",
                               (pool, since.astimezone().isoformat())).fetchone()
         return row[0], row[1] or 0, row[2] or 0
@@ -1131,18 +1133,32 @@ class Ledger:
         """A pool's stated cost since a moment, and how many of its turns stated no cost."""
         return self.spend_triple(pool, since)[:2]
 
-    def key_spend_triple(self, ship, choice, since: datetime) -> tuple[float | None, int, int]:
-        """key_spend, with the outside subset of its unpriced count beside it, each pool's three read together."""
-        names = ([pool.name for pool in ship.pools.values() if pool.api_key == choice.api_key]
-                 if choice.api_key else [choice.name])
-        readings = [self.spend_triple(name, since) for name in names]
-        known = [cost for cost, _, _ in readings if cost is not None]
-        return ((sum(known) if known else None), sum(unpriced for _, unpriced, _ in readings),
-                sum(outside for _, _, outside in readings))
+    @staticmethod
+    def _key_pools(ship, choice) -> list[str]:
+        """Every pool of the ship that names the same key as CHOICE (CHOICE alone where it names none)."""
+        return ([pool.name for pool in ship.pools.values() if pool.api_key == choice.api_key]
+                if choice.api_key else [choice.name])
+
+    @staticmethod
+    def _key_sums(readings) -> tuple:
+        """The key's cost (None where no pool stated one) and the sum of every further figure, pool by pool."""
+        readings = list(readings)
+        known = [reading[0] for reading in readings if reading[0] is not None]
+        width = len(readings[0]) if readings else 2
+        return ((sum(known) if known else None),
+                *(sum(reading[index] for reading in readings) for index in range(1, width)))
 
     def key_spend(self, ship, choice, since: datetime) -> tuple[float | None, int]:
-        """What the key this pool names has cost since a moment, over every pool of the ship that names the same key."""
-        return self.key_spend_triple(ship, choice, since)[:2]
+        """What the key this pool names has cost since a moment, over every pool of the ship that names the same key.
+        The wall path: each pool through spend."""
+        return self._key_sums(self.spend(name, since) for name in self._key_pools(ship, choice))
+
+    def key_spend_triple(self, ship, choice, since: datetime) -> tuple[float | None, int, int]:
+        """key_spend for display, with the outside subset of its unpriced count beside it, each pool's three read
+        together (spend_triple)."""
+        cost, unpriced, *outside = self._key_sums(self.spend_triple(name, since)
+                                                  for name in self._key_pools(ship, choice))
+        return cost, unpriced, outside[0] if outside else 0
 
     def tools(self) -> list[tuple[str, int, float, int, int, int]]:
         """Tool calls by name: count, seconds, failures; then how many calls had no duration and how many no verdict."""

@@ -269,3 +269,26 @@ def test_a_shared_key_sums_each_pools_triple_and_every_subset_stays_within_its_t
         assert 0 <= subset <= total
     finally:
         book.close()
+
+
+def test_an_old_books_undecided_cost_counts_as_unpriced_in_the_outside_subset_too(tmp_path, monkeypatch):
+    """With no cost evidence table (an old book), completeness is cost > 0, which a NULL cost leaves undecided: the
+    count reads it as unpriced, and the outside subset reads it the same way."""
+    from datetime import timedelta
+    from tests.contract.test_claude_2331_background import AT
+
+    rows = (answer(0.5, 'msg-outside', OTHER), prompt(1), answer(2, 'msg-one'), duration(3))
+    record = record_of(tmp_path, *rows)
+    state, turns = claude.read(record)
+    book = Ledger(tmp_path / 'ledger.sqlite')
+    try:
+        book.ingest('captain', 'paid', record, [*unassigned(state), *turns], Store(tmp_path / 'post'))
+        monkeypatch.setattr(book.costs, 'present', lambda: False)
+        assert book.costs.complete() == 'cost > 0'
+        since = (AT + timedelta(hours=1)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        cost, unpriced, outside = book.spend_triple('paid', since)
+        nulls = book.db.execute('SELECT COUNT(*), SUM(turn < 0) FROM turns WHERE cost IS NULL OR cost <= 0').fetchone()
+        assert (unpriced, outside) == (nulls[0], nulls[1]) and outside == 1
+        assert book.spend('paid', since) == (cost, unpriced)
+    finally:
+        book.close()
