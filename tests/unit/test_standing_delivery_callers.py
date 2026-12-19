@@ -251,3 +251,112 @@ def test_old_fast_receipts_and_the_slow_integration_caller_read():
     usual = [p for p in standing.FILES if p.startswith('tests/integration/')]
     assert standing.fast_selectors([*standing.FAST_DIRS, *usual])
     assert standing.fast_selectors([*standing.FAST_DIRS, *usual, *slow, *standing.CLAUDE_ONLY])
+
+
+# --- the queue settlement and look tests, by whether the target's pending.py may have changed --------------------------
+
+LOOK = ('one_look(', '.looks()', 'screen_queue', 'Proof.begin', 'holds_screen_queue', 'native_queue')
+
+
+def look_callers(top=TOP):
+    """Every test file whose text calls the look, begins a delivery journal or reads a visible queue's evidence."""
+    return {str(path.relative_to(top)) for path in sorted((top / 'tests').rglob('test_*.py'))
+            if any(word in path.read_text() for word in LOOK)}
+
+
+def test_every_look_and_queue_test_is_standing_in_exactly_one_set():
+    found = look_callers()
+    others = set(standing.FILES) | set(standing.SERVICE_CHANGED) | set(standing.CLAUDE_ONLY)
+    assert set(standing.PENDING_CHANGED) == found - others, 'kept whole, and nothing else in it'
+    assert len(standing.PENDING_CHANGED) == len(set(standing.PENDING_CHANGED)) == 32
+    assert not set(standing.PENDING_CHANGED) & others, 'never in two sets'
+    assert 'tests/unit/test_grok_queue_settlement.py' in standing.PENDING_CHANGED  # the case a selection once omitted
+    assert all((TOP / name).is_file() for name in standing.PENDING_CHANGED)
+
+
+@pytest.fixture
+def pending_project(tmp_path):
+    """A target checkout with main, the service, pending.py and every ordinary standing file."""
+    top = tmp_path / 'project'
+    for name in (standing.SERVICE, standing.PENDING, *standing.FILES, *standing.SERVICE_CHANGED,
+                 *standing.PENDING_CHANGED):
+        (top / name).parent.mkdir(parents=True, exist_ok=True)
+        (top / name).write_text('# synthetic\n')
+    git(top, 'init', '--quiet', '-b', 'main')
+    git(top, 'add', '-A')
+    git(top, 'commit', '--quiet', '-m', 'main')
+
+    def commit(name, text, message):
+        (top / name).write_text(text)
+        git(top, 'add', '-A')
+        git(top, 'commit', '--quiet', '-m', message)
+    git(top, 'checkout', '--quiet', '-b', 'change')
+    return SimpleNamespace(top=top, commit=commit)
+
+
+def test_a_change_to_pending_anywhere_in_the_stack_takes_the_look_and_queue_tests(pending_project):
+    pending_project.commit(standing.PENDING, '# changed\n', 'pending')
+    pending_project.commit('README', 'later\n', 'later')
+    assert standing.pending_changed(pending_project.top) and not standing.service_changed(pending_project.top)
+    assert chosen(pending_project.top, OTHER) == [OTHER, *standing.FILES, *standing.PENDING_CHANGED]
+
+
+def test_a_stack_that_leaves_pending_unchanged_goes_without_them(pending_project):
+    pending_project.commit('README', 'one\n', 'one')
+    pending_project.commit(standing.PENDING, '# changed and changed back\n', 'touch')
+    pending_project.commit(standing.PENDING, '# synthetic\n', 'back')
+    assert not standing.pending_changed(pending_project.top)  # proved unchanged against the merge base
+    assert chosen(pending_project.top, OTHER) == [OTHER, *standing.FILES]
+
+
+def test_with_the_service_also_changed_both_sets_come_in_order_each_file_once(pending_project):
+    pending_project.commit(standing.SERVICE, '# changed\n', 'service')
+    pending_project.commit(standing.PENDING, '# changed\n', 'pending')
+    targets = chosen(pending_project.top, OTHER)
+    assert targets == [OTHER, *standing.FILES, *standing.SERVICE_CHANGED, *standing.PENDING_CHANGED]
+    assert len(targets) == len(set(targets))
+
+
+@pytest.mark.parametrize('broken', ['no git', 'no main'])
+def test_anything_that_cannot_prove_pending_unchanged_takes_them(pending_project, broken):
+    if broken == 'no git':
+        import shutil
+        shutil.rmtree(pending_project.top / '.git')
+    else:
+        git(pending_project.top, 'branch', '-D', 'main')
+    assert standing.pending_changed(pending_project.top)
+    assert chosen(pending_project.top, OTHER)[-len(standing.PENDING_CHANGED):] == list(standing.PENDING_CHANGED)
+
+
+def test_main_itself_takes_them(pending_project):
+    git(pending_project.top, 'checkout', '--quiet', 'main')
+    assert standing.pending_changed(pending_project.top)
+
+
+def test_a_node_of_a_look_test_becomes_its_whole_file_once_and_a_named_file_is_not_repeated(pending_project):
+    pending_project.commit(standing.PENDING, '# changed\n', 'pending')
+    settlement = 'tests/unit/test_grok_queue_settlement.py'
+    node = settlement + '::test_grok_visible_queue_waits_past_600s_then_settles_once'
+    targets = chosen(pending_project.top, node)
+    assert node not in targets and targets.count(settlement) == 1 and targets[0] == settlement, 'the whole file'
+    named = 'tests/unit/test_door_one_look.py'
+    targets = chosen(pending_project.top, named, OTHER)
+    assert targets[:2] == [named, OTHER] and targets.count(named) == 1
+
+
+def test_an_older_target_without_the_look_tests_records_them_absent(pending_project):
+    pending_project.commit(standing.PENDING, '# changed\n', 'pending')
+    gone = standing.PENDING_CHANGED[3]
+    git(pending_project.top, 'rm', '--quiet', gone)
+    git(pending_project.top, 'commit', '--quiet', '-m', 'older layout')
+    selected = select(OTHER, top=pending_project.top)[0]
+    assert gone not in selected['targets'] and selected['standing_absent'] == [gone]
+
+
+def test_fast_receipts_with_the_look_tests_still_read():
+    usual = [p for p in standing.FILES if p.startswith('tests/integration/')]
+    looks = [p for p in standing.PENDING_CHANGED if p.startswith('tests/integration/')]
+    slow = [p for p in standing.SERVICE_CHANGED if p.startswith('tests/integration/')]
+    assert looks and standing.fast_selectors([*standing.FAST_DIRS, *usual, *looks])
+    assert standing.fast_selectors([*standing.FAST_DIRS, *usual, *slow, *looks])
+    assert not standing.fast_selectors([*standing.FAST_DIRS, *usual, *reversed(looks)])

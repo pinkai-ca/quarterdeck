@@ -115,19 +115,75 @@ SERVICE_CHANGED = (
 )
 SERVICE = 'src/quarterdeck/service.py'
 
+# Queue settlement and the door's one look: every test file that calls the look (one_look, Service.looks), begins a
+# delivery journal (Proof.begin), or reads a visible queue's evidence (screen_queue, holds_screen_queue, native_queue),
+# but those standing above or run on Claude alone. Standing only where the target's pending.py may have changed
+# (pending_changed), so that a focused selection for a change to it never omits them. Kept whole by
+# test_standing_delivery_callers.
+PENDING_CHANGED = (
+    'tests/contract/test_grok_native_queue.py',
+    'tests/integration/test_drill.py',
+    'tests/integration/test_drill_blind.py',
+    'tests/unit/test_brief_change_carried.py',
+    'tests/unit/test_check_lifetime.py',
+    'tests/unit/test_check_queue.py',
+    'tests/unit/test_compaction_protocol.py',
+    'tests/unit/test_cross_program_failover.py',
+    'tests/unit/test_delivery_boundary_settle.py',
+    'tests/unit/test_door_box_waits.py',
+    'tests/unit/test_door_one_look.py',
+    'tests/unit/test_grok_queue_hold_gates.py',
+    'tests/unit/test_grok_queue_row.py',
+    'tests/unit/test_grok_queue_settlement.py',
+    'tests/unit/test_grok_sized_paste.py',
+    'tests/unit/test_opencode_receipts.py',
+    'tests/unit/test_owned_paste.py',
+    'tests/unit/test_pane_obstruction_marker.py',
+    'tests/unit/test_pending_lifecycle.py',
+    'tests/unit/test_pending_message_identity.py',
+    'tests/unit/test_pending_record_window.py',
+    'tests/unit/test_removed_delivery.py',
+    'tests/unit/test_saved_pool_selection.py',
+    'tests/unit/test_screen_queue.py',
+    'tests/unit/test_service_shutdown.py',
+    'tests/unit/test_structure_outcome.py',
+    'tests/unit/test_submit_interruption_ordinary.py',
+    'tests/unit/test_temporary_seat.py',
+    'tests/unit/test_thread_carriage.py',
+    'tests/unit/test_turn_failure.py',
+    'tests/unit/test_typed_line_ends.py',
+    'tests/unit/test_unchanged_durable_writes.py',
+)
+PENDING = 'src/quarterdeck/pending.py'
 
-def service_changed(top: Path) -> bool:
-    """The target checkout at main or behind it, or with its service not proved unchanged since its merge base with
-    main (a change, an error or no Git): the slow delivery callers run. Only a later commit that leaves it unchanged
-    goes without them."""
+
+def _changed(top: Path, path: str) -> bool:
+    """The target checkout at main or behind it, or with PATH not proved unchanged since its merge base with main (a
+    change, an error or no Git). Only a later commit that leaves PATH unchanged is proved not to have changed it."""
     from .gitops import MAIN, ok
     return ok(top, 'merge-base', '--is-ancestor', 'HEAD', MAIN) or not ok(
-        top, 'diff', '--quiet', '--no-ext-diff', '--no-textconv', '--merge-base', MAIN, 'HEAD', '--', SERVICE)
+        top, 'diff', '--quiet', '--no-ext-diff', '--no-textconv', '--merge-base', MAIN, 'HEAD', '--', path)
+
+
+def service_changed(top: Path) -> bool:
+    """The target's service may have changed (_changed): the slow delivery callers run. Only a later commit that leaves
+    it unchanged goes without them."""
+    return _changed(top, SERVICE)
+
+
+def pending_changed(top: Path) -> bool:
+    """The target's pending.py may have changed (_changed): the queue settlement and look tests run. Only a later commit
+    that leaves it unchanged goes without them."""
+    return _changed(top, PENDING)
 
 
 def ordinary(top: Path) -> tuple:
-    """The ordinary standing files for this target: always FILES, then SERVICE_CHANGED where service_changed."""
-    return FILES + (SERVICE_CHANGED if service_changed(top) else ())
+    """The ordinary standing files for this target: always FILES, then SERVICE_CHANGED where service_changed, then
+    PENDING_CHANGED where pending_changed, each file once."""
+    files = FILES + (SERVICE_CHANGED if service_changed(top) else ())
+    if pending_changed(top):
+        files += tuple(name for name in PENDING_CHANGED if name not in files)
+    return files
 
 # Standing files run on Claude alone (the signing run, with --claude-standing): never added to an ordinary run, and
 # shown on every run as selected, covered, partial, omitted or absent by its actual selectors (claude_coverage).
@@ -217,8 +273,11 @@ def fast_selectors(targets: list[str], inspected=None) -> bool:
         return False
     if readers != sorted(set(readers)):
         return False
-    # A slow standing file can also be due solely as a source reader.
-    for usual in (FILES, FILES + SERVICE_CHANGED):
+    # A slow standing file can also be due solely as a source reader. Each standing set a target may have, in the
+    # order ordinary gives it: the service's slow callers, then the queue settlement and look tests, each file once.
+    def with_pending(files):
+        return files + tuple(name for name in PENDING_CHANGED if name not in files)
+    for usual in (FILES, FILES + SERVICE_CHANGED, with_pending(FILES), with_pending(FILES + SERVICE_CHANGED)):
         extra = [name for name in usual + CLAUDE_ONLY if name.startswith('tests/integration/') and name in targets]
         due = [p for p in readers if p not in usual + CLAUDE_ONLY and not any(p.startswith(d + '/') for d in dirs)]
         if dirs and targets == dirs + extra + due:
