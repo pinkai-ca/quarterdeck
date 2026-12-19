@@ -215,7 +215,9 @@ def step(tmp_path, mode):
 
 
 def runner():
-    return run.Runner.__new__(run.Runner)  # only the session methods are used
+    worker = run.Runner.__new__(run.Runner)  # only the session methods are used
+    worker.trial = None
+    return worker
 
 
 def cleanup(process, handle, starts):
