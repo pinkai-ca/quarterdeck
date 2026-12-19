@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
+import math
 import os
 from pathlib import Path
 import stat
@@ -84,22 +85,36 @@ class Budget:
     def __init__(self, adapter, began):
         self.adapter = adapter
         self.began = began
-        self.first = self.wall = adapter.now()
-        self.start = self.tick = adapter.monotonic()
-        require(self.wall >= began, 'future look')
+        self.wall, self.tick = began, None
+        self.uncertain = False
+        self.first = self.sample()
+        self.start = self.tick
+
+    def sample(self):
+        # A callback catching a failed remaining() cannot make that clock trustworthy again.
+        require(not self.uncertain, 'unconfirmed release clock')
+        self.uncertain = True
+        now, tick = instant(stamp(self.adapter.now())), self.adapter.monotonic()
+        require(type(tick) in (float, int) and math.isfinite(tick), 'invalid elapsed time')
+        require(now >= self.wall and (self.tick is None or tick >= self.tick), 'release clock moved backwards')
+        self.wall, self.tick = now, tick
+        self.uncertain = False
+        return now
+
+    def until(self, end):
+        now = self.sample()
+        return min((end - now).total_seconds(), (end - self.first).total_seconds() - (self.tick - self.start))
 
     def remaining(self, phase, reserve=0, *, completed=False):
         end = self.began + timedelta(minutes=chain.DEADLINES[phase])
-        now, tick = self.adapter.now(), self.adapter.monotonic()
-        require(now >= self.wall and tick >= self.tick, 'release clock moved backwards')
-        self.wall, self.tick = now, tick
-        left = min((end - now).total_seconds(), (end - self.first).total_seconds() - (tick - self.start)) - reserve
+        left = self.until(end) - reserve
         require(left > 0 or completed and left == 0, f'{phase} budget exhausted')
         return left
 
     def attempt(self, phase, reserve=0):
-        stop = self.adapter.monotonic() + discovery.ATTEMPT_SECONDS
-        until = self.adapter.now() + timedelta(seconds=discovery.ATTEMPT_SECONDS)
+        seconds = min(self.remaining(phase, reserve), discovery.ATTEMPT_SECONDS)
+        stop = self.tick + seconds
+        until = self.wall + timedelta(seconds=seconds)
 
         def left():
             available = self.remaining(phase, reserve)
@@ -271,6 +286,11 @@ class First:
     release: Release
     prior: Default
     look: str
+    sight: str
+
+    def __post_init__(self):
+        look = instant(self.look)
+        require(look <= instant(self.sight) < look + WINDOW, 'invalid first sight time')
 
     @classmethod
     def read(cls, place, version):
@@ -278,14 +298,19 @@ class First:
         first = cls(**dict(data, release=Release(**data['release']), prior=Default.read(data['prior'])))
         require(first.release.version == version and version != first.prior.copy.release.version,
                 'different first reading')
-        instant(first.look)
-        require(read(place, version + '.known') == dict(release=asdict(first.release), look=first.look),
-                'first sight changed')
+        known = dict(release=asdict(first.release), look=first.look, sight=first.sight)
+        require(read(place, version + '.known') == known, 'first sight changed')
         return first
 
     @property
     def due(self):
+        # Shared chain deadlines and recovery always start from the original reservation.
         return wait_end(PROGRAM, instant(self.look))
+
+    @property
+    def eligible(self):
+        # Discovery consumes part of the original verification window, never extends it.
+        return instant(self.sight) + DAY
 
 
 @dataclass(frozen=True)
@@ -327,7 +352,7 @@ class Window:
             require(instant(window.schedule) >= first.due + WINDOW, 'early recovery')
         if window.started is not None:
             origin = window.look.recovery_at or first.due
-            require(origin <= instant(window.started) < origin + WINDOW, 'invalid test start')
+            require(max(origin, first.eligible) <= instant(window.started) < origin + WINDOW, 'invalid test start')
         return window
 
     def save(self, place, *, new=False):
@@ -597,12 +622,12 @@ class Adapter:
     def _exact(self, original, release, left):
         left()
         value = self.source.exact(release.version, remaining=left)
+        left()  # late evidence cannot establish a withdrawal or change either
         if type(value) is Withdrawn and value.version == release.version:
             self._changed(original, release.version, WITHDRAWN)
         require(type(value) is Release and value.version == release.version, 'exact release unavailable')
         if value != release:
             self._changed(original, release.version, CHANGED)
-        left()
 
     def _reserve(self, budget):
         """Reserve the next daily opportunity before discovery, even if discovery then fails."""
@@ -655,12 +680,12 @@ class Adapter:
                 save(place, 'daily', dict(reservation, failures=0))
             return f'{status}. {ASSURANCE}'
 
-    def _remember(self, original, release, look):
+    def _remember(self, original, release, look, sight=None):
         # Retain even an older or equal version's published digest. Another
         # generation may be current when that exact version is next seen.
         name = release.version + '.known'
         try:
-            save(original, name, dict(release=asdict(release), look=look), new=True)
+            save(original, name, dict(release=asdict(release), look=look, sight=sight), new=True)
         except FileExistsError:
             known = read(original, name)
             if Release(**known['release']) != release:
@@ -681,8 +706,11 @@ class Adapter:
         require(type(listing) is Listing and type(listing.release) is Release, 'no usable listing')
         release = listing.release
         version = release.version
-        # Compare a known version before any eligibility, ordering or time shortcut.
-        sight = self._remember(original, release, reservation['look'])
+        # Timestamp a usable source response only after validating its budget.
+        # Compare a known digest before any ordering or eligibility shortcut.
+        left()
+        sight = stamp(budget.wall)
+        original_look = self._remember(original, release, reservation['look'], sight)
         try:
             first = First.read(original, version)
         except FileNotFoundError:
@@ -698,8 +726,8 @@ class Adapter:
             require(read(place, 'daily') == reservation, 'daily reservation changed')
             require(version + '.change' not in os.listdir(place), 'previous source change')
             if first is None:
-                require(sight == reservation['look'], 'earlier sighting without a verified candidate')
-                first = First(release, prior, sight)
+                require(original_look == reservation['look'], 'earlier sighting without a verified candidate')
+                first = First(release, prior, original_look, sight)
                 save(place, version + '.first', asdict(first), new=True)
                 existing = None
             else:
@@ -734,14 +762,16 @@ class Adapter:
                                  code=code, pool=pool, staged=self._staged(copy))
 
     def _status(self, window):
-        due = window.first.due
+        due = window.first.eligible
+        now = self.now()
+        require(now >= instant(window.first.sight), 'clock before first sight')
         status = window.phase
         if window.schedule:
             status = f'{status}, missed, reservation {window.schedule}'
-        elif window.can_miss(self.now()):
+        elif window.can_miss(now):
             status = 'missed, awaiting next daily look'
         elif window.phase == 'waiting':
-            status = f'waiting 24 hours from {window.first.look} until {stamp(due)}'
+            status = f'waiting 24 hours from {window.first.sight} until {stamp(due)}'
             return window.version, status, stamp(due)
         return window.version, status, None
 
@@ -765,8 +795,8 @@ class Adapter:
                 if daily is None:
                     require(window.phase == 'waiting' and window.schedule is None, 'continuation unavailable')
                     now = self.now()
-                    require(now >= instant(window.first.look), 'clock before first sight')
-                    if now < due:
+                    require(now >= instant(window.first.sight), 'clock before first sight')
+                    if now < window.first.eligible:
                         return self._status(window)[1]
                     require(now < due + WINDOW, 'missed, awaiting next scheduled daily look')
                     budget = Budget(self, due)
@@ -776,6 +806,7 @@ class Adapter:
                             'recovery not reserved')
                     budget = daily
                 budget.remaining('verified')
+                require(budget.wall >= window.first.eligible, 'first sight wait incomplete')
                 owner = chain._owned(chain.current_owner())
                 window = replace(window, phase='acquired', owner=owner)
                 window.save(place)
@@ -812,10 +843,12 @@ class Adapter:
         self._exact(original, copy.release, budget.attempt('verified'))
         window = transition('ready')
         window = transition('checking')
-        before = self.monotonic()
+        budget.sample()
+        before = budget.tick
         self._exact(original, copy.release, budget.attempt('verified'))
         pin = pair()
-        duration = self.monotonic() - before
+        budget.sample()
+        duration = budget.tick - before
         window = transition('started')
 
         def guard(phase, *, completed=False):
@@ -832,7 +865,7 @@ class Adapter:
             step = chain.advance(self.runtime, route, candidate=copy.artifact, baseline=prior.copy.artifact,
                                  code=code, look=window.look, rehearse=self.check.rehearse,
                                  report=self.check.report, proved=proof, pool=pool, staged=self._staged(copy),
-                                 entry='daily', now=self.now)
+                                 entry='daily', now=budget.sample)
             require(step.action == expected, 'ordinary Muse proof held')
         budget.remaining('checked', completed=True)
         record = chain._validate(vars(step.record), PROGRAM, copy.bundle)
@@ -897,7 +930,7 @@ class Adapter:
 
     def _tick(self, place, window, watch):
         version = window.version
-        now = self.now()
+        now = instant(stamp(self.now()))
         published = instant(watch.published)
         require(now >= published, 'clock before publication')
         due = instant(watch.due)
@@ -917,34 +950,30 @@ class Adapter:
         name = version + '.watch'
         attempted = replace(watch, due=stamp(next_due), failures=watch.failures + 1)
         save(place, name, asdict(attempted))
-        stop = self.monotonic() + 30
         until = min(now + timedelta(seconds=30), watch.end)
 
         def left():
-            seconds = min(stop - self.monotonic(), (until - self.now()).total_seconds())
+            seconds = budget.until(until)
             require(seconds > 0, 'hourly reading expired')
             return seconds
 
         try:
+            budget = Budget(self, now)
             left()
             seen = self.source.exact(version, remaining=left)
+            left()  # both clocks must still be inside the shorter of the attempt and the watch
+            require(type(seen) in (Release, Withdrawn) and seen.version == version, OUTAGE)
         except Exception:
-            seen = None
-        if ((type(seen) is Withdrawn and seen.version == version)
-                or (type(seen) is Release and seen.version == version and seen != window.first.release)):
-            reason = WITHDRAWN if type(seen) is Withdrawn else CHANGED
-            Notice(version, reason, stamp(self.now())).enqueue(place)
-            return version, reason, None
-        try:
-            left()
-            require(type(seen) is Release and seen == window.first.release, OUTAGE)
-        except Hold:
             if attempted.failures >= 2:
-                Notice(version, OUTAGE, stamp(self.now())).enqueue(place)
+                Notice(version, OUTAGE, stamp(now)).enqueue(place)
             delay = 2 ** min(attempted.failures - 1, 2)
             deferred = replace(attempted, due=stamp(min(watch.end, published + (hour + delay) * HOUR)))
             save(place, name, asdict(deferred))
             return version, OUTAGE, deferred.due
+        if seen != window.first.release:
+            reason = WITHDRAWN if type(seen) is Withdrawn else CHANGED
+            Notice(version, reason, stamp(budget.wall)).enqueue(place)
+            return version, reason, None
         save(place, name, asdict(replace(attempted, failures=0)))
         return version, 'unchanged', attempted.due
 

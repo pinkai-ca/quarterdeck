@@ -707,3 +707,214 @@ def test_restart_after_watch_end_never_extends_or_silently_credits_the_missing_h
     lab.resume(DUE + 2 * muse.DAY)
     assert len(lab.alarms) == 2 and all(row[-1] == muse.OUTAGE for row in lab.alarms)
     assert len(lab.exact_reads) == 3 and not lab.restores
+
+
+def delayed_discovery(lab, look=START):
+    # Include time before the callback and a listing that crosses a UTC boundary.
+    lab.clock = look + timedelta(minutes=1)
+
+    def delay(phase):
+        if phase == 'discover':
+            lab.clock += timedelta(minutes=3)
+            lab.elapsed += 180
+
+    lab.event = delay
+    assert 'waiting 24 hours' in lab.adapter().daily(chain.Look(look), ROUTE, CODE, POOL)
+    lab.event = lambda _: None
+    lab.elapsed = 0  # a new process clock, never persisted across the wait
+    return look + timedelta(minutes=4)
+
+
+@pytest.mark.parametrize('look', [START, START.replace(hour=23, minute=58)])
+@pytest.mark.parametrize('recover', [False, True])
+def test_full_day_from_validated_discovery_keeps_shared_clock_and_claim_day(lab, look, recover):
+    sight = delayed_discovery(lab, look)
+    due, eligible = look + muse.DAY, sight + muse.DAY
+    first = lab.window.first
+    assert (first.look, first.sight) == (look.isoformat(), sight.isoformat())
+    assert lab.window.look == chain.Look(look, due)
+    with pytest.raises(muse.Hold, match='clock before first sight'):
+        lab.finish(sight - timedelta(microseconds=1))
+    for at in (due, eligible - timedelta(microseconds=1)):
+        row, = lab.resume(at)
+        assert row[2] == eligible.isoformat() and sight.isoformat() in row[1]
+        assert 'waiting' in lab.finish(at)
+        assert lab.window.phase == 'waiting' and lab.window.owner is None
+        assert not lab.exact_reads and not lab.actions and not lab.publishes
+        assert not (lab.place / (VERSION + '.started')).exists()
+    if recover:
+        at = due + muse.WINDOW
+        with pytest.raises(muse.Hold, match='missed'):
+            lab.finish(at)
+        assert not lab.exact_reads
+        assert 'published' in lab.daily()
+    else:
+        at = eligible
+        assert 'published' in lab.finish(at)
+    record = chain.read(lab.runtime, 'muse', lab.window.bundle)
+    assert record.look_at == first.look and record.wait_until == due.isoformat()
+    assert record.recovery_at == (at.isoformat() if recover else None)
+    assert record.deadline('verified') == (at if recover else due) + muse.WINDOW
+    assert lab.window.first == first and lab.window.started == at.isoformat()
+    assert all(chain.claim_of(record, phase)['day'] == look.date().isoformat() for phase in ('ordinary', 'counted'))
+    assert len(lab.discoveries) == 1 + recover and len(lab.streams) == len(lab.inputs) == len(lab.publishes) == 1
+
+
+def test_repeat_listing_cannot_shorten_or_restart_the_actual_wait(lab):
+    sight = delayed_discovery(lab)
+    lab.clock = DUE
+    assert 'waiting' in lab.daily()
+    assert lab.window.first.sight == sight.isoformat()
+    assert not lab.exact_reads and 'published' in lab.finish(sight + muse.DAY)
+    assert len(lab.discoveries) == 2 and len(lab.streams) == len(lab.inputs) == 1
+
+
+@pytest.mark.parametrize('fault', ['missing', 'before', 'outside', 'naive', 'known', 'window'])
+def test_missing_impossible_or_inconsistent_sight_cannot_be_spent(lab, fault):
+    sight = delayed_discovery(lab)
+    with chain._locked(lab.runtime, muse.STORE) as place:
+        for suffix in ('first', 'known', 'window'):
+            name = VERSION + '.' + suffix
+            data = muse.read(place, name)
+            row = data['first'] if suffix == 'window' else data
+            if fault == 'missing':
+                del row['sight']
+            elif fault == 'before':
+                row['sight'] = (START - timedelta(microseconds=1)).isoformat()
+            elif fault == 'outside':
+                row['sight'] = (START + muse.WINDOW).isoformat()
+            elif fault == 'naive':
+                row['sight'] = sight.replace(tzinfo=None).isoformat()
+            elif fault == suffix:
+                row['sight'] = START.isoformat()
+            muse.save(place, name, data)
+    assert 'unconfirmed' in lab.resume(DUE)[0][1]
+    with pytest.raises(muse.Hold):
+        lab.finish(sight + muse.DAY)
+    lab.clock = DUE + muse.WINDOW
+    with pytest.raises(muse.Hold):
+        lab.daily()
+    assert not lab.exact_reads and not lab.actions and len(lab.discoveries) == 1
+
+
+def move_clock(lab, clock, seconds):
+    if clock == 'wall':
+        lab.clock += timedelta(seconds=seconds)
+    else:
+        lab.elapsed += seconds
+
+
+@pytest.mark.parametrize('clock,seconds', [('wall', -1), ('elapsed', -1), ('elapsed', float('nan')),
+                                          ('elapsed', float('inf')), ('wall', 300), ('elapsed', 300)])
+def test_unproved_or_expired_discovery_never_opens_a_wait(lab, clock, seconds):
+    lab.event = lambda phase: move_clock(lab, clock, seconds) if phase == 'discover' else None
+    with pytest.raises(muse.Hold):
+        lab.daily()
+    assert not lab.streams and not lab.actions and not lab.resume(DUE)
+    assert not (lab.place / (VERSION + '.first')).exists()
+
+
+@pytest.mark.parametrize('clock', ['wall', 'elapsed'])
+@pytest.mark.parametrize('phase', ['exact-1', 'exact-2', 'exact-3'])
+@pytest.mark.parametrize('result', [release(data=b'drift'), muse.Withdrawn(VERSION)])
+def test_expired_exact_response_cannot_establish_a_change(lab, clock, phase, result):
+    def late(where):
+        if where == phase:
+            lab.reading = result
+            move_clock(lab, clock, muse.discovery.ATTEMPT_SECONDS)
+
+    lab.daily()
+    lab.event = late
+    with pytest.raises(muse.Hold, match='expired'):
+        lab.finish()
+    assert not lab.alarms and not lab.restores and not lab.publishes
+    assert not (lab.place / (VERSION + '.change')).exists()
+    assert len(lab.inputs) == int(phase == 'exact-3')
+
+
+@pytest.mark.parametrize('clock', ['wall', 'elapsed'])
+@pytest.mark.parametrize('remaining,seconds', [(30, 30), (30, 31), (2, 2), (2, 3), (30, -1)])
+@pytest.mark.parametrize('result', [release(), release(data=b'drift'), muse.Withdrawn(VERSION)])
+def test_late_or_uncertain_hourly_response_is_only_an_outage(lab, clock, remaining, seconds, result):
+    lab.daily()
+    lab.finish()
+    published = lab.current
+    end = DUE + muse.DAY
+    when = DUE + muse.HOUR if remaining == 30 else end - timedelta(seconds=remaining)
+    lab.reading = result
+    lab.event = lambda phase: move_clock(lab, clock, seconds) if phase == 'exact-4' else None
+    row = lab.resume(when)[0]
+    assert row[1] == muse.OUTAGE and lab.exact_reads[-1] == (VERSION, remaining)
+    assert not (lab.place / (VERSION + '.change')).exists()
+    assert lab.current == published and not lab.restores and not lab.alarms
+    lab.elapsed = 0
+    if remaining == 30:
+        assert lab.resume(when + timedelta(minutes=1))[0][1] == muse.OUTAGE
+        assert len(lab.exact_reads) == 4
+        lab.reading = release()
+        assert lab.resume(DUE + 2 * muse.HOUR)[0][1] == 'unchanged'
+    else:
+        assert lab.resume(end)[0][1] == 'watch ended'
+        assert [alarm[-1] for alarm in lab.alarms] == [muse.OUTAGE] * 2
+    assert not lab.restores and len(lab.discoveries) == len(lab.publishes) == 1
+
+
+def test_timely_last_observation_keeps_original_restore_and_alarm_duties(lab):
+    lab.daily()
+    lab.finish()
+    end = DUE + muse.DAY
+    lab.reading = release(data=b'drift')
+    lab.restore_ok = False
+    lab.unsent.add('security')
+
+    def just_in_time(phase):
+        if phase == 'exact-4':
+            lab.clock += timedelta(seconds=2) - timedelta(microseconds=1)
+            lab.elapsed += 1.999999
+
+    lab.event = just_in_time
+    assert lab.resume(end - timedelta(seconds=2))[0][1] == muse.CHANGED
+    note = muse.Notice.read(lab.place, VERSION + '.change')
+    assert note.at == (end - timedelta(microseconds=1)).isoformat()
+    assert note.pending == ('security',) and not note.restored
+    lab.restore_ok = True
+    lab.unsent.clear()
+    lab.resume(end + muse.HOUR)
+    lab.resume(end + muse.DAY)
+    assert lab.current == lab.old and lab.restores == [lab.restores[0]] * 2
+    assert [alarm[0] for alarm in lab.alarms] == ['security', 'desk', 'security']
+    assert lab.alarms[0] == lab.alarms[2] and len(lab.exact_reads) == 4
+
+
+def test_clock_reversal_at_the_chain_claim_cannot_spend_in_the_gap(lab, monkeypatch):
+    eligible = delayed_discovery(lab) + muse.DAY
+    advance = chain.advance
+
+    def rewind(*args, **kwargs):
+        lab.clock = eligible - timedelta(microseconds=1)
+        return advance(*args, **kwargs)
+
+    monkeypatch.setattr(chain, 'advance', rewind)
+    with pytest.raises(muse.Hold):
+        lab.finish(eligible)
+    assert len(lab.exact_reads) == 2 and not lab.actions and not lab.publishes
+
+
+def test_swallowed_bad_clock_read_does_not_revive_an_hourly_result(lab, monkeypatch):
+    lab.daily()
+    lab.finish()
+
+    def uncertain(version, *, remaining):
+        lab.elapsed = float('nan')
+        try:
+            remaining()
+        except muse.Hold:
+            pass
+        lab.elapsed = 0
+        return muse.Withdrawn(version)
+
+    monkeypatch.setattr(lab, 'exact', uncertain)
+    for hour in (1, 2):
+        assert lab.resume(DUE + hour * muse.HOUR)[0][1] == muse.OUTAGE
+    assert [alarm[-1] for alarm in lab.alarms] == [muse.OUTAGE] * 2
+    assert not lab.restores and not (lab.place / (VERSION + '.change')).exists()
