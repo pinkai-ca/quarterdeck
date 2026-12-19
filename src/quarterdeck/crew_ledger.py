@@ -24,8 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import fleet, ledger_reading, post, ship as shipmod
-from .ledger import COMPLETION_BAD, COMPLETION_NONE, Completion, Ledger, Row, completion_words
-from .provenance import UNKNOWN
+from .ledger import COMPLETION_BAD, COMPLETION_NONE, Completion, Ledger, Row, completion_words, outside_count
 from .ship import ShipError
 from .tended_access import inside_jail
 
@@ -215,11 +214,8 @@ def _version(book: Ledger) -> int:
 def _readings(book: Ledger, by: str) -> dict:
     """Every reading of one crew's book, each statement fetched whole."""
     rows = book.rollup(by)
-    gaps = dict(unknown_pool_turns=book.db.execute("SELECT COUNT(*) FROM turns WHERE pool = ?",
-                                                   (UNKNOWN,)).fetchone()[0],
-                # of those, the entries of usage outside every turn (ledger.OUTSIDE_NOTE)
-                unknown_pool_outside=book.db.execute("SELECT COUNT(*) FROM turns WHERE pool = ? AND turn < 0",
-                                                     (UNKNOWN,)).fetchone()[0],
+    unknown, outside = book.unknown_pool()  # one aggregate: the outside subset (ledger.OUTSIDE_NOTE) and its total
+    gaps = dict(unknown_pool_turns=unknown, unknown_pool_outside=outside,
                 unreadable_records=len(book.incomplete_records()),
                 unread_spans=len(book.unread_spans()),
                 stream_row_limits=len(book.projection_refusals()))
@@ -286,7 +282,7 @@ def _gap_line(gaps: dict) -> str | None:
     outside = gaps.get('unknown_pool_outside', 0)
     unknown = gaps['unknown_pool_turns'] - outside
     parts = [f"{unknown} turns with unknown pool" if unknown else None,
-             f"{outside} outside turns with unknown pool" if outside else None,
+             f"{outside_count(outside)} with unknown pool" if outside else None,
              f"{gaps['unreadable_records']} unreadable records" if gaps['unreadable_records'] else None,
              f"{gaps['unread_spans']} unread spans: their turns unknown" if gaps['unread_spans'] else None,
              f"{gaps['stream_row_limits']} rows past a stream limit" if gaps['stream_row_limits'] else None]
@@ -324,8 +320,8 @@ def render(data: dict) -> list[str]:
             if counted := [f"{count - outside.get(status, 0)} {status}" for status, count in attribution.items()
                            if count - outside.get(status, 0)]:
                 lines.append('attribution: ' + ' · '.join(counted) + ' (turns)')
-            if apart := [f"{count} {status}" for status, count in outside.items() if count]:
-                lines.append('attribution: ' + ' · '.join(apart) + ' (outside turns)')
+            if apart := [outside_count(count, status) for status, count in outside.items() if count]:
+                lines.append('attribution: ' + ' · '.join(apart))
     return lines
 
 

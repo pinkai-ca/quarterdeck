@@ -17,7 +17,7 @@ PREPAID = '50 USD from 2026-11-21 until 2026-12-15'
 
 def book(tmp_path, spends):
     ledger = Ledger(tmp_path / 'ledger.sqlite')
-    ledger.spend = lambda pool, since: spends.get(pool, (None, 0))
+    ledger.spend_triple = lambda pool, since: (*spends.get(pool, (None, 0)), 0)  # no outside entries here
     return ledger
 
 

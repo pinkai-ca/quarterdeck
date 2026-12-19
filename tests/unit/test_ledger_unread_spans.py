@@ -2,7 +2,7 @@
 
 Every turn is accounted, or counted unattributed and reported (law: every-turn-accounted). A span the reader never
 read is neither unless the ledger itself shows it: a row of its own with the seat, the record, the pool, its size, the
-bound, when it was first seen past the bound and the turns counted before it. Its turns since are unknown, and no
+bound, when it was first seen past the bound and the ledger entries counted before it. Its turns since are unknown, and no
 figure is made for them. The table is additive: existing rows and readers are unchanged.
 """
 from __future__ import annotations
@@ -701,7 +701,8 @@ def test_qd_ledger_and_the_pool_reading_name_each_span(tmp_path):
         data = ledger_reading.collect(reading)
         assert data['unread_spans'][0]['size'] == 130 * MiB
         note = ('unread span: record-z.jsonl (worker-z, pool-z) · 130.0 MiB past its read bound of 128.0 MiB, first '
-                'seen 2026-11-15T21:00:00+00:00; 0 turns counted before it, its turns since unknown')
+                'seen 2026-11-15T21:00:00+00:00; 0 ledger entries counted before it (usage outside turns may be among '
+                'them), its turns since unknown')
         assert note in ledger_reading.render(data)
         rollup = ledger_reading.collect(reading, by='seat')
         assert note in ledger_reading.render(rollup)

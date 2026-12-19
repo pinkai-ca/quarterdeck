@@ -6,8 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from .ledger import Budget, Ledger, OUTSIDE_NOTE, PLUS_NOTE, UNATTRIBUTED, figure
-from .provenance import UNKNOWN
+from .ledger import Budget, Ledger, OUTSIDE_NOTE, PLUS_NOTE, UNATTRIBUTED, figure, outside_count
 from .ship import Ship
 from .usage_cache import Reading, parse, skipped_access_read
 from . import keyfile, ledger_notice, providers
@@ -32,10 +31,8 @@ def window_reading(row: Reading, now: datetime) -> dict:
 
 def uncertainty(book: Ledger) -> dict:
     refusals = book.projection_refusals()
-    return {"unknown_pool_turns": book.db.execute("SELECT COUNT(*) FROM turns WHERE pool = ?", (UNKNOWN,)).fetchone()[0],
-            # of those, the entries of usage outside every turn: no turn, so no turn's pool history places them
-            "unknown_pool_outside": book.db.execute("SELECT COUNT(*) FROM turns WHERE pool = ? AND turn < 0",
-                                                    (UNKNOWN,)).fetchone()[0],
+    unknown, outside = book.unknown_pool()  # of those, the usage outside every turn: no turn's pool history places it
+    return {"unknown_pool_turns": unknown, "unknown_pool_outside": outside,
             "incomplete_records": [dict(zip(("record", "seat", "pool", "error"), row)) for row in book.incomplete_records()],
             "unread_spans": book.unread_spans(), **({"projection_refusals": refusals} if refusals else {})}
 
@@ -54,7 +51,8 @@ def span_note(span: dict) -> str:
         limits.append(f"{projection['size']:,} bytes raw, projection {projection['resource']} limit of "
                       f"{projection['limit']:,} {projection['unit']} exceeded")
     return (f"unread span: {Path(span['record']).name} ({span['seat']}, {span['pool']}) · {' · '.join(limits)}, first seen "
-            f"{span['passed_at']}; {span['counted']} turns counted before it, its turns since unknown")
+            f"{span['passed_at']}; {span['counted']} ledger {'entry' if span['counted'] == 1 else 'entries'} counted "
+            f"before it (usage outside turns may be among them), its turns since unknown")
 
 
 def notes(data: dict) -> list[str]:
@@ -63,7 +61,7 @@ def notes(data: dict) -> list[str]:
     found = ([f"{unknown} turns with unknown pool attribution: missing/ambiguous launch history or turn times, or a turn crossing pools"]
              if unknown else [])
     if outside:
-        found.append(f"{outside} outside turns with unknown pool attribution: {OUTSIDE_NOTE}")
+        found.append(f"{outside_count(outside)} with unknown pool attribution: {OUTSIDE_NOTE}")
     found.extend(f"unread record: {Path(r['record']).name} ({r['seat']}, {r['pool']}) · {r['error']}"
                  for r in data["incomplete_records"])
     found.extend(span_note(span) for span in data.get("unread_spans", []))
@@ -100,9 +98,9 @@ def collect(book: Ledger, ship: Ship | None = None, *, by: str | None = None, to
         if pool.kind == "key":
             budget = Budget.parse(pool.budget)
             since = budget.period_start(now) if budget else now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-            spent, unpriced = book.key_spend(ship, pool, since)
+            spent, unpriced, outside = book.key_spend_triple(ship, pool, since)
             item.update(budget=budget, spent=spent, unpriced=unpriced, since=since, wall=f"{pool.name} budget" in walls,
-                        unpriced_outside=book.key_unpriced_outside(ship, pool, since))
+                        unpriced_outside=outside)
         elif pool.kind == "endpoint":
             item.update(endpoint=pool.endpoint)
             if pool.provider == 'zai' and pool.paid_by_key:
@@ -172,7 +170,7 @@ def render_rollup(data: dict) -> list[str]:
                      f"{figure(r.tool_failures, r.unjudged):>7} {figure(r.minutes, untimed, '.1f'):>7} "
                      f"{cpu:>7} {cpu_turns:>10} {r.write_bytes / 1e6:>10.1f}")
     if outside := [f"{r.key} {r.outside}" for r in rows if r.outside]:
-        lines.append(f"outside turns: {', '.join(outside)} · {OUTSIDE_NOTE}")
+        lines.append(f"usage entries outside turns: {', '.join(outside)} · {OUTSIDE_NOTE}")
     if by == "order":
         lines.append(f"{UNATTRIBUTED!r}: no association; [shared]: several changes counted once; [unresolved]: evidence gap; pending: service replay needed")
         outside_by_seat = {}
@@ -186,12 +184,14 @@ def render_rollup(data: dict) -> list[str]:
                 orders = ', '.join(item.get('orders', [])) or 'none proved'
                 lines.append(f"attribution {item['status']}: {label} · {orders} · {item['reason']}")
         for (seat, status, reason), count in outside_by_seat.items():
-            lines.append(f"attribution {status}: {seat} {count} outside turns · none proved · {reason}")
+            lines.append(f"attribution {status}: {seat} {outside_count(count)} · none proved · {reason}")
+    # With usage outside turns in the book, a + or an unpriced count may stand for such entries as well as turns.
+    beside = "turns or usage entries outside turns" if any(r.outside for r in rows) else "turns"
     if any(r.unmeasured or r.untimed - r.outside or r.unjudged or (r.unpriced and r.cost is not None) for r in rows):
-        lines.append(PLUS_NOTE)
+        lines.append(PLUS_NOTE.replace("has turns beside it", f"has {beside} beside it", 1))
     if any(r.unpriced for r in rows):
         partial = "cost with + is a partial total; " if any(r.unpriced and r.cost is not None for r in rows) else ""
-        lines.append(partial + "- means no established cost; unpriced turns are counted in JSON")
+        lines.append(partial + f"- means no established cost; unpriced {beside} are counted in JSON")
     cpu_notes = []
     if cpu_partial:
         cpu_notes.append("CPU totals with + have partial turn coverage.")
@@ -221,8 +221,7 @@ def key_spends(ship, book, now: datetime) -> list[str]:
     for name, pools in named.items():
         budget = next((parsed for pool in pools if (parsed := Budget.parse(pool.budget))), None)
         since = budget.period_start(now) if budget else now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        spent, unpriced = book.key_spend(ship, pools[0], since)
-        outside = book.key_unpriced_outside(ship, pools[0], since)
+        spent, unpriced, outside = book.key_spend_triple(ship, pools[0], since)
         currency = budget.currency if budget else "USD"
         stated = f"{figure(spent, unpriced, '.2f')} {currency} spent" if spent is not None else "no cost stated"
         line = f"key {name}: {stated} since {since.date()}"
@@ -235,7 +234,7 @@ def key_spends(ship, book, now: datetime) -> list[str]:
         if unpriced - outside:
             line += f" ({unpriced - outside} turns with no price)"
         if outside:
-            line += f" ({outside} outside turns with no price)"
+            line += f" ({outside_count(outside)} with no price)"
         if any(pool.provider == 'zai' for pool in pools):
             line += ' · account balance unknown'
         lines.append(line)
@@ -259,7 +258,7 @@ def render_pools(data: dict) -> list[str]:
         outside = pool.get("unpriced_outside", 0)
         note = (f" ({unpriced - outside} turns with no price: the program states none and no table is carried)"
                 if unpriced - outside else "")
-        note += f" ({outside} outside turns with no price)" if outside else ""
+        note += f" ({outside_count(outside)} with no price)" if outside else ""
         limit = f" of {budget.shown}" if budget else ""
         wall = "  WALL" if pool["wall"] else ""
         lines.append(f"{pool['name']:<20} {'spend':<8} {stated}{limit}{note}{wall}")

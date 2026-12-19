@@ -846,7 +846,8 @@ class Ledger:
                          resource: str | None = None, unit: str | None = None, commit: bool = True) -> None:
         """Keep a limited read's raw size and actual limit (law: every-turn-accounted).
 
-        The first observation and the turns counted before it survive a change of limit. Raw-bound evidence
+        The first observation and the ledger entries counted before it (ingested: turns, and any usage outside
+        turns) survive a change of limit. Raw-bound evidence
         remains alongside projection evidence until a complete read. Repeated evidence writes nothing.
         """
         evidence = self._unread_evidence(record)
@@ -1108,32 +1109,40 @@ class Ledger:
     def known_cost(self) -> str:
         return self.costs.known()
 
+    def unknown_pool(self) -> tuple[int, int]:
+        """Entries charged to no known pool, and of those the usage outside every turn: one aggregate, so the subset
+        never comes from a later commit than its total."""
+        total, outside = self.db.execute("SELECT COUNT(*), COALESCE(SUM(turn < 0), 0) FROM turns WHERE pool = ?",
+                                         (UNKNOWN,)).fetchone()
+        return total, outside
+
+    def spend_triple(self, pool: str, since: datetime) -> tuple[float | None, int, int]:
+        """A pool's stated cost since a moment, how many of its entries stated no cost, and of those the usage
+        outside every turn (OUTSIDE_NOTE): one aggregate, so the three come from one snapshot."""
+        known_cost, complete = self.known_cost(), self.costs.complete()
+        row = self.db.execute(f"SELECT SUM(CASE WHEN {known_cost} THEN cost END), "
+                              f"SUM(CASE WHEN {complete} THEN 0 ELSE 1 END), "
+                              f"SUM(CASE WHEN turn < 0 AND NOT ({complete}) THEN 1 ELSE 0 END) "
+                              "FROM turns WHERE pool = ? AND ended >= ?",
+                              (pool, since.astimezone().isoformat())).fetchone()
+        return row[0], row[1] or 0, row[2] or 0
+
     def spend(self, pool: str, since: datetime) -> tuple[float | None, int]:
         """A pool's stated cost since a moment, and how many of its turns stated no cost."""
-        known_cost = self.known_cost()
-        row = self.db.execute(f"SELECT SUM(CASE WHEN {known_cost} THEN cost END), "
-                              f"SUM(CASE WHEN {self.costs.complete()} THEN 0 ELSE 1 END) FROM turns WHERE pool = ? AND ended >= ?",
-                              (pool, since.astimezone().isoformat())).fetchone()
-        return row[0], row[1] or 0
+        return self.spend_triple(pool, since)[:2]
 
-    @staticmethod
-    def _key_pools(ship, choice) -> list[str]:
-        return ([pool.name for pool in ship.pools.values() if pool.api_key == choice.api_key]
-                if choice.api_key else [choice.name])
-
-    def key_unpriced_outside(self, ship, choice, since: datetime) -> int:
-        """Of key_spend's count of entries with no cost, those of usage outside every turn (OUTSIDE_NOTE)."""
-        return sum(self.db.execute(f"SELECT COALESCE(SUM(CASE WHEN {self.costs.complete()} THEN 0 ELSE 1 END), 0) "
-                                   "FROM turns WHERE pool = ? AND ended >= ? AND turn < 0",
-                                   (name, since.astimezone().isoformat())).fetchone()[0]
-                   for name in self._key_pools(ship, choice))
+    def key_spend_triple(self, ship, choice, since: datetime) -> tuple[float | None, int, int]:
+        """key_spend, with the outside subset of its unpriced count beside it, each pool's three read together."""
+        names = ([pool.name for pool in ship.pools.values() if pool.api_key == choice.api_key]
+                 if choice.api_key else [choice.name])
+        readings = [self.spend_triple(name, since) for name in names]
+        known = [cost for cost, _, _ in readings if cost is not None]
+        return ((sum(known) if known else None), sum(unpriced for _, unpriced, _ in readings),
+                sum(outside for _, _, outside in readings))
 
     def key_spend(self, ship, choice, since: datetime) -> tuple[float | None, int]:
         """What the key this pool names has cost since a moment, over every pool of the ship that names the same key."""
-        names = self._key_pools(ship, choice)
-        readings = [self.spend(name, since) for name in names]
-        known = [cost for cost, _ in readings if cost is not None]
-        return (sum(known) if known else None), sum(unpriced for _, unpriced in readings)
+        return self.key_spend_triple(ship, choice, since)[:2]
 
     def tools(self) -> list[tuple[str, int, float, int, int, int]]:
         """Tool calls by name: count, seconds, failures; then how many calls had no duration and how many no verdict."""
@@ -1215,6 +1224,12 @@ def attribution(store: Store, seat: str, turn: Turn) -> str:
 PLUS_NOTE = "a figure with + has turns beside it that the record did not measure: at least this much"
 OUTSIDE_NOTE = ("usage a record holds outside every turn: in the token and cost sums, never counted as a turn, "
                 "timed or measured for CPU, and attributed to no order")
+
+
+def outside_count(count: int, status: str = '') -> str:
+    """A numbered count of such entries, in words: '1 usage entry outside turns', '2 unassociated usage entries
+    outside turns'."""
+    return f"{count} {status + ' ' if status else ''}usage {'entry' if count == 1 else 'entries'} outside turns"
 
 
 def _current_projection_stamp(record):
