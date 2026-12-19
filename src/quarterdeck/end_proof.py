@@ -270,8 +270,9 @@ def require(seat, verb: str) -> Reading:
     first = read(seat, verb)
     if (check := _LAST.get()) is not None:
         check(seat, verb)  # a route's own reading, between the two: the empty-input proof below stays the last step
-    # Only where the first reading's own launch says a program holds input it does not preview (Codex 0.177.1) is
-    # the launch read again and the second reading taken a settle later; every other program reads nothing more here.
+    # Only where the first reading's own launch names a program that holds input it does not preview, as its adapter's
+    # witness says (record_first), is the launch read again and the second reading taken a settle later; every other
+    # program reads nothing more here.
     harness, version = first.launch[4:6] if len(first.launch) == 6 else (None, None)
     if witnesses.record_first(harness or seat.harness.name, version):
         launched = seat.launched()  # read again, as landed: an unreadable launch here refuses the act as before
