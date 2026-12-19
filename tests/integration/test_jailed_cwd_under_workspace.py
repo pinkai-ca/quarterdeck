@@ -91,6 +91,24 @@ def test_a_hands_folder_at_0755_refuses_the_launch_and_its_mode_is_untouched(new
     assert_nothing_launched(office, newcomer, before)
 
 
+def test_a_hands_folder_at_0755_refuses_the_fresh_preflight_and_the_launch(newcomer, capsys):
+    """law: one-folder. The fresh-start preflight, as _preflight_fresh calls it, refuses as the launch does."""
+    from quarterdeck import sandbox
+    from quarterdeck.ship import ShipError
+
+    office, folder = hand_like(newcomer, capsys)
+    before = launch_file(office)
+    folder.chmod(0o755)
+    desk = desk_of(office, newcomer)
+    assert desk.ship.jailed(desk.spec, desk.pool)
+    with pytest.raises(ShipError, match=f'chmod 700 {folder}, then start again'):
+        sandbox.refuse_own_work(desk.ship, desk.name, desk.adapter_spec(desk.declaration.for_pool(desk.pool.name)))
+    code, said = qd(capsys, office, 'up', 'desk')
+    assert code != 0 and f'chmod 700 {folder}, then start again' in said, said[-2000:]
+    assert stat.S_IMODE(folder.lstat().st_mode) == 0o755, 'untouched'
+    assert_nothing_launched(office, newcomer, before)
+
+
 def test_a_missing_hands_folder_refuses_the_launch_and_makes_nothing(newcomer, capsys):
     office, folder = hand_like(newcomer, capsys)
     before = launch_file(office)

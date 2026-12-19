@@ -564,7 +564,10 @@ def shared_work(ship: Ship, spec) -> Path | None:
 
 
 def refuse_own_work(ship: Ship, seat_name: str, spec) -> None:
-    """The jailed-work refusals, read only. A bad mode is named and left as it is."""
+    """The jailed-work refusals, read only: it refuses what the launch's check_own_work refuses, and changes nothing.
+
+    A widened mode on the seat's own folder under its ship's work/ passes unchanged, since the launch makes that
+    folder private; one on a folder in its workspace refuses here as it does there."""
     check_own_work(ship, seat_name, spec, make=False, correct=False)
 
 
@@ -662,8 +665,7 @@ def _walk_own_work(ship: Ship, seat_name: str, base: Path, folder: Path, loaded:
                         "folder in its workspace is private (0700), and qd changes nothing in a workspace. "
                         f"chmod 700 {folder}, then start again")
     if stat.S_IMODE(info.st_mode) != 0o700 and not correct:
-        raise ShipError(f"{seat_name}: {folder} has mode {stat.S_IMODE(info.st_mode):04o}; a fresh-start preview "
-                        f"changes nothing. chmod 700 {folder}, then start again")
+        return  # a preview changes nothing; the launch's own check makes this folder private, as below
     if stat.S_IMODE(info.st_mode) != 0o700:
         # Private, as when it is made: through a descriptor of the folder walked, never a link put there since.
         descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

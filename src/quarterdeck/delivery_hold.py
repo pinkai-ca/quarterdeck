@@ -584,8 +584,8 @@ def _publish_resume(runtime, store, seat, message, request, owner, turn, *, now)
     """Record one renewed compaction publication on a later launch. The hold itself is not rearmed.
 
     Nothing else of the hold changes: not its launch, deadline, state, history, boot, used list or clearance.
-    The write is refused unless every one of these holds: the hold is still holding and never started, its
-    original window is still open, it is this compaction request, its boot is nonempty and still this boot,
+    The write is refused unless every one of these holds: the hold is holding or expired and was never started,
+    whether or not its original window has elapsed, it is this compaction request, its boot is nonempty and still this boot,
     the live launch is complete and different, the handoff is newer than the publication already recorded,
     no use of the request is unknown, spent or open, the journal reserves this handoff, and the live launch
     is the joined same-conversation resume whose index receipt carries the request. A second call for the

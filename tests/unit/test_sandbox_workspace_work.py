@@ -84,6 +84,19 @@ def test_a_real_folder_at_0755_is_refused_and_its_mode_untouched(tmp_path):
     assert stat.S_IMODE(folder.lstat().st_mode) == 0o755 and (folder / 'copied-in').read_text() == 'x'
 
 
+def test_a_fresh_start_preview_refuses_a_real_folder_at_0755_as_the_launch_does(tmp_path):
+    """law: one-folder. The preview and the launch refuse the workspace folder's widened mode alike; neither mends it."""
+    folder = hand(tmp_path)
+    folder.mkdir(parents=True, mode=0o755)
+    folder.chmod(0o755)
+    ship = ship_with_hand(tmp_path)
+    with pytest.raises(shipmod.ShipError, match=f'{folder} has mode 0755.*chmod 700 {folder}, then start again'):
+        sandbox.refuse_own_work(ship, 'desk', ship.seat('desk'))
+    with pytest.raises(shipmod.ShipError, match=f'{folder} has mode 0755.*chmod 700 {folder}, then start again'):
+        check(ship)
+    assert stat.S_IMODE(folder.lstat().st_mode) == 0o755
+
+
 def test_the_steps_above_keep_their_modes(tmp_path):
     folder = hand(tmp_path)
     folder.mkdir(parents=True, mode=0o700)

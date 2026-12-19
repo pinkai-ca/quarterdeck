@@ -58,6 +58,34 @@ def test_a_loose_mode_is_set_private_and_what_is_in_it_kept(tmp_path):
     assert stat.S_IMODE(work.lstat().st_mode) == 0o700 and (work / 'kept').read_text() == 'x'
 
 
+def test_a_fresh_start_preview_passes_a_loose_mode_unchanged_and_the_launch_then_mends_it(tmp_path):
+    """The preview refuses only what the launch refuses: its own folder's widened mode is the launch's to mend."""
+    work = tmp_path / 'office' / 'work' / 'desk'
+    work.mkdir(parents=True, mode=0o755)
+    work.chmod(0o755)
+    (work / 'kept').write_text('x')
+    ship = office(tmp_path / 'office')
+    sandbox.refuse_own_work(ship, 'desk', ship.seat('desk'))
+    assert stat.S_IMODE(work.lstat().st_mode) == 0o755, 'the preview changes nothing'
+    check(ship)
+    assert stat.S_IMODE(work.lstat().st_mode) == 0o700 and (work / 'kept').read_text() == 'x'
+
+
+def test_a_fresh_start_preview_still_refuses_a_link_and_a_missing_folder(tmp_path):
+    ship = office(tmp_path / 'office')
+    with pytest.raises(shipmod.ShipError, match='does not exist.*qd init'):
+        sandbox.refuse_own_work(ship, 'desk', ship.seat('desk'))
+    assert not (tmp_path / 'office' / 'work').exists(), 'the preview makes nothing'
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir(mode=0o755)
+    elsewhere.chmod(0o755)
+    (tmp_path / 'office' / 'work').mkdir()
+    (tmp_path / 'office' / 'work' / 'desk').symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(shipmod.ShipError, match='is a link'):
+        sandbox.refuse_own_work(office(tmp_path / 'office'), 'desk', office(tmp_path / 'office').seat('desk'))
+    assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755
+
+
 @pytest.mark.parametrize('where', ['work/desk', 'work'])
 def test_a_link_at_any_step_is_refused_and_its_target_untouched(tmp_path, where):
     elsewhere = tmp_path / 'elsewhere'

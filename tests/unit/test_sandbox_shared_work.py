@@ -60,6 +60,17 @@ def test_a_real_work_folder_passes_and_a_loose_mode_is_set_private(tmp_path):
     assert stat.S_IMODE(work.lstat().st_mode) == 0o700 and (work / "kept").read_text() == "x"
 
 
+def test_a_fresh_start_preview_passes_a_loose_work_folder_unchanged_and_the_launch_mends_it(tmp_path):
+    work = tmp_path / "forum" / "work"
+    work.mkdir(parents=True, mode=0o755)
+    work.chmod(0o755)
+    ship = forum(tmp_path / "forum")
+    sandbox.refuse_own_work(ship, "reviewer", ship.seat("reviewer"))
+    assert stat.S_IMODE(work.lstat().st_mode) == 0o755, "the preview changes nothing"
+    check(ship)
+    assert stat.S_IMODE(work.lstat().st_mode) == 0o700
+
+
 @pytest.mark.parametrize("make", [False, True])
 def test_a_link_at_work_is_refused_and_its_target_untouched(tmp_path, make):
     elsewhere = tmp_path / "elsewhere"

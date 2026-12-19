@@ -98,6 +98,23 @@ def test_a_desks_folder_left_at_0755_is_launched_at_0700(newcomer, capsys):
     assert jailed(launched.argv) and bound(launched.argv, work)
 
 
+def test_a_desks_folder_left_at_0755_passes_the_fresh_preflight_and_the_launch_mends_it(newcomer, capsys):
+    """The fresh-start preflight's own-work refusal, as _preflight_fresh calls it, refuses only what the launch does."""
+    from quarterdeck import sandbox
+
+    office, work = set_up(newcomer, capsys)
+    work.chmod(0o755)
+    desk = desk_of(office, newcomer)
+    assert desk.ship.jailed(desk.spec, desk.pool)
+    sandbox.refuse_own_work(desk.ship, desk.name, desk.adapter_spec(desk.declaration.for_pool(desk.pool.name)))
+    assert stat.S_IMODE(work.lstat().st_mode) == 0o755, 'the preflight changes nothing'
+    code, said = qd(capsys, office, 'up', 'desk')
+    assert code == 0, said[-3000:]
+    assert stat.S_IMODE(work.lstat().st_mode) == 0o700 and not work.is_symlink()
+    launched = desk_of(office, newcomer).launched()
+    assert jailed(launched.argv) and bound(launched.argv, work)
+
+
 def test_a_missing_desks_folder_refuses_the_launch_and_qd_init_makes_it(newcomer, capsys):
     office, work = set_up(newcomer, capsys)
     before = launch_file(office)
