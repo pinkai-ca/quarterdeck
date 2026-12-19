@@ -2,7 +2,8 @@
 
 import pytest
 
-from quarterdeck import compaction, delivery_hold, end_proof, post, request_queue, start_attempt
+from quarterdeck import compaction, delivery_hold, end_proof, handoff_refresh, post, request_queue, start_attempt
+from quarterdeck.seat import FreshPreflight
 from quarterdeck.service import Service
 from .test_restart_input_proof import direct_fresh, lifecycle_request, saved_fresh_files, stand_in
 
@@ -117,9 +118,7 @@ def prepare(r, *, attested=False):
     return request
 
 
-@pytest.mark.parametrize('route', ['direct', 'queued'])
-@pytest.mark.parametrize('attested', [False, True])
-def test_only_a_reservation_or_a_reply_to_an_older_request(crew, monkeypatch, route, attested):
+def record_start(crew):
     # The stand-in has only a launch file. Give retirement its matching start decision so carriage can
     # identify the ending launch after that file goes and distinguish the earlier request.
     trusted, launch = crew.seat.trusted, crew.seat.launched()
@@ -127,6 +126,13 @@ def test_only_a_reservation_or_a_reply_to_an_older_request(crew, monkeypatch, ro
     attempt.decide(start_attempt.GO, dict(launch=start_attempt.launch_digest(trusted), pane=launch.pane,
                                           pid=launch.pid, start=launch.start, at=launch.at,
                                           boot=start_attempt.boot_id()))
+    return attempt, launch
+
+
+@pytest.mark.parametrize('route', ['direct', 'queued'])
+@pytest.mark.parametrize('attested', [False, True])
+def test_only_a_reservation_or_a_reply_to_an_older_request(crew, monkeypatch, route, attested):
+    attempt, launch = record_start(crew)
     store = post.Store(crew.ship.runtime)
     older = store.new('order', post.SHIP, 'worker', compaction.THRESHOLD_BODY)
     store.new('order', 'worker', 'worker', 'Earlier handoff', re=older.id)
@@ -163,6 +169,114 @@ def test_notice_comes_from_the_admitted_check(crew, monkeypatch):
     proof = direct_fresh(crew)()
     assert 'compaction journal cannot be read' in proof and 'Readiness cleared' not in proof
     assert path.read_text() == '{' and len(crew.launches) == 1
+
+
+def expect_pending(crew, monkeypatch, message, before):
+    runtime, launch = crew.ship.runtime, crew.seat.launched()
+    target = post.Store(runtime).dir / f'{message.id}.json'
+    check = compaction.pending_publication
+
+    def admitted(runtime, name, data):
+        assert post.admission_owner(runtime, name) is not None
+        return check(runtime, name, data)
+
+    def forbid(*args, **kwargs):
+        pytest.fail('preflight tried to recover or save a post, journal or hold')
+
+    with monkeypatch.context() as guard:
+        guard.setattr(compaction, 'pending_publication', admitted)
+        guard.setattr(compaction, 'recover', forbid)
+        guard.setattr(compaction, 'save', forbid)
+        guard.setattr(delivery_hold, 'save', forbid)
+        guard.setattr(post.Store, '_write', forbid)
+        with pytest.raises(FreshPreflight, match=f'{message.short} awaits publication'):
+            direct_fresh(crew)()
+    assert not target.exists() and saved_fresh_files(crew) == before
+    assert crew.seat.launched() == launch and crew.seat._retirement_attempted is False
+    assert not crew.live['killed'] and not crew.launches
+
+
+def test_interrupted_self_reply_holds_ordinary_fresh_before_disarm(crew, monkeypatch):
+    attempt, _ = record_start(crew)
+    runtime = crew.ship.runtime
+    store = post.Store(runtime)
+    request = lifecycle_request(crew, store)
+    data = compaction.load(runtime, 'worker')
+    data.update(source_launch=compaction.launch_key(crew.seat))
+    compaction.save(runtime, 'worker', data)
+    reply = store.prepare('order', 'worker', 'worker', 'Synthetic handoff', re=request.id)
+
+    def interrupt(message):
+        assert message == reply
+        raise OSError('publication interrupted')
+
+    with monkeypatch.context() as cut:
+        cut.setattr(store, '_write', interrupt)
+        with pytest.raises(OSError, match='publication interrupted'):
+            store.write(reply)
+    saved = compaction.load(runtime, 'worker')
+    assert saved['reserved'] == reply.id and saved['intents'] == [reply.to_json()]
+    assert saved['ready'] is saved['attestation'] is saved['transition'] is None
+    assert store.get(request.id) == request and not store.replies(request)
+    assert delivery_hold.load(runtime, 'worker') is None
+    assert handoff_refresh.explicit_handoff(crew.seat, store)[0] is None
+    expect_pending(crew, monkeypatch, reply, saved_fresh_files(crew))
+    assert attempt.retired() is None
+
+    # Reproduce the two carriage decisions separately, without ending the old launch.
+    compaction.release(saved, 'projection without recovery')
+    assert 'no reply to its compaction request' in crew.seat.carriage_preview(journal=saved).header
+    compaction.disarm(crew.seat, adopt_successor=True)
+    assert store.get(reply.id) == reply and delivery_hold.load(runtime, 'worker') is None
+    with pytest.raises(compaction.ReplyHeld, match='not proved by its publication'):
+        crew.seat.carriage_preview()
+
+
+@pytest.mark.parametrize('kind', ['threshold', 'refresh', 'report'])
+def test_unpublished_index_change_holds_ordinary_fresh(crew, monkeypatch, kind):
+    runtime = crew.ship.runtime
+    store = post.Store(runtime)
+    data = compaction.new()
+    if kind == 'threshold':
+        message = store.prepare('order', post.SHIP, 'worker', compaction.THRESHOLD_BODY)
+        data.update(request=message.to_json(), source_launch=compaction.launch_key(crew.seat))
+    elif kind == 'refresh':
+        message = store.prepare('order', post.SHIP, 'worker', handoff_refresh.request_text(True),
+                                subject=handoff_refresh.SUBJECT)
+        data['auto'] = dict(requests=[dict(id=message.id)])
+    else:
+        request = lifecycle_request(crew, store)
+        data.update(request=request.to_json(), reserved='ord-reserved')
+        body = compaction.ATTESTATION_BODY.format(request=request.id, handoff=data['reserved'])
+        message = store.prepare('report', 'worker', post.SHIP, body, re=request.id)
+    # Recovery skips both an identical post and a refused intent before reaching the missing one.
+    existing = store.new('order', 'operator', 'worker', 'Already filed')
+    refused = store.prepare('order', 'operator', 'worker', 'Not a protocol post')
+    data['intents'] = [existing.to_json(), refused.to_json(), message.to_json()]
+    compaction.save(runtime, 'worker', data)
+    expect_pending(crew, monkeypatch, message, saved_fresh_files(crew))
+
+
+@pytest.mark.parametrize('kind', ['published', 'refused', 'reservation'])
+def test_no_new_publication_allows_ordinary_fresh(crew, kind):
+    record_start(crew)
+    runtime = crew.ship.runtime
+    store = post.Store(runtime)
+    request = lifecycle_request(crew, store)
+    data = compaction.load(runtime, 'worker')
+    data.update(source_launch=compaction.launch_key(crew.seat))
+    refused = store.prepare('order', 'operator', 'worker', 'Not a protocol post')
+    if kind == 'published':
+        data['intents'] = [request.to_json()]
+    elif kind == 'refused':
+        data['intents'] = [refused.to_json()]
+    else:
+        data['reserved'] = 'ord-never-published'
+    compaction.save(runtime, 'worker', data)
+    direct_fresh(crew)()
+    assert crew.live['killed'] == ['%1'] and len(crew.launches) == 1
+    assert compaction.load(runtime, 'worker')['intents'] == []
+    assert store.get(request.id) == request and not (store.dir / f'{refused.id}.json').exists()
 
 
 def test_no_reply_does_not_lift_the_ordinary_input_check(crew):

@@ -3142,6 +3142,13 @@ class Seat:
             # rule, including the hold on an open reply or publication of this launch.
             journal = compaction.UNREADABLE
         if isinstance(journal, dict):
+            if proving.get('handoff') is None and journal['intents']:
+                # Disarm recovers posts after retirement. The current store cannot preview
+                # a new reply without posting proof, or the index after a request or report.
+                pending = compaction.pending_publication(self.ship.runtime, self.name, journal)
+                if pending is not None:
+                    raise compaction.ReplyHeld(f'{self.name}: compaction post {pending.short} awaits publication; '
+                                               'the fresh opening cannot be checked yet')
             journal = copy.deepcopy(journal)
             compaction.release(journal, 'ordinary lifecycle action; prepare a current handoff')
             journal.pop('manual', None)

@@ -330,27 +330,52 @@ def refusal(name, data, message) -> str | None:
     return 'not a message the compaction protocol writes'
 
 
-def publish(runtime, intent, *, name=None, data=None):
-    """Recover a fixed intent under admission, refusing conflicting immutable bytes.
-
-    A message not yet in the store is written only when ``refusal`` finds it is the service's own for ``name``.
-    """
+def _publication(store, intent, name, data):
+    """Read the existing post or validate the missing one, without publishing it."""
     message = decode(intent)
-    store = post.Store(runtime)
     target = store.dir / (message.id + '.json')
     if target.exists():
-        if target.read_text() != intent:
-            raise ShipError('compaction immutable post conflict')
-        return message
+        return message, target.read_text()
     reason = 'no seat to check it against' if name is None else refusal(name, data or {}, message)
     if reason is not None:
         raise IntentRefused(f'compaction intent {message.id} refused: {reason}')
-    store._write(message)
+    return message, None
+
+
+def publish(runtime, intent, *, name=None, data=None):
+    """Recover a fixed intent under admission, refusing conflicting immutable bytes."""
+    store = post.Store(runtime)
+    message, existing = _publication(store, intent, name, data)
+    if existing is None:
+        store._write(message)
+    elif existing != intent:
+        raise ShipError('compaction immutable post conflict')
     return message
 
 
 class IntentRefused(ShipError):
     """A saved compaction message that is not the service's own: never published."""
+
+
+def pending_publication(runtime, name, data):
+    """Under admission, find the first post disarm's recovery would add to the opening.
+
+    Check before release clears the reservation used to validate a report. Requests and
+    reports can change the index and its budget even when there is no handoff to carry.
+    """
+    store = post.Store(runtime)
+    for intent in data['intents']:
+        try:
+            message, existing = _publication(store, intent, name, data)
+        except IntentRefused:
+            continue  # recover logs this one and goes on
+        except (OSError, UnicodeError) as error:
+            raise ShipError('cannot check pending compaction publication') from error
+        if existing is None:
+            return message
+        if existing != intent:
+            break  # an immutable conflict stops recover before any later intent
+    return None
 
 
 def recover(runtime, data, name):
