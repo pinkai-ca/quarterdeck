@@ -31,8 +31,10 @@ FILES = ('harness/codex_cases.py', 'harness/codex_program.py', 'harness/codex_re
          'harness/codex_signature.py', 'release_qualification.py', 'daily_live.py', 'check.py', 'seat.py',
          'door.py', 'idle.py', 'ledger.py', 'order_attribution.py', 'sandbox.py', 'key_launch.py',
          # The screen helpers the door and idle reach for Codex through capabilities: its launch-bound forms (the
-         # provider wait, the start-up animation, the plain rest's capture and reading) and its box-wrap match.
-         'harness/capabilities.py', 'harness/codex_screen_forms.py', 'harness/codex_editor.py')
+         # provider wait, the start-up animation, the plain rest's capture and reading) and its box-wrap match, with
+         # 0.177.1's pinned line-break table.
+         'harness/capabilities.py', 'harness/codex_screen_forms.py', 'harness/codex_editor.py',
+         'harness/codex_linebreak_0177.py', 'harness/codex_linebreak_0177_source.py')
 
 
 @dataclass(frozen=True)

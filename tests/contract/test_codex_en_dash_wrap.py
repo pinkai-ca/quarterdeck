@@ -1,5 +1,8 @@
 """Codex 0.177.1 breaks a composer row directly after an en dash; generated text in the two kept frames' shape.
 
+The comparison is the pinned line-break table's (codex_editor.table_matches); its own tests are in
+tests/unit/test_codex_linebreak_0177.py.
+
 The two kept frames: a pane 319 columns wide (316 text columns), a 2-line payload (a head carrying its message's
 own id, then one long body line), painted as 4 rows of 317 cells. The first body row breaks at a space; the second
 ends directly after U+2013 between two digits, with no space, because the next piece did not fit. Every row is
@@ -16,11 +19,12 @@ from quarterdeck import input_receipt
 from quarterdeck.door import Door
 from quarterdeck.harness.capabilities import complete_box_wrap_rules
 from quarterdeck.harness.codex import CodexHarness
-from quarterdeck.harness.codex_editor import EN_DASH, en_dash_matches
+from quarterdeck.harness.codex_editor import table_matches as en_dash_matches
 from quarterdeck.tmux import Pane
 
 from .test_padded_box import capture
 
+EN_DASH = '\u2013'
 WIDTH, HEIGHT = 319, 77
 COLUMNS = 316  # CodexHarness().box_columns(WIDTH)
 PAINTED = 317  # each row's cells, padding included, as both frames show
@@ -171,7 +175,7 @@ def near_misses():
     yield 'the last row cut short', text, '\n'.join([*shown.split('\n')[:3], rows(text)[3][:40]])
     yield 'padding past the pane', text, '\n'.join(row + ' ' * (WIDTH + 2) for row in shown.split('\n'))
     yield 'a body with trailing spaces', payload(extra='  '), frame(payload(extra='  '))
-    yield "a '|' in the message", payload(extra=' a|b'), frame(payload(extra=' a|b'))
+    yield 'a break before the en dash', text, frame(text, second=314)
 
 
 @pytest.mark.parametrize(('text', 'shown'), [pytest.param(t, s, id=name) for name, t, s in near_misses()])
@@ -181,6 +185,15 @@ def test_near_misses_hold(text, shown):
     box = CodexHarness().box(text)
     assert not door.matches(box, screen)
     assert not door.held_matches(box, screen)
+
+
+@pytest.mark.parametrize('dash', ['\u2014', '\u2012', '|'], ids=['em dash (B2)', 'figure dash (BA)', 'bar (BA)'])
+def test_the_table_places_other_breaks_after_a_dash_the_same_way(dash):
+    text = payload(dash=dash)
+    door, screen = door_on(frame(text))
+    assert door.matches(CodexHarness().box(text), screen)
+    if dash != '|':  # the established table classes '|' already; the two dashes it does not
+        assert not CodexHarness().box(text).matches(screen.box, COLUMNS)
 
 
 def test_a_typed_double_space_inside_a_row_is_kept_and_never_taken_for_padding():

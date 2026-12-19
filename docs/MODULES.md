@@ -338,7 +338,9 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `claude_record.py` | guarded streaming Claude JSON lines, bounded retained native evidence and raw prefix proof |
 | `claude_watch.py` | recorded watch output for attribution and the exact native task artifact for passive status |
 | `closed_record.py` | whether a payload is absent from a closed launch's record |
-| `codex_editor.py` | Codex's measured whole-composer wraps for the door: curly quotes on 0.166.0, a break after an en dash on 0.177.1 |
+| `codex_editor.py` | Codex's measured whole-composer wraps for the door: curly quotes on 0.166.0, and 0.177.1 compared first fit on its pinned line-break table |
+| `codex_linebreak_0177.py` | unicode-linebreak 0.1.5's classes and break walk, as Codex 0.177.1 pins the crate, ported from its lib.rs over its own tables, with textwrap 0.16.2's word boundaries; unavailable, and holding, if a digest does not match |
+| `codex_linebreak_0177_source.py` | the crate's tables.rs and shared.rs byte for byte, with their digests and the crate's, written by tests/generate_codex_linebreak_0177.py from the crate rust-v0.177.1's Cargo.lock pins |
 | `codex_screen_forms.py` | Codex's measured provider-wait menu, bound to the launch and read by the door; a new launch's start-up animation over the empty composer, which the door reads as starting within the launch's start-up bound, never as text in the box; and 0.177.1's plain empty rest at the crew's size (319 by 77), witnessed by the door from its own pane and launch, which idle reads only beside an otherwise idle record to settle an unknown tool state to nothing |
 | `codex_program.py` | Codex launch and version probes using the verified package bundle in `[programs.codex]` |
 | `codex_release.py` | the Codex package bundle's bootstrap, the daily batch that discovers, verifies, unpacks, publishes read-only and qualifies a signed release, the operator's one-use qualifications and the First Officer's reviewed second check of a scheduled hold, and the one remover of a read-only release tree |
