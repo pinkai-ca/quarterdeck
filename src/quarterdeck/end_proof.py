@@ -270,9 +270,13 @@ def require(seat, verb: str) -> Reading:
     first = read(seat, verb)
     if (check := _LAST.get()) is not None:
         check(seat, verb)  # a route's own reading, between the two: the empty-input proof below stays the last step
-    launched = seat.launched()
-    if launched is not None and witnesses.record_first(launched.harness or seat.harness.name, launched.version):
-        time.sleep(witnesses.SETTLE_SECONDS)  # input the program holds unpreviewed surfaces in the second reading
+    # Only where the first reading's own launch says a program holds input it does not preview (Codex 0.177.1) is
+    # the launch read again and the second reading taken a settle later; every other program reads nothing more here.
+    harness, version = first.launch[4:6] if len(first.launch) == 6 else (None, None)
+    if witnesses.record_first(harness or seat.harness.name, version):
+        launched = seat.launched()  # read again, as landed: an unreadable launch here refuses the act as before
+        if launched is not None and witnesses.record_first(launched.harness or seat.harness.name, launched.version):
+            time.sleep(witnesses.SETTLE_SECONDS)  # input the program holds unpreviewed surfaces in the second reading
     if read(seat, verb) != first:
         _held(seat, verb, 'What waits in its program changed while it was read, so input may be waiting',
               settle=True, look=False)

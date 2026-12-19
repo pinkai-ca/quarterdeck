@@ -1335,3 +1335,61 @@ def test_a_dequeue_after_the_handoff_turn_is_unproved(counting_seat):
     with pytest.raises(end_proof.Held, match='after the end of its turn'):
         direct_fresh(r)()
     assert saved_fresh_files(r) == before and not r.live['killed']
+
+
+# -- the read between the two readings: only for the program whose first reading needs it ----------------------------
+
+def between_readings(r, monkeypatch, *, unreadable=False):
+    """What end_proof.require does between its two whole readings, in order: each launch read, each settle and each
+    reading's start and end, and whether the act held. UNREADABLE makes a launch read between the readings fail."""
+    from quarterdeck.seat import LaunchUnreadable
+    events = []
+    real_read, real_launched = end_proof.read, Seat.launched
+
+    def read(seat, verb):
+        events.append('read')
+        try:
+            return real_read(seat, verb)
+        finally:
+            events.append('read-end')
+
+    def launched(self, *args, **kwargs):
+        if events.count('read-end') == 1 and events[-1] != 'read':
+            events.append('launched')
+            if unreadable:
+                raise LaunchUnreadable(f'{self.name}: generated unreadable launch')
+        return real_launched(self, *args, **kwargs)
+    monkeypatch.setattr(end_proof, 'read', read)
+    monkeypatch.setattr(Seat, 'launched', launched)
+    monkeypatch.setattr(end_proof, 'time', SimpleNamespace(sleep=lambda seconds: events.append(('sleep', seconds))))
+    try:
+        end_proof.require(r.seat, 'restart')
+        outcome = 'proved'
+    except ShipError:
+        outcome = 'held'
+    first_end = events.index('read-end')
+    second = events.index('read', first_end) if 'read' in events[first_end:] else len(events)
+    return events[first_end + 1:second], outcome
+
+
+def test_a_claude_restart_reads_no_launch_between_its_readings(claude_seat, monkeypatch):
+    assert between_readings(claude_seat, monkeypatch) == ([], 'proved')
+
+
+def test_a_claude_restart_never_meets_an_unreadable_launch_between_its_readings(claude_seat, monkeypatch):
+    assert between_readings(claude_seat, monkeypatch, unreadable=True) == ([], 'proved')
+
+
+def test_codex_0_166_0_reads_no_launch_and_does_not_settle(codex_seat, monkeypatch):
+    assert between_readings(codex_seat, monkeypatch) == ([], 'proved')
+
+
+def test_codex_0_177_1_reads_its_launch_once_then_settles(codex_177_seat, monkeypatch):
+    journals(monkeypatch)
+    assert between_readings(codex_177_seat, monkeypatch) == (
+        ['launched', ('sleep', queue_witness.SETTLE_SECONDS)], 'proved')
+
+
+def test_codex_0_177_1_with_an_unreadable_launch_between_its_readings_holds(codex_177_seat, monkeypatch):
+    journals(monkeypatch)
+    assert between_readings(codex_177_seat, monkeypatch, unreadable=True) == (['launched'], 'held')
