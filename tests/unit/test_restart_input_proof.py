@@ -1365,10 +1365,12 @@ def between_readings(r, monkeypatch, *, unreadable=False):
     try:
         end_proof.require(r.seat, 'restart')
         outcome = 'proved'
-    except ShipError:
-        outcome = 'held'
+    except LaunchUnreadable:
+        outcome = 'held: launch unreadable'
+    reads = (2, 2) if outcome == 'proved' else (1, 1)  # both whole readings, or only the first before the refusal
+    assert (events.count('read'), events.count('read-end')) == reads, events
     first_end = events.index('read-end')
-    second = events.index('read', first_end) if 'read' in events[first_end:] else len(events)
+    second = events.index('read', first_end) if outcome == 'proved' else len(events)
     return events[first_end + 1:second], outcome
 
 
@@ -1392,4 +1394,4 @@ def test_codex_0_177_1_reads_its_launch_once_then_settles(codex_177_seat, monkey
 
 def test_codex_0_177_1_with_an_unreadable_launch_between_its_readings_holds(codex_177_seat, monkeypatch):
     journals(monkeypatch)
-    assert between_readings(codex_177_seat, monkeypatch, unreadable=True) == (['launched'], 'held')
+    assert between_readings(codex_177_seat, monkeypatch, unreadable=True) == (['launched'], 'held: launch unreadable')
