@@ -21,6 +21,7 @@ from .waiting import wait_for
 SECRET = 'synthetic-user:synthetic-pass-41c9'
 ADDRESS = f'http://{SECRET}@127.0.0.1:9/'
 STALE = 'http://stale.invalid:1/'
+LOST_START_SECONDS = 1.0  # the synthetic start bound of a launch whose window is killed before its 'go', alone
 
 
 def clear_proxies(monkeypatch):
@@ -194,19 +195,34 @@ def test_a_failing_launch_keeps_the_address_out_of_what_it_reports(seat, tmux, m
 
 def go_after_its_gate_ended(seat, tmux, monkeypatch):
     """A start whose 'go' is made after its gate has ended without taking its command: the window is killed first.
-    The 'go' and the launch record stand, and the command, address and all, is left on file."""
-    real_go = seatmod.Seat._go
+    The 'go' and the launch record stand, and the command, address and all, is left on file.
 
-    def go(self, attempt, pane, launched):
-        tmux.kill_window(pane.id, expected_pid=pane.pid)
-        wait_for(lambda: not seatmod.process_alive(launched.pid, launched.start))
-        real_go(self, attempt, pane, launched)
-    monkeypatch.setattr(seatmod.Seat, '_go', go)
-    try:
-        seat.up(resume=False)
-    except ShipError:
-        pass  # what follows the 'go' may find no window: the decision and the record are what matter here
-    monkeypatch.setattr(seatmod.Seat, '_go', real_go)
+    The start's own watch then reads its pane gone and refuses at its synthetic start bound. For this one lost
+    launch alone that bound is LOST_START_SECONDS, set after the real 'go' and restored as soon as the start ends,
+    before anything else of the test starts or ends the seat."""
+    real_go, real_pane = seatmod.Seat._go, tmux.pane
+    ordinary = seat.harness.start_seconds
+    lost = {}
+
+    def reading(pane_id):
+        found = real_pane(pane_id)
+        if pane_id == lost.get('pane'):
+            lost['readings'].append(found)
+        return found
+
+    with monkeypatch.context() as patch:
+        def go(self, attempt, pane, launched):
+            tmux.kill_window(pane.id, expected_pid=pane.pid)
+            wait_for(lambda: not seatmod.process_alive(launched.pid, launched.start))
+            real_go(self, attempt, pane, launched)
+            lost.update(pane=pane.id, readings=[])  # every later reading of this pane is the lost launch's watch
+            patch.setattr(self.harness, 'start_seconds', LOST_START_SECONDS)
+        patch.setattr(seatmod.Seat, '_go', go)
+        patch.setattr(tmux, 'pane', reading)
+        with pytest.raises(ShipError, match=rf'did not show that it had started within {LOST_START_SECONDS:g} s'):
+            seat.up(resume=False)  # the watch's own refusal, and no other failure, ends this start
+    assert seat.harness.start_seconds == ordinary, 'the ordinary bound is back before anything else starts'
+    assert lost['readings'] and all(found is None for found in lost['readings']), 'its watch read the pane gone'
     newest = sa.latest(seat.trusted)
     assert newest.decision()['word'] == sa.GO and sa.ended(newest.decision())
     assert SECRET.encode() in (newest.path / sa.COMMAND).read_bytes(), 'the residue this test is about'

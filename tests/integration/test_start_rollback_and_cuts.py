@@ -21,6 +21,7 @@ from quarterdeck.ship import ShipError
 from .waiting import wait_for
 
 ROOT = Path(__file__).resolve().parents[2]
+LOST_START_SECONDS = 1.0  # the synthetic start bound of a launch whose pane is closed before its 'go', alone
 
 
 class Killed(BaseException):
@@ -287,18 +288,32 @@ def test_a_cut_start_whose_shell_reads_its_script_late_runs_its_own_gate_and_the
 def test_a_window_closed_before_its_go_starts_nothing_and_the_next_start_gives_one(seat, tmux, monkeypatch):
     """The gate's window closes while qd, which opened it, lives on to its 'go': the 'go' finds no gate to read it,
     nothing starts, and the seat never reads as a running program."""
-    real_go = seatmod.Seat._go
+    real_go, real_pane = seatmod.Seat._go, tmux.pane
+    ordinary = seat.harness.start_seconds
+    lost = {}
 
-    def close_first(self, attempt, pane, launched):
-        tmux.run('kill-pane', '-t', pane.id)
-        wait_for(lambda: tmux.pane(pane.id) is None or tmux.pane(pane.id).dead, 10)
-        return real_go(self, attempt, pane, launched)
-    monkeypatch.setattr(seatmod.Seat, '_go', close_first)
-    try:
-        seat.up(resume=False)
-    except ShipError:
-        pass  # refusing is right; so is a start that reads as ended
-    monkeypatch.setattr(seatmod.Seat, '_go', real_go)
+    def reading(pane_id):
+        found = real_pane(pane_id)
+        if pane_id == lost.get('pane'):
+            lost['readings'].append(found)
+        return found
+
+    with monkeypatch.context() as patch:
+        def close_first(self, attempt, pane, launched):
+            tmux.run('kill-pane', '-t', pane.id)
+            wait_for(lambda: tmux.pane(pane.id) is None or tmux.pane(pane.id).dead, 10)
+            made = real_go(self, attempt, pane, launched)
+            # The start's own watch reads this pane from here on. For this lost launch alone, its synthetic start
+            # bound is LOST_START_SECONDS; the block restores the ordinary bound before the next start.
+            lost.update(pane=pane.id, readings=[])
+            patch.setattr(self.harness, 'start_seconds', LOST_START_SECONDS)
+            return made
+        patch.setattr(seatmod.Seat, '_go', close_first)
+        patch.setattr(tmux, 'pane', reading)
+        with pytest.raises(ShipError, match=rf'did not show that it had started within {LOST_START_SECONDS:g} s'):
+            seat.up(resume=False)  # its watch finds the pane gone and refuses: nothing reads as a running program
+    assert seat.harness.start_seconds == ordinary, 'the ordinary bound is back before the next start'
+    assert lost['readings'] and all(found is None for found in lost['readings']), 'its watch read the pane gone'
     assert not live_panes(tmux), 'no program'
     again = fresh(seat)
     assert not again.is_up
