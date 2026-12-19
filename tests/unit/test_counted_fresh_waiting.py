@@ -54,7 +54,8 @@ def test_explicit_codex_fresh(tmp_path, monkeypatch, route, case):
             direct_fresh(r)()
         answer = str(held_back.value)
     if not proved:
-        assert 'Codex 0.177.1' in answer and 'only Codex 0.166.0 has been read' in answer
+        # 0.177.1's waiting input is read now; on this 24-row stand-in pane its preview could be clipped, so it holds.
+        assert 'shorter than the 77 rows its program was measured at' in answer
     elif case == 'uncleared':
         assert 'needs exactly one report' in answer
     else:

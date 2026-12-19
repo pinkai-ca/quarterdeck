@@ -188,7 +188,7 @@ def test_a_stale_release_falls_to_the_ordinary_refusal_verbatim(tmp_path, monkey
     compaction.save(r.ship.runtime, 'worker', data)
     text = refused(r)
     words = fresh_words(r)
-    assert 'Codex 0.177.1' in words
+    assert 'shorter than the 77 rows its program was measured at' in words  # the 24-row stand-in pane
     assert f'qd fresh worker refuses now: {words}' in text
 
 
