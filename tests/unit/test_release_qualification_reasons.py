@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import timedelta
 import json
 import shutil
+import sys
 
 import pytest
 
@@ -95,10 +96,16 @@ def test_the_root_that_cannot_be_made_is_its_own_stage(candidate, logged):
     held_at(candidate, logged, 'stopped at root', 'root', 'OSError')
 
 
+def in_invoke():
+    """Whether daily_live.invoke itself is asking: the adapter's own route check asks the same function first."""
+    return sys._getframe(2).f_code is daily_live.invoke.__code__
+
+
 def test_no_compatible_pool_and_a_changed_pool_stay_distinct(candidate, logged, monkeypatch):
     assert qualify(candidate, TODAY, cases) == 'deferred'
     real = check.check_pool
-    monkeypatch.setattr(check, 'check_pool', lambda ship, adapter: (None, SENTINEL))
+    monkeypatch.setattr(check, 'check_pool',
+                        lambda ship, adapter: (None, SENTINEL) if in_invoke() else real(ship, adapter))
     assert qualify(candidate, TOMORROW, cases) == 'held'
     state = saved(candidate)
     assert state['reason'] == 'no compatible pool' and state['teardown_pending'] is False
@@ -106,8 +113,10 @@ def test_no_compatible_pool_and_a_changed_pool_stay_distinct(candidate, logged, 
     calls = []
 
     def changed(ship, adapter):
-        calls.append(adapter)
         found = real(ship, adapter)
+        if not in_invoke():
+            return found
+        calls.append(adapter)
         return found if len(calls) == 1 else (None, found[1])
     monkeypatch.setattr(check, 'check_pool', changed)
     assert qualify(candidate, TOMORROW + timedelta(days=1), cases) == 'held'
