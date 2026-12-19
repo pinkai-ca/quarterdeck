@@ -134,7 +134,7 @@ def _checked_state(state, release, cases, measurement_contract, pool_route):
             or not isinstance(state.cases, dict) or not state.cases.keys() <= set(cases)
             or state.reserved is not None and state.reserved not in cases
             or state.used_date is not None and discovery.used_day(state.used_date) is None
-            or state.reason is not None and state.reason not in REASONS
+            or state.reason is not None and (type(state.reason) is not str or state.reason not in REASONS)
             or type(state.teardown_pending) is not bool
             or type(state.failures) is not int or not 0 <= state.failures <= 6
             or state.result not in ('', 'deferred', 'attempting', 'held', 'passed')):

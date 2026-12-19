@@ -274,6 +274,7 @@ def test_older_states_read_as_before_and_a_reason_outside_the_set_is_refused(can
     names = list(opencode.CASES)
     for reason in (None, 'case outcome unknown', 'baseline record oversized', *sorted(qualification.REASONS)):
         assert qualification._checked_state(replace(state, reason=reason), candidate.release, names, None, None)
-    for reason in ('', SENTINEL, 'check did not finish: generated', 'Stopped at copy', 7):
+    for reason in ('', SENTINEL, 'check did not finish: generated', 'Stopped at copy', 7, [], {}, ['stopped at copy'],
+                   {'reason': 'stopped at copy'}):
         with pytest.raises(qualification.Held, match='different evidence'):
             qualification._checked_state(replace(state, reason=reason), candidate.release, names, None, None)
