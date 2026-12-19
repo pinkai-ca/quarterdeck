@@ -235,6 +235,8 @@ def test_the_one_looks_retype_carries_the_head_the_first_typing_held_and_is_conf
     monkeypatch.setattr(post, 'now', lambda: later)
     live['box'] = ''  # blind: the box is empty and the record never shows it
     monkeypatch.setattr(idle, 'reading', lambda seat, **kwargs: (None, None))
+    monkeypatch.setattr(seat.harness, 'append_only_record', 'synthetic: this stand-in record is only appended to',
+                        raising=False)  # the explicit argument a retype needs
     [line] = pending.one_look(svc, seat)
     assert 'typed once more' in line and live['pasted'] == 2
     retyped = live['box']

@@ -101,6 +101,12 @@ def confirmed(reader: str | Harness, record: Path, text: str | tuple[str, ...], 
 
     ``text`` may name several forms of one message, its first and second delivery: any of them is its receipt.
     """
+    return receipt(reader, record, text, since)[0]
+
+
+def receipt(reader: str | Harness, record: Path, text: str | tuple[str, ...], since: datetime):
+    """confirmed's outcome, with the input evidence it was read from: one reading of the record, so that a caller
+    can tell an absence the reader read whole from one it could not (the evidence's own diagnostics)."""
     harness = get(reader) if isinstance(reader, str) else reader
     resolution = getattr(harness, "record_time_resolution", 0.0)
     if resolution > 0:
@@ -113,9 +119,9 @@ def confirmed(reader: str | Harness, record: Path, text: str | tuple[str, ...], 
         if item.at is None or item.at < since or not matches(item):
             continue
         if item.kind == "accepted":
-            return "delivered"
+            return "delivered", inputs
         if item.kind == "consumed" and item.consumed_at is not None and item.consumed_at >= item.at:
-            return "delivered"
+            return "delivered", inputs
         if item.kind == "queued":
             queued = True
-    return "queued" if queued else None
+    return ("queued" if queued else None), inputs

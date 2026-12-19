@@ -93,6 +93,15 @@ def keeps_box_text_frames(harness: str | None) -> bool:
     return harness == "codex"
 
 
+def append_only_record(adapter) -> str | None:
+    """An adapter's own explicit argument that its record is never truncated and grown again in place, in fixed words,
+    or None. The door's one look retypes a delivery only on a proved absence, and only an adapter that makes this
+    argument for its own reader lets that absence cover the delivery's window (pending._record_look). None by default:
+    no adapter is taken to append only."""
+    value = getattr(adapter, "append_only_record", None)
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def persistent_screen_queue(harness: str):
     """Optional control-side policy for a queue evidenced by the native screen."""
     if harness == "grok":

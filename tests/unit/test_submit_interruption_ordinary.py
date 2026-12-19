@@ -103,8 +103,33 @@ def test_submit_error_reaches_one_record_first_settlement(transport, failure):
         assert len(trial.record.read_text().splitlines()) == 1
 
 
-def test_empty_idle_composer_with_no_receipt_can_repeat_once(transport, monkeypatch):
+def test_empty_idle_composer_with_no_record_holds_and_never_repeats(transport, monkeypatch):
+    """No record joined: the message's absence is not proved, so the one look holds with what to do."""
     trial = transport
+
+    def interrupted(pane_id, key):
+        trial.frame.box = ''
+        raise TmuxError('ordinary generated diagnostic output')
+
+    trial.tmux.keys.side_effect = interrupted
+    monkeypatch.setattr(idle, 'reading', lambda seat: (None, None))
+    pending.submit(trial.service, trial.seat)
+    pending.one_look(trial.service, trial.seat)
+    pending.one_look(trial.service, trial.seat)
+    trial.service._deliver_claimed.assert_not_called()
+    look = saved(trial)['look']
+    assert look['outcome'] == 'held' and 'no record is joined to this launch' in look['saw']
+    assert not trial.record.exists()
+
+
+def test_empty_idle_composer_with_a_proved_absence_can_repeat_once(transport, monkeypatch):
+    trial = transport
+    # Joined before the delivery, which journalled its window: one earlier input of another text, read whole.
+    trial.record.write_text(json.dumps(dict(type='message', timestamp=post.now().isoformat(), message=dict(
+        role='user', content=[dict(type='text', text='An earlier synthetic input.')]))) + '\n')
+    trial.proof.save(record=str(trial.record), record_window=pending.record_window(trial.record))
+    monkeypatch.setattr(trial.seat.harness, 'append_only_record', 'synthetic: this stand-in record is only appended to',
+                        raising=False)  # the explicit argument a retype needs
 
     def interrupted(pane_id, key):
         trial.frame.box = ''

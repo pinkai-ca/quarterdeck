@@ -226,10 +226,11 @@ class Proof:
         boundary = {"paste_boundary": BEFORE_PASTE} if before_paste else {}
         if before_paste:
             boundary.update(prepare(proof))
+        window = record_window(record)
         proof.save(seat=seat.name, message=attempt.message, identity=bound, at=original,
                    since=post.now().isoformat(), payload=text, phase="prepared",
                    record=str(record) if record else None, shown=None,
-                   attempts=[attempt.path.name], **boundary)
+                   attempts=[attempt.path.name], **boundary, **({"record_window": window} if window else {}))
         if before_paste:
             prepared(proof)
         return proof
@@ -526,6 +527,10 @@ def validate(data: Any, seat: str) -> None:
         raise ValueError("invalid pending journal")
     if "screen_queue" in data and type(data["screen_queue"]) is not bool:
         raise ValueError("invalid screen queue evidence")
+    if "record_window" in data and (
+            not isinstance(window := data["record_window"], dict) or set(window) != {"device", "inode", "size"}
+            or any(type(window[key]) is not int or window[key] < 0 for key in window) or data["record"] is None):
+        raise ValueError("invalid record window")
     if 'receipt_refresh' in data:
         from .receipt_refresh import validate_intent
         validate_intent(data)
@@ -1078,9 +1083,13 @@ def detached(seat: Seat) -> list[str]:
 # -- the door's one look -----------------------------------------------------------------
 # Where the door cannot confirm a delivery, it looks once more by itself, record first, then the screen,
 # and settles only three cases in code: the record shows the message (delivered); its exact text still sits
-# in the box (submit); the box is empty, the seat idle by the one idle proof and the record lacks it (typed
-# once more, same id, under the second-delivery line). Anything else stays held. The look is journalled, and
-# the door never types that message again by itself.
+# in the box (submit); the box is empty, the seat idle by the one idle proof and the record proves it absent
+# (typed once more, same id, under the second-delivery line). A proved absence is the record the delivery was
+# journalled against, the same file it saw and no shorter (record_window), on a program whose adapter argues its
+# record is never truncated and grown again (capabilities.append_only_record; none by default), read whole and the
+# same before and after, ending on a whole line, with no input row its reader skipped as unreadable or unmeasured
+# and no matching input at all: the delivery's window read, and empty (_record_look). A record it cannot read so holds the look with what to do. Anything else stays held. The look
+# is journalled, and the door never types that message again by itself.
 #
 # Typed once more is proved by the second delivery's own journal, never by what the delivery returned: the
 # door saves its phase "pasting" just before it sends the paste, and "cancelled" only for a delivery that never
@@ -1161,6 +1170,134 @@ def _in_record(seat: Seat, message: post.Message, since: str) -> str | None:
         return input_receipt.confirmed(seat.harness, record, post.delivered_forms(message), datetime.fromisoformat(since))
     except OSError:
         return "unreadable"
+
+
+def record_window(record: Path | None) -> dict | None:
+    """The joined record's place when a delivery is prepared, before anything is typed: its device, inode and size.
+    Whatever the delivery adds is written past SIZE in that same file, on a program whose adapter argues its record is
+    only appended to (_record_look). None where there is no record yet, or it cannot be read now: the look then holds
+    rather than retypes, and the delivery itself is unchanged."""
+    if record is None:
+        return None
+    try:
+        info = Path(record).stat()
+        window = dict(device=info.st_dev, inode=info.st_ino, size=info.st_size)
+    except (OSError, TypeError, ValueError, AttributeError):
+        return None
+    return window if all(type(value) is int and value >= 0 for value in window.values()) else None
+
+
+def _unread(inputs) -> str | None:
+    """What the input reader skipped, in fixed words with counts and never a row's content, or that it gave no
+    account of it; None where it accounts for its reading and skipped nothing."""
+    try:
+        diagnostics = inputs.diagnostics() if hasattr(inputs, "diagnostics") else None
+        total = diagnostics.get("total") if isinstance(diagnostics, dict) else None
+        counts = diagnostics.get("counts") if isinstance(diagnostics, dict) else None
+        if (type(total) is not int or total < 0 or not isinstance(counts, list)
+                or any(not isinstance(item, dict) or not isinstance(item.get("kind"), str)
+                       or not isinstance(item.get("reason"), str) or type(item.get("count")) is not int
+                       for item in counts)):
+            return "its record's input reader gives no account of what it skipped"
+    except Exception:
+        return "its record's input reader gives no account of what it skipped"
+    if not total:
+        return None
+    named = ", ".join(f"{item['kind']}: {item['reason']} x{item['count']}" for item in counts[:4])
+    more = "" if len(counts) <= 4 else f", and {len(counts) - 4} more kinds"
+    return f"its record holds {total} input row(s) the reader could not read or has not measured ({named}{more})"
+
+
+# What the one look's record reading can say. Confirmation is the receipt itself ('delivered' or 'queued'); ABSENT
+# is an absence proved by reading the message's place whole; UNDETERMINED is everything else, and never retypes.
+ABSENT, UNDETERMINED = "absent", "undetermined"
+
+
+def _record_look(seat: Seat, message: post.Message, data: dict) -> tuple[str, str | None, bool]:
+    """The one look's reading of the record: (outcome, reason, failed), FAILED where reading it raised.
+
+    A receipt the record shows confirms, as ever, whatever else the reader skipped, and before any further reading.
+    An absence is proved only by a complete, stable reading of the right record covering the delivery's window, with
+    no unread or unmeasured gap and no match:
+    - the right record: the joined record is the one the delivery was journalled against;
+    - covering the window: it is the same file (device and inode) the delivery saw and no shorter, and its program's
+      adapter argues explicitly, for its own reader, that its record is never truncated and grown again in place
+      (capabilities.append_only_record; no adapter does by default). A database (its -wal or -journal beside it, or a
+      .db) has no byte window at all: never proved;
+    - complete and stable: the record and its -wal read the same before and after (base.record_fingerprint), it ends
+      on a whole line (read through the bounded regular opener), and the reader neither raised nor refused;
+    - no gap: the reader accounts for what it skipped (Inputs.diagnostics) and skipped nothing;
+    - no match: no recorded input matches the message at all, timed or not, fresh or not, whatever its kind. The
+      receipt passes over untimed, earlier and unproved consumed inputs; an absence never does.
+    Every other reading cannot determine it, with a fixed reason that says what to do; no content. What the reader
+    skipped is said first, before any reason of the record, its window or its program."""
+    from .harness import record_file
+    from .harness.base import record_fingerprint
+    from .harness.capabilities import append_only_record
+    act = "confirm it in the seat, or deliver it by hand"
+    record = seat.record()
+    if record is None:
+        return UNDETERMINED, f"no record is joined to this launch, so its absence is not proved; {act}", False
+    forms = post.delivered_forms(message)
+    since = datetime.fromisoformat(data["since"])
+    try:
+        before = record_fingerprint(record)
+        seen, inputs = input_receipt.receipt(seat.harness, record, forms, since)
+    except OSError:  # RecordError included: a record past its bound, or not a plain file
+        return UNDETERMINED, f"its record could not be read, so its absence is not proved; {act}", True
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        return UNDETERMINED, (f"its record's input reader refused it ({type(error).__name__}), so its absence is not "
+                              f"proved; {act}"), True
+    if seen is not None:
+        return seen, None, False  # the receipt: delivered or queued, as ever, before anything else is read
+    # First what the reader itself could not read: its own account of what it skipped, before any other reason.
+    unread = _unread(inputs)
+    if unread is not None:
+        return UNDETERMINED, f"{unread}, so its absence is not proved; {act}", False
+    if data.get("record") is None:
+        return UNDETERMINED, (f"no record was joined when it was delivered, so the delivery's window is not proved "
+                              f"covered; {act}"), False
+    if str(record) != data["record"]:
+        return UNDETERMINED, (f"the joined record is not the one it was delivered against, so its absence is not "
+                              f"proved; {act}"), False
+    window = data.get("record_window")
+    if not isinstance(window, dict):
+        return UNDETERMINED, (f"its delivery journal keeps no record window, so the delivery's window is not proved "
+                              f"covered; {act}"), False
+    if Path(record).suffix == ".db" or os.path.lexists(f"{record}-wal") or os.path.lexists(f"{record}-journal"):
+        return UNDETERMINED, (f"its record is a database, whose window a byte size does not prove, so its absence is "
+                              f"not proved; {act}"), False
+    if append_only_record(seat.harness) is None:
+        return UNDETERMINED, (f"its program's reader makes no argument that its record is never truncated and grown "
+                              f"again, so the delivery's window is not proved covered; {act}"), False
+    try:
+        matches = input_receipt.matcher(seat.harness, record, forms, since)
+        matched = any(matches(item) for item in inputs)
+        fd, opened = record_file.open_record(record)
+        try:
+            tail = (record_file.read_from(fd, opened, Path(record), 1, offset=opened.st_size - 1)
+                    if opened.st_size else b"")
+        finally:
+            os.close(fd)
+        after = record_fingerprint(record)
+    except OSError:
+        return UNDETERMINED, f"its record could not be read, so its absence is not proved; {act}", True
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        return UNDETERMINED, (f"its record's input reader refused it ({type(error).__name__}), so its absence is not "
+                              f"proved; {act}"), True
+    if before != after:
+        return UNDETERMINED, f"its record changed while it was read, so its absence is not proved; {act}", False
+    present, inode, size, _, device, _ = after[0]
+    if (not present or (device, inode) != (window["device"], window["inode"]) or size < window["size"]
+            or (opened.st_dev, opened.st_ino, opened.st_size) != (device, inode, size)):
+        return UNDETERMINED, (f"its record was replaced or truncated since it was delivered, so the delivery's window "
+                              f"is not proved covered; {act}"), False
+    if tail != b"\n":
+        return UNDETERMINED, f"its record does not end on a whole line, so its absence is not proved; {act}", False
+    if matched:
+        return UNDETERMINED, (f"its record holds a matching input without a fresh timed receipt, so its absence is not "
+                              f"proved; {act}"), False
+    return ABSENT, None, False
 
 
 def _looked_before(seat: Seat, message: post.Message, attempts: Sequence[post.Attempt],
@@ -1298,7 +1435,9 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
             _save_automatic_look(proof, look=dict(at=post.now().isoformat(), outcome="held", saw="not one message"))
             continue
         at = post.now().isoformat()
-        seen = _in_record(seat, message, data["since"])
+        looked, undetermined, failed = _record_look(seat, message, data)
+        # The box path keeps today's condition: anything but a receipt or a reading of the record that failed.
+        seen = looked if looked in ("delivered", "queued") else "unreadable" if failed else None
         if seen == "delivered":
             _save_automatic_look(proof, look=dict(at=at, outcome="delivered", saw="the record shows it"))
             proof.finish("delivered")
@@ -1329,11 +1468,17 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
                 continue
             done.append(f"{message.short} to {seat.name}: submitted from the box; waiting for record confirmation")
             continue
-        if seen is None and clear and screen.box == "" and idle.reading(seat)[1] is None:
+        if looked == UNDETERMINED:
+            # The record cannot settle it: held, journalled with what to do and said, whatever the box, the screen
+            # or the idle proof shows (the exact text in the box was submitted above, as ever). Never typed again.
+            _save_automatic_look(proof, look=dict(at=at, outcome="held", saw=undetermined[:200]))
+            done.append(f"{message.short} to {seat.name}: held · {undetermined}")
+            continue
+        if looked == ABSENT and clear and screen.box == "" and idle.reading(seat)[1] is None:
             folder = seat.ship.runtime / "post" / "pending" / seat.name
             before = sorted(path.name for path in post_dir.json_paths(folder) if path.name.startswith(f"{message.id}-"))
             previous = data.get("look", {}).get("saw") if owed else None
-            proof.save(look=dict(at=at, outcome=RETYPING, saw="an empty box, an idle seat, not in the record",
+            proof.save(look=dict(at=at, outcome=RETYPING, saw="an empty box, an idle seat, proved absent from the record",
                                  before=before, **({"previous": previous} if previous else {})))
             from .brief_change import carried
             _RETYPING.add(str(proof.path))
