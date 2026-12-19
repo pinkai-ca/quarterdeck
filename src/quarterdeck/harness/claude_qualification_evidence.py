@@ -341,7 +341,10 @@ def _absorption(record, index, root_index, launch, session):
 # Claude Code 2.1.352 writes it too (measured 18 Dec 2026 on one disposable 2.1.352 run of the release check's own
 # stages, by the reader's own _request_copy, structure and equality only: each of its eight copied tool blocks whole,
 # identical to its one earlier original, once, in a well-formed blob of the same session and role).
-REQUEST_COPY_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352'})
+# Claude Code 2.1.353 writes it too (measured 19 Dec 2026 on one disposable 2.1.353 run of the release check's own
+# stages, by the same reading, structure and equality only: each copied tool block of its seventeen well-formed blobs
+# whole, identical to its one earlier original, once, of the same session and role).
+REQUEST_COPY_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353'})
 REQUEST_BLOB_KEYS = frozenset({'type', 'sessionId', 'hash', 'message'})
 REQUEST_COPY_ITEMS = frozenset({'text', 'thinking', 'tool_use', 'tool_result'})  # the blob items measured beside copies
 
@@ -712,7 +715,11 @@ TASK_SEARCH_VERSIONS = frozenset({'2.1.348'})
 # search after the job's acknowledgement, in a row of its own, and its one result block had exactly the keys type,
 # tool_use_id and content (a list), with no is_error at all; the stop followed, bound to the job. On these releases
 # the search is required, and the one-key form of TASK_SEARCH_VERSIONS is not read.
-TASK_SEARCH_COUNTED_VERSIONS = frozenset({'2.1.352'})
+# Claude Code 2.1.353 makes the same counted search in the same order (measured 19 Dec 2026 on one disposable 2.1.353
+# run, structure and equality only: the job, its acknowledgement, the search alone in its row with exactly query and
+# an int count within bound, its one result block without is_error, the TaskStop bound to the job, its local_bash
+# mirror after it; one job, one search, one stop).
+TASK_SEARCH_COUNTED_VERSIONS = frozenset({'2.1.352', '2.1.353'})
 COUNTED_RESULT_KEYS = frozenset({'type', 'tool_use_id', 'content'})
 
 

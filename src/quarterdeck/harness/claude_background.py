@@ -213,7 +213,10 @@ class TaskNotice:
 # Claude Code 2.1.352 writes it too (measured 18 Dec 2026 on one disposable 2.1.352 run of the release check's own
 # stages, names and equality only: the same tags in the same order, read by this parser's 2.1.351 branch, task-id,
 # tool-use-id and output-file each equal to its Agent call's own).
-FINISHED_CALL_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352'})
+# Claude Code 2.1.353 writes it too (measured 19 Dec 2026 on one disposable 2.1.353 run of the release check's own
+# stages, names and equality only: read by this parser's 2.1.351 branch and not as 2.1.353, task-id, tool-use-id and
+# output-file each equal to its Agent call's own, in the order call, result, finished notice, turn end).
+FINISHED_CALL_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353'})
 
 
 def linked_notice(text, version=None):
