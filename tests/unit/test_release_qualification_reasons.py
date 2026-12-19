@@ -10,7 +10,6 @@ from dataclasses import replace
 from datetime import timedelta
 import json
 import shutil
-import sys
 
 import pytest
 
@@ -96,29 +95,35 @@ def test_the_root_that_cannot_be_made_is_its_own_stage(candidate, logged):
     held_at(candidate, logged, 'stopped at root', 'root', 'OSError')
 
 
-def in_invoke():
-    """Whether daily_live.invoke itself is asking: the adapter's own route check asks the same function first."""
-    return sys._getframe(2).f_code is daily_live.invoke.__code__
+def during_invoke(monkeypatch, lookup):
+    """daily_live.invoke as it is, with check.check_pool answered by LOOKUP only while that real invoke runs: the
+    adapter's own route check, before it, asks the genuine function."""
+    real_invoke = daily_live.invoke
+
+    def wrapped(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(check, 'check_pool', lookup)
+            return real_invoke(*args, **kwargs)
+    monkeypatch.setattr(daily_live, 'invoke', wrapped)
 
 
 def test_no_compatible_pool_and_a_changed_pool_stay_distinct(candidate, logged, monkeypatch):
     assert qualify(candidate, TODAY, cases) == 'deferred'
     real = check.check_pool
-    monkeypatch.setattr(check, 'check_pool',
-                        lambda ship, adapter: (None, SENTINEL) if in_invoke() else real(ship, adapter))
-    assert qualify(candidate, TOMORROW, cases) == 'held'
+    with monkeypatch.context() as scope:
+        during_invoke(scope, lambda ship, adapter: (None, SENTINEL))
+        assert qualify(candidate, TOMORROW, cases) == 'held'
     state = saved(candidate)
     assert state['reason'] == 'no compatible pool' and state['teardown_pending'] is False
     assert logged[-1][1]['stage'] == 'no-pool' and logged[-1][1]['failure'] is None
     calls = []
 
     def changed(ship, adapter):
+        """The first lookup in invoke finds the genuine pool; the recheck of the copied declaration finds none."""
         found = real(ship, adapter)
-        if not in_invoke():
-            return found
         calls.append(adapter)
         return found if len(calls) == 1 else (None, found[1])
-    monkeypatch.setattr(check, 'check_pool', changed)
+    during_invoke(monkeypatch, changed)
     assert qualify(candidate, TOMORROW + timedelta(days=1), cases) == 'held'
     assert saved(candidate)['reason'] == 'check pool changed'
     assert logged[-1][1]['stage'] == 'pool-changed' and logged[-1][1]['failure'] == 'ShipError'
