@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import check, cli, paste_refusal, post, recovery
+from quarterdeck import door as doormod
 from quarterdeck.door import Delivery, Door, Reading
 from quarterdeck.harness.base import Harness
 from quarterdeck.harness.capabilities import EffortCapability
@@ -26,13 +27,23 @@ from .test_pending_delivery import setup  # noqa: F401
 
 NEVER = None
 FRAMES = list(range(10)) + [NEVER]  # a whole ordinary delivery reads fewer frames than this
+# The cases whose first unknown frame follows the paste: the box wait reads on to its PASTE_SHOWN_SECONDS safety stop.
+WAITED_DELIVERIES = {(3, True), (3, False)}  # (unknown_from, activity)
+WAITED_SEND_NOW = {2}  # unknown_from
 
 
 @pytest.fixture
 def terminal(setup, monkeypatch):
-    """The shared pane, with every frame's activity set by the test and every action recorded in order."""
+    """The shared pane, with every frame's activity set by the test and every action recorded in order.
+
+    The Door's box wait reads its own clock pair (door._clock, door._sleep): here a clock that moves only by each
+    sleep, so a wait runs its whole bound frame by frame without its wall time. Every other wait stays real."""
     svc, seat, live, record = setup
     events = []
+    clock = [0.0]
+    pasted_at = []
+    monkeypatch.setattr(doormod, "_clock", lambda: clock[0])
+    monkeypatch.setattr(doormod, "_sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     plan = dict(activity=True, unknown_from=NEVER)
     real = CodexHarness.screen
 
@@ -46,6 +57,7 @@ def terminal(setup, monkeypatch):
 
     def paste(*args):
         events.append(("paste",))
+        pasted_at.append(clock[0])
         live["pasted"] += 1
         live["box"] = args[1].rstrip("\n")
 
@@ -57,7 +69,17 @@ def terminal(setup, monkeypatch):
     monkeypatch.setattr(CodexHarness, "screen", screen)
     monkeypatch.setattr(svc.tmux, "paste", paste)
     monkeypatch.setattr(svc.tmux, "keys", keys)
-    return SimpleNamespace(svc=svc, seat=seat, live=live, events=events, plan=plan)
+    return SimpleNamespace(svc=svc, seat=seat, live=live, events=events, plan=plan, clock=clock, pasted_at=pasted_at)
+
+
+def waited_out_the_paste(terminal) -> bool:
+    """A paste, then an unknown frame, and no submit: what a measured waiting case must show, so that its check of
+    the whole bound can never pass on a delivery that skipped the paste."""
+    events = terminal.events
+    if ("paste",) not in events:
+        return False
+    after = events[events.index(("paste",)) + 1:]
+    return ("frame", None) in after and ("key", "Enter") not in after
 
 
 def acted_after_unknown(events) -> list:
@@ -80,6 +102,10 @@ def test_no_paste_or_key_follows_an_unknown_frame_of_one_delivery(terminal, acti
     message = svc.store.new("order", "issuer", seat.name, "Synthetic task\nexact  body")
     svc.deliver(seat, [message])
     result = svc.attempts.latest().get(message.id)
+    if (unknown_from, activity) in WAITED_DELIVERIES:  # measured: the box wait reads on to its safety stop
+        assert waited_out_the_paste(terminal), "a paste, a later unknown frame and no submit"
+        (pasted,) = terminal.pasted_at
+        assert terminal.clock[0] - pasted >= doormod.PASTE_SHOWN_SECONDS, "the box wait ran its whole bound"
     assert acted_after_unknown(terminal.events) == []
     assert live["submitted"] <= live["pasted"] <= 1
     if ("frame", None) not in terminal.events:
@@ -103,6 +129,10 @@ def test_send_now_needs_a_known_working_frame_after_submit(terminal, monkeypatch
     monkeypatch.setattr(seat.harness, "keys", Keys(submit="Enter", send_now=("C-x", "C-s"), interrupt="Escape"))
     text = post.typed([terminal.svc.store.new("order", "issuer", seat.name, "Synthetic urgent task")])
     delivery = Door(seat).deliver(text, "now", confirm=False)
+    if unknown_from in WAITED_SEND_NOW:  # measured: the box wait reads on to its safety stop
+        assert waited_out_the_paste(terminal), "a paste, a later unknown frame and no submit"
+        (pasted,) = terminal.pasted_at
+        assert terminal.clock[0] - pasted >= doormod.PASTE_SHOWN_SECONDS, "the box wait ran its whole bound"
     sent = actions(terminal.events)
     assert acted_after_unknown(terminal.events) == []
     if ("frame", None) not in terminal.events:
