@@ -2274,6 +2274,7 @@ class MonitorStart:
     acknowledged_at: datetime | None = None
     prompt: str | None = None
     poisoned: bool = False
+    stopped_at: datetime | None = None  # its one measured successful TaskStop (BackgroundBash.stop_linked_monitor)
 
 
 MONITOR_ACK_KEYS = frozenset({'persistent', 'taskId', 'timeoutMs'})
@@ -2479,11 +2480,17 @@ class BackgroundBash:
                 rf'Successfully stopped task: {re.escape(wanted)} \(.+\)', result['message'], re.S) is None):
             self.unbound = True
             return
+        linked_claim = isinstance(wanted, str) and wanted in self.linked_monitor_tasks
+        if linked_claim and (wanted in self.task_calls or wanted in self.monitor_tasks):
+            self.unbound = True  # a linked Monitor and a Bash task or a legacy Monitor claim one task: neither is settled
+            return
         target = self.task_calls.get(wanted) if isinstance(wanted, str) else None
         if target is None:
             if wanted in self.monitor_tasks:
                 self.stopped_monitors.add(wanted)
                 return  # the known Monitor owns this local_bash success, never a Bash task
+            if linked_claim and self.stop_linked_monitor(wanted, version, called_at, at):
+                return  # the one acknowledged linked Monitor owns this local_bash success, never a Bash task
             self.unbound = True
             return
         task = self.tasks[target]
@@ -2513,6 +2520,22 @@ class BackgroundBash:
             self.linked_monitor_tasks[start.task] = None  # two calls claim one task: neither owns its event
         else:
             self.linked_monitor_tasks[start.task] = start.call
+
+    def stop_linked_monitor(self, task, version, called_at, at) -> bool:
+        """Settle the one acknowledged linked Monitor that a measured successful TaskStop names, as the 2.1.317 path
+        settles its own Monitor: measured on literal 2.1.331 alone (the stop, its result and the Monitor's call in the
+        one recorded sequence), after every check of the stop above has passed. The owner is monitor_owner's alone,
+        so two claims, a poisoned or unacknowledged start, and a task that is also a Bash task or a legacy Monitor's
+        never settle. The stop comes strictly after the acknowledgement, within one resume lineage, and only once:
+        a second stop of the same task holds. Only that Monitor's stopped_at is set; nothing else changes."""
+        if version != LINKED_VERSION or self.binding.measured('background-stop', version) != LINKED_VERSION:
+            return False
+        start = self.monitor_owner(task, None)
+        if (start is None or start.stopped_at is not None or start.call in self.monitor_lineage
+                or called_at is None or at is None or not start.acknowledged_at < called_at <= at):
+            return False
+        start.stopped_at = at
+        return True
 
     def monitor_owner(self, task, call):
         """The one acknowledged linked Monitor that owns this event's task; the terminal envelope names its call."""
