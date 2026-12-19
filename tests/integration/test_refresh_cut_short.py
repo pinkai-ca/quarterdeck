@@ -35,6 +35,19 @@ def _before(owner, name):
     return real, cut, fired
 
 
+def _after_the_stop(owner, name):
+    """Cut at ``name(seat)`` once the old launch is gone. A fresh start's preflight reads the same check before the
+    stop; that call passes through, so the cut still falls after the stop, where its launch reads it again."""
+    real, fired = getattr(owner, name), []
+
+    def cut(seat, *args, **kwargs):
+        if seat.launched() is not None:
+            return real(seat, *args, **kwargs)
+        fired.append(name)
+        raise ServiceEnded(name)
+    return real, cut, fired
+
+
 def _after(owner, name):
     real, fired = getattr(owner, name), []
 
@@ -51,7 +64,7 @@ POINTS = {
     #         the one status line while it is kept)
     'before the stop': ((seatmod.Seat, '_observe_selection', _before), 'old launch runs', True, RI.CUT_SHORT_RUNS),
     'in the wait for the old program to end': ((seatmod, 'wait_for_end', _before), 'ending', False, RI.CUT_SHORT),
-    'after the stop, before the record pin goes': ((write_bound, 'require_clear', _before), 'down', False,
+    'after the stop, before the record pin goes': ((write_bound, 'require_clear', _after_the_stop), 'down', False,
                                                    RI.CUT_SHORT_ENDED),
     # Cut after its window opened and before its 'go': the gate waits and no program of it runs; the next service's
     # claim cancels that start, and the old launch's line, as the records then prove it, stands.

@@ -84,7 +84,9 @@ def leave_mid_wait(w, monkeypatch, kind, resume):
         with shutdown.Stop(w.service.runtime).installed():
             with pytest.raises(ServiceEnded):
                 with relaunch_intent.section(w.service, w.seat, kind, resume=resume):
-                    w.seat._relaunch_down()
+                    # Scoped as every production caller scopes its down: the act's own destination.
+                    with w.seat._scoped_destination(resume=resume):
+                        w.seat._relaunch_down()
     intent = relaunch_intent.path(w.service.runtime, w.seat.name)
     data = json.loads(intent.read_text())
     monkeypatch.setattr(relaunch_intent, '_gone', lambda owner: owner == data['owner'])
@@ -235,7 +237,8 @@ def test_completed_relaunch_retires_its_marker_and_keeps_the_end_proof(world, mo
             w.alive = False
             return True
         monkeypatch.setattr(seatmod, 'wait_for_end', ends)
-        assert w.seat._relaunch_down().endswith('process ended')
+        with w.seat._scoped_destination(resume=True):  # a restart's down, scoped as its caller scopes it
+            assert w.seat._relaunch_down().endswith('process ended')
         assert not w.marker.exists() and w.seat.launched() is None
         assert w.ended == [(w.seat.name, {})] and w.reseeded == [w.old]
     finally:
@@ -331,7 +334,8 @@ def test_native_retirement_ends_before_deferred_cleanup_finishes(world, monkeypa
                 with relaunch_intent.section(w.service, w.seat, 'relaunch', resume=False):
                     intent = relaunch_intent.path(w.service.runtime, w.seat.name)
                     assert intent.exists()
-                    assert w.seat._relaunch_down().endswith(words.removeprefix('builder: ') + '; relaunch refused')
+                    with w.seat._scoped_destination(resume=False):  # the fresh relaunch's own destination
+                        assert w.seat._relaunch_down().endswith(words.removeprefix('builder: ') + '; relaunch refused')
                     assert not intent.exists()
         else:
             assert w.seat._down().endswith(words.removeprefix('builder: '))

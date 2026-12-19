@@ -109,7 +109,15 @@ def test_a_failure_keeps_the_intent_only_when_its_start_is_not_decided(ship, tmu
     from quarterdeck import start_attempt
     case = Case(ship, tmux, monkeypatch)
     if where == 'before the window':
-        monkeypatch.setattr(write_bound, 'require_clear', lambda seat: (_ for _ in ()).throw(ShipError('synthetic')))
+        # After the stop, before the new window: the launch's own check. The fresh start's preflight reads the same
+        # check before the stop; that refusal leaves the seat up and is not this case.
+        real = write_bound.require_clear
+
+        def refused(seat):
+            if seat.launched() is not None:
+                return real(seat)
+            raise ShipError('synthetic')
+        monkeypatch.setattr(write_bound, 'require_clear', refused)
     else:
         monkeypatch.setattr(seatmod.Launched, 'write', lambda *a, **k: (_ for _ in ()).throw(ShipError('synthetic')))
     if where == 'after the window, its cancel not written':

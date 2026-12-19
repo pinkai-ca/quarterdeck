@@ -606,7 +606,8 @@ def test_restarted_service_leaves_an_interrupted_claim_visible_without_replaying
         version=1, seat=w.seat.name, kind=relaunch_intent.RESTING, at=w.clock.wall.isoformat(),
         phase=relaunch_intent.RELAUNCHING, resume=True, owner={'pid': 10, 'start': 'synthetic'},
         before=started.at, destination={'pool': 'rest', 'harness': 'claude'}))
-    w.seat._relaunch_down()
+    with w.seat._scoped_destination(resume=True, pool='rest', harness='claude'):  # the intent's own destination
+        w.seat._relaunch_down()
     w.restart()
     monkeypatch.setattr(relaunch_intent, '_gone', lambda *_: True)
     monkeypatch.setattr(w.svc, 'seat', lambda *_: w.seat)

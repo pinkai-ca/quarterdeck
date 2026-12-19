@@ -1119,11 +1119,19 @@ def test_a_first_listed_key_that_cannot_be_used_gives_way(matrix, key_file, how)
 
 # -- the window that remains: a key changed after the last check, inside the down itself --------------------------------
 
+def key_gone_after_the_preflight(monkeypatch, key_file):
+    """The key goes after the fresh start's preflight, the last check before the stop: inside the down itself."""
+    gone = []
+    after(monkeypatch, Seat, '_preflight_fresh', lambda: (key_now(key_file, 'missing'), gone.append(True)))
+    return gone
+
+
 def test_after_the_last_check_at_a_limit_the_launch_refuses_and_the_seat_is_named_down(on_first, key_file, monkeypatch):
     r = on_first
     state(r.svc, 'third', 'spent')
-    after(monkeypatch, Seat, '_key_admission', lambda: key_now(key_file, 'missing'))  # the last in-process check
+    gone = key_gone_after_the_preflight(monkeypatch, key_file)  # the last in-process check
     r.svc.failover()
+    assert gone == [True], 'the move was preflighted with its key in place'
     assert r.live['pane'] is None and r.launches == [], 'the source was retired; the launch refused at its own door'
     assert any('move to second held: seat is down after the failed transition; needs a human' in line
                for line in watch.service_holds(r.svc.runtime))
@@ -1133,10 +1141,22 @@ def test_after_the_last_check_off_a_wall_the_launch_refuses_nothing_started(on_f
     from quarterdeck.ship import KeyRefused
     r = on_first
     state(r.svc, 'third', 'spent')
-    after(monkeypatch, Seat, '_key_admission', lambda: key_now(key_file, 'missing'))
+    gone = key_gone_after_the_preflight(monkeypatch, key_file)
     with pytest.raises(KeyRefused, match='^worker: its pool second: key paid is not in .*; nothing was started$'):
         r.seat._relaunch_off_wall(resume=True)
+    assert gone == [True]
     assert r.live['pane'] is None and r.launches == []
+
+
+def test_a_key_gone_before_the_preflight_refuses_the_move_and_leaves_the_source_up(on_first, key_file, monkeypatch):
+    """The refusal the launch would make is proved before the stop: the seat stays up where it was, nothing started."""
+    from quarterdeck.seat import FreshPreflight
+    r = on_first
+    state(r.svc, 'third', 'spent')
+    after(monkeypatch, Seat, '_key_admission', lambda: key_now(key_file, 'missing'))  # after the move's own key check
+    with pytest.raises(FreshPreflight, match='^worker: its pool second: key paid is not in .*; nothing was started$'):
+        r.seat._relaunch_off_wall(resume=True)
+    assert source_kept(r)
 
 
 # -- an interrupted start on a key that is the seat's own first choice, or on a seat that names only keys ----------------
