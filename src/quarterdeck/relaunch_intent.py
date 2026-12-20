@@ -418,6 +418,24 @@ def acting_own_intent(seat):
     return intent
 
 
+def own_intent_state(seat) -> str | None:
+    """The counted successor's own intent as the section active in this context last wrote it, read again now: None
+    where no counted section of this seat wrote one here (every other path, and a section with no controller);
+    otherwise 'intact' only where the file equals its latest own write type for type, else 'gone', 'unreadable' or
+    'changed'. Any error reading it is 'unreadable', never 'intact'."""
+    counted = _counted.get()
+    if counted is None or counted[0] is not seat:
+        return None
+    runtime = seat.ship.runtime
+    try:
+        if post_dir.mode(path(runtime, seat.name)) is None:
+            return 'gone'
+        current = read(runtime, path(runtime, seat.name).name, {seat.name})
+    except Exception:
+        return 'unreadable'
+    return 'intact' if _strictly_equal(current, counted[2]) else 'changed'
+
+
 def own_intent_lost(seat) -> bool:
     """Whether the counted successor's section active in this context wrote its intent and that file is now gone. False
     on every other path, a section with no controller included, which never wrote one."""

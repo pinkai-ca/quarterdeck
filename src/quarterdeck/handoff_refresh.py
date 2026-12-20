@@ -1111,9 +1111,13 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     receives the exact Remote Control rows if this check used that permission."""
     if acting is not None:
         from . import relaunch_intent
-        if relaunch_intent.own_intent_lost(seat):
-            # The counted successor's own intent, written in this section, is gone: held, never recreated.
-            why = 'its own relaunch intent is gone during this fresh start'
+        state = relaunch_intent.own_intent_state(seat)
+        if state not in (None, 'intact'):
+            # Within the counted successor's section, its own intent must still be its latest own write at every
+            # check, the final admission included, with or without an earlier use: gone, changed or unreadable holds.
+            why = {'gone': 'its own relaunch intent is gone during this fresh start',
+                   'changed': 'its own relaunch intent changed during this fresh start',
+                   'unreadable': 'its own relaunch intent cannot be read during this fresh start'}[state]
             if getattr(acting, 'approval', None):
                 from .approval_words import checked
                 return None, checked(why)

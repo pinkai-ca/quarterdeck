@@ -369,6 +369,10 @@ def around_destination(r, monkeypatch, when, change):
             target.unlink()
             left.append(None)
             return
+        if change == 'unreadable':
+            target.write_text('{')
+            left.append(target.read_bytes())
+            return
         data = json.loads(target.read_text())
         if change == 'version 1.0':
             data['version'] = 1.0
@@ -390,7 +394,7 @@ def around_destination(r, monkeypatch, when, change):
 
 
 @pytest.mark.parametrize('when', ['before', 'after'])
-@pytest.mark.parametrize('change', ['version 1.0', 'version true', 'another field', 'gone'])
+@pytest.mark.parametrize('change', ['version 1.0', 'version true', 'another field', 'unreadable', 'gone'])
 def test_a_changed_or_vanished_own_intent_around_its_destination_holds_with_no_retirement(controlled, monkeypatch,
                                                                                           when, change):
     r = controlled
@@ -405,10 +409,23 @@ def test_a_changed_or_vanished_own_intent_around_its_destination_holds_with_no_r
         assert intent_file(r).read_bytes() == left[-1], 'never adopted as its own, never overwritten nor removed'
 
 
-def test_a_vanished_own_intent_after_its_destination_holds_even_with_no_earlier_use(controlled, monkeypatch):
-    """The final admission holds on the loss itself, not only through an earlier use's rule."""
+@pytest.mark.parametrize(('change', 'reason'), [
+    ('gone', 'its own relaunch intent is gone during this fresh start'),
+    ('version 1.0', 'its own relaunch intent changed during this fresh start'),
+    ('version true', 'its own relaunch intent changed during this fresh start'),
+    ('another field', 'its own relaunch intent changed during this fresh start'),
+    ('unreadable', 'its own relaunch intent cannot be read during this fresh start'),
+])
+def test_its_own_intent_after_its_destination_is_proved_again_at_final_admission_with_no_earlier_use(
+        controlled, monkeypatch, change, reason):
+    """No earlier use, so no open-use proof: the final admission itself requires the file to be its latest own write,
+    type for type, and holds in its own words before anything is retired."""
     r = controlled
     handed_off(r)
-    around_destination(r, monkeypatch, 'after', 'gone')
-    assert 'its own relaunch intent is gone' in refused_unsettled(r)
-    assert r.live['killed'] == [] and not intent_file(r).exists()
+    left = around_destination(r, monkeypatch, 'after', change)
+    assert reason in refused_unsettled(r)
+    assert r.live['killed'] == [] and r.launches == [] and left
+    if change == 'gone':
+        assert not intent_file(r).exists(), 'never recreated'
+    else:
+        assert intent_file(r).read_bytes() == left[-1], 'kept byte for byte, never adopted nor removed'
