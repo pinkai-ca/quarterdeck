@@ -172,14 +172,19 @@ def use_of(runtime, name, *, phase, unspent=None, minutes=0):
     handoff_refresh._save(runtime, record)
 
 
-@pytest.mark.parametrize(('use', 'unspent'), [(None, True), (dict(phase='refused', unspent=True), True),
-                                              (dict(phase='refused', unspent=False), False),
-                                              (dict(phase='starting'), False)])
-def test_a_refusal_is_unspent_only_by_the_act_s_own_use(runtime, use, unspent):
-    """Proved by the use saved for this request since the attempt was filed, never by a phase the record may miss."""
+@pytest.mark.parametrize(('use', 'unspent'), [
+    (None, True), (dict(phase='refused', unspent=True), True), (dict(phase='refused', unspent=False), False),
+    (dict(phase='starting'), False), (dict(phase='done', minutes=-60), False), ('unreadable', False),
+])
+def test_a_refusal_is_unspent_only_by_the_per_request_use_rule(runtime, use, unspent):
+    """Every use for this request, read by its request first and whatever its time, must be this seat's unspent
+    refusal: a spent use older than the filing, or one that cannot be read, means spent."""
     _, name = request_queue.file_counted(runtime, data(), act())
     path = claim(runtime, name)
-    if use is not None:
+    if use == 'unreadable':
+        handoff_refresh.folder(runtime).mkdir(parents=True, exist_ok=True)
+        (handoff_refresh.folder(runtime) / f"{act()['counted_request']}.json").write_text('{not a use')
+    elif use is not None:
         use_of(runtime, name, **use)
     settle_as_service(runtime, path, f'refused: {SEAT}: a later turn; no deferred fresh start')
     [entry] = refresh_attempts.lookup(runtime, SEAT)
@@ -479,3 +484,64 @@ def test_an_observed_attempt_that_ends_before_admission_is_never_refiled(countin
     else:
         assert 'already ended; nothing filed' in direct_fresh(r)()
     assert published(runtime) == [] and r.launches == [], 'join only: no new attempt on what it observed'
+
+
+# -- a dead claim, cancelled or restarted, is unknown whatever its use shows ------------------------------------------
+
+def stale(runtime, name, monkeypatch):
+    from quarterdeck import shutdown
+    path = claim(runtime, name)
+    monkeypatch.setattr(shutdown, 'process_gone', lambda owner: True)  # the claim's owner has ended
+    return path
+
+
+@pytest.mark.parametrize('route', ['stale cancellation', 'service restart'])
+def test_a_dead_claim_settles_unknown_never_unspent_even_with_no_use(runtime, monkeypatch, route):
+    from quarterdeck.service import Service
+    _, name = request_queue.file_counted(runtime, data(), act())
+    path = stale(runtime, name, monkeypatch)
+    service = SimpleNamespace(runtime=runtime, log=lambda *a, **k: None)
+    monkeypatch.setattr(Service, 'complete_request_notice', lambda *a, **k: None)
+    monkeypatch.setattr(Service, 'log_claim_settlement', lambda *a, **k: None)
+    if route == 'stale cancellation':
+        request_queue.cancel(runtime, SEAT, name)
+        meta = request_queue.metadata(path)
+        assert request_queue.STALE_CLAIM_ENDED in meta['terminal'] and 'cancelled' in meta['terminal']
+        Service.finish_request_terminal(service, path, json.loads(path.read_text()), meta)
+    else:
+        Service.finish_request_terminal(service, path, json.loads(path.read_text()), request_queue.metadata(path),
+                                        restarted=True)
+    [entry] = refresh_attempts.lookup(runtime, SEAT)
+    assert (entry['phase'], entry['outcome'], entry['unspent']) == ('unknown', 'unknown', False)
+    assert request_queue.file_counted(runtime, data(), act())[0] == 'settled', 'never refiled'
+
+
+def test_cancelling_an_already_told_counted_relaunch_keeps_its_withdrawn_notice_state(runtime):
+    _, name = request_queue.file_counted(runtime, data(), act())
+    path = queue_path(runtime, name)
+    meta = request_queue.metadata(path)
+    meta['told'] = True
+    request_queue.save_metadata(path, meta)
+    request_queue.cancel(runtime, SEAT, name)
+    kept = request_queue.metadata(path)
+    assert kept['notice_terminal_state'] == 'withdrawn' and 'terminal' in kept and path.exists()
+
+
+# -- join only names the one attempt it observed -------------------------------------------------------------------
+
+def test_join_only_reports_the_observed_attempt_never_a_later_one_of_the_same_act(runtime):
+    _, first = request_queue.file_counted(runtime, data(), act())
+    settle_as_service(runtime, claim(runtime, first), 'refused: worker: its counted handoff is stale')  # unspent
+    _, second = request_queue.file_counted(runtime, data(), act())  # filed before the repeat's admission
+    state, entry = request_queue.file_counted(runtime, data(), act(), join_only=first)
+    assert state == 'settled' and entry['attempt'] == first and entry['unspent'] is True
+    assert published(runtime) == [f'{second}.json'], 'the later attempt is neither joined nor reported'
+
+
+def test_join_only_holds_where_the_observed_attempt_is_gone_though_another_exists(runtime):
+    _, first = request_queue.file_counted(runtime, data(), act())
+    request_queue.retire(queue_path(runtime, first))  # gone with no record
+    _, second = request_queue.file_counted(runtime, data(), act())
+    with pytest.raises(ShipError, match=f'attempt {first}, which this repeat would join, is no longer pending'):
+        request_queue.file_counted(runtime, data(), act(), join_only=first)
+    assert published(runtime) == [f'{second}.json']

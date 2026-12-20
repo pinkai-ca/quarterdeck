@@ -18,7 +18,6 @@ import json
 import os
 import re
 import stat
-from datetime import datetime
 from pathlib import Path
 
 from . import durable, post
@@ -171,8 +170,9 @@ def classify(proof: str, *, seat: str, counted_request, was_started: bool) -> tu
     if first.startswith('failed:'):
         # After its use was saved it failed after it began; a failure the record never saw start proves nothing.
         return ('failed', 'failed-after-start') if was_started else ('unknown', 'unknown')
-    if first.startswith('unknown:') or 'outcome unknown' in lowered:
-        return 'unknown', 'unknown'
+    from .request_queue import STALE_CLAIM_ENDED
+    if first.startswith('unknown:') or 'outcome unknown' in lowered or STALE_CLAIM_ENDED in proof:
+        return 'unknown', 'unknown'  # a dead claim, cancelled or settled after its owner ended: its use is unknown
     if 'superseded' in lowered:
         return 'refused', 'refused-superseded'
     if 'cancel' in lowered:
@@ -192,24 +192,18 @@ def classify(proof: str, *, seat: str, counted_request, was_started: bool) -> tu
     return 'unknown', 'unknown'
 
 
-def _attempt_unspent(runtime, seat, counted_request, filed_at) -> bool:
-    """Whether a refused attempt left its handoff unspent, proved by the act's own use, never by time or by a phase this
-    record may have missed: the use for this request saved at or after this attempt was filed is the attempt's (no other
-    attempt of the act can be filed while this one is unsettled), and it decides; with no such use, the act never began
-    and nothing was spent. An unreadable use record proves nothing: spent."""
+def _attempt_unspent(runtime, seat, counted_request) -> bool:
+    """Whether a refused attempt left its request unspent, by the existing per-request use rule (handoff_refresh.check):
+    every use for this request, read by its request first and whatever its time, must be this seat's refusal saved as
+    unspent. No use at all means the act never began. An unreadable, inconsistent or spent use, older than this filing
+    or not, means spent; so does a use record that cannot be read at all."""
     from . import handoff_refresh
     try:
-        filed = datetime.fromisoformat(filed_at)
-        mine = [use for use in handoff_refresh.records(runtime)
-                if use.get('seat') == seat and use.get('order') == counted_request]
-        if any(use.get('phase') == 'unknown' for use in mine):
-            return False
-        mine = [use for use in mine if datetime.fromisoformat(use['at']) >= filed]
+        uses = [use for use in handoff_refresh.records(runtime) if use.get('order') == counted_request]
     except Exception:
         return False
-    if not mine:
-        return True
-    return all(use.get('phase') == 'refused' and use.get('unspent') is True for use in mine)
+    return all(use.get('seat') == seat and use.get('phase') == 'refused' and use.get('unspent') is True
+               for use in uses)
 
 
 def settle(runtime: Path, request: Path, proof: str) -> None:
@@ -233,7 +227,7 @@ def settle(runtime: Path, request: Path, proof: str) -> None:
                           updated_at=None)
     phase, outcome = classify(proof, seat=seat, counted_request=base['counted_request'],
                               was_started=base['phase'] == 'started')
-    unspent = phase == 'refused' and _attempt_unspent(runtime, seat, base['counted_request'], base['filed_at'])
+    unspent = phase == 'refused' and _attempt_unspent(runtime, seat, base['counted_request'])
     _write(runtime, dict(base, phase=phase, outcome=outcome, unspent=unspent, updated_at=post.now().isoformat()))
     prune(runtime, seat)
 

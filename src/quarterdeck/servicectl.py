@@ -878,7 +878,7 @@ def unanswered(name: str, kind: str, late, row: str | None, hint: str | None = N
     return ' '.join(words) + (f'\ncancel: {hint}' if hint else '')
 
 
-def request_counted(runtime: Path, data: dict, context: dict, *, join_only: bool = False) -> str:
+def request_counted(runtime: Path, data: dict, context: dict, *, join_only: str | None = None) -> str:
     """A counted fresh start, by the service alone: file it, or find the same act already filed (request_queue.
     file_counted), and wait for its answer. With the service down nothing is filed; an attempt already on file is
     only named, read only. Every answer that is not the act's own names the attempt, and qd fresh SEAT --outcome

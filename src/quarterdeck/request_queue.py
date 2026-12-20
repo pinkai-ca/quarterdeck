@@ -662,16 +662,15 @@ def terminal(path, data, proof, *, notice_state='retired', snapshot=None):
         raw, meta = snapshot
     claim(path, raw, meta)
     meta['terminal'] = proof
+    if data.get('kind') == 'relaunch' and meta.get('told'):
+        meta.setdefault('notice_terminal_state', notice_state)
+    save_metadata(path, meta)
     from . import refresh_attempts
     if data.get('kind') == 'relaunch' and refresh_attempts.counted(meta):
         # A counted attempt's outcome is the service's alone to write: a client's cancellation or supersession leaves
         # its durable intent here, the request claimed and unanswered, and the service settles it once
         # (Service.finish_request_terminal), never dispatching it.
-        save_metadata(path, meta)
         return
-    if data.get('kind') == 'relaunch' and meta.get('told'):
-        meta.setdefault('notice_terminal_state', notice_state)
-    save_metadata(path, meta)
     if data.get('kind') == 'relaunch' and meta.get('told'):
         # A client may withdraw or supersede, but never write trusted completion.
         # The payload/intent survives acknowledgment until the service finishes it.
@@ -706,7 +705,7 @@ def _retire(runtime, name, reason, identifier=None):
                 raise _claimed_cancellation(path, meta, reason)
             if reason != 'cancelled' or not stale_claim(path, meta):
                 raise _claimed_cancellation(path, meta, reason)
-            proof += '; the earlier claim owner ended without a terminal result'
+            proof += f'; {STALE_CLAIM_ENDED}'
         paths.append((path, data, proof))
     if identifier is None and uncertain:
         raise ShipError('request inventory unreadable; no retirement proved; retained')
@@ -715,6 +714,9 @@ def _retire(runtime, name, reason, identifier=None):
     for path, data, proof in paths:
         terminal(path, data, proof, notice_state='withdrawn' if reason == 'cancelled' else 'retired')
     return [path.stem for path, _, _ in paths]
+
+
+STALE_CLAIM_ENDED = 'the earlier claim owner ended without a terminal result'  # a cancelled dead claim: its use unknown
 
 
 def _retirement_proof(path, data, reason):
@@ -1024,7 +1026,7 @@ def counted_name(runtime, seat, now):
     return name
 
 
-def file_counted(runtime, data, context, *, wait=None, join_only=False):
+def file_counted(runtime, data, context, *, wait=None, join_only=None):
     """File one counted fresh-start attempt, or find the one already filed for the same act, under the seat's own post
     admission: the lookup, the name, the metadata and the publication are one step that no other filer can enter.
 
@@ -1032,9 +1034,10 @@ def file_counted(runtime, data, context, *, wait=None, join_only=False):
     and joined record, or ('settled', entry) for the same act already ended (a refusal that left it unspent excepted:
     that act may be filed again, as a new attempt). The same act filed by another caller, with other options or against
     another joined record is refused, and nothing is filed. The caller's own status is proved here, for this filing or
-    join, from this process (own_proof); a stored one grants nothing. ``join_only``: a repeat that observed a pending
-    attempt joins it or files nothing; where that attempt has since ended it is reported, and where it is gone the call
-    holds. It never files a new attempt on what it observed."""
+    join, from this process (own_proof); a stored one grants nothing. ``join_only``: the name of the one attempt a repeat
+    observed pending. It joins that attempt or files nothing: where it has since ended its own outcome is reported, and
+    where it is gone, or names another act, the call holds. Another attempt of the same act is never joined or
+    reported in its place, and nothing new is filed on what was observed."""
     from . import refresh_attempts
     seat = data['seat']
     mine = dict(seat=seat, counted_request=context.get('counted_request'), handoff=context.get('expected_handoff'),
@@ -1044,6 +1047,18 @@ def file_counted(runtime, data, context, *, wait=None, join_only=False):
     release = data.get('release') is True
     with post.own_admission(runtime, seat, wait=wait):
         entries = refresh_attempts.lookup(runtime, seat)
+        if join_only is not None:
+            observed = [entry for entry in entries if entry['attempt'] == join_only]
+            if len(observed) != 1 or refresh_attempts.target(observed[0]) != refresh_attempts.target(mine):
+                raise ShipError(f'{seat}: attempt {join_only}, which this repeat would join, is no longer pending and '
+                                'cannot be read; held, nothing filed')
+            entry = observed[0]
+            if entry['phase'] in refresh_attempts.SETTLED:
+                return 'settled', entry
+            if (refresh_attempts.identity(entry) != refresh_attempts.identity(mine) or entry.get('caller') != caller
+                    or entry.get('own') is not own or entry.get('release') is not release):
+                raise ShipError(COUNTED_CONFLICT.format(seat=seat, handoff=mine['handoff'], attempt=entry['attempt']))
+            return 'pending', entry['attempt']
         same = [entry for entry in entries if refresh_attempts.target(entry) == refresh_attempts.target(mine)]
         open_ = [entry for entry in same if entry['phase'] not in refresh_attempts.SETTLED]
         if len(open_) > 1:
@@ -1055,11 +1070,6 @@ def file_counted(runtime, data, context, *, wait=None, join_only=False):
                     or entry.get('own') is not own or entry.get('release') is not release):
                 raise ShipError(COUNTED_CONFLICT.format(seat=seat, handoff=mine['handoff'], attempt=entry['attempt']))
             return 'pending', entry['attempt']
-        if join_only:
-            if same:
-                return 'settled', same[-1]
-            raise ShipError(f'{seat}: the attempt this repeat would join is no longer pending and cannot be read; '
-                            'held, nothing filed')
         ended = [entry for entry in same if not (entry['phase'] == 'refused' and entry.get('unspent') is True)]
         if ended:
             return 'settled', ended[-1]

@@ -1238,7 +1238,7 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
                                 'cannot be joined; held, nothing filed')
             return service.request_counted(ship.runtime, dict(seat=seat.name, resume=False, **word), dict(
                 caller=tended_access.caller(), origin=origin, expected_handoff=entry.get('handoff'),
-                counted_request=entry.get('counted_request'), counted_record=record), join_only=True)
+                counted_request=entry.get('counted_request'), counted_record=record), join_only=entry['attempt'])
         candidate, why = handoff_refresh.explicit_handoff(seat, post.Store(ship.runtime))
         if candidate is not None:
             counted = candidate[1].id
