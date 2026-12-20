@@ -90,6 +90,8 @@ KINDS = frozenset({'after-order', 'relaunch', 'refusal', 'failover', 'select', '
                    'server-recovery', 'fresh-handoff', RESTING, REFRESH, PROGRAM_RELEASE})
 ROUTING = frozenset({'after-order', 'relaunch', 'refusal', 'fresh-handoff'})
 _active = ContextVar('relaunch_intent', default=None)
+# (seat, the intent as this context's own section last wrote it): its first write, then record_destination's update.
+_written = ContextVar('relaunch_intent_written', default=None)
 _selection = ContextVar('relaunch_pool_selection', default=None)
 
 
@@ -130,6 +132,20 @@ def _controller(runtime):
 def _write(runtime, data: dict) -> None:
     post_dir.ensure_directory(folder(runtime))
     post_dir.replace_bytes(path(runtime, data['seat']), (json.dumps(data) + '\n').encode())
+
+
+def _remove_owned(runtime, seat: str, owned: dict) -> None:
+    """The counted successor's own cleanup: under the intent lock, remove the intent only where it is still exactly
+    the one this section last wrote. Anything else there, changed or unreadable, is left byte for byte."""
+    with _intent_lock(runtime, seat):
+        try:
+            current = read(runtime, path(runtime, seat).name, {seat})
+        except FileNotFoundError:
+            return
+        except Exception:
+            return  # unreadable: kept as it is
+        if _strictly_equal(current, owned):
+            _remove(runtime, seat)
 
 
 def _remove(runtime, seat: str) -> None:
@@ -371,15 +387,19 @@ def _strictly_equal(left, right) -> bool:
 
 def acting_own_intent(seat):
     """The intent of the relaunch section active in this context for ``seat``, where the seat's intent read again
-    from its file is that very intent, field for field and type for type: the service's own relaunch (kind relaunch,
+    from its file is that section's own latest write (its first, or record_destination's update of it, keeping the
+    first's identity: version, seat, kind, at, owner, before and source program), field for field and type for type: the service's own relaunch (kind relaunch,
     a fresh start, still relaunching), written by the running service's controller, before the launch it ends, and
     under the seat's lifecycle claim held in this context. None otherwise. A proof for one exception alone
     (handoff_refresh._open_use): own() keeps its three fields for its other callers."""
     from . import lifecycle
-    active = _active.get()
-    if active is None or active[0] is not seat:
+    active, written = _active.get(), _written.get()
+    if active is None or active[0] is not seat or written is None or written[0] is not seat:
         return None
-    intent = active[1]
+    first, intent = active[1], written[1]  # intent: the section's latest own write (record_destination's included)
+    if any(not _strictly_equal(first.get(key), intent.get(key)) for key in (
+            'version', 'seat', 'kind', 'at', 'owner', 'before', 'source_program')):
+        return None
     try:
         runtime = seat.ship.runtime
         controller = _controller(runtime)
@@ -452,6 +472,9 @@ def record_destination(seat, resume: bool, *, pool: str | None = None, harness: 
         else:
             current.pop('target', None)
         _write(runtime, current)
+        held = _written.get()
+        if held is not None and held[0] is seat:
+            _written.set((seat, json.loads(json.dumps(current))))  # this section's own latest write, as read back
         intent.update(current)
 
 
@@ -553,6 +576,7 @@ def _section(service, seat, kind: str, *, resume, automatic, operation=None, cou
         outcome = 'failed'
         retain = False
         active = _active.set((seat, intent))
+        written = _written.set((seat, json.loads(json.dumps(intent))))
         try:
             yield
             outcome = 'done'
@@ -580,9 +604,13 @@ def _section(service, seat, kind: str, *, resume, automatic, operation=None, cou
                                     retain = False
             raise
         finally:
+            latest = _written.get()
             _active.reset(active)
+            _written.reset(written)
             if not retain and (kind != RESTING or outcome == 'done'):
-                if operation is None:
+                if operation is None and counted_successor:
+                    _remove_owned(runtime, seat.name, latest[1] if latest is not None and latest[0] is seat else intent)
+                elif operation is None:
                     _remove(runtime, seat.name)
                 else:
                     clear(runtime, seat.name, 'completed release section', operation=operation)

@@ -28,6 +28,7 @@ from quarterdeck.tmux import TmuxError, TmuxUnanswered
 from ..contract.test_claude_own_watch import AT as WATCH_AT
 from ..contract.test_claude_own_watch import NEW, record as watch_record, row, standalone_watch_callback, started_watch
 from .test_request_human_claude_validation import SEAT, T0, desk, state, turn  # noqa: F401 (desk: the fixture)
+from .test_request_own_fresh_after_handoff import handoff as self_handoff
 
 RULE = '─' * 100
 UNKNOWN = idle.Hold('tools-unknown', 'tool state unknown: its screen\'s bottom line is not a measured form')
@@ -234,6 +235,24 @@ def test_an_own_crew_fresh_start_that_waits_is_never_told_to_its_own_seat(desk, 
     desk.tick(66)
     assert told(desk) == [] and path.exists()
     assert request_queue.metadata(path)['waiting']['dimension'] == 'tools-pending'
+
+
+def test_an_outside_callers_waiting_fresh_start_is_never_told_and_applies_once_its_hold_clears(desk, shown):
+    """Through the service: another caller's fresh start waits on the seat's tool state well past the notice delay,
+    its wait recorded and nothing posted to the seat; once the hold clears it applies, its handoff still open to
+    carry."""
+    crew(desk)
+    kept = self_handoff(desk)
+    desk.hold, desk.state = PENDING, unread(open_=False, input_at=-5, turns=[turn(-5, 3)])
+    path = ask(desk, release=False, caller='systems-larch', seconds=4)
+    for second in (5, 66, 130):
+        desk.tick(second)
+    assert desk.applied == [] and path.exists() and told(desk) == []
+    assert request_queue.metadata(path)['waiting']['dimension'] == 'tools-pending'
+    desk.hold, desk.state = None, unread(open_=False, input_at=-5, turns=[turn(-5, 3)], tools=())
+    desk.tick(131)
+    assert desk.applied == ['fresh'] and not path.exists() and told(desk) == []
+    assert kept.id in {m.id for m in post.Store(desk.runtime).open_for(SEAT)}, 'the same handoff, open to carry'
 
 
 def test_an_own_crew_restart_that_waits_is_told_as_its_own(desk, shown):

@@ -17,7 +17,7 @@ import pytest
 
 from quarterdeck import cli, compaction, handoff_refresh, lifecycle, post, relaunch_intent, request_queue
 from quarterdeck import seat as seatmod
-from quarterdeck import shutdown
+from quarterdeck import shutdown, write_bound
 from quarterdeck.service import Service
 
 from .test_restart_input_proof import direct_fresh, handed_off, stand_in, went_ahead
@@ -27,14 +27,30 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 @pytest.fixture
 def controlled(tmp_path, monkeypatch):
-    """A refresh seat with a running service's stop controller, so that a relaunch section writes its intent."""
+    """A refresh seat launched an hour ago, with a running service's stop controller (so that a relaunch section
+    writes its intent). Its original program, pid and start as the launch records them, runs until its window is
+    closed and has ended after: synthetic process evidence, its tree that one process, so that the stop's real wait
+    and retirement run, and nothing real is ever signalled."""
+    real_now = post.now
+    monkeypatch.setattr(post, 'now', lambda: real_now() - timedelta(minutes=59))  # the launch, an hour before now
     r = stand_in(tmp_path, monkeypatch, refresh=True)
+    monkeypatch.setattr(post, 'now', real_now)
+    original = r.seat.launched()
+
+    def running(pid, start):
+        return (pid, start) == (original.pid, original.start) and original.pane not in r.live['killed']
+
+    def processes():
+        return {original.pid: (1, original.start, ['synthetic-program'])} if running(original.pid, original.start) else {}
+    monkeypatch.setattr(seatmod, 'process_alive', running)
+    monkeypatch.setattr(write_bound, '_processes', processes)
+    monkeypatch.setattr(write_bound, '_state', lambda pid: 'S' if running(pid, original.start) else 'X')
+    monkeypatch.setattr(write_bound, 'kill', lambda *a, **k: pytest.fail('a synthetic process tree is never signalled'))
     controller = shutdown.Stop(r.ship.runtime)
     controller.owner = dict(version=1, pid=os.getpid(), start='synthetic-service-start', token='synthetic-owner',
                             device=1, inode=1)
     monkeypatch.setattr(shutdown, '_controller', controller)
-    monkeypatch.setattr(seatmod, 'process_alive', lambda pid, start: True)  # the very same old process, still running
-    r.controller = controller
+    r.controller, r.original = controller, original
     return r
 
 
@@ -58,7 +74,12 @@ def proofs(monkeypatch):
 
     def spy(seat, acting):
         intent = real(seat, acting)
-        seen.append(dict(on_disk=relaunch_intent.pending(seat), proved=intent is not None))
+        try:
+            disk = relaunch_intent.read(seat.ship.runtime, intent_file_of(seat).name, {seat.name})
+        except Exception:
+            disk = None
+        seen.append(dict(on_disk=relaunch_intent.pending(seat), proved=intent is not None,
+                         destination=isinstance(disk, dict) and 'destination' in disk))
         return intent
     monkeypatch.setattr(handoff_refresh, '_acting_successor', spy)
     return seen
@@ -66,6 +87,25 @@ def proofs(monkeypatch):
 
 def intent_file(r):
     return relaunch_intent.path(r.ship.runtime, 'worker')
+
+
+def intent_file_of(seat):
+    return relaunch_intent.path(seat.ship.runtime, seat.name)
+
+
+def own_word(monkeypatch):
+    """The seat's own request, as the existing synthetic caller proof files it (test_restart_input_proof's
+    queue_own_fresh): its filer proved descended from the pane of the launch it runs. The service's own check of
+    that proof (request_queue.proved_own) is kept, and spied."""
+    monkeypatch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
+        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
+    verdicts, real = [], request_queue.proved_own
+
+    def proved(seat_name, data, origin):
+        verdicts.append((real(seat_name, data, origin), data.get('release') is True))
+        return verdicts[-1][0]
+    monkeypatch.setattr(request_queue, 'proved_own', proved)
+    return verdicts
 
 
 # -- the morning's second shape: the successor goes ahead, the earlier use stays spent ----------------------------
@@ -78,14 +118,18 @@ def test_the_counted_successor_is_not_held_by_an_earlier_starting_use_its_own_in
     handoff = handed_off(r)
     seen = proofs(monkeypatch)
     if word == 'release':
+        verdicts = own_word(monkeypatch)
         monkeypatch.setenv('QD_SEAT', 'worker')  # the seat's own word, the last act of its handoff turn
         answer = cli.relaunch(r.ship, 'worker', resume=False, release=True)
+        assert (True, True) in verdicts, 'the service saw its own request, with the word'
     else:
         monkeypatch.delenv('QD_SEAT', raising=False)
         answer = direct_fresh(r)()
     assert went_ahead(handoff) in answer.splitlines() and r.live['killed'] == ['%1'] and len(r.launches) == 1
-    # It reached selection inside the transition and the admission checks with its own intent pending on disk.
+    # It reached selection inside the transition and the admission checks with its own intent pending on disk,
+    # the last of them after record_destination had rewritten that intent.
     assert len([s for s in seen if s['on_disk'] and s['proved']]) >= 2
+    assert any(s['proved'] and s['destination'] for s in seen), 'the post-destination check proved it its own too'
     old = next(use for use in handoff_refresh.records(r.ship.runtime) if use['handoff'] != handoff.id)
     assert (handoff_refresh.folder(r.ship.runtime) / f"{old['order']}.json").read_bytes() == kept, 'left as it was'
     _, why = handoff_refresh.check(SimpleNamespace(runtime=r.ship.runtime), r.seat, old['order'],
@@ -114,6 +158,7 @@ def test_exactly_ten_minutes_is_not_past_the_bound(controlled, monkeypatch):
     earlier_use(r, at=frozen - handoff_refresh.UNSETTLED_AFTER)
     monkeypatch.setattr(post, 'now', lambda: frozen)
     assert 'unsettled' in refused_unsettled(r)
+    assert not intent_file(r).exists(), 'an unchanged own intent is still cleaned up after its refusal'
 
 
 @pytest.mark.parametrize('phase', ['failed', 'unknown'])
@@ -153,16 +198,19 @@ def test_without_a_service_controller_no_intent_is_written_and_the_existing_rule
     assert not any(s['proved'] for s in seen) and not intent_file(r).exists()
 
 
-@pytest.mark.parametrize('change', ['resume', 'phase', 'before', 'owner', 'type'])
-def test_an_intent_changed_on_disk_never_borrows_the_exception(controlled, monkeypatch, change):
+@pytest.mark.parametrize('change', ['resume', 'phase', 'before', 'owner', 'type', 'unreadable'])
+def test_an_intent_changed_on_disk_never_borrows_the_exception_and_is_kept(controlled, monkeypatch, change):
     r = controlled
     earlier_use(r)
     handed_off(r)
-    real = relaunch_intent._write
+    real, left = relaunch_intent._write, []
 
     def write(runtime, data):
         real(runtime, data)
-        if data.get('kind') == 'relaunch':
+        if data.get('kind') == 'relaunch' and change == 'unreadable':
+            relaunch_intent.path(runtime, data['seat']).write_text('{')
+            left.append(b'{')
+        elif data.get('kind') == 'relaunch':
             altered = dict(data)
             if change == 'resume':
                 altered['resume'] = True
@@ -175,8 +223,10 @@ def test_an_intent_changed_on_disk_never_borrows_the_exception(controlled, monke
             else:
                 altered['resume'] = 0  # equal to False, but not the same native type
             relaunch_intent.path(runtime, data['seat']).write_text(json.dumps(altered) + '\n')
+            left.append(relaunch_intent.path(runtime, data['seat']).read_bytes())
     monkeypatch.setattr(relaunch_intent, '_write', write)
     assert 'unsettled' in refused_unsettled(r)
+    assert intent_file(r).read_bytes() == left[-1], 'kept byte for byte: no longer this section\'s own to remove'
 
 
 # -- an earlier intent is never replaced by the counted start -------------------------------------------------------
@@ -244,11 +294,33 @@ def test_intent_equality_is_type_strict(left, right, equal):
     assert relaunch_intent._strictly_equal(left, right) is equal
 
 
-def test_status_and_alerts_still_read_the_earlier_use_as_holding(controlled):
+def test_with_no_relaunch_pending_the_unchanged_rule_already_lets_the_old_use_go(controlled):
     r = controlled
     use, _ = earlier_use(r)
-    assert handoff_refresh._open_use(use, r.seat) is True, 'no acting start: the rule as before'
-    assert handoff_refresh.unsettled_words(r.seat) is not None
+    assert handoff_refresh._open_use(use, r.seat) is False, 'past ten minutes, same live process, nothing pending'
+    assert handoff_refresh.unsettled_words(r.seat) is None
+
+
+def test_under_its_own_pending_intent_only_the_acting_successor_sees_the_old_use_go(controlled):
+    """A real pending own intent, written by the relaunch section under the seat's lifecycle claim: the acting
+    counted successor's proof succeeds, while status, alerts, unsettled_words, an approval's act and a plain fresh
+    start, none of which is that successor, still read the old use as holding."""
+    r = controlled
+    use, _ = earlier_use(r)
+    handoff = handed_off(r)
+    request = r.ship.runtime / 'requests' / 'synthetic-successor.json'
+    successor = SimpleNamespace(request=request, handoff=handoff.id, counted_record=None,
+                                metadata=dict(expected_handoff=handoff.id))
+    approval = SimpleNamespace(request=request, handoff=handoff.id, counted_record=None, approval='synthetic-approval',
+                               metadata=dict(route='synthetic-approval-route'))
+    with lifecycle.claim(r.ship.runtime, 'worker'), \
+            relaunch_intent.section(None, r.seat, 'relaunch', resume=False, counted_successor=True):
+        assert intent_file(r).exists() and relaunch_intent.acting_own_intent(r.seat) is not None
+        assert handoff_refresh._open_use(use, r.seat, successor) is False, 'its own pending intent ends the old use'
+        assert handoff_refresh._open_use(use, r.seat) is True, 'status, alerts and a plain fresh start: still held'
+        assert handoff_refresh._open_use(use, r.seat, approval) is True, 'an approval act is not this successor'
+        assert handoff_refresh.unsettled_words(r.seat) is not None
+    assert not intent_file(r).exists()
 
 
 # -- the morning's first shape: a waiting fresh start is never told to the seat it waits on -------------------------
