@@ -88,7 +88,7 @@ def test_any_other_framed_row_keeps_the_hold(name, lines):
     ('two-lines', 'Generated answer naming `synthetic_value`\nonce.'),
 ])
 def test_only_one_inline_code_span_is_projected(name, reply):
-    rendered = reply.replace('`', '')
+    rendered = reply.replace('`', '').replace('**', '')  # the row as the screen draws it: no code or bold markers
     lines = framed(answer='• ' + rendered.split('\n')[0])
     assert held(seat_with(lines), state_of(turn(reply)))[0]
 
