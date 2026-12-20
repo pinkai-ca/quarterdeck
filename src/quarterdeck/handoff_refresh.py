@@ -182,7 +182,8 @@ def _open_use(use, seat, acting=None) -> bool:
         if compaction.key_for(launched) != use.get('launch'):
             return False
         old = post.now() - datetime.fromisoformat(use['at']) > UNSETTLED_AFTER
-        pending = relaunch_intent.pending(seat)
+        # The acting successor whose own intent is gone holds as if a relaunch were pending: never released by its loss.
+        pending = relaunch_intent.pending(seat) or (acting is not None and relaunch_intent.own_intent_lost(seat))
         if pending and old and acting is not None and use.get('phase') == 'starting':
             intent = _acting_successor(seat, acting)
             if (intent is not None and use.get('handoff') != acting.handoff
@@ -1108,6 +1109,15 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
     whose own relaunch intent and request (lifecycle_hold) do not count against it. The act's evidence list
     receives the exact Remote Control rows if this check used that permission."""
+    if acting is not None:
+        from . import relaunch_intent
+        if relaunch_intent.own_intent_lost(seat):
+            # The counted successor's own intent, written in this section, is gone: held, never recreated.
+            why = 'its own relaunch intent is gone during this fresh start'
+            if getattr(acting, 'approval', None):
+                from .approval_words import checked
+                return None, checked(why)
+            return None, why
     explicit = getattr(acting, 'handoff', None)
     inventory = records(service.runtime)  # one fresh reading of every use for this one check
     selected = why = found = None

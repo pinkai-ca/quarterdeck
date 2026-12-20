@@ -354,3 +354,61 @@ def test_a_genuine_later_turn_still_stales_the_handoff_whatever_the_earlier_use(
     earlier_use(r)
     handed_off(r, stale=True)  # a later turn after the handoff: no reply is exempt
     assert 'stale' in refused_unsettled(r)
+
+
+# -- around the destination: the counted successor's own intent, changed or gone, is never adopted or recreated ----
+
+def around_destination(r, monkeypatch, when, change):
+    """Change or remove the successor's own intent just before record_destination runs, or just after it, before the
+    final admission check."""
+    real, left = relaunch_intent.record_destination, []
+
+    def alter(seat):
+        target = relaunch_intent.path(seat.ship.runtime, seat.name)
+        if change == 'gone':
+            target.unlink()
+            left.append(None)
+            return
+        data = json.loads(target.read_text())
+        if change == 'version 1.0':
+            data['version'] = 1.0
+        elif change == 'version true':
+            data['version'] = True
+        else:
+            data['explicit_act'] = not data['explicit_act']
+        target.write_text(json.dumps(data) + '\n')
+        left.append(target.read_bytes())
+
+    def recording(seat, *args, **kwargs):
+        if when == 'before':
+            alter(seat)
+        real(seat, *args, **kwargs)
+        if when == 'after':
+            alter(seat)
+    monkeypatch.setattr(relaunch_intent, 'record_destination', recording)
+    return left
+
+
+@pytest.mark.parametrize('when', ['before', 'after'])
+@pytest.mark.parametrize('change', ['version 1.0', 'version true', 'another field', 'gone'])
+def test_a_changed_or_vanished_own_intent_around_its_destination_holds_with_no_retirement(controlled, monkeypatch,
+                                                                                          when, change):
+    r = controlled
+    earlier_use(r)
+    handed_off(r)
+    left = around_destination(r, monkeypatch, when, change)
+    refused_unsettled(r)  # held: nothing was retired, nothing launched
+    assert r.live['killed'] == [] and r.launches == [] and left, 'reached the change, then held before retirement'
+    if change == 'gone':
+        assert not intent_file(r).exists(), 'never recreated'
+    else:
+        assert intent_file(r).read_bytes() == left[-1], 'never adopted as its own, never overwritten nor removed'
+
+
+def test_a_vanished_own_intent_after_its_destination_holds_even_with_no_earlier_use(controlled, monkeypatch):
+    """The final admission holds on the loss itself, not only through an earlier use's rule."""
+    r = controlled
+    handed_off(r)
+    around_destination(r, monkeypatch, 'after', 'gone')
+    assert 'its own relaunch intent is gone' in refused_unsettled(r)
+    assert r.live['killed'] == [] and not intent_file(r).exists()

@@ -90,8 +90,9 @@ KINDS = frozenset({'after-order', 'relaunch', 'refusal', 'failover', 'select', '
                    'server-recovery', 'fresh-handoff', RESTING, REFRESH, PROGRAM_RELEASE})
 ROUTING = frozenset({'after-order', 'relaunch', 'refusal', 'fresh-handoff'})
 _active = ContextVar('relaunch_intent', default=None)
-# (seat, the intent as this context's own section last wrote it): its first write, then record_destination's update.
-_written = ContextVar('relaunch_intent_written', default=None)
+# The counted successor's section alone: (seat, its first intent as written, its latest own write), each an
+# independent snapshot that no later change of the active intent reaches. None on every other path.
+_counted = ContextVar('relaunch_intent_counted', default=None)
 _selection = ContextVar('relaunch_pool_selection', default=None)
 
 
@@ -393,10 +394,10 @@ def acting_own_intent(seat):
     under the seat's lifecycle claim held in this context. None otherwise. A proof for one exception alone
     (handoff_refresh._open_use): own() keeps its three fields for its other callers."""
     from . import lifecycle
-    active, written = _active.get(), _written.get()
-    if active is None or active[0] is not seat or written is None or written[0] is not seat:
+    active, counted = _active.get(), _counted.get()
+    if active is None or active[0] is not seat or counted is None or counted[0] is not seat:
         return None
-    first, intent = active[1], written[1]  # intent: the section's latest own write (record_destination's included)
+    first, intent = counted[1], counted[2]  # independent snapshots: its first write and its latest own write
     if any(not _strictly_equal(first.get(key), intent.get(key)) for key in (
             'version', 'seat', 'kind', 'at', 'owner', 'before', 'source_program')):
         return None
@@ -415,6 +416,18 @@ def acting_own_intent(seat):
             or not _owner_valid(intent.get('owner')) or intent['owner'] != controller.owner):
         return None
     return intent
+
+
+def own_intent_lost(seat) -> bool:
+    """Whether the counted successor's section active in this context wrote its intent and that file is now gone. False
+    on every other path, a section with no controller included, which never wrote one."""
+    counted = _counted.get()
+    if counted is None or counted[0] is not seat:
+        return False
+    try:
+        return post_dir.mode(path(seat.ship.runtime, seat.name)) is None
+    except (OSError, ShipError):
+        return False  # present but unreadable: not lost, and its proof fails on its own
 
 
 def pending_resting(runtime, name: str) -> bool:
@@ -452,10 +465,16 @@ def record_destination(seat, resume: bool, *, pool: str | None = None, harness: 
                    'harness': harness if harness is not None else seat.spec.harness}
     runtime = seat.ship.runtime
     name = path(runtime, seat.name).name
+    counted = _counted.get()
+    mine = counted is not None and counted[0] is seat  # the counted successor's own section
     with _intent_lock(runtime, seat.name):
         if post_dir.mode(path(runtime, seat.name)) is None:
+            if mine:
+                raise ShipError(f'{seat.name}: its own relaunch intent is gone; held before retirement, not recreated')
             return  # a person's later word cleared it
         current = read(runtime, name, {seat.name})
+        if mine and not _strictly_equal(current, counted[2]):
+            raise ShipError(f'{seat.name}: its own relaunch intent changed before its destination was recorded; held')
         if current != intent:
             raise ShipError(f'{seat.name}: relaunch intent changed before its destination was recorded')
         current.update(destination=destination, resume=resume)
@@ -472,9 +491,8 @@ def record_destination(seat, resume: bool, *, pool: str | None = None, harness: 
         else:
             current.pop('target', None)
         _write(runtime, current)
-        held = _written.get()
-        if held is not None and held[0] is seat:
-            _written.set((seat, json.loads(json.dumps(current))))  # this section's own latest write, as read back
+        if mine:
+            _counted.set((seat, counted[1], json.loads(json.dumps(current))))  # exactly what it wrote, never re-read
         intent.update(current)
 
 
@@ -576,7 +594,8 @@ def _section(service, seat, kind: str, *, resume, automatic, operation=None, cou
         outcome = 'failed'
         retain = False
         active = _active.set((seat, intent))
-        written = _written.set((seat, json.loads(json.dumps(intent))))
+        counted = (_counted.set((seat, json.loads(json.dumps(intent)), json.loads(json.dumps(intent))))
+                   if counted_successor else None)
         try:
             yield
             outcome = 'done'
@@ -604,12 +623,14 @@ def _section(service, seat, kind: str, *, resume, automatic, operation=None, cou
                                     retain = False
             raise
         finally:
-            latest = _written.get()
+            latest = _counted.get() if counted is not None else None
             _active.reset(active)
-            _written.reset(written)
+            if counted is not None:
+                _counted.reset(counted)
             if not retain and (kind != RESTING or outcome == 'done'):
                 if operation is None and counted_successor:
-                    _remove_owned(runtime, seat.name, latest[1] if latest is not None and latest[0] is seat else intent)
+                    if latest is not None and latest[0] is seat:
+                        _remove_owned(runtime, seat.name, latest[2])
                 elif operation is None:
                     _remove(runtime, seat.name)
                 else:
