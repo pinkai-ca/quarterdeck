@@ -138,6 +138,7 @@ PENDING_CHANGED = (
     'tests/unit/test_grok_queue_row.py',
     'tests/unit/test_grok_queue_settlement.py',
     'tests/unit/test_grok_sized_paste.py',
+    'tests/unit/test_grok_weekly_limit.py',
     'tests/unit/test_opencode_receipts.py',
     'tests/unit/test_owned_paste.py',
     'tests/unit/test_pane_obstruction_marker.py',
