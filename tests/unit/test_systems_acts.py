@@ -204,7 +204,10 @@ def test_the_command_line_refuses_a_caller_who_is_no_systems_seat_before_any_req
     assert args.run(args) == "ok"
     args = cli.build_parser().parse_args(["type", "worker", "go on"])
     assert args.run(args) == "ok"
-    assert filed == [("press", dict(seat="worker", caller="sentry", choice="1. Continue")),
+    launch = json.loads((seat.trusted / "launch.json").read_text())  # the fixture's own launch, as written
+    target = dict(pane="%1", pid=123, at=launch["at"], harness="codex", start=None, seat="worker", reader="codex",
+                  record=None)  # the launch the press must still find just before it sends; no record joined yet
+    assert filed == [("press", dict(seat="worker", caller="sentry", choice="1. Continue", target_launch=target)),
                      ("type", dict(seat="worker", caller="sentry", line="go on"))]
 
 

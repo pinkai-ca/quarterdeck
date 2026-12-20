@@ -257,7 +257,10 @@ def test_the_command_line_lets_the_desk_ask_for_a_press_and_nothing_else(ship, m
     monkeypatch.setattr(servicemod, "request", lambda runtime, kind, **data: asked.append((kind, data)) or "asked")
     monkeypatch.setenv("QD_SEAT", "desk")
     assert cli.cmd_press(argparse.Namespace(seat="crew", choice="2. No")) == "asked"
-    assert asked == [("press", dict(seat="crew", caller="desk", choice="2. No"))]
+    launch = json.loads((svc.seat("crew").trusted / "launch.json").read_text())  # the fixture's own launch
+    target = dict(pane="%1", pid=123, at=launch["at"], harness="claude", start=None, seat="crew", reader="claude",
+                  record=None)  # the launch the press must still find just before it sends; no record joined yet
+    assert asked == [("press", dict(seat="crew", caller="desk", choice="2. No", target_launch=target))]
     with pytest.raises(ShipError, match="desk is a desk seat; only a systems seat acts on a screen"):
         cli.cmd_type(argparse.Namespace(seat="crew", line="go on"))
     with pytest.raises(ShipError, match="desk is a desk seat; only a systems seat acts on a screen"):
