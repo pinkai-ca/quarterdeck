@@ -48,7 +48,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 literal,
                                 cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
-                                shell_notice_text, valid_request_hash)
+                                shell_notice_text, stopped_transcript_text, valid_request_hash, BRIDGE_KEYS)
 from .claude_children import Children, fingerprint as children_fingerprint
 
 from .. import durable, seat_files
@@ -702,28 +702,260 @@ class _RestartOpeningInput:
             self.chain, self.at, self.version = [row['uuid']], at, row['version']
 
 
+
+# The restart opening as measured once on 2.1.331: a different form from the one _RestartOpeningInput reads. It is
+# recognized only to say exactly why it
+# is held. Three of its parts have no proof yet, and each holds it wherever it stands: the textless enqueue before
+# the root (its origin is unmeasured), the request write before the root (its parent and payload are unclassified),
+# and the remote_session_change attachment's own fields (never measured on 2.1.331 with their exact keys and types).
+# So this form never binds: no Remote Control input is read as the ship's opening through it, and every hold the
+# walk keeps (MIXED_REMOTE_INPUT among them) stays as it is.
+MEASURED_OPENING_VERSION = '2.1.331'
+MEASURED_ROOT_KEYS = frozenset({
+    'cwd', 'dataFlowOn', 'entrypoint', 'gitBranch', 'isSidechain', 'message', 'origin', 'parentUuid',
+    'permissionMode', 'promptId', 'promptSource', 'sessionId', 'timestamp', 'turnOrigin', 'turnPosition',
+    'turnPromptId', 'type', 'userType', 'uuid', 'version'})
+MEASURED_ATTACHMENTS = ('deferred_tools_delta', 'mcp_instructions_delta', 'skill_listing', 'total_tokens_reminder',
+                        'remote_session_change')
+MEASURED_ATTACHMENT_KEYS = frozenset({
+    'attachment', 'cwd', 'dataFlowOn', 'entrypoint', 'gitBranch', 'isSidechain', 'parentUuid', 'rendered',
+    'renderedRole', 'sessionId', 'timestamp', 'type', 'userType', 'uuid', 'version'})
+MEASURED_REMOTE_CHANGE_KEYS = MEASURED_ATTACHMENT_KEYS | {'renderedBesideToolResult', 'session_id'}
+MEASURED_SNAPSHOT_KEYS = frozenset({'type', 'messageId', 'snapshot', 'isSnapshotUpdate'})  # the raw envelope
+
+
+def measured_snapshot(row) -> bool:
+    """The measured file-history-snapshot envelope, as a reader is given it. On a full reading, the raw envelope:
+    exactly MEASURED_SNAPSHOT_KEYS. Projected, the parser removes the snapshot value from every such row before any
+    reader (claude_record.OMIT_KEY), so the row must be exactly the other three keys AND carry the parser's own proof
+    that it saw and removed that field (claude_record.SnapshotOmitted; a dated checkpoint is one). A bare three-key
+    row proves nothing: its snapshot field may never have existed."""
+    from .claude_record import OMIT_KEY, OMIT_TYPE, SnapshotOmitted
+    if not isinstance(row, dict) or row.get('type') != OMIT_TYPE:
+        return False
+    if OMIT_KEY in row:
+        return not isinstance(row, SnapshotOmitted) and row.keys() == MEASURED_SNAPSHOT_KEYS
+    return isinstance(row, SnapshotOmitted) and row.keys() == MEASURED_SNAPSHOT_KEYS - {OMIT_KEY}
+MEASURED_TOOLS_USED_KEYS = frozenset({'type', 'sessionId', 'tools'})
+MEASURED_EVENT_COMPANION_KEYS = frozenset({'listed', 'response_id'})
+MEASURED_TURN_END_KEYS = frozenset({
+    'cwd', 'dataFlowOn', 'durationMs', 'entrypoint', 'gitBranch', 'isMeta', 'isSidechain', 'messageCount',
+    'parentUuid', 'sessionId', 'subtype', 'timestamp', 'type', 'userType', 'uuid', 'version'})
+# The rows between the launch's place and the root, in their measured order: the previous launch's turn end and its
+# checkpoint, then its own relaunch.
+MEASURED_PASSAGE = ('turn end', 'last-prompt', 'cost-state', 'killed notice', 'dequeue', 'tools-used', 'snapshot',
+                    'stopped notice', 'dequeue', 'textless enqueue', 'dequeue', 'snapshot', 'carrier', 'blob', 'blob',
+                    'request')
+MEASURED_PASSAGE_ROWS = len(MEASURED_PASSAGE) + 8  # the rows kept before a root: the passage, and room to see more
+TEXTLESS_HELD = 'a textless enqueue before the opening has no proved origin'
+REQUEST_HELD = 'a request write before the opening has no classified parent or payload'
+REMOTE_CHANGE_HELD = "the remote session change attachment's fields are not measured on 2.1.331"
+MEASURED_HELD = 'measured opening held: '
+MORE_WHITESPACE = 'the opening root keeps more terminal whitespace than the one measured newline'
+
+
+class _MeasuredRestartOpening:
+    """The record's half of the measured 2.1.331 restart opening, read in the cached walk from the record alone.
+
+    The chain, every row physically next to the one before it:
+      the ROOT: a queued human root of this session on 2.1.331 with exactly the measured keys, dataFlowOn, origin
+      human, turnOrigin human, a native uuid and promptId equal to turnPromptId, its text a non-empty string that
+      prompt_text reads unchanged;
+      then exactly the five measured ATTACHMENTS in their measured order, each with exactly its measured keys, on
+      2.1.331, dataFlowOn, a native uuid not seen before, parented to the row before it (the first to the root) and no
+      earlier than it; the last, remote_session_change, naming this session (its own fields are never read: held);
+      then bridge-session (the measured keys, this session), bridge_status (the measured shape on 2.1.331, this
+      session, parented to remote_session_change) and file-history-snapshot (the measured keys);
+      then the EVENT: exactly a two-item data-flow row of this session, the Remote Control input event first and only
+      a response companion of exactly the measured keys second;
+      then its CONTINUATION: the assistant answer of this session on 2.1.331, parented to bridge_status, no earlier
+      than the last attachment.
+    Anything else ends the candidate. Each candidate keeps the rows just before its root as the walk classified them
+    (MEASURED_PASSAGE's words, else 'other'), the root's parent, and the chain's own holds; the launch's half
+    (_measured_window_verdict) decides what they prove."""
+
+    def __init__(self, session):
+        from collections import deque
+        self.session = session
+        self.candidates, self.calls, self.last_turn_end, self.last_line = [], set(), None, 0
+        self.passage = deque(maxlen=MEASURED_PASSAGE_ROWS)
+        self.phase = 'idle'
+        self._reset()
+
+    def _reset(self):
+        self.root, self.chain, self.at, self.step, self.bridge, self.status = None, [], None, 0, False, None
+        self.snapshot, self.event_line, self.before, self.parent = False, None, (), None
+
+    def take(self, line, row, at):
+        """One complete row in record order, by its physical line. It never changes the walk."""
+        if line != self.last_line + 1:
+            self.passage.append((self.last_line + 1, 'gap', None, None))
+            self.phase = 'idle'
+            self._reset()
+        self.last_line = line
+        try:
+            self._take(line, row, at)
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):
+            self.passage.append((line, 'gap', None, None))
+            self.phase = 'idle'
+            self._reset()
+
+    def _take(self, line, row, at):
+        if self.phase == 'chain' and self._chain(line, row, at):
+            return
+        if self.phase != 'idle':
+            self.phase = 'idle'
+            self._reset()
+        if self._root(row, at):
+            self.phase = 'chain'
+            self.root = (line, at, row['message']['content'])
+            self.chain, self.at, self.parent = [row['uuid']], at, row.get('parentUuid')
+            self.before = tuple(self.passage)
+        self._classify(line, row)
+
+    def _classify(self, line, row):
+        """The row's word for the passage before a root, and what it adds to the record's own facts."""
+        kind, detail, uuid = row.get('type'), None, None
+        word = 'other'
+        if kind == 'assistant':
+            content = row.get('message', {}).get('content') if isinstance(row.get('message'), dict) else None
+            for block in content if isinstance(content, list) else ():
+                if isinstance(block, dict) and block.get('type') == 'tool_use' and native_task_id(block.get('id')):
+                    self.calls.add(block['id'])
+        elif kind == 'system' and row.get('subtype') == 'turn_duration' and native_task_id(row.get('uuid')):
+            self.last_turn_end = row['uuid']
+            if (row.keys() == MEASURED_TURN_END_KEYS and linked_root(row, self.session)
+                    and row.get('version') == MEASURED_OPENING_VERSION):
+                word = 'turn end'
+        elif kind == 'last-prompt':
+            if (row.get('sessionId') == self.session and self.last_turn_end is not None
+                    and BashRelaunchQueue.last_prompt(row, self.last_turn_end)):
+                word = 'last-prompt'
+        elif kind == 'cost-state':
+            if row.get('sessionId') == self.session and cost_checkpoint(row):
+                word = 'cost-state'
+        elif kind == 'queue-operation' and row.get('sessionId') == self.session:
+            if row.keys() == QUEUE_KEYS:
+                word = {'enqueue': 'textless enqueue', 'dequeue': 'dequeue'}.get(row.get('operation'), 'other')
+            elif row.keys() == QUEUE_KEYS | {'content'} and row.get('operation') == 'enqueue':
+                notice = background_notification(row.get('content'))
+                if notice is not None and notice[0] in self.calls:
+                    call, _, status, note = notice
+                    if status == 'killed' and note is None:
+                        word = 'killed notice'
+                    elif status == 'stopped' and note is not None:
+                        word, detail = 'stopped notice', row['content']
+        elif kind == 'tools-used':
+            if (row.keys() == MEASURED_TOOLS_USED_KEYS and row.get('sessionId') == self.session
+                    and isinstance(row.get('tools'), list)):
+                word = 'tools-used'
+        elif kind == 'file-history-snapshot':
+            if measured_snapshot(row):
+                word = 'snapshot'
+        elif kind == 'user':
+            text = stopped_transcript_text(row, self.session)
+            if (text is not None and row.get('version') == MEASURED_OPENING_VERSION
+                    and native_task_id(row.get('uuid')) and self.last_turn_end is not None
+                    and row.get('parentUuid') == self.last_turn_end):
+                word, detail, uuid = 'carrier', text, row['uuid']
+        elif kind == 'api-request-blob':
+            if _request_blob(row, self.session):
+                word = 'blob'
+        elif kind == 'api-request':
+            if main_thread_request(row, self.session, (MEASURED_OPENING_VERSION,)):
+                word = 'request'
+        self.passage.append((line, word, detail, uuid))
+
+    def _root(self, row, at):
+        message = row.get('message')
+        return (row.get('type') == 'user' and row.keys() == MEASURED_ROOT_KEYS and linked_root(row, self.session)
+                and row.get('version') == MEASURED_OPENING_VERSION and row.get('dataFlowOn') is True
+                and row.get('origin') == {'kind': 'human'} and row.get('turnOrigin') == 'human'
+                and row.get('promptSource') == 'queued' and at is not None and native_task_id(row.get('uuid'))
+                and native_task_id(row.get('promptId')) and row['promptId'] == row.get('turnPromptId')
+                and isinstance(message, dict) and message.keys() == {'role', 'content'}
+                and message.get('role') == 'user' and isinstance(message.get('content'), str)
+                and bool(message['content']) and prompt_text(row) == message['content'])
+
+    def _chain(self, line, row, at):
+        if self.step < len(MEASURED_ATTACHMENTS):
+            kind = MEASURED_ATTACHMENTS[self.step]
+            last = self.step == len(MEASURED_ATTACHMENTS) - 1
+            detail = row.get('attachment')
+            if not (row.get('type') == 'attachment'
+                    and row.keys() == (MEASURED_REMOTE_CHANGE_KEYS if last else MEASURED_ATTACHMENT_KEYS)
+                    and linked_root(row, self.session) and row.get('version') == MEASURED_OPENING_VERSION
+                    and row.get('dataFlowOn') is True and row.get('parentUuid') == self.chain[-1]
+                    and native_task_id(row.get('uuid')) and row['uuid'] not in self.chain
+                    and at is not None and at >= self.at and isinstance(detail, dict) and detail.get('type') == kind
+                    and (not last or row.get('session_id') == self.session)):
+                return False
+            self.chain.append(row['uuid'])
+            self.at, self.step = at, self.step + 1
+            return True
+        if not self.bridge:
+            self.bridge = row.keys() == BRIDGE_KEYS and row.get('type') == 'bridge-session' and (
+                row.get('sessionId') == self.session)
+            return self.bridge
+        if self.status is None:
+            if (row.get('sessionId') == self.session
+                    and bridge_status(row, self.chain[-1], (MEASURED_OPENING_VERSION,))):
+                self.status = row['uuid']
+                return True
+            return False
+        if not self.snapshot:
+            self.snapshot = measured_snapshot(row)
+            return self.snapshot
+        if self.event_line is None:
+            if self._event(row):
+                self.event_line = line
+                return True
+            return False
+        if self._continuation(row, at):
+            root_line, root_at, text = self.root
+            self.candidates.append(dict(
+                root_line=root_line, root_at=root_at, text=text, version=MEASURED_OPENING_VERSION,
+                parent=self.parent, before=self.before, event_line=self.event_line, request_line=line,
+                request_at=at, holds=(REMOTE_CHANGE_HELD,)))
+        return False
+
+    def _event(self, row):
+        records = row.get('records')
+        return (row.keys() == {'type', 'v', 'sessionId', 'records'} and row['type'] == 'data-flow-records'
+                and row['sessionId'] == self.session and type(row['v']) is int and row['v'] == 1
+                and isinstance(records, list) and len(records) == 2
+                and _data_flow_event(records[0], ('RemoteControlInput',))
+                and isinstance(records[1], dict) and records[1].keys() == MEASURED_EVENT_COMPANION_KEYS
+                and _data_flow_response(records[1]))
+
+    def _continuation(self, row, at):
+        return (row.get('type') == 'assistant' and linked_root(row, self.session)
+                and row.get('version') == MEASURED_OPENING_VERSION and native_task_id(row.get('uuid'))
+                and row.get('parentUuid') == self.status and at is not None and at >= self.at)
+
+
+def _request_blob(row, session):
+    """A well-formed request blob of this session, as _RemoteTypedInput.blob reads one, without its join's state."""
+    if (row.keys() != {'type', 'sessionId', 'hash', 'message'} or row['type'] != 'api-request-blob'
+            or row['sessionId'] != session or not valid_request_hash(row['hash'])):
+        return False
+    message = row['message']
+    return (isinstance(message, dict) and message.get('role') in ('user', 'system', 'assistant')
+            and isinstance(message.get('content'), list))
+
+
 def _activity(entry):
     """(line, time, kind, detail, dated) of one recorded activity; a Remote Control input or a gap is never dated."""
     return entry if len(entry) == 5 else (*entry, False)
 
 
-def _window_verdict(window, candidates, entries) -> tuple[str, int | None]:
-    """One launch window's proof (restart_opening_verdicts)."""
-    from .claude_opening import digest
-
-    start, end, previous, sha = window['start'], window['end'], window['previous'], window['sha256']
-
-    def opening(text):
-        return isinstance(text, str) and digest(text) == sha
-
-    matching = [item for item in candidates if opening(item['text']) and item['version'] == window['version']
-                and item['root_at'] >= start and (end is None or item['request_at'] < end)]
-    if len(matching) != 1:
-        return ('opening not unique' if matching else 'no candidate for the opening'), None
-    candidate = matching[0]
+def _window_scope(window, candidate, entries):
+    """The launch's place and the next launch's, and every activity between them (_window_verdict): (a fixed
+    reason, None, None) where the order of the evidence proves nothing, else (None, cut, since)."""
+    start, end, previous = window['start'], window['end'], window['previous']
     cut = max((line for line, at, _, _, dated in entries if dated and at < start), default=0)
     if any(line <= cut and at is not None and at >= start for line, at, _, _, _ in entries):
-        return 'activity out of order at the launch', None
+        return 'activity out of order at the launch', None, None
     # From the previous launch's place through the request, every activity dated by its own row, and the request
     # itself, is in time order: a later row with a stale time would otherwise carry an undated input of this launch
     # behind the cut.
@@ -731,7 +963,7 @@ def _window_verdict(window, candidates, entries) -> tuple[str, int | None]:
     times = [at for line, at, _, _, dated in entries if dated and low < line <= candidate['request_line']]
     times.append(candidate['request_at'])
     if any(later < earlier for earlier, later in zip(times, times[1:])):
-        return 'activity out of order at the launch', None
+        return 'activity out of order at the launch', None, None
     # The next launch's place, where there is one: its first activity dated by its own row at or after its start.
     # Nothing after that place may be dated before it, so no stale row lets crossed evidence of the two launches
     # interleave; the whole proof, through the request, lies before it.
@@ -739,12 +971,35 @@ def _window_verdict(window, candidates, entries) -> tuple[str, int | None]:
     if end is not None:
         top = min((line for line, at, _, _, dated in entries if dated and at >= end), default=None)
         if top is not None and any(line > top and dated and at < end for line, at, _, _, dated in entries):
-            return 'activity out of order at the launch', None
+            return 'activity out of order at the launch', None, None
         if top is not None and candidate['request_line'] > top:
-            return 'activity out of order at the launch', None
+            return 'activity out of order at the launch', None, None
     since = [entry for entry in entries if entry[0] > cut and (top is None or entry[0] < top)]
     if any(kind == 'gap' and line <= candidate['request_line'] for line, _, kind, _, _ in since):
-        return 'unread row since the launch', None
+        return 'unread row since the launch', None, None
+    return None, cut, since
+
+
+def _window_verdict(window, candidates, entries, measured=()) -> tuple[str, int | None]:
+    """One launch window's proof (restart_opening_verdicts). Where no candidate of the read form carries the
+    window's opening, a candidate of the measured 2.1.331 form may: it gives its own fixed reason and never binds."""
+    from .claude_opening import digest
+
+    start, end, sha = window['start'], window['end'], window['sha256']
+
+    def opening(text):
+        return isinstance(text, str) and digest(text) == sha
+
+    matching = [item for item in candidates if opening(item['text']) and item['version'] == window['version']
+                and item['root_at'] >= start and (end is None or item['request_at'] < end)]
+    if not matching and (reason := _measured_window_verdict(window, measured, entries)) is not None:
+        return reason, None
+    if len(matching) != 1:
+        return ('opening not unique' if matching else 'no candidate for the opening'), None
+    candidate = matching[0]
+    reason, cut, since = _window_scope(window, candidate, entries)
+    if reason is not None:
+        return reason, None
     if sum(1 for _, _, kind, content, _ in since if kind == 'root' and opening(content)) != 1:
         return 'opening not unique', None
     queued = None
@@ -769,6 +1024,66 @@ def _window_verdict(window, candidates, entries) -> tuple[str, int | None]:
     return 'bound', candidate['event_line']
 
 
+def _measured_window_verdict(window, measured, entries) -> str | None:
+    """The launch's half of the measured 2.1.331 opening (_MeasuredRestartOpening): None where no candidate of that
+    form carries this window's opening, else the fixed reason it is held. It is never bound.
+
+    A candidate carries the opening where its root's text, with exactly one newline added back, has the window's
+    digest on its literal version, no earlier than the launch and its continuation before the next. Then, in order:
+    the window's order checks (_window_scope); exactly one root since the launch carries the opening in either form;
+    the root keeps no terminal whitespace of its own (MORE_WHITESPACE, a rejection of its own); the rows between the
+    launch's place and the root are, every one, the measured passage's last rows in its order (MEASURED_PASSAGE),
+    nothing else and nothing unread; the root's parent is the passage's carrier, and the carrier's text is its stopped
+    notice's; nothing comes between the root and its event, which is the first Remote Control input since the launch.
+    What passes all of that is held by the parts that have no proof: the textless enqueue, the request write, the
+    remote session change's fields."""
+    from .claude_opening import digest
+
+    start, end, sha = window['start'], window['end'], window['sha256']
+
+    def carries(text, *, added):
+        return isinstance(text, str) and digest(text + '\n' if added else text) == sha
+
+    matching = [item for item in measured if carries(item['text'], added=True)
+                and item['version'] == window['version'] and item['root_at'] >= start
+                and (end is None or item['request_at'] < end)]
+    if not matching:
+        return None
+    if len(matching) != 1:
+        return 'opening not unique'
+    candidate = matching[0]
+    reason, cut, since = _window_scope(window, candidate, entries)
+    if reason is not None:
+        return reason
+    if sum(1 for _, _, kind, content, _ in since
+           if kind == 'root' and (carries(content, added=False) or carries(content, added=True))) != 1:
+        return 'opening not unique'
+    if candidate['text'] != candidate['text'].rstrip():
+        return MORE_WHITESPACE
+    # Every row from the launch's place to the root, each on the line after the one before: the kept rows are bounded
+    # (MEASURED_PASSAGE_ROWS), so their count is compared first, and no gap is ever bridged.
+    passage = [item for item in candidate['before'] if item[0] > cut]
+    words = tuple(word for _, word, _, _ in passage)
+    if (len(passage) != candidate['root_line'] - cut - 1
+            or any(line != cut + 1 + index for index, (line, _, _, _) in enumerate(passage))
+            or not any(words == MEASURED_PASSAGE[index:] for index in range(len(MEASURED_PASSAGE) + 1))):
+        return 'activity before the opening'
+    found = {word: (detail, uuid) for _, word, detail, uuid in passage}
+    if 'carrier' not in found or candidate['parent'] != found['carrier'][1]:
+        return "the opening root is not parented to the stopped notice's carrier"
+    if 'stopped notice' not in found or found['stopped notice'][0] != found['carrier'][0]:
+        return 'the carrier is not paired to its stopped notice'
+    later = [entry for entry in since if entry[0] > candidate['root_line']]
+    first_input = next((line for line, _, kind, _, _ in later if kind == 'remote-input'), None)
+    if first_input != candidate['event_line']:
+        return 'not the first remote input'
+    if any(line < candidate['event_line'] for line, _, _, _, _ in later):
+        return 'activity before the event'
+    holds = [TEXTLESS_HELD] if 'textless enqueue' in words else []
+    holds += [REQUEST_HELD] if 'request' in words else []
+    return MEASURED_HELD + '; '.join((*holds, *candidate['holds']))
+
+
 def restart_opening_verdicts(record: Path, found=None, binding=UNBOUND) -> list[tuple[str, str, int | None]]:
     """The launch's half of each restart opening's own Remote Control input, read fresh at every reading, one per
     launch window that the trusted journal proves (restart_windows), oldest first: (the launch's start, 'bound' or a
@@ -785,12 +1100,13 @@ def restart_opening_verdicts(record: Path, found=None, binding=UNBOUND) -> list[
     its event; and that event is the first Remote Control input since the launch."""
     if found is None:
         found = _recorded_inputs(record, claude_record.parse(record), binding)
-    candidates, activity = found.opening
-    if not candidates:
+    candidates, activity, measured = found.opening
+    if not candidates and not measured:
         return []
     windows = restart_windows(record, binding) or []
     entries = [_activity(entry) for entry in activity]
-    return [(window['start'].isoformat(), *_window_verdict(window, candidates, entries)) for window in windows]
+    return [(window['start'].isoformat(), *_window_verdict(window, candidates, entries, measured))
+            for window in windows]
 
 
 def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[str, int | None]:
@@ -798,14 +1114,14 @@ def restart_opening_verdict(record: Path, found=None, binding=UNBOUND) -> tuple[
     None): 'no candidate' where the record has none, 'no restart opening' where the current launch proves none."""
     if found is None:
         found = _recorded_inputs(record, claude_record.parse(record), binding)
-    if not found.opening[0]:
+    if not found.opening[0] and not found.opening[2]:
         return 'no candidate', None
     windows = restart_windows(record, binding) or []
     current = [window for window in windows if window['current']]
     if not current:
         return 'no restart opening', None
     entries = [_activity(entry) for entry in found.opening[1]]
-    return _window_verdict(current[0], found.opening[0], entries)
+    return _window_verdict(current[0], found.opening[0], entries, found.opening[2])
 
 
 def restart_opening_lines(record: Path, found=None, binding=UNBOUND) -> frozenset[int]:
@@ -1615,7 +1931,8 @@ class _ClaudeInputs(Inputs):
         self.restart = ()  # restart watch facts, when only they wait: proved again by inputs(), never by this walk
         self.grouped = ()  # 2.1.351 grouped stops the record completed: proved again by inputs(), never by this walk
         self.grouped_unsettled = False  # a grouped join open or failed: held, under its own cause
-        self.opening = ((), ())  # restart-opening candidates and activity, proved by restart_opening_verdicts alone
+        self.opening = ((), (), ())  # restart-opening candidates, activity and measured-form candidates, proved by
+        # restart_opening_verdicts alone
 
     def unskip(self, line, kind, reason):
         """Withdraw one skip of LINE that a later proof settles (its example too, where one is kept)."""
@@ -1699,6 +2016,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     startup = _RemoteControlStartup(record.stem, binding)
     remote_input = _RemoteTypedInput(record.stem, binding)
     opening_input = _RestartOpeningInput(record.stem, binding)  # the record's half; the launch's is read fresh
+    measured_opening = _MeasuredRestartOpening(record.stem)  # the measured 2.1.331 form: reasons only, never bound
     scheduled_fire = _ScheduledFire(record.stem)
     remote_line = None
     for line, row in input_rows(record, _Reader.kinds, _Reader.label, found, parse=lambda _: snapshot):
@@ -1729,6 +2047,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
             found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
         if complete:
             opening_input.take(line, row, at)  # candidates only: the walk reads as before
+            measured_opening.take(line, row, at)
         queue_empty = not any(phase in ('queued', 'pending') for _, phase in queued)
         if complete and grouped.take(row, at, queue_empty=queue_empty):
             if 'version' in row:
@@ -1842,7 +2161,8 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     found.extend(entry for entry, phase in queued if phase == 'queued')
     if remote_input.pending:
         found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
-    found.opening = (tuple(opening_input.candidates), tuple(opening_input.activity))
+    found.opening = (tuple(opening_input.candidates), tuple(opening_input.activity),
+                     tuple(measured_opening.candidates))
     for line in ordinary.held():
         found.skip(line, 'bookkeeping', ORDINARY_UNPROVED)
     owner_failed = task_queue.monitor_owner_failed()
@@ -3390,7 +3710,7 @@ class _Reader(JsonLinesReader):
         versionless bookkeeping stands unproved (OrdinaryBookkeeping), the tools read as unknown too."""
         held = self.tools_known and bool(self.opening_events)
         if held:
-            found = SimpleNamespace(opening=(tuple(self.opening.candidates), tuple(self.opening.activity)))
+            found = SimpleNamespace(opening=(tuple(self.opening.candidates), tuple(self.opening.activity), ()))
             held = not self.opening_events <= restart_opening_lines(self.record, found, self.binding)
         held = held or self.tools_known and bool(self.ordinary.held())
         if not held:

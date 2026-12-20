@@ -183,7 +183,13 @@ class ProjectedRow(dict):
     __slots__ = ('identity',)
 
 
-class FileHistoryCheckpoint(dict):
+class SnapshotOmitted(dict):
+    """A file-history-snapshot row whose snapshot value the parser saw and removed (OMIT_KEY): the class alone says the
+    field was there. It keeps nothing of the value, and a row the parser never saw a snapshot field in is a plain dict."""
+    __slots__ = ()
+
+
+class FileHistoryCheckpoint(SnapshotOmitted):
     __slots__ = ('at',)
 
 
@@ -762,6 +768,7 @@ class GiantRow:
         if OMIT_KEY in row:
             if row.get('type') == OMIT_TYPE:
                 del row[OMIT_KEY]
+                row = SnapshotOmitted(row)  # the value seen and removed; nothing of it kept
             elif self.snapshot is None:
                 raise _row_limit('required snapshot value exceeds the retained-byte budget',
                                  RowRefusal((OMIT_KEY,), self.snapshot_size))
@@ -869,6 +876,8 @@ class Line:
             if at is not None:
                 row = FileHistoryCheckpoint(row)
                 row.at = at
+            else:
+                row = SnapshotOmitted(row)  # the value seen and removed; nothing of it kept
             size = retained_size(row)
         return row, None, size
 
