@@ -568,6 +568,7 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
     monkeypatch.setattr(restart_proof, 'ship_with', _ship_roles)
     monkeypatch.setenv('QD_SEAT', 'uhura')
     assert tended_access.actor() is None
+    real_seat_of = cli.seat_of
     r = stand_in(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     uhura = replace(r.seat.launched(), pane='%2', pid=202, start='9')
@@ -639,7 +640,9 @@ def test_one_approved_order_completes_once_and_replay_refuses(tmp_path, monkeypa
     assert provenance.provider_route(r.seat.pool)  # the operations launch kept the worker's route beside it
     chosen = Tmux.for_ship(r.ship).socket
     assert read_sockets == []
-    form = cli.relaunch(r.ship, 'worker', False, approval_form=True)
+    with monkeypatch.context() as form_patch:
+        form_patch.setattr(cli, 'seat_of', real_seat_of)
+        form = cli.relaunch(r.ship, 'worker', False, approval_form=True)
     assert read_sockets == [chosen] and not seen and not _filed(runtime)
     assert not _state_files(runtime) and not handoff_refresh.records(runtime)
     fields = counted_approval.parse(form)
