@@ -163,9 +163,16 @@ def started(runtime: Path, request: Path | None) -> None:
 def classify(proof: str, *, seat: str, counted_request, was_started: bool) -> tuple[str, str]:
     """(phase, outcome) for a request's answer, by its fixed forms alone. Only the act's own start line is done."""
     from .handoff_refresh import COUNTED_UNSETTLED, started_line
+    from .harness.resume_target import NEW_CONVERSATION
     first = proof.splitlines()[0] if proof.strip() else ''
-    if isinstance(counted_request, str) and first == started_line(seat, counted_request):
-        return 'done', 'done'
+    if isinstance(counted_request, str):
+        # The start line for this seat and request, first; or immediately after this seat's own explicit-fresh line
+        # (Seat.fresh puts it first for a person's seat). Exact lines at literal LF boundaries, nothing later.
+        start = started_line(seat, counted_request)
+        lines = proof.split('\n')
+        if lines[0] == start or (lines[0] == f'{seat} {NEW_CONVERSATION} on the explicit fresh request.'
+                                 and len(lines) > 1 and lines[1] == start):
+            return 'done', 'done'
     lowered = proof.lower()
     if first.startswith('failed:'):
         # After its use was saved it failed after it began; a failure the record never saw start proves nothing.

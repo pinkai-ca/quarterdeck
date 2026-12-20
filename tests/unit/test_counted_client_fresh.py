@@ -653,3 +653,80 @@ def test_relaunch_itself_keeps_its_explicit_lifecycle_wait(monkeypatch):
         with pytest.raises(ShipError, match='synthetic probe'):
             cli.relaunch(SimpleNamespace(), SEAT, resume)
     assert seen == [lifecycle.WAIT_SECONDS] * 2 and lifecycle.explicit_wait() == 0
+
+
+
+# -- the start line, exactly: this seat and request, first or right after this seat's explicit-fresh line ------------
+
+REQUEST = 'ord-19990101-0000-lead-0000'
+START = f'{SEAT} started fresh on request {REQUEST}.'
+PERSON = f'{SEAT} started a new conversation on the explicit fresh request.'
+
+
+@pytest.mark.parametrize(('proof', 'phase'), [
+    (f'{START}\nproof lines', 'done'),
+    (f'{PERSON}\n{START}\nproof lines', 'done'),
+    (f'{PERSON}\n{START}', 'done'),
+    (f'another started a new conversation on the explicit fresh request.\n{START}', 'unknown'),  # another seat's line
+    (f'{PERSON}\n{SEAT} started fresh on request ord-20300101-2200-lead-0d0a.', 'unknown'),  # another request
+    (f'another started fresh on request {REQUEST}.', 'unknown'),  # another seat's start
+    (f'{PERSON}\nintervening text\n{START}', 'unknown'),
+    (f'proof lines\n{START}', 'unknown'),  # later in the proof
+    (f'{PERSON}\r\n{START}', 'unknown'),  # not a literal LF boundary
+    (f' {START}', 'unknown'),  # never stripped
+    (f'{START} and more', 'unknown'),  # never a substring
+    (PERSON, 'unknown'),
+])
+def test_only_the_exact_start_line_is_done(proof, phase):
+    assert refresh_attempts.classify(proof, seat=SEAT, counted_request=REQUEST, was_started=True)[0] == phase
+
+
+def test_a_person_seats_start_is_saved_done_and_returned(runtime, monkeypatch):
+    answering_proof = f'{PERSON}\n{START}\nproof lines'
+    real = request_queue.file_counted
+
+    def filing(runtime_, data_, context, **kwargs):
+        state, found = real(runtime_, data_, context, **kwargs)
+        path = claim(runtime, found)
+        refresh_attempts.started(runtime, path)
+        settle_as_service(runtime, path, answering_proof)
+        return state, found
+    monkeypatch.setattr(servicectl, 'alive', lambda *a: True)
+    monkeypatch.setattr(servicectl, 'stale', lambda *a: False)
+    monkeypatch.setattr(request_queue, 'file_counted', filing)
+    assert servicectl.request_counted(runtime, data(), act(), direct=True, wait=0) == answering_proof
+    [entry] = refresh_attempts.lookup(runtime, SEAT)
+    assert (entry['phase'], entry['outcome']) == ('done', 'done')
+
+
+# -- the request hold: one reading, and the fixed reason only for an inventory that cannot be read -----------------
+
+HELD = 'a request that could change it is pending, or a request cannot be read'
+
+
+@pytest.mark.parametrize('case', ['none', 'pending', 'unreadable', 'own only', 'own and unreadable'])
+def test_the_request_hold_names_only_an_actual_unreadable_inventory(counting, case):
+    from quarterdeck import compaction
+    r = counting
+    folder = r.ship.runtime / 'requests'
+    folder.mkdir(parents=True, exist_ok=True)
+    own = folder / 'own-request.json'
+    if case.startswith('own'):
+        own.write_text('{"kind": "relaunch", "seat": "worker", "resume": false}')
+    if case in ('unreadable', 'own and unreadable'):
+        (folder / 'blocked-change.json').write_text('{')
+    if case == 'pending':
+        (folder / 'blocked-change.json').write_text('{"kind": "control", "seat": "worker"}')
+    acting = SimpleNamespace(request=own) if case.startswith('own') else None
+    reading = compaction.lifecycle_reading(r.ship.runtime, 'worker', excluding=own if acting else None)
+    assert reading == {'none': None, 'pending': 'pending', 'unreadable': 'unreadable', 'own only': None,
+                       'own and unreadable': 'unreadable'}[case]
+    assert compaction.lifecycle_pending(r.ship.runtime, 'worker', excluding=own if acting else None) is (
+        reading is not None), 'the boolean stays for its other callers'
+    words = handoff_refresh.lifecycle_hold(r.seat, acting=acting)
+    if reading is None:
+        assert not words
+    elif reading == 'pending':
+        assert words == HELD, 'a readable pending action gets no reason'
+    else:
+        assert words == f'{HELD} (request inventory unreadable)'

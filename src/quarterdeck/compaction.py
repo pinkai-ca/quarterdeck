@@ -1286,9 +1286,11 @@ def refresh_hold(seat) -> str | None:
     return None
 
 
-def lifecycle_pending(runtime, name, kinds=None, *, excluding=None):
-    """Read only request routing metadata under the same lock as control publication. ``excluding`` is the queued
-    request of the act that asks, whose own file and claim are not another request."""
+def lifecycle_reading(runtime, name, kinds=None, *, excluding=None):
+    """One reading of request routing metadata under the same lock as control publication: None, 'pending' for a
+    readable request that could change the seat, or 'unreadable' for a request that cannot be read, whichever the
+    scan meets first, as lifecycle_pending always stopped. ``excluding`` is the queued request of the act that asks,
+    whose own file and claim are not another request."""
     from .servicectl import LIFECYCLE_REQUESTS
     kinds = LIFECYCLE_REQUESTS if kinds is None else kinds
     folder = runtime / 'requests'
@@ -1300,11 +1302,16 @@ def lifecycle_pending(runtime, name, kinds=None, *, excluding=None):
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
-            return True  # absence of a conflicting action is not proved
+            return 'unreadable'  # absence of a conflicting action is not proved
         if isinstance(data, dict) and data.get('seat') == name:
             if not isinstance(data.get('kind'), str) or data['kind'] in kinds:
-                return True
-    return False
+                return 'pending'
+    return None
+
+
+def lifecycle_pending(runtime, name, kinds=None, *, excluding=None):
+    """Whether a request could change the seat or cannot be read (lifecycle_reading), as a boolean."""
+    return lifecycle_reading(runtime, name, kinds, excluding=excluding) is not None
 
 
 def armed(runtime, name):

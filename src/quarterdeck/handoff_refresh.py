@@ -523,13 +523,18 @@ def lifecycle_hold(seat, *, acting=None, published=(), takeover=None) -> str | N
 
     runtime, name = seat.ship.runtime, seat.name
     own = getattr(acting, 'request', None)
+
+    def requests():
+        # One reading, as before; an inventory that cannot be read also says so, after the same words.
+        reading = compaction.lifecycle_reading(runtime, name, excluding=own)
+        return reading is not None and ('a request that could change it is pending, or a request cannot be read'
+                                        + (' (request inventory unreadable)' if reading == 'unreadable' else ''))
     return (recovery.held(seat) or ((write_bound.path(runtime, name).exists()
                                    or getattr(acting, 'handoff', None) is not None and write_bound.reason(runtime, name))
                                   and 'its write bound')
             or (relaunch_intent.pending(seat) and not (acting is not None and relaunch_intent.own(seat))
                 and 'a relaunch of it is pending')
-            or (compaction.lifecycle_pending(runtime, name, excluding=own)
-                and 'a request that could change it is pending, or a request cannot be read')
+            or requests()
             or compaction_hold(runtime, name, published=published, takeover=takeover)
             or (fresh_handoff.active(runtime, name) and 'a conversation handoff of it is staged')
             or (refusal.launch_key(seat) in [event.get('launch')

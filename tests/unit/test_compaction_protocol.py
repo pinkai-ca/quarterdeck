@@ -137,6 +137,29 @@ def service_fresh(w, monkeypatch, request, hand):
     return answer
 
 
+@pytest.mark.parametrize('world', ['codex'], indirect=True)
+def test_an_unresolved_tool_call_still_holds_the_explicit_counted_start(world, monkeypatch):
+    """The service's own hold: a turn that ended with a call and no result leaves the call unresolved, and the
+    published counted start waits; nothing is ended."""
+    from quarterdeck import handoff_refresh, request_queue
+    w = world
+    monkeypatch.setattr(w.svc, 'resolved_seats', lambda: [w.seat])
+    request = threshold(w)
+    w.source[0].call()
+    hand = proved_handoff(w, request, monkeypatch)
+    cleared(w, request, hand)
+    w.source[0].finish()  # no result for the call
+    context = dict(caller=None, origin=request_queue.launch_binding(w.seat), expected_handoff=hand.id,
+                   counted_request=request.id, counted_record=handoff_refresh.joined_record(w.seat))
+    state, name = request_queue.file_counted(w.svc.runtime, dict(seat=w.seat.name, resume=False), context)
+    assert state == 'filed'
+    monkeypatch.setattr(w.svc, 'seat', lambda _name: w.seat)
+    w.svc.requests()
+    path = w.svc.runtime / 'requests' / f'{name}.json'
+    assert path.exists() and not path.with_suffix('.done').exists() and w.calls == []
+    assert request_queue.metadata(path).get('waiting'), 'it waits with a recorded reason'
+
+
 def ready(w, *, request=None):
     if request is None:
         request = threshold(w)
@@ -621,6 +644,7 @@ def test_compaction_after_order_excludes_protocol_closures_only(world, monkeypat
     else:
         w.svc.store.new('report', w.seat.name, post.SHIP, 'Synthetic request status report', re=request.id)
     if trigger == 'handoff':
+        w.source[0].result()  # the qd post call that filed the handoff and report returns before the turn ends
         w.source[0].finish()
         service_fresh(w, monkeypatch, request, hand)  # explicit successor; the generation advances before its report
         for row in w.source[0].rows:
