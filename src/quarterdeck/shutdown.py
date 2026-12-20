@@ -721,13 +721,46 @@ class Stop:
                     raise SystemExit(0)
 
 
-def prepare(proof) -> dict:
-    return _controller.reserve() if _controller is not None else {}
+def _takes_part(owner, proof, runtime) -> bool:
+    """Whether the installed stop takes part in an operation on ``proof``, decided before any reservation, publication,
+    delivery flag or pointer is touched. The stop stands outside only where that is positive both as named and as
+    resolved: an explicitly named runtime that is not the stop's own, lexically or on disk; the journal in that
+    runtime's own journal layout, lexically and through its existing folders with no link (its leaf, or folders above
+    it, may not exist yet: a before-paste reservation precedes its journal); and the journal in the stop's own layout
+    neither way. That is a throwaway ship's delivery run from a thread of the service. An unnamed, unreadable or
+    ambiguous runtime keeps the stop's present validation; the stop's own runtime takes part at once."""
+    if runtime is None:
+        return True
+    path = getattr(proof, 'path', None)
+    if path is None:
+        return True
+    runtime, path = Path(runtime), Path(path)
+    if runtime == owner.runtime:
+        return True  # the ordinary same-runtime path
+    try:
+        relative = path.relative_to(runtime)
+        named = Path(os.path.realpath(runtime, strict=True))
+        own = Path(os.path.realpath(owner.runtime, strict=True))
+    except (OSError, ValueError, RuntimeError):
+        return True  # unreadable or not the named runtime's journal at all
+    if named == own or journal_kind(runtime, path) is None or journal_kind(owner.runtime, path) is not None:
+        return True
+    resolved = named / relative
+    if (_journal_location(named, resolved) not in ('regular', 'missing leaf', 'missing parent')
+            or journal_kind(named, resolved) is None or journal_kind(own, resolved) is not None):
+        return True
+    return False
 
 
-def prepared(proof):
-    if _controller is not None:
-        _controller.publish(proof)
+def prepare(proof, runtime=None) -> dict:
+    owner = _controller
+    return owner.reserve() if owner is not None and _takes_part(owner, proof, runtime) else {}
+
+
+def prepared(proof, runtime=None):
+    owner = _controller
+    if owner is not None and _takes_part(owner, proof, runtime):
+        owner.publish(proof)
 
 
 def opened(runtime, attempt):
@@ -777,9 +810,13 @@ def transaction(method):
 
 
 @contextmanager
-def delivery(proof):
-    if _controller is None or proof is None:
+def delivery(proof, runtime=None):
+    """The stop's delivery section for ``proof``, only where the stop takes part (_takes_part). Its refusal is the
+    caller's: shutdown.requested() stays global, so a delivery outside the stop is still withheld before its paste
+    while the service is stopping."""
+    owner = _controller
+    if owner is None or proof is None or not _takes_part(owner, proof, runtime):
         yield
     else:
-        with _controller.delivery(proof):
+        with owner.delivery(proof):
             yield

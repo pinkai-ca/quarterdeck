@@ -885,7 +885,7 @@ class Door:
                 post_view.refresh(runtime, self.seat.name)
             except (OSError, ValueError, ShipError):
                 pass  # the service's next pass refreshes it again
-        with shutdown.delivery(proof):
+        with shutdown.delivery(proof, runtime):  # the seat's own runtime: the stop takes part only in its own
             if proof and shutdown.requested():
                 return Delivery('withheld', 'service stopping before paste')
             delivery = self._deliver(text, speed, confirm, proof, verify, human_wake=human_wake,

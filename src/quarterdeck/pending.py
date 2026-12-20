@@ -230,14 +230,14 @@ class Proof:
         from .shutdown import BEFORE_PASTE, prepare, prepared
         boundary = {"paste_boundary": BEFORE_PASTE} if before_paste else {}
         if before_paste:
-            boundary.update(prepare(proof))
+            boundary.update(prepare(proof, seat.ship.runtime))
         window = record_window(record)
         proof.save(seat=seat.name, message=attempt.message, identity=bound, at=original,
                    since=post.now().isoformat(), payload=text, phase="prepared",
                    record=str(record) if record else None, shown=None,
                    attempts=[attempt.path.name], **boundary, **({"record_window": window} if window else {}))
         if before_paste:
-            prepared(proof)
+            prepared(proof, seat.ship.runtime)
         return proof
 
     def same_launch(self, seat: Seat) -> bool:
