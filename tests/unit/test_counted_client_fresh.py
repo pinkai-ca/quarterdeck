@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, end_proof, handoff_refresh, post, refresh_attempts, request_queue, servicectl
+from quarterdeck import cli, end_proof, handoff_refresh, lifecycle, post, refresh_attempts, request_queue, servicectl
 from quarterdeck.ship import ShipError
 
 SEAT = 'worker'
@@ -639,3 +639,17 @@ def test_an_unanswered_wait_keeps_the_recorded_waiting_reason_and_the_outcome_lo
     [name] = [entry['attempt'] for entry in refresh_attempts.lookup(runtime, SEAT)]
     assert 'waiting: its counted handoff turn has not ended' in words
     assert f'qd fresh {SEAT} --outcome {name} reads its outcome' in words and 'result is unknown' in words
+
+
+def test_relaunch_itself_keeps_its_explicit_lifecycle_wait(monkeypatch):
+    """qd fresh and qd restart run wholly inside lifecycle.explicit(), whatever helper stands beside relaunch."""
+    seen = []
+
+    def probe(ship, name):
+        seen.append(lifecycle.explicit_wait())
+        raise ShipError('synthetic probe')
+    monkeypatch.setattr(cli, 'this_seat', probe)
+    for resume in (False, True):
+        with pytest.raises(ShipError, match='synthetic probe'):
+            cli.relaunch(SimpleNamespace(), SEAT, resume)
+    assert seen == [lifecycle.WAIT_SECONDS] * 2 and lifecycle.explicit_wait() == 0

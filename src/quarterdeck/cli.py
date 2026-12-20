@@ -1165,7 +1165,6 @@ def cmd_fresh_ready(args: argparse.Namespace) -> str:
     return service.request(ship.runtime, 'fresh-ready', seat=seat.name, **act)
 
 
-@lifecycle.explicit()
 def direct_contract(seat) -> bool:
     """Whether qd fresh answers a counted start as the act itself does (servicectl.request_counted's ``direct``):
     for an idle seat asked from an ordinary shell, where the act once ran in this process. A working seat, or a tended
@@ -1174,6 +1173,7 @@ def direct_contract(seat) -> bool:
     return tended_access.actor() is None and seat.is_working() is False
 
 
+@lifecycle.explicit()
 def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, release=False, *,
              approval_form=False, approval=None) -> str:
     """Retain known-idle manual recovery; working seats use the service's queued proof. ``release`` is the
