@@ -8,7 +8,9 @@ result; both stop rows carry an explicit offset.
 """
 
 from datetime import datetime, timedelta
+import copy
 import json
+from pathlib import Path
 
 import pytest
 
@@ -18,7 +20,9 @@ from .test_claude_2331_background import (AT, MONITOR_CALL, MONITOR_TASK, SESSIO
                                           fixture, monitor_payload, prompt, result, shell_rows, stop_rows, tool)
 from .test_claude_monitor_callback import callback, launch, monitor_start, seat_record
 
-LEGACY = '2.1.317'
+# The measured 2.1.317 Monitor and its TaskStop, as tests/unit/test_claude_record_forms.py reads them: the older
+# Monitor path (monitor_tasks), from the measured form itself, never generated rows.
+MEASURED_LEGACY = Path(__file__).parents[1] / 'fixtures/claude/2.1.317/record-forms.json'
 
 
 def stop(second, task=MONITOR_TASK, *, call=STOP_CALL, message=None, task_type='local_bash', error=False):
@@ -41,12 +45,20 @@ def lineage():
                 sessions=[dict(type='claude_code_session', id=SESSION, via='resume')])
 
 
-def legacy_monitor(second, task):
-    """A 2.1.317 Monitor call and its result naming TASK: the older Monitor path (monitor_tasks)."""
-    call = tool(second, 'synthetic-legacy-monitor', 'Monitor', command='synthetic', timeout_ms=1000)
-    ack = result(second + .5, 'synthetic-legacy-monitor', 'Monitor started.', persistent=False, timeoutMs=1000,
-                 taskId=task)
-    return [versioned(row_, LEGACY) for row_ in (call, ack)]
+def measured_legacy():
+    """The measured 2.1.317 monitor-stop form, as loaded: a prompt, the Monitor call, its acknowledgement, the
+    TaskStop, its local_bash success and the turn's duration."""
+    return copy.deepcopy(json.loads(MEASURED_LEGACY.read_text())['monitor-stop'])
+
+
+def legacy_claim(task, seconds=(3.2, 3.7)):
+    """The measured 2.1.317 Monitor call and acknowledgement, moved onto TASK and placed at SECONDS in this record's
+    order; every other field as measured."""
+    call, ack = measured_legacy()[1:3]
+    ack['toolUseResult']['taskId'] = task
+    for row_, second in zip((call, ack), seconds):
+        row_['timestamp'] = (AT + timedelta(seconds=second)).isoformat()
+    return [call, ack]
 
 
 def shifted(rows, seconds):
@@ -108,10 +120,10 @@ def test_an_earlier_callback_keeps_its_owner_after_the_stop(tmp_path):
 
 
 def test_the_ordinary_legacy_monitor_stop_keeps_its_own_path(tmp_path):
-    rows = [*legacy_monitor(1, 'synthetic-legacy-task'),
-            *[versioned(row_, LEGACY) for row_ in stop(4, 'synthetic-legacy-task')]]
+    rows = measured_legacy()
+    task = rows[2]['toolUseResult']['taskId']
     state, background = background_of(fixture(tmp_path, rows))
-    assert background.unbound is False and 'synthetic-legacy-task' in background.stopped_monitors
+    assert background.unbound is False and task in background.stopped_monitors
     assert not background.linked_monitor_tasks and not background.stop_claims
 
 
@@ -172,7 +184,7 @@ def bare(rows, index):
     'two-claims', 'poisoned', 'unacknowledged', 'bash-collision', 'legacy-collision', 'duplicate-stop',
     'stop-before-ack', 'stop-at-ack', 'call-before-ack-in-file', 'resume-between', 'remeasured-release',
     'release-2.1.348', 'release-2.1.353', 'versions-differ', 'inexact-message', 'not-local-bash', 'other-task',
-    'undated-result', 'bare-call-time', 'bare-result-time', 'sidechain', 'other-session',
+    'undated-result', 'bare-call-time', 'bare-result-time', 'other-session',
 ])
 def test_every_other_stop_leaves_the_tools_unknown(tmp_path, case):
     starts, stops = monitor_start(), stop(4)
@@ -185,7 +197,7 @@ def test_every_other_stop_leaves_the_tools_unknown(tmp_path, case):
     elif case == 'bash-collision':
         starts, stops = bash_claim(), stop(10)
     elif case == 'legacy-collision':
-        starts = [*monitor_start(), *legacy_monitor(3.2, MONITOR_TASK)]  # both kinds of Monitor claim one task
+        starts = [*monitor_start(), *legacy_claim(MONITOR_TASK)]  # both kinds of Monitor claim one task
     elif case == 'duplicate-stop':
         stops = [*stop(4), *stop(8, call='synthetic-second-stop')]
     elif case == 'stop-before-ack':
@@ -215,8 +227,18 @@ def test_every_other_stop_leaves_the_tools_unknown(tmp_path, case):
         stops = bare(stops, 1)
     elif case == 'bare-result-time':
         stops = bare(stops, 2)
-    elif case == 'sidechain':
-        stops[1]['isSidechain'] = stops[2]['isSidechain'] = True
     elif case == 'other-session':
         stops[1]['sessionId'] = stops[2]['sessionId'] = 'other-session'
     assert held(tmp_path, [*starts, *stops])
+
+
+def test_a_sidechain_stop_is_never_this_sessions_and_leaves_the_monitor_as_without_it(tmp_path):
+    """The receipt walk and observe_tools skip a sidechain row: such a TaskStop is no stop of this session, so the
+    linked Monitor reads exactly as with no stop at all, its tools known."""
+    stops = stop(4)
+    stops[1]['isSidechain'] = stops[2]['isSidechain'] = True
+    baseline = claude.state(fixture(tmp_path / 'quiet', [*monitor_start(), *quiet(4)]))
+    state, background = background_of(fixture(tmp_path / 'sidechain', [*monitor_start(), *stops]))
+    assert background.linked_monitors[MONITOR_CALL].stopped_at is None
+    assert (state.pending_tools, state.active_tools) == (baseline.pending_tools, baseline.active_tools)
+    assert background.unbound is False
