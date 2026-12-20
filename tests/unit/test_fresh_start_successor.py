@@ -29,8 +29,8 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 def controlled(tmp_path, monkeypatch):
     """A refresh seat launched an hour ago, with a running service's stop controller (so that a relaunch section
     writes its intent). Its original program, pid and start as the launch records them, runs until its window is
-    closed and has ended after: synthetic process evidence, its tree that one process, so that the stop's real wait
-    and retirement run, and nothing real is ever signalled."""
+    closed and has ended after: synthetic process evidence, its tree that one process, so that the stop's real wait,
+    its real kill of that tree and its retirement run, and nothing is ever signalled."""
     real_now = post.now
     monkeypatch.setattr(post, 'now', lambda: real_now() - timedelta(minutes=59))  # the launch, an hour before now
     r = stand_in(tmp_path, monkeypatch, refresh=True)
@@ -45,7 +45,13 @@ def controlled(tmp_path, monkeypatch):
     monkeypatch.setattr(seatmod, 'process_alive', running)
     monkeypatch.setattr(write_bound, '_processes', processes)
     monkeypatch.setattr(write_bound, '_state', lambda pid: 'S' if running(pid, original.start) else 'X')
-    monkeypatch.setattr(write_bound, 'kill', lambda *a, **k: pytest.fail('a synthetic process tree is never signalled'))
+
+    def no_signal(*args, **kwargs):
+        pytest.fail('a synthetic process tree is never signalled')
+    # The real write_bound.kill runs, reading the synthetic table: once the window is closed it finds nothing alive and
+    # sends nothing. Any signal it or any other caller would send fails the test instead, for this test's duration.
+    monkeypatch.setattr(os, 'kill', no_signal)
+    monkeypatch.setattr(os, 'killpg', no_signal)
     controller = shutdown.Stop(r.ship.runtime)
     controller.owner = dict(version=1, pid=os.getpid(), start='synthetic-service-start', token='synthetic-owner',
                             device=1, inode=1)
