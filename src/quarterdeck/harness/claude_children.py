@@ -194,20 +194,91 @@ def _serial(number, width):
     return ('call', number), ('result', number), ('flow', width, number)
 
 
-# Only execution events, numbered by call order inside this child. Neither physical lines nor API copies
-# participate. In the last batch the first result arrives after the flow and the following single fetch.
+# The context between execution events can rule out a trace, never supply a call or a return.
+# The flag is the presence of slug on every attachment in that trace. Numbers refer to call order.
+_START = ('environment', 'model', 'empty-flow', 'session_context', 'date', 'credential_org',
+          'remote_session_change', 'initial-snapshot', 'api-request-shape', 'api-request')
+_REMINDER = ('total_tokens_reminder', 'api-request')
+_CONTEXT = ('result-snapshot', 'mcp_instructions_delta', *_REMINDER)
 _FETCH_TRACES = (
-    _serial(1, 3),
-    (('call', 1), ('error', 1), ('flow', 1, 1)),
-    (*_serial(1, 1), *_serial(2, 1), *_serial(3, 1)),
-    (('call', 1), ('result', 1), ('call', 2), ('flow', 3, 1), ('result', 2), ('flow', 1, 2)),
-    (('call', 1), ('result', 1), ('call', 2), ('result', 2), ('call', 3), ('result', 3),
-     ('call', 4), ('flow', 1, 1, 2, 3), ('result', 4), ('flow', 3, 4)),
-    (('call', 1), ('result', 1), ('call', 2), ('call', 3), ('flow', 3, 1),
-     ('result', 2), ('flow', 3, 2), ('result', 3), ('flow', 3, 3),
-     ('call', 4), ('call', 5), ('result', 5), ('call', 6), ('result', 6), ('call', 7), ('result', 7),
-     ('call', 8), ('flow', 3, 4, 5, 6, 7), ('result', 8), ('flow', 3, 8), ('result', 4)),
+    (True, (*_serial(1, 3), *_CONTEXT)),
+    (False, (('call', 1), ('error', 1), ('flow', 1, 1), *_CONTEXT)),
+    (False, ('thinking', *_serial(1, 1), *_CONTEXT, 'thinking', 'text', *_serial(2, 1), *_REMINDER,
+             'thinking', 'text', *_serial(3, 1), *_REMINDER)),
+    (False, ('thinking', ('call', 1), ('result', 1), ('call', 2), ('flow', 3, 1),
+             ('result', 2), ('flow', 1, 2), *_CONTEXT)),
+    (True, ('thinking', ('call', 1), ('result', 1), ('call', 2), ('result', 2), ('call', 3), ('result', 3),
+            ('call', 4), ('flow', 1, 1, 2, 3), ('result', 4), ('flow', 3, 4), *_CONTEXT)),
+    (True, (('call', 1), ('result', 1), ('call', 2), ('call', 3), ('flow', 3, 1),
+            ('result', 2), ('flow', 3, 2), ('result', 3), ('flow', 3, 3), *_CONTEXT,
+            'thinking', 'text', ('call', 4), ('call', 5), ('result', 5), ('call', 6), ('result', 6),
+            ('call', 7), ('result', 7), ('call', 8), ('flow', 3, 4, 5, 6, 7),
+            ('result', 8), ('flow', 3, 8), ('result', 4), *_REMINDER)),
 )
+
+
+_ATTACHMENT = dict(agentId=str, attachment=dict, cwd=str, dataFlowOn=bool, entrypoint=str, gitBranch=str,
+                   isSidechain=bool, parentUuid=str, sessionId=str, timestamp=str, type=str, userType=str,
+                   uuid=str, version=str)
+_DETAILS = {
+    'environment': dict(snapshot=dict),
+    'model': dict(identity=dict, text=str),
+    'session_context': dict(context=dict),
+    'date': dict(date=str),
+    'credential_org': dict(organizationUuid=str),
+    'remote_session_change': dict(commit=str, managedCommit=bool, managedPr=bool, pr=str,
+                                  sendUserFileHint=bool, url=str),
+    'mcp_instructions_delta': dict(addedBlocks=list, addedNames=list, removedNames=list),
+    'total_tokens_reminder': dict(text=str),
+}
+
+
+def _snapshot_kind(value):
+    common = dict(type=str, contextRendering=str, echoWireToolInputs=bool, reminderFold=bool, systemPrompt=list)
+    prompt = value.get('systemPrompt')
+    if not isinstance(prompt, list) or len(prompt) != 4 or not all(isinstance(item, str) for item in prompt):
+        return None
+    if _shape(value, **common):
+        return 'initial-snapshot'
+    if (_shape(value, **common, cliPrefix=str, inlineTools=bool, keptReminders=bool, systemTurns=bool,
+               toolChangeHeader=bool, tools=list)
+            and len(value['tools']) == 1 and isinstance(value['tools'][0], dict)):
+        return 'result-snapshot'
+    return None
+
+
+def _attachment_kind(row, slug):
+    """The closed set of context envelopes beside a completed fetch. Opaque values give no evidence."""
+    value = row.get('attachment')
+    kind = value.get('type') if isinstance(value, dict) else None
+    if not isinstance(kind, str):
+        return None
+    fields = _ATTACHMENT.copy()
+    if slug:
+        fields['slug'] = str
+    if kind not in ('credential_org', 'prompt_snapshot'):
+        fields.update(renderedRole=str, rendered=list)
+        rendered = row.get('rendered')
+        if (not isinstance(rendered, list) or len(rendered) != 1 or not _shape(rendered[0], content=str)
+                or (row.get('renderedRole') == 'user') != (kind in ('session_context', 'remote_session_change'))):
+            return None
+    if kind == 'remote_session_change':
+        fields['renderedBesideToolResult'] = bool
+        if row.get('renderedBesideToolResult') is not True:
+            return None
+    if not _shape(row, **fields):
+        return None
+    if kind == 'prompt_snapshot':
+        return _snapshot_kind(value)
+    if kind not in _DETAILS or not _shape(value, type=str, **_DETAILS[kind]):
+        return None
+    if kind == 'mcp_instructions_delta':
+        if value['removedNames']:
+            return None
+        for items in (value['addedNames'], value['addedBlocks']):
+            if len(items) not in (3, 4) or not all(isinstance(item, str) for item in items):
+                return None
+    return kind
 
 
 class _Fetches:
@@ -217,7 +288,7 @@ class _Fetches:
         self.results = set()
         self.items = set()
         self.events = []
-        self.empty = False
+        self.slug = None
 
     def call(self, block, uuid):
         if not _direct(block, 'WebFetch', 'prompt', 'url') or block['id'] in self.calls:
@@ -244,9 +315,7 @@ class _Fetches:
                 and row['sessionId'] == session and row['agentId'] == identity):
             return False
         if not row['records']:
-            if self.empty:
-                return False
-            self.empty = True
+            self.events.append('empty-flow')
             return True
         width, numbers = None, []
         for item in row['records']:
@@ -264,27 +333,41 @@ class _Fetches:
         return True
 
     def complete(self, count):
-        return (self.empty and len(self.calls) == count and self.calls.keys() == self.results == self.items
-                and tuple(self.events) in _FETCH_TRACES)
+        events = tuple(self.events)
+        return (len(self.calls) == count and self.calls.keys() == self.results == self.items
+                and events[:len(_START)] == _START and (self.slug, events[len(_START):]) in _FETCH_TRACES)
 
 
 def _completed_child(source, session, identity, agent, uuids):
     """Validate the entire sidechain before relaxing either of the two linked-leaf holds."""
     fetches = _Fetches()
     seen = set()
+    messages = set()
+    previous = previous_at = None
     latest = agent.started
     ending = None
+    copies = 0
     for index, (_, row) in enumerate(source):
         kind = row.get('type')
         if ending is not None:
             message = _message(row, 'assistant')
             parts = message.get('content')
             return (index == len(source) - 1 and _native(row, session, True) and row.get('agentId') == identity
-                    and row['uuid'] not in seen and row['uuid'] not in uuids and row.get('parentUuid') in seen
-                    and latest <= when(row['timestamp']) <= agent.acknowledged
+                    and row['uuid'] not in seen and row['uuid'] not in uuids and row.get('parentUuid') == previous
+                    and previous_at < when(row['timestamp']) <= agent.acknowledged
                     and message.get('id') == ending and message.get('stop_reason') == 'end_turn'
                     and _texts(parts) and len(parts) == 1 and fetches.complete(agent.fetches))
-        if kind in ('api-request', 'api-request-shape', 'api-request-blob'):
+        # Copies can only occur in the metadata gap before a request. Never require one or read its contents.
+        if kind == 'api-request-blob':
+            copies += 1
+            continue
+        if copies:
+            limit = 2 if not fetches.calls or agent.fetches in (1, 3) else 3
+            if kind != 'api-request' or copies > limit:
+                return False
+            copies = 0
+        if kind in ('api-request', 'api-request-shape'):
+            fetches.events.append(kind)
             continue
         if kind == 'data-flow-records':
             if not fetches.flow(row, session, identity):
@@ -296,23 +379,30 @@ def _completed_child(source, session, identity, agent, uuids):
         at = when(row['timestamp'])
         if not agent.started <= at <= agent.acknowledged:
             return False
-        first = not seen
+        first = index == 0
         if first:
             if kind != 'user' or 'parentUuid' not in row or row['parentUuid'] is not None:
                 return False
-        elif row.get('parentUuid') not in seen:
+        elif previous is None or kind != 'user' and row.get('parentUuid') != previous:
             return False
+        # A tool return points to its own call (checked on both links in result), even out of order.
+        parent_at = previous_at
+        previous, previous_at = row['uuid'], at
         seen.add(row['uuid'])
         if kind == 'attachment':
-            value = row.get('attachment')
-            if (not isinstance(value, dict) or not isinstance(value.get('type'), str)
-                    or value['type'] in ('task_status', 'task_notification', 'queued_command')):
+            if fetches.slug is None:
+                fetches.slug = 'slug' in row
+            context = _attachment_kind(row, fetches.slug)
+            if context is None or at < parent_at:
                 return False
+            fetches.events.append(context)
             continue
         if kind not in ('user', 'assistant') or at < latest:
             return False
         latest = at
         message = _message(row, kind)
+        if kind == 'user' and 'id' in message:
+            messages.add(message['id'])
         parts = message.get('content')
         if first:
             if not isinstance(parts, str) or 'toolUseResult' in row:
@@ -326,12 +416,17 @@ def _completed_child(source, session, identity, agent, uuids):
                 return False
         elif message.get('stop_reason') == 'end_turn':
             ending = message.get('id')
-            if not isinstance(ending, str) or not ending or block.get('type') != 'thinking':
+            if (not isinstance(ending, str) or not ending or ending in messages or block.get('type') != 'thinking'
+                    or at <= parent_at or tuple(fetches.events[-2:]) != _REMINDER):
                 return False
         elif message.get('stop_reason') != 'tool_use':
             return False
-        elif block.get('type') not in ('thinking', 'text') and not fetches.call(block, row['uuid']):
-            return False
+        else:
+            messages.add(message.get('id'))
+            if block.get('type') in ('thinking', 'text'):
+                fetches.events.append(block['type'])
+            elif not fetches.call(block, row['uuid']):
+                return False
     return False
 
 
@@ -360,7 +455,7 @@ class Leaf:
             # Use the very same rows for both the narrow proof and the normal lifetime checks below.
             snapshot = parse(path)
             source = list(snapshot.rows)
-            proved = (snapshot.ends_newline and not snapshot.skipped
+            proved = (snapshot.ends_newline and not snapshot.skipped and len(source) == snapshot.line_count
                       and _completed_child(source, session, agent, completed, root_uuids))
             if not proved:
                 self.known = False

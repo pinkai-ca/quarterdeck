@@ -58,18 +58,67 @@ FOUR = [1, -1, 2, 3, [1], -2, [2], -3, [3],
 
 def sidechain(actions=SINGLE, widths=(3,), *, error=False, child=CHILD, prefix='fetch'):
     rows = []
+    count = len(widths)
+    previous = None
+    request = 0
+    snapshot = dict(contextRendering='sample', echoWireToolInputs=False, reminderFold=False,
+                    systemPrompt=['example'] * 4)
 
-    def append(kind, uuid, parent, **fields):
-        entry = row(kind, len(rows) + 2, uuid=uuid, parentUuid=parent, **fields)
+    def append(kind, uuid, *, parent=None, **fields):
+        nonlocal previous
+        entry = row(kind, len(rows) + 2, uuid=uuid, parentUuid=parent or previous, **fields)
         entry.update(isSidechain=True, agentId=child)
         rows.append(entry)
+        previous = uuid
+
+    def attach(name, **fields):
+        extra = dict(cwd='sample', dataFlowOn=True, entrypoint='sample', gitBranch='example', userType='example')
+        if count in (4, 8) or count == 1 and not error:
+            extra['slug'] = 'example'
+        if name not in ('credential_org', 'prompt_snapshot'):
+            role = 'user' if name in ('session_context', 'remote_session_change') else 'synthetic-role'
+            extra.update(renderedRole=role, rendered=[dict(content='sample')])
+        if name == 'remote_session_change':
+            extra['renderedBesideToolResult'] = True
+        append('attachment', f'context-{len(rows)}', attachment=dict(type=name, **fields), **extra)
+
+    def metadata(copies):
+        nonlocal request
+        request += 1
+        for _ in range(copies):
+            rows.append(dict(type='api-request-blob', sessionId=SESSION, hash='b' * 64, message={}))
+        rows.append(dict(type='api-request', sessionId=SESSION))
+
+    def after_results():
+        if request == 1:
+            attach('prompt_snapshot', **snapshot, cliPrefix='sample', inlineTools=True, keptReminders=False,
+                   systemTurns=False, toolChangeHeader=True, tools=[{}])
+            attach('mcp_instructions_delta', addedBlocks=['sample'] * 3, addedNames=['sample'] * 3,
+                   removedNames=[])
+        attach('total_tokens_reminder', text='sample')
+        metadata(2 if count in (1, 3) else 3)
+
+    def assistant(block, uuid):
+        append('assistant', uuid, message=dict(role='assistant', id=f'message-{request}',
+                                               stop_reason='tool_use', content=[block]))
 
     def flow(items):
         rows.append(dict(type='data-flow-records', v=1, agentId=child, sessionId=SESSION, records=items))
 
-    append('user', 'initial', None, message=dict(role='user', content='sample'))
+    append('user', 'initial', message=dict(role='user', content='sample'))
+    attach('environment', snapshot={})
+    attach('model', identity={}, text='sample')
     flow([])
-    previous = 'initial'
+    attach('session_context', context={})
+    attach('date', date='sample')
+    attach('credential_org', organizationUuid='sample')
+    attach('remote_session_change', commit='sample', pr='sample', url='sample', managedCommit=False,
+           managedPr=False, sendUserFileHint=True)
+    attach('prompt_snapshot', **snapshot)
+    rows.append(dict(type='api-request-shape', sessionId=SESSION))
+    metadata(2)
+    if count in (2, 3, 4):
+        assistant(dict(type='thinking', thinking='sample'), 'first-thought')
     for action in actions:
         if isinstance(action, list):
             flow([dict(tool_name='WebFetch', tool_use_id=f'{prefix}-{number}', web=[[0] * widths[number - 1]])
@@ -78,22 +127,34 @@ def sidechain(actions=SINGLE, widths=(3,), *, error=False, child=CHILD, prefix='
         call = f'{prefix}-{abs(action)}'
         uuid = call + '-use'
         if action > 0:
+            if count == 3 and action in (2, 3) or count == 8 and action == 4:
+                after_results()
+                assistant(dict(type='thinking', thinking='sample'), call + '-thought')
+                assistant(dict(type='text', text='sample'), call + '-text')
             block = invocation(call, 'WebFetch', prompt='sample', url='https://example.invalid/')
-            append('assistant', uuid, previous, message=dict(role='assistant', stop_reason='tool_use', content=[block]))
+            assistant(block, uuid)
         else:
             block = reply(call, 'sample')
             mirror = dict(bytes=1, code=200, codeText='example', durationMs=1, result='sample', url='sample')
             if error:
                 block['is_error'] = True
                 mirror = 'example error'
-            append('user', call + '-reply', uuid, sourceToolAssistantUUID=uuid, toolUseResult=mirror,
+            append('user', call + '-reply', parent=uuid, sourceToolAssistantUUID=uuid, toolUseResult=mirror,
                    message=dict(role='user', content=[block]))
-        previous = rows[-1]['uuid']
+    after_results()
     for part in [dict(type='thinking', thinking='sample'), dict(type='text', text='done')]:
-        append('assistant', part['type'], previous, message=dict(role='assistant', id='end', stop_reason='end_turn',
-                                                               content=[part]))
-        previous = part['type']
+        append('assistant', part['type'], message=dict(role='assistant', id='end', stop_reason='end_turn',
+                                                      content=[part]))
     return rows
+
+
+def work(rows):
+    """The rows targeted by the call, result, flow and end mutations, independent of context placement."""
+    return [entry for entry in rows if entry['type'] in ('user', 'assistant', 'data-flow-records')]
+
+
+def attachment(rows, name, index=0):
+    return [entry for entry in rows if entry.get('attachment', {}).get('type') == name][index]
 
 
 def write(path, rows, mode='w'):
@@ -229,7 +290,7 @@ def test_an_envelope_or_a_child_alone_proves_nothing(tmp_path, fault):
 ])
 def test_child_near_misses_hold(tmp_path, index, field, value):
     rows = sidechain()
-    item = rows[index]
+    item = work(rows)[index]
     *keys, last = field.split('.')
     for key in keys:
         item = item[int(key)] if isinstance(item, list) else item[key]
@@ -242,34 +303,37 @@ def test_child_near_misses_hold(tmp_path, index, field, value):
                                     'wrong-error', 'status', 'watch', 'unknown'])
 def test_unsettled_lifetime(tmp_path, fault):
     rows = sidechain()
+    _, _, call, result, flow, _, _ = work(rows)
+    place = rows.index(result)
+    later = rows.index(flow) + 1
     if fault == 'missing-result':
-        rows.pop(3)
-        rows[-2]['parentUuid'] = rows[2]['uuid']
+        rows.remove(result)
+        attachment(rows, 'prompt_snapshot', 1)['parentUuid'] = call['uuid']
     elif fault == 'missing-flow':
-        rows.pop(4)
+        rows.remove(flow)
     elif fault == 'duplicate-result':
-        rows.insert(4, dict(rows[3], uuid='extra'))
+        rows.insert(place + 1, dict(result, uuid='extra'))
     elif fault == 'duplicate-flow':
-        rows[4]['records'] *= 2
+        flow['records'] *= 2
     elif fault == 'missing-end':
         rows.pop()
     elif fault == 'extra-row':
-        rows.append(rows[1])
+        rows.append(work(rows)[1])
     elif fault == 'flow-first':
-        rows[3], rows[4] = rows[4], rows[3]
+        rows[place:place + 2] = [flow, result]
     elif fault == 'result-copy':
-        rows[3] = dict(type='api-request-blob', copy=rows[3])
+        rows[place] = dict(type='api-request-blob', copy=result)
     elif fault == 'extra-work':
-        rows.insert(5, dict(type='queue-operation', operation='enqueue', content='other'))
+        rows.insert(later, dict(type='queue-operation', operation='enqueue', content='other'))
     elif fault == 'wrong-error':
         rows = sidechain(widths=(3,), error=True)
     elif fault == 'status':
-        rows.insert(5, dict(rows[3], type='attachment', uuid='status', attachment=dict(type='task_status')))
+        rows.insert(later, dict(result, type='attachment', uuid='status', attachment=dict(type='task_status')))
     elif fault == 'watch':
-        rows[2]['message']['content'] = [invocation('fetch-1', 'Bash', command='qd inbox --wait',
-                                                   run_in_background=True)]
+        call['message']['content'] = [invocation('fetch-1', 'Bash', command='qd inbox --wait',
+                                                run_in_background=True)]
     elif fault == 'unknown':
-        rows.insert(5, dict(type='unknown'))
+        rows.insert(later, dict(type='unknown'))
     held(tmp_path, parent(), rows)
 
 
@@ -321,7 +385,7 @@ def test_new_evidence_revokes_proof_without_changing_the_other_record(tmp_path, 
     elif fault == 'root-partial':
         path.write_bytes(path.read_bytes()[:-1])
     elif fault == 'root-flow':
-        write(path, [rows[4]], 'a')
+        write(path, [work(rows)[4]], 'a')
     assert claude.state(path).pending_tools is None
 
 
@@ -365,13 +429,15 @@ def test_an_async_launch_does_not_gain_the_local_exception(tmp_path):
 
 def test_copies_do_not_create_events_or_replace_missing_results(tmp_path):
     root, rows = parent(), sidechain()
+    call, result = work(rows)[2:4]
     root[2]['toolUseResult']['content'].append(dict(type='text', text='sample'))
     root.insert(2, dict(type='api-request-blob', sessionId=SESSION, hash='a' * 64, message=root[2]['message']))
-    rows.insert(3, dict(type='api-request-blob', sessionId=SESSION, hash='b' * 64, message=rows[3]['message']))
+    copies = [entry for entry in rows if entry['type'] == 'api-request-blob']
+    copies[-1]['message'] = result['message']
     path, child = records(tmp_path, root, rows)
     assert idle.check(claude.state(path)) is None
-    rows.pop(4)
-    rows[-2]['parentUuid'] = rows[2]['uuid']
+    rows.remove(result)
+    attachment(rows, 'prompt_snapshot', 1)['parentUuid'] = call['uuid']
     write(child, rows)
     assert claude.state(path).pending_tools is None
 
@@ -386,3 +452,158 @@ def test_the_same_association_is_required_on_incremental_reads(tmp_path):
     assert claude.state(path).pending_tools is None
     write(child, rows[-1:], 'a')
     assert idle.check(claude.state(path)) is None
+
+
+@pytest.mark.parametrize('name,field,value', [
+    ('environment', 'attachment.snapshot', []),
+    ('model', 'attachment.identity', 'sample'),
+    ('session_context', 'attachment.context', []),
+    ('date', 'attachment.date', 1),
+    ('credential_org', 'attachment.organizationUuid', {}),
+    ('remote_session_change', 'attachment.managedPr', 0),
+    ('remote_session_change', 'attachment.sendUserFileHint', 1),
+    ('remote_session_change', 'renderedBesideToolResult', False),
+    ('prompt_snapshot', 'attachment.systemPrompt', ['sample'] * 3),
+    ('prompt_snapshot', 'attachment.reminderFold', 1),
+    ('mcp_instructions_delta', 'attachment.addedBlocks', ['sample', 'sample']),
+    ('mcp_instructions_delta', 'attachment.addedNames', ['sample', 'sample', {}]),
+    ('mcp_instructions_delta', 'attachment.removedNames', ['sample']),
+    ('total_tokens_reminder', 'attachment.text', None),
+    ('total_tokens_reminder', 'attachment.type', 'watch'),
+    ('total_tokens_reminder', 'attachment.type', 'task_status'),
+    ('total_tokens_reminder', 'attachment.taskId', 'unsettled'),
+    ('total_tokens_reminder', 'attachment.extra', False),
+    ('total_tokens_reminder', 'sourceToolAssistantUUID', 'other'),
+    ('total_tokens_reminder', 'dataFlowOn', 1),
+    ('total_tokens_reminder', 'version', '2.1.351'),
+    ('total_tokens_reminder', 'agentId', 'another'),
+    ('total_tokens_reminder', 'parentUuid', 'initial'),
+    ('total_tokens_reminder', 'rendered', []),
+    ('total_tokens_reminder', 'rendered', [dict(content='sample', extra=True)]),
+    ('total_tokens_reminder', 'renderedRole', 'user'),
+    ('session_context', 'renderedRole', 'synthetic-role'),
+    ('session_context', 'renderedBesideToolResult', True),
+    ('credential_org', 'rendered', [dict(content='sample')]),
+    ('model', 'slug', None),
+])
+def test_exact_context_envelopes(tmp_path, name, field, value):
+    rows = sidechain()
+    entry = attachment(rows, name)
+    *keys, last = field.split('.')
+    for key in keys:
+        entry = entry[key]
+    entry[last] = value
+    held(tmp_path, parent(), rows)
+
+
+@pytest.mark.parametrize('fault', [
+    'bare-unknown', 'hidden-watch', 'missing-slug', 'wrong-slug-form', 'missing-role', 'missing-rendering',
+    'short-instead-of-long', 'wrong-tools', 'extra-snapshot', 'missing-reminder', 'misplaced-reminder',
+    'out-of-order', 'empty-flow-moved', 'missing-request', 'extra-request', 'attachment-time',
+])
+def test_only_the_measured_context_at_its_own_place_is_inert(tmp_path, fault):
+    rows = sidechain()
+    reminder = attachment(rows, 'total_tokens_reminder')
+    delta = attachment(rows, 'mcp_instructions_delta')
+    short, long = [attachment(rows, 'prompt_snapshot', i) for i in range(2)]
+    if fault == 'bare-unknown':
+        short['attachment'] = dict(type='unknown')
+    elif fault == 'hidden-watch':
+        long['attachment'] = dict(type='background_watch', status='running')
+    elif fault == 'missing-slug':
+        reminder.pop('slug')
+    elif fault == 'wrong-slug-form':
+        for entry in rows:
+            if entry['type'] == 'attachment':
+                entry.pop('slug')
+    elif fault == 'missing-role':
+        reminder.pop('renderedRole')
+    elif fault == 'missing-rendering':
+        reminder.pop('rendered')
+    elif fault == 'short-instead-of-long':
+        long['attachment'] = short['attachment']
+    elif fault == 'wrong-tools':
+        long['attachment']['tools'] = ['other']
+    elif fault == 'extra-snapshot':
+        extra = dict(long, uuid='additional', parentUuid=long['uuid'])
+        rows.insert(rows.index(delta), extra)
+        delta['parentUuid'] = extra['uuid']
+    elif fault == 'missing-reminder':
+        rows.remove(reminder)
+        rows[-2]['parentUuid'] = delta['uuid']
+    elif fault == 'misplaced-reminder':
+        delta['attachment'], reminder['attachment'] = reminder['attachment'], delta['attachment']
+    elif fault == 'out-of-order':
+        first, second = attachment(rows, 'environment'), attachment(rows, 'model')
+        first['attachment'], second['attachment'] = second['attachment'], first['attachment']
+    elif fault == 'empty-flow-moved':
+        empty = work(rows)[1]
+        rows.remove(empty)
+        rows.insert(1, empty)
+    elif fault == 'missing-request':
+        rows.pop(-3)
+    elif fault == 'extra-request':
+        rows.insert(-2, dict(type='api-request'))
+    elif fault == 'attachment-time':
+        reminder['timestamp'] = long['timestamp']
+    held(tmp_path, parent(), rows)
+
+
+@pytest.mark.parametrize('fault', [
+    'different-thinking-parent', 'different-text-parent', 'reused-id', 'prior-user-id', 'empty-id', 'same-uuid',
+    'early-thinking', 'same-thinking-time', 'same-text-time', 'interposed-copy', 'interposed-attachment',
+    'interposed-flow', 'extra-work', 'after-end',
+])
+def test_only_a_fresh_adjacent_end_on_the_final_reminder_closes_the_child(tmp_path, fault):
+    rows = sidechain()
+    thinking, text = rows[-2:]
+    reminder = attachment(rows, 'total_tokens_reminder')
+    if fault == 'different-thinking-parent':
+        thinking['parentUuid'] = work(rows)[3]['uuid']
+    elif fault == 'different-text-parent':
+        text['parentUuid'] = reminder['uuid']
+    elif fault in ('reused-id', 'empty-id'):
+        prior = work(rows)[2]['message']['id']
+        thinking['message']['id'] = text['message']['id'] = prior if fault == 'reused-id' else ''
+    elif fault == 'prior-user-id':
+        rows[0]['message']['id'] = thinking['message']['id']
+    elif fault == 'same-uuid':
+        text['uuid'] = thinking['uuid']
+    elif fault == 'early-thinking':
+        thinking['timestamp'] = work(rows)[3]['timestamp']
+    elif fault == 'same-thinking-time':
+        thinking['timestamp'] = reminder['timestamp']
+    elif fault == 'same-text-time':
+        text['timestamp'] = thinking['timestamp']
+    elif fault == 'interposed-copy':
+        rows.insert(-1, dict(type='api-request-blob'))
+    elif fault == 'interposed-attachment':
+        rows.insert(-1, dict(reminder, uuid='later', parentUuid=thinking['uuid'], timestamp=thinking['timestamp']))
+        text['parentUuid'] = 'later'
+    elif fault == 'interposed-flow':
+        rows.insert(-1, work(rows)[1])
+    elif fault == 'extra-work':
+        rows.insert(-2, dict(type='queue-operation', operation='enqueue', content='other'))
+    elif fault == 'after-end':
+        rows.append(dict(type='api-request-blob'))
+    held(tmp_path, parent(), rows)
+
+
+def test_context_does_not_need_copies_or_equal_instruction_lists(tmp_path):
+    rows = [entry for entry in sidechain() if entry['type'] != 'api-request-blob']
+    delta = attachment(rows, 'mcp_instructions_delta')['attachment']
+    delta['addedBlocks'] = ['other'] * 4
+    attachment(rows, 'model')['renderedRole'] = 'another-non-user-role'
+    path, child = records(tmp_path, parent(), rows)
+    assert idle.check(claude.state(path)) is None
+    attachment(rows, 'model')['parentUuid'] = 'initial'
+    write(child, rows)
+    assert claude.state(path).pending_tools is None
+
+
+def test_delayed_return_must_still_link_to_its_own_call(tmp_path):
+    rows = sidechain(FOUR, (3,) * 8)
+    results = [entry for entry in rows if 'toolUseResult' in entry]
+    last = results[-1]
+    last['parentUuid'] = last['sourceToolAssistantUUID'] = results[-2]['uuid']
+    held(tmp_path, parent(8), rows)
