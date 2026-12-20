@@ -417,7 +417,8 @@ def test_one_owner_per_fetch_across_distinct_children(tmp_path):
 @pytest.mark.parametrize('actions,widths', [
     ([1, 2, -2, [2], -1, [1]], (3, 1)),
     (INTERLEAVED, (1, 3)),
-    ([1, -1, *CONTINUE, 2, [1], -2, [2]], (1, 3)),
+    ([1, -1, [1], *CONTINUE, 2, -2, [2]], (1, 3)),
+    ([1, 2, -2, [2], -1, [1], *CONTINUE, 3, -3, [3]], (1, 3, 1)),
     (['thinking', 1, -1, 2, -2, 3, -3, [1, 2, 3], 4, -4, [4]], (1, 1, 1, 3)),
     ([1, 2, -2, 3, -3, 4, -4, [1, 2, 3, 4], -1], (3,) * 4),
     ([*SINGLE, *CONTINUE, 2, -2, [2], 3, -3, 4, -4, 5, -5, [3, 4, 5]], (1, 3, 1, 1, 1)),
@@ -426,6 +427,17 @@ def test_fetches_settle_by_identity_across_different_sequences(tmp_path, actions
     path, _ = records(tmp_path, parent(len(widths)), sidechain(actions, widths))
     state = claude.state(path)
     assert state.pending_tools == () and state.active_tools == () and idle.check(state) is None
+
+
+@pytest.mark.parametrize('actions,widths', [
+    ([1, -1, *CONTINUE, 2, [1], -2, [2]], (1, 3)),
+    ([1, 2, -2, [2], *CONTINUE, 3, -1, [1], -3, [3]], (1, 3, 1)),
+    ([1, 2, -2, 3, -3, 4, -4, [1, 2, 3, 4], *CONTINUE, 5, -1, -5, [5]], (3,) * 5),
+    ([*SINGLE, *CONTINUE, 2, -2, *CONTINUE, 3, [2], -3, [3]], (1, 1, 1)),
+])
+def test_each_group_must_settle_before_its_context(tmp_path, actions, widths):
+    # Every call has both a return and a flow item by the end of the file.
+    held(tmp_path, parent(len(widths)), sidechain(actions, widths))
 
 
 @pytest.mark.parametrize('change', ['single-counter', 'no-slugs'])

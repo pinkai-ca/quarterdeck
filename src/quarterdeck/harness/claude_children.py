@@ -412,6 +412,10 @@ def _completed_child(source, session, identity, agent, uuids):
         previous, previous_at = row['uuid'], at
         seen.add(row['uuid'])
         if kind == 'attachment':
+            # Returns and flow items are unique subsets of the calls seen so far.
+            # Neither can be supplied by a later group.
+            if not (len(fetches.calls) == len(fetches.results) == len(fetches.items)):
+                return False
             if fetches.slug is None:
                 fetches.slug = 'slug' in row
             context = _attachment_kind(row, fetches.slug)
