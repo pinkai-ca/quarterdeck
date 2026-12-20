@@ -80,16 +80,46 @@ def test_a_proved_handoff_holds_new_and_older_ordinary_posts_and_carries_them(he
         f'{w.seat.name}: asked, deliveries held for fresh start']
 
 
-def test_refused_explicit_fresh_leaves_its_reservation_available_to_fresh_ready(held):
+def service_fresh(w, monkeypatch, hand):
+    """The explicit counted start as qd fresh files it, dispatched once by this world's real service: the request."""
+    from quarterdeck import handoff_refresh
+    context = dict(caller=None, origin=request_queue.launch_binding(w.seat), expected_handoff=hand.id,
+                   counted_request=w.request.id, counted_record=handoff_refresh.joined_record(w.seat))
+    state, name = request_queue.file_counted(w.svc.runtime, dict(seat=w.seat.name, resume=False), context)
+    assert state == 'filed'
+    monkeypatch.setattr(w.svc, 'seat', lambda _name: w.seat)
+    w.svc.requests()
+    return w.svc.runtime / 'requests' / f'{name}.json'
+
+
+def test_refused_explicit_fresh_leaves_its_reservation_available_to_fresh_ready(held, monkeypatch):
     w = held
     hand = handoff(w)
     runtime, name = w.svc.runtime, w.seat.name
     journal, hold = compaction.path(runtime, name), delivery_hold.path(runtime, name)
     before = journal.read_bytes(), hold.read_bytes()
     assert compaction.load(runtime, name)['reserved'] == hand.id
-    with pytest.raises(end_proof.Held, match='turn is open'):
-        w.seat.fresh()
+    # Its turn is still open: the service holds the counted start on it, answers nothing and ends nothing.
+    path = service_fresh(w, monkeypatch, hand)
+    waiting_on = request_queue.metadata(path)['waiting']
+    assert (waiting_on['dimension'], waiting_on['reason']) == ('turn-open', 'its counted handoff turn has not ended')
+    assert path.exists() and not path.with_suffix('.done').exists() and 'fresh' not in w.calls
     assert (journal.read_bytes(), hold.read_bytes()) == before
+    after = compaction.load(runtime, name)
+    assert after['reserved'] == hand.id and hand.id not in after['used']
+    assert compaction.prepare_ready(w.seat, w.request.id, hand.id)['binding']['handoff'] == hand.id
+
+
+def test_a_direct_fresh_start_holds_on_a_standing_counted_handoff_and_keeps_its_reservation(held):
+    """No request of the service behind it: a direct start never runs the counted handoff, and changes nothing."""
+    w = held
+    hand = handoff(w)
+    runtime, name = w.svc.runtime, w.seat.name
+    journal, hold = compaction.path(runtime, name), delivery_hold.path(runtime, name)
+    before = journal.read_bytes(), hold.read_bytes()
+    with pytest.raises(end_proof.Held, match=f'its counted handoff {hand.id} goes through the service; nothing was ended'):
+        w.seat.fresh()
+    assert (journal.read_bytes(), hold.read_bytes()) == before and 'fresh' not in w.calls
     after = compaction.load(runtime, name)
     assert after['reserved'] == hand.id and hand.id not in after['used']
     assert compaction.prepare_ready(w.seat, w.request.id, hand.id)['binding']['handoff'] == hand.id
