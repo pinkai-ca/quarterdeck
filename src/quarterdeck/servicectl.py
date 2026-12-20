@@ -878,11 +878,18 @@ def unanswered(name: str, kind: str, late, row: str | None, hint: str | None = N
     return ' '.join(words) + (f'\ncancel: {hint}' if hint else '')
 
 
-def request_counted(runtime: Path, data: dict, context: dict, *, join_only: str | None = None) -> str:
+def request_counted(runtime: Path, data: dict, context: dict, *, join_only: str | None = None, direct: bool = False,
+                    wait: float | None = None) -> str:
     """A counted fresh start, by the service alone: file it, or find the same act already filed (request_queue.
     file_counted), and wait for its answer. With the service down nothing is filed; an attempt already on file is
     only named, read only. Every answer that is not the act's own names the attempt, and qd fresh SEAT --outcome
-    reads it later: the lookup grants nothing."""
+    reads it later: the lookup grants nothing.
+
+    ``direct``: the caller found the seat idle, where qd fresh's contract is the act's own: a start returns its proof,
+    a refusal raises end_proof.Held (nothing was ended), and a failure, an unknown outcome or an unanswered wait raises
+    ShipError. The same classification holds for the answer read at once, the answer a joined waiter reads, and the
+    outcome the service saved where another waiter consumed the answer. Otherwise the seat was working and the
+    answer is returned as the queued request's always was. ``wait``: seconds to wait, ANSWER_SECONDS by default."""
     from . import refresh_attempts, request_queue
     seat = data['seat']
     want = (seat, context.get('counted_request'), context.get('expected_handoff'), context.get('origin'))
@@ -892,8 +899,9 @@ def request_counted(runtime: Path, data: dict, context: dict, *, join_only: str 
         raise ShipError(f'service down; qd up restarts it; nothing filed{named}')
     state, found = request_queue.file_counted(runtime, data, context, join_only=join_only)
     if state == 'settled':
-        return (f'{seat}: this counted fresh start already ended; nothing filed.\n{refresh_attempts.line(found)}\n'
-                f'qd fresh {seat} --outcome {found["attempt"]} reads it again.')
+        return _counted_saved(seat, found, direct, (
+            f'{seat}: this counted fresh start already ended; nothing filed.\n{refresh_attempts.line(found)}\n'
+            f'qd fresh {seat} --outcome {found["attempt"]} reads it again.'))
     name = found
     path = runtime / 'requests' / f'{name}.json'
     answer = path.with_suffix('.done')
@@ -907,23 +915,59 @@ def request_counted(runtime: Path, data: dict, context: dict, *, join_only: str 
             return None
         return record if record is not None and record['phase'] in refresh_attempts.SETTLED else None
 
-    deadline = time.monotonic() + ANSWER_SECONDS
+    def answered(proof):
+        request_queue.act_timing(path, 'relaunch', 'observed')
+        return _counted_answer(seat, context.get('counted_request'), joined, proof, direct)
+
+    deadline = time.monotonic() + (ANSWER_SECONDS if wait is None else wait)
     while time.monotonic() < deadline:
         if (proof := _answered(answer, path, name, final=False)) is not None:
-            request_queue.act_timing(path, 'relaunch', 'observed')
-            return joined + proof
+            return answered(proof)
         if (record := recorded()) is not None and not answer.exists():
             # Another waiter consumed the answer: the outcome the service saved before answering stands.
-            return f'{joined}{seat}: {refresh_attempts.line(record)}'
+            return _counted_saved(seat, record, direct, f'{joined}{seat}: {refresh_attempts.line(record)}')
         time.sleep(0.1)
+    # The queue's reading is taken before the last look at the answer, so a request answered meanwhile is read as
+    # answered, never described as still waiting.
+    row = hint = None
+    try:
+        reading = request_queue.view(path)
+        row = request_queue.describe(reading, cancel=False)
+        hint = request_queue.cancel_hint(reading)
+    except (OSError, ValueError, TypeError, KeyError, ShipError):
+        row = hint = None  # gone or unreadable: the general words and the attempt's lookup stand alone
+    late = stale(runtime)
     if (proof := _answered(answer, path, name, final=True)) is not None:
-        request_queue.act_timing(path, 'relaunch', 'observed')
-        return joined + proof
+        return answered(proof)
     if (record := recorded()) is not None:
-        return f'{joined}{seat}: {refresh_attempts.line(record)}'
+        return _counted_saved(seat, record, direct, f'{joined}{seat}: {refresh_attempts.line(record)}')
     request_queue.act_timing(path, 'relaunch', 'timeout')
-    return (joined + unanswered(name, 'relaunch', stale(runtime), None)
-            + f'\nattempt: {name}; qd fresh {seat} --outcome {name} reads its outcome')
+    words = (joined + unanswered(name, 'relaunch', late, row, hint)
+             + f'\nattempt: {name}; qd fresh {seat} --outcome {name} reads its outcome')
+    if direct:
+        raise ShipError(words)
+    return words
+
+
+def _counted_answer(seat, counted_request, joined, proof, direct):
+    """The service's answer as qd fresh returns or raises it (request_counted's ``direct``)."""
+    if not direct:
+        return joined + proof
+    from . import end_proof, refresh_attempts
+    phase, _ = refresh_attempts.classify(proof, seat=seat, counted_request=counted_request, was_started=True)
+    if phase == 'done':
+        return joined + proof
+    # The act's own refusal, as it raised it: less only the prefix the service adds to a refusal already worded as one.
+    text = joined + (proof[len('refused: '):] if proof.startswith('refused: refused: ') else proof)
+    raise end_proof.Held(text) if phase == 'refused' else ShipError(text)
+
+
+def _counted_saved(seat, record, direct, text):
+    """A saved outcome as qd fresh returns or raises it, by its phase: the same classification as _counted_answer."""
+    if not direct or record['phase'] == 'done':
+        return text
+    from . import end_proof
+    raise end_proof.Held(text) if record['phase'] == 'refused' else ShipError(text)
 
 
 def request(runtime: Path, kind: str, **data) -> str:

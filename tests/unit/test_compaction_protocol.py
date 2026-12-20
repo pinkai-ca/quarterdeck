@@ -122,6 +122,21 @@ def explicit_proved(w, monkeypatch):
     return request, hand
 
 
+def service_fresh(w, monkeypatch, request, hand):
+    """The explicit counted start as qd fresh now makes it: filed as the client files it, and dispatched by this
+    world's real service from its published request. Nothing is started by a client."""
+    from quarterdeck import handoff_refresh, request_queue
+    context = dict(caller=None, origin=request_queue.launch_binding(w.seat), expected_handoff=hand.id,
+                   counted_request=request.id, counted_record=handoff_refresh.joined_record(w.seat))
+    state, name = request_queue.file_counted(w.svc.runtime, dict(seat=w.seat.name, resume=False), context)
+    assert state == 'filed'
+    monkeypatch.setattr(w.svc, 'seat', lambda _name: w.seat)
+    w.svc.requests()
+    answer = (w.svc.runtime / 'requests' / f'{name}.done').read_text()
+    assert not answer.startswith(('refused', 'failed', 'unknown')), answer
+    return answer
+
+
 def ready(w, *, request=None):
     if request is None:
         request = threshold(w)
@@ -607,7 +622,7 @@ def test_compaction_after_order_excludes_protocol_closures_only(world, monkeypat
         w.svc.store.new('report', w.seat.name, post.SHIP, 'Synthetic request status report', re=request.id)
     if trigger == 'handoff':
         w.source[0].finish()
-        w.seat.fresh()  # explicit successor; the generation advances before its handoff report
+        service_fresh(w, monkeypatch, request, hand)  # explicit successor; the generation advances before its report
         for row in w.source[0].rows:
             row['timestamp'] = (datetime.fromisoformat(row['timestamp']) + timedelta(hours=1)).isoformat()
         w.source[0].flush()
@@ -748,10 +763,10 @@ def test_readiness_alone_never_proves_the_publication_an_explicit_fresh_carries(
 
 def test_proved_explicit_fresh_adopts_successor_without_a_second_launch(world, monkeypatch):
     w = world
-    _, hand = explicit_proved(w, monkeypatch)
+    request, hand = explicit_proved(w, monkeypatch)
     w.source[0].result()
     w.source[0].finish()
-    w.seat.fresh()
+    service_fresh(w, monkeypatch, request, hand)
     for _ in range(3):
         compaction.tick(w.seat)
     data = compaction.load(w.svc.runtime, w.seat.name)

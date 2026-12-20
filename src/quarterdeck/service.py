@@ -3165,6 +3165,11 @@ class Service:
                 _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), seat, order.id, Store(runtime),
                                                acting=acting)
                 if why is not None:
+                    from . import refresh_attempts
+                    if refresh_attempts.counted(metadata):
+                        # A counted attempt is the act qd fresh once ran itself: its refusal is in the act's own words
+                        # (handoff_refresh.first_check), which a crew seat's refused down also quotes.
+                        return f'refused: {seat.name}: not started fresh on request {order.id}: {why}; nothing was ended'
                     return f'refused: {seat.name}: {why}; no deferred fresh start'
                 if hold is not None and hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown'):
                     hold = idle.check(state, explicit=True, ignore_waiting=True)

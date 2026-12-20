@@ -1166,6 +1166,14 @@ def cmd_fresh_ready(args: argparse.Namespace) -> str:
 
 
 @lifecycle.explicit()
+def direct_contract(seat) -> bool:
+    """Whether qd fresh answers a counted start as the act itself does (servicectl.request_counted's ``direct``):
+    for an idle seat asked from an ordinary shell, where the act once ran in this process. A working seat, or a tended
+    ship's actor, reads the queued request's answer as it always did."""
+    from . import tended_access
+    return tended_access.actor() is None and seat.is_working() is False
+
+
 def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, release=False, *,
              approval_form=False, approval=None) -> str:
     """Retain known-idle manual recovery; working seats use the service's queued proof. ``release`` is the
@@ -1221,10 +1229,13 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
         from . import refresh_attempts
         # A plain repeat while still on the bound act finds that attempt first, before the selection below, which may
         # now hold on the act's own unsettled start: it joins the same attempt, or is refused as a conflict.
-        origin = request_queue.launch_binding(seat)
-        countable = bool(getattr(seat.spec, 'fresh_after_compactions', None) or getattr(seat.spec, 'refresh', None))
-        bound = [entry for entry in (refresh_attempts.lookup(ship.runtime, seat.name) if countable else ())
-                 if entry['phase'] not in refresh_attempts.SETTLED and entry.get('origin') == origin]
+        spec = getattr(seat, 'spec', None)
+        countable = bool(getattr(spec, 'fresh_after_compactions', None) or getattr(spec, 'refresh', None))
+        open_ = [entry for entry in (refresh_attempts.lookup(ship.runtime, seat.name) if countable else ())
+                 if entry['phase'] not in refresh_attempts.SETTLED]
+        # The launch is read only where an open attempt could be bound to it: an ordinary path reads nothing new.
+        origin = request_queue.launch_binding(seat) if open_ else None
+        bound = [entry for entry in open_ if entry.get('origin') == origin]
         if len(bound) > 1:
             raise ShipError(f'{seat.name}: more than one pending counted fresh-start attempt names its launch; held, '
                             'nothing filed')
@@ -1238,7 +1249,8 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
                                 'cannot be joined; held, nothing filed')
             return service.request_counted(ship.runtime, dict(seat=seat.name, resume=False, **word), dict(
                 caller=tended_access.caller(), origin=origin, expected_handoff=entry.get('handoff'),
-                counted_request=entry.get('counted_request'), counted_record=record), join_only=entry['attempt'])
+                counted_request=entry.get('counted_request'), counted_record=record), join_only=entry['attempt'],
+                direct=direct_contract(seat))
         candidate, why = handoff_refresh.explicit_handoff(seat, post.Store(ship.runtime))
         if candidate is not None:
             counted = candidate[1].id
@@ -1246,13 +1258,16 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
             if record is None:
                 raise ShipError(f'{seat.name}: its record is not joined to the counted handoff launch; nothing filed')
             # Always the service, an idle seat included: the published request is the one filing point, and from it
-            # the service alone owns the act. No direct start, and no fallback to one on any uncertainty.
+            # the service alone owns the act. No direct start, and no fallback to one on any uncertainty. An idle
+            # seat keeps qd fresh's own contract for the answer: a refusal raises, as the act itself raised.
             return service.request_counted(ship.runtime, dict(seat=seat.name, resume=False, **word), dict(
-                caller=tended_access.caller(), origin=origin, expected_handoff=counted,
-                counted_request=candidate[0].id, counted_record=record))
+                caller=tended_access.caller(), origin=request_queue.launch_binding(seat) if origin is None else origin,
+                expected_handoff=counted, counted_request=candidate[0].id, counted_record=record),
+                direct=direct_contract(seat))
         elif why == handoff_refresh.COUNTED_UNSETTLED:
             from . import end_proof
-            raise end_proof.Held(end_proof.words(seat, 'fresh', handoff_refresh.unsettled_words(seat) or why,
+            unsettled = handoff_refresh.unsettled_words(seat)
+            raise end_proof.Held(end_proof.words(seat, 'fresh', f'{why}. {unsettled}' if unsettled else why,
                                                  look=False))
     if counted is None:  # ordinary explicit recovery retains the actor's existing authority
         write_bound.lift(ship.runtime, seat.name, f"qd {'restart' if resume else 'fresh'} by {caller_of(ship)}")

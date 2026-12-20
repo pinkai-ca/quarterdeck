@@ -1010,9 +1010,11 @@ COUNTED_CONFLICT = ('a counted fresh start of {seat} on handoff {handoff} is alr
 
 def counted_name(runtime, seat, now):
     """A request name for a counted attempt that no queue file, metadata or retained attempt record has used: the
-    ordinary name (time of day and pid) repeats across days, so retained identities count as taken."""
+    ordinary name (time of day and pid) repeats across days, so retained identities count as taken. A random part
+    keeps a name from repeating one that left no trace at all (a request gone with no record), so that no later attempt
+    is ever taken for it."""
     from . import refresh_attempts
-    base = request_name('relaunch', now)
+    base = f"{request_name('relaunch', now)}-{secrets.token_hex(4)}"
 
     def taken(candidate):
         return (any(os.path.lexists(runtime / 'requests' / f'{candidate}{suffix}')

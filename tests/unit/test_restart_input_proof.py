@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import cli, compaction, credential, delivery_hold, end_proof, handoff_refresh, post, provenance, quota
-from quarterdeck import request_queue, seat as seatmod, service, write_bound
+from quarterdeck import request_queue, seat as seatmod, service, servicectl, write_bound
 from quarterdeck.harness import queue_witness, record_file
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.codex import CodexHarness
@@ -154,21 +154,29 @@ def stand_in(tmp_path, monkeypatch, *, harness='claude', human=False, version='s
 
 
 def counted_by_service(ship, seat, monkeypatch):
-    """qd fresh files a counted start with the service alone. Here the service is a real one on this stand-in seat:
-    the request is filed exactly as the client files it (request_queue.file_counted), then one service pass takes it
-    and its answer is the client's. Nothing is started by the client."""
-    def request_counted(runtime, data, context, *, join_only=None):
-        state, found = request_queue.file_counted(runtime, data, context, join_only=join_only)
-        if state == 'settled':
-            return f"{data['seat']}: this counted fresh start already ended; nothing filed."
-        svc = Service(ship, seat.tmux)
-        try:
-            monkeypatch.setattr(svc, 'seat', lambda _name: seat)
-            svc.requests()
-        finally:
-            svc.ledger.close()
-        answer = runtime / 'requests' / f'{found}.done'
-        return answer.read_text().rstrip('\n') if answer.exists() else f'unanswered: attempt {found}'
+    """qd fresh files a counted start with the service alone. Here the client is the real one
+    (servicectl.request_counted, with the contract qd fresh gives it) and the service is a real one on this stand-in
+    seat: once the request is filed or joined, one service pass takes it before the client reads its answer. The pass
+    stands in for the service process's own timing alone; nothing is started by the client."""
+    real_request, real_file = servicectl.request_counted, request_queue.file_counted
+
+    def filing(runtime, data, context, **kwargs):
+        state, found = real_file(runtime, data, context, **kwargs)
+        if state != 'settled':
+            svc = Service(ship, seat.tmux)
+            try:
+                monkeypatch.setattr(svc, 'seat', lambda _name: seat)
+                svc.requests()
+            finally:
+                svc.ledger.close()
+        return state, found
+
+    def request_counted(runtime, data, context, **kwargs):
+        with monkeypatch.context() as during:
+            during.setattr(request_queue, 'file_counted', filing)
+            during.setattr(servicectl, 'alive', lambda *a: True)
+            during.setattr(servicectl, 'stale', lambda *a: False)
+            return real_request(runtime, data, context, wait=0, **kwargs)
     return request_counted
 
 
@@ -207,6 +215,17 @@ def direct_restart(r):
 
 def direct_fresh(r):
     return lambda: cli.relaunch(r.ship, 'worker', resume=False)
+
+
+def service_fresh(r):
+    """The counted start dispatched by the real service from its published request, filed with the context qd fresh
+    gives it and read with qd fresh's contract for an idle seat, past the CLI's own choices. A client never starts
+    a counted handoff itself; that refusal has its own test (test_counted_client_fresh)."""
+    candidate, why = handoff_refresh.explicit_handoff(r.seat, post.Store(r.ship.runtime))
+    assert candidate is not None, why
+    return service.request_counted(r.ship.runtime, dict(seat='worker', resume=False), dict(
+        caller=None, origin=request_queue.launch_binding(r.seat), expected_handoff=candidate[1].id,
+        counted_request=candidate[0].id, counted_record=handoff_refresh.joined_record(r.seat)), direct=True)
 
 
 ROUTES = {'qd restart': direct_restart, 'qd fresh': direct_fresh}
@@ -746,14 +765,14 @@ def counting_seat(request, tmp_path, monkeypatch):
                     threshold=request.param == 'compaction')
 
 
-@pytest.mark.parametrize('route', ['qd fresh', 'Seat.fresh'])
+@pytest.mark.parametrize('route', ['qd fresh', 'service'])
 @pytest.mark.parametrize('waiting', WAITING)
 def test_a_counting_handoff_lets_a_fresh_start_go_ahead_over_waiting_input(refresh_seat, monkeypatch, route, waiting):
     r = refresh_seat
     handoff = handed_off(r)
     r.live['screens'] = [WAITING[waiting]]
     monkeypatch.setattr(end_proof, 'require', lambda *a: pytest.fail('the input proof ran on a counting handoff'))
-    proof = direct_fresh(r)() if route == 'qd fresh' else r.seat.fresh()
+    proof = direct_fresh(r)() if route == 'qd fresh' else service_fresh(r)
     assert r.live['killed'] == ['%1'] and len(r.launches) == 1
     lines = proof.splitlines()
     assert went_ahead(handoff) in lines
@@ -766,7 +785,7 @@ def test_a_stale_handoff_with_the_same_input_holds(refresh_seat, waiting):
     handed_off(r, stale=True)
     r.live['screens'] = [WAITING[waiting]]
     with pytest.raises(end_proof.Held, match='handoff is stale'):
-        r.seat.fresh()
+        service_fresh(r)
     assert r.live['killed'] == [] and r.launches == []
 
 
