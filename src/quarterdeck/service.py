@@ -47,7 +47,7 @@ from .provenance import UNKNOWN
 from .post import Attempts, Store
 from .seat import BUSY_HELD, SEAT_HOLDS, BusyHeld, Seat, SelectionChanging, SelectionError, TransitionBusy, UnresolvedSeat, launch_pool_refusal, seats
 from .servicectl import (  # noqa: F401  (the process control, reachable as service.* too)
-    acquire_lock, alive, heartbeat_path, locked, read_heartbeat, remove_heartbeat, request, stale,
+    acquire_lock, alive, heartbeat_path, locked, read_heartbeat, remove_heartbeat, request, request_counted, stale,
     start, stop, write_heartbeat,
 )
 from .ship import Ship, ShipError
@@ -2376,6 +2376,12 @@ class Service:
                         meta['act_dispatched'] = True  # persist with the claim, including across held retries
                     if continuation is None and data.get("kind") != "rebrief":
                         request_queue.claim(path, raw, meta)  # before dispatch: preserve owner and immutable payload
+                        if data.get('kind') == 'relaunch':
+                            from . import refresh_attempts
+                            try:  # the service's first write of a counted attempt: its binding, phase claimed
+                                refresh_attempts.claimed(self.runtime, path, meta, data)
+                            except Exception:
+                                pass  # the claimed queue entry stays its pending identity; its answer settles it
                     # The durable claim excludes cancellation/supersession while dispatch runs.
                     # A seat transition must never hold the global request coordination lock.
                     ownership.close()

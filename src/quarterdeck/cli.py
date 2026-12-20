@@ -129,7 +129,8 @@ def ship_folder(args: argparse.Namespace) -> Path:
             if run is not None and takes_named_ship(args) and ship_selection.is_name(selector):
                 seat = getattr(args, 'seat', None)
                 plain_fresh = (run is cmd_fresh and seat and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', seat)
-                               and args.cancel is None and not args.release)
+                               and args.cancel is None and not args.release
+                               and getattr(args, 'outcome', None) is None)
                 words = ('fresh', seat) if plain_fresh else ('status',)
                 resolved = ship_selection.by_name(selector, verb=words)
                 args.pin_ship_name = True
@@ -406,6 +407,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help='print the counted fresh-start approval form for the sole systems seat; post nothing')
     p.add_argument('--approval',
                    help='the full id of a prior order to ship that approves one counted fresh start')
+    p.add_argument('--outcome', nargs='?', const='', metavar='ATTEMPT',
+                   help="read only: the seat's counted fresh-start attempts, or this one attempt's outcome; files, "
+                        'selects and starts nothing')
     p = verb('cancel', cmd_cancel, 'cancel one request that the service has not yet taken, by its complete id')
     p.add_argument('request', metavar='REQUEST', help='the complete request id')
     p = verb("refresh", cmd_refresh, "start a seat fresh, through the service, on the handoff it posted for an exact "
@@ -1121,6 +1125,13 @@ def cmd_refresh(args: argparse.Namespace) -> str:
 
 
 def cmd_fresh(args: argparse.Namespace) -> str:
+    if getattr(args, 'outcome', None) is not None:
+        if (getattr(args, 'cancel', None) is not None or getattr(args, 'release', False)
+                or getattr(args, 'approval_form', False) or getattr(args, 'approval', None) is not None):
+            raise ShipError('--outcome reads one seat\'s counted fresh-start attempts and takes no other option')
+        from . import refresh_attempts
+        ship = load_ship(args)
+        return refresh_attempts.render(ship.runtime, this_seat(ship, args.seat), args.outcome or None)
     return relaunch(load_ship(args), args.seat, resume=False, cancel=getattr(args, 'cancel', None),
                     release=getattr(args, 'release', False), approval_form=bool(getattr(args, 'approval_form', False)),
                     approval=getattr(args, 'approval', None))
@@ -1207,12 +1218,36 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
             return person_seat_by_service(ship, seat, resume, word, caller)
     counted = None
     if not resume:
+        from . import refresh_attempts
+        # A plain repeat while still on the bound act finds that attempt first, before the selection below, which may
+        # now hold on the act's own unsettled start: it joins the same attempt, or is refused as a conflict.
+        origin = request_queue.launch_binding(seat)
+        countable = bool(getattr(seat.spec, 'fresh_after_compactions', None) or getattr(seat.spec, 'refresh', None))
+        bound = [entry for entry in (refresh_attempts.lookup(ship.runtime, seat.name) if countable else ())
+                 if entry['phase'] not in refresh_attempts.SETTLED and entry.get('origin') == origin]
+        if len(bound) > 1:
+            raise ShipError(f'{seat.name}: more than one pending counted fresh-start attempt names its launch; held, '
+                            'nothing filed')
+        if bound:
+            entry = bound[0]
+            return service.request_counted(ship.runtime, dict(seat=seat.name, resume=False, **word), dict(
+                caller=tended_access.caller(), origin=origin, expected_handoff=entry.get('handoff'),
+                counted_request=entry.get('counted_request'), counted_record=entry.get('joined_record')))
         candidate, why = handoff_refresh.explicit_handoff(seat, post.Store(ship.runtime))
         if candidate is not None:
             counted = candidate[1].id
+            record = handoff_refresh.joined_record(seat)
+            if record is None:
+                raise ShipError(f'{seat.name}: its record is not joined to the counted handoff launch; nothing filed')
+            # Always the service, an idle seat included: the published request is the one filing point, and from it
+            # the service alone owns the act. No direct start, and no fallback to one on any uncertainty.
+            return service.request_counted(ship.runtime, dict(seat=seat.name, resume=False, **word), dict(
+                caller=tended_access.caller(), origin=origin, expected_handoff=counted,
+                counted_request=candidate[0].id, counted_record=record))
         elif why == handoff_refresh.COUNTED_UNSETTLED:
             from . import end_proof
-            raise end_proof.Held(end_proof.words(seat, 'fresh', why, look=False))
+            raise end_proof.Held(end_proof.words(seat, 'fresh', handoff_refresh.unsettled_words(seat) or why,
+                                                 look=False))
     if counted is None:  # ordinary explicit recovery retains the actor's existing authority
         write_bound.lift(ship.runtime, seat.name, f"qd {'restart' if resume else 'fresh'} by {caller_of(ship)}")
         if not resume:
@@ -1220,10 +1255,9 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
 
     def ask_service():
         origin = request_queue.launch_binding(seat)
-        expected = dict(expected_handoff=counted) if counted is not None else {}
         try:
             return service.request(ship.runtime, 'relaunch', seat=seat.name, resume=resume, **word,
-                                   caller=tended_access.caller(), origin=origin, **expected)
+                                   caller=tended_access.caller(), origin=origin)
         except ShipError:
             if not resume or service.alive(ship.runtime):
                 raise
@@ -1248,10 +1282,7 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
                 proof = seat.restart()
             else:
                 with post.holder('fresh start'):
-                    if counted is not None:
-                        proof = seat.fresh(explicit=getattr(seat, 'withdrawn_pool', None) is not None,
-                                           counted=counted)
-                    elif getattr(seat, 'withdrawn_pool', None) is not None:
+                    if getattr(seat, 'withdrawn_pool', None) is not None:
                         proof = seat.fresh(explicit=True)
                     else:
                         proof = seat.fresh()

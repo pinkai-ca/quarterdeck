@@ -616,7 +616,15 @@ def hold(path, data, dimension, reason):
 
 
 def answer(path, proof):
-    """Return the start of successful publication. The client can see the file before replace_file returns."""
+    """Return the start of successful publication. The client can see the file before replace_file returns.
+
+    A counted attempt's outcome is saved first (refresh_attempts.settle), while the queue's evidence of it still
+    stands. A failure to save it never stops the answer: nothing is replayed, and the outcome then reads unknown."""
+    try:
+        from . import refresh_attempts
+        refresh_attempts.settle(path.parent.parent, path, proof)
+    except Exception:
+        pass
     at = datetime.now(timezone.utc)
     durable.replace_file(path.with_suffix('.done'), proof + '\n')
     return at
@@ -952,7 +960,8 @@ def enqueue(runtime, kind, data, *, name=None):
     data = dict(data)
     context = {}
     if kind == 'relaunch':
-        for key in ('caller', 'origin', 'expected_handoff'):
+        # A counted attempt's binding (file_counted) rides in the metadata alone, beside the caller and launch.
+        for key in ('caller', 'origin', 'expected_handoff', 'attempt', 'counted_request', 'counted_record'):
             if key in data:
                 context[key] = data.pop(key)
         data.pop('requested_at', None)  # never the filer's: the asked time is stamped here
@@ -988,3 +997,66 @@ def enqueue(runtime, kind, data, *, name=None):
         durable.replace_file(path, payload)
     act_timing(path, kind, 'published', at=at)
     return path
+
+
+COUNTED_CONFLICT = ('a counted fresh start of {seat} on handoff {handoff} is already filed as attempt {attempt} '
+                    'by another caller, with other options or against another joined record; nothing filed')
+
+
+def counted_name(runtime, seat, now):
+    """A request name for a counted attempt that no queue file, metadata or retained attempt record has used: the
+    ordinary name (time of day and pid) repeats across days, so retained identities count as taken."""
+    from . import refresh_attempts
+    base = request_name('relaunch', now)
+
+    def taken(candidate):
+        return (any(os.path.lexists(runtime / 'requests' / f'{candidate}{suffix}')
+                    for suffix in ('.json', '.done', '.claimed'))
+                or os.path.lexists(state_path(runtime / 'requests' / f'{candidate}.json'))
+                or os.path.lexists(refresh_attempts.path(runtime, seat, candidate)))
+    name, number = base, 1
+    while taken(name):
+        number += 1
+        name = f'{base}-{number}'
+    return name
+
+
+def file_counted(runtime, data, context, *, wait=None):
+    """File one counted fresh-start attempt, or find the one already filed for the same act, under the seat's own post
+    admission: the lookup, the name, the metadata and the publication are one step that no other filer can enter.
+
+    Returns ('filed', name), ('pending', name) for the same act already filed by this same caller with the same options
+    and joined record, or ('settled', entry) for the same act already ended (a refusal that left it unspent excepted:
+    that act may be filed again, as a new attempt). The same act filed by another caller, with other options or against
+    another joined record is refused, and nothing is filed. The caller's own status is proved here, for this filing or
+    join, from this process (own_proof); a stored one grants nothing."""
+    from . import refresh_attempts
+    seat = data['seat']
+    mine = dict(seat=seat, counted_request=context.get('counted_request'), handoff=context.get('expected_handoff'),
+                origin=context.get('origin'), joined_record=context.get('counted_record'))
+    caller = context.get('caller')
+    own = caller is not None and caller == seat and own_proof(seat, context.get('origin')) is not None
+    release = data.get('release') is True
+    with post.own_admission(runtime, seat, wait=wait):
+        entries = refresh_attempts.lookup(runtime, seat)
+        same = [entry for entry in entries if refresh_attempts.target(entry) == refresh_attempts.target(mine)]
+        open_ = [entry for entry in same if entry['phase'] not in refresh_attempts.SETTLED]
+        if len(open_) > 1:
+            raise ShipError(f'{seat}: more than one pending attempt names the same counted fresh start; held, '
+                            'nothing filed')
+        if open_:
+            entry = open_[0]
+            if (refresh_attempts.identity(entry) != refresh_attempts.identity(mine) or entry.get('caller') != caller
+                    or entry.get('own') is not own or entry.get('release') is not release):
+                raise ShipError(COUNTED_CONFLICT.format(seat=seat, handoff=mine['handoff'], attempt=entry['attempt']))
+            return 'pending', entry['attempt']
+        ended = [entry for entry in same if not (entry['phase'] == 'refused' and entry.get('unspent') is True)]
+        if ended:
+            return 'settled', ended[-1]
+        pending_count = sum(entry['phase'] not in refresh_attempts.SETTLED for entry in entries)
+        if pending_count >= refresh_attempts.BOUND:
+            raise ShipError(f'{seat}: {refresh_attempts.BOUND} counted fresh-start attempts are unresolved; held, '
+                            'nothing filed')
+        name = counted_name(runtime, seat, datetime.now())
+        enqueue(runtime, 'relaunch', {**data, **context, 'attempt': name}, name=name)
+        return 'filed', name

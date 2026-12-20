@@ -599,6 +599,37 @@ def explicit_handoff(seat, store=None, *, expected=None, own=None, uses=None, re
     return candidate, why
 
 
+HOLDS_UNTIL = ('It holds {seat} until a later launch of it is recorded and up, or, more than ten minutes after it '
+               'began, until the very same original process is still running and up with no relaunch pending.')
+STAYS_USED = ('Separately, request {order} stays used: it cannot be used again unless its saved result is a refusal '
+              'that left it unspent.')
+
+
+def unsettled_words(seat, request_id=None) -> str | None:
+    """The plain words for this seat's unsettled fresh start, or None: one that still holds the seat (_open_use), or
+    one for REQUEST_ID that never settled though it no longer holds the seat. Which start, then each of the two
+    separate conditions that applies, as _open_use and check apply them. Neither elapsed time nor a newer handoff is
+    said to release anything, and no notice or error text is quoted."""
+    try:
+        mine = [use for use in records(seat.ship.runtime) if use.get('seat') == seat.name]
+        holding = [use for use in mine if _open_use(use, seat)]
+        unsettled = [use for use in mine if request_id is not None and use.get('order') == request_id
+                     and use.get('phase') in ('starting', 'failed', 'unknown')]
+    except Exception:
+        return f'{seat.name}: its fresh start records cannot be read, so whether a start of it is unsettled is unknown'
+    uses = holding or unsettled
+    if not uses:
+        return None
+    use = max(uses, key=lambda item: (str(item.get('at')), str(item.get('order'))))
+    if use.get('phase') == 'unknown':
+        return f"{seat.name}: a fresh start record {use.get('order')} cannot be read, so it holds {seat.name}"
+    words = (f"{seat.name}: a fresh start on handoff {use.get('handoff')} for request {use.get('order')}, begun "
+             f"{use.get('at')}, is not settled.")
+    if holding:
+        words += ' ' + HOLDS_UNTIL.format(seat=seat.name)
+    return f"{words} {STAYS_USED.format(order=use.get('order'))}"
+
+
 def ordinary_fresh_notice(seat) -> str | None:
     """Hold a claim or an armed reply. Otherwise explain what ordinary recovery leaves behind."""
     from . import compaction, end_proof
@@ -628,6 +659,9 @@ def ordinary_fresh_notice(seat) -> str | None:
         replies = post.Store(seat.ship.runtime).replies(request)
     for reply in reversed(replies):
         if (reply.kind, reply.sender, reply.to) == ('order', seat.name, seat.name):
+            if (unsettled := unsettled_words(seat, request.id)) is not None:
+                # The reply was published; a start on it is what stands unsettled. Say that, never a publication fault.
+                raise end_proof.Held(f'{unsettled} Nothing was ended.')
             raise end_proof.Held(f'{seat.name}: its reply {reply.short} to its compaction request {request.short} '
                                  'is not proved by its publication for this fresh start; nothing was ended')
     return f'{seat.name}: no reply posted to its compaction request {request.short}. Readiness cleared.'
@@ -1725,6 +1759,11 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         if remote_input:
             use['remote_input'] = remote_input
         _save(service.runtime, use)  # one use, saved before the notice and the stop
+        from . import refresh_attempts
+        try:  # the counted attempt that carried this act is started from here
+            refresh_attempts.started(service.runtime, getattr(acting, 'request', None))
+        except Exception:
+            pass
     except Exception as error:
         _end('notice')
         if approved_act:

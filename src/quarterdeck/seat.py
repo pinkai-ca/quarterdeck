@@ -3638,6 +3638,11 @@ class Seat:
                 if proving_input and (counted is not None or getattr(self, 'acting_request', None) is None):
                     store = post.Store(self.ship.runtime)
                     candidate, why = handoff_refresh.explicit_handoff(self, store, expected=counted)
+                    if candidate is not None and getattr(self, 'acting_request', None) is None and counted_act is None:
+                        # A counted handoff is the service's alone, from its published request: a start with no request
+                        # of the service behind it never runs one, even where it began as ordinary recovery.
+                        raise end_proof.Held(f'{self.name}: its counted handoff {candidate[1].id} goes through the '
+                                             'service; nothing was ended')
                     if candidate is not None:
                         proof = self._fresh_with_counted_handoff(store, candidate, start, counted_record, counted_act)
                     elif counted is not None or why == handoff_refresh.COUNTED_UNSETTLED:

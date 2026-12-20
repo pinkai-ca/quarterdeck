@@ -149,7 +149,27 @@ def stand_in(tmp_path, monkeypatch, *, harness='claude', human=False, version='s
     monkeypatch.setattr(quota, 'refresh', lambda *a: None)
     monkeypatch.setattr(quota, 'refresh_declared', lambda *a: None)
     monkeypatch.setattr(cli, 'seat_of', lambda ship_, name: seat)
+    monkeypatch.setattr(service, 'request_counted', counted_by_service(ship, seat, monkeypatch))
     return SimpleNamespace(seat=seat, ship=ship, source=source, live=live, launches=launches)
+
+
+def counted_by_service(ship, seat, monkeypatch):
+    """qd fresh files a counted start with the service alone. Here the service is a real one on this stand-in seat:
+    the request is filed exactly as the client files it (request_queue.file_counted), then one service pass takes it
+    and its answer is the client's. Nothing is started by the client."""
+    def request_counted(runtime, data, context):
+        state, found = request_queue.file_counted(runtime, data, context)
+        if state == 'settled':
+            return f"{data['seat']}: this counted fresh start already ended; nothing filed."
+        svc = Service(ship, seat.tmux)
+        try:
+            monkeypatch.setattr(svc, 'seat', lambda _name: seat)
+            svc.requests()
+        finally:
+            svc.ledger.close()
+        answer = runtime / 'requests' / f'{found}.done'
+        return answer.read_text().rstrip('\n') if answer.exists() else f'unanswered: attempt {found}'
+    return request_counted
 
 
 @pytest.fixture

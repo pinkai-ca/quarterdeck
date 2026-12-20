@@ -878,6 +878,54 @@ def unanswered(name: str, kind: str, late, row: str | None, hint: str | None = N
     return ' '.join(words) + (f'\ncancel: {hint}' if hint else '')
 
 
+def request_counted(runtime: Path, data: dict, context: dict) -> str:
+    """A counted fresh start, by the service alone: file it, or find the same act already filed (request_queue.
+    file_counted), and wait for its answer. With the service down nothing is filed; an attempt already on file is
+    only named, read only. Every answer that is not the act's own names the attempt, and qd fresh SEAT --outcome
+    reads it later: the lookup grants nothing."""
+    from . import refresh_attempts, request_queue
+    seat = data['seat']
+    want = (seat, context.get('counted_request'), context.get('expected_handoff'), context.get('origin'))
+    if not alive(runtime):
+        known = [entry for entry in refresh_attempts.lookup(runtime, seat) if refresh_attempts.target(entry) == want]
+        named = ''.join(f'\n{refresh_attempts.line(entry)}' for entry in known)
+        raise ShipError(f'service down; qd up restarts it; nothing filed{named}')
+    state, found = request_queue.file_counted(runtime, data, context)
+    if state == 'settled':
+        return (f'{seat}: this counted fresh start already ended; nothing filed.\n{refresh_attempts.line(found)}\n'
+                f'qd fresh {seat} --outcome {found["attempt"]} reads it again.')
+    name = found
+    path = runtime / 'requests' / f'{name}.json'
+    answer = path.with_suffix('.done')
+    joined = (f'{seat}: attempt {name}, already filed for this counted fresh start, is the one waited on.\n'
+              if state == 'pending' else '')
+
+    def recorded():
+        try:
+            record = refresh_attempts._existing(runtime, seat, name)
+        except (OSError, ValueError, ShipError):
+            return None
+        return record if record is not None and record['phase'] in refresh_attempts.SETTLED else None
+
+    deadline = time.monotonic() + ANSWER_SECONDS
+    while time.monotonic() < deadline:
+        if (proof := _answered(answer, path, name, final=False)) is not None:
+            request_queue.act_timing(path, 'relaunch', 'observed')
+            return joined + proof
+        if (record := recorded()) is not None and not answer.exists():
+            # Another waiter consumed the answer: the outcome the service saved before answering stands.
+            return f'{joined}{seat}: {refresh_attempts.line(record)}'
+        time.sleep(0.1)
+    if (proof := _answered(answer, path, name, final=True)) is not None:
+        request_queue.act_timing(path, 'relaunch', 'observed')
+        return joined + proof
+    if (record := recorded()) is not None:
+        return f'{joined}{seat}: {refresh_attempts.line(record)}'
+    request_queue.act_timing(path, 'relaunch', 'timeout')
+    return (joined + unanswered(name, 'relaunch', stale(runtime), None)
+            + f'\nattempt: {name}; qd fresh {seat} --outcome {name} reads its outcome')
+
+
 def request(runtime: Path, kind: str, **data) -> str:
     """File a request and wait for the service's answer; refuse when no service owns the ship."""
     if not alive(runtime):
