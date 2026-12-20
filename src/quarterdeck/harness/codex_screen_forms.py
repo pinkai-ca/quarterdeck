@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import re
 
 from .capabilities import ProviderWaitScreen
+from .codex import FramedScreen  # codex imports this module only lazily, inside functions: no cycle at load
 from .types import Screen
 
 
@@ -102,7 +103,10 @@ class PlainRestCapture(Screen):
 def plain_capture(screen, pane, read_launch):
     """The Door's capture as a PlainRestCapture, or None: only a plain Screen (never framed, never another form),
     empty and not working, nothing unknown, interrupted, starting, fresh or queued, from a live pane of exactly the
-    measured geometry, whose launch is exactly the measured version on that same pane and process."""
+    measured geometry, whose launch is exactly the measured version on that same pane and process. A matched framed
+    composer is given to framed_capture instead, under the same conditions; any other form is None."""
+    if type(screen) is FramedScreen:
+        return framed_capture(screen, pane, read_launch)
     if (type(screen) is not Screen or screen.box != '' or screen.working is not False or screen.unknown
             or screen.interruption is not None or screen.starting or screen.fresh is not None or screen.queued):
         return None
@@ -122,6 +126,54 @@ def plain_capture(screen, pane, read_launch):
     if key is None or key[3] != PLAIN_REST_VERSION or key[:2] != (pane_id, pane_pid):
         return None
     return PlainRestCapture(**vars(screen), frame_width=width, version=key[3], launch_key=key)
+
+
+@dataclass(frozen=True)
+class FramedRestCapture(FramedScreen):
+    """A matched framed, empty, not-working composer the Door captured from a pane of exactly the measured geometry,
+    in a launch of exactly the measured version: the frame's own width is the pane's, and the launch is bound to it.
+    Still a FramedScreen, so every framed reading (its status, its controls) reads it as before."""
+
+    version: str = ''
+    launch_key: tuple = ()
+
+
+def framed_capture(screen, pane, read_launch):
+    """The Door's capture of a matched framed composer as a FramedRestCapture, or None: the same conditions as
+    plain_capture (empty, not working, nothing unknown, interrupted, starting, fresh or queued; every pane fact
+    present; the measured geometry and row count; the launch exactly the measured version on that pane and process),
+    and the frame's width exactly the pane's. The launch is read only for a screen already in the measured shape above
+    the frame (framed_shape), so no other framed screen gains a launch read; every property of the framed reading is
+    kept as it was."""
+    if (type(screen) is not FramedScreen or screen.box != '' or screen.working is not False or screen.unknown
+            or screen.interruption is not None or screen.starting or screen.fresh is not None or screen.queued):
+        return None
+    facts = tuple(getattr(pane, name, None) for name in ('id', 'pid', 'width', 'height', 'dead', 'in_mode'))
+    pane_id, pane_pid, width, height, dead, in_mode = facts
+    if (pane_id is None or pane_pid is None or dead is not False or in_mode is not False
+            or (width, height) != PLAIN_REST_GEOMETRY or screen.frame_width != width):
+        return None
+    if len(screen.text.removesuffix('\n').split('\n')) != PLAIN_REST_GEOMETRY[1] or not framed_shape(screen.text):
+        return None
+    try:
+        launch = read_launch()
+    except (OSError, ValueError):
+        return None
+    key = launch_key(launch)
+    if key is None or key[3] != PLAIN_REST_VERSION or key[:2] != (pane_id, pane_pid):
+        return None
+    return FramedRestCapture(**vars(screen), version=key[3], launch_key=key)
+
+
+def framed_shape(text) -> bool:
+    """The rows above the frame in the measured framed answer rest, without the record: blank, the completed-work
+    header, blank, one '• ' row, blank, as the last ten rows' first five. A cheap pre-check before any launch read;
+    framed_reply_rest proves the whole form."""
+    rows = [row.rstrip(' ') for row in text.removesuffix('\n').split('\n')]
+    if len(rows) < 10:
+        return False
+    gap, header, gap2, answer, gap3 = rows[-10:-5]
+    return not gap and not gap2 and not gap3 and bool(FRAMED_HEADER.fullmatch(header)) and answer.startswith('• ')
 
 
 def launch_key(launch):
@@ -149,12 +201,20 @@ def plain_rest(screen, state, version, launched):
     if (state is None or state.turn_open is not False or state.pending_tools is not None or state.active_tools
             or state.open_tool is not None or state.queued != () or state.queue_error):
         return None
-    return () if plain_rest_capture(screen, version, launched) else None
+    if type(screen) is FramedRestCapture:
+        return () if framed_reply_rest(screen, state, version, launched) else None
+    if plain_rest_capture(screen, version, launched):
+        return ()
+    # The one other measured plain form: an earlier incoming list item at the top, whose platform name holds the
+    # terminal word. Only the record proves it (history_item), and only that one match is passed over.
+    return () if plain_rest_capture(screen, version, launched, history=history_item(screen, state)) else None
 
 
-def plain_rest_capture(screen, version, launched) -> bool:
+def plain_rest_capture(screen, version, launched, *, history=False) -> bool:
     """Whether the Door's capture of the current launch is exactly 0.177.1's measured plain empty rest, as plain_rest
-    reads it, without the record: the launch, the capture's type, version and geometry, and every row (above)."""
+    reads it, without the record: the launch, the capture's type, version and geometry, and every row (above).
+    HISTORY True, which only plain_rest passes and only on history_item's proof from the record, passes over the one
+    terminal word at the end of row 1; every other check, on every row, row 1 included, is unchanged."""
     from .codex import (ACTIVITY, ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, FAST_STATUS_LINE, PLACEHOLDER,
                         STATUS_LINE, UNFRAMED_FOOTER, WORKING, _status_wrapped)
     from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
@@ -182,10 +242,114 @@ def plain_rest_capture(screen, version, launched) -> bool:
     if (not STATUS_LINE.match(status) or FAST_STATUS_LINE.match(status) or not status.startswith('  ')
             or status.startswith('   ') or not _status_wrapped([status], width)):
         return False
-    for row in rows:
-        if (COMPOSER_RULE.fullmatch(row.strip(' ')) or COUNT_FRAGMENT.search(row) or TERMINAL_WORD.search(row)
+    for at, row in enumerate(rows):
+        terminal = row.removesuffix(HISTORY_PLATFORM) if history is True and at == 0 else row
+        if (COMPOSER_RULE.fullmatch(row.strip(' ')) or COUNT_FRAGMENT.search(row) or TERMINAL_WORD.search(terminal)
                 or ACTIVITY.match(row) or ACTIVITY_ELAPSED.search(row) or WORKING.search(row)
                 or 'esc to interrupt' in row or any(header in row for header in CODEX_PREVIEW)
+                or row.lstrip(' ').startswith(CODEX_ITEM)):
+            return False
+    return True
+
+
+# The measured plain form with history at its top: an earlier incoming Markdown list item, drawn by 0.177.1's
+# incoming-message cell ('› ' marker and a two-space prefix, so a list item reads '  • ' and its continuation four
+# spaces; rust-v0.177.1 history_cell/messages.rs), wrapped once, its first row ending in this platform name.
+HISTORY_BULLET, HISTORY_CONTINUATION = '  • ', '    '
+HISTORY_PLATFORM = ' Windows Terminal'
+HISTORY_CELL_MARGIN = 3  # the incoming cell wraps its body at the pane's width less its prefix and a right margin
+
+
+def history_item(screen, state) -> bool:
+    """Whether the capture's top two rows are one earlier incoming list item the record holds, wrapped once, the
+    first ending in HISTORY_PLATFORM: the one plain form whose terminal word is no terminal. Exactly: row 1 the
+    bullet row, row 2 its one continuation, row 3 blank; the one TERMINAL_WORD match of either row is row 1's, at its
+    end, inside HISTORY_PLATFORM; the break is FirstFit's (the second row's first word would not have fitted on the
+    first row at the cell's wrap width); and '- ' plus the two rows' text, joined by one space, is a whole line of the
+    input of exactly one completed turn (Turn.input, the turn's first incoming message). A tool's output or
+    compaction material holding the same line is never a witness. A match proves the record holds that input; it
+    does not prove which historical event drew the rows, which is why only this one shape is read."""
+    from .types import _cells
+    if type(screen) is not PlainRestCapture or state is None:
+        return False
+    rows = [row.rstrip(' ') for row in screen.text.removesuffix('\n').split('\n')]
+    if len(rows) < 3 or rows[2] != '':
+        return False
+    first, second = rows[0], rows[1]
+    if (not first.startswith(HISTORY_BULLET) or not first.endswith(HISTORY_PLATFORM)
+            or not second.startswith(HISTORY_CONTINUATION) or second[len(HISTORY_CONTINUATION):][:1] in ('', ' ')
+            or first[len(HISTORY_BULLET):][:1] in ('', ' ')):
+        return False
+    if len(TERMINAL_WORD.findall(first)) != 1 or TERMINAL_WORD.search(second):
+        return False
+    wrap = screen.frame_width - HISTORY_CELL_MARGIN
+    body, rest = first[2:], second[2:]  # the cell's two-space prefix, then the rendered item
+    word = second[len(HISTORY_CONTINUATION):].split(' ')[0]
+    widths = _cells(body), _cells(rest), _cells(word)
+    if None in widths or widths[0] > wrap or widths[1] > wrap or widths[0] + 1 + widths[2] <= wrap:
+        return False
+    item = '- ' + first[len(HISTORY_BULLET):] + ' ' + second[len(HISTORY_CONTINUATION):]
+    holding = [turn for turn in state.completed_turns
+               if isinstance(turn.input, str) and item in turn.input.split('\n')]
+    return len(holding) == 1 and holding[0].input.split('\n').count(item) == 1
+
+
+# 0.177.1's framed rest after a short answer, as measured at 319 by 77: the completed-work header, the answer's one row.
+FRAMED_HEADER = re.compile(r'▸ Worked for [1-9]\d*s • (?:[1-9]|1[0-2]):[0-5]\d (?:AM|PM)')
+INLINE_CODE = re.compile(r'[^`\n]*`[^`\n]+`[^`\n]*')
+
+
+def framed_reply_rest(screen, state, version, launched) -> bool:
+    """Whether the Door's framed capture of the current launch is exactly 0.177.1's measured framed rest after a
+    short answer, the answer being the record's own: () for plain_rest, settling the record's unknown tool state.
+
+    The capture: a FramedRestCapture of the measured version and geometry, its launch exactly the current one, ASCII
+    right padding, no row wider than the pane. Its last ten rows, exactly: blank; the completed-work header
+    (FRAMED_HEADER, its seconds form alone); blank; '• ' and the answer on one row; blank; the frame's full-width rule;
+    the placeholder; the same rule; one standard status row indented two (never the fast tier, the status line's own
+    form); the agents footer. No other rule, and no count, terminal word, activity or activity time, working sign,
+    interrupt marker, queue preview or item on any row. The answer: the reply of the record's last turn, which is
+    completed and successful, on one line, holding exactly one inline code span, whose two backticks the screen does
+    not draw; nothing else of Markdown is removed. Anything else is False: the record's unknown stands."""
+    from .codex import (ACTIVITY, ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, FAST_STATUS_LINE, PLACEHOLDER,
+                        STATUS_LINE, UNFRAMED_FOOTER, WORKING, _status_wrapped)
+    from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
+    from .types import _cells
+
+    width, height = PLAIN_REST_GEOMETRY
+    if (version != PLAIN_REST_VERSION or type(screen) is not FramedRestCapture or screen.version != version
+            or screen.frame_width != width or screen.box != '' or screen.working is not False or screen.unknown
+            or screen.interruption is not None or screen.starting or screen.fresh is not None or screen.queued):
+        return False
+    current = launch_key(launched)
+    if current is None or screen.launch_key != current or current[3] != version:
+        return False
+    turns = state.completed_turns
+    last = turns[-1] if turns else None
+    if (last is None or last.successful is not True or state.turns is None or last.index != state.turns - 1
+            or not isinstance(last.reply, str) or not INLINE_CODE.fullmatch(last.reply)):
+        return False
+    rendered = last.reply.replace('`', '')
+    raw = screen.text.removesuffix('\n').split('\n')
+    if len(raw) != height or any(row.rstrip(' ') != row.rstrip() for row in raw):
+        return False
+    if any(_cells(row) is None or _cells(row) > width for row in raw):
+        return False
+    rows = [row.rstrip(' ') for row in raw]
+    gap, header, gap2, answer, gap3, rule, composer, rule2, status, footer = rows[-10:]
+    if gap or gap2 or gap3 or not FRAMED_HEADER.fullmatch(header) or answer != '• ' + rendered:
+        return False
+    if (not COMPOSER_RULE.fullmatch(rule) or _cells(rule) != width or rule2 != rule
+            or composer != '› ' + PLACEHOLDER or footer != UNFRAMED_FOOTER):
+        return False
+    if (not STATUS_LINE.match(status) or FAST_STATUS_LINE.match(status) or not status.startswith('  ')
+            or status.startswith('   ') or not _status_wrapped([status], width)):
+        return False
+    for at, row in enumerate(rows):
+        if ((COMPOSER_RULE.fullmatch(row.strip(' ')) and at not in (height - 5, height - 3))
+                or COUNT_FRAGMENT.search(row) or TERMINAL_WORD.search(row)
+                or ACTIVITY.match(row) or ACTIVITY_ELAPSED.search(row) or WORKING.search(row)
+                or 'esc to interrupt' in row or any(header_ in row for header_ in CODEX_PREVIEW)
                 or row.lstrip(' ').startswith(CODEX_ITEM)):
             return False
     return True

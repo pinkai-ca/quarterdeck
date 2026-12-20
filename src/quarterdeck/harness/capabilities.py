@@ -33,7 +33,8 @@ def startup_animation_reader(harness: str):
 
 
 def plain_capture_reader(harness: str):
-    """Optional Door-side witness of a measured plain composer's geometry, bound to its launch (codex_screen_forms)."""
+    """Optional Door-side witness of a measured composer's geometry, plain or framed, bound to its launch
+    (codex_screen_forms)."""
     if harness == "codex":
         from .codex_screen_forms import plain_capture
         return plain_capture
@@ -41,7 +42,8 @@ def plain_capture_reader(harness: str):
 
 
 def plain_rest_reader(harness: str):
-    """Optional reading of a measured plain, empty rest that settles a record's unknown tool state (idle.second)."""
+    """Optional reading of a measured empty rest, plain or framed, that settles a record's unknown tool state
+    (idle.second)."""
     if harness == "codex":
         from .codex_screen_forms import plain_rest
         return plain_rest
