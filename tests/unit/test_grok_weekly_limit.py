@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import timedelta
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -50,11 +51,20 @@ def launch():
                     'first', None, ['grok'], '1.0.77', 'grok', start='1')
 
 
+def dialog(text, pane, current):
+    match = grok_screen.weekly_dialog(grok_screen.read(text), pane, lambda: current)
+    if match is None:
+        return None
+    limit, snapshot = match
+    assert snapshot is current
+    return limit
+
+
 @pytest.mark.parametrize('index', range(len(ROWS)))
 def test_each_row_has_to_be_in_position(index):
     rows = list(ROWS)
     rows[index] += 'x'
-    assert grok_screen.weekly_dialog(frame(rows), PANE, launch()) is None
+    assert dialog(frame(rows), PANE, launch()) is None
 
 
 @pytest.mark.parametrize('text', [
@@ -67,19 +77,19 @@ def test_each_row_has_to_be_in_position(index):
     frame(('  │ ❯ You hit your weekly limit.', '  ╰── Grok 4 (high) · always-approve ─╯')),
 ])
 def test_near_matches_scrollback_and_composer_text_do_not_prove_a_limit(text):
-    assert grok_screen.weekly_dialog(text, PANE, launch()) is None
+    assert dialog(text, PANE, launch()) is None
 
 
 def test_geometry_and_live_version_belong_to_the_dialog():
     current = launch()
     for pane in (replace(PANE, width=320), replace(PANE, height=25), replace(PANE, in_mode=True),
                  replace(PANE, dead=True), replace(PANE, pid=102), replace(PANE, id='%2')):
-        assert grok_screen.weekly_dialog(frame(), pane, current) is None
+        assert dialog(frame(), pane, current) is None
     for other in (None, replace(current, version=None), replace(current, version='1.0.78'),
                   replace(current, harness=None)):
-        assert grok_screen.weekly_dialog(frame(), PANE, other) is None
+        assert dialog(frame(), PANE, other) is None
     styled = frame().replace('weekly', '\x1b[1mweekly\x1b[0m')
-    assert grok_screen.weekly_dialog(styled, PANE, current).quota == 'weekly limit reached'
+    assert dialog(styled, PANE, current).quota == 'weekly limit reached'
 
 
 def event(kind, **fields):
@@ -280,6 +290,35 @@ def moved(r, target='second'):
     assert r.seat.launched().harness == 'codex' and r.seat.launched().resume is None
     assert len(r.launches) == 1 and r.retired == [('%1', 101)]
     assert not hasattr(r.seat, '_pool_recheck')
+
+
+def test_nonweekly_frames_do_not_read_the_launch(route, monkeypatch):
+    door = Door(route.seat)
+    read_launch = Mock(wraps=route.seat.launched)
+    monkeypatch.setattr(route.seat, 'launched', read_launch)
+    for pane, text in ((replace(PANE, width=112), 'ordinary'),
+                       (PANE, frame().replace('Shift+x:dismiss', 'Shift+x:dismis?')),
+                       (PANE, frame(ROWS[:-1])), (PANE, '\x1b[8m' + frame())):
+        assert door.read_frame(pane, text).quota is None
+    read_launch.assert_not_called()
+
+
+@pytest.mark.parametrize('changed_pool', [False, True])
+def test_weekly_frame_decodes_once_and_uses_one_launch_for_pool_selection(route, monkeypatch, changed_pool):
+    door = Door(route.seat)
+    selection = route.seat.trusted / trusted_files.POOL
+    assert route.seat.spec.pool_choices and not selection.exists()
+    if changed_pool:
+        selection.write_text('second')
+    read_launch = Mock(wraps=route.seat.launched)
+    decode = Mock(wraps=grok_screen.characters)
+    monkeypatch.setattr(route.seat, 'launched', read_launch)
+    monkeypatch.setattr(grok_screen, 'characters', decode)
+    text = frame().replace('weekly', '\x1b[1mweekly\x1b[0m')
+    screen = door.read_frame(PANE, text)
+    decode.assert_called_once_with(text)
+    read_launch.assert_called_once_with()
+    assert screen.quota == (None if changed_pool else 'weekly limit reached')
 
 
 def test_door_and_status_are_live_only_and_do_not_treat_it_as_a_choice(route):

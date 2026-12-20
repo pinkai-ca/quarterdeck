@@ -898,21 +898,21 @@ _WEEKLY_ROWS = (
 )
 
 
-def weekly_dialog(text, pane, launch):
-    """The measured terminal bottom, including the final blank row and right-aligned submit hint."""
-    if (getattr(pane, 'width', None) != 319 or getattr(launch, 'version', None) != '1.0.77'
-            or getattr(launch, 'harness', None) != 'grok' or pane.id != launch.pane
-            or pane.pid != launch.pid or pane.dead is not False or pane.in_mode is not False):
+def weekly_dialog(screen: Screen, pane, read_launch):
+    """Match the decoded frame before reading the launch that must also prove the pool."""
+    if (getattr(pane, 'width', None) != 319 or getattr(pane, 'dead', None) is not False
+            or getattr(pane, 'in_mode', None) is not False):
         return None
-    decoded = characters(text)
-    if decoded is None:
-        return None
-    plain, _ = decoded
+    plain = screen.text
     rows = plain.removesuffix('\n').split('\n')
-    if (len(rows) != pane.height or not lf_layout(plain)
+    if (len(rows) != getattr(pane, 'height', None) or not lf_layout(plain)
             or any(len(row) > pane.width for row in rows[-len(_WEEKLY_ROWS):])
             or tuple(row.rstrip(' ') for row in rows[-len(_WEEKLY_ROWS):]) != _WEEKLY_ROWS):
         return None
+    launch = read_launch()
+    if (getattr(launch, 'version', None) != '1.0.77' or getattr(launch, 'harness', None) != 'grok'
+            or pane.id != launch.pane or pane.pid != launch.pid):
+        return None
     # A visible queue still holds. No composer, no safe answer and no typing permission.
     queued = any(row.lstrip().startswith('▾ Queued') for row in rows[:-len(_WEEKLY_ROWS)])
-    return Screen(plain, box=None, quota=WEEKLY, queued=int(queued))
+    return Screen(plain, box=None, quota=WEEKLY, queued=int(queued)), launch

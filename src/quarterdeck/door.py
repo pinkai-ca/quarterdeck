@@ -245,14 +245,6 @@ class Door:
     def read_frame(self, pane, text: str) -> Screen:
         """Interpret the captured frame with evidence specific to its launch."""
         read_launch = getattr(self.seat, 'launched', None)
-        dialog = getattr(self.harness, 'limit_dialog', None)
-        if read_launch is not None and dialog is not None:
-            launch = read_launch()
-            if (limit := dialog(text, pane, launch)) is not None:
-                pool = self.seat.pool
-                if (launch.pool == pool.name and pool.kind == 'subscription'
-                        and pool.provider == self.harness.native_provider):
-                    return limit
         if read_launch is not None and (wait_reader := provider_wait_reader(self.harness.name)):
             if wait := wait_reader(text, pane, read_launch):
                 return wait
@@ -260,6 +252,14 @@ class Door:
         width = getattr(pane, 'width', None)
         screen = (at_width(text, width) if at_width is not None and type(width) is int and width > 0
                   else self.harness.screen(text))
+        dialog = getattr(self.harness, 'limit_dialog', None)
+        if read_launch is not None and dialog is not None:
+            if (match := dialog(screen, pane, read_launch)) is not None:
+                limit, launch = match
+                pool = self.seat.pool_for_launch(launch)
+                if (launch.pool == pool.name and pool.kind == 'subscription'
+                        and pool.provider == self.harness.native_provider):
+                    return limit
         if read_launch is not None and (witness := plain_capture_reader(self.harness.name)):
             # This pane's own geometry and launch, bound to the plain composer read from it (no width is inferred).
             screen = witness(screen, pane, read_launch) or screen

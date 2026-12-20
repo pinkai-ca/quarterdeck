@@ -723,11 +723,16 @@ class Seat:
     @property
     def pool(self) -> Pool:
         """The current selection, or the pool named by a retained launch whose choice was withdrawn."""
+        return self.pool_for_launch(None)
+
+    def pool_for_launch(self, launched: Launched | None) -> Pool:
+        """Resolve the selection using the caller's launch snapshot when supplied."""
         if (old := self.withdrawn_pool) is not None:
             # If the ship removed the pool itself, only its name remains. There is no credential or destination.
             return self.ship.pools.get(old) or Pool(old, 'unknown')
         name = self._selection_name()
-        launched = self.launched() if self.spec.pool_choices and name is None else None
+        if self.spec.pool_choices and name is None and launched is None:
+            launched = self.launched()
         return self._selected_pool(name, launched)
 
     def _selected_pool(self, name: str | None, launched: Launched | None) -> Pool:
