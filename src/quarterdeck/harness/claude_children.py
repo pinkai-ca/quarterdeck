@@ -4,6 +4,7 @@ A child file proves starts, never an end merely because its parent returned.
 The root's native notices settle its background Bash tasks. Every state reading
 re-reads child evidence, including a child which changed without a root write.
 """
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -13,9 +14,9 @@ import re
 import stat
 
 from .. import trusted_files
-from .claude_background import BackgroundBash, LINKED_VERSION, linked_root
+from .claude_background import BackgroundBash, LINKED_VERSION, dated_row, linked_root, native_task_id
 from .claude_eligibility import UNBOUND
-from .claude_record import object_lines
+from .claude_record import object_lines, parse
 from .json_record import when
 from .types import ActiveTool
 
@@ -116,10 +117,226 @@ class Agent:
     output: str | None = None
     finished_at: datetime | None = None
     compacted: bool = False
+    call_uuid: str | None = None
+    result_uuid: str | None = None
+    fetches: int | None = None
+
+
+def _shape(value, **fields):
+    return (isinstance(value, dict) and value.keys() == fields.keys()
+            and all(type(value[key]) is kind for key, kind in fields.items()))
+
+
+def _texts(value):
+    return (isinstance(value, list) and bool(value)
+            and all(_shape(part, type=str, text=str) and part['type'] == 'text' for part in value))
+
+
+def _direct(block, name, *fields):
+    return (_shape(block, type=str, name=str, id=str, input=dict, caller=dict)
+            and block['type'] == 'tool_use' and block['name'] == name and native_task_id(block['id'])
+            and block['caller'] == {'type': 'direct'} and _shape(block['input'], **dict.fromkeys(fields, str)))
+
+
+def _message(row, role):
+    message = row.get('message')
+    if (row.get('type') == role and isinstance(message, dict) and message.get('role') == role
+            and row.get('isApiErrorMessage', False) is False):
+        return message
+    return {}
+
+
+def _native(row, session, sidechain):
+    return (row.get('version') == LINKED_VERSION and row.get('sessionId') == session
+            and row.get('isSidechain') is sidechain and native_task_id(row.get('uuid'))
+            and dated_row(when(row.get('timestamp')), row) is not None)
+
+
+def _linked(row, uuid):
+    return uuid is not None and row.get('parentUuid') == row.get('sourceToolAssistantUUID') == uuid
+
+
+def _completed_result(agent, session, call, row, block, value):
+    """A synchronous return offers a pairing. The child must still prove every call and its own end."""
+    if not (agent.version == LINKED_VERSION and _native(row, session, False)
+            and row.get('session_id') == session and _linked(row, agent.call_uuid)
+            and _message(row, 'user').get('content') == [block]
+            and _shape(block, type=str, tool_use_id=str, content=list)
+            and block['type'] == 'tool_result' and block['tool_use_id'] == call
+            and len(block['content']) == 1 and _texts(block['content'])
+            and _shape(value, status=str, agentId=str, agentType=str, canContinueAgent=bool, content=list,
+                       harnessNoteCount=int, harnessSectionHash=str, harnessTailCount=int, prompt=str,
+                       resolvedModel=str, toolStats=dict, toolsUsed=list, totalDurationMs=int,
+                       totalTokens=int, totalToolUseCount=int, usage=dict)
+            and value['status'] == 'completed' and native_task_id(value['agentId']) and value['canContinueAgent']
+            and len(value['content']) in (2, 3) and _texts(value['content']) and value['toolsUsed'] == ['WebFetch']
+            and all(item >= 0 for item in value.values() if type(item) is int)):
+        return False
+    stats = value['toolStats']
+    return (_shape(stats, bashCount=int, editFileCount=int, linesAdded=int, linesRemoved=int,
+                   otherToolCount=int, readCount=int, searchCount=int)
+            and stats['otherToolCount'] == value['totalToolUseCount'] > 0
+            and all(count == 0 for key, count in stats.items() if key != 'otherToolCount'))
+
+
+def _fetch_result(block, value):
+    if (_shape(block, type=str, tool_use_id=str, content=str, is_error=bool)
+            and block['is_error'] and isinstance(value, str)):
+        return 'error'
+    if (_shape(block, type=str, tool_use_id=str, content=str)
+            and _shape(value, bytes=int, code=int, codeText=str, durationMs=int, result=str, url=str)
+            and value['bytes'] >= 0 and value['durationMs'] >= 0):
+        return 'result'
+    return None
+
+
+def _serial(number, width):
+    return ('call', number), ('result', number), ('flow', width, number)
+
+
+# Only execution events, numbered by call order inside this child. Neither physical lines nor API copies
+# participate. In the last batch the first result arrives after the flow and the following single fetch.
+_FETCH_TRACES = (
+    _serial(1, 3),
+    (('call', 1), ('error', 1), ('flow', 1, 1)),
+    (*_serial(1, 1), *_serial(2, 1), *_serial(3, 1)),
+    (('call', 1), ('result', 1), ('call', 2), ('flow', 3, 1), ('result', 2), ('flow', 1, 2)),
+    (('call', 1), ('result', 1), ('call', 2), ('result', 2), ('call', 3), ('result', 3),
+     ('call', 4), ('flow', 1, 1, 2, 3), ('result', 4), ('flow', 3, 4)),
+    (('call', 1), ('result', 1), ('call', 2), ('call', 3), ('flow', 3, 1),
+     ('result', 2), ('flow', 3, 2), ('result', 3), ('flow', 3, 3),
+     ('call', 4), ('call', 5), ('result', 5), ('call', 6), ('result', 6), ('call', 7), ('result', 7),
+     ('call', 8), ('flow', 3, 4, 5, 6, 7), ('result', 8), ('flow', 3, 8), ('result', 4)),
+)
+
+
+class _Fetches:
+    """Separate ledgers for returns and bookkeeping. Only a complete trace may explain either."""
+    def __init__(self):
+        self.calls = {}
+        self.results = set()
+        self.items = set()
+        self.events = []
+        self.empty = False
+
+    def call(self, block, uuid):
+        if not _direct(block, 'WebFetch', 'prompt', 'url') or block['id'] in self.calls:
+            return False
+        number = len(self.calls) + 1
+        self.calls[block['id']] = number, uuid
+        self.events.append(('call', number))
+        return True
+
+    def result(self, block, row):
+        call = block.get('tool_use_id')
+        kind = _fetch_result(block, row.get('toolUseResult'))
+        if not kind or block['type'] != 'tool_result' or call not in self.calls or call in self.results:
+            return False
+        number, uuid = self.calls[call]
+        if not _linked(row, uuid):
+            return False
+        self.results.add(call)
+        self.events.append((kind, number))
+        return True
+
+    def flow(self, row, session, identity):
+        if not (_shape(row, type=str, v=int, sessionId=str, agentId=str, records=list) and row['v'] == 1
+                and row['sessionId'] == session and row['agentId'] == identity):
+            return False
+        if not row['records']:
+            if self.empty:
+                return False
+            self.empty = True
+            return True
+        width, numbers = None, []
+        for item in row['records']:
+            if not (_shape(item, tool_name=str, tool_use_id=str, web=list) and item['tool_name'] == 'WebFetch'
+                    and len(item['web']) == 1 and isinstance(item['web'][0], list)):
+                return False
+            call, counts = item['tool_use_id'], item['web'][0]
+            if (call not in self.calls or call in self.items or len(counts) not in (1, 3)
+                    or width not in (None, len(counts)) or any(type(n) is not int or n < 0 for n in counts)):
+                return False
+            width = len(counts)
+            self.items.add(call)
+            numbers.append(self.calls[call][0])
+        self.events.append(('flow', width, *numbers))
+        return True
+
+    def complete(self, count):
+        return (self.empty and len(self.calls) == count and self.calls.keys() == self.results == self.items
+                and tuple(self.events) in _FETCH_TRACES)
+
+
+def _completed_child(source, session, identity, agent, uuids):
+    """Validate the entire sidechain before relaxing either of the two linked-leaf holds."""
+    fetches = _Fetches()
+    seen = set()
+    latest = agent.started
+    ending = None
+    for index, (_, row) in enumerate(source):
+        kind = row.get('type')
+        if ending is not None:
+            message = _message(row, 'assistant')
+            parts = message.get('content')
+            return (index == len(source) - 1 and _native(row, session, True) and row.get('agentId') == identity
+                    and row['uuid'] not in seen and row['uuid'] not in uuids and row.get('parentUuid') in seen
+                    and latest <= when(row['timestamp']) <= agent.acknowledged
+                    and message.get('id') == ending and message.get('stop_reason') == 'end_turn'
+                    and _texts(parts) and len(parts) == 1 and fetches.complete(agent.fetches))
+        if kind in ('api-request', 'api-request-shape', 'api-request-blob'):
+            continue
+        if kind == 'data-flow-records':
+            if not fetches.flow(row, session, identity):
+                return False
+            continue
+        if not (_native(row, session, True) and row.get('agentId') == identity
+                and row['uuid'] not in seen and row['uuid'] not in uuids):
+            return False
+        at = when(row['timestamp'])
+        if not agent.started <= at <= agent.acknowledged:
+            return False
+        first = not seen
+        if first:
+            if kind != 'user' or 'parentUuid' not in row or row['parentUuid'] is not None:
+                return False
+        elif row.get('parentUuid') not in seen:
+            return False
+        seen.add(row['uuid'])
+        if kind == 'attachment':
+            value = row.get('attachment')
+            if (not isinstance(value, dict) or not isinstance(value.get('type'), str)
+                    or value['type'] in ('task_status', 'task_notification', 'queued_command')):
+                return False
+            continue
+        if kind not in ('user', 'assistant') or at < latest:
+            return False
+        latest = at
+        message = _message(row, kind)
+        parts = message.get('content')
+        if first:
+            if not isinstance(parts, str) or 'toolUseResult' in row:
+                return False
+            continue
+        if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
+            return False
+        block = parts[0]
+        if kind == 'user':
+            if not fetches.result(block, row):
+                return False
+        elif message.get('stop_reason') == 'end_turn':
+            ending = message.get('id')
+            if not isinstance(ending, str) or not ending or block.get('type') != 'thinking':
+                return False
+        elif message.get('stop_reason') != 'tool_use':
+            return False
+        elif block.get('type') not in ('thinking', 'text') and not fetches.call(block, row['uuid']):
+            return False
+    return False
 
 
 class Leaf:
-    def __init__(self, path, session, ignored, title_valid, binding=UNBOUND):
+    def __init__(self, path, session, ignored, title_valid, binding=UNBOUND, *, completed=None, root_uuids=()):
         # The child's own Bash forms are no part of the child case: its background stays unbound.
         self.background = BackgroundBash()
         self.binding = binding
@@ -133,10 +350,20 @@ class Leaf:
         self.latest = None
         self.queued = []
         agent = path.stem.removeprefix('agent-')
-        skipped = []
-        source = object_lines(path, lambda *item: skipped.append(item))
-        if skipped:
-            self.known = False
+        proved = False
+        if completed is None:
+            skipped = []
+            source = object_lines(path, lambda *item: skipped.append(item))
+            if skipped:
+                self.known = False
+        else:
+            # Use the very same rows for both the narrow proof and the normal lifetime checks below.
+            snapshot = parse(path)
+            source = list(snapshot.rows)
+            proved = (snapshot.ends_newline and not snapshot.skipped
+                      and _completed_child(source, session, agent, completed, root_uuids))
+            if not proved:
+                self.known = False
         for _, row in source:
             kind = row.get('type')
             if kind in ('assistant', 'user'):
@@ -169,7 +396,7 @@ class Leaf:
                         self.known = False
                         continue
                     if (name in ('Agent', 'Task') or name != 'Bash' and args.get('run_in_background')
-                            or linked_leaf and name != 'Bash'):
+                            or linked_leaf and name != 'Bash' and not (proved and name == 'WebFetch')):
                         self.known = False  # nested delegation is not a measured join
                     self.live[call] = ActiveTool(name, at)
                     self.call_times[call] = at
@@ -202,6 +429,8 @@ class Leaf:
                 if isinstance(value, dict) and value.get('type') == 'task_status' and value.get('taskType') == 'local_bash':
                     self.background.running(value, at, row.get('version'))
             elif kind == 'data-flow-records' and linked_leaf:
+                if proved:
+                    continue  # each item was matched to a completed synchronous fetch
                 if (type(row.get('v')) is not int or row != dict(type=kind, v=1, sessionId=session,
                                                                agentId=agent, records=[])):
                     self.known = False
@@ -219,12 +448,36 @@ class Children:
         self.binding = binding
         self.sessions = set()
         self.agents = {}
+        self.uuids = Counter()
+        self.calls = Counter()
+        self.returns = Counter()
+        self.claims = Counter()
+        self.direct = None
         self.compacted_at = None
         self.unknown = False
         self.tasks = {}  # the last projected task phases, including ended-by-relaunch
         self.added_doubt = True  # whether the last projection added doubt or work of its own (project); unread: True
 
     def observe(self, row):
+        # Retain identities alone. A later duplicate can revoke an earlier pairing on a cached append.
+        self.direct = None
+        if row.get('type') in ('assistant', 'user') and isinstance(row.get('message'), dict):
+            if isinstance(uuid := row.get('uuid'), str):
+                self.uuids[uuid] += 1
+            for block in blocks(row, 'tool_use'):
+                if isinstance(call := block.get('id'), str):
+                    self.calls[call] += 1
+                if (block.get('name') == 'Agent' and _native(row, self.record.stem, False)
+                        and _message(row, 'assistant').get('stop_reason') == 'tool_use'
+                        and row['message']['content'] == [block]
+                        and _direct(block, 'Agent', 'description', 'prompt', 'subagent_type')):
+                    self.direct = call, uuid
+            for block in blocks(row, 'tool_result'):
+                if isinstance(call := block.get('tool_use_id'), str):
+                    self.returns[call] += 1
+            value = row.get('toolUseResult')
+            if isinstance(value, dict) and isinstance(child := value.get('agentId'), str):
+                self.claims[child] += 1
         if row.get('type') in ('assistant', 'user') and not row.get('isSidechain'):
             session = row.get('sessionId')
             if isinstance(session, str) and session:
@@ -248,13 +501,15 @@ class Children:
     def call(self, call, name, args, at, version, *, linked=True):
         if name not in ('Agent', 'Task'):
             return False
-        # Agent's async form and child layout are measured here; older Task forms stay opaque.
+        # An accepted Agent call still needs a measured result. Older Task forms stay opaque.
         linked_form = self.binding.measured('child', version) == LINKED_VERSION
         supported = (name == 'Agent' and (version == VERSION or linked_form and linked)
                      and isinstance(call, str) and bool(call)
                      and isinstance(args, dict) and at is not None and call not in self.agents)
         if supported:
             self.agents[call] = Agent(name, at, version)
+            if self.direct and self.direct[0] == call:
+                self.agents[call].call_uuid = self.direct[1]
         else:
             self.unknown = True
         return supported
@@ -265,6 +520,13 @@ class Children:
             return
         value = row.get('toolUseResult')
         child = value.get('agentId') if isinstance(value, dict) else None
+        if (agent.child is None and at is not None and at >= agent.started
+                and _completed_result(agent, self.record.stem, call, row, block, value)):
+            agent.child = child
+            agent.acknowledged = agent.finished_at = at
+            agent.result_uuid = row['uuid']
+            agent.fetches = value['totalToolUseCount']
+            return
         if (row.get('version') == agent.version and isinstance(value, dict) and value.get('isAsync') is True
                 and value.get('status') == 'async_launched' and isinstance(child, str)
                 and re.fullmatch(r'[A-Za-z0-9_-]+', child) is not None and not block.get('is_error', False)
@@ -286,7 +548,8 @@ class Children:
             self.unknown = True
             return
         call, agent = candidates[0]
-        if (self.binding.measured('child', agent.version) != LINKED_VERSION or agent.compacted
+        if (agent.fetches is not None or self.binding.measured('child', agent.version) != LINKED_VERSION
+                or agent.compacted
                 or agent.output != notice.output
                 or notice.call not in (None, call) or at < agent.acknowledged
                 or agent.finished_at is not None and at < agent.finished_at):
@@ -320,13 +583,36 @@ class Children:
                 return found
             if self.sessions != {self.record.stem}:
                 return views(background, lambda found: replace(found, pending_tools=None))
-            leaves = {path.stem.removeprefix('agent-'): Leaf(path, self.record.stem, ignored, title_valid,
-                                                             self.binding)
-                      for path in paths}
+            completed = {}
+            conflict = False
+            for call, agent in self.agents.items():
+                if agent.fetches is None:
+                    continue
+                if (agent.invalid or agent.compacted or self.uuids[agent.call_uuid] != 1
+                        or self.uuids[agent.result_uuid] != 1 or self.claims[agent.child] != 1
+                        or self.calls[call] != 1 or self.returns[call] != 1):
+                    conflict = True
+                    continue
+                completed[agent.child] = agent
+            leaves = {}
+            for path in paths:
+                identity = path.stem.removeprefix('agent-')
+                leaves[identity] = Leaf(path, self.record.stem, ignored, title_valid, self.binding,
+                                        completed=completed.get(identity), root_uuids=self.uuids)
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return views(background, lambda found: replace(found, pending_tools=None))
         view = deepcopy(background)
-        unknown = self.unknown
+        unknown = self.unknown or conflict or not completed.keys() <= leaves.keys()
+        if completed:
+            # The root ledger places complete rows only. An unfinished tail supplies no proof.
+            if background.ordinal is None:
+                unknown = True
+            # A fetch has exactly one owner, even across sibling records and the root.
+            local = set()
+            for leaf in leaves.values():
+                if any(call in local or call in self.calls or call in self.returns for call in leaf.call_times):
+                    unknown = True
+                local.update(leaf.call_times)
         ownership = {}
         relaunched = current_launch(self.record)
         for identity, leaf in leaves.items():
@@ -376,7 +662,7 @@ class Children:
                 extra.append(ActiveTool(agent.name, agent.started))
         for identity, leaf in leaves.items():
             extra.extend(leaf.live.values())
-            if self.binding.measured('child', leaf.version) == LINKED_VERSION and identity not in associated:
+            if (completed or self.binding.measured('child', leaf.version) == LINKED_VERSION) and identity not in associated:
                 unknown = True
             if identity not in associated and (leaf.open is not False or leaf.queued):
                 extra.append(ActiveTool('Agent', leaf.started))
