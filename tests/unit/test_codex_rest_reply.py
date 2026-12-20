@@ -141,73 +141,92 @@ def test_the_framed_reading_needs_the_record_and_is_never_read_without_it():
 
 # -- B: the plain rest with an earlier incoming list item at its top -----------------------------------------------
 
-WORD = 'x' * 25  # the second row's first word: 25 characters, as measured
+WORD = 'x' * 25  # the second row's first piece: 25 characters, then its separator, as measured
 FIRST_TEXT = 'Generated item text ' + 'y' * 254 + ' on Windows Terminal'  # row 1: 298 with its prefix
 SECOND_TEXT = WORD + ' generated continuation ' + 'z' * 43  # row 2: 96 with its indent
-ITEM = '- ' + FIRST_TEXT + ' ' + SECOND_TEXT
 
 
-def history(first=None, second_=None, third=''):
+def displayed(first=FIRST_TEXT, second_=SECOND_TEXT, *, top=None, third=''):
+    """The 77 rows with the item drawn at the top: '  • ' and FIRST, '    ' and SECOND, then THIRD."""
     lines = rows()
-    lines[0] = '  • ' + (FIRST_TEXT if first is None else first)
-    lines[1] = '    ' + (SECOND_TEXT if second_ is None else second_)
+    lines[0] = ('  • ' + first) if top is None else top
+    lines[1] = '    ' + second_
     lines[2] = third
     return lines
 
 
-def continuation_at_top():
-    lines = history()
-    lines[0] = '    ' + FIRST_TEXT  # the item's first row scrolled away: no bullet row is seen
-    return lines
+def recorded(*texts):
+    """A record whose completed turns' inputs are exactly TEXTS, in order."""
+    return state_of(*(turn(index=i, text=text) for i, text in enumerate(texts)))
 
 
-def holding(*inputs):
-    return state_of(*(turn(index=i, text=text) for i, text in enumerate(inputs)))
+def item(first=FIRST_TEXT, second_=SECOND_TEXT):
+    return '- ' + first + ' ' + second_
 
 
-def test_the_measured_shape_fits_its_firstfit_break():
-    lines = history()
+def test_the_measured_shape_and_its_break_by_the_pinned_table():
+    from quarterdeck.harness.codex_linebreak_0177 import word_starts
+    lines = displayed()
     body = lines[0][2:]
-    assert len(lines[0]) == 298 and codex._cells(body) <= WIDTH - 3 < codex._cells(body) + 1 + len(WORD)
+    text = FIRST_TEXT + ' ' + SECOND_TEXT
+    starts = word_starts(text)
+    start = len(FIRST_TEXT) + 1
+    following = min(at for at in starts if at > start)
+    assert len(lines[0]) == 298 and len(lines[1]) == 96 and start in starts and following - start == 26
+    assert codex._cells(body) <= WIDTH - 3 < codex._cells(body) + 1 + len(WORD)
 
 
 def test_the_earlier_incoming_item_at_the_top_settles_the_rest():
-    (state, hold, saw), events = second(seat_with(history()), holding('Earlier message:\n' + ITEM + '\nMore.'))
+    (state, hold, saw), events = second(seat_with(displayed()), recorded('Earlier message:\n' + item() + '\nMore.'))
     assert type(events['screen']['screen']) is forms.PlainRestCapture
     assert hold is None and saw == 'nothing in the background' and state.pending_tools == ()
 
 
 def test_without_the_record_the_terminal_word_still_refuses():
-    screen = Door(seat_with(history())).screen()
+    screen = Door(seat_with(displayed())).screen()
     assert forms.plain_rest_capture(screen, VERSION, current_launch()) is False
 
 
 @pytest.mark.parametrize('name, state', [
-    ('absent', holding('Another message.')),
-    ('in-two-inputs', holding(ITEM, 'Again:\n' + ITEM)),
-    ('twice-in-one-input', holding(ITEM + '\n' + ITEM)),
-    ('part-of-a-line', holding('Quoted: ' + ITEM)),
-    ('changed-character', holding(ITEM.replace('Generated', 'generated'))),
+    ('absent', recorded('Another message.')),
+    ('in-two-inputs', recorded(item(), 'Again:\n' + item())),
+    ('twice-in-one-input', recorded(item() + '\n' + item())),
+    ('part-of-a-line', recorded('Quoted: ' + item())),
+    ('changed-character', recorded(item().replace('Generated', 'generated'))),
 ])
 def test_the_item_must_be_a_unique_whole_line_of_one_completed_input(name, state):
-    assert held(seat_with(history()), state)[0]
+    assert held(seat_with(displayed()), state)[0]
 
 
-@pytest.mark.parametrize('name, lines', [
-    ('no-blank-third-row', history(third='more')),
-    ('three-row-item', history(third='    more continuation')),
-    ('continuation-at-top', continuation_at_top()),
-    ('platform-not-at-end', history(first=FIRST_TEXT + ' then')),
-    ('other-terminal-word-in-row-1', history(first='Generated terminal item ' + 'y' * 250 + ' on Windows Terminal')),
-    ('terminal-word-in-row-2', history(second_=WORD + ' terminal ' + 'z' * 60)),
-    ('count-in-the-item', history(second_=WORD + ' 2 background ' + 'z' * 60)),
-    ('not-firstfit', history(second_='short ' + 'z' * 60)),
+# Each shape below is recorded exactly as displayed, so only the shape's own check can hold it.
+HYPHEN = 'short-' + 'x' * 19 + ' generated continuation ' + 'z' * 43  # a legal break after 'short-': it fits
+SHORT = 'short ' + 'x' * 19 + ' generated continuation ' + 'z' * 43  # a short first word: it fits
+
+
+@pytest.mark.parametrize('name, first, second_', [
+    ('hyphen-break-fits', FIRST_TEXT, HYPHEN),
+    ('short-first-word-fits', FIRST_TEXT, SHORT),
+    ('platform-not-at-end', FIRST_TEXT + ' then', SECOND_TEXT),
+    ('other-terminal-word-in-row-1', 'Generated terminal item ' + 'y' * 250 + ' on Windows Terminal', SECOND_TEXT),
+    ('terminal-word-in-row-2', FIRST_TEXT, WORD + ' terminal ' + 'z' * 57),
+    ('count-in-the-item', FIRST_TEXT, WORD + ' 2 background ' + 'z' * 53),
+    ('not-ascii', FIRST_TEXT, WORD + ' generated continuation ' + 'é' * 43),
 ])
-def test_any_other_history_shape_keeps_the_hold(name, lines):
-    assert held(seat_with(lines), holding(ITEM))[0]
+def test_each_other_history_shape_holds_even_with_its_exact_input_recorded(name, first, second_):
+    assert held(seat_with(displayed(first, second_)), recorded(item(first, second_)))[0]
 
 
-def test_a_terminal_word_elsewhere_keeps_the_hold_even_beside_a_matched_item():
-    lines = history()
+def test_a_third_row_of_the_item_holds_even_with_its_exact_input_recorded():
+    lines = displayed(third='    more continuation')
+    assert held(seat_with(lines), recorded(item() + ' more continuation'))[0]
+
+
+def test_no_bullet_row_at_the_top_holds_even_with_its_text_recorded():
+    lines = displayed(top='    ' + FIRST_TEXT)  # the item's first row scrolled away
+    assert held(seat_with(lines), recorded(item()))[0]
+
+
+def test_a_terminal_word_elsewhere_holds_even_beside_a_matched_item():
+    lines = displayed()
     lines[30] = '• Generated note about a terminal.'
-    assert held(seat_with(lines), holding(ITEM))[0]
+    assert held(seat_with(lines), recorded(item()))[0]

@@ -207,14 +207,20 @@ def plain_rest(screen, state, version, launched):
         return ()
     # The one other measured plain form: an earlier incoming list item at the top, whose platform name holds the
     # terminal word. Only the record proves it (history_item), and only that one match is passed over.
-    return () if plain_rest_capture(screen, version, launched, history=history_item(screen, state)) else None
+    return () if history_item(screen, state) and _plain_rest_rows(screen, version, launched, history=True) else None
 
 
-def plain_rest_capture(screen, version, launched, *, history=False) -> bool:
+def plain_rest_capture(screen, version, launched) -> bool:
     """Whether the Door's capture of the current launch is exactly 0.177.1's measured plain empty rest, as plain_rest
-    reads it, without the record: the launch, the capture's type, version and geometry, and every row (above).
-    HISTORY True, which only plain_rest passes and only on history_item's proof from the record, passes over the one
-    terminal word at the end of row 1; every other check, on every row, row 1 included, is unchanged."""
+    reads it, without the record: the launch, the capture's type, version and geometry, and every row (above). Strict:
+    no terminal word is passed over anywhere."""
+    return _plain_rest_rows(screen, version, launched, history=False)
+
+
+def _plain_rest_rows(screen, version, launched, *, history) -> bool:
+    """plain_rest_capture's checks, shared. HISTORY True, which only plain_rest passes and only after history_item has
+    proved the top rows from the record, passes over the one terminal word at the end of row 1; every other check, on
+    every row, row 1 included, is the same."""
     from .codex import (ACTIVITY, ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, FAST_STATUS_LINE, PLACEHOLDER,
                         STATUS_LINE, UNFRAMED_FOOTER, WORKING, _status_wrapped)
     from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
@@ -263,9 +269,10 @@ HISTORY_CELL_MARGIN = 3  # the incoming cell wraps its body at the pane's width 
 def history_item(screen, state) -> bool:
     """Whether the capture's top two rows are one earlier incoming list item the record holds, wrapped once, the
     first ending in HISTORY_PLATFORM: the one plain form whose terminal word is no terminal. Exactly: row 1 the
-    bullet row, row 2 its one continuation, row 3 blank; the one TERMINAL_WORD match of either row is row 1's, at its
-    end, inside HISTORY_PLATFORM; the break is FirstFit's (the second row's first word would not have fitted on the
-    first row at the cell's wrap width); and '- ' plus the two rows' text, joined by one space, is a whole line of the
+    bullet row, row 2 its one continuation, row 3 blank, both rows' text ASCII; the one TERMINAL_WORD match of either
+    row is row 1's, at its end, inside HISTORY_PLATFORM; the break is FirstFit's by the pinned line-break table (the
+    continuation starts at a legal break and the first legal piece after it would not have fitted on row 1 at the
+    cell's wrap width; a break the table cannot judge holds); and '- ' plus the two rows' text, joined by one space, is a whole line of the
     input of exactly one completed turn (Turn.input, the turn's first incoming message). A tool's output or
     compaction material holding the same line is never a witness. A match proves the record holds that input; it
     does not prove which historical event drew the rows, which is why only this one shape is read."""
@@ -282,20 +289,31 @@ def history_item(screen, state) -> bool:
         return False
     if len(TERMINAL_WORD.findall(first)) != 1 or TERMINAL_WORD.search(second):
         return False
-    wrap = screen.frame_width - HISTORY_CELL_MARGIN
-    body, rest = first[2:], second[2:]  # the cell's two-space prefix, then the rendered item
-    word = second[len(HISTORY_CONTINUATION):].split(' ')[0]
-    widths = _cells(body), _cells(rest), _cells(word)
-    if None in widths or widths[0] > wrap or widths[1] > wrap or widths[0] + 1 + widths[2] <= wrap:
+    head, tail = first[len(HISTORY_BULLET):], second[len(HISTORY_CONTINUATION):]
+    if not (head.isascii() and tail.isascii()):
+        return False  # only the measured ASCII item is read
+    # The break must be FirstFit's on the item's own text, by 0.177.1's pinned line-break table: the continuation
+    # starts at a legal break, and the first legal piece after it would not have fitted on row 1. Unknown breaks hold.
+    from .codex_linebreak_0177 import word_starts
+    text = head + ' ' + tail
+    starts = word_starts(text)
+    start = len(head) + 1
+    if starts is None or start not in starts:
         return False
-    item = '- ' + first[len(HISTORY_BULLET):] + ' ' + second[len(HISTORY_CONTINUATION):]
+    piece = text[start:min(at for at in starts if at > start)].rstrip(' ')
+    wrap = screen.frame_width - HISTORY_CELL_MARGIN
+    body, rest = first[2:], second[2:]  # the cell's two-space prefix, then the rendered item with its marker
+    widths = _cells(body), _cells(rest), _cells(piece)
+    if None in widths or not piece or widths[0] > wrap or widths[1] > wrap or widths[0] + 1 + widths[2] <= wrap:
+        return False
+    item = '- ' + text
     holding = [turn for turn in state.completed_turns
                if isinstance(turn.input, str) and item in turn.input.split('\n')]
     return len(holding) == 1 and holding[0].input.split('\n').count(item) == 1
 
 
 # 0.177.1's framed rest after a short answer, as measured at 319 by 77: the completed-work header, the answer's one row.
-FRAMED_HEADER = re.compile(r'▸ Worked for [1-9]\d*s • (?:[1-9]|1[0-2]):[0-5]\d (?:AM|PM)')
+FRAMED_HEADER = re.compile(r'▸ Worked for [1-9][0-9]*s • (?:[1-9]|1[0-2]):[0-5][0-9] (?:AM|PM)')  # ASCII digits
 INLINE_CODE = re.compile(r'[^`\n]*`[^`\n]+`[^`\n]*')
 
 
