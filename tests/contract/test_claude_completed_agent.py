@@ -50,10 +50,12 @@ def parent(count=1, child=CHILD, call='parent-call'):
 # Synthetic actions in native order. A number starts a fetch, its negative returns it,
 # and a list groups the fetches whose counters were written together.
 SINGLE = [1, -1, [1]]
-INTERLEAVED = [1, -1, 2, [1], -2, [2]]
-THREE = [1, -1, 2, -2, 3, -3, 4, [1, 2, 3], -4, [4]]
+CONTINUE = ['context', 'thinking', 'text']
+SERIAL = ['thinking', *SINGLE, *CONTINUE, 2, -2, [2], *CONTINUE, 3, -3, [3]]
+INTERLEAVED = ['thinking', 1, -1, 2, [1], -2, [2]]
+THREE = ['thinking', 1, -1, 2, -2, 3, -3, 4, [1, 2, 3], -4, [4]]
 FOUR = [1, -1, 2, 3, [1], -2, [2], -3, [3],
-        4, 5, -5, 6, -6, 7, -7, 8, [4, 5, 6, 7], -8, [8], -4]
+        *CONTINUE, 4, 5, -5, 6, -6, 7, -7, 8, [4, 5, 6, 7], -8, [8], -4]
 
 
 def sidechain(actions=SINGLE, widths=(3,), *, error=False, child=CHILD, prefix='fetch'):
@@ -117,9 +119,13 @@ def sidechain(actions=SINGLE, widths=(3,), *, error=False, child=CHILD, prefix='
     attach('prompt_snapshot', **snapshot)
     rows.append(dict(type='api-request-shape', sessionId=SESSION))
     metadata(2)
-    if count in (2, 3, 4):
-        assistant(dict(type='thinking', thinking='sample'), 'first-thought')
     for action in actions:
+        if action == 'context':
+            after_results()
+            continue
+        if action in ('thinking', 'text'):
+            assistant(dict(type=action, **{action: 'sample'}), f'part-{len(rows)}')
+            continue
         if isinstance(action, list):
             flow([dict(tool_name='WebFetch', tool_use_id=f'{prefix}-{number}', web=[[0] * widths[number - 1]])
                   for number in action])
@@ -127,10 +133,6 @@ def sidechain(actions=SINGLE, widths=(3,), *, error=False, child=CHILD, prefix='
         call = f'{prefix}-{abs(action)}'
         uuid = call + '-use'
         if action > 0:
-            if count == 3 and action in (2, 3) or count == 8 and action == 4:
-                after_results()
-                assistant(dict(type='thinking', thinking='sample'), call + '-thought')
-                assistant(dict(type='text', text='sample'), call + '-text')
             block = invocation(call, 'WebFetch', prompt='sample', url='https://example.invalid/')
             assistant(block, uuid)
         else:
@@ -181,7 +183,7 @@ def held(tmp_path, root, rows):
 
 @pytest.mark.parametrize('actions,widths,error', [
     (SINGLE, (3,), False), (SINGLE, (1,), True),
-    (SINGLE + [2, -2, [2], 3, -3, [3]], (1, 1, 1), False),
+    (SERIAL, (1, 1, 1), False),
     (INTERLEAVED, (3, 1), False), (THREE, (1, 1, 1, 3), False), (FOUR, (3,) * 8, False),
 ])
 def test_only_the_paired_end_settles_local_fetches(tmp_path, actions, widths, error):
@@ -284,7 +286,7 @@ def test_an_envelope_or_a_child_alone_proves_nothing(tmp_path, fault):
     (4, 'agentId', 'other'), (4, 'sessionId', 'other'), (4, 'v', True), (4, 'additional', True),
     (4, 'records.0.tool_use_id', 'other'), (4, 'records.0.tool_name', 'other'),
     (4, 'records.0.web', [[True, 1, 2]]), (4, 'records.0.web', [[-1, 1, 2]]),
-    (4, 'records.0.web', [[1, 2]]), (4, 'records.0.web', [[1]]), (4, 'records.0.web', [[1], [2]]),
+    (4, 'records.0.web', [[1, 2]]), (4, 'records.0.web', [[]]), (4, 'records.0.web', [[1], [2]]),
     (5, 'message.id', 'other'), (6, 'message.stop_reason', 'tool_use'), (6, 'isApiErrorMessage', True),
     (6, 'timestamp', START.isoformat()), (6, 'timestamp', (START + timedelta(days=1)).isoformat()),
 ])
@@ -339,7 +341,7 @@ def test_unsettled_lifetime(tmp_path, fault):
 
 @pytest.mark.parametrize('fault', ['short-batch', 'mixed-widths', 'wrong-order', 'late', 'two-early',
                                     'earlier-single', 'missing-last', 'duplicate-last', 'same-id'])
-def test_only_one_measured_batch_can_precede_a_return(tmp_path, fault):
+def test_only_the_first_item_of_four_can_precede_its_return(tmp_path, fault):
     actions = deepcopy(FOUR)
     widths = [3] * 8
     batch = actions.index([4, 5, 6, 7])
@@ -412,13 +414,76 @@ def test_one_owner_per_fetch_across_distinct_children(tmp_path):
     assert claude.state(path).pending_tools is None
 
 
-def test_a_three_item_batch_follows_the_fourth_start(tmp_path):
-    actions = [1, -1, 2, -2, 3, -3, [1, 2, 3], 4, -4, [4]]
-    held(tmp_path, parent(4), sidechain(actions, (1, 1, 1, 3)))
+@pytest.mark.parametrize('actions,widths', [
+    ([1, 2, -2, [2], -1, [1]], (3, 1)),
+    (INTERLEAVED, (1, 3)),
+    ([1, -1, *CONTINUE, 2, [1], -2, [2]], (1, 3)),
+    (['thinking', 1, -1, 2, -2, 3, -3, [1, 2, 3], 4, -4, [4]], (1, 1, 1, 3)),
+    ([1, 2, -2, 3, -3, 4, -4, [1, 2, 3, 4], -1], (3,) * 4),
+    ([*SINGLE, *CONTINUE, 2, -2, [2], 3, -3, 4, -4, 5, -5, [3, 4, 5]], (1, 3, 1, 1, 1)),
+])
+def test_fetches_settle_by_identity_across_different_sequences(tmp_path, actions, widths):
+    path, _ = records(tmp_path, parent(len(widths)), sidechain(actions, widths))
+    state = claude.state(path)
+    assert state.pending_tools == () and state.active_tools == () and idle.check(state) is None
 
 
-def test_interleaved_widths_cannot_be_exchanged(tmp_path):
-    held(tmp_path, parent(2), sidechain(INTERLEAVED, (1, 3)))
+@pytest.mark.parametrize('change', ['single-counter', 'no-slugs'])
+def test_singleton_width_and_consistent_slug_presence_are_independent(tmp_path, change):
+    rows = sidechain()
+    if change == 'single-counter':
+        work(rows)[4]['records'][0]['web'] = [[1]]
+    else:
+        for entry in rows:
+            if entry['type'] == 'attachment':
+                entry.pop('slug')
+    path, _ = records(tmp_path, parent(), rows)
+    assert idle.check(claude.state(path)) is None
+
+
+@pytest.mark.parametrize('actions,widths', [
+    ([-1, 1, [1]], (3,)),
+    ([1, -1, [2], 2, -2, [1]], (1, 3)),
+    ([*SINGLE, 2, -2, [1], [2]], (1, 3)),
+    ([*SINGLE, 2, -2, [2], 3, -3, [3], 4, -4, [4], 5], (1,) * 5),
+    ([1, 2, -2, 3, -3, 4, -4, [1, 2, 3, 4]], (3,) * 4),
+    ([1, -1, 2, 3, -3, 4, -4, [1, 2, 3, 4], -2], (3,) * 4),
+    ([1, -1, 2, -2, 3, -3, [1, 2, 3]], (3,) * 3),
+    ([1, -1, 2, -2, 3, -3, 4, -4, [1, 2, 4], [3]], (1,) * 4),
+    ([1, -1, 2, -2, 3, [1, 2, 3], -3], (1,) * 3),
+    ([1, 2, -2, 3, -3, 4, -4, [1, 2, 3, 4], -1], (1,) * 4),
+])
+def test_call_result_and_flow_membership_are_checked_separately(tmp_path, actions, widths):
+    held(tmp_path, parent(len(widths)), sidechain(actions, widths))
+
+
+def test_completed_call_id_cannot_be_reused_with_new_links(tmp_path):
+    rows = sidechain(INTERLEAVED, (1, 3))
+    first, second = [entry for entry in rows if entry.get('uuid') in ('fetch-1-use', 'fetch-2-use')]
+    second['message']['content'][0]['id'] = first['message']['content'][0]['id']
+    held(tmp_path, parent(2), rows)
+
+
+def test_early_item_requires_the_measured_response(tmp_path):
+    rows = sidechain(FOUR, (3,) * 8)
+    delayed = next(entry for entry in rows if entry.get('uuid') == 'fetch-4-reply')
+    delayed['message']['content'][0]['is_error'] = True
+    delayed['toolUseResult'] = 'example error'
+    held(tmp_path, parent(8), rows)
+
+
+@pytest.mark.parametrize('actions', [
+    ['text', *SINGLE], ['thinking', 'thinking', *SINGLE], ['thinking', 'text', *SINGLE],
+    [1, 'thinking', -1, [1]], [1, -1, 'text', [1]], [*SINGLE, 'thinking', 'text'],
+    ['context', *SINGLE], [*SINGLE, 'context'], [*SINGLE, *CONTINUE],
+    [*SINGLE, 'context', 2, -2, [2]], [*SINGLE, 'context', 'thinking', 2, -2, [2]],
+    [*SINGLE, 'context', 'text', 'thinking', 2, -2, [2]],
+    [*SINGLE, 'thinking', 'text', 2, -2, [2]], [1, *CONTINUE, 2, -2, [2], -1, [1]],
+    [1, -1, *CONTINUE, [1], 2, -2, [2]],
+])
+def test_context_and_continuations_cannot_split_or_replace_work(tmp_path, actions):
+    count = 2 if 2 in actions else 1
+    held(tmp_path, parent(count), sidechain(actions, (3,) * count))
 
 
 def test_an_async_launch_does_not_gain_the_local_exception(tmp_path):
@@ -497,7 +562,7 @@ def test_exact_context_envelopes(tmp_path, name, field, value):
 
 
 @pytest.mark.parametrize('fault', [
-    'bare-unknown', 'hidden-watch', 'missing-slug', 'wrong-slug-form', 'missing-role', 'missing-rendering',
+    'bare-unknown', 'hidden-watch', 'missing-slug', 'missing-role', 'missing-rendering',
     'short-instead-of-long', 'wrong-tools', 'extra-snapshot', 'missing-reminder', 'misplaced-reminder',
     'out-of-order', 'empty-flow-moved', 'missing-request', 'extra-request', 'attachment-time',
 ])
@@ -512,10 +577,6 @@ def test_only_the_measured_context_at_its_own_place_is_inert(tmp_path, fault):
         long['attachment'] = dict(type='background_watch', status='running')
     elif fault == 'missing-slug':
         reminder.pop('slug')
-    elif fault == 'wrong-slug-form':
-        for entry in rows:
-            if entry['type'] == 'attachment':
-                entry.pop('slug')
     elif fault == 'missing-role':
         reminder.pop('renderedRole')
     elif fault == 'missing-rendering':
@@ -552,7 +613,7 @@ def test_only_the_measured_context_at_its_own_place_is_inert(tmp_path, fault):
 @pytest.mark.parametrize('fault', [
     'different-thinking-parent', 'different-text-parent', 'reused-id', 'prior-user-id', 'empty-id', 'same-uuid',
     'early-thinking', 'same-thinking-time', 'same-text-time', 'interposed-copy', 'interposed-attachment',
-    'interposed-flow', 'extra-work', 'after-end',
+    'interposed-flow', 'extra-work', 'after-end', 'second-end',
 ])
 def test_only_a_fresh_adjacent_end_on_the_final_reminder_closes_the_child(tmp_path, fault):
     rows = sidechain()
@@ -586,6 +647,13 @@ def test_only_a_fresh_adjacent_end_on_the_final_reminder_closes_the_child(tmp_pa
         rows.insert(-2, dict(type='queue-operation', operation='enqueue', content='other'))
     elif fault == 'after-end':
         rows.append(dict(type='api-request-blob'))
+    elif fault == 'second-end':
+        for part in (thinking, text):
+            extra = deepcopy(part)
+            extra.update(uuid='next-' + part['uuid'], parentUuid=rows[-1]['uuid'],
+                         timestamp=(START + timedelta(seconds=len(rows) + 2)).isoformat())
+            extra['message']['id'] = 'second'
+            rows.append(extra)
     held(tmp_path, parent(), rows)
 
 
@@ -599,6 +667,17 @@ def test_context_does_not_need_copies_or_equal_instruction_lists(tmp_path):
     attachment(rows, 'model')['parentUuid'] = 'initial'
     write(child, rows)
     assert claude.state(path).pending_tools is None
+
+
+def test_copy_limits_apply_to_each_request_gap(tmp_path):
+    rows = sidechain()
+    copy = dict(type='api-request-blob')
+    rows.insert(-3, copy)
+    path, _ = records(tmp_path, parent(), rows)
+    assert idle.check(claude.state(path)) is None
+    held(tmp_path, parent(), rows[:-3] + [copy] + rows[-3:])
+    first = next(i for i, entry in enumerate(rows) if entry['type'] == 'api-request')
+    held(tmp_path, parent(), rows[:first] + [copy] + rows[first:])
 
 
 def test_delayed_return_must_still_link_to_its_own_call(tmp_path):

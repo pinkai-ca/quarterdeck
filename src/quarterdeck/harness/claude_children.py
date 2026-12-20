@@ -190,31 +190,49 @@ def _fetch_result(block, value):
     return None
 
 
-def _serial(number, width):
-    return ('call', number), ('result', number), ('flow', width, number)
-
-
-# The context between execution events can rule out a trace, never supply a call or a return.
-# The flag is the presence of slug on every attachment in that trace. Numbers refer to call order.
+# Context can exclude a sequence, never supply a call or a return.
 _START = ('environment', 'model', 'empty-flow', 'session_context', 'date', 'credential_org',
           'remote_session_change', 'initial-snapshot', 'api-request-shape', 'api-request')
 _REMINDER = ('total_tokens_reminder', 'api-request')
 _CONTEXT = ('result-snapshot', 'mcp_instructions_delta', *_REMINDER)
-_FETCH_TRACES = (
-    (True, (*_serial(1, 3), *_CONTEXT)),
-    (False, (('call', 1), ('error', 1), ('flow', 1, 1), *_CONTEXT)),
-    (False, ('thinking', *_serial(1, 1), *_CONTEXT, 'thinking', 'text', *_serial(2, 1), *_REMINDER,
-             'thinking', 'text', *_serial(3, 1), *_REMINDER)),
-    (False, ('thinking', ('call', 1), ('result', 1), ('call', 2), ('flow', 3, 1),
-             ('result', 2), ('flow', 1, 2), *_CONTEXT)),
-    (True, ('thinking', ('call', 1), ('result', 1), ('call', 2), ('result', 2), ('call', 3), ('result', 3),
-            ('call', 4), ('flow', 1, 1, 2, 3), ('result', 4), ('flow', 3, 4), *_CONTEXT)),
-    (True, (('call', 1), ('result', 1), ('call', 2), ('call', 3), ('flow', 3, 1),
-            ('result', 2), ('flow', 3, 2), ('result', 3), ('flow', 3, 3), *_CONTEXT,
-            'thinking', 'text', ('call', 4), ('call', 5), ('result', 5), ('call', 6), ('result', 6),
-            ('call', 7), ('result', 7), ('call', 8), ('flow', 3, 4, 5, 6, 7),
-            ('result', 8), ('flow', 3, 8), ('result', 4), *_REMINDER)),
-)
+
+
+def _fetch_context(events):
+    """Every request starts a group of fetch events or the separately checked final pair."""
+    pos = len(_START)
+    if events[:pos] != _START:
+        return False
+    if events[pos:pos + 1] == ('thinking',):
+        pos += 1
+    context = _CONTEXT
+    while pos < len(events):
+        if events[pos] != 'call':
+            return False
+        while pos < len(events) and events[pos] in ('call', 'result', 'flow'):
+            pos += 1
+        if events[pos - 1] == 'call' or events[pos:pos + len(context)] != context:
+            return False
+        pos += len(context)
+        if pos == len(events):
+            return True
+        if events[pos:pos + 2] != ('thinking', 'text'):
+            return False
+        pos += 2
+        context = _REMINDER
+    return False
+
+
+def _flow_batch(numbers, width, returns):
+    """Check one row in call order, independently of other batches or singleton widths."""
+    size = len(numbers)
+    if numbers != list(range(numbers[0], numbers[0] + size)):
+        return False
+    if size == 1:
+        return returns == ['result'] or width == 1 and returns == ['error']
+    if size == 3:
+        return width == 1 and returns == ['result'] * 3
+    # Only the first of four may still be outstanding. Its own linked return is mandatory later.
+    return size == 4 and width == 3 and returns == [None, 'result', 'result', 'result']
 
 
 _ATTACHMENT = dict(agentId=str, attachment=dict, cwd=str, dataFlowOn=bool, entrypoint=str, gitBranch=str,
@@ -285,7 +303,7 @@ class _Fetches:
     """Separate ledgers for returns and bookkeeping. Only a complete trace may explain either."""
     def __init__(self):
         self.calls = {}
-        self.results = set()
+        self.results = {}
         self.items = set()
         self.events = []
         self.slug = None
@@ -295,7 +313,7 @@ class _Fetches:
             return False
         number = len(self.calls) + 1
         self.calls[block['id']] = number, uuid
-        self.events.append(('call', number))
+        self.events.append('call')
         return True
 
     def result(self, block, row):
@@ -303,11 +321,11 @@ class _Fetches:
         kind = _fetch_result(block, row.get('toolUseResult'))
         if not kind or block['type'] != 'tool_result' or call not in self.calls or call in self.results:
             return False
-        number, uuid = self.calls[call]
-        if not _linked(row, uuid):
+        _, uuid = self.calls[call]
+        if not _linked(row, uuid) or (call in self.items and kind != 'result'):
             return False
-        self.results.add(call)
-        self.events.append((kind, number))
+        self.results[call] = kind
+        self.events.append('result')
         return True
 
     def flow(self, row, session, identity):
@@ -317,7 +335,9 @@ class _Fetches:
         if not row['records']:
             self.events.append('empty-flow')
             return True
-        width, numbers = None, []
+        if len(row['records']) not in (1, 3, 4):
+            return False
+        width, numbers, returns = None, [], []
         for item in row['records']:
             if not (_shape(item, tool_name=str, tool_use_id=str, web=list) and item['tool_name'] == 'WebFetch'
                     and len(item['web']) == 1 and isinstance(item['web'][0], list)):
@@ -329,13 +349,15 @@ class _Fetches:
             width = len(counts)
             self.items.add(call)
             numbers.append(self.calls[call][0])
-        self.events.append(('flow', width, *numbers))
+            returns.append(self.results.get(call))
+        if not _flow_batch(numbers, width, returns):
+            return False
+        self.events.append('flow')
         return True
 
     def complete(self, count):
-        events = tuple(self.events)
-        return (len(self.calls) == count and self.calls.keys() == self.results == self.items
-                and events[:len(_START)] == _START and (self.slug, events[len(_START):]) in _FETCH_TRACES)
+        return (len(self.calls) == count and self.calls.keys() == self.results.keys() == self.items
+                and _fetch_context(tuple(self.events)))
 
 
 def _completed_child(source, session, identity, agent, uuids):
@@ -362,7 +384,7 @@ def _completed_child(source, session, identity, agent, uuids):
             copies += 1
             continue
         if copies:
-            limit = 2 if not fetches.calls or agent.fetches in (1, 3) else 3
+            limit = 2 if not fetches.calls else 3
             if kind != 'api-request' or copies > limit:
                 return False
             copies = 0
