@@ -51,14 +51,15 @@ def measured_legacy():
     return copy.deepcopy(json.loads(MEASURED_LEGACY.read_text())['monitor-stop'])
 
 
-def legacy_claim(task, seconds=(3.2, 3.7)):
-    """The measured 2.1.317 Monitor call and acknowledgement, moved onto TASK and placed at SECONDS in this record's
-    order; every other field as measured."""
-    call, ack = measured_legacy()[1:3]
+def legacy_claim(task, *, turn=True, seconds=(3.1, 3.2, 3.7)):
+    """The measured 2.1.317 prompt, Monitor call and acknowledgement, the call and acknowledgement moved onto TASK,
+    placed at SECONDS in this record's order; every other field as measured. With TURN False the prompt is left out,
+    so the call stands outside every turn."""
+    prompt_, call, ack = measured_legacy()[0:3]
     ack['toolUseResult']['taskId'] = task
-    for row_, second in zip((call, ack), seconds):
+    for row_, second in zip((prompt_, call, ack), seconds):
         row_['timestamp'] = (AT + timedelta(seconds=second)).isoformat()
-    return [call, ack]
+    return [prompt_, call, ack] if turn else [call, ack]
 
 
 def shifted(rows, seconds):
@@ -244,12 +245,13 @@ def test_a_sidechain_stop_is_never_this_sessions_and_leaves_the_tools_unknown(tm
 
 
 def test_a_legacy_claim_resumed_into_the_linked_record_holds_the_stop(tmp_path):
-    """A conversation resumed across the move from 2.1.317 to 2.1.331 holds both forms in one record: the measured
-    2.1.317 Monitor call and acknowledgement, moved onto the linked Monitor's task, then the linked stop. Diagnostic
-    (Pike's decision): every fact in one comparison, so a failure shows each at once: whether the legacy call and its
-    acknowledgement registered, whether the collision left the walk unbound, and whether the tools read unknown."""
+    """A conversation resumed across the move from 2.1.317 to 2.1.331 holds both forms in one record, each inside its
+    own turn: the measured 2.1.317 prompt, Monitor call and acknowledgement, moved onto the linked Monitor's task, then
+    the linked stop. The collision rule holds it. Every fact in one comparison, so a failure shows each at once:
+    whether the legacy call and its acknowledgement registered, whether the collision left the walk unbound, and
+    whether the tools read unknown."""
     legacy = legacy_claim(MONITOR_TASK)
-    call = legacy[0]['message']['content'][0]['id']
+    call = legacy[1]['message']['content'][0]['id']
     state, background = background_of(fixture(tmp_path, [*monitor_start(), *legacy, *stop(4)]))
     observed = dict(legacy_call_registered=call in background.monitor_calls,
                     legacy_ack_registered=background.monitor_tasks.get(MONITOR_TASK) == call,
@@ -257,3 +259,19 @@ def test_a_legacy_claim_resumed_into_the_linked_record_holds_the_stop(tmp_path):
                     linked_stopped=background.linked_monitors[MONITOR_CALL].stopped_at is not None)
     assert observed == dict(legacy_call_registered=True, legacy_ack_registered=True, unbound=True,
                             pending_tools=None, linked_stopped=False)
+
+
+@pytest.mark.parametrize('form', ['measured-2.1.317', 'linked-2.1.331'])
+def test_a_monitor_call_the_walk_never_read_keeps_the_linked_stop_from_settling(tmp_path, form):
+    """A Monitor call outside every turn is never handed to the walk, whatever its release: it may own the task, so
+    the linked stop settles nothing, leaves the walk unbound and says why; the tools read unknown, as before."""
+    if form == 'measured-2.1.317':
+        unread = legacy_claim(MONITOR_TASK, turn=False)
+    else:
+        unread = [tool(3.2, 'synthetic-unread-monitor', 'Monitor', command='synthetic', timeout_ms=300000)]
+    state, background = background_of(fixture(tmp_path, [*monitor_start(), *unread, *stop(4)]))
+    observed = dict(unbound=background.unbound, pending_tools=state.pending_tools,
+                    linked_stopped=background.linked_monitors[MONITOR_CALL].stopped_at is not None,
+                    why=background.stop_holds.get(MONITOR_TASK))
+    assert observed == dict(unbound=True, pending_tools=None, linked_stopped=False,
+                            why=claude_background.UNREAD_MONITOR_CALL)

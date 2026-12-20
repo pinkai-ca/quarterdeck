@@ -59,6 +59,8 @@ MONITOR_VERSIONS = frozenset({VERSION})
 # this fixed reason, and never reads as input.
 MONITOR_MEASURED = MONITOR_VERSIONS | {LINKED_VERSION}
 UNMEASURED_MONITOR = 'monitor-version-unmeasured'
+# Why a linked Monitor's measured stop was not settled: the record holds a Monitor call the walk never read.
+UNREAD_MONITOR_CALL = 'a Monitor call the walk did not read may still own the task'
 # The take of a recorded unmeasured Monitor notice row: held and no input, but the turn it wakes is opened, so that its
 # usage is accounted (attributed where proved, else unattributed), as every turn is.
 UNMEASURED_WAKE = object()
@@ -2303,6 +2305,8 @@ class BackgroundBash:
         self.task_calls = {}
         self.unknown_calls = set()
         self.unmeasured_monitors = set()  # Monitor calls read on a version where no Monitor form is measured
+        self.unread_monitor_calls = []  # Monitor calls the reader met but never handed to this walk (out of turn)
+        self.stop_holds = {}  # task -> why a linked Monitor's measured stop was not settled (UNREAD_MONITOR_CALL)
         self.unbound = False
         self.monitor_calls = set()
         self.stopped_monitors = set()
@@ -2527,6 +2531,12 @@ class BackgroundBash:
         else:
             self.linked_monitor_tasks[start.task] = start.call
 
+    def unread_call(self, call, name) -> None:
+        """A tool call the reader met in the record but never handed to this walk (out of turn): only a Monitor's is
+        kept, since it may own a task this walk cannot see, so no linked stop may settle while it stands."""
+        if name == 'Monitor':
+            self.unread_monitor_calls.append(call)
+
     def stop_linked_monitor(self, task, version, called_at, at, claim, dated_result) -> bool:
         """Settle the one acknowledged linked Monitor that a measured successful TaskStop names, as the 2.1.317 path
         settles its own Monitor: measured on literal 2.1.331 alone (the stop, its result and the Monitor's call in the
@@ -2536,8 +2546,13 @@ class BackgroundBash:
         already stand, acknowledged, when the stop is called in file order and still be the unique one at its result,
         and both stop rows must carry an explicit offset (DATED_RESULT for the result), never a time read as UTC. The
         stop comes strictly after the acknowledgement, within one resume lineage, and only once: a second stop of the
-        same task holds. Only that Monitor's stopped_at is set; nothing else changes."""
+        same task holds. Only that Monitor's stopped_at is set; nothing else changes. Where the record holds a Monitor
+        call this walk did not read (unread_call), that call may own the task, so nothing is settled and the hold says
+        why (stop_holds): the stop then leaves the walk unbound, as every unsettled stop does."""
         if version != LINKED_VERSION or self.binding.measured('background-stop', version) != LINKED_VERSION:
+            return False
+        if self.unread_monitor_calls:
+            self.stop_holds[task] = UNREAD_MONITOR_CALL
             return False
         start = self.monitor_owner(task, None)
         if (start is None or claim is None or claim[0] is not start or claim[1] is not True or dated_result is not True

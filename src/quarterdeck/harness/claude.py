@@ -4619,6 +4619,9 @@ class _Reader(JsonLinesReader):
         if self.open is None:
             if any(block.get('type') == 'tool_use' for block in message.get('content') or []):
                 self.tools_known = False  # an out-of-turn call is not absent execution
+                for block in message.get('content') or []:
+                    if block.get('type') == 'tool_use':
+                        self.background.unread_call(block.get('id'), block.get('name'))  # never handed to the walk
             # Its usage is kept, as a turn's own steps are, but outside every turn: unattributed, never discarded.
             # A step a turn already counted is never counted again here. Its time is its own row's, or none.
             key = message.get("id") or entry.get("requestId") or entry.get("uuid") or ('row', len(self.unassigned))
