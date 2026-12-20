@@ -151,9 +151,26 @@ def _shaped(data) -> bool:
         return False
 
 
-def _open_use(use, seat) -> bool:
+def _acting_successor(seat, acting):
+    """The counted fresh start acting now, proved: a service act on its published request for this handoff (acting's
+    request and its metadata), whose relaunch intent is proved its own again from disk (relaunch_intent.
+    acting_own_intent: the active section's intent, exact, under the lifecycle claim held here). Its intent, or None.
+    Never a caller's name, a release word or a queue file's name."""
+    from . import relaunch_intent
+    handoff, metadata = getattr(acting, 'handoff', None), getattr(acting, 'metadata', None)
+    if (not isinstance(getattr(acting, 'request', None), Path) or not isinstance(handoff, str) or not handoff
+            or not isinstance(metadata, dict) or metadata.get('expected_handoff') != handoff):
+        return None
+    return relaunch_intent.acting_own_intent(seat)
+
+
+def _open_use(use, seat, acting=None) -> bool:
     """A failed, unsettled or unreadable use still holds its seat and alerts, until the records prove it over: a
-    later launch of the seat recorded and up, or the very same old launch still running with no start pending."""
+    later launch of the seat recorded and up, or the very same old launch still running with no start pending.
+    ``acting``, passed by the acting counted start's own selection and checks alone: an earlier starting use of
+    another handoff, on the very same up and live launch and past the ten minutes, does not hold against the one
+    pending intent that is proved to be this start's own (_acting_successor); any other intent still holds, and every
+    other caller reads the rule as before."""
     if use.get('phase') not in ('starting', 'failed', 'unknown'):
         return False
     try:
@@ -165,7 +182,13 @@ def _open_use(use, seat) -> bool:
         if compaction.key_for(launched) != use.get('launch'):
             return False
         old = post.now() - datetime.fromisoformat(use['at']) > UNSETTLED_AFTER
-        return not (old and not relaunch_intent.pending(seat) and process_alive(launched.pid, launched.start))
+        pending = relaunch_intent.pending(seat)
+        if pending and old and acting is not None and use.get('phase') == 'starting':
+            intent = _acting_successor(seat, acting)
+            if (intent is not None and use.get('handoff') != acting.handoff
+                    and datetime.fromisoformat(use['at']) < datetime.fromisoformat(intent['at'])):
+                pending = False  # the one pending intent is this acting successor's own: it ends that use, not waits
+        return not (old and not pending and process_alive(launched.pid, launched.start))
     except Exception:
         return True
 
@@ -594,11 +617,12 @@ def threshold_reserves(seat, request, handoff, data):
             and override_stop.counts(seat.ship.runtime, seat.name, handoff))
 
 
-def explicit_handoff(seat, store=None, *, expected=None, own=None, uses=None, read_only=False):
+def explicit_handoff(seat, store=None, *, expected=None, own=None, uses=None, read_only=False, acting=None):
     """Select from the live requests, then require this exact handoff's durable posting proof. ``uses`` is the
     calling check's own fresh reading of every use record, read once for that one check. A reply that disarm
     has released stays used here, including when ``expected`` names it. The stop's own check is ``published_keep``."""
-    candidate, why = _explicit_handoff(seat, store, expected=expected, own=own, uses=uses, read_only=read_only)
+    candidate, why = _explicit_handoff(seat, store, expected=expected, own=own, uses=uses, read_only=read_only,
+                                       acting=acting)
     if candidate is None and expected is None and getattr(getattr(seat, 'spec', None), 'fresh_after_compactions', None):
         ordinary_fresh_notice(seat)  # refuse before choosing ordinary recovery; check again under admission
     return candidate, why
@@ -697,7 +721,8 @@ def _reply_proved_before_disarm(seat, expected) -> bool:
     return expected in [item for item in act.get('preserved') or () if isinstance(item, str)]
 
 
-def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authority=False, read_only=False):
+def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authority=False, read_only=False,
+                      acting=None):
     from . import compaction, delivery_hold
 
     try:
@@ -760,7 +785,7 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
             if held['state'] == 'done':
                 return None, 'its counted handoff has already been used'
         if any(use.get('seat') == seat.name and (use.get('order'), use.get('handoff')) != (own, handoff.id)
-               and _open_use(use, seat) for use in (records(runtime) if uses is None else uses)):
+               and _open_use(use, seat, acting) for use in (records(runtime) if uses is None else uses)):
             return None, COUNTED_UNSETTLED
         evidence = delivery_hold.publication(held, handoff.id)
         if evidence is None:
@@ -1087,7 +1112,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     inventory = records(service.runtime)  # one fresh reading of every use for this one check
     selected = why = found = None
     if explicit is not None:
-        selected, why = explicit_handoff(seat, store, expected=explicit, own=own, uses=inventory)
+        selected, why = explicit_handoff(seat, store, expected=explicit, own=own, uses=inventory, acting=acting)
         if why is None and selected[0].id != order_id:
             why = 'its counted handoff no longer answers the same request'
     if why is None:
@@ -1130,7 +1155,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         return None, f'{order_id} is not a request to {seat.name} with the subject "{SUBJECT}"'
     if any(use.get('order') == order_id for use in uses):
         return None, f'request {order_id} was already used'
-    if any(use.get('seat') == seat.name and _open_use(use, seat) for use in uses):
+    if any(use.get('seat') == seat.name and _open_use(use, seat, acting) for use in uses):
         return None, f'an earlier fresh start of {seat.name} failed or is unsettled'
     reports = [reply for reply in store.replies(order) if reply.kind == 'report']
     if explicit is not None:

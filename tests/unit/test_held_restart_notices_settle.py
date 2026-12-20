@@ -48,7 +48,7 @@ def finish(store, path, proof='reader: restarted in synthetic pane'):
     return service
 
 
-@pytest.mark.parametrize('resume', [True, False])
+@pytest.mark.parametrize('resume', [True])  # a waiting fresh start is told to no seat
 @pytest.mark.parametrize('own', [True, False])
 def test_waiting_report_uses_the_exact_producer_form(store, monkeypatch, resume, own):
     path, message = held(store, monkeypatch, resume=resume, own=own)

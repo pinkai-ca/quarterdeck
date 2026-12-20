@@ -2694,7 +2694,8 @@ class Service:
         A waiting request is told only once the same hold has stood for TELL_HELD_AFTER seconds, by the request's
         own waiting record: a program draws passing hints on its bottom line (a helper that just ended), and a
         request that applies by itself a moment later needs no report and no turn of the seat's. A seat's own
-        request that was retired at its turn's end has no later moment, and is told at once."""
+        request that was retired at its turn's end has no later moment, and is told at once. A fresh start that still
+        waits is never told: the seat's turn on the report would stale the handoff it waits to carry."""
         wait = getattr(self, 'request_wait', None)
         if (not isinstance(data, dict) or data.get('kind') != 'relaunch' or meta.get('told')
                 or not isinstance(wait, tuple) or wait[0] not in ('tools-unknown', 'tools-pending')
@@ -2704,6 +2705,12 @@ class Service:
         seat, own = data['seat'], getattr(self, 'request_own', False) is True
         if answer is not None and not (own and answer.startswith('refused:')):
             return  # applied, or refused to another asker, who has the answer
+        if answer is None and not data.get('resume'):
+            # A fresh start still waiting is never told to the very seat it waits on, whoever asked: the seat's turn on
+            # that notice is a later turn, which stales the handoff the start would carry. Its wait stays recorded on
+            # the request (its waiting reason) and shows in status and watch; a restart's wait, and the report of an
+            # own request refused at its turn's end, are told as before.
+            return
         if answer is None:
             standing = meta.get('waiting')
             try:
@@ -3197,7 +3204,8 @@ class Service:
         from . import relaunch_intent
         seat.defer_opening = True
         seat.acting_request = getattr(self, 'request_path', None)  # its own request, for a counting handoff's check
-        with (relaunch_intent.section(self, seat, 'relaunch', resume=resume),
+        with (relaunch_intent.section(self, seat, 'relaunch', resume=resume,
+                                      counted_successor=counted is not None and not resume),
               post.holder('other' if resume else 'fresh start')):
             if resume:
                 proof = seat.restart(strict=strict) if strict is not None else seat.restart()

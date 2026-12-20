@@ -358,6 +358,45 @@ def own(seat) -> bool:
         active[1].get('owner'), active[1].get('at'), active[1].get('kind'))
 
 
+def _strictly_equal(left, right) -> bool:
+    """Equal, and of the same native type at every level: True is not 1, a list is not a tuple."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_strictly_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_strictly_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def acting_own_intent(seat):
+    """The intent of the relaunch section active in this context for ``seat``, where the seat's intent read again
+    from its file is that very intent, field for field and type for type: the service's own relaunch (kind relaunch,
+    a fresh start, still relaunching), written by the running service's controller, before the launch it ends, and
+    under the seat's lifecycle claim held in this context. None otherwise. A proof for one exception alone
+    (handoff_refresh._open_use): own() keeps its three fields for its other callers."""
+    from . import lifecycle
+    active = _active.get()
+    if active is None or active[0] is not seat:
+        return None
+    intent = active[1]
+    try:
+        runtime = seat.ship.runtime
+        controller = _controller(runtime)
+        launched = seat.launched()
+        current = read(runtime, path(runtime, seat.name).name, {seat.name})
+    except Exception:
+        return None
+    if (controller is None or launched is None or not lifecycle.held_here(runtime, seat.name)
+            or not _strictly_equal(current, intent)):
+        return None
+    if (intent.get('kind') != 'relaunch' or intent.get('resume') is not False or intent.get('phase') != RELAUNCHING
+            or not isinstance(intent.get('before'), str) or intent['before'] != launched.at
+            or not _owner_valid(intent.get('owner')) or intent['owner'] != controller.owner):
+        return None
+    return intent
+
+
 def pending_resting(runtime, name: str) -> bool:
     target = path(runtime, name)
     try:
@@ -442,23 +481,26 @@ def one_launch(seat, pool):
 
 @contextmanager
 def section(service, seat, kind: str, *, resume, selected_pool=None, pool_once=False, automatic=False, explicit=False,
-            operation=None):
+            operation=None, counted_successor=False):
     from . import resting_failover
     with (resting_failover.reading_pass(), selecting_pool(seat, selected_pool, once=pool_once),
           program_holds.explicit_act(seat, explicit=explicit or kind in ('relaunch', 'select')),
-          _section(service, seat, kind, resume=resume, automatic=automatic, operation=operation)):
+          _section(service, seat, kind, resume=resume, automatic=automatic, operation=operation,
+                   counted_successor=counted_successor)):
         yield
 
 
 @contextmanager
-def _section(service, seat, kind: str, *, resume, automatic, operation=None):
+def _section(service, seat, kind: str, *, resume, automatic, operation=None, counted_successor=False):
     """One relaunch of ``seat``: intent and log line before the down, log line after the up, a stop held between.
 
     Outside a running service the hold check still applies, without a service intent. ``resume`` is the
     initial resume mode: a bool, or a callable read only when the intent is written. A seat that selects a
     destination records its effective mode and destination before retirement. ``service`` logs the lines; without
     one they go to the service's log directly. Automatic callers leave an existing intent alone and
-    keep a failed intent when retirement may have begun.
+    keep a failed intent when retirement may have begun. ``counted_successor``: the service's own counted fresh start,
+    which writes its intent only where none stands: any earlier intent, or one that cannot be read, holds it before
+    anything is replaced, and that intent stays exactly as it was.
     """
     from . import resting_failover
     controller = _controller(seat.ship.runtime) if shutdown._controller is not None else None
@@ -479,6 +521,11 @@ def _section(service, seat, kind: str, *, resume, automatic, operation=None):
         with _intent_lock(runtime, seat.name):
             if automatic and pending(seat):
                 raise Pending(f'{seat.name}: a relaunch intent is pending')
+            if counted_successor and pending(seat):
+                # Read under the lock just before the write: an earlier intent (a refresh's included) or an unreadable
+                # one is never replaced by the counted start, whose own intent alone may later be proved its own.
+                raise Pending(f'{seat.name}: an earlier relaunch intent is pending; the counted fresh start holds and '
+                              'leaves it unchanged')
             under_refresh = _refresh_intent(runtime, seat.name)
             if under_refresh and kind in ('compaction', REFRESH):
                 raise ShipError(REFRESH_REFUSES.format(seat=seat.name))  # before anything changes

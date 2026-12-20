@@ -78,8 +78,8 @@ def test_without_the_word_the_same_fresh_start_waits_on_what_runs(quiet):
     quiet.tick(3)
     assert quiet.applied == [] and path.exists() and waiting(quiet) == ('tools-pending', PENDING.reason)
     quiet.tick(64)
-    [message] = told(quiet)
-    assert message.body.startswith('your own fresh start waits · tools pending: ')
+    # Never told to the seat it waits on: its wait stays recorded on the request.
+    assert told(quiet) == [] and waiting(quiet) == ('tools-pending', PENDING.reason)
 
 
 def test_after_a_later_turn_the_word_of_the_asking_turn_lifts_nothing(quiet):

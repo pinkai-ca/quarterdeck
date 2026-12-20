@@ -3637,7 +3637,7 @@ class Seat:
                 # An ordinary queued request cannot pick up a new one across that boundary.
                 if proving_input and (counted is not None or getattr(self, 'acting_request', None) is None):
                     store = post.Store(self.ship.runtime)
-                    candidate, why = handoff_refresh.explicit_handoff(self, store, expected=counted)
+                    candidate, why = handoff_refresh.explicit_handoff(self, store, expected=counted, acting=counted_act)
                     if candidate is not None and getattr(self, 'acting_request', None) is None and counted_act is None:
                         # A counted handoff is the service's alone, from its published request: a start with no request
                         # of the service behind it never runs one, even where it began as ordinary recovery.

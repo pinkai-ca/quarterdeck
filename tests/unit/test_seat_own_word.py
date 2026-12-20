@@ -223,16 +223,29 @@ def test_a_hold_that_changes_is_counted_from_its_change(desk, shown):
     assert servicemod.TELL_HELD_AFTER == 60.0
 
 
-def test_an_own_crew_request_that_waits_is_told_as_its_own(desk, shown):
+def test_an_own_crew_fresh_start_that_waits_is_never_told_to_its_own_seat(desk, shown):
+    """Its turn on such a notice would be a later turn, staling the handoff it waits to carry: the wait
+    stays on the request, for status and watch, and no report reaches the seat."""
     crew(desk)
     desk.hold, desk.state = PENDING, unread(open_=False, input_at=-5, turns=[turn(-5, 3)])
     path = ask(desk, release=False, seconds=4)
     desk.tick(5)
     assert told(desk) == []
     desk.tick(66)
+    assert told(desk) == [] and path.exists()
+    assert request_queue.metadata(path)['waiting']['dimension'] == 'tools-pending'
+
+
+def test_an_own_crew_restart_that_waits_is_told_as_its_own(desk, shown):
+    crew(desk)
+    desk.hold, desk.state = PENDING, unread(open_=False, input_at=-5, turns=[turn(-5, 3)])
+    path = ask(desk, release=False, seconds=4, resume=True)
+    desk.tick(5)
+    assert told(desk) == []
+    desk.tick(66)
     [message] = told(desk)
-    assert message.body.startswith('your own fresh start waits · tools pending: ')
-    assert message.body.endswith(f'qd fresh {SEAT} --release · request {path.stem}')
+    assert message.body.startswith('your own restart waits · tools pending: ')
+    assert message.body.endswith(f'qd restart {SEAT} --release · request {path.stem}')
 
 
 # -- only the seat's own, and only what it has running ---------------------------------------------------------

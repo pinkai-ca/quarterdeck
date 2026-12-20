@@ -78,13 +78,14 @@ def test_a_word_in_a_request_without_the_proof_releases_nothing(desk, how):
 def test_a_held_request_without_the_proof_is_reported_as_another_callers_not_as_the_seats_own(desk, how):
     crew(desk)
     desk.hold, desk.state = PENDING, unread(open_=False, input_at=-5, turns=[turn(-5, 3)])
-    path = file(desk, how, seconds=4)
+    # A restart, since a waiting fresh start is told to no seat: the attribution is the same.
+    path = file(desk, how, seconds=4, resume=True)
     desk.tick(5)
     desk.tick(66)
     [message] = told(desk)
-    assert message.body.startswith(f'a fresh start of this seat, asked by {SEAT}, waits · tools pending: '), \
+    assert message.body.startswith(f'a restart of this seat, asked by {SEAT}, waits · tools pending: '), \
         'the caller the metadata names, reported as any other caller\'s; never "your own"'
-    assert message.body.endswith(f'qd fresh {SEAT} --release · request {path.stem}')
+    assert message.body.endswith(f'qd restart {SEAT} --release · request {path.stem}')
 
 
 def test_a_proved_own_request_refused_at_its_turns_end_is_reported_to_the_seat(desk):

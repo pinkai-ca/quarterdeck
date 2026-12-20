@@ -15,6 +15,16 @@ from .ship import ShipError
 WAIT_SECONDS = 30.0  # explicit lifecycle callers wait at most this long for one seat
 
 _EXPLICIT = ContextVar('explicit_lifecycle', default=False)
+_CLAIMED = ContextVar('lifecycle_claimed', default=())  # the claims this context entered, innermost last
+
+
+class _Claim:
+    """One held claim's own witness: valid only while that claim is held. A context copied while it was held keeps
+    the object, but the object stops vouching the moment the claim ends."""
+    __slots__ = ('runtime', 'name', 'held')
+
+    def __init__(self, runtime, name):
+        self.runtime, self.name, self.held = runtime, name, True
 
 
 @contextmanager
@@ -33,6 +43,13 @@ def explicit_wait() -> float:
 
 class Busy(ShipError):
     """Another caller owns this seat's transition or delivery."""
+
+
+def held_here(runtime: Path, name: str) -> bool:
+    """Whether this very context holds the seat's lifecycle claim now: a claim it entered, for the same runtime and
+    seat, still held (claim's own witness, never the lock file's). The lock protocol itself is unchanged."""
+    runtime = str(Path(runtime))
+    return any(claim.held and claim.runtime == runtime and claim.name == name for claim in _CLAIMED.get())
 
 
 def lock_path(runtime: Path, name: str) -> Path:
@@ -74,7 +91,13 @@ def claim(runtime: Path, name: str, *, wait: float = 0, retire: bool = False):
                 raise ShipError(f'{name}: lifecycle check lock is not an empty owned file; retained')
         except OSError as error:
             raise ShipError(f'{name}: lifecycle coordination unavailable: {error}') from error
-        yield
+        witness = _Claim(str(Path(runtime)), name)
+        token = _CLAIMED.set(_CLAIMED.get() + (witness,))
+        try:
+            yield
+        finally:
+            witness.held = False
+            _CLAIMED.reset(token)
         if retire:
             path.unlink()
     finally:
