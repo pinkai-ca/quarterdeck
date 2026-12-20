@@ -157,8 +157,8 @@ def counted_by_service(ship, seat, monkeypatch):
     """qd fresh files a counted start with the service alone. Here the service is a real one on this stand-in seat:
     the request is filed exactly as the client files it (request_queue.file_counted), then one service pass takes it
     and its answer is the client's. Nothing is started by the client."""
-    def request_counted(runtime, data, context):
-        state, found = request_queue.file_counted(runtime, data, context)
+    def request_counted(runtime, data, context, *, join_only=False):
+        state, found = request_queue.file_counted(runtime, data, context, join_only=join_only)
         if state == 'settled':
             return f"{data['seat']}: this counted fresh start already ended; nothing filed."
         svc = Service(ship, seat.tmux)

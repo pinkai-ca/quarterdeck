@@ -28,7 +28,8 @@ BOUND = 32  # records kept per seat; only settled ones are pruned
 RECORD_BYTES = 4096  # one record's bound: a larger file is unreadable, never trusted
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,127}')
 PHASES = ('claimed', 'started', 'done', 'failed', 'refused', 'unknown')
-SETTLED = frozenset({'done', 'failed', 'refused', 'unknown'})
+SETTLED = frozenset({'done', 'failed', 'refused', 'unknown'})  # ended: never filed again (a refused, unspent one excepted)
+PRUNABLE = frozenset({'done', 'failed', 'refused'})  # resolved: unknown is unresolved, kept, and counts in the bound
 OUTCOMES = ('done', 'refused-stale', 'refused-unsettled', 'refused-publication', 'refused-record-changed',
             'refused-launch-changed', 'refused-superseded', 'refused-cancelled', 'refused', 'failed-after-start',
             'unknown')
@@ -56,12 +57,15 @@ def counted(meta) -> bool:
             is not None and isinstance(meta.get('expected_handoff'), str) and bool(meta['expected_handoff']))
 
 
-def binding(meta, seat) -> dict:
-    """The attempt's binding as its filer wrote it into the queue metadata."""
+def binding(meta, seat, data) -> dict:
+    """The attempt's binding as its filer published it: the metadata's binding and the request body's own option."""
     return dict(attempt=meta['attempt'], seat=seat, counted_request=meta.get('counted_request'),
                 handoff=meta.get('expected_handoff'), origin=meta.get('origin'),
                 joined_record=meta.get('counted_record'), caller=meta.get('caller'),
-                own='own' in meta, release=meta.get('release') is True, filed_at=meta.get('created_at'))
+                own='own' in meta,
+                release=(data.get('release') is True) if isinstance(data, dict) and data else meta.get('attempt_release')
+                is True,
+                filed_at=meta.get('created_at'))
 
 
 def _valid(record) -> bool:
@@ -135,7 +139,8 @@ def claimed(runtime: Path, request: Path, meta: dict, data: dict) -> None:
     if _existing(runtime, seat, meta['attempt']) is not None:
         return
     now = post.now().isoformat()
-    _write(runtime, dict(binding(meta, seat), version=1, phase='claimed', outcome=None, unspent=False, updated_at=now))
+    _write(runtime, dict(binding(meta, seat, data), version=1, phase='claimed', outcome=None, unspent=False,
+                         updated_at=now))
 
 
 def started(runtime: Path, request: Path | None) -> None:
@@ -164,7 +169,8 @@ def classify(proof: str, *, seat: str, counted_request, was_started: bool) -> tu
         return 'done', 'done'
     lowered = proof.lower()
     if first.startswith('failed:'):
-        return 'failed', 'failed-after-start'
+        # After its use was saved it failed after it began; a failure the record never saw start proves nothing.
+        return ('failed', 'failed-after-start') if was_started else ('unknown', 'unknown')
     if first.startswith('unknown:') or 'outcome unknown' in lowered:
         return 'unknown', 'unknown'
     if 'superseded' in lowered:
@@ -186,26 +192,31 @@ def classify(proof: str, *, seat: str, counted_request, was_started: bool) -> tu
     return 'unknown', 'unknown'
 
 
-def _use_unspent(runtime, seat, counted_request, filed_at) -> bool:
-    """A started attempt's refusal is unspent only where the act's own use says so: the use for this request, saved
-    at or after this attempt was filed, refused and unspent."""
+def _attempt_unspent(runtime, seat, counted_request, filed_at) -> bool:
+    """Whether a refused attempt left its handoff unspent, proved by the act's own use, never by time or by a phase this
+    record may have missed: the use for this request saved at or after this attempt was filed is the attempt's (no other
+    attempt of the act can be filed while this one is unsettled), and it decides; with no such use, the act never began
+    and nothing was spent. An unreadable use record proves nothing: spent."""
     from . import handoff_refresh
     try:
-        for use in handoff_refresh.records(runtime):
-            if (use.get('seat') == seat and use.get('order') == counted_request and use.get('phase') == 'refused'
-                    and use.get('unspent') is True and isinstance(filed_at, str)
-                    and datetime.fromisoformat(use['at']) >= datetime.fromisoformat(filed_at)):
-                return True
+        filed = datetime.fromisoformat(filed_at)
+        mine = [use for use in handoff_refresh.records(runtime)
+                if use.get('seat') == seat and use.get('order') == counted_request]
+        if any(use.get('phase') == 'unknown' for use in mine):
+            return False
+        mine = [use for use in mine if datetime.fromisoformat(use['at']) >= filed]
     except Exception:
         return False
-    return False
+    if not mine:
+        return True
+    return all(use.get('phase') == 'refused' and use.get('unspent') is True for use in mine)
 
 
 def settle(runtime: Path, request: Path, proof: str) -> None:
-    """The attempt's terminal outcome, written before its answer: called by request_queue.answer. Where the attempt
-    was never claimed (supersession, cancellation or a refusal before the service's claim), the record is made here
-    from the queue metadata. A failure to save raises to the caller, which answers anyway: no replay, and the outcome
-    then reads unknown."""
+    """The attempt's terminal outcome, written by the service alone before its answer (Service: its answers and
+    finish_request_terminal). Where its claim record was never written, it is made here from the queue's metadata and
+    body. A failure to save raises to the service, which answers anyway, never replays, and keeps the queue's metadata
+    as the last evidence: lookup then reads the attempt as unknown."""
     from . import request_queue
     meta = request_queue.metadata(request)
     if not counted(meta):
@@ -218,12 +229,11 @@ def settle(runtime: Path, request: Path, proof: str) -> None:
     record = _existing(runtime, seat, meta['attempt'])
     if record is not None and record['phase'] in SETTLED:
         return  # settled once; a later answer of the same request never rewrites it
-    base = record or dict(binding(meta, seat), version=1, phase='claimed', outcome=None, unspent=False,
+    base = record or dict(binding(meta, seat, data), version=1, phase='claimed', outcome=None, unspent=False,
                           updated_at=None)
-    was_started = base['phase'] == 'started'
-    phase, outcome = classify(proof, seat=seat, counted_request=base['counted_request'], was_started=was_started)
-    unspent = phase == 'refused' and (not was_started or _use_unspent(runtime, seat, base['counted_request'],
-                                                                       base['filed_at']))
+    phase, outcome = classify(proof, seat=seat, counted_request=base['counted_request'],
+                              was_started=base['phase'] == 'started')
+    unspent = phase == 'refused' and _attempt_unspent(runtime, seat, base['counted_request'], base['filed_at'])
     _write(runtime, dict(base, phase=phase, outcome=outcome, unspent=unspent, updated_at=post.now().isoformat()))
     prune(runtime, seat)
 
@@ -234,7 +244,7 @@ def prune(runtime: Path, seat: str) -> None:
         kept = records(runtime, seat)
     except ShipError:
         return  # an unreadable record holds every decision; nothing is pruned past it
-    settled = sorted((r for r in kept if r['phase'] in SETTLED), key=lambda r: (r['updated_at'] or '', r['attempt']))
+    settled = sorted((r for r in kept if r['phase'] in PRUNABLE), key=lambda r: (r['updated_at'] or '', r['attempt']))
     for record in settled[:max(0, len(kept) - BOUND)]:
         path(runtime, seat, record['attempt']).unlink(missing_ok=True)
 
@@ -261,17 +271,57 @@ def _queue_entries(runtime: Path, seat: str) -> dict:
             continue  # moved meanwhile: the caller's second scan sees where it went
         except (OSError, ValueError, TypeError, ShipError):
             continue  # an unrelated unreadable request keeps its own named outcome
-        if (not isinstance(data, dict) or data.get('kind') != 'relaunch' or data.get('seat') != seat
-                or not counted(meta) or 'terminal' in meta):
-            continue
-        found[meta['attempt']] = dict(binding(meta, seat), phase='filed' if name.endswith('.json') else 'claimed',
+        if not isinstance(data, dict) or data.get('kind') != 'relaunch' or data.get('seat') != seat or not counted(meta):
+            continue  # a cancelled or superseded attempt stays pending here until the service settles its intent
+        found[meta['attempt']] = dict(binding(meta, seat, data),
+                                      phase='filed' if name.endswith('.json') else 'claimed',
                                       outcome=None, unspent=False, source='queue')
     return found
 
 
+def _state_entries(runtime: Path, seat: str) -> dict:
+    """Bindings the queue kept past its request: metadata the service touched (a claim or a terminal intent) whose
+    request file and claim are gone, with no record written. Its outcome could not be saved: it is unknown, and never
+    filed again. Metadata no service touched is the orphan of a cut filing, and no attempt."""
+    from . import request_queue
+    found = {}
+    state = Path(runtime) / 'request-state'
+    try:
+        names = sorted(os.listdir(state))
+    except FileNotFoundError:
+        return found
+    for name in names:
+        if not name.endswith('.state'):
+            continue
+        request = Path(runtime) / 'requests' / f'{name[:-len(".state")]}.json'
+        if os.path.lexists(request) or os.path.lexists(request.with_suffix('.claimed')):
+            continue  # still published: _queue_entries reads it
+        try:
+            meta = request_queue.metadata(request)
+        except (OSError, ValueError, TypeError, ShipError):
+            continue
+        if (not counted(meta) or meta.get('attempt_seat') != seat
+                or not ('claim_owner' in meta or 'terminal' in meta)):
+            continue
+        found[meta['attempt']] = dict(binding(meta, seat, {}), phase='unknown', outcome='unknown', unspent=False,
+                                      source='state')
+    return found
+
+
+def _published(runtime: Path, attempt: str) -> bool:
+    request = Path(runtime) / 'requests' / f'{attempt}.json'
+    return os.path.lexists(request) or os.path.lexists(request.with_suffix('.claimed'))
+
+
 def _scan(runtime: Path, seat: str) -> list[dict]:
-    entries = {record['attempt']: dict(record, source='record') for record in records(runtime, seat)}
-    for attempt, entry in _queue_entries(runtime, seat).items():
+    entries = {}
+    for record in records(runtime, seat):
+        entry = dict(record, source='record')
+        if record['phase'] not in SETTLED and not _published(runtime, record['attempt']):
+            # Claimed or started, and its queue evidence is gone without a saved outcome: unknown, never pending.
+            entry.update(phase='unknown', outcome='unknown', unspent=False)
+        entries[record['attempt']] = entry
+    for attempt, entry in {**_state_entries(runtime, seat), **_queue_entries(runtime, seat)}.items():
         entries.setdefault(attempt, entry)
     return sorted(entries.values(), key=lambda e: (e.get('filed_at') or '', e['attempt']))
 

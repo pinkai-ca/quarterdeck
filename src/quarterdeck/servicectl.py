@@ -878,7 +878,7 @@ def unanswered(name: str, kind: str, late, row: str | None, hint: str | None = N
     return ' '.join(words) + (f'\ncancel: {hint}' if hint else '')
 
 
-def request_counted(runtime: Path, data: dict, context: dict) -> str:
+def request_counted(runtime: Path, data: dict, context: dict, *, join_only: bool = False) -> str:
     """A counted fresh start, by the service alone: file it, or find the same act already filed (request_queue.
     file_counted), and wait for its answer. With the service down nothing is filed; an attempt already on file is
     only named, read only. Every answer that is not the act's own names the attempt, and qd fresh SEAT --outcome
@@ -890,7 +890,7 @@ def request_counted(runtime: Path, data: dict, context: dict) -> str:
         known = [entry for entry in refresh_attempts.lookup(runtime, seat) if refresh_attempts.target(entry) == want]
         named = ''.join(f'\n{refresh_attempts.line(entry)}' for entry in known)
         raise ShipError(f'service down; qd up restarts it; nothing filed{named}')
-    state, found = request_queue.file_counted(runtime, data, context)
+    state, found = request_queue.file_counted(runtime, data, context, join_only=join_only)
     if state == 'settled':
         return (f'{seat}: this counted fresh start already ended; nothing filed.\n{refresh_attempts.line(found)}\n'
                 f'qd fresh {seat} --outcome {found["attempt"]} reads it again.')

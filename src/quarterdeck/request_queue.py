@@ -616,25 +616,20 @@ def hold(path, data, dimension, reason):
 
 
 def answer(path, proof):
-    """Return the start of successful publication. The client can see the file before replace_file returns.
-
-    A counted attempt's outcome is saved first (refresh_attempts.settle), while the queue's evidence of it still
-    stands. A failure to save it never stops the answer: nothing is replayed, and the outcome then reads unknown."""
-    try:
-        from . import refresh_attempts
-        refresh_attempts.settle(path.parent.parent, path, proof)
-    except Exception:
-        pass
+    """Return the start of successful publication. The client can see the file before replace_file returns."""
     at = datetime.now(timezone.utc)
     durable.replace_file(path.with_suffix('.done'), proof + '\n')
     return at
 
 
-def retire(path, *, clear_claim=False):
+def retire(path, *, clear_claim=False, keep_metadata=False):
+    """``keep_metadata``: a counted attempt whose outcome could not be saved keeps its binding as the last evidence that
+    it was published and claimed (refresh_attempts reads it as unknown), never as a request to dispatch."""
     path.unlink()
     if clear_claim:
         path.with_suffix('.claimed').unlink(missing_ok=True)
-    clear_metadata(path)
+    if not keep_metadata:
+        clear_metadata(path)
 
 
 def retire_answer(path) -> bool:
@@ -652,10 +647,10 @@ def retire_answer(path) -> bool:
     return True
 
 
-def settle(path, proof, *, clear_claim=False, kind=None):
+def settle(path, proof, *, clear_claim=False, kind=None, keep_metadata=False):
     at = answer(path, proof)
     act_timing(path, kind, 'answered', at=at)
-    retire(path, clear_claim=clear_claim)
+    retire(path, clear_claim=clear_claim, keep_metadata=keep_metadata)
 
 
 def terminal(path, data, proof, *, notice_state='retired', snapshot=None):
@@ -667,6 +662,13 @@ def terminal(path, data, proof, *, notice_state='retired', snapshot=None):
         raw, meta = snapshot
     claim(path, raw, meta)
     meta['terminal'] = proof
+    from . import refresh_attempts
+    if data.get('kind') == 'relaunch' and refresh_attempts.counted(meta):
+        # A counted attempt's outcome is the service's alone to write: a client's cancellation or supersession leaves
+        # its durable intent here, the request claimed and unanswered, and the service settles it once
+        # (Service.finish_request_terminal), never dispatching it.
+        save_metadata(path, meta)
+        return
     if data.get('kind') == 'relaunch' and meta.get('told'):
         meta.setdefault('notice_terminal_state', notice_state)
     save_metadata(path, meta)
@@ -961,7 +963,8 @@ def enqueue(runtime, kind, data, *, name=None):
     context = {}
     if kind == 'relaunch':
         # A counted attempt's binding (file_counted) rides in the metadata alone, beside the caller and launch.
-        for key in ('caller', 'origin', 'expected_handoff', 'attempt', 'counted_request', 'counted_record'):
+        for key in ('caller', 'origin', 'expected_handoff', 'attempt', 'attempt_seat', 'attempt_release',
+                    'counted_request', 'counted_record'):
             if key in data:
                 context[key] = data.pop(key)
         data.pop('requested_at', None)  # never the filer's: the asked time is stamped here
@@ -1021,7 +1024,7 @@ def counted_name(runtime, seat, now):
     return name
 
 
-def file_counted(runtime, data, context, *, wait=None):
+def file_counted(runtime, data, context, *, wait=None, join_only=False):
     """File one counted fresh-start attempt, or find the one already filed for the same act, under the seat's own post
     admission: the lookup, the name, the metadata and the publication are one step that no other filer can enter.
 
@@ -1029,7 +1032,9 @@ def file_counted(runtime, data, context, *, wait=None):
     and joined record, or ('settled', entry) for the same act already ended (a refusal that left it unspent excepted:
     that act may be filed again, as a new attempt). The same act filed by another caller, with other options or against
     another joined record is refused, and nothing is filed. The caller's own status is proved here, for this filing or
-    join, from this process (own_proof); a stored one grants nothing."""
+    join, from this process (own_proof); a stored one grants nothing. ``join_only``: a repeat that observed a pending
+    attempt joins it or files nothing; where that attempt has since ended it is reported, and where it is gone the call
+    holds. It never files a new attempt on what it observed."""
     from . import refresh_attempts
     seat = data['seat']
     mine = dict(seat=seat, counted_request=context.get('counted_request'), handoff=context.get('expected_handoff'),
@@ -1050,13 +1055,21 @@ def file_counted(runtime, data, context, *, wait=None):
                     or entry.get('own') is not own or entry.get('release') is not release):
                 raise ShipError(COUNTED_CONFLICT.format(seat=seat, handoff=mine['handoff'], attempt=entry['attempt']))
             return 'pending', entry['attempt']
+        if join_only:
+            if same:
+                return 'settled', same[-1]
+            raise ShipError(f'{seat}: the attempt this repeat would join is no longer pending and cannot be read; '
+                            'held, nothing filed')
         ended = [entry for entry in same if not (entry['phase'] == 'refused' and entry.get('unspent') is True)]
         if ended:
             return 'settled', ended[-1]
-        pending_count = sum(entry['phase'] not in refresh_attempts.SETTLED for entry in entries)
-        if pending_count >= refresh_attempts.BOUND:
-            raise ShipError(f'{seat}: {refresh_attempts.BOUND} counted fresh-start attempts are unresolved; held, '
-                            'nothing filed')
+        unresolved = sum(entry['phase'] not in refresh_attempts.PRUNABLE for entry in entries)
+        if unresolved >= refresh_attempts.BOUND:
+            raise ShipError(f'{seat}: {refresh_attempts.BOUND} counted fresh-start attempts are pending or unknown; '
+                            'held, nothing filed')
         name = counted_name(runtime, seat, datetime.now())
-        enqueue(runtime, 'relaunch', {**data, **context, 'attempt': name}, name=name)
+        # The metadata repeats the seat and the option beside the binding, so that what the queue keeps past its request
+        # (refresh_attempts._state_entries) still names them; the body keeps its own option for the act.
+        enqueue(runtime, 'relaunch', {**data, **context, 'attempt': name, 'attempt_seat': seat,
+                                      'attempt_release': release}, name=name)
         return 'filed', name

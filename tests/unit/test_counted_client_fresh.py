@@ -92,7 +92,7 @@ def test_a_different_launch_is_another_act(runtime):
 
 def test_an_attempt_name_never_repeats_a_retained_record(runtime, monkeypatch):
     monkeypatch.setattr(request_queue, 'request_name', lambda kind, now: 'fixed-relaunch-1')
-    record = dict(refresh_attempts.binding(dict(attempt='fixed-relaunch-1', **act(), created_at='x'), SEAT),
+    record = dict(refresh_attempts.binding(dict(attempt='fixed-relaunch-1', **act(), created_at='x'), SEAT, {}),
                   version=1, phase='done', outcome='done', unspent=False, updated_at='x')
     refresh_attempts._write(runtime, record)
     assert request_queue.counted_name(runtime, SEAT, datetime.now()) == 'fixed-relaunch-1-2'
@@ -114,8 +114,7 @@ def test_the_outcome_is_saved_before_the_answer_and_survives_its_consumption(run
     path = claim(runtime, name)
     assert refresh_attempts.lookup(runtime, SEAT)[0]['phase'] == 'claimed'
     refresh_attempts.started(runtime, path)
-    request_queue.settle(path, handoff_refresh.started_line(SEAT, act()['counted_request']) + '\nproof lines',
-                         clear_claim=True, kind='relaunch')
+    settle_as_service(runtime, path, handoff_refresh.started_line(SEAT, act()['counted_request']) + '\nproof lines')
     assert request_queue.retire_answer(path) is True  # the client consumed the answer
     [entry] = refresh_attempts.lookup(runtime, SEAT)
     assert (entry['phase'], entry['outcome'], entry['unspent']) == ('done', 'done', False)
@@ -125,8 +124,7 @@ def test_the_outcome_is_saved_before_the_answer_and_survives_its_consumption(run
 def test_a_refusal_before_any_use_is_recorded_unspent_and_a_new_attempt_keeps_the_first_outcome(runtime):
     _, first = request_queue.file_counted(runtime, data(), act())
     path = claim(runtime, first)
-    request_queue.settle(path, f'refused: {SEAT}: its counted handoff is stale: the posting launch is no longer current',
-                         clear_claim=True, kind='relaunch')
+    settle_as_service(runtime, path, f'refused: {SEAT}: its counted handoff is stale: the posting launch is no longer current')
     state, second = request_queue.file_counted(runtime, data(), act())
     assert state == 'filed' and second != first
     outcomes = {entry['attempt']: (entry['phase'], entry.get('outcome'), entry['unspent'])
@@ -134,27 +132,11 @@ def test_a_refusal_before_any_use_is_recorded_unspent_and_a_new_attempt_keeps_th
     assert outcomes[first] == ('refused', 'refused-stale', True) and outcomes[second][0] == 'filed'
 
 
-def test_a_started_refusal_is_spent_unless_its_own_use_says_unspent(runtime):
-    _, name = request_queue.file_counted(runtime, data(), act())
-    path = claim(runtime, name)
-    refresh_attempts.started(runtime, path)
-    request_queue.settle(path, f'refused: {SEAT}: a later turn; no deferred fresh start', clear_claim=True,
-                         kind='relaunch')
-    [entry] = refresh_attempts.lookup(runtime, SEAT)
-    assert (entry['phase'], entry['unspent']) == ('refused', False)
-    assert request_queue.file_counted(runtime, data(), act())[0] == 'settled'
-
-
-@pytest.mark.parametrize(('proof', 'outcome'), [
-    (request_queue.RESTART_SETTLEMENT, 'unknown'),
-    (f'{SEAT}: relaunch request x superseded by y; never applied by this request', 'refused-superseded'),
-    ('failed: worker: its fresh start failed after it began: synthetic', 'failed-after-start'),
-])
 def test_settlement_cancellation_and_failure_are_recorded_in_fixed_words(runtime, proof, outcome):
     _, name = request_queue.file_counted(runtime, data(), act())
     path = claim(runtime, name)
     refresh_attempts.started(runtime, path)
-    request_queue.settle(path, proof, clear_claim=True, kind='relaunch')
+    settle_as_service(runtime, path, proof)
     [entry] = refresh_attempts.lookup(runtime, SEAT)
     assert entry['outcome'] == outcome
     kept = json.dumps(refresh_attempts.read(refresh_attempts.path(runtime, SEAT, name)))
@@ -165,26 +147,142 @@ def test_settlement_cancellation_and_failure_are_recorded_in_fixed_words(runtime
 def test_unknown_never_authorizes_another_filing(runtime):
     _, name = request_queue.file_counted(runtime, data(), act())
     path = claim(runtime, name)
-    request_queue.settle(path, request_queue.RESTART_SETTLEMENT, clear_claim=True, kind='relaunch')
+    settle_as_service(runtime, path, request_queue.RESTART_SETTLEMENT)
     state, entry = request_queue.file_counted(runtime, data(), act())
     assert state == 'settled' and entry['outcome'] == 'unknown' and published(runtime) == []
 
 
-def test_a_record_that_cannot_be_saved_still_answers_and_reads_unknown(runtime, monkeypatch):
+def settle_as_service(runtime, path, proof):
+    """What the service does at its answer: the outcome first, then the answer and retirement; where the outcome could
+    not be saved, the queue's metadata is kept."""
+    try:
+        refresh_attempts.settle(runtime, path, proof)
+        unsaved = False
+    except Exception:
+        unsaved = True
+    request_queue.settle(path, proof, clear_claim=True, kind='relaunch', keep_metadata=unsaved)
+
+
+def use_of(runtime, name, *, phase, unspent=None, minutes=0):
+    record = dict(version=1, seat=SEAT, order=act()['counted_request'], handoff=act()['expected_handoff'], phase=phase,
+                  at=(post.now() + timedelta(minutes=minutes)).isoformat(), launch='synthetic-launch',
+                  why='compactions', count=2, notices=['before'])
+    if unspent is not None:
+        record['unspent'] = unspent
+    handoff_refresh._save(runtime, record)
+
+
+@pytest.mark.parametrize(('use', 'unspent'), [(None, True), (dict(phase='refused', unspent=True), True),
+                                              (dict(phase='refused', unspent=False), False),
+                                              (dict(phase='starting'), False)])
+def test_a_refusal_is_unspent_only_by_the_act_s_own_use(runtime, use, unspent):
+    """Proved by the use saved for this request since the attempt was filed, never by a phase the record may miss."""
+    _, name = request_queue.file_counted(runtime, data(), act())
+    path = claim(runtime, name)
+    if use is not None:
+        use_of(runtime, name, **use)
+    settle_as_service(runtime, path, f'refused: {SEAT}: a later turn; no deferred fresh start')
+    [entry] = refresh_attempts.lookup(runtime, SEAT)
+    assert (entry['phase'], entry['unspent']) == ('refused', unspent)
+
+
+def test_an_outcome_that_cannot_be_saved_reads_unknown_even_after_the_answer_is_consumed(runtime, monkeypatch):
     _, name = request_queue.file_counted(runtime, data(), act())
     path = claim(runtime, name)
     monkeypatch.setattr(refresh_attempts, '_write', lambda *a: (_ for _ in ()).throw(OSError('synthetic')))
-    request_queue.settle(path, 'refused: worker: synthetic', clear_claim=True, kind='relaunch')
+    settle_as_service(runtime, path, 'refused: worker: synthetic')
+    monkeypatch.undo()
     assert path.with_suffix('.done').exists(), 'answered; nothing replayed'
-    assert refresh_attempts.render(runtime, SEAT, name).endswith(': claimed'), 'the claim stands; its outcome unknown'
+    assert request_queue.retire_answer(path)  # consumed
+    [entry] = refresh_attempts.lookup(runtime, SEAT)
+    assert (entry['attempt'], entry['phase']) == (name, 'unknown')
+    state, again = request_queue.file_counted(runtime, data(), act())
+    assert state == 'settled' and again['phase'] == 'unknown' and published(runtime) == [], 'never refiled'
+
+
+def test_a_claim_left_without_its_queue_evidence_reads_unknown_never_claimed_forever(runtime):
+    _, name = request_queue.file_counted(runtime, data(), act())
+    path = claim(runtime, name)  # the service's claim record is written
+    request_queue.retire(path, clear_claim=True)  # its queue evidence is gone with no outcome saved
+    [entry] = refresh_attempts.lookup(runtime, SEAT)
+    assert (entry['phase'], entry['outcome'], entry['unspent']) == ('unknown', 'unknown', False)
+    assert request_queue.file_counted(runtime, data(), act())[0] == 'settled'
+
+
+def test_metadata_no_service_touched_is_no_attempt_but_one_it_claimed_is_unknown(runtime):
+    orphan = queue_path(runtime, 'orphan-relaunch')
+    request_queue.save_metadata(orphan, dict(version=1, attempt='orphan-relaunch', attempt_seat=SEAT, **act()))
+    assert refresh_attempts.lookup(runtime, SEAT) == []
+    request_queue.save_metadata(orphan, dict(version=1, attempt='orphan-relaunch', attempt_seat=SEAT, **act(),
+                                             claim_owner=dict(pid=1, start='1', digest='0' * 64)))
+    [entry] = refresh_attempts.lookup(runtime, SEAT)
+    assert (entry['attempt'], entry['phase'], entry['source']) == ('orphan-relaunch', 'unknown', 'state')
+    assert refresh_attempts.lookup(runtime, 'another') == [], 'seat-specific'
+
+
+# -- the --release option, read from the request body ---------------------------------------------------------------
+
+@pytest.mark.parametrize(('first', 'second'), [(True, True), (False, False), (True, False), (False, True)])
+def test_the_release_option_is_compared_as_published_both_ways(runtime, first, second):
+    _, name = request_queue.file_counted(runtime, data(release=first), act())
+    [entry] = refresh_attempts.lookup(runtime, SEAT)
+    assert entry['release'] is first
+    if first == second:
+        assert request_queue.file_counted(runtime, data(release=second), act()) == ('pending', name)
+    else:
+        with pytest.raises(ShipError, match='nothing filed'):
+            request_queue.file_counted(runtime, data(release=second), act())
+    assert published(runtime) == [f'{name}.json']
+    path = claim(runtime, name)
+    assert refresh_attempts.read(refresh_attempts.path(runtime, SEAT, name))['release'] is first
+    assert json.loads(path.read_text())['release'] is first, 'the body keeps its option for the act'
+
+
+# -- a client's cancellation and supersession leave the outcome to the service -------------------------------------
+
+@pytest.mark.parametrize('route', ['cancel', 'direct'])
+def test_a_client_retirement_writes_no_outcome_and_the_service_settles_it_unspent(runtime, monkeypatch, route):
+    from quarterdeck.service import Service
+    _, name = request_queue.file_counted(runtime, data(), act())
+    path = queue_path(runtime, name)
+    if route == 'cancel':
+        request_queue.cancel(runtime, SEAT, name)
+    else:
+        with request_queue.direct(runtime, SEAT, 'fresh'):
+            pass
+    assert not refresh_attempts.folder(runtime, SEAT).exists(), 'no client writes an outcome'
+    assert path.exists() and not path.with_suffix('.done').exists(), 'the durable intent waits for the service'
+    [entry] = refresh_attempts.lookup(runtime, SEAT)
+    assert entry['phase'] in ('filed', 'claimed'), 'still pending: nothing rival is filed meanwhile'
+    assert request_queue.file_counted(runtime, data(), act()) == ('pending', name)
+    meta = request_queue.metadata(path)
+    service = SimpleNamespace(runtime=runtime, log=lambda *a, **k: None)
+    monkeypatch.setattr(Service, 'complete_request_notice', lambda *a, **k: None)
+    monkeypatch.setattr(Service, 'log_claim_settlement', lambda *a, **k: None)
+    Service.finish_request_terminal(service, path, json.loads(path.read_text()), meta)
+    [entry] = refresh_attempts.lookup(runtime, SEAT)
+    assert entry['phase'] == 'refused' and entry['unspent'] is True and entry['outcome'] in (
+        'refused-cancelled', 'refused-superseded')
+    assert request_queue.file_counted(runtime, data(), act())[0] == 'filed', 'an unspent refusal: a new attempt may file'
+
+
+def test_unknown_outcomes_are_never_pruned_and_count_in_the_bound(runtime):
+    for index in range(refresh_attempts.BOUND):
+        record = dict(refresh_attempts.binding(dict(attempt=f'unknown-{index:03d}', **act(), created_at='x'), SEAT, {}),
+                      version=1, phase='unknown', outcome='unknown', unspent=False, updated_at='x')
+        refresh_attempts._write(runtime, record)
+    refresh_attempts.prune(runtime, SEAT)
+    assert len(refresh_attempts.records(runtime, SEAT)) == refresh_attempts.BOUND
+    with pytest.raises(ShipError, match='pending or unknown'):
+        request_queue.file_counted(runtime, data(), act(origin=dict(ORIGIN, pid=9999)))
 
 
 def test_pruning_keeps_the_bound_and_never_drops_a_pending_attempt(runtime):
     for index in range(refresh_attempts.BOUND + 3):
-        record = dict(refresh_attempts.binding(dict(attempt=f'settled-{index:03d}', **act(), created_at='x'), SEAT),
+        record = dict(refresh_attempts.binding(dict(attempt=f'settled-{index:03d}', **act(), created_at='x'), SEAT, {}),
                       version=1, phase='done', outcome='done', unspent=False, updated_at=f'2026-12-19T12:{index:02d}')
         refresh_attempts._write(runtime, record)
-    pending = dict(refresh_attempts.binding(dict(attempt='pending-one', **act(), created_at='x'), SEAT),
+    pending = dict(refresh_attempts.binding(dict(attempt='pending-one', **act(), created_at='x'), SEAT, {}),
                    version=1, phase='claimed', outcome=None, unspent=False, updated_at='2026-12-19T00:00')
     refresh_attempts._write(runtime, pending)
     refresh_attempts.prune(runtime, SEAT)
@@ -231,7 +329,7 @@ def test_a_repeat_after_the_answer_was_consumed_retrieves_the_saved_outcome(runt
     monkeypatch.setattr(servicectl, 'alive', lambda *a: True)
     _, name = request_queue.file_counted(runtime, data(), act())
     path = claim(runtime, name)
-    request_queue.settle(path, 'refused: worker: its counted handoff is stale', clear_claim=True, kind='relaunch')
+    settle_as_service(runtime, path, 'refused: worker: its counted handoff is stale')
     assert request_queue.retire_answer(path)  # one waiter took it
     answer = servicectl.request_counted(runtime, data(), act())
     assert answer.startswith(f'{SEAT}: this counted fresh start already ended; nothing filed.') and name in answer
@@ -243,7 +341,7 @@ def test_two_waiters_racing_the_answer_both_read_the_outcome(runtime, monkeypatc
     monkeypatch.setattr(servicectl, 'ANSWER_SECONDS', 0.3)
     _, name = request_queue.file_counted(runtime, data(), act())
     path = claim(runtime, name)
-    request_queue.settle(path, 'refused: worker: its counted handoff is stale', clear_claim=True, kind='relaunch')
+    settle_as_service(runtime, path, 'refused: worker: its counted handoff is stale')
     assert request_queue.retire_answer(path)
     monkeypatch.setattr(request_queue, 'file_counted', lambda *a, **k: ('pending', name))
     answer = servicectl.request_counted(runtime, data(), act())
@@ -322,3 +420,62 @@ def test_a_counted_handoff_found_by_a_start_with_no_service_request_holds(counti
     with pytest.raises(end_proof.Held, match=f'counted handoff {handoff.id} goes through the service'):
         r.seat.fresh()  # ordinary recovery, no request of the service behind it
     assert r.live['killed'] == [] and r.launches == []
+
+
+# -- the plain repeat on the bound act, through the CLI: it joins, or it files nothing -------------------------------
+
+def bound_attempt(r, handoff):
+    """A counted attempt already filed for this seat's live launch, as an earlier qd fresh filed it."""
+    context = dict(caller=None, origin=request_queue.launch_binding(r.seat), expected_handoff=handoff.id,
+                   counted_request=handoff.re, counted_record=handoff_refresh.joined_record(r.seat))
+    state, name = request_queue.file_counted(r.ship.runtime, dict(seat='worker', resume=False), context)
+    assert state == 'filed'
+    return name
+
+
+def test_the_bound_repeat_reads_the_joined_record_now_and_a_changed_one_files_nothing(counting, monkeypatch):
+    from .test_restart_input_proof import direct_fresh, handed_off
+    r = counting
+    monkeypatch.delenv('QD_SEAT', raising=False)
+    name = bound_attempt(r, handed_off(r))
+    monkeypatch.setattr(handoff_refresh, 'joined_record', lambda seat: ['/synthetic/other/record.jsonl', 7, 8])
+    with pytest.raises(ShipError, match=f'already filed as attempt {name}.*nothing filed'):
+        direct_fresh(r)()
+    assert published(r.ship.runtime) == [f'{name}.json'] and r.launches == []
+
+
+def test_the_bound_repeat_with_no_joined_record_holds(counting, monkeypatch):
+    from .test_restart_input_proof import direct_fresh, handed_off
+    r = counting
+    monkeypatch.delenv('QD_SEAT', raising=False)
+    name = bound_attempt(r, handed_off(r))
+    monkeypatch.setattr(handoff_refresh, 'joined_record', lambda seat: None)
+    with pytest.raises(ShipError, match=f'attempt {name} cannot be joined; held, nothing filed'):
+        direct_fresh(r)()
+    assert published(r.ship.runtime) == [f'{name}.json']
+
+
+@pytest.mark.parametrize('meanwhile', ['settled unspent', 'gone'])
+def test_an_observed_attempt_that_ends_before_admission_is_never_refiled(counting, monkeypatch, meanwhile):
+    from .test_restart_input_proof import direct_fresh, handed_off
+    r = counting
+    monkeypatch.delenv('QD_SEAT', raising=False)
+    runtime = r.ship.runtime
+    name = bound_attempt(r, handed_off(r))
+    observed = refresh_attempts.lookup(runtime, 'worker')
+    if meanwhile == 'settled unspent':
+        settle_as_service(runtime, claim(runtime, name), 'refused: worker: its counted handoff is stale')
+    else:
+        request_queue.retire(queue_path(runtime, name))  # gone, with no record of it at all
+    real, seen = refresh_attempts.lookup, []
+
+    def lookup(runtime_, seat):
+        seen.append(1)
+        return observed if len(seen) == 1 else real(runtime_, seat)  # the CLI saw it pending; admission reads now
+    monkeypatch.setattr(refresh_attempts, 'lookup', lookup)
+    if meanwhile == 'gone':
+        with pytest.raises(ShipError, match='no longer pending and cannot be read; held, nothing filed'):
+            direct_fresh(r)()
+    else:
+        assert 'already ended; nothing filed' in direct_fresh(r)()
+    assert published(runtime) == [] and r.launches == [], 'join only: no new attempt on what it observed'

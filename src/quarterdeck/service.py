@@ -2227,6 +2227,18 @@ class Service:
                  kind=data['kind'], answer=meta.get('terminal'), prior_answer=answered, claimer=meta.get('claim_owner'),
                  before_service_start=meta.get('claim_before_start'))
 
+    def settle_attempt(self, path, proof) -> bool:
+        """The service alone saves a counted attempt's outcome, before its answer. True where it could not be saved:
+        the caller then keeps the queue's metadata as the attempt's last evidence (read as unknown), and replays
+        nothing. An answer that is no counted attempt's saves nothing and returns False."""
+        from . import refresh_attempts
+        try:
+            refresh_attempts.settle(self.runtime, path, proof)
+            return False
+        except Exception as error:
+            self.log('error', step='refresh-attempt', request=path.name, error=type(error).__name__)
+            return True
+
     def finish_request_terminal(self, path, data, meta, *, restarted=False):
         from . import request_queue
         try:
@@ -2242,10 +2254,11 @@ class Service:
             if not isinstance(proof, str) or not proof:
                 raise ShipError('request retirement intent unknown; retained')
             Service.complete_request_notice(self, path, data, meta, proof)
+        unsaved = Service.settle_attempt(self, path, meta['terminal']) if 'terminal' in meta else False
         if answered:
-            request_queue.retire(path, clear_claim=True)
+            request_queue.retire(path, clear_claim=True, keep_metadata=unsaved)
         else:
-            request_queue.settle(path, meta['terminal'], clear_claim=True, kind=data['kind'])
+            request_queue.settle(path, meta['terminal'], clear_claim=True, kind=data['kind'], keep_metadata=unsaved)
         if restarted or meta.get('settlement') == 'service-restarted':
             self.log_claim_settlement(path, data, meta, answered=answered)
 
@@ -2428,6 +2441,7 @@ class Service:
                     if retired:
                         answer += f'; retired pending {data["kind"]} request(s): {", ".join(retired)}'
                     Service.complete_request_notice(self, path, data, meta, answer, dispatched=True)
+                    unsaved = Service.settle_attempt(self, path, answer)
                     published = request_queue.answer(path, answer)
                     if interactive:
                         self.pass_had_work = True
@@ -2435,7 +2449,7 @@ class Service:
                     else:
                         from . import tended_access
                         self.log("request", **data, **tended_access.logged(data, meta), answer=answer)
-                    request_queue.retire(path)
+                    request_queue.retire(path, keep_metadata=unsaved)
                     self.clear_request_claim(claim)
                 except request_queue.RequestHold as hold:
                     try:
@@ -2532,11 +2546,13 @@ class Service:
         try:
             trace = "" if kind in request_queue.INTERACTIVE else " and the service log has the trace"
             proof = f"failed: {error!r}; the request is kept in requests/{kept.relative_to(path.parent)}{trace}"
+            unsaved = Service.settle_attempt(self, path, proof)  # its claim still holds the published request
             published = request_queue.answer(path, proof)
             request_queue.act_timing(path, kind, 'answered', at=published)
             if kept != claim:
                 self.clear_request_claim(claim)
-                request_queue.clear_metadata(path)
+                if not unsaved:
+                    request_queue.clear_metadata(path)
         except OSError as answer_error:
             self.log("error", step="requests", request=path.name, answer_unavailable=True,
                      error=repr(answer_error), trace=traceback.format_exc())
