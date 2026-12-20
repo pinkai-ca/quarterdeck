@@ -149,6 +149,7 @@ PENDING_CHANGED = (
     'tests/unit/test_saved_pool_selection.py',
     'tests/unit/test_screen_queue.py',
     'tests/unit/test_service_shutdown.py',
+    'tests/unit/test_stop_delivery_runtime.py',
     'tests/unit/test_structure_outcome.py',
     'tests/unit/test_submit_interruption_ordinary.py',
     'tests/unit/test_temporary_seat.py',
