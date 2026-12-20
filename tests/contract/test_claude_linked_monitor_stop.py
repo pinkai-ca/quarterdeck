@@ -181,7 +181,7 @@ def bare(rows, index):
 
 
 @pytest.mark.parametrize('case', [
-    'two-claims', 'poisoned', 'unacknowledged', 'bash-collision', 'legacy-collision', 'duplicate-stop',
+    'two-claims', 'poisoned', 'unacknowledged', 'bash-collision', 'duplicate-stop',
     'stop-before-ack', 'stop-at-ack', 'call-before-ack-in-file', 'resume-between', 'remeasured-release',
     'release-2.1.348', 'release-2.1.353', 'versions-differ', 'inexact-message', 'not-local-bash', 'other-task',
     'undated-result', 'bare-call-time', 'bare-result-time', 'other-session',
@@ -196,8 +196,6 @@ def test_every_other_stop_leaves_the_tools_unknown(tmp_path, case):
         starts = unacknowledged()
     elif case == 'bash-collision':
         starts, stops = bash_claim(), stop(10)
-    elif case == 'legacy-collision':
-        starts = [*monitor_start(), *legacy_claim(MONITOR_TASK)]  # both kinds of Monitor claim one task
     elif case == 'duplicate-stop':
         stops = [*stop(4), *stop(8, call='synthetic-second-stop')]
     elif case == 'stop-before-ack':
@@ -232,13 +230,30 @@ def test_every_other_stop_leaves_the_tools_unknown(tmp_path, case):
     assert held(tmp_path, [*starts, *stops])
 
 
-def test_a_sidechain_stop_is_never_this_sessions_and_leaves_the_monitor_as_without_it(tmp_path):
-    """The receipt walk and observe_tools skip a sidechain row: such a TaskStop is no stop of this session, so the
-    linked Monitor reads exactly as with no stop at all, its tools known."""
+def test_a_sidechain_stop_is_never_this_sessions_and_leaves_the_tools_unknown(tmp_path):
+    """The receipt walk and observe_tools skip a sidechain row, so such a TaskStop stops nothing and the background
+    walk stays bound; the main reader marks the tools unknown on any sidechain row, since that stream cannot prove the
+    child's work ended (the cautious rule)."""
     stops = stop(4)
     stops[1]['isSidechain'] = stops[2]['isSidechain'] = True
     baseline = claude.state(fixture(tmp_path / 'quiet', [*monitor_start(), *quiet(4)]))
     state, background = background_of(fixture(tmp_path / 'sidechain', [*monitor_start(), *stops]))
     assert background.linked_monitors[MONITOR_CALL].stopped_at is None
-    assert (state.pending_tools, state.active_tools) == (baseline.pending_tools, baseline.active_tools)
     assert background.unbound is False
+    assert state.pending_tools is None and state.active_tools == baseline.active_tools
+
+
+def test_a_legacy_claim_resumed_into_the_linked_record_holds_the_stop(tmp_path):
+    """A conversation resumed across the move from 2.1.317 to 2.1.331 holds both forms in one record: the measured
+    2.1.317 Monitor call and acknowledgement, moved onto the linked Monitor's task, then the linked stop. Diagnostic
+    (Pike's decision): every fact in one comparison, so a failure shows each at once: whether the legacy call and its
+    acknowledgement registered, whether the collision left the walk unbound, and whether the tools read unknown."""
+    legacy = legacy_claim(MONITOR_TASK)
+    call = legacy[0]['message']['content'][0]['id']
+    state, background = background_of(fixture(tmp_path, [*monitor_start(), *legacy, *stop(4)]))
+    observed = dict(legacy_call_registered=call in background.monitor_calls,
+                    legacy_ack_registered=background.monitor_tasks.get(MONITOR_TASK) == call,
+                    unbound=background.unbound, pending_tools=state.pending_tools,
+                    linked_stopped=background.linked_monitors[MONITOR_CALL].stopped_at is not None)
+    assert observed == dict(legacy_call_registered=True, legacy_ack_registered=True, unbound=True,
+                            pending_tools=None, linked_stopped=False)
