@@ -4,6 +4,7 @@ The client's words say only what it knows: an answer printed as the service wrot
 waiting and the result is unknown. An answer file is removed only after it was printed in full, and only the
 very file that was read. qd status lists an answer file that remains by request id and age, never its text.
 """
+import ast
 from datetime import datetime
 import errno
 import hashlib
@@ -663,7 +664,7 @@ def test_the_listing_reaches_only_qd_status_in_its_own_client():
     source = Path(request_answers.__file__).parent
     users = sorted(path.name for path in source.rglob('*.py')
                    if path.name != 'request_answers.py' and 'request_answers' in path.read_text())
-    assert users == ['cli.py', 'servicectl.py', 'watch.py']
+    assert users == ['cli.py', 'press_outcome.py', 'servicectl.py', 'watch.py']
     text = (source / 'cli.py').read_text()
     assert text.count('request_answers.remaining(') == 1 and text.count('_remaining_answers(ship)') == 2  # its definition and the status table
     assert 'remaining(' not in (source / 'servicectl.py').read_text().split('def request(')[0].split(
@@ -673,6 +674,27 @@ def test_the_listing_reaches_only_qd_status_in_its_own_client():
     service_text = (source / 'service.py').read_text() + (source / 'presentation.py').read_text() + (
         source / 'headlines.py').read_text()
     assert 'request_answers' not in service_text and 'remaining_answers' not in service_text
+
+
+def test_press_outcome_uses_only_the_single_file_answer_reader():
+    """One unaliased relative import and four direct reads. Listing, rendering and removal stay with their owners."""
+    text = Path(request_answers.__file__).with_name('press_outcome.py').read_text()
+    tree = ast.parse(text)
+    imports = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    assert not any(name.name == '*' for node in imports for name in node.names)
+    owners = [node for node in imports if isinstance(node, ast.ImportFrom)
+              and node.level == 1 and node.module is None
+              and any(name.name == 'request_answers' and name.asname is None for name in node.names)]
+    assert len(owners) == 1
+
+    reads = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and node.func.attr == 'read'
+             and isinstance(node.func.value, ast.Name) and node.func.value.id == 'request_answers']
+    assert len(reads) == 4
+    assert all(len(call.args) == 1 and not isinstance(call.args[0], ast.Starred) and not call.keywords
+               for call in reads)
+    # No other spelling of the import, module alias, API reference or literal lookup.
+    assert text.count('request_answers') == len(owners) + len(reads)
 
 
 def test_two_requests_in_one_second_never_share_a_name_while_an_answer_waits_to_be_printed(client, monkeypatch):
