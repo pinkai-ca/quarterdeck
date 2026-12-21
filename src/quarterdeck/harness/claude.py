@@ -1341,6 +1341,13 @@ def _auto_boundary_check(row: dict, metadata: dict, *, qualification=False, vers
             # With no discovered tools, precomputed requires cover start whether or not the row carries isMeta.
             if metadata['precomputed'] is not True or metadata.get(cover_start) is not True:
                 return 'precomputed form'
+        elif ('isMeta' in row and versioned and row['version'] == '2.1.331'
+              and fields == metadata_fields | discovered_tools | {'precomputed'}
+              and metadata['precomputed'] is True and metadata.get(cover_start) is True):
+            # Measured on the literal 2.1.331 writer alone: the covered form with both precomputed and discovered
+            # tools, its cover start set and no artifact read versions. Any near miss, a release a binding maps to
+            # 2.1.331 and the unversioned shape fall to the next branch and are refused there as before.
+            pass
         elif 'isMeta' in row:
             if fields - {artifact_versions} != metadata_fields | discovered_tools:
                 return 'metadata fields'

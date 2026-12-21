@@ -10,7 +10,7 @@ import hashlib
 
 import pytest
 
-from quarterdeck.harness import claude, claude_record, codex, json_record
+from quarterdeck.harness import claude, claude_eligibility, claude_record, codex, json_record
 from tests.compaction_shapes import Native
 
 PROGRAMS = [('claude', claude), ('codex', codex)]
@@ -113,8 +113,11 @@ def candidate_boundary(native, trigger, anchor='synthetic-summary', *, form='wit
             metadata['precomputed'] = True
     if form == 'is-meta-artifacts':  # measured: a list of dictionaries, whose values the reader never reads
         row['compactMetadata']['preCompactArtifactReadVersions'] = [{'synthetic': 1}, {'synthetic': 2}, {}]
-    if form in ('precomputed-cover', 'is-meta-precomputed-cover'):
+    if form in ('precomputed-cover', 'is-meta-precomputed-cover', 'is-meta-precomputed-tools'):
         row['compactMetadata']['precomputed'] = True
+    if form == 'is-meta-precomputed-tools':  # measured: isMeta, cover start, precomputed and discovered tools at once
+        row['isMeta'] = False
+        row['compactMetadata']['preCompactDiscoveredTools'] = ['SyntheticTool']  # the former negative's own list
     return row
 
 
@@ -128,6 +131,7 @@ def candidate_boundary(native, trigger, anchor='synthetic-summary', *, form='wit
     ('auto', 'is-meta-cover-only', True),
     ('auto', 'is-meta-precomputed-cover', True),
     ('auto', 'precomputed-cover', True),
+    ('auto', 'is-meta-precomputed-tools', True),
     ('auto', 'is-meta-artifacts', False),
     ('auto', 'is-meta-artifacts', True),
 ])
@@ -213,7 +217,6 @@ def test_distinct_or_malformed_candidate_auto_boundary_leaves_the_count_unknown(
     ('precomputed-cover', {}, dict(preservedSegment=dict(headUuid='x', anchorUuid='other', tailUuid='y'))),
     ('is-meta-precomputed-cover', {}, dict(precomputed=1)),
     ('is-meta-precomputed-cover', {}, dict(unmeasured=True)),
-    ('is-meta-precomputed-cover', {}, dict(preCompactDiscoveredTools=['SyntheticTool'])),
     # The isMeta form with the artifact read versions: a list of dictionaries only.
     ('is-meta-artifacts', {}, dict(preCompactArtifactReadVersions={'synthetic': 1})),
     ('is-meta-artifacts', {}, dict(preCompactArtifactReadVersions=[])),
@@ -275,3 +278,186 @@ def test_the_precomputed_form_without_discovered_tools_needs_its_cover_start(tmp
     native.flush()
     reading = claude.compactions(native.path)
     assert reading.count is None and reading.reason is not None
+
+
+# -- the covered form with precomputed and discovered tools at once (literal 2.1.331) ----------------------------------
+
+COVERED_TOOLS = 'is-meta-precomputed-tools'
+REFUSED = 'native compaction history refused at system compact_boundary row: unknown automatic compaction boundary ({})'
+
+
+def summarised(native):
+    """The boundary's summary row, at the anchor candidate_boundary names; later rows follow it."""
+    native.add('user', isCompactSummary=True, message=dict(role='user', content='Synthetic summary'))
+    native.rows[-1]['uuid'] = native.previous = 'synthetic-summary'
+    native.flush()
+
+
+def boundary_history(tmp_path, form=COVERED_TOOLS, version='2.1.331', tools=None):
+    native = history(tmp_path, 'claude')
+    row = candidate_boundary(native, 'auto', form=form)
+    row['version'] = version
+    if tools is not None:
+        row['compactMetadata']['preCompactDiscoveredTools'] = tools
+    summarised(native)
+    return native, row
+
+
+TOOLS = [['SyntheticTool'], ['SyntheticTool', 'SyntheticOtherTool']]
+
+
+@pytest.mark.parametrize('tools', TOOLS, ids=['one-tool', 'two-tools'])
+def test_the_covered_form_with_tools_counts_cold_and_its_warm_append_matches_a_cold_read(tmp_path, tools):
+    native, _ = boundary_history(tmp_path, tools=tools)
+    cold = claude.compactions(native.path)  # the first reading of the record, the boundary already in it
+    assert cold.reason is None and cold.count == 1
+
+    json_record._snapshots.clear()
+    native = history(tmp_path / 'warm', 'claude')
+    before = claude.compactions(native.path)
+    assert before.reason is None and before.count == 0
+    candidate_boundary(native, 'auto', form=COVERED_TOOLS)['compactMetadata']['preCompactDiscoveredTools'] = tools
+    summarised(native)
+    warm = claude.compactions(native.path)  # the append, read on the kept interpretation
+    assert warm.reason is None and warm.count == 1
+    assert warm.matches_prefix(before.extent, before.digest)
+    native.begin('Synthetic later task')
+    native.finish()
+    later = claude.compactions(native.path)
+    json_record._snapshots.clear()
+    whole = claude.compactions(native.path)
+    assert later.reason is None and later.count == 1
+    assert comparable(later) == comparable(whole)
+
+
+@pytest.mark.parametrize('row_changes,metadata_changes,check', [
+    # The cover start: absent, or anything but true.
+    ({}, dict(preCompactOrganizationsCoverStart=None), 'organisations cover start'),
+    ({}, dict(preCompactOrganizationsCoverStart=False), 'organisations cover start'),
+    ({}, dict(preCompactOrganizationsCoverStart=1), 'organisations cover start'),
+    ({}, dict(preCompactOrganizationsCoverStart='true'), 'organisations cover start'),
+    ({}, dict(preCompactOrganizationsCoverStart=...), 'metadata fields'),
+    # precomputed: anything but true.
+    ({}, dict(precomputed=False), 'metadata fields'),
+    ({}, dict(precomputed=1), 'metadata fields'),
+    ({}, dict(precomputed='true'), 'metadata fields'),
+    ({}, dict(precomputed=None), 'metadata fields'),
+    # isMeta: anything but false.
+    (dict(isMeta=True), {}, 'row fields'),
+    (dict(isMeta=0), {}, 'row fields'),
+    (dict(isMeta=None), {}, 'row fields'),
+    (dict(isMeta='false'), {}, 'row fields'),
+    # The discovered tools: a nonempty list of strings only.
+    ({}, dict(preCompactDiscoveredTools=[]), 'discovered tools'),
+    ({}, dict(preCompactDiscoveredTools='SyntheticTool'), 'discovered tools'),
+    ({}, dict(preCompactDiscoveredTools=['SyntheticTool', None]), 'discovered tools'),
+    ({}, dict(preCompactDiscoveredTools=[1]), 'discovered tools'),
+    ({}, dict(preCompactDiscoveredTools=None), 'discovered tools'),
+    ({}, dict(preCompactDiscoveredTools={'SyntheticTool': True}), 'discovered tools'),
+    # No artifact read versions beside precomputed and the tools, and no other field.
+    ({}, dict(preCompactArtifactReadVersions=[{'synthetic': 1}]), 'metadata fields'),
+    ({}, dict(unmeasured=True), 'metadata fields'),
+    (dict(unmeasured=True), {}, 'row fields'),
+    # Every existing value, identity, link and token check stays.
+    (dict(content='Synthetic other'), {}, 'fixed row values'),
+    (dict(parentUuid='synthetic-parent'), {}, 'fixed row values'),
+    (dict(timestamp='synthetic'), {}, 'row time'),
+    (dict(slug=''), {}, 'row identity fields'),
+    ({}, dict(postTokens=True), 'token counts'),
+    ({}, dict(preTokens=-1), 'token counts'),
+    ({}, dict(cumulativeDroppedTokens=0), 'token counts'),
+    ({}, dict(preCompactOrganizations=[]), 'organisations'),
+    ({}, dict(preservedMessages=dict(anchorUuid='synthetic-summary', uuids=[])), 'preserved messages shape'),
+    ({}, dict(preservedSegment=dict(headUuid='x', anchorUuid='synthetic-summary', tailUuid='y')),
+     'preserved messages links'),
+    ({}, dict(preservedSegment=dict(headUuid='x', anchorUuid='other', tailUuid='y')), 'preserved messages links'),
+    # Other writers: a later release was never measured.
+    (dict(version='2.1.332'), {}, 'program version'),
+    (dict(version='2.1.333'), {}, 'program version'),
+    (dict(version='2.1.351'), {}, 'program version'),
+])
+def test_near_misses_of_the_covered_form_with_tools_stay_refused_at_their_own_check(
+        tmp_path, row_changes, metadata_changes, check):
+    native = history(tmp_path, 'claude')
+    row = candidate_boundary(native, 'auto', form=COVERED_TOOLS)
+    row.update(row_changes)
+    metadata = row['compactMetadata']
+    for field, value in metadata_changes.items():
+        if value is ...:
+            del metadata[field]
+        else:
+            metadata[field] = value
+    native.flush()
+
+    reading = claude.compactions(native.path)
+    assert reading.count is None and reading.reason == REFUSED.format(check)
+    native.begin('Synthetic later task')
+    native.finish()
+    assert claude.compactions(native.path).count is None
+
+
+@pytest.mark.parametrize('row_field,metadata_field,form', [
+    ('isMeta', None, 'precomputed'),  # precomputed and the tools, with its cover start
+    (None, 'precomputed', 'is-meta'),  # isMeta and the tools, with its cover start
+    (None, 'preCompactDiscoveredTools', 'is-meta-precomputed-cover'),  # isMeta and precomputed with no tools
+])
+def test_removing_one_field_still_selects_the_admitted_form_it_leaves(tmp_path, row_field, metadata_field, form):
+    native = history(tmp_path, 'claude')
+    row = candidate_boundary(native, 'auto', form=COVERED_TOOLS)
+    if row_field:
+        del row[row_field]
+    if metadata_field:
+        del row['compactMetadata'][metadata_field]
+    expected = candidate_boundary(history(tmp_path / 'expected', 'claude'), 'auto', form=form)
+    expected['compactMetadata']['preCompactOrganizationsCoverStart'] = True
+    assert row.keys() == expected.keys() and row['compactMetadata'].keys() == expected['compactMetadata'].keys()
+    summarised(native)
+
+    reading = claude.compactions(native.path)
+    assert reading.reason is None and reading.count == 1
+
+
+def test_the_legacy_contract_before_the_checked_release_is_unchanged(tmp_path):
+    native = history(tmp_path, 'claude')
+    row = candidate_boundary(native, 'auto', form=COVERED_TOOLS)
+    row['version'] = '2.1.330'  # an automatic boundary before 2.1.331 counts as ever, with no form check
+    summarised(native)
+    reading = claude.compactions(native.path)
+    assert reading.reason is None and reading.count == 1
+
+
+MAPPED = '2.1.340'
+
+
+def mapped(gates=frozenset({'reactive-compact'})):
+    """A binding that reads a different literal writer as 2.1.331 for the reactive compaction."""
+    return claude_eligibility.Binding(MAPPED, 'c' * 64, gates)
+
+
+@pytest.mark.parametrize('form', ['witnessed', 'precomputed', 'is-meta', 'is-meta-cover-only',
+                                  'precomputed-cover', 'is-meta-precomputed-cover', 'is-meta-artifacts'])
+def test_a_writer_a_binding_maps_refuses_the_new_form_and_keeps_the_admitted_ones(tmp_path, form):
+    native, row = boundary_history(tmp_path / 'new', version=MAPPED)
+    assert claude.compactions(native.path).reason == REFUSED.format('program version')  # unbound: never measured
+    assert claude.compactions(native.path, mapped()).reason == REFUSED.format('metadata fields')
+    assert claude._auto_boundary_check(row, row['compactMetadata'], binding=mapped()) == 'metadata fields'
+
+    old, _ = boundary_history(tmp_path / 'old', form, MAPPED)
+    assert claude.compactions(old.path).reason == REFUSED.format('program version')
+    reading = claude.compactions(old.path, mapped())
+    assert reading.reason is None and reading.count == 1
+
+    literal, _ = boundary_history(tmp_path / 'literal')  # the literal writer reads it under any binding
+    for binding in (claude_eligibility.UNBOUND, mapped()):
+        reading = claude.compactions(literal.path, binding)
+        assert reading.reason is None and reading.count == 1
+
+
+def test_the_qualification_and_the_unversioned_shape_do_not_take_the_new_form(tmp_path):
+    native, row = boundary_history(tmp_path)
+    metadata = row['compactMetadata']
+    assert claude._auto_boundary_check(row, metadata) is None
+    assert not claude.reactive_auto_boundary_shape(row, metadata)
+    assert not claude.reactive_auto_boundary_shape(row, metadata, qualification=True)
+    admitted = candidate_boundary(history(tmp_path / 'admitted', 'claude'), 'auto', form='is-meta-precomputed-cover')
+    assert claude.reactive_auto_boundary_shape(admitted, admitted['compactMetadata'])
