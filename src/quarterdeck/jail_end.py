@@ -280,11 +280,12 @@ def stopping_now(trusted: Path) -> bool:
     return found is not None and found[1] == data.get('start') and found[2] not in ('Z', 'X')
 
 
-def _ended(pids: dict[int, str]) -> dict[int, str]:
-    """Kill PIDS and every child the kill observes at any of its rounds, then what of all of them still runs, by pid
-    and start. A child first seen during the shutdown is in the survivor check as much as one read before it; a pid
-    the system gave to another process since (another start) is never counted as the same, and nothing is ever
-    signalled by its pid alone. PIDS itself is never changed: the observed identities are kept apart from it."""
+def _observed_end(pids: dict[int, str]) -> tuple[dict[int, str], dict[int, str]]:
+    """Kill PIDS and every child the kill observes at any of its rounds: (every identity observed, what of them still
+    runs), by pid and start. A child first seen during the shutdown is in the survivor check as much as one read
+    before it; a pid the system gave to another process since (another start) is never counted as the same, and
+    nothing is ever signalled by its pid alone. PIDS itself is never changed: the observed identities are kept apart
+    from it."""
     observed = dict(pids)
 
     def observe(known):
@@ -292,7 +293,12 @@ def _ended(pids: dict[int, str]) -> dict[int, str]:
             observed.setdefault(pid, start)  # each pid keeps the start it was first seen with
 
     write_bound.kill(dict(pids), observe=observe)
-    return write_bound.alive(observed)
+    return observed, write_bound.alive(observed)
+
+
+def _ended(pids: dict[int, str]) -> dict[int, str]:
+    """What still runs after the kill of PIDS, among them and every child the kill observed (_observed_end)."""
+    return _observed_end(pids)[1]
 
 
 def end(seat, tree: dict[int, str]) -> dict[int, str]:
@@ -420,10 +426,11 @@ def sweep(service, *, budget: float = SWEEP_BUDGET, clock=time.monotonic) -> lis
         if not pids:
             continue
         ran = _ran(start)
-        write_bound.kill(pids)
-        left = write_bound.alive(pids)
+        # Confirmed only when none of what the kill observed runs: the tree read before it, and every child it first
+        # saw on any of its rounds, by pid and start. A survivor leaves the sweep unconfirmed, named in what is left.
+        observed, left = _observed_end(pids)
         record = dict(seat=seat, pid=pid, start=start, ran_seconds=None if ran is None else round(ran),
-                      program_running=len(pids) > 1, killed=sorted(pids), confirmed=not left, left=sorted(left),
+                      program_running=len(pids) > 1, killed=sorted(observed), confirmed=not left, left=sorted(left),
                       at=_now().isoformat())
         _record(runtime, seat, record)
         service.log('jail-swept', **record)
