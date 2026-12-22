@@ -192,7 +192,10 @@ def admitting(runtime, message):
         save(runtime, message.to, data)  # before its immutable name is reader-visible
     elif (message.kind != 'ack' and (data.get('ready') or data.get('attestation'))
           and not _for_successor(runtime, message)):
+        clearance = (data.get('attestation') or {}).get('form') == 'clearance'
         release(data, 'new incoming work; prepare a new handoff and renew readiness')
+        if clearance:
+            data['reask'] = True  # the tick retires its request, and the ship asks for a new handoff
         save(runtime, message.to, data)
     elif manual is not None:
         save(runtime, message.to, data)
@@ -804,6 +807,64 @@ def _clean_reports(store, name, request, handoff, clean):
     return [report for report in reports if clean(report) in (handoff.id, handoff.short)], len(reports)
 
 
+POSTING_UNPROVED = 'its handoff and clearance are not proved posted from this turn'
+DUPLICATE = 'more than one report on its request'
+
+
+def _posted_from_turn(seat, handoff, report, record, reading) -> bool:
+    """The exact posting identity, whatever is queued: the delivery hold's publication of this handoff, with this very
+    clearance recorded against it (its digest) and this posting turn (_posting_turn)."""
+    from . import delivery_hold
+    try:
+        evidence = delivery_hold.publication(delivery_hold.load(seat.ship.runtime, seat.name), handoff.id)
+        return (evidence is not None and evidence.get('clear_report') == delivery_hold.digest(report)
+                and evidence.get('turn') == _posting_turn(seat, record, reading))
+    except (ShipError, OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def retire_request(seat, data) -> None:
+    """A clearance gone stale by a later turn or new work: its threshold request is retired (its id stays in
+    protocol_requests, its handoff in used), so the next tick's threshold() asks for a new handoff, once per request."""
+    if seat.session.human or seat.spec.role == 'hand' or _request(seat.name, data) is None or data.get('transition'):
+        return
+    data['request'] = None
+    data['reason'] = 'its clearance went stale; the ship asks it for a new handoff'
+
+
+def unreadable_clearance(seat, data, store) -> None:
+    """The tick could not read the record. A clearance arm is withdrawn; a clearance the store and the delivery hold
+    prove present, not yet decided, is decided: both told once, never retried once the record recovers. Nothing
+    before a report changes. The caller holds the seat's post and saves the journal."""
+    from . import delivery_hold
+    if (seat.session.human or seat.spec.role == 'hand' or data.get('transition')
+            or not seat.spec.fresh_after_compactions):
+        return
+    if (data.get('attestation') or {}).get('form') == 'clearance':
+        withdraw_clearance(seat, data, RECORD_UNREADABLE)
+        return
+    if data.get('ready') or data.get('attestation') is not None:
+        return
+    request = _request(seat.name, data)
+    if request is None or not data.get('reserved') or data['reserved'] in data['used']:
+        return
+    seen = data.get('clearance') if isinstance(data.get('clearance'), dict) else {}
+    if seen.get('request') == request.id and seen.get('handoff') == data['reserved']:
+        return
+    try:
+        handoff = store.get(data['reserved'])
+        clean, filed = _clean_reports(store, seat.name, request, handoff, clear_report_handoff)
+        evidence = delivery_hold.publication(delivery_hold.load(seat.ship.runtime, seat.name), handoff.id)
+    except (ShipError, OSError):
+        return
+    if (len(clean) != 1 or filed != 1 or evidence is None
+            or evidence.get('clear_report') != delivery_hold.digest(clean[0])):
+        return  # no clearance is proved present: nothing is decided
+    data['clearance'] = dict(request=request.id, handoff=handoff.id, reports=[clean[0].id])
+    _break(data, request=request.id, handoff=handoff.id, report=clean[0].id, outcome='refused',
+           word=RECORD_UNREADABLE, issuer=post.SHIP)
+
+
 def clearance_arm(seat, data, record, reading, store) -> None:
     """A crew seat's exact two-line clearance on its own threshold request arms the same gate as fresh-ready.
 
@@ -814,7 +875,8 @@ def clearance_arm(seat, data, record, reading, store) -> None:
     gate (obstruction, the shared idle proof and its second witness, carried_handoff) decides as for any arm. A refusal,
     a stale or a doubled clearance is recorded for the requester's one wake (_break). The caller holds the seat's post.
     """
-    if seat.session.human or data.get('ready') or data.get('transition') or data.get('attestation') is not None:
+    if (seat.session.human or seat.spec.role == 'hand' or data.get('ready') or data.get('transition')
+            or data.get('attestation') is not None):
         return
     request = _request(seat.name, data)
     if request is None or not data.get('reserved') or data['reserved'] in data['used']:
@@ -841,15 +903,20 @@ def clearance_arm(seat, data, record, reading, store) -> None:
     common = dict(request=request.id, handoff=handoff.id, report=report.id, issuer=post.SHIP)
     if not reading.complete or state.turn_open is not False:
         data['reason'] = 'clearance received, but the end of its turn cannot be proved; not armed'
-        _break(data, outcome='stale', word='its turn cannot be proved ended', **common)
+        _break(data, outcome='refused', word=TURN_UNPROVED, **common)
         return
     if len(clean) != 1 or filed != 1:
         data['reason'] = 'more than one report on its request; not armed'
-        _break(data, outcome='duplicate', word='more than one report on its request', **common)
+        _break(data, outcome='duplicate', word=DUPLICATE, **common)
         return
     if not posted_in_last_turn(state, handoff.at, report.at):
-        data['reason'] = 'clearance not in its last turn; not armed'
-        _break(data, outcome='stale', word='its handoff and report are not both in its last turn', **common)
+        # A later turn: the clearance is stale. Its handoff is spent and the ship asks for a new one (retire_request).
+        release(data, 'clearance not in its last turn; a new handoff is asked for')
+        retire_request(seat, data)
+        return
+    if not _posted_from_turn(seat, handoff, report, record, reading):
+        data['reason'] = f'{POSTING_UNPROVED}; not armed'
+        _break(data, outcome='refused', word=POSTING_UNPROVED, **common)
         return
     bound = binding(seat, data, reading)
     intent = dict(revision=secrets.token_hex(16), binding=bound, report=report.to_json(), form='clearance')
@@ -859,24 +926,7 @@ def clearance_arm(seat, data, record, reading, store) -> None:
         # Nothing stands armed or attested on its words: the reservation and the clearance stay for the requester's
         # own explicit fresh start, as before this route; the refusal stays in the reason and the one wake.
         data['attestation'] = None
-        _break(data, outcome='refused', word=uncertain, **common)
-
-
-def gate_held(seat, data, reading, reason) -> None:
-    """Once per armed attestation, after its turn has ended: the gate holds it for REASON, so the requester is told
-    (_break, outcome 'held'). The arm stands, and the gate starts the seat by itself if the hold clears first. What the
-    gate leaves for manual fresh is the existing manual-fresh alert's (compaction_alert), never told twice."""
-    intent = data.get('attestation')
-    if (seat.session.human or not data.get('ready') or not isinstance(intent, dict) or reason.startswith(MANUAL)
-            or not reading.complete or reading.state.turn_open is not False
-            or data.get('held_revision') == intent.get('revision')):
-        return
-    request = _request(seat.name, data)
-    if request is None or not data.get('reserved'):
-        return
-    data['held_revision'] = intent.get('revision')
-    _break(data, request=request.id, handoff=data['reserved'], report=decode(intent['report']).id, outcome='held',
-           word=reason, issuer=post.SHIP)
+        _break(data, outcome='refused', word=fixed_word(uncertain), **common)
 
 
 def manual_reading(seat, data):
@@ -899,13 +949,14 @@ def manual_reading(seat, data):
     if (post.now() - asked).total_seconds() < ESCALATE_SECONDS:
         return None
     told = data.get('break') if isinstance(data.get('break'), dict) else {}
-    if told.get('request') == request.id and told.get('outcome') == 'refused' and told.get('word') in ARM_UNCERTAINTIES:
-        # It attested, by fresh-ready or its clearance, and arming refused: say so, never 'not attested'.
-        return f"{MANUAL}attested, but readiness refused: {told['word']}; choose an idle break"
+    if told.get('request') == request.id:
+        # Its requester was told once already (break_alert): the status shows the reason, and the manual-fresh alert
+        # does not wake anyone a second time. It attested or cleared; it is never called 'not attested'.
+        return None
     return NOT_ATTESTED
 
 
-def obstruction(seat, data, record, reading):
+def obstruction(seat, data, record, reading, *, own=None):
     """Why the automatic fresh start may not go now, or None. The tool state is read here and nowhere else in the
     protocol, once, from the shared idle proof. Where that proof cannot settle it, ``data['manual']`` says ready for
     manual fresh; where it settles it, rest or work, the manual reading clears."""
@@ -941,8 +992,16 @@ def obstruction(seat, data, record, reading):
         return 'recovery or delivery uncertainty; automatic fresh held'
     if lifecycle_pending(seat.ship.runtime, seat.name):
         return 'explicit lifecycle request pending or uncertain; automatic fresh held'
-    if reason := refresh_hold(seat):
+    if reason := refresh_hold(seat, own=own):
         return reason
+    if (data.get('attestation') or {}).get('form') == 'clearance':
+        # A clearance arm also waits on what the counted act's own checks hold: recovery, the write bound, a pending
+        # relaunch, a lifecycle request, a staged handoff, a refused conversation, and the seat's own open request.
+        from . import handoff_refresh
+        held = (handoff_refresh.lifecycle_hold(seat, takeover=lambda _data: True)
+                or handoff_refresh.open_caller_request(seat.ship.runtime, seat.name))
+        if held:
+            return f'{held}; automatic fresh held'
     if relaunch_intent.pending(seat):  # an earlier start cut short (a refresh's among them) is left to its own finish
         return UNFINISHED
     attempts, store = post.Attempts(seat.ship.runtime), post.Store(seat.ship.runtime)
@@ -1384,7 +1443,7 @@ REFRESH_UNREADABLE = 'a refresh record cannot be read; automatic fresh held'
 LIFECYCLE_UNCERTAIN = 'explicit lifecycle request pending or uncertain; automatic fresh held'
 
 
-def refresh_hold(seat) -> str | None:
+def refresh_hold(seat, *, own=None) -> str | None:
     """Why a refresh holds the automatic fresh start, or None; a refresh goes first. A refresh request for this seat,
     filed or claimed, or a use of it that the records do not prove over: REFRESH_PENDING. A use record that cannot be
     read, of any seat (handoff_refresh's own rule): REFRESH_UNREADABLE. A request file that cannot be read, or one of
@@ -1404,7 +1463,7 @@ def refresh_hold(seat) -> str | None:
                 return LIFECYCLE_UNCERTAIN
             if data['kind'] == 'refresh':
                 return REFRESH_PENDING
-    uses = handoff_refresh.records(seat.ship.runtime)
+    uses = [use for use in handoff_refresh.records(seat.ship.runtime) if own is None or use.get('order') != own]
     if any(use.get('phase') != 'unknown' and use.get('seat') == seat.name and handoff_refresh._open_use(use, seat)
            for use in uses):
         return REFRESH_PENDING
@@ -1523,7 +1582,12 @@ def tick(seat, *, store=None):
                 data['reason'] = 'below compaction threshold'
             prepared = data.get('ready') or (data.get('attestation') or {}).get('binding')
             if prepared and not valid_binding(seat, data, reading, prepared):
+                stale_clearance = (data.get('attestation') or {}).get('form') == 'clearance'
                 release(data, 'readiness stale; prepare a new handoff and renew readiness')
+                if stale_clearance:
+                    retire_request(seat, data)  # a later turn: the ship asks for a new handoff
+            if data.pop('reask', False):
+                retire_request(seat, data)  # new incoming work released a clearance arm (admitting)
             if at_threshold and not automatic and not seat.session.human:
                 clearance_arm(seat, data, record, reading, store or post.Store(runtime))
             manual = manual_reading(seat, data) if at_threshold and not automatic else None
@@ -1540,68 +1604,134 @@ def tick(seat, *, store=None):
         if not at_threshold or seat.session.human or not data.get('ready'):
             return
         lifecycle_taken = True
-        with _automatic_claim(seat), seat._transition():
-            if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
-                return
-            try:  # the post, as owner, before the gate: held through the stop until the new launch is recorded
-                seat._admit_transition()  # within a service pass, its short wait
-            except TransitionBusy:  # nothing claimed or ended; the next pass checks everything again
-                raise BusyHeld('fresh start', 'fresh start') from None
-            with post.admission(runtime, seat.name):  # the owner's: admitted at once
-                data = load(runtime, seat.name)
-                record, reading, launched = proved_observation(data, current(seat))
-                if data['count'] < seat.spec.fresh_after_compactions:
-                    data['reason'] = 'below compaction threshold'
-                    save(runtime, seat.name, data)
+        after = []  # (desk, line): posted once the seat's post is no longer held, so recipient admissions stay sorted
+
+        def gate(data, own=None):
+            """Every check before the start, in order; (refusal, observation). The refusal is None when all hold."""
+            observation = proved_observation(data, current(seat))
+            record, reading, launched = observation
+            if data['count'] < seat.spec.fresh_after_compactions:
+                return 'below compaction threshold', observation
+            if reason := obstruction(seat, data, record, reading, own=own):
+                return reason, observation
+            latest_record, latest_reading, latest_launch = current(seat)
+            if ((latest_record, latest_reading.digest, latest_launch) != (record, reading.digest, launched)
+                    or fresh_count(latest_reading, data) != data['count']):
+                return RECORD_CHANGED, observation
+            if reason := carried_handoff(seat, data):
+                return reason, observation
+            return None, observation
+
+        def refused(data, reason):
+            """A refusal before the stop: the reason stands; a clearance arm is decided and withdrawn (terminal)."""
+            data['reason'] = reason
+            if (data.get('attestation') or {}).get('form') == 'clearance' and reason != 'below compaction threshold':
+                withdraw_clearance(seat, data, reason)
+            save(runtime, seat.name, data)
+
+        use, clearance = None, False
+
+        def not_started(why, *, busy=False):
+            """Before the claim nothing was ended. A clearance arm's use stays, refused and unspent (terminal, and no
+            manual option spent); an explicit arm's own use is removed, so its next pass starts over as today; a busy
+            post removes it on both routes. The desk is told it was not started."""
+            nonlocal use
+            settled = settle_use(seat, use, 'refused', unspent=True, state=why)
+            line, use = handoff_refresh_words('refused', seat, settled)
+            after.append((_desk(seat), line))
+            if busy or not clearance:
+                drop_use(seat, use)
+
+        try:
+            with _automatic_claim(seat), seat._transition():
+                if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
                     return
-                reason = obstruction(seat, data, record, reading)
-                if reason:
-                    data['reason'] = reason
-                    gate_held(seat, data, reading, reason)
-                    save(runtime, seat.name, data)
-                    return
-                latest_record, latest_reading, latest_launch = current(seat)
-                if ((latest_record, latest_reading.digest, latest_launch) != (record, reading.digest, launched)
-                        or fresh_count(latest_reading, data) != data['count']):
-                    data['reason'] = 'record changed during fresh check; waiting for stable proof'
-                    save(runtime, seat.name, data)
-                    return
-                if reason := carried_handoff(seat, data):
-                    data['reason'] = reason
-                    save(runtime, seat.name, data)
-                    return
-                data['transition'] = dict(source=launch_key(seat), generation=data['generation'], handoff=data['reserved'],
-                                          witness=data.get('witness'))
-                claimed_transition = dict(source=data['transition']['source'], generation=data['generation'],
-                                          handoff=data['reserved'], witness=data['transition'].get('witness'))
-                data['reason'] = 'fresh transition claimed; waiting for proved successor'
-                save(runtime, seat.name, data)
-            # The post stays held: an arrival waits (qd post's drop is saved at once) and belongs to the successor.
-            from . import relaunch_intent
-            seat.bound_handoff = data['reserved']  # the start carries this handoff or none
-            seat._retirement_attempted = False
-            try:
-                with relaunch_intent.section(None, seat, 'compaction', resume=False):  # a stop waits out the down and up
-                    # A knowable refusal here, including the pool the launch would accept, is the same preflight.
-                    # Once retirement may have started, the transition stays and the reading is unknown.
-                    try:
-                        try:
-                            seat._accept_pool()  # a launch _up would refuse (a key missing or refused) leaves it running
-                        except ShipError as error:
-                            raise FreshPreflight(str(error)) from error
-                        # No controller records a destination. The scope is this act's, and it unwinds with the block.
-                        with seat._scoped_destination(resume=False):
-                            seat._relaunch_down()
-                    except FreshPreflight as error:
-                        if getattr(seat, '_retirement_attempted', False):
-                            raise
-                        _release_preflight(seat, claimed_transition, error)
+                # First every check, under the seat's ordinary post; then the one use record and the before line, sent
+                # to the desk while the seat's post is not held. Nothing is claimed yet, and a refusal spends nothing.
+                with post.admission(runtime, seat.name):
+                    data = load(runtime, seat.name)
+                    reason, _ = gate(data)
+                    if reason:
+                        refused(data, reason)
                         return
-                    if refused := seat.relaunch_refused():
-                        raise ShipError(refused)
-                    seat._up(resume=False)
-            finally:
-                seat.bound_handoff = None
+                    clearance = (data.get('attestation') or {}).get('form') == 'clearance'
+                    use, reason = begin_use(seat, data, post.now())
+                    if reason:
+                        refused(data, reason)
+                        return
+                desk = _desk(seat)
+                try:
+                    if desk is not None:
+                        post.Store(runtime).new('report', post.SHIP, desk, use['notices'][0])
+                except Exception:  # the before notice is required: without it nothing is ended
+                    not_started(NOTICE_FAILED)
+                    with post.admission(runtime, seat.name):
+                        refused(load(runtime, seat.name), NOTICE_FAILED)
+                    return
+                try:  # the post, as owner, before the gate: held through the stop until the new launch is recorded
+                    seat._admit_transition()  # within a service pass, its short wait
+                except TransitionBusy:  # nothing claimed or ended: the next pass checks everything again
+                    not_started('its post was busy', busy=True)
+                    raise BusyHeld('fresh start', 'fresh start') from None
+                with post.admission(runtime, seat.name):  # the owner's: admitted at once
+                    data = load(runtime, seat.name)
+                    reason, observation = gate(data, own=use['order'])  # every check again, after the notice
+                    if reason:
+                        not_started(reason)
+                        refused(data, reason)
+                        return
+                    data['transition'] = dict(source=launch_key(seat), generation=data['generation'],
+                                              handoff=data['reserved'], witness=data.get('witness'))
+                    claimed_transition = dict(source=data['transition']['source'], generation=data['generation'],
+                                              handoff=data['reserved'], witness=data['transition'].get('witness'))
+                    data['reason'] = 'fresh transition claimed; waiting for proved successor'
+                    save(runtime, seat.name, data)
+                # The post stays held: an arrival waits (qd post's drop is saved at once) and belongs to the successor.
+                from . import relaunch_intent
+                seat.bound_handoff = data['reserved']  # the start carries this handoff or none
+                seat._retirement_attempted = False
+                try:
+                    # A stop waits out the down and up.
+                    with relaunch_intent.section(None, seat, 'compaction', resume=False):
+                        # A knowable refusal here, including the pool the launch would accept, is the same preflight.
+                        # Once retirement may have started, the transition stays and the reading is unknown.
+                        try:
+                            try:
+                                # A launch _up would refuse (a key missing or refused) leaves it running.
+                                seat._accept_pool()
+                            except ShipError as error:
+                                raise FreshPreflight(str(error)) from error
+                            # No controller records a destination. The scope is this act's, and it unwinds with
+                            # the block.
+                            with seat._scoped_destination(resume=False):
+                                seat._relaunch_down()
+                        except FreshPreflight as error:
+                            if getattr(seat, '_retirement_attempted', False):
+                                raise
+                            if _release_preflight(seat, claimed_transition, error):
+                                not_started(PREFLIGHT_REFUSED)  # proved: nothing ended; a clearance's is final
+                            return
+                        if refused_relaunch := seat.relaunch_refused():
+                            raise ShipError(refused_relaunch)
+                        seat._up(resume=False)
+                finally:
+                    seat.bound_handoff = None
+                line, use = handoff_refresh_words('done', seat, settle_use(seat, use, 'done'))
+                after.append((desk, line))
+        except BaseException as error:
+            if use is not None and use.get('phase') == 'starting':
+                if claimed_transition is None:  # nothing was claimed or ended
+                    not_started(RECORD_UNREADABLE, busy=isinstance(error, (ship_locks.Busy, BusyHeld)))
+                else:  # the stop or the start failed after the claim: spent, held and shown
+                    line, use = handoff_refresh_words(
+                        'failed', seat, settle_use(seat, use, 'failed', state=handoff_refresh_state(seat, use)))
+                    after.append((_desk(seat), line))
+            raise
+        finally:
+            for desk, line in after:
+                if desk is not None and line:
+                    from .handoff_refresh import _tell
+                    _tell(post.Store(runtime), desk, line)  # best effort: the use record keeps it for the status line
     except BusyHeld:
         raise  # its words are the whole hold; nothing of the journal changes
     except _ClaimDeferred:
@@ -1629,6 +1759,8 @@ def tick(seat, *, store=None):
             data['reading_unknown'] = True
             if data.get('source') and 'rewritten' in str(error):
                 data['error'] = str(error)
+            if not isinstance(error, ship_locks.Busy):
+                unreadable_clearance(seat, data, post.Store(runtime))  # a reported clearance is decided, never retried
             save(runtime, seat.name, data)
 
 
@@ -1653,9 +1785,125 @@ def _release_preflight(seat, written, error):
                 return
             data['transition'] = None
             data['reason'] = str(error)
+            if (data.get('attestation') or {}).get('form') == 'clearance':
+                withdraw_clearance(seat, data, PREFLIGHT_REFUSED)  # a proved refusal is terminal for a clearance arm
             save(seat.ship.runtime, seat.name, data)
+            return True
     except (OSError, ShipError):
+        return False
+    return False
+
+
+# Fixed words of the automatic start's refusals and of the requester's one wake (break_alert): never a message's text.
+RECORD_CHANGED = 'record changed during fresh check; waiting for stable proof'
+RECORD_UNREADABLE = 'its record cannot be read, so its break cannot be proved'
+TURN_UNPROVED = 'its turn cannot be proved ended'
+NOTICE_FAILED = 'the notice before its fresh start could not be posted'
+PREFLIGHT_REFUSED = 'its start was refused before the stop'
+USED = 'its request already has a fresh start record'
+GATE_WORD = 'the gate did not prove its break'
+FIXED_WORDS = frozenset({RECORD_CHANGED, RECORD_UNREADABLE, TURN_UNPROVED, NOTICE_FAILED, PREFLIGHT_REFUSED, USED,
+                         GATE_WORD, 'its handoff and clearance are not proved posted from this turn',
+                         'more than one report on its request'})
+
+
+def fixed_word(reason) -> str:
+    """A refusal in the ship's fixed words: an arming word or one of FIXED_WORDS as it is, any other as GATE_WORD."""
+    return reason if reason in ARM_UNCERTAINTIES or reason in FIXED_WORDS else GATE_WORD
+
+
+def withdraw_clearance(seat, data, reason) -> None:
+    """A clearance arm whose break was refused or could not be proved: terminal. Nothing stays armed or attested on its
+    words and it is never started by itself later; the reservation stays for the explicit and counted manual routes;
+    the requester is told once (_break) in fixed words. The caller holds the seat's post and saves the journal."""
+    intent = data.get('attestation') or {}
+    request = _request(seat.name, data)
+    data.update(ready=None, attestation=None)
+    for key in ('manual', 'manual_revision', 'witness'):
+        data.pop(key, None)
+    if request is None or not data.get('reserved') or not isinstance(intent.get('report'), str):
         return
+    data['clearance'] = dict(data.get('clearance') or {}, request=request.id, handoff=data['reserved'])
+    _break(data, request=request.id, handoff=data['reserved'], report=decode(intent['report']).id, outcome='refused',
+           word=fixed_word(reason), issuer=post.SHIP)
+
+
+def _desk(seat):
+    """The one desk that takes the ship's notices of another seat's fresh start, or None."""
+    desks = [spec.name for spec in seat.ship.seats.values() if spec.role == 'desk' and spec.name != seat.name]
+    return desks[0] if len(desks) == 1 else None
+
+
+def begin_use(seat, data, start):
+    """(use, None) for this automatic start, its before line made and its record saved; or (None, reason). A use is
+    keyed by its order: an existing one, whatever its phase (a manual start's, or an earlier refusal of this route), is
+    never overwritten, and this route then holds."""
+    from . import handoff_refresh
+    request = _request(seat.name, data)
+    if request is None or not data.get('reserved'):
+        return None, GATE_WORD
+    if any(use.get('order') == request.id for use in handoff_refresh.records(seat.ship.runtime)):
+        return None, USED
+    before = handoff_refresh.before_line(seat.name, data['reserved'], at=start, order_id=request.id,
+                                         count=data['count'])
+    use = dict(version=1, seat=seat.name, order=request.id, handoff=data['reserved'], phase='starting',
+               at=start.isoformat(), launch=launch_key(seat), why='compactions', count=data['count'],
+               actor=post.SHIP, route='compaction', notices=[before])
+    handoff_refresh._save(seat.ship.runtime, use)
+    return use, None
+
+
+def settle_use(seat, use, phase, *, unspent=None, state=None):
+    """This route's own use, settled; best effort (the status line still reads the journal's reason)."""
+    from . import handoff_refresh
+    settled = dict(use, phase=phase)
+    if unspent is not None:
+        settled['unspent'] = unspent
+    if state is not None:
+        settled['state'] = state
+    try:
+        handoff_refresh._save(seat.ship.runtime, settled)
+    except Exception:
+        pass
+    return settled
+
+
+def drop_use(seat, use) -> None:
+    """Remove this route's own use, only while it is still exactly the record it wrote: never another's."""
+    from . import handoff_refresh
+    target = handoff_refresh.folder(seat.ship.runtime) / f"{use['order']}.json"
+    try:
+        if json.loads(target.read_text()) == use:
+            target.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def handoff_refresh_state(seat, use) -> str:
+    from . import handoff_refresh
+    try:
+        store = post.Store(seat.ship.runtime)
+        return handoff_refresh._state(seat, store, store.get(use['handoff']))
+    except Exception:
+        return 'Its state cannot be read. Do not start it until its state has been checked.'
+
+
+def handoff_refresh_words(kind, seat, use):
+    """(line, use): the desk's line after this route's start, in the counted act's own fixed words, kept in the use
+    as saved."""
+    from . import handoff_refresh
+    start, now = __import__('datetime').datetime.fromisoformat(use['at']), post.now()
+    if kind == 'done':
+        line = handoff_refresh.started_unconfirmed(seat.name, start, now)
+    elif kind == 'failed':
+        line = handoff_refresh.failed_line(seat.name, use.get('state') or '', start, now)
+    else:
+        why = PREFLIGHT_REFUSED if use.get('state') == PREFLIGHT_REFUSED else fixed_word(use.get('state'))
+        line = f"{handoff_refresh.stayed_line(seat.name, why)} Handoff {use['handoff']} was not used."
+    line += f" (request {use['order']}, {handoff_refresh.given('compactions', use.get('count'))})"
+    saved = settle_use(seat, dict(use, notices=[*(use.get('notices') or []), line]), use['phase'],
+                       unspent=use.get('unspent'), state=use.get('state'))
+    return line, saved
 
 
 # Only the stable live fresh branch below can produce this pending reason.

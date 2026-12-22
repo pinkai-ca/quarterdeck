@@ -19,18 +19,10 @@ WORDS = {
               'nothing is tried again by itself.'),
     'duplicate': ('{seat}: request {request} has more than one report from it, so its break cannot be established. '
                   'It was not started, and nothing is tried again by itself.'),
-    'held': ('{seat}: it is armed to start fresh at its break on request {request}, handoff {handoff}, but the gate '
-             'holds it after its turn ended ({word}). It starts by itself if that clears before its next turn.'),
     'failed': ('{seat}: the ship\'s counted start on request {request}, handoff {handoff}, did not complete ({word}). '
                'Nothing is tried again by itself; check its state before it is started again.'),
 }
 TAIL = 'Choose its idle break under the ship\'s orders.'
-FIXED = frozenset({'more than one report on its request', 'its handoff and report are not both in its last turn',
-                   'its report does not name its open handoff', 'its request has another answer besides its one report',
-                   'its counted start found its handoff stale', 'its counted start was refused',
-                   'its counted start failed', 'the outcome of its counted start is unknown',
-                   'its launch changed before its start was filed',
-                   'its record cannot be read, so its break cannot be proved', 'its turn cannot be proved ended'})
 
 
 def reading(seat, told, data, store):
@@ -50,21 +42,25 @@ def reading(seat, told, data, store):
             or handoff is not None and (handoff.kind, handoff.sender, handoff.to) != ('order', seat.name, seat.name)):
         return None, None, None
     word = told.get('word')
-    if not isinstance(word, str) or not (word in compaction.ARM_UNCERTAINTIES or word in FIXED or _plain(word)
-                                         or word == _act_words(seat, data, told)):
-        word = 'not readable'
-    if told['outcome'] in ('refused', 'held', 'failed') and handoff is None:
+    if not isinstance(word, str) or not (word in fixed() or word == _act_words(seat, data, told)):
+        word = compaction.GATE_WORD  # never a free text from a file the seat's jail can write
+    if told['outcome'] in ('refused', 'failed') and handoff is None and word != compaction.RECORD_UNREADABLE:
         return None, None, None
     body = WORDS[told['outcome']].format(seat=seat.name, word=word, request=request.id,
                                          handoff=handoff.id if handoff is not None else 'none')
-    if told['outcome'] != 'held':
-        body += ' ' + TAIL
+    body += ' ' + TAIL
     generation = data.get('generation') if isinstance(data, dict) else None
     key = dict(generation=generation, request=request.id, report=report.id,
                handoff=handoff.id if handoff is not None else None, outcome=told['outcome'], word=word)
-    systems = {spec.name for spec in seat.ship.seats.values() if spec.role == 'systems'}
-    initial = None if issuer == post.SHIP or issuer in systems else [issuer]
+    # The ship's own threshold request wakes the systems seats; a counted request wakes its own issuer.
+    initial = None if issuer == post.SHIP else [issuer]
     return key, body, initial
+
+
+def fixed():
+    """Every word a wake may carry: the arming words and the ship's fixed refusal words of both routes."""
+    from . import requested_start
+    return set(compaction.ARM_UNCERTAINTIES) | set(compaction.FIXED_WORDS) | set(requested_start.FIXED_WORDS)
 
 
 def _act_words(seat, data, told):
@@ -77,12 +73,6 @@ def _act_words(seat, data, told):
         return auto_refresh._refusal(seat.ship.runtime, filed, seat.name)
     except Exception:
         return None
-
-
-def _plain(word: str) -> bool:
-    """A fixed reason the ship itself words (an idle hold, a counted statement check): short, one line, no id."""
-    marks = ('ord-', 'rep-', 'que-', 'ans-')
-    return 0 < len(word) <= 160 and '\n' not in word and not any(mark in word for mark in marks)
 
 
 def _notify(service, seat, channel, told, data):

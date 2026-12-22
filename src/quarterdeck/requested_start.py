@@ -34,6 +34,20 @@ OUTCOMES = ('refused', 'stale', 'duplicate', 'failed')
 LAUNCH_CHANGED = 'its launch changed before its start was filed'
 RECORD_UNREADABLE = 'its record cannot be read, so its break cannot be proved'
 TURN_UNPROVED = 'its turn cannot be proved ended'
+DUPLICATE = 'more than one report on its request'
+ANSWERED = 'its request has another answer besides its handoff and its report'
+NOT_CLEAN = 'its report is not a clean answer to its request'
+NOT_NAMED = 'its report does not name its open handoff'
+NOT_LAST = 'its handoff and report are not both in its last turn'
+NOT_POSTED = 'its handoff is not proved posted from this turn'
+NOT_RECORDED = 'its record does not prove its last turn'
+NOT_FILED = 'its handoff or report is not the one the start was filed on'
+NO_HANDOFF = 'its request has no handoff and report from it'
+FIXED_WORDS = frozenset({LAUNCH_CHANGED, RECORD_UNREADABLE, TURN_UNPROVED, DUPLICATE, ANSWERED, NOT_CLEAN, NOT_NAMED,
+                         NOT_LAST, NOT_POSTED, NOT_RECORDED, NOT_FILED, NO_HANDOFF,
+                         'its counted start found its handoff stale',
+                         'its counted start was refused', 'its counted start failed',
+                         'the outcome of its counted start is unknown'})
 
 
 def path(runtime, name):
@@ -97,33 +111,35 @@ def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=Non
     handoffs = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('order', seat.name, seat.name)]
     reports = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
     if len(reports) > 1:
-        return None, None, 'more than one report on its request'
+        return None, None, DUPLICATE
     if len(replies) != len(handoffs) + len(reports) or len(handoffs) > 1:
-        return None, None, 'its request has another answer besides its handoff and its report'
+        return None, None, ANSWERED
+    if len(reports) == 1 and reports[0].body.strip() == handoff_refresh.NOT_READY:
+        return reports[0], None, NOT_CLEAN  # 'Not ready': no handoff, by its own words
     if not reports or not handoffs:
-        return None, None, 'its request has no handoff and report from it'
+        return None, None, NO_HANDOFF
     report, handoff = reports[0], handoffs[0]
     if report_id is not None and report.id != report_id or handoff_id is not None and handoff.id != handoff_id:
-        return None, None, 'its handoff or report is not the one the start was filed on'
+        return None, None, NOT_FILED
     named, why = handoff_refresh._statement(report, False, seat.ship, store, seat)
     if why is not None:
-        return report, handoff, why
+        return report, handoff, NOT_CLEAN  # its statement's own words may name other posts: the fixed words only
     if named not in (handoff.id, handoff.short):
-        return report, handoff, 'its report does not name its open handoff'
+        return report, handoff, NOT_NAMED
     if handoff.re != order.id or not order.at <= handoff.at <= report.at or not store.is_open(handoff):
-        return report, handoff, 'its report does not name its open handoff'
+        return report, handoff, NOT_NAMED
     state = reading.state
     if state is None or not reading.complete or state.last_input_at is None:
-        return report, handoff, 'its record does not prove its last turn'
+        return report, handoff, NOT_RECORDED
     if not compaction.posted_in_last_turn(state, handoff.at, report.at):
-        return report, handoff, 'its handoff and report are not both in its last turn'
+        return report, handoff, NOT_LAST
     try:
         evidence = delivery_hold.publication(delivery_hold.load(seat.ship.runtime, seat.name), handoff.id)
     except ShipError:
         evidence = None
     if (evidence is None or evidence.get('digest') != delivery_hold.digest(handoff)
             or evidence.get('turn') != compaction._posting_turn(seat, record, reading)):
-        return report, handoff, 'its handoff is not proved posted from this turn'
+        return report, handoff, NOT_POSTED
     return report, handoff, None
 
 
@@ -131,7 +147,7 @@ def hold(seat, order, record, reading):
     """The exact-turn gate an armed compaction start passes, for this answer: arm_uncertainty with no lift (the
     counted-turn lift is the threshold's alone), the holds compaction.obstruction keeps, then the shared idle proof
     with its second witness, and the screen. Its words, or None."""
-    from . import compaction, idle, pending, recovery, relaunch_intent
+    from . import compaction, handoff_refresh, idle, pending, recovery, relaunch_intent
     from .door import Door
     state = reading.state
     if (uncertain := compaction.arm_uncertainty(state, recovery.held(seat), Door(seat).screen())) is not None:
@@ -142,6 +158,12 @@ def hold(seat, order, record, reading):
         return 'explicit lifecycle request pending or uncertain; automatic fresh held'
     if reason := compaction.refresh_hold(seat):
         return reason
+    # What the counted act's own checks hold, read here first: recovery, the write bound, a pending relaunch, a
+    # lifecycle request, the compaction journal's own readiness, a staged handoff, a refused conversation, and an open
+    # request of the seat's own.
+    if held := (handoff_refresh.lifecycle_hold(seat)
+                or handoff_refresh.open_caller_request(seat.ship.runtime, seat.name)):
+        return held
     if relaunch_intent.pending(seat):
         return compaction.UNFINISHED
     attempts, store = post.Attempts(seat.ship.runtime), post.Store(seat.ship.runtime)
@@ -217,14 +239,14 @@ def step(seat, store, *, now=None):
                 save(runtime, seat.name, data)
                 return None  # 'Not ready': the report itself tells its issuer, and the ship was asked nothing
             data['decided'] = dict(request=order.id, outcome='refused')
-            outcome = 'duplicate' if why.startswith('more than one') else 'stale'
+            outcome = 'duplicate' if why == DUPLICATE else 'stale'
             _tell(data, handoff=handoff.id if handoff is not None else None, outcome=outcome, word=why, **common)
             save(runtime, seat.name, data)
             return None
         common['report'] = report.id
         if (held := hold(seat, order, record, reading)) is not None:
             data['decided'] = dict(request=order.id, outcome='refused')
-            _tell(data, handoff=handoff.id, outcome='refused', word=held, **common)
+            _tell(data, handoff=handoff.id, outcome='refused', word=compaction.fixed_word(held), **common)
             save(runtime, seat.name, data)
             return None
         data['decided'] = dict(request=order.id, outcome='filed')
