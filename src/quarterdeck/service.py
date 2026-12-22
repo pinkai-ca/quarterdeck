@@ -1772,7 +1772,9 @@ class Service:
         if last == TURN_FAILURE_WITHHELD:
             # The real hold first, by the door's own check, before any attempt opens and whatever the screen shows:
             # still in force, nothing is tried or typed, even after a redraw or on an unread frame; cleared, the message
-            # is due and the door decides that delivery afresh, every check included. A hold that cannot be read holds.
+            # is due and the door decides that delivery afresh, every check included. The exceptions caught below keep
+            # the hold in place. An unreadable record counts as no current failure, so the message is due and the door
+            # checks again.
             from . import turn_failure
             try:
                 return turn_failure.obstruction(seat, self.store) is None
