@@ -8,8 +8,8 @@ import signal
 
 import pytest
 
-from quarterdeck import cli, disposable_lease, pool_fence, scratch_teardown, seat as seatmod, servicectl, ship
-from quarterdeck import standing, tended_access
+from quarterdeck import cli, crew_exit, disposable_lease, pool_fence, post, scratch_teardown, seat as seatmod
+from quarterdeck import seat_exit, servicectl, ship, standing, tended_access
 from quarterdeck.tmux import Tmux
 
 from .test_list_sessions import owned_inventory_processes, read
@@ -88,6 +88,18 @@ def fails(capsys, *args):
 def service_requests(runtime):
     log = runtime / 'log' / 'service.jsonl'
     return [row for row in map(json.loads, log.read_text().splitlines()) if row.get('event') == 'request']
+
+
+def crew_exit_outcomes(runtime):
+    """The crew-exit outcomes the running service has logged, in order: complete lines only, since it may be writing."""
+    whole = (runtime / 'log' / 'service.jsonl').read_text().rpartition('\n')[0]
+    return [row['outcome'] for row in map(json.loads, whole.splitlines()) if row.get('event') == 'crew-exit']
+
+
+def ship_reports(runtime, words):
+    """The recipients of the ship's own reports with exactly these words, read afresh from its store."""
+    return sorted(message.to for message in post.Store(runtime).all()
+                  if message.kind == 'report' and message.sender == post.SHIP and message.body == words)
 
 
 def test_a_tenders_seats_read_and_act_on_its_tended_ship(drydock, tmp_path, tmux, monkeypatch, capsys):
@@ -184,17 +196,53 @@ def test_a_tenders_seats_read_and_act_on_its_tended_ship(drydock, tmp_path, tmux
         assert any(row.get('kind') == 'stop' and row.get('caller') == 'sentry@tender'
                    for row in service_requests(mission.runtime))
 
-        # A dead tended seat: its program is killed. A qualified restart resumes the same conversation.
+        # A dead tended seat, first loss: its program is killed with no qd act. The tended ship's own service brings
+        # its crew seat back once, in the same conversation; the act is the ship's, and the tender is told.
         launched = worker.launched()
+        first = seat_exit._identity(launched)
+        first_words = crew_exit.words(worker, dict(identity=first), None)
+        relaunched_words = 'worker ended unexpectedly with no qd act; the ship relaunched it once'
         os.kill(launched.pid, signal.SIGKILL)
         wait_for(lambda: servicectl.process_start(launched.pid) is None, seconds=30)
+        # Every piece of evidence is waited for before any assertion: the journal, the logged outcome, the alarm and
+        # the ship's report, whichever of them the service writes last.
+        journal = wait_for(lambda: (found := crew_exit.read(mission.runtime, 'worker')) is not None
+                           and found['dead'] == first and found['state'] == crew_exit.RELAUNCHED
+                           and 'worker: relaunched' in crew_exit_outcomes(mission.runtime)
+                           and ship_reports(mission.runtime, first_words)
+                           and ship_reports(mission.runtime, relaunched_words) and found, seconds=60)
+        assert journal['successor_proved'] and journal['successor'] != first, journal
+        successor = worker.launched()
+        assert seat_exit._identity(successor) == journal['successor'], 'the successor is the launch the ship made'
+        capture(successor.pid)
+        assert worker.record() == record, 'the same conversation, resumed by its own ship'
+        assert ship_reports(mission.runtime, first_words) == ['sentry@tender'], 'one alarm, to the tender'
+        assert ship_reports(mission.runtime, relaunched_words) == ['sentry@tender'], "the ship's one report"
+        assert not [row for row in service_requests(mission.runtime) if row.get('kind') == 'relaunch'], \
+            'the ship relaunched it on its own: no request, the tender did nothing'
+
+        # Second loss, of that successor within ten minutes of its start: the route stands down, with its one alarm
+        # for that launch, and leaves the seat down for Systems.
+        os.kill(successor.pid, signal.SIGKILL)
+        wait_for(lambda: servicectl.process_start(successor.pid) is None, seconds=30)
+        second_words = crew_exit.words(worker, dict(identity=journal['successor']), dict(stopped=journal['successor']))
+        wait_for(lambda: crew_exit.read(mission.runtime, 'worker')['stopped'] == journal['successor']
+                 and 'worker: stopped' in crew_exit_outcomes(mission.runtime)
+                 and ship_reports(mission.runtime, second_words), seconds=60)
+        assert ship_reports(mission.runtime, second_words) == ['sentry@tender'], 'one alarm for the second loss'
+        assert seat_exit._identity(worker.launched()) == journal['successor'], 'left down: nothing relaunched it'
+
+        # The tender's qualified restart resumes the dead seat, as before: its actor recorded, the same conversation.
         proof = as_seat(tender, 'sentry', 'restart', 'worker')
         assert ' · resumed ' in proof, proof
-        assert worker.launched().pid != launched.pid
+        assert seat_exit._identity(worker.launched()) not in (first, journal['successor'])
         capture(worker.launched().pid)
         assert worker.record() == record, 'the same conversation, in a new process'
         relaunch, = [row for row in service_requests(mission.runtime) if row.get('kind') == 'relaunch']
         assert relaunch['actor'] == 'sentry@tender' and relaunch['resume'] is True
+        assert crew_exit_outcomes(mission.runtime) == ['worker: relaunched', 'worker: stopped'], 'one attempt, one stop'
+        for words in (first_words, relaunched_words, second_words):
+            assert ship_reports(mission.runtime, words) == ['sentry@tender'], words
 
         # A fresh start through the same route begins a new conversation.
         proof = as_seat(tender, 'sentry', 'fresh', 'worker')
