@@ -1,0 +1,197 @@
+"""A hand relaunch during a full job, with synthetic Pi sessions and an independent full replay."""
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import accounting_gate, hand_transcripts, record_location, record_owner, trusted_files
+from quarterdeck.accounting_slices import Driver
+from quarterdeck.ledger import Ledger
+from .test_accounting_scoped_jobs import world  # noqa: F401
+from .test_accounting_slices import finish, rows
+from .test_accounting_stitched import ALPHA, fresh_start, full_then_retry, two_seats
+from .test_hand_transcripts import retire, transcript, world as pi_hand
+
+
+def relaunch(hand):
+    seat = hand.seat
+    at = datetime.fromtimestamp(hand.now, timezone.utc) + timedelta(seconds=4)
+    record = transcript(seat.home, 'later', 'pi', at)
+    launched = at - timedelta(seconds=1)
+    with (seat.trusted / trusted_files.LAUNCHES).open('a') as stream:
+        stream.write(json.dumps(dict(record=str(record), at=launched.isoformat(), pool='local', harness='pi')) + '\n')
+    record_owner.register(seat.trusted, record, 'pi')
+    seat.launched().at = launched.isoformat()
+    seat.record = lambda: record
+
+
+@pytest.mark.parametrize('retirement', ['none', 'before-full', 'between-jobs'])
+def test_hand_retry_covers_the_joined_record_across_retirement(tmp_path, monkeypatch, retirement):
+    hand = pi_hand(tmp_path, monkeypatch)
+    svc, seat = hand.svc, hand.seat
+    seat.pool = svc.ship.pools['local']
+    svc.ship.file.write_text('[ship]\nname="synthetic"\ncode="checkout"\n')
+    svc.publish_accounting_health = lambda **kwargs: None
+    svc.heartbeat = lambda: None
+    # These generated sessions have no open reader. Age every gate observation beyond the filesystem tick.
+    monkeypatch.setattr(hand_transcripts, 'opened', lambda *args: False)
+    monkeypatch.setattr(accounting_gate, 'time', SimpleNamespace(
+        time_ns=lambda: time.time_ns() + 10_000_000_000, monotonic=time.monotonic))
+
+    class Relaunch(Driver):
+        def start(self, service):
+            started = super().start(service)
+            if self.job == 1:
+                relaunch(hand)
+            return started
+
+    svc.account_driver = driver = Relaunch()
+    try:
+        if retirement == 'before-full':
+            assert retire(hand) == 1
+        finish(driver, svc)
+        assert driver.scope is None and driver.retry_seats == {seat.name}
+        assert not driver.active and not svc.ledger.catching_up()
+        if retirement == 'between-jobs':
+            assert retire(hand) == 1
+        physical = record_location.resolve(hand.record)
+        assert physical == (hand.record if retirement == 'none' else record_location.destination(hand.record))
+        finish(driver, svc)
+        assert driver.scope == {seat.name} and not driver.invalid and driver.full_continuation is None
+        logical = {str(p) for p in (hand.record, hand.current, seat.record())}
+        assert {path for item in driver.seats for path, *_ in item['sources']} == logical
+        assert sorted(svc.ledger.db.execute('SELECT record FROM turns')) == [(p,) for p in sorted(logical)]
+        replayed = rows(svc.ledger)
+        proof = driver.gate.previous
+        p = driver.gate.partitions
+        watches = {key: p.dirty_owner(key) for path in (hand.record, physical)
+                   for key in (str(path), str(path) + '-wal')}
+        driver.close()
+        svc.ledger.close()
+        svc.ledger = Ledger(tmp_path / 'independent.sqlite')
+        svc.ledger.begin_catchup(svc.accounting_epoch)
+        svc.read_marks.clear()
+        svc.account_records(process_table={})
+        assert not svc.ledger.catching_up()
+        assert replayed == rows(svc.ledger)
+        assert proof['stitched'] == 1, (proof.get('stitch-refused'), watches)
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+@pytest.mark.parametrize('suffix', ['', '-wal'])
+def test_only_the_retained_record_or_its_wal_changes_during_the_full_job(world, suffix):
+    e = world
+    logical = e.paths[ALPHA].parent / 'sessions' / 'earlier.jsonl'
+    kept = record_location.destination(logical)
+    kept.parent.mkdir(parents=True)
+    kept.write_text('synthetic retained record')
+    e.inventory[0]['sources'].append((str(logical), 'pi', None, False))
+    e.db.execute('INSERT INTO turns VALUES (?,?)', (str(logical), ALPHA))
+    e.db.commit()
+    target = Path(str(kept) + suffix)
+    full_then_retry(e, during_full=[lambda: target.write_text('changed synthetic input')])
+    assert e.gate.previous['stitched'] == 1, e.gate.previous.get('stitch-refused')
+    assert not e.gate.allowed(e.service), 'the retry read the settled input'
+
+
+@pytest.mark.parametrize('case', ['shared', 'retired-seat', 'unknown', 'missing-source', 'missing-parent'])
+def test_a_retry_cannot_infer_ownership_from_the_hand_directory(world, case):
+    e = world
+    directory = e.paths[ALPHA].parent / 'sessions'
+    if case != 'missing-parent':
+        directory.mkdir()
+    path = directory / 'older.jsonl'
+    e.gate.records.add(str(path))
+    if case in ('missing-source', 'missing-parent'):
+        # A missing source adds a watch on its parent. A sibling arriving changes that watch alone.
+        e.inventory[0]['sources'].append((str(path), 'pi', None, False))
+        target = directory
+    else:
+        path.write_text('synthetic source')
+        target = path
+
+        if case == 'shared':
+            for item in e.inventory:
+                item['sources'].append((str(path), 'pi', None, False))
+        elif case == 'retired-seat':
+            e.db.execute('INSERT INTO turns VALUES (?,?)', (str(path), 'former-seat'))
+            e.db.commit()
+
+    def change():
+        if case == 'unknown':
+            path.write_text('changed synthetic source')
+        elif target == directory:
+            directory.mkdir(exist_ok=True)
+            (directory / 'later.jsonl').write_text('synthetic sibling')
+
+    # Even a steady key cannot be marked when its owners span the two jobs or include an absent seat.
+    full_then_retry(e, during_full=[change])
+    p = e.gate.partitions
+    assert p.dirty_owner(str(target)) is None
+    assert p.refusal == ['record-owner'] and p.baseline is None
+    assert e.gate.allowed(e.service) and e.gate.scope is None
+
+
+@pytest.mark.parametrize('case', ['complete', 'reset', 'mixed', 'incomplete', 'refused'])
+def test_the_continuation_and_the_announcement_are_separate_decisions(tmp_path, monkeypatch, case):
+    """An empty continuation, a cleared progress row and a certificate prove different things."""
+    svc, hand, _ = two_seats(tmp_path, monkeypatch)
+    events = []
+    svc.log = lambda event, **data: events.append(event)
+    epoch = svc.accounting_epoch
+
+    class Retry(Driver):
+        def collect(self, service):
+            if case == 'incomplete' and self.scope is not None:
+                return  # as when the guard skipped the retry's only seat
+            yield from super().collect(service)
+
+        def start(self, service):
+            if case == 'mixed' and self.scope is not None:
+                service.accounting_epoch = {'synthetic': 'different'}
+            try:
+                started = super().start(service)
+            finally:
+                service.accounting_epoch = epoch
+            if self.job == 1 or (case == 'reset' and self.job == 2):
+                fresh_start(hand)
+            return started
+
+    driver = Retry()
+    try:
+        finish(driver, svc)
+        assert driver.invalid == {hand.name} and driver.retry_seats == {hand.name}
+        assert svc.ledger.catching_up() and 'accounting-caught-up' not in events
+        if case == 'refused':
+            with svc.ship.file.open('a') as stream:
+                stream.write('# changed settings\n')
+        finish(driver, svc)
+        if case == 'reset':
+            assert driver.retry_seats == {hand.name} and svc.ledger.catching_up()
+            assert 'accounting-caught-up' not in events
+            finish(driver, svc)
+        assert driver.scope == {hand.name} and driver.full_continuation is None
+        assert not svc.ledger.catching_up()
+        assert driver.gate.previous['stitched'] == int(case != 'refused')
+        if case == 'mixed':
+            assert driver.epoch_mixed == driver.full_generation
+            assert svc.ledger.db.execute('SELECT * FROM accounting_completion').fetchall() == []
+        if case == 'incomplete':
+            assert hand.name not in driver.gate.partitions.certified
+            assert driver.gate.allowed(svc) and driver.gate.scope == {hand.name}
+        if case == 'refused':
+            assert driver.gate.previous['stitch-refused'] == ['settings']
+        assert 'accounting-caught-up' not in events and driver.announce
+        driver.gate.reject()
+        finish(driver, svc)
+        assert driver.scope is None and not driver.invalid
+        assert events.count('accounting-caught-up') == 1
+    finally:
+        driver.close()
+        svc.ledger.close()
