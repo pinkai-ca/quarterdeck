@@ -97,6 +97,8 @@ def passes(w, monkeypatch, count):
 # -- the post is the start's own from before the gate to the new launch ---------------------------------------------
 
 STEPS = ('gate', 'handoff check', 'after the claim', 'stop', 'start')
+# Every step as the start reaches it: the gate's checks run once before the desk notice and once again after it.
+REACHED = ('gate', 'handoff check', 'gate', 'handoff check', 'after the claim', 'stop', 'start')
 
 
 def at_steps(w, monkeypatch, act):
@@ -175,9 +177,27 @@ def test_a_busy_post_at_the_take_itself_holds_and_saves_nothing(world, monkeypat
         for holder in holders:
             holder.release()
     assert kept(w) == before, 'its observation may save its reading; readiness, launch and messages are as they were'
+    assert handoff_refresh.records(w.svc.runtime) == [], 'nothing noticed: no use, no desk line'
     monkeypatch.setattr(w.seat, '_lifecycle', original)
     assert passes(w, monkeypatch, 1) is None
     assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+
+
+def test_a_busy_lock_inside_the_first_checks_keeps_its_own_path(world, monkeypatch):
+    """Only the take of the post itself is the busy hold: a lock found busy once the post is held, inside the checks,
+    is not the post's and keeps the path it had (the journal's reason, its reading unknown), with nothing started."""
+    w = world
+    due(w)
+    obstruction = compaction.obstruction
+
+    def inside(*args, **kwargs):
+        raise ship_locks.Busy('synthetic: a lock inside the checks')
+    monkeypatch.setattr(compaction, 'obstruction', inside)
+    assert passes(w, monkeypatch, 1) is None, 'not the busy post: no hold in its words'
+    monkeypatch.setattr(compaction, 'obstruction', obstruction)
+    data = compaction.load(w.svc.runtime, w.seat.name)
+    assert data['reading_unknown'] is True and 'synthetic: a lock inside the checks' in data['reason']
+    assert not w.calls and data['transition'] is None and handoff_refresh.records(w.svc.runtime) == []
 
 
 def test_a_drop_and_a_direct_write_at_each_step_reach_the_successor_once_in_order(world, monkeypatch):
@@ -222,8 +242,8 @@ def test_a_drop_and_a_direct_write_at_each_step_reach_the_successor_once_in_orde
     opening = {message.id for message in w.carried[-1]}
     assert not opening & {*drops, *written}, 'nothing that waited is in the opening'
     assert not any(attempt.message in {*drops, *written} for attempt in w.svc.attempts.all()), 'nor typed anywhere'
-    assert len(written) == len(STEPS) and [w.svc.store.get(i).body for i in written] == [
-        f'Synthetic direct write at the {step}' for step in STEPS]
+    assert len(written) == len(REACHED) and [w.svc.store.get(i).body for i in written] == [
+        f'Synthetic direct write at the {step}' for step in REACHED]
     w.svc.drop_filer = post.FilingSlice(operations=1)
     for _ in range(2):  # a second complete scan saves nothing again
         for _ in range(1000):
@@ -235,7 +255,7 @@ def test_a_drop_and_a_direct_write_at_each_step_reach_the_successor_once_in_orde
     compaction.tick(w.seat)  # adopts the successor
     assert compaction.load(w.svc.runtime, w.seat.name)['transition'] is None
     unread = [m.id for m in w.svc.attempts.undelivered(w.svc.store, w.seat.name) if m.sender in ('operator', 'issuer')]
-    assert sorted(unread) == sorted({*drops, *written}) and len(unread) == 2 * len(STEPS), 'each once'
+    assert sorted(unread) == sorted({*drops, *written}) and len(unread) == 2 * len(REACHED), 'each once'
     assert [i for i in unread if i in drops] == drops and [i for i in unread if i in written] == written
     assert w.calls == ['down', 'fresh']
 

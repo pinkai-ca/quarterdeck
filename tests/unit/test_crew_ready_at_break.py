@@ -10,6 +10,7 @@ here is synthetic.
 from dataclasses import replace
 from datetime import timedelta
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -130,6 +131,18 @@ def crew(tmp_path, monkeypatch, request):
     monkeypatch.setattr(delivery_hold, '_seat_at', lambda runtime, name: seat)
     monkeypatch.setattr(request_queue, 'own_proof', lambda seat_name, origin: dict(
         pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='9'))
+    # A refresh request carries no metadata, so its asked time is its file's modification time (request_queue.created),
+    # which a real service writes on the same clock as post.now. Here post.now is the synthetic clock: each newly filed
+    # refresh is dated once, at filing, to that clock's own stamp for it (enqueue's one reading), and never again.
+    enqueue = request_queue.enqueue
+
+    def dated(runtime, kind, data, *, name=None):
+        path = enqueue(runtime, kind, data, name=name)
+        if kind == 'refresh':
+            at = clock.last.timestamp()
+            os.utime(path, (at, at))
+        return path
+    monkeypatch.setattr(request_queue, 'enqueue', dated)
     yield SimpleNamespace(svc=svc, seat=seat, source=source, calls=calls, carried=carried, program=program,
                           store=svc.store, runtime=svc.runtime, clock=clock)
     svc.ledger.close()
@@ -498,23 +511,34 @@ def test_a_start_that_fails_after_the_stop_stays_spent_visible_and_is_never_retr
     assert compaction.load(w.runtime, w.seat.name)['transition'] is not None
 
 
-@pytest.mark.parametrize('who', ['hand', 'person'])
+@pytest.mark.parametrize('who', ['hand', 'person set for refresh', 'person not set for refresh'])
 def test_hands_and_persons_have_neither_route(crew, who):
     w = crew
     if who == 'hand':
         w.seat.spec = replace(w.seat.spec, role='hand')
     else:
         w.svc.ship.sessions['crew'] = Session('crew', 'Synthetic', human=True)
-    request = threshold(w)
-    clearance(w, request)
-    w.source[0].finish()
+        w.seat.spec = replace(w.seat.spec, refresh=who == 'person set for refresh')
+    if who == 'person set for refresh':
+        # Its declared route is the person's own: no threshold request of this route exists for a clearance to answer.
+        for _ in range(2):
+            w.source[0].compact()
+            compaction.tick(w.seat)
+    else:
+        request = threshold(w)
+        clearance(w, request)
+        w.source[0].finish()
     asked_too = asked(w)
     answered(w, asked_too)
     w.source[0].finish()
     for _ in range(2):
         w.svc.compactions()
         w.svc.requested_starts()
-    assert not w.calls and filed(w) == [] and not to_ship(w)
+    assert not w.calls and not to_ship(w)
+    assert not any(item.get('why') == 'requested' for item in filed(w)), 'no requested start'
+    assert not any(use.get('route') == 'compaction' for use in handoff_refresh.records(w.runtime)), 'no notice of it'
+    if who != 'person set for refresh':
+        assert filed(w) == []
 
 
 def test_the_wake_journals_are_service_owned_and_named_status_inputs(crew):
@@ -662,32 +686,56 @@ def test_an_os_error_reading_the_requested_record_is_final(crew, monkeypatch):
     assert requested_start.RECORD_UNREADABLE in told.body
 
 
-def test_a_persons_seat_stays_manual(crew):
+@pytest.mark.parametrize('refresh', [True, False], ids=['set for refresh', 'not set for refresh'])
+def test_a_persons_seat_stays_manual(crew, refresh):
     w = crew
     w.svc.ship.sessions['crew'] = Session('crew', 'Synthetic', human=True)  # the seat reads its session from here
-    request = threshold(w)
-    clearance(w, request)
+    w.seat.spec = replace(w.seat.spec, refresh=refresh)
+    if refresh:
+        # Its declared route is the person's own: no threshold request of this route exists. The seat still posts
+        # a handoff to itself and a clean two-line report, and this change's route does nothing with them.
+        for _ in range(2):
+            w.source[0].compact()
+            compaction.tick(w.seat)
+        w.source[0].call()
+        hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=None)
+        posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: none open', re=None)
+        w.source[0].result()
+    else:
+        request = threshold(w)
+        clearance(w, request)
     w.source[0].finish()
     for _ in range(2):
         w.svc.compactions()
-    data = compaction.load(w.runtime, w.seat.name)
-    assert not w.calls and data['ready'] is None and data['attestation'] is None and not to_ship(w)
+    data = compaction.load(w.runtime, w.seat.name) or {}
+    assert not w.calls and not data.get('ready') and not data.get('attestation') and not to_ship(w)
+    assert not data.get('clearance') and not data.get('break')
+    assert not any(use.get('route') == 'compaction' for use in handoff_refresh.records(w.runtime))
 
 
 def test_an_explicit_arm_refusal_keeps_its_word_and_is_told_once(crew, monkeypatch):
+    """A screen whose working state cannot be read refuses the arm: no lift covers it (the counted turn's own reply
+    lifts only waiting input). The refusal keeps its fixed word, and Systems, by its role in the ship file, is told
+    once."""
     w = crew
     request = threshold(w)
     w.source[0].call()
     hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
     act = compaction.prepare_ready(w.seat, request.id, hand.id)
-    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'typed', working=True))
-    with pytest.raises(ShipError, match='readiness cannot arm with queue/composer/recovery uncertainty: composer'):
+    monkeypatch.setattr(w.seat.harness, 'screen',
+                        lambda _: Screen('synthetic', '', working=None))  # its working sign cannot be read
+    with pytest.raises(ShipError,
+                       match='readiness cannot arm with queue/composer/recovery uncertainty: working state unknown'):
         compaction.arm(w.seat, **act)
     data = compaction.load(w.runtime, w.seat.name)
-    assert data['break']['outcome'] == 'refused' and data['break']['word'] == 'composer not empty'
+    assert data['break']['outcome'] == 'refused' and data['break']['word'] == 'working state unknown'
     break_alert.step(w.svc, w.seat)
     break_alert.step(w.svc, w.seat)
-    assert len(to_ship(w)) == 1 and 'composer not empty' in to_ship(w)[0].body
+    systems = {name for name, spec in w.svc.ship.seats.items() if spec.role == 'systems'}
+    told = [m for m in w.store.all() if m.sender == post.SHIP and m.kind == 'report' and m.to in systems]
+    assert len(told) == 1 and 'working state unknown' in told[0].body
+    assert request.id in told[0].body and hand.id in told[0].body
+    assert not w.calls and not desk_lines(w), 'nothing more'
 
 
 # --- B: the ship's own counted start on a systems request --------------------------------------------------------
@@ -721,6 +769,55 @@ def test_a_clean_answer_files_the_existing_counted_act_once_with_both_names(crew
     for _ in range(3):
         w.svc.requested_starts()
     assert len(list((w.runtime / 'requests').glob('*.json'))) == 1 and not to_ship(w), 'filed once, no wake'
+
+
+def test_a_filed_start_taken_after_its_window_is_refused_and_told_once(crew):
+    """The act's own freshness window stands: a filed requested start taken more than WAIT_SECONDS after its filing is
+    refused before its ordinary start, never applied later, and Systems is told once."""
+    w = crew
+    request = asked(w)
+    answered(w, request)
+    w.source[0].finish()
+    w.svc.requested_starts()
+    [item] = filed(w)
+    assert item['order'] == request.id
+    w.clock.offset += timedelta(seconds=handoff_refresh.WAIT_SECONDS + 1)  # the take comes after the window
+    w.svc.requests()
+    assert not w.calls
+    for _ in range(3):
+        w.svc.requested_starts()
+    data = requested_start.load(w.runtime, w.seat.name)
+    assert data['filed']['outcome'] == 'refused-before-stop' and data['told']['outcome'] == 'refused'
+    assert 'did not take up this refresh within' in data['told']['word']
+    assert not w.calls and len(to_ship(w)) == 1
+
+
+def test_protected_work_appearing_after_the_notice_refuses_at_the_second_gate(crew, monkeypatch):
+    """The second pass of the gate earns its place: work the ship can read as protected, appearing between the desk
+    notice and the claim, refuses there. Nothing is claimed or started, and Systems is woken once with the reason."""
+    from quarterdeck import write_bound
+    w = crew
+    request = threshold(w)
+    clearance(w, request)
+    w.source[0].finish()
+    bound = write_bound.path(w.runtime, w.seat.name)
+
+    def protected():
+        bound.parent.mkdir(parents=True, exist_ok=True)
+        bound.write_text('{}')
+    announce_then(w, monkeypatch, protected)
+    w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    assert not w.calls and data['transition'] is None and data['ready'] is None
+    [use] = handoff_refresh.records(w.runtime)
+    assert use['phase'] == 'refused'
+    before, not_started = desk_lines(w)
+    assert 'starts fresh now' in before and not_started != before
+    for _ in range(2):
+        w.svc.compactions()
+    assert not w.calls and data['break']['outcome'] == 'refused'
+    [told] = to_ship(w)
+    assert data['break']['word'] in told.body and request.id in told.body
 
 
 def test_the_filed_act_starts_it_and_tells_systems_and_the_desk(crew):

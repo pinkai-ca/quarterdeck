@@ -82,10 +82,18 @@ def test_the_explicit_takeover_holds_the_claim_and_the_pass_defers(manual, monke
 @pytest.mark.parametrize('inside', ['settle', 'admit', 'other-claim'])
 def test_errors_within_the_claimed_scope_keep_their_path(manual, monkeypatch, inside):
     r = manual
+    reached = []
     if inside == 'settle':  # a Busy raised once the claim is held, not by the claim itself
         monkeypatch.setattr(r.seat, '_settle_under_claim', lambda: (_ for _ in ()).throw(lifecycle.Busy('synthetic')))
     elif inside == 'admit':
-        monkeypatch.setattr(r.seat, '_admit_transition', lambda: (_ for _ in ()).throw(ShipError('synthetic within')))
+        # The start's checks now run before its take of the post, so its tool state is known idle (the fixture's own
+        # stand-in) for the start to pass them and reach the take, where the error is raised.
+        r.tools = ()
+
+        def admit():
+            reached.append('take')
+            raise ShipError('synthetic within')
+        monkeypatch.setattr(r.seat, '_admit_transition', admit)
     else:  # another seat's claim held at entry is not this seat's contention
         def other():
             busy = lifecycle.Busy('synthetic other')
@@ -93,6 +101,8 @@ def test_errors_within_the_claimed_scope_keep_their_path(manual, monkeypatch, in
             raise busy
         monkeypatch.setattr(r.seat, '_settle_under_claim', other)
     compaction.tick(r.seat)
+    if inside == 'admit':
+        assert reached == ['take'], 'the error is raised at the take itself, once'
     data = compaction.load(r.ship.runtime, 'worker')
     assert data['reading_unknown'] is True and 'synthetic' in data['reason']  # as before the change
     assert not r.live['killed']

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import compaction, compaction_alert, post
+from quarterdeck import break_alert, compaction, compaction_alert, post
 from quarterdeck.harness.compactions import Compactions
 from quarterdeck.harness.types import State
 from quarterdeck.service import Service
@@ -37,7 +37,8 @@ def env(tmp_path, monkeypatch):
                            (SECOND, 'systems', False), ('desk-fern', 'desk', True)):
         spec = SimpleNamespace(name=name, role=role, up=True, fresh_after_compactions=2, harness='codex')
         ship.seats[name] = spec
-        seats[name] = SimpleNamespace(name=name, spec=spec, ship=ship, is_up=up,
+        # A crew seat's session, as every real seat has one (the break wake reads it).
+        seats[name] = SimpleNamespace(name=name, spec=spec, ship=ship, is_up=up, session=SimpleNamespace(human=False),
                                       launched=lambda: None)
     store = post.Store(ship.runtime)
     request = post.Message('ord-synthetic-request-orchid', 'order', post.SHIP, SUBJECT,
@@ -414,3 +415,15 @@ def test_a_readable_journal_with_no_alert_gives_no_line(env):
     env.seats[SYSTEMS].is_up = False
     # The subject's journal is readable and no alert was raised for it; the other seats have none at all.
     assert compaction_alert.unrouted(env.ship, list(env.seats.values())) == []
+
+
+def test_the_break_wake_does_nothing_for_a_person_s_seat(env):
+    """The compactions pass's break wake (break_alert.step) reads the seat's session: for a person's seat it tells
+    nobody, whatever its journal holds, and leaves the journal as it was."""
+    env.subject.session = SimpleNamespace(human=True)
+    change(env, **{'break': dict(request=env.request.id, handoff='ord-synthetic-handoff-lilac', report=None,
+                                 outcome='refused', word='composer not empty', issuer=post.SHIP)})
+    before = compaction.load(env.ship.runtime, SUBJECT)
+    for _ in range(2):
+        break_alert.step(env.service, env.subject)
+    assert reports(env) == [] and compaction.load(env.ship.runtime, SUBJECT) == before

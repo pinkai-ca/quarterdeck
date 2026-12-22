@@ -227,6 +227,7 @@ def test_unrecorded_queue_preserves_the_tool_witness(held, monkeypatch, case):
         assert readings == ['tools-pending' if case == 'busy' else 'tools-unknown']
         assert not w.calls and data['transition'] is None and data['ready'] is not None
     else:
-        assert readings == ([] if case == 'record' else ['queue-unrecorded'])
+        # The gate runs once before the desk notice and once again after it: one second-witness reading for each.
+        assert readings == ([] if case == 'record' else ['queue-unrecorded', 'queue-unrecorded'])
         assert w.calls == ['down', 'fresh']
         assert data['transition']['witness'] == (idle.RECORD if case == 'record' else idle.RECORD_AND_SCREEN)
