@@ -4,9 +4,12 @@ Only committed jobs advance stable observations. A young record stays dirty;
 scoped jobs never renew the full-scan deadline or claim global completion.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
 import os
 from pathlib import Path
+import sqlite3
+import stat
 
 
 RECORD_CLASSES = frozenset(('record', '-wal'))
@@ -177,9 +180,66 @@ def global_equal(before, after, own=0, set_aside=()):
             and written(after) - written(before) == own)
 
 
+def no_checkpoint(db, record):
+    """Only a new checkpoint can prove that this retry completed the newly joined source."""
+    try:
+        return db.execute('SELECT 1 FROM record_accounting WHERE record=?', (record,)).fetchone() is None
+    except sqlite3.Error:
+        return False
+
+
+def completed_join(book, seat, child, joined, at):
+    """Require the committed absence notice and the new launch and complete read. No source I/O here."""
+    from .ledger import GONE_EVIDENCE
+    try:
+        launch = datetime.fromisoformat(at)
+        if launch.tzinfo is None:
+            return False
+        db = book.db
+        return (db.execute('SELECT seat,evidence FROM records WHERE record=?', (child,)).fetchone()
+                == (seat, GONE_EVIDENCE)
+                and db.execute('SELECT seat,at FROM record_launches WHERE record=? LIMIT 2', (joined,)).fetchall()
+                == [(seat, launch.astimezone(timezone.utc).isoformat())]
+                and db.execute('SELECT 1 FROM record_accounting WHERE record=?', (joined,)).fetchone() is not None
+                and db.execute('SELECT 1 FROM records WHERE record=?', (joined,)).fetchone() is None
+                and not book.has_unread_span(Path(child)) and not book.has_unread_span(Path(joined)))
+    except (sqlite3.Error, ValueError, TypeError, OverflowError, AttributeError):
+        return False
+
+
+def settled_directory(parent, child, joined, nearby, rows, marks):
+    """The same directory changed during the full job and settled before the retry.
+
+    The joined file and its WAL are the only new observations here. A second incident,
+    stale listing or shared claim in this directory needs the ordinary full job.
+    """
+    start, end, before, after = rows
+    directory = start.get(parent)
+    if (not directory or not stat.S_ISDIR(directory[2]) or not after.get(parent)
+            or directory[:3] != after[parent][:3] or directory == end.get(parent)
+            or end.get(parent) != before.get(parent) or before.get(parent) != after[parent]):
+        return False
+    added = {joined, joined + '-wal'}
+    if (not after.get(joined) or not stat.S_ISREG(after[joined][2])
+            or any(key in start or key in end for key in added)
+            or any(child not in row or row[child] is not None for row in rows)
+            or any(key not in after or after[key] is not None for key in (child + '-wal', joined + '-wal'))):
+        return False
+    for key in nearby:
+        if not any(key in row for row in rows):
+            # A historical logical name may be watched at its stable retained location.
+            continue
+        if key not in marks or key not in after or marks[key] != after[key]:
+            return False
+        if key not in added and any(key not in row or row[key] != after[key] for row in rows):
+            return False
+    return True
+
+
 class Partitions:
     def __init__(self):
         self.baseline = None
+        self.sources, self.joins = {}, {}
         self.marks, self.listed, self.owners = {}, {}, {}
         self.retained = {}  # physical keys proved at the stitch, separate from the inventory and ledger
         self.seats, self.dirty = set(), set()
@@ -187,6 +247,7 @@ class Partitions:
         self.due = 0.0
         self.pending = None  # a full job some seats moved under, waiting for its retries (stitch)
         self.refusal = []  # the barrier classes that refused the last stitch: classes only, never a path or seat
+        self.refusal_counts = {}
         # The post, seat by seat: each seat's attribution scope (Threads.scope at SCOPE_END) as its last whole read
         # used it, the seats whose scope has moved since, the post folders' stamps every seat's scope was last
         # compared at, and the message files then present.
@@ -198,6 +259,7 @@ class Partitions:
         self.meta_prefix = {}  # each registry's first certified-size bytes, as a digest: an append keeps it
 
     def reject(self, *, keep_pending=False):
+        self.refusal_counts = {}
         self.baseline = None
         self.marks.clear()
         self.retained = {}
@@ -290,7 +352,8 @@ class Partitions:
             return
         kept = set(self.seats) - set(moved)
         self.pending = dict(runtime=runtime, readings=[(before, after, kept, own, True)], discarded=0,
-                            scopes=[scopes], post_names=post_names(runtime), owners=[self.owners])
+                            scopes=[scopes], post_names=post_names(runtime), owners=[self.owners],
+                            sources=self.sources, retry=set(moved), reset=False)
 
     def discard_retry(self, own):
         """A retry that was itself reset: it certifies nothing, but its own ledger writes are the job's, not another
@@ -298,11 +361,14 @@ class Partitions:
         self.reject(keep_pending=True)
         if self.pending is not None:
             self.pending['discarded'] += own
+            self.pending['reset'] = True
 
     def add_retry(self, before, after, scope, own, scopes=None):
         """A retry of moved seats read them whole: its readings certify those seats' records. A seat its read failed
         for was not read whole: the retry certifies nothing of it, and its records go dirty at the stitch."""
         if self.pending is not None and before is not None and after is not None:
+            if set(scope) != self.read:
+                self.pending['partial'] = True
             self.pending['readings'].append((before, after, set(scope) & self.read, own, False))
             self.pending['scopes'].append(scopes)
             self.pending['owners'].append(self.owners)
@@ -326,7 +392,77 @@ class Partitions:
                 result[key] = names
         return result
 
-    def stitch(self, now, backstop):
+    def same_reader(self, pending, keys, seat, joined):
+        """Every logical sibling needs the same sole reader throughout, including its WAL claim.
+        A duplicate, ledger-only source, dropped listing or direct WAL alias cannot lend that proof."""
+        old, new = pending['owners']
+        direct = keys.intersection(self.sources)
+        aliases = {key + '-wal' for key in direct}
+        if direct & aliases or keys != direct | aliases:
+            return False
+        for key in direct:
+            source = self.sources[key]
+            if not source or source[0] != seat:
+                return False
+            if key != joined and pending['sources'].get(key) != source:
+                return False
+            for path in (key, key + '-wal'):
+                if new.get(path) != {seat} or old.get(path) != (None if key == joined else {seat}):
+                    return False
+        return True
+
+    def covered_absences(self, pending, parents, marks, book):
+        """Only a single complete retry can re-date a known absence. Never route a directory."""
+        if (book is None or pending['reset'] or pending.get('partial') or len(pending['readings']) != 2
+                or any(not scopes or any(scopes.get(s) is None for s in self.seats)
+                       for scopes in pending['scopes'])):
+            return
+        full, retry = pending['readings']
+        if retry[2] != pending['retry'] or (full[2] | retry[2]) != self.seats:
+            return
+        span = (*full[:2], *retry[:2])
+        rows = [records(r) for r in span]
+        old, new = pending['owners']
+        watches = defaultdict(set)
+        for r in span:
+            for parent, child in r.absences:
+                watches[parent].add(child)
+        # Group the actual keys once. An unrelated seat can still owe a changed record elsewhere.
+        nearby = defaultdict(set)
+        for key in set().union(old, new, *rows):
+            directory = os.path.dirname(key)
+            if directory in parents:
+                nearby[directory].add(key)
+        for parent in parents:
+            if (len(watches[parent]) != 1 or parent in old or parent in new
+                    or parent in retry[0].young or parent in retry[1].young):
+                continue
+            child, = watches[parent]
+            if any((parent, child) not in r.absences for r in span):
+                continue
+            source = pending['sources'].get(child)
+            if not source or source != self.sources.get(child):
+                continue
+            seat, reader = source
+            if seat not in retry[2] or seat not in self.joins:
+                continue
+            joined, at = self.joins[seat]
+            if joined not in nearby[parent] or self.sources.get(joined) != (seat, reader):
+                continue
+            if not self.same_reader(pending, nearby[parent], seat, joined):
+                continue
+            if not settled_directory(parent, child, joined, nearby[parent], rows, marks):
+                continue
+            if completed_join(book, seat, child, joined, at):
+                yield parent
+
+    def refuse_records(self, counts):
+        self.reject()
+        self.refusal = ['record-owner']
+        self.refusal_counts = dict(sorted(counts.items()))
+        return False
+
+    def stitch(self, now, backstop, *, book=None):
         """The full job's continuation has emptied: every seat was read whole once, by the full job or by a retry.
         Each record is marked only where its readings in the job that read it are equal and settled; every other
         record goes dirty. The global barriers must hold across the whole span, with every job's own ledger changes
@@ -334,6 +470,7 @@ class Partitions:
         full job's runs from its end: a span longer than the backstop still gives a certificate that holds."""
         pending, self.pending = self.pending, None
         self.refusal = []
+        self.refusal_counts = {}
         if pending is None:
             return False
         readings = pending['readings']
@@ -366,11 +503,15 @@ class Partitions:
         # within the retry, cannot use that proof. Include owners from before scoped replacement too.
         retained = self.retained_owners(last.retained, pending['owners'])
         locations = [r.retained for before, after, *_ in readings for r in (before, after)]
-        if (retained is None or any(not a <= b for a, b in zip(locations, locations[1:]))
-                or any(before.retained != after.retained for before, after, *_ in readings[1:])):
-            self.reject()
-            self.refusal = ['record-owner']
-            return False
+        causes = Counter()
+        if retained is None:
+            causes['binding-conflict'] = 1
+        if any(not a <= b for a, b in zip(locations, locations[1:])):
+            causes['binding-lost'] = 1
+        if any(before.retained != after.retained for before, after, *_ in readings[1:]):
+            causes['retry-rebound'] = 1
+        if causes:
+            return self.refuse_records(causes)
         self.retained = retained
         marks, observed = {}, set()
         for (before, after, seats, _, full), index in zip(readings, pending['owners']):
@@ -395,10 +536,23 @@ class Partitions:
         young = set(last.young)
         dirty = {path for path in observed if path not in current or path not in marks
                  or current[path] != marks[path] or path in young}
+        parents = {parent for before, after, *_ in readings for r in (before, after)
+                   for parent, _ in r.absences}
+        if dirty & parents:
+            for parent in self.covered_absences(pending, dirty & parents, marks, book):
+                marks[parent] = current[parent]
+                dirty.remove(parent)
         if any(self.dirty_owner(path) is None for path in dirty):
-            self.reject()
-            self.refusal = ['record-owner']
-            return False
+            # Routing stops at one failure. Classify the entire set independently of that order.
+            for path in dirty:
+                owners = self.record_owners(path)
+                if not owners:
+                    causes['dirty-parent' if path in parents else 'dirty-unlisted'] += 1
+                elif not owners <= self.seats:
+                    causes['dirty-outside'] += 1
+                elif len(owners) > 1:
+                    causes['dirty-split'] += 1
+            return self.refuse_records(causes)
         # The post, seat by seat: each seat is certified at the scope its own reading's child used, and the newest
         # child's scopes say which seats the post has moved since. The certificate's post stands only at the stamps
         # those digests were taken after; a later message keeps the post due (choose) until a job covers it.
@@ -422,10 +576,26 @@ class Partitions:
 
     def configure(self, service, inventory, scope):
         self.runtime = getattr(service, 'runtime', None)
+        self.refusal_counts = {}
         owners = defaultdict(set)
+        self.sources, self.joins = {}, {}
+        parents = set()
+        if scope is not None and self.pending:
+            parents = {parent for parent, _ in self.pending['readings'][0][0].absences}
         for item in inventory:
-            for path, *_ in item['sources']:
-                owners[str(Path(os.path.abspath(path)))].add(item['name'])
+            name = item['name']
+            for path, *detail in item['sources']:
+                key = str(Path(os.path.abspath(path)))
+                owners[key].add(name)
+                # A turn row or a WAL alias cannot prove that this inventory actually read a source.
+                usable = (key == path and key not in self.sources and len(detail) == 3
+                          and detail[0] and detail[1] is None and detail[2] is False)
+                self.sources[key] = (name, detail[0]) if usable else None
+            joined = item.get('record')
+            if (parents and joined and item.get('launch') and os.path.dirname(joined) in parents
+                    and joined not in self.pending['owners'][0]
+                    and no_checkpoint(service.ledger.db, joined)):
+                self.joins[name] = (joined, item['launch'].get('at'))
         for path, seat in service.ledger.db.execute('SELECT DISTINCT record,seat FROM turns'):
             owners[str(Path(os.path.abspath(path)))].add(seat)
         listed = {path: frozenset(names) for path, names in owners.items()}

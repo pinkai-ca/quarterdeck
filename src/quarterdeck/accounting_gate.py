@@ -32,6 +32,7 @@ class Reading:
     # (Service.NON_ACCOUNTING_DUTIES): never another writer's (accounting_scope.written).
     foreign: int = field(default=0, compare=False, repr=False)
     retained: frozenset = field(default=frozenset(), repr=False)  # (logical, physical) from this observation
+    absences: frozenset = field(default=frozenset(), repr=False, compare=False)  # (exclusive watch, missing key)
 
 
 def capture(service, records, *, issues=None, retain=False):
@@ -84,6 +85,7 @@ def capture(service, records, *, issues=None, retain=False):
             paths.add(runtime / 'post' / name)
             classes[runtime / 'post' / name] = 'post-folder'
         retained = set()
+        missing = set()
         for record in records:
             current_class = 'record'
             path = Path(os.path.abspath(record))
@@ -96,8 +98,12 @@ def capture(service, records, *, issues=None, retain=False):
             paths.update((path, Path(str(path) + '-wal')))
             classes[path], classes[Path(str(path) + '-wal')] = 'record', '-wal'
             if not path.exists():
-                paths.add(path.parent)  # date an absence without watching unrelated sibling writes
-                classes.setdefault(path.parent, 'record')
+                missing.add(path)
+        # A directory watched for some other reason cannot use the proof for an absence alone.
+        absences = frozenset((str(path.parent), str(path)) for path in missing if path.parent not in paths)
+        for path in missing:
+            paths.add(path.parent)
+            classes.setdefault(path.parent, 'record')
         files, file_classes = [], []
         for path in sorted(paths):
             current_class = classes.get(path, 'launch-metadata')
@@ -123,7 +129,8 @@ def capture(service, records, *, issues=None, retain=False):
         if started > ended:
             note('unreadable', 'settings')
         foreign = int(getattr(service, 'non_accounting_writes', 0) or 0)
-        return (Reading(inputs, sql, ended, tuple(file_classes), tuple(young), started, foreign, frozenset(retained))
+        return (Reading(inputs, sql, ended, tuple(file_classes), tuple(young), started, foreign,
+                        frozenset(retained), absences)
                 if (valid or retain) and started <= ended else None)
     except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
         note('unreadable', current_class)
@@ -150,7 +157,11 @@ def admit(service, before, records):
     # Only a newly admitted record brings its resolution. Never rebind a key already watched at begin.
     retained = before.retained.union((source, path) for source, path in fresh.retained
                                      if path in names and source not in known)
-    return replace(before, inputs=(files, *before.inputs[1:]), classes=classes, retained=retained)
+    # Do not retrofit an absence role to a stamp already present at begin.
+    absences = before.absences.union((parent, child) for parent, child in fresh.absences
+                                      if parent in names and child in names)
+    return replace(before, inputs=(files, *before.inputs[1:]), classes=classes, retained=retained,
+                   absences=absences)
 
 
 def differences(before, after):
@@ -382,11 +393,13 @@ class Gate:
                 if committed:
                     self.partitions.add_retry(before, after, self.job_scope, own, scopes)
                     if emptied:
-                        stitched = self.partitions.stitch(time.monotonic(), BACKSTOP)
+                        stitched = self.partitions.stitch(time.monotonic(), BACKSTOP, book=service.ledger)
                         if not stitched and self.partitions.refusal:
                             log = getattr(service, 'log', None)
                             if log is not None:
-                                log('accounting-stitch-refused', classes=list(self.partitions.refusal))
+                                counts = self.partitions.refusal_counts
+                                log('accounting-stitch-refused', classes=list(self.partitions.refusal),
+                                    **({'counts': counts} if counts else {}))
                 else:
                     # A retry that moved again: the continuation retries its seats, and the stitch waits for it.
                     self.partitions.discard_retry(own)
@@ -405,5 +418,7 @@ class Gate:
             self.previous['dirty-records'] = len(self.partitions.dirty)
             if self.partitions.refusal and not stitched and emptied:
                 self.previous['stitch-refused'] = list(self.partitions.refusal)
+                if self.partitions.refusal_counts:
+                    self.previous['record-owner-counts'] = self.partitions.refusal_counts
         self.started = None
         self.own_changes = 0
