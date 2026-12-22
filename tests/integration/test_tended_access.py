@@ -202,6 +202,7 @@ def test_a_tenders_seats_read_and_act_on_its_tended_ship(drydock, tmp_path, tmux
         first = seat_exit._identity(launched)
         first_words = crew_exit.words(worker, dict(identity=first), None)
         relaunched_words = 'worker ended unexpectedly with no qd act; the ship relaunched it once'
+        completed = len(worker.harness.state(record).completed_turns)
         os.kill(launched.pid, signal.SIGKILL)
         wait_for(lambda: servicectl.process_start(launched.pid) is None, seconds=30)
         # Every piece of evidence is waited for before any assertion: the journal, the logged outcome, the alarm and
@@ -222,7 +223,14 @@ def test_a_tenders_seats_read_and_act_on_its_tended_ship(drydock, tmp_path, tmux
             'the ship relaunched it on its own: no request, the tender did nothing'
 
         # Second loss, of that successor within ten minutes of its start: the route stands down, with its one alarm
-        # for that launch, and leaves the seat down for Systems.
+        # for that launch, and leaves the seat down for Systems. The successor is first left to finish the turn its
+        # relaunch handed it: a call the kill cut short would stay open in the conversation's record for every later
+        # launch, so its record must show that turn completed and nothing open, pending or queued.
+        def settled():
+            state = worker.harness.state(record)
+            return (len(state.completed_turns) > completed and state.turn_open is False
+                    and state.pending_tools == () and state.queued == ())
+        wait_for(settled, seconds=30)
         os.kill(successor.pid, signal.SIGKILL)
         wait_for(lambda: servicectl.process_start(successor.pid) is None, seconds=30)
         second_words = crew_exit.words(worker, dict(identity=journal['successor']), dict(stopped=journal['successor']))
