@@ -13,11 +13,12 @@ from quarterdeck import accounting_gate, hand_transcripts, record_location, reco
 from quarterdeck.accounting_scope import records
 from quarterdeck.accounting_slices import Driver
 from quarterdeck.ledger import GONE_EMPTY, GONE_EVIDENCE, Ledger
+from .test_accounting_gate import AgedClock
 from .test_accounting_hand_continuity import relaunch
 from .test_accounting_retained_owners import require_full, session
 from .test_accounting_scoped_jobs import change, scopes_of, world  # noqa: F401
 from .test_accounting_slices import finish, rows
-from .test_accounting_stitched import ALPHA, BETA, full_then_retry, moved
+from .test_accounting_stitched import ALPHA, BETA, fresh_start, full_then_retry, moved
 from .test_hand_transcripts import retire, transcript, world as pi_hand
 
 
@@ -60,7 +61,7 @@ def pattern(readings, key):
     return ''.join(stamps.setdefault(row[key], str(len(stamps))) if key in row else '-' for row in readings)
 
 
-def check_span(p, pending, jobs, hand, moving, absent):
+def check_span(p, pending, jobs, hand, moving, absent, young, unclaimed):
     full, retry = pending['readings']
     (initial, inventory), (restart, collected) = jobs
     assert full[4] and not retry[4]
@@ -70,13 +71,23 @@ def check_span(p, pending, jobs, hand, moving, absent):
     assert p.owners == second
     readings = (*full[:2], *retry[:2])
     logical, physical = str(hand.record), str(record_location.destination(hand.record))
-    assert all(r.retained == {(logical, physical)} and not r.young for r in readings)
+    assert all(r.retained == {(logical, physical)} for r in readings)
+    assert [set(r.young) for r in readings] == [set(), set(), {young} if young else set(), set()]
+    assert retry[0].inputs == retry[1].inputs
+    if young:
+        # Compare across the gap separately. The key was already watched before retry collection.
+        ending = records(full[1])
+        assert ending.keys() == restart.keys()
+        assert {k for k in ending if ending[k] != restart[k]} == {young}
+        assert restart[young] == records(retry[0])[young]
     retained = p.retained_owners(readings[-1].retained, [first, second])
     assert retained == {physical: {'hand'}, physical + '-wal': {'hand'}}
     current = [records(r) for r in readings]
     expected = set()
     for name, paths in inventory.items():
-        if name in moving:
+        if unclaimed and name == 'hand':
+            assert paths == collected[name]
+        elif name in moving:
             new, = collected[name] - paths
             assert paths < collected[name] and new not in initial and new not in restart
             assert new not in first and new + '-wal' not in first
@@ -89,19 +100,24 @@ def check_span(p, pending, jobs, hand, moving, absent):
                 assert all(key not in row and key + '-wal' not in row for row in current)
                 assert physical not in first and physical not in second
                 key = physical
-            assert pattern(current, key) == ('0000' if key == absent else '1111')
+            steady = '0000' if key == absent else '1111'
+            assert pattern(current, key) == ('1122' if key == young else steady)
             assert pattern(current, key + '-wal') == '0000'
             expected.update((key, key + '-wal'))
     parent = str(hand.current.parent)
     if absent:
         assert absent in inventory['hand'] and absent not in initial and restart[absent] is None
         assert parent not in first and parent not in second and parent not in retained
-        assert pattern(current, parent) == ('1222' if 'hand' in moving else '1111')
+        normal = '1222' if 'hand' in moving else '1111'
+        assert pattern(current, parent) == ('1233' if parent == young else normal)
         assert current[0][parent][:3] == current[-1][parent][:3]
         expected.add(parent)
     assert all(set(row) <= expected for row in current) and set(current[-1]) == expected
     detail = ''
-    if absent and 'hand' in moving:
+    if unclaimed:
+        assert all(unclaimed not in row for row in current)
+        assert unclaimed not in first and unclaimed not in second
+    elif absent and 'hand' in moving:
         new, = collected['hand'] - inventory['hand']
         fields = [('P', parent), ('M', absent), ('N', new), ('W', new + '-wal'), ('R', physical)]
 
@@ -113,11 +129,14 @@ def check_span(p, pending, jobs, hand, moving, absent):
     return current[-1], detail
 
 
-@pytest.mark.parametrize('move,missing', [
-    ('hand', False), ('judge', True), ('worker', False), ('hand judge', False),
-    ('hand', True), ('hand judge', True),
-], ids=['hand', 'judge', 'rotation', 'pair', 'hand-absence', 'pair-absence'])
-def test_join_after_full_inventory(tmp_path, monkeypatch, move, missing):
+@pytest.mark.parametrize('move,missing,control', [
+    ('hand', False, None), ('judge', True, None), ('worker', False, None), ('hand judge', False, None),
+    ('hand', True, None), ('hand judge', True, None),
+    ('hand', False, 'hand'), ('hand', False, 'judge'), ('hand', True, 'judge'),
+    ('hand', True, 'parent'), ('hand', True, 'unclaimed'),
+], ids=['hand', 'judge', 'rotation', 'pair', 'hand-absence', 'pair-absence',
+        'young-self', 'young-other', 'young-absence', 'young-parent', 'unclaimed'])
+def test_join_after_full_inventory(tmp_path, monkeypatch, move, missing, control):
     hand = pi_hand(tmp_path, monkeypatch)
     svc = hand.svc
     hand.seat.spec = replace(hand.seat.spec, fresh='after-order')
@@ -127,8 +146,9 @@ def test_join_after_full_inventory(tmp_path, monkeypatch, move, missing):
     svc.publish_accounting_health = lambda **kwargs: None
     svc.heartbeat = lambda: None
     monkeypatch.setattr(hand_transcripts, 'opened', lambda *args: False)
+    clock = AgedClock(time.time_ns, 10_000_000_000)
     monkeypatch.setattr(accounting_gate, 'time', SimpleNamespace(
-        time_ns=lambda: time.time_ns() + 10_000_000_000, monotonic=time.monotonic))
+        time_ns=lambda: clock.wall, monotonic=time.monotonic))
     moving = set(move.split())
     jobs = []
 
@@ -138,8 +158,15 @@ def test_join_after_full_inventory(tmp_path, monkeypatch, move, missing):
                 item['name']: {path for path, *_ in item['sources']} for item in self.seats}))
             started = super().start(service)
             if self.job == 1:
-                for name in sorted(moving):
-                    relaunch(group[name])
+                if unclaimed:
+                    # Same metadata reset, but Pi never lists this sibling. No evidence of a joined record.
+                    fresh_start(hand.seat)
+                    sibling.write_text('unclaimed')
+                else:
+                    for name in sorted(moving):
+                        relaunch(group[name])
+            elif young:
+                clock.wall += 10_000_000_000
             return started
 
     driver = Cycle()
@@ -150,6 +177,12 @@ def test_join_after_full_inventory(tmp_path, monkeypatch, move, missing):
         svc.resolved_seats = lambda: [entry.seat for entry in group.values()]
         svc.account_records(process_table={})
         absent = hand.current.with_name('missing.jsonl')
+        sibling = absent.with_suffix('.other')
+        unclaimed = str(sibling) if control == 'unclaimed' else None
+        target = group[control].current if control in group else None
+        if control == 'parent':
+            target = absent.parent
+        young = str(target) if target else None
         if missing:
             record_owner.register(hand.seat.trusted, absent, 'pi')
             os.utime(absent.parent, (1, 1))
@@ -161,26 +194,52 @@ def test_join_after_full_inventory(tmp_path, monkeypatch, move, missing):
         p = gate.partitions
         pending = p.pending
         routes = watch_routes(p, monkeypatch)
+        if target:
+            clock.pin()
+            os.utime(target, ns=(clock.wall, clock.wall))
+        if unclaimed:
+            stable = sibling.stat()
         finish(driver, svc)
+        if unclaimed:
+            assert sibling.stat() == stable
         assert driver.scope == moving and not driver.invalid and driver.full_continuation is None
         assert not svc.ledger.catching_up() and p.pending is None
         assert all(event != 'accounting-caught-up' for event, _ in hand.logs)
-        last, detail = check_span(p, pending, jobs, hand, moving, str(absent) if missing else None)
+        assert gate.previous['begin'] == ({'tick-young': {'record': 1}} if young else {})
+        assert not {'changed-input', 'tick-young'} & gate.previous['end'].keys()
+        last, detail = check_span(p, pending, jobs, hand, moving, str(absent) if missing else None,
+                                  young, unclaimed)
         expected = [(str(hand.record), 'hand')] + [(str(h.current), n) for n, h in group.items()]
-        expected.extend((str(group[n].seat.record()), n) for n in moving)
+        if not unclaimed:
+            expected.extend((str(group[n].seat.record()), n) for n in moving)
         assert sorted(svc.ledger.db.execute('SELECT record,seat FROM turns')) == sorted(expected)
         actual = rows(svc.ledger)
         settlement = svc.ledger.settled(absent)
         assert settlement == ((GONE_EMPTY, GONE_EVIDENCE) if missing else None)
         parent = str(absent.parent)
         refused = not gate.previous['stitched']
+        must_hold = control in ('parent', 'unclaimed')
         if refused:
             assert missing and 'hand' in moving and p.refusal == ['record-owner']
-            assert routes == {parent: None} and not p.marks and p.baseline is None
-            assert gate.allowed(svc) and gate.scope is None
+            # Routing stops at the first unknown key, in either set iteration order.
+            assert {k for k, v in routes.items() if v is None} == {parent}
+            assert set(routes) <= ({parent, young} if young else {parent})
+            assert not p.marks and p.baseline is None and gate.allowed(svc) and gate.scope is None
         else:
-            assert p.baseline is pending['readings'][-1][1]
-            assert p.marks == last and not p.dirty and not gate.allowed(svc)
+            assert not must_hold and p.baseline is pending['readings'][-1][1]
+            marks = {key: stamp for key, stamp in last.items() if key != young}
+            if control == 'judge':
+                # A kept seat still has its older mark. Its changed input remains due.
+                marks[young] = records(pending['readings'][0][1])[young]
+                assert marks[young] != last[young]
+            assert p.marks == marks
+            if young:
+                assert p.dirty == {young} and p.dirty_owner(young) == control
+                assert gate.allowed(svc) and gate.scope == {control}
+                previous = gate.decision['previous-job']
+                assert previous['stitched'] == previous['partition-certified'] == 1
+            else:
+                assert not p.dirty and not gate.allowed(svc)
             if missing:
                 assert p.dirty_owner(parent) is None and p.marks[str(absent)] is None
                 assert not absent.exists()
@@ -196,8 +255,12 @@ def test_join_after_full_inventory(tmp_path, monkeypatch, move, missing):
         svc.account_records(process_table={})
         assert not svc.ledger.catching_up() and actual == rows(svc.ledger)
         assert svc.ledger.settled(absent) == settlement
-        if refused:
-            pytest.fail(f'record-owner dirty-parent={len(routes)} full={len(jobs[0][1])} retry={len(jobs[1][1])} '
+        if refused and not must_hold:
+            if young:
+                before, after = pending['readings'][1][:2]
+                detail += f' watched-gap=1 young={len(before.young)}/{len(after.young)} retry-changes=0'
+            count = sum(owner is None for owner in routes.values())
+            pytest.fail(f'record-owner dirty-parent={count} full={len(jobs[0][1])} retry={len(jobs[1][1])} '
                         f'{detail} replay={len(actual["turns"])}',
                         pytrace=False)
     finally:
