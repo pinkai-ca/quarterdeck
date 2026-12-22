@@ -332,6 +332,16 @@ class PullRequestScreen:
 
 
 @dataclass(frozen=True)
+class ReleaseDiagnostic:
+    """[release_diagnostic]: the one seat whose approval authorizes a single diagnostic observation of a candidate
+    whose ordinary rehearsal is spent, and the one seat that may carry it out (release_diagnostic). Without the table
+    the route refuses whole."""
+
+    approver: str
+    operator: str
+
+
+@dataclass(frozen=True)
 class LocalEngine:
     """One local model unit the ship watches. A ship that declares none is not watched."""
 
@@ -367,6 +377,7 @@ class Ship:
     forward: dict[str, str] = field(default_factory=dict)
     push_reminder: str | None = None  # the seat ordered to read the hosted runs after pushes of main; [ship] push_reminder
     pr_screen: PullRequestScreen | None = None  # [pr_screen]; with none, the ship has no pull-request screen
+    release_diagnostic: ReleaseDiagnostic | None = None  # [release_diagnostic]; with none, the route refuses
     post_index: bool = False  # optional post index
     status_refresh: float = STATUS_REFRESH  # [ship] status_refresh; file changes still request collection
     stalled_turn: float = STALLED_TURN  # [ship] stalled_turn: seconds an open turn of a person's seat goes without a step
@@ -695,6 +706,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         forward=_forward(data.get('forward', {})),
         push_reminder=_push_reminder(head.get("push_reminder")),
         pr_screen=_pr_screen(data.get("pr_screen")),
+        release_diagnostic=_release_diagnostic(data.get("release_diagnostic")),
         program_pins=pins,
         program_candidates=candidates,
         release_sources=_release_sources(head.get("release_sources", [])),
@@ -884,6 +896,20 @@ def _pr_screen(table: object) -> PullRequestScreen | None:
         if (value is not None or key == "reader") and (not isinstance(value, str) or not valid_name(value)):
             raise ShipError(f"pr_screen.{key} must name a declared seat; got {value!r}")
     return PullRequestScreen(tuple(hands), reader, desk)
+
+
+def _release_diagnostic(table: object) -> ReleaseDiagnostic | None:
+    """[release_diagnostic] read as written; whether its seats are declared is judged with the whole ship."""
+    if table is None:
+        return None
+    if not isinstance(table, dict) or set(table) != {"approver", "operator"}:
+        raise ShipError('release_diagnostic takes approver = "seat" and operator = "seat"')
+    for key in ("approver", "operator"):
+        if not isinstance(table[key], str) or not valid_name(table[key]):
+            raise ShipError(f"release_diagnostic.{key} must name a declared seat; got {table[key]!r}")
+    if table["approver"] == table["operator"]:
+        raise ShipError("release_diagnostic.approver and operator must be different seats")
+    return ReleaseDiagnostic(table["approver"], table["operator"])
 
 
 def _push_reminder(value: object) -> str | None:
@@ -1097,6 +1123,12 @@ def _validate(ship: Ship, *, read_homes: bool = True) -> None:
                 "operations", "systems", "security", "lead", "reviewer"}
         if any(seat.role in crew for seat in ship.seats.values()) or ship.groups:
             raise ShipError('an office has no captain or crew and no groups; declare only the desk and office seats')
+
+    if (diagnostic := ship.release_diagnostic) is not None:
+        for key in ("approver", "operator"):
+            if getattr(diagnostic, key) not in ship.seats:
+                raise ShipError(f"release_diagnostic.{key} names {getattr(diagnostic, key)!r}, which is not a declared "
+                                f"seat; declared: {', '.join(ship.seats)}")
 
     if (screen := ship.pr_screen) is not None:
         for name in (*screen.hands, screen.reader, *([screen.desk] if screen.desk else [])):

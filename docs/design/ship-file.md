@@ -1041,6 +1041,8 @@ The relationship also gives the tender's crew seats a narrow route into the tend
 
 Without the table the ship has no screen, and the program says so and reads nothing.
 
+`[release_diagnostic]` names the two seats of the one approved diagnostic observation of a release candidate whose ordinary rehearsal is spent (`release_diagnostic`): `approver = "seat"`, the seat whose stored message, named by its exact full id, authorizes it, and `operator = "seat"`, the one seat that carries it out. Loading refuses the table when either key is missing or another is present, when either does not name a declared seat, or when both name the same seat. Without the table the route refuses whole; declaring it starts nothing.
+
 `--ship` wins over `QD_SHIP`. A bare name matches the exact `[ship].name`, which defaults to the folder's name. Fleet addresses and the argument to `qd default` use folder names. Use `./NAME` for a local folder formerly selected with a bare word.
 
 A name lookup checks the invoking copy's own ship and its project's direct non-template ships and declared office. An unanchored executable can use the nearest enclosing checkout. A standalone installed copy knows its own declaration. Missing, ambiguous or incomplete lookups give a remedy before running the verb. The invoking `qd` passes a resolved absolute folder to the installed copy.
