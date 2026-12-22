@@ -92,6 +92,7 @@ TRUSTED_ALARM_OR_HOLD_INPUTS = frozenset({
     *trusted_files.ALARMS, trusted_files.REFUSAL, trusted_files.REFUSED_RELAUNCH, trusted_files.RETIRING,
     trusted_files.JAIL_HELD, trusted_files.JAIL_STOPPING, trusted_files.JAIL_SWEPT, trusted_files.MODEL_MISMATCH,
     trusted_files.SIGNED_OUT_POOLS, alarms.PROVIDER_WAIT_FILE, alarms.OVERDUE_FILE, 'seat-exit.json',
+    alarms.BREAK_FILE, alarms.REQUESTED_FILE, 'requested-start.json',  # service-owned (break_alert, requested_start)
 })
 SEAT_WATCH_INPUTS = frozenset({'watch', 'watch-generation', 'watch-proof.json', 'watch-retirement.json', 'watch-lease'})
 # Exact basenames of code-defined shallow entries. A directory's stamp says nothing about individual children.

@@ -823,6 +823,63 @@ def _posted_from_turn(seat, handoff, report, record, reading) -> bool:
         return False
 
 
+def later_turn(state, at) -> bool:
+    """Whether the record proves a turn after AT, by the turns themselves and not only an input's time: a completed
+    turn begun after it, or an open turn after a completed one that ended after it."""
+    turns = state.completed_turns or ()
+    if any(turn.started is not None and turn.started > at for turn in turns):
+        return True
+    last = turns[-1] if turns else None
+    if state.turn_open is True and last is not None and last.ended is not None and last.ended >= at:
+        return True
+    return state.last_input_at is not None and state.last_input_at > at
+
+
+def clearance_still_proved(seat, data, record, reading) -> str | None:
+    """A clearance arm's own proofs again, whatever is queued: still exactly one clean clearance, the armed one, of
+    the reserved handoff; both still in the last turn; and the handoff's recorded publication still names that very
+    report and this posting turn. Its fixed words where any fails; CLEARANCE_STALE for a later turn."""
+    request = _request(seat.name, data)
+    intent = data.get('attestation') or {}
+    try:
+        store = post.Store(seat.ship.runtime)
+        handoff = store.get(data['reserved'])
+        report = decode(intent['report'])
+    except (ShipError, KeyError, TypeError):
+        return POSTING_UNPROVED
+    if request is None:
+        return GATE_WORD
+    clean, filed = _clean_reports(store, seat.name, request, handoff, clear_report_handoff)
+    if len(clean) != 1 or filed != 1:
+        return DUPLICATE
+    if clean[0] != report:
+        return POSTING_UNPROVED
+    if later_turn(reading.state, report.at) or not posted_in_last_turn(reading.state, handoff.at, report.at):
+        return CLEARANCE_STALE
+    if not _posted_from_turn(seat, handoff, report, record, reading):
+        return POSTING_UNPROVED
+    return None
+
+
+def refused_then_stale(seat, data, reading, store) -> None:
+    """A clearance decided and refused earlier, its reservation still that very handoff: once the record proves a later
+    turn after its report, the handoff is stale, so it is released and its request retired, and the ship asks for a new
+    one. A replacement reservation is never touched; the earlier wake is not repeated."""
+    seen = data.get('clearance') if isinstance(data.get('clearance'), dict) else {}
+    request = _request(seat.name, data)
+    if (seat.spec.role == 'hand' or data.get('ready') or data.get('attestation') is not None or data.get('transition')
+            or request is None or seen.get('request') != request.id or not data.get('reserved')
+            or seen.get('handoff') != data['reserved'] or not seen.get('reports')):
+        return
+    try:
+        report = store.get(seen['reports'][-1])
+    except ShipError:
+        return
+    if reading.state is not None and later_turn(reading.state, report.at):
+        release(data, 'its refused clearance went stale; the ship asks it for a new handoff')
+        retire_request(seat, data)
+
+
 def retire_request(seat, data) -> None:
     """A clearance gone stale by a later turn or new work: its threshold request is retired (its id stays in
     protocol_requests, its handoff in used), so the next tick's threshold() asks for a new handoff, once per request."""
@@ -1589,6 +1646,7 @@ def tick(seat, *, store=None):
             if data.pop('reask', False):
                 retire_request(seat, data)  # new incoming work released a clearance arm (admitting)
             if at_threshold and not automatic and not seat.session.human:
+                refused_then_stale(seat, data, reading, store or post.Store(runtime))
                 clearance_arm(seat, data, record, reading, store or post.Store(runtime))
             manual = manual_reading(seat, data) if at_threshold and not automatic else None
             data['manual'] = manual
@@ -1620,13 +1678,21 @@ def tick(seat, *, store=None):
                 return RECORD_CHANGED, observation
             if reason := carried_handoff(seat, data):
                 return reason, observation
+            if (data.get('attestation') or {}).get('form') == 'clearance':
+                if reason := clearance_still_proved(seat, data, record, reading):
+                    return reason, observation
             return None, observation
 
         def refused(data, reason):
-            """A refusal before the stop: the reason stands; a clearance arm is decided and withdrawn (terminal)."""
+            """A refusal before the stop: the reason stands. A clearance arm gone stale (a later turn or new work) is
+            released and its request retired, so the ship asks anew; any other refusal decides and withdraws it."""
             data['reason'] = reason
             if (data.get('attestation') or {}).get('form') == 'clearance' and reason != 'below compaction threshold':
-                withdraw_clearance(seat, data, reason)
+                if reason in STALE_REASONS:
+                    release(data, reason)
+                    retire_request(seat, data)
+                else:
+                    withdraw_clearance(seat, data, reason)
             save(runtime, seat.name, data)
 
         use, clearance = None, False
@@ -1636,11 +1702,11 @@ def tick(seat, *, store=None):
             manual option spent); an explicit arm's own use is removed, so its next pass starts over as today; a busy
             post removes it on both routes. The desk is told it was not started."""
             nonlocal use
-            settled = settle_use(seat, use, 'refused', unspent=True, state=why)
-            line, use = handoff_refresh_words('refused', seat, settled)
+            settled = settle_use(seat, use, 'refused', unspent=True, state=why)  # only while it is still ours
+            line, use = handoff_refresh_words('refused', seat, settled, why=why)
             after.append((_desk(seat), line))
             if busy or not clearance:
-                drop_use(seat, use)
+                drop_use(seat, use)  # only while it is still exactly ours
 
         try:
             with _automatic_claim(seat), seat._transition():
@@ -1655,6 +1721,10 @@ def tick(seat, *, store=None):
                         refused(data, reason)
                         return
                     clearance = (data.get('attestation') or {}).get('form') == 'clearance'
+                    if clearance and _desk(seat) is None:
+                        refused(data, NO_DESK)  # as the counted act: exactly one desk takes the notice, or no start
+                        return
+                    seen = (data.get('request'), data.get('reserved'), data.get('ready'))
                     use, reason = begin_use(seat, data, post.now())
                     if reason:
                         refused(data, reason)
@@ -1675,6 +1745,18 @@ def tick(seat, *, store=None):
                     raise BusyHeld('fresh start', 'fresh start') from None
                 with post.admission(runtime, seat.name):  # the owner's: admitted at once
                     data = load(runtime, seat.name)
+                    if (not own_use(seat, use) or (data.get('request'), data.get('reserved'), data.get('ready')) != seen
+                            or launch_key(seat) != use['launch']):
+                        # Not the start this tick announced: its record, request, reservation, arming or launch
+                        # changed. A record that is not ours is left alone; a replacement reservation is not touched.
+                        not_started(RECORD_CHANGED)
+                        if (data.get('reserved') == use['handoff'] and data.get('ready') == seen[2]
+                                and (data.get('attestation') or {}).get('form') == 'clearance'):
+                            refused(data, RECORD_CHANGED)
+                        else:
+                            data['reason'] = RECORD_CHANGED
+                            save(runtime, seat.name, data)
+                        return
                     reason, observation = gate(data, own=use['order'])  # every check again, after the notice
                     if reason:
                         not_started(reason)
@@ -1802,8 +1884,12 @@ NOTICE_FAILED = 'the notice before its fresh start could not be posted'
 PREFLIGHT_REFUSED = 'its start was refused before the stop'
 USED = 'its request already has a fresh start record'
 GATE_WORD = 'the gate did not prove its break'
+NO_DESK = 'the ship has no single desk for its notice'
+CLEARANCE_STALE = 'its handoff and clearance are no longer in its last turn'
+STALE_REASONS = frozenset({'readiness stale; prepare a new handoff and renew readiness', CLEARANCE_STALE})
 FIXED_WORDS = frozenset({RECORD_CHANGED, RECORD_UNREADABLE, TURN_UNPROVED, NOTICE_FAILED, PREFLIGHT_REFUSED, USED,
-                         GATE_WORD, 'its handoff and clearance are not proved posted from this turn',
+                         GATE_WORD, NO_DESK, CLEARANCE_STALE,
+                         'its handoff and clearance are not proved posted from this turn',
                          'more than one report on its request'})
 
 
@@ -1853,9 +1939,24 @@ def begin_use(seat, data, start):
     return use, None
 
 
-def settle_use(seat, use, phase, *, unspent=None, state=None):
-    """This route's own use, settled; best effort (the status line still reads the journal's reason)."""
+def own_use(seat, use) -> bool:
+    """Whether the persisted use is still exactly the record this route last wrote. A missing, changed or unreadable
+    record is someone else's, or unknown: it is never overwritten, recreated, settled or removed."""
     from . import handoff_refresh
+    try:
+        target = handoff_refresh.folder(seat.ship.runtime) / f"{use['order']}.json"
+        return json.loads(target.read_text()) == use
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def settle_use(seat, use, phase, *, unspent=None, state=None):
+    """This route's own use, settled, only while the persisted record is still exactly the one it wrote (own_use); a
+    record that is not is left as it is, and the use returned unchanged. Best effort: the status line still reads the
+    journal's reason."""
+    from . import handoff_refresh
+    if not own_use(seat, use):
+        return use
     settled = dict(use, phase=phase)
     if unspent is not None:
         settled['unspent'] = unspent
@@ -1864,19 +1965,18 @@ def settle_use(seat, use, phase, *, unspent=None, state=None):
     try:
         handoff_refresh._save(seat.ship.runtime, settled)
     except Exception:
-        pass
+        return use
     return settled
 
 
 def drop_use(seat, use) -> None:
     """Remove this route's own use, only while it is still exactly the record it wrote: never another's."""
     from . import handoff_refresh
-    target = handoff_refresh.folder(seat.ship.runtime) / f"{use['order']}.json"
-    try:
-        if json.loads(target.read_text()) == use:
-            target.unlink()
-    except (OSError, ValueError):
-        pass
+    if own_use(seat, use):
+        try:
+            (handoff_refresh.folder(seat.ship.runtime) / f"{use['order']}.json").unlink()
+        except OSError:
+            pass
 
 
 def handoff_refresh_state(seat, use) -> str:
@@ -1888,7 +1988,7 @@ def handoff_refresh_state(seat, use) -> str:
         return 'Its state cannot be read. Do not start it until its state has been checked.'
 
 
-def handoff_refresh_words(kind, seat, use):
+def handoff_refresh_words(kind, seat, use, why=None):
     """(line, use): the desk's line after this route's start, in the counted act's own fixed words, kept in the use
     as saved."""
     from . import handoff_refresh
@@ -1898,12 +1998,17 @@ def handoff_refresh_words(kind, seat, use):
     elif kind == 'failed':
         line = handoff_refresh.failed_line(seat.name, use.get('state') or '', start, now)
     else:
-        why = PREFLIGHT_REFUSED if use.get('state') == PREFLIGHT_REFUSED else fixed_word(use.get('state'))
+        why = fixed_word(why if why is not None else use.get('state'))
         line = f"{handoff_refresh.stayed_line(seat.name, why)} Handoff {use['handoff']} was not used."
     line += f" (request {use['order']}, {handoff_refresh.given('compactions', use.get('count'))})"
-    saved = settle_use(seat, dict(use, notices=[*(use.get('notices') or []), line]), use['phase'],
-                       unspent=use.get('unspent'), state=use.get('state'))
-    return line, saved
+    if not own_use(seat, use):
+        return line, use  # not this route's record any more: the line is still told, and the record left alone
+    kept = dict(use, notices=[*(use.get('notices') or []), line])
+    try:
+        handoff_refresh._save(seat.ship.runtime, kept)
+    except Exception:
+        return line, use
+    return line, kept
 
 
 # Only the stable live fresh branch below can produce this pending reason.

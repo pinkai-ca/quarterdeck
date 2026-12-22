@@ -9,6 +9,7 @@ here is synthetic.
 
 from dataclasses import replace
 from datetime import timedelta
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -381,6 +382,151 @@ def test_hands_and_persons_have_neither_route(crew, who):
         w.svc.compactions()
         w.svc.requested_starts()
     assert not w.calls and filed(w) == [] and not to_ship(w)
+
+
+def test_the_wake_journals_are_service_owned_and_named_status_inputs(crew):
+    from quarterdeck import alarms, service_status, trusted_files
+    w = crew
+    assert alarms.path(w.runtime, w.seat.name, 'break') == compaction.path(w.runtime, w.seat.name).with_name(
+        alarms.BREAK_FILE)
+    assert alarms.path(w.runtime, w.seat.name, 'requested').name == alarms.REQUESTED_FILE
+    assert alarms.BREAK_FILE not in trusted_files.MOVED and alarms.REQUESTED_FILE not in trusted_files.MOVED
+    assert set(trusted_files.ALARMS) == set(alarms.FILES.values()), 'never files that moved'
+    named = {alarms.BREAK_FILE, alarms.REQUESTED_FILE, requested_start.FILE}
+    assert named <= service_status.TRUSTED_ALARM_OR_HOLD_INPUTS
+
+
+def test_without_a_single_desk_a_clearance_is_refused_once(crew):
+    w = crew
+    del w.svc.ship.seats['desk']
+    request = threshold(w)
+    hand, _ = clearance(w, request)
+    w.source[0].finish()
+    for _ in range(2):
+        w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    assert not w.calls and data['ready'] is None and data['reserved'] == hand.id
+    [told] = to_ship(w)
+    assert compaction.NO_DESK in told.body and handoff_refresh.records(w.runtime) == []
+
+
+def test_an_explicit_arm_still_starts_on_a_ship_without_a_desk(crew):
+    w = crew
+    del w.svc.ship.seats['desk']
+    request = threshold(w)
+    w.source[0].call()
+    hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
+    compaction.arm(w.seat, **compaction.prepare_ready(w.seat, request.id, hand.id))
+    w.source[0].result()
+    w.source[0].finish()
+    compaction.tick(w.seat)
+    assert w.calls == ['down', 'fresh'] and not desk_lines(w)
+
+
+def announce_then(w, monkeypatch, act):
+    """Runs ACT once, right after the before notice reaches the desk: between the notice and the claim."""
+    new, done = post.Store.new, []
+
+    def hooked(self, kind, sender, to, body, **kwargs):
+        message = new(self, kind, sender, to, body, **kwargs)
+        if to == 'desk' and 'starts fresh now' in body and not done:
+            done.append(1)
+            act()
+        return message
+    monkeypatch.setattr(post.Store, 'new', hooked)
+
+
+def test_a_record_changed_after_the_notice_is_left_intact_and_nothing_starts(crew, monkeypatch):
+    w = crew
+    request = threshold(w)
+    hand, _ = clearance(w, request)
+    w.source[0].finish()
+    target = handoff_refresh.folder(w.runtime) / f'{request.id}.json'
+    foreign = dict(version=1, seat=w.seat.name, order=request.id, handoff=hand.id, phase='starting',
+                   at=AT.isoformat(), launch=None, why='asked', notices=['Synthetic other start'])
+    announce_then(w, monkeypatch, lambda: target.write_text(json.dumps(foreign)))
+    w.svc.compactions()
+    assert not w.calls
+    assert json.loads(target.read_text()) == foreign, 'never overwritten, settled or removed'
+    before, not_started = desk_lines(w)
+    assert 'starts fresh now' in before and compaction.RECORD_CHANGED in not_started
+    for _ in range(2):
+        w.svc.compactions()
+    assert not w.calls and len(to_ship(w)) == 1
+
+
+def test_a_clearance_whose_publication_fails_at_the_recheck_is_refused(crew, monkeypatch):
+    w = crew
+    request = threshold(w)
+    clearance(w, request)
+    w.source[0].finish()
+    proved, calls = compaction._posted_from_turn, []
+
+    def third_fails(*args, **kwargs):
+        calls.append(1)
+        return proved(*args, **kwargs) if len(calls) < 3 else False  # the arm, the first gate, then the recheck
+    monkeypatch.setattr(compaction, '_posted_from_turn', third_fails)
+    w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    assert not w.calls and data['ready'] is None and data['break']['word'] == compaction.POSTING_UNPROVED
+    [use] = handoff_refresh.records(w.runtime)
+    assert (use['phase'], use['unspent']) == ('refused', True)
+
+
+def test_a_later_turn_between_the_checks_asks_anew_without_a_wake(crew, monkeypatch):
+    w = crew
+    request = threshold(w)
+    hand, _ = clearance(w, request)
+    w.source[0].finish()
+
+    def later():
+        w.source[0].begin('Synthetic later work')
+        w.source[0].finish()
+    announce_then(w, monkeypatch, later)
+    w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    assert not w.calls and data['request'] is None and hand.id in data['used']
+    w.svc.compactions()
+    asks = [m for m in w.store.all() if m.sender == post.SHIP and m.to == w.seat.name and m.kind == 'order']
+    assert len(asks) == 2 and not to_ship(w), 'asked anew, no wake'
+
+
+def test_a_later_turn_after_a_refusal_makes_it_stale_and_asks_anew(crew, monkeypatch):
+    w = crew
+    request = threshold(w)
+    hand, _ = clearance(w, request)
+    w.source[0].finish()
+    gate = compaction.obstruction
+    monkeypatch.setattr(compaction, 'obstruction', lambda *a, **k: 'synthetic hold')
+    w.svc.compactions()
+    monkeypatch.setattr(compaction, 'obstruction', gate)
+    assert len(to_ship(w)) == 1
+    w.source[0].begin('Synthetic later work')
+    w.source[0].finish()
+    for _ in range(2):
+        w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    asks = [m for m in w.store.all() if m.sender == post.SHIP and m.to == w.seat.name and m.kind == 'order']
+    assert hand.id in data['used'] and len(asks) == 2 and len(to_ship(w)) == 1, 'asked anew, never told twice'
+
+
+def test_an_os_error_reading_the_requested_record_is_final(crew, monkeypatch):
+    w = crew
+    request = asked(w)
+    answered(w, request)
+    w.source[0].finish()
+    current = compaction.current
+
+    def unreadable(seat, **kwargs):
+        raise OSError('synthetic read failure')
+    monkeypatch.setattr(compaction, 'current', unreadable)
+    w.svc.requested_starts()
+    monkeypatch.setattr(compaction, 'current', current)
+    for _ in range(2):
+        w.svc.requested_starts()
+    assert filed(w) == [] and requested_start.load(w.runtime, w.seat.name)['decided']['outcome'] == 'unproved'
+    [told] = to_ship(w)
+    assert requested_start.RECORD_UNREADABLE in told.body
 
 
 def test_a_persons_seat_stays_manual(crew):

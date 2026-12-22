@@ -68,8 +68,8 @@ def _requested_problem(seat, store, order_id, requested) -> str | None:
         return 'its request is not the newest from its systems seat to this launch'
     try:
         record, reading, _ = compaction.current(seat)
-    except ShipError as error:
-        return f'its record cannot be read ({error})'
+    except (ShipError, OSError):
+        return requested_start.RECORD_UNREADABLE
     _, _, why = requested_start.proof(seat, store, order, record, reading, report_id=requested.get('report'),
                                       handoff_id=requested.get('handoff'))
     return why

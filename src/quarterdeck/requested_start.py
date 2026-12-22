@@ -221,7 +221,7 @@ def step(seat, store, *, now=None):
         common = dict(order=order.id, report=reports[-1].id, issuer=order.sender)
         try:
             record, reading, _ = compaction.current(seat)
-        except ShipError:
+        except (ShipError, OSError):  # either way its break cannot be proved: decided below, never later
             record = reading = None
         if reading is not None and reading.complete and reading.state.turn_open is True:
             return None  # its posting turn is positively open: the report waits for its exact end

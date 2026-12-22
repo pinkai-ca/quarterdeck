@@ -18,9 +18,11 @@ DESK_RECOVERY_LEFT_FILE = 'desk-recovery-left-alert.json'  # an uncertain step w
 FILES = {'human': 'human-alert.json', 'detached': 'unconfirmed-delivery-alert.json',
          'selection': 'selection-alert.json', 'manual-fresh': 'manual-fresh-alert.json',
          'write-bound-floor': 'write-bound-floor-alert.json', 'jail-sweep': 'jail-sweep-alert.json',
-         'output-limit': 'output-limit-alert.json', 'provider-wait': PROVIDER_WAIT_FILE,
-         'break': 'break-alert.json', 'requested': 'requested-start-alert.json'}
+         'output-limit': 'output-limit-alert.json', 'provider-wait': PROVIDER_WAIT_FILE}
 OVERDUE_FILE = 'overdue-mail-alert.json'  # service-owned from its first version: never a file that moved (seat_migration)
+# The one wake about a crew seat's break (break_alert): service-owned from their first version, never files that moved.
+BREAK_FILE = 'break-alert.json'
+REQUESTED_FILE = 'requested-start-alert.json'
 
 
 class JournalError(ShipError):
@@ -49,6 +51,10 @@ def path(runtime, name, channel):
         return compaction.path(runtime, name).with_name(DESK_RECOVERY_LEFT_FILE)
     if channel == 'overdue-mail':
         return compaction.path(runtime, name).with_name(OVERDUE_FILE)  # in the seat's trusted folder, beside the rest
+    if channel == 'break':
+        return compaction.path(runtime, name).with_name(BREAK_FILE)  # beside the rest, as overdue-mail
+    if channel == 'requested':
+        return compaction.path(runtime, name).with_name(REQUESTED_FILE)
     return compaction.path(runtime, name).with_name(FILES[channel])
 
 
