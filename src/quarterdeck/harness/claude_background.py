@@ -387,8 +387,9 @@ def request_shape_355(row, session) -> bool:
 
 
 def _id_digest(value):
-    """A request id held by its digest alone: the bookkeeping keeps no value."""
-    return hashlib.sha256(value.encode()).hexdigest() if isinstance(value, str) else None
+    """A request id held by its digest alone (the bookkeeping keeps no value), and only an id in the native form the
+    measured base is compared by: anything else, a string that cannot be encoded included, has no digest (None)."""
+    return hashlib.sha256(value.encode()).hexdigest() if native_task_id(value) else None
 
 
 # The versionless rows the census saw after a 2.1.351 turn's end, before the next turn (after_turn.CLAUDE_BLOCK_351):
@@ -450,7 +451,8 @@ class OrdinaryBookkeeping:
             return False
         if kind == 'api-request' and literal(version, ORDINARY_VERSIONS) and not request_shape_351(row, self.session):
             self.unproved.append(line)  # never a witness
-            self.prior_request = None
+            if row.get('sessionId') == self.session:
+                self.prior_request = None  # this session's link only: another session's request never breaks it
             return False
         if isinstance(version, str) and row.get('sessionId') == self.session:
             self._judge(version)
@@ -486,7 +488,9 @@ class OrdinaryBookkeeping:
         if not literal(version, ORDINARY_RECOGNIZED_VERSIONS):
             self.prior_request = None
             return
-        linked = (request_shape_355(row, self.session)
+        # Its own id must be in the native form the next base is compared by; a malformed one, even a string that
+        # cannot be encoded, leaves the request unrecognized and nothing to link to.
+        linked = (request_shape_355(row, self.session) and native_task_id(row['id'])
                   and (not row['keep'] or (self.prior_request is not None
                                            and _id_digest(row['base']) == self.prior_request)))
         (self.recognized if linked else self.unrecognized).append(line)

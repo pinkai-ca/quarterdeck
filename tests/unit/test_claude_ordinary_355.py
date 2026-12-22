@@ -225,3 +225,57 @@ def test_the_recognized_word_is_fixed_and_apart_from_the_unproved_one():
     assert claude.ORDINARY_RECOGNIZED == 'recognized 2.1.355 bookkeeping, held'
     assert claude.ORDINARY_UNPROVED == 'unproved 2.1.351 bookkeeping'
     assert forms.SESSION == S
+
+
+# -- malformed identifiers: total, unproved, no continuity through them ---------------------------------------------
+
+LONE_SURROGATE = '\ud800'  # what the JSON reader makes of an escaped lone surrogate: a str that cannot be encoded
+
+
+def test_the_link_digest_is_only_for_a_native_id_and_never_raises():
+    assert background._id_digest('req-1') is not None
+    for value in (LONE_SURROGATE, 'not native', '', None, 7):
+        assert background._id_digest(value) is None
+
+
+@pytest.mark.parametrize('ident', [LONE_SURROGATE, 'not native', 'ab' + LONE_SURROGATE])
+def test_a_request_with_a_malformed_id_is_unrecognized_and_links_nothing(ident):
+    book = taken([asked(keep=0, ident=ident), asked(keep=1, base='req-1', ident='req-2')])
+    assert book.recognized == [] and book.unrecognized == [1, 2], 'nothing continues through an unusable predecessor'
+    assert book.held() == []
+
+
+def test_a_base_that_cannot_be_encoded_is_unrecognized_without_an_exception():
+    book = taken([asked(keep=0, ident='req-1'), asked(keep=1, base=LONE_SURROGATE, ident='req-2')])
+    assert book.recognized == [1] and book.unrecognized == [2]
+
+
+def test_after_a_malformed_gap_a_fresh_chain_is_recognized_across_an_appended_read():
+    first = [asked(keep=0, ident='req-1'), asked(keep=1, base='req-1', ident=LONE_SURROGATE)]
+    later = [asked(keep=1, base='req-1', ident='req-3'), asked(keep=0, ident='req-4'),
+             asked(keep=1, base='req-4', ident='req-5')]
+    book = taken(first, later)
+    assert book.recognized == [1, 4, 5] and book.unrecognized == [2, 3]
+
+
+def test_another_sessions_unproved_2_1_351_request_neither_breaks_the_chain_nor_changes_its_verdict():
+    foreign = request(keep=0, id='req-x', sessionId='other')  # 2.1.351's version, another session: unproved as ever
+    book = taken([asked(keep=0, ident='req-1'), foreign, asked(keep=1, base='req-1', ident='req-2')])
+    assert book.recognized == [1, 3]
+    assert book.held() == [2], 'the old held verdict of the other session\'s request stands'
+
+
+def test_this_sessions_unproved_2_1_351_request_still_breaks_the_chain():
+    malformed = request(keep=0, id='req-x', extra='x')  # 2.1.351's version, this session, out of its shape
+    book = taken([asked(keep=0, ident='req-1'), malformed, asked(keep=1, base='req-1', ident='req-2')])
+    assert book.recognized == [1] and book.unrecognized == [3] and book.held() == [2]
+
+
+def test_the_reader_stays_total_on_a_malformed_identifier_in_a_record(tmp_path):
+    rows = turn(version=RECOGNIZED) + [asked(keep=0, ident=LONE_SURROGATE),
+                                       asked(keep=1, base=LONE_SURROGATE, ident='req-2')]
+    read = readings(tmp_path, rows)
+    # The 2.1.355 requests after the end judge its waiting owner and route too: all four recognized, all still held.
+    assert read.found.skip_counts['bookkeeping', claude.ORDINARY_RECOGNIZED] == 4
+    assert not read.found.skip_counts['bookkeeping', claude.ORDINARY_UNPROVED]
+    assert read.state.pending_tools is None
