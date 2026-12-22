@@ -344,7 +344,10 @@ def _absorption(record, index, root_index, launch, session):
 # Claude Code 2.1.353 writes it too (measured 19 Dec 2026 on one disposable 2.1.353 run of the release check's own
 # stages, by the same reading, structure and equality only: each copied tool block of its seventeen well-formed blobs
 # whole, identical to its one earlier original, once, of the same session and role).
-REQUEST_COPY_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353'})
+# Claude Code 2.1.355 writes it too (measured 22 Dec 2026 on one disposable 2.1.355 run of the release check's own
+# stages, by the same reading, structure and equality only: each of the nine copied tool blocks of its seventeen
+# well-formed blobs the measured copy of exactly one earlier original, once).
+REQUEST_COPY_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355'})
 REQUEST_BLOB_KEYS = frozenset({'type', 'sessionId', 'hash', 'message'})
 REQUEST_COPY_ITEMS = frozenset({'text', 'thinking', 'tool_use', 'tool_result'})  # the blob items measured beside copies
 
@@ -719,7 +722,10 @@ TASK_SEARCH_VERSIONS = frozenset({'2.1.348'})
 # run, structure and equality only: the job, its acknowledgement, the search alone in its row with exactly query and
 # an int count within bound, its one result block without is_error, the TaskStop bound to the job, its local_bash
 # mirror after it; one job, one search, one stop).
-TASK_SEARCH_COUNTED_VERSIONS = frozenset({'2.1.352', '2.1.353'})
+# Claude Code 2.1.355 makes the same counted search in the same order (measured 22 Dec 2026 on one disposable 2.1.355
+# run, structure and equality only: the same steps and single blocks, the search's count an int within bound, its
+# result without is_error, the hook's own facts for it the same; one job, one search, one stop).
+TASK_SEARCH_COUNTED_VERSIONS = frozenset({'2.1.352', '2.1.353', '2.1.355'})
 COUNTED_RESULT_KEYS = frozenset({'type', 'tool_use_id', 'content'})
 
 

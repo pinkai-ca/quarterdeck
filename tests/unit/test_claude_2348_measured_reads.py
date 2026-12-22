@@ -6,9 +6,9 @@ equality only), each bound to that release alone; every other release reads exac
 2. The TaskStop search: TaskStop is offered only deferred, and the task step searches for it once, with exactly the
    arguments {query: select:TaskStop}. The hook admits that search on a measured release only; the reader takes it only
    in the measured transcript order (job call, its acknowledgement, the search in a row of its own, its one successful
-   result, the stop) and still requires the bound stop. A stop with no search reads as before. On 2.1.352 and 2.1.353
-   the search carries a count beside the query, {query: select:TaskStop, max_results: an int}; there the search is
-   required and its one result block has no is_error key at all, and the one-key form is not read.
+   result, the stop) and still requires the bound stop. A stop with no search reads as before. On 2.1.352, 2.1.353 and
+   2.1.355 the search carries a count beside the query, {query: select:TaskStop, max_results: an int}; there the
+   search is required and its one result block has no is_error key at all, and the one-key form is not read.
 3. The finished agent notice names the Agent call: its header carries tool-use-id, equal to the Agent call's id. Every
    other requirement of the finished form stays.
 
@@ -39,15 +39,15 @@ FIVE = ('root-turn', 'bash-timed', 'busy-watch', 'queue-settlement', 'own-watch'
 
 
 def test_each_read_is_bound_to_its_measured_releases_alone():
-    """The request copies and the finished header were measured on 2.1.348 and again, the same, on 2.1.351, on 2.1.352
-    and on 2.1.353; the one-key TaskStop search on 2.1.348 alone (2.1.351 stops without it), and the counted search on
-    2.1.352 and 2.1.353 alone, each measured on its own run."""
-    assert native.REQUEST_COPY_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353'})
+    """The request copies and the finished header were measured on 2.1.348 and again, the same, on 2.1.351, on 2.1.352,
+    on 2.1.353 and on 2.1.355; the one-key TaskStop search on 2.1.348 alone (2.1.351 stops without it), and the counted
+    search on 2.1.352, 2.1.353 and 2.1.355 alone, each measured on its own run. 2.1.354 was never measured."""
+    assert native.REQUEST_COPY_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355'})
     assert native.TASK_SEARCH_VERSIONS == frozenset({'2.1.348'})
-    assert native.TASK_SEARCH_COUNTED_VERSIONS == frozenset({'2.1.352', '2.1.353'})
+    assert native.TASK_SEARCH_COUNTED_VERSIONS == frozenset({'2.1.352', '2.1.353', '2.1.355'})
     assert hook.TASK_SEARCH_COUNT_BOUND == 100
-    assert background.FINISHED_CALL_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353'})
-    assert CANDIDATE_VERSION not in ('2.1.348', '2.1.351', '2.1.352', '2.1.353')  # unmeasured unless a test names it
+    assert background.FINISHED_CALL_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355'})
+    assert CANDIDATE_VERSION not in ('2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355')  # unmeasured unless named
 
 
 # -- 1. request copies -------------------------------------------------------------------------------------------
@@ -190,9 +190,11 @@ def test_the_type_sensitive_equality():
 
 @pytest.mark.parametrize('form', sorted(UNMEASURED))
 @pytest.mark.parametrize('version, reads', [('2.1.348', True), ('2.1.351', True), ('2.1.352', True),
-                                            ('2.1.353', True), ('2.1.350', False), ('2.1.354', False),
+                                            ('2.1.353', True), ('2.1.355', True), ('2.1.350', False),
+                                            ('2.1.354', False), ('2.1.356', False),
                                             ('2.1.352-1', False), ('2.1.352.0', False), ('2.1.3520', False),
                                             ('2.1.353-1', False), ('2.1.353.0', False), ('2.1.3530', False),
+                                            ('2.1.355-1', False), ('2.1.355.0', False), ('2.1.3550', False),
                                             ('2.1.331', False)])
 def test_the_measured_releases_read_a_copy_and_their_neighbours_do_not(form, version, reads):
     """_unique_result on the real version sets: a measured release reads its one copy as the same block; an
@@ -461,7 +463,7 @@ def test_without_the_counted_mark_the_counted_search_is_refused_as_before(tmp_pa
     assert hook.decide(marked(tmp_path), search_event(**COUNTED_SEARCH)) == (False, 'task-search-mode')
 
 
-@pytest.mark.parametrize('version', ['2.1.352-1', '2.1.352.0', '2.1.353-1', '2.1.353.0'])
+@pytest.mark.parametrize('version', ['2.1.352-1', '2.1.352.0', '2.1.353-1', '2.1.353.0', '2.1.355-1', '2.1.355.0'])
 def test_a_malformed_neighbour_of_the_measured_release_is_refused_as_an_identity(version):
     """Refused where the candidate is made (open_collector builds the collector's forms.Artifact), so no collector
     ever holds one; the readers' own cases in this module keep these strings unread."""
@@ -470,8 +472,9 @@ def test_a_malformed_neighbour_of_the_measured_release_is_refused_as_an_identity
 
 
 @pytest.mark.parametrize('version, mark, counted', [
-    ('2.1.348', True, False), ('2.1.352', False, True), ('2.1.353', False, True), ('2.1.351', False, False),
-    ('2.1.354', False, False), ('2.1.3520', False, False), ('2.1.3530', False, False),
+    ('2.1.348', True, False), ('2.1.352', False, True), ('2.1.353', False, True), ('2.1.355', False, True),
+    ('2.1.351', False, False), ('2.1.354', False, False), ('2.1.356', False, False), ('2.1.3520', False, False),
+    ('2.1.3530', False, False), ('2.1.3550', False, False),
     (CANDIDATE_VERSION, False, False),
 ])
 def test_the_collector_marks_each_search_for_its_measured_release_alone(tmp_path, version, mark, counted):
@@ -634,9 +637,9 @@ def test_the_sole_job_and_stop_rule_is_the_counted_releases_alone(world, searche
 
 
 def test_the_counted_rule_is_bound_to_its_literal_release():
-    """2.1.352 and 2.1.353 each take the counted form and require it; 2.1.348 keeps its one-key rule and refuses the
-    counted form; an unlisted neighbour has no search rule at all, exactly as before this change."""
-    for measured in ('2.1.352', '2.1.353'):
+    """2.1.352, 2.1.353 and 2.1.355 each take the counted form and require it; 2.1.348 keeps its one-key rule and
+    refuses the counted form; an unlisted neighbour has no search rule at all, exactly as before this change."""
+    for measured in ('2.1.352', '2.1.353', '2.1.355'):
         assert searched_stop(counted_rows(), measured) is True
         assert searched_stop(counted_rows(search=None), measured) is False
         assert searched_stop(counted_rows(result=dict(is_error=False)), measured) is False
@@ -644,15 +647,15 @@ def test_the_counted_rule_is_bound_to_its_literal_release():
     assert searched_stop(counted_rows(), '2.1.348') is False
     assert searched_stop(task_rows(), '2.1.348') is True
     assert searched_stop(task_rows(search=None), '2.1.348') is True
-    for neighbour in ('2.1.351', '2.1.354', '2.1.352-1', '2.1.352.0', '2.1.3520', '2.1.353-1', '2.1.353.0',
-                      '2.1.3530', '2.1.331'):
+    for neighbour in ('2.1.351', '2.1.354', '2.1.356', '2.1.352-1', '2.1.352.0', '2.1.3520', '2.1.353-1', '2.1.353.0',
+                      '2.1.3530', '2.1.355-1', '2.1.355.0', '2.1.3550', '2.1.331'):
         assert searched_stop(counted_rows(search=None), neighbour) is True  # no rule there: not required
         assert searched_stop(counted_rows(result=dict(is_error=True)), neighbour) is True
 
 
 def test_an_unlisted_release_reads_the_counted_chain_as_before(world):
     """Without its gate, the counted chain is read on the world's unlisted release with no search rule, as before."""
-    assert native.TASK_SEARCH_COUNTED_VERSIONS == frozenset({'2.1.352', '2.1.353'})
+    assert native.TASK_SEARCH_COUNTED_VERSIONS == frozenset({'2.1.352', '2.1.353', '2.1.355'})
     assert CANDIDATE_VERSION not in native.TASK_SEARCH_COUNTED_VERSIONS
     assert task_reason(world, counted_rows()) == (True, None)
 
@@ -724,8 +727,9 @@ def test_the_production_reader_reads_the_named_form_only_where_its_caller_names_
     assert background.linked_notice(text, '2.1.351') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
     assert background.linked_notice(text, '2.1.352') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
     assert background.linked_notice(text, '2.1.353') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
-    for unmeasured in ('2.1.347', '2.1.349', '2.1.350', '2.1.354', '2.1.352-1', '2.1.352.0', '2.1.3520', '2.1.353-1',
-                       '2.1.353.0', '2.1.3530'):
+    assert background.linked_notice(text, '2.1.355') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
+    for unmeasured in ('2.1.347', '2.1.349', '2.1.350', '2.1.354', '2.1.356', '2.1.352-1', '2.1.352.0', '2.1.3520',
+                       '2.1.353-1', '2.1.353.0', '2.1.3530', '2.1.355-1', '2.1.355.0', '2.1.3550'):
         assert background.linked_notice(text, unmeasured) is None
     assert background.queued_task_notice(text) is None  # the production queue walk is unchanged
 

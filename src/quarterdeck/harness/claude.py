@@ -2170,8 +2170,10 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
     found.opening = (tuple(opening_input.candidates), tuple(opening_input.activity),
                      tuple(measured_opening.candidates))
+    recognized = set(ordinary.recognized)
     for line in ordinary.held():
-        found.skip(line, 'bookkeeping', ORDINARY_UNPROVED)
+        # Held either way; a row recognized in a measured 2.1.355 form says so, apart from one out of every form.
+        found.skip(line, 'bookkeeping', ORDINARY_RECOGNIZED if line in recognized else ORDINARY_UNPROVED)
     owner_failed = task_queue.monitor_owner_failed()
     other = (bash_relaunch.pending or bash_relaunch.failures or grouped.pending or grouped.failures
              or watch_completion.waiting or watch_completion.unknown)
@@ -2203,6 +2205,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     return found
 
 
+ORDINARY_RECOGNIZED = 'recognized 2.1.355 bookkeeping, held'  # its measured form, with no reading proved neutral to it
 ORDINARY_UNPROVED = 'unproved 2.1.351 bookkeeping'  # a route or session-owner row its versioned rows do not prove
 
 

@@ -11,6 +11,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
+import hashlib
 import re
 from weakref import ref
 
@@ -216,7 +217,9 @@ class TaskNotice:
 # Claude Code 2.1.353 writes it too (measured 19 Dec 2026 on one disposable 2.1.353 run of the release check's own
 # stages, names and equality only: read by this parser's 2.1.351 branch and not as 2.1.353, task-id, tool-use-id and
 # output-file each equal to its Agent call's own, in the order call, result, finished notice, turn end).
-FINISHED_CALL_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353'})
+# Claude Code 2.1.355 writes it too (measured 22 Dec 2026 on one disposable 2.1.355 run, names and equality only: read
+# by this parser's 2.1.351 branch and not as 2.1.355, the same three equalities, in the same order).
+FINISHED_CALL_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355'})
 
 
 def linked_notice(text, version=None):
@@ -356,6 +359,38 @@ def request_shape_351(row, session) -> bool:
             and isinstance(row['tail'], list) and all(isinstance(item, str) for item in row['tail']))
 
 
+# Claude Code 2.1.355's ordinary bookkeeping (measured 22 Dec 2026 on one disposable 2.1.355 run, structure and equality
+# only): its session-owner rows in 2.1.351's form (owner_row_351), its route rows in the exact route key set
+# (route_row), and its request envelope in 2.1.351's key set beside one keep-dependent key, base: present exactly where
+# keep is positive (as 2.1.331's envelope carries it), a native id equal to the immediately prior request's id in the
+# same session. These forms are RECOGNIZED here and never admitted: a recognized row is held all the same (no reading
+# was proved neutral to it), and ORDINARY_VERSIONS, the grouped join and every admission keep 2.1.351 alone.
+ORDINARY_RECOGNIZED_VERSIONS = frozenset({'2.1.355'})
+
+
+def request_shape_355(row, session) -> bool:
+    """A 2.1.355 request row in its measured key set and value types, of this session: request_shape_351's shape with
+    base where keep is positive, a native id. Its link to the prior request is judged in order (OrdinaryBookkeeping)."""
+    if not isinstance(row, dict):
+        return False
+    keep = row.get('keep')
+    if (row.get('type') != 'api-request' or row.get('sessionId') != session
+            or not literal(row.get('version'), ORDINARY_RECOGNIZED_VERSIONS) or type(keep) is not int or keep < 0):
+        return False
+    return (row.keys() == (REQUEST_KEYS_351 | {'base'} if keep else REQUEST_KEYS_351)
+            and all(isinstance(row[key], str) for key in ('id', 'timestamp', 'querySource', 'shapeHash',
+                                                          'requestDigest', 'account'))
+            and isinstance(row['params'], dict) and isinstance(row['cacheControl'], list)
+            and isinstance(row['thread'], dict) and type(row['echoWireToolInputs']) is bool
+            and isinstance(row['tail'], list) and all(isinstance(item, str) for item in row['tail'])
+            and (not keep or native_task_id(row['base'])))
+
+
+def _id_digest(value):
+    """A request id held by its digest alone: the bookkeeping keeps no value."""
+    return hashlib.sha256(value.encode()).hexdigest() if isinstance(value, str) else None
+
+
 # The versionless rows the census saw after a 2.1.351 turn's end, before the next turn (after_turn.CLAUDE_BLOCK_351):
 # a run of these, and nothing else, keeps that end as the context that proves them.
 _AFTER_END = frozenset({'last-prompt', 'custom-title', 'agent-name', 'mode', 'permission-mode', 'session-owner',
@@ -382,12 +417,19 @@ class OrdinaryBookkeeping:
     - Judged on another release: a route row or a 2.1.351-shaped owner is unproved; an older owner reads as ever.
     - With no witness yet (an unresolved prefix): a route row or a 2.1.351-shaped owner is held; an older owner reads
       as ever.
-    Unproved and held rows hold their readers (held())."""
+    Unproved and held rows hold their readers (held()).
+    - On 2.1.355 (ORDINARY_RECOGNIZED_VERSIONS) the measured forms are recognized, in a record apart (recognized,
+      unrecognized): owner and route rows as the next 2.1.355 witness judges them, request rows in their measured shape
+      linked to the immediately prior recognized request. Recognition proves nothing and changes no held line."""
 
     def __init__(self, session):
         self.session, self.pending, self.unproved = session, [], []
         self.end_context = False  # a 2.1.351 turn's end, followed only by after-end rows since
         self.witnessed = None  # the release of the session's last witness
+        # Recognition of 2.1.355's measured forms (ORDINARY_RECOGNIZED_VERSIONS), apart from every hold: the lines of
+        # rows recognized in those forms, and of 2.1.355 request rows that are not. Neither list changes what is held.
+        self.recognized, self.unrecognized = [], []
+        self.prior_request = None  # the digest of the session's immediately prior request id, None where unresolved
 
     def take(self, line, row) -> bool:
         """True where ROW is a route row (bookkeeping, out of the readers' flow); False for every other row, after
@@ -403,9 +445,12 @@ class OrdinaryBookkeeping:
         if kind == 'api-request' and not isinstance(version, str):
             if literal(self.witnessed, ORDINARY_VERSIONS):
                 self.unproved.append(line)  # no version evidence of its own, on a 2.1.351 turn
+            if row.get('sessionId') == self.session:
+                self.prior_request = None  # an unversioned request: nothing links across it
             return False
         if kind == 'api-request' and literal(version, ORDINARY_VERSIONS) and not request_shape_351(row, self.session):
             self.unproved.append(line)  # never a witness
+            self.prior_request = None
             return False
         if isinstance(version, str) and row.get('sessionId') == self.session:
             self._judge(version)
@@ -414,6 +459,8 @@ class OrdinaryBookkeeping:
                                 and row.get('subtype') == 'turn_duration')
         elif kind not in _AFTER_END:
             self.end_context = False
+        if kind == 'api-request' and row.get('sessionId') == self.session:
+            self._recognize_request(line, row, version)  # after the rows it witnesses are judged, in file order
         return False
 
     @staticmethod
@@ -424,10 +471,26 @@ class OrdinaryBookkeeping:
         return False if measured or route else None
 
     def _judge(self, version):
+        recognized = literal(version, ORDINARY_RECOGNIZED_VERSIONS)
         for line, measured, route, _ in self.pending:
             if self._verdict(measured, route, version) is False:
                 self.unproved.append(line)
+            if recognized:
+                (self.recognized if measured else self.unrecognized).append(line)
         self.pending = []
+
+    def _recognize_request(self, line, row, version):
+        """A request row of this session, in order: on 2.1.355, recognized only in its measured shape and, where it
+        carries base, with base equal to the immediately prior request's id, itself recognized. Any other request,
+        of any release, leaves no prior id to link to, so nothing carries over an unresolved or foreign predecessor."""
+        if not literal(version, ORDINARY_RECOGNIZED_VERSIONS):
+            self.prior_request = None
+            return
+        linked = (request_shape_355(row, self.session)
+                  and (not row['keep'] or (self.prior_request is not None
+                                           and _id_digest(row['base']) == self.prior_request)))
+        (self.recognized if linked else self.unrecognized).append(line)
+        self.prior_request = _id_digest(row['id']) if linked else None
 
     def held(self) -> list:
         """Every taken row not proved: unproved, or waiting with no context that proves it."""
