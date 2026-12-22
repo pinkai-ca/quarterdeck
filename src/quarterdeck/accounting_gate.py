@@ -31,6 +31,7 @@ class Reading:
     # The service's count of ledger rows written by duties proven to touch no table the accounting job reads
     # (Service.NON_ACCOUNTING_DUTIES): never another writer's (accounting_scope.written).
     foreign: int = field(default=0, compare=False, repr=False)
+    retained: frozenset = field(default=frozenset(), repr=False)  # (logical, physical) from this observation
 
 
 def capture(service, records, *, issues=None, retain=False):
@@ -82,12 +83,16 @@ def capture(service, records, *, issues=None, retain=False):
         for name in ('store', 'imports', 'forwarded', 'addressed'):
             paths.add(runtime / 'post' / name)
             classes[runtime / 'post' / name] = 'post-folder'
+        retained = set()
         for record in records:
             current_class = 'record'
             path = Path(os.path.abspath(record))
             if not path.is_relative_to(runtime):
                 continue  # an external legacy binding grants no new stat authority
-            path = record_location.resolve(path)
+            logical = path
+            path = record_location.resolve(logical)
+            if path != logical:
+                retained.add((str(logical), str(path)))
             paths.update((path, Path(str(path) + '-wal')))
             classes[path], classes[Path(str(path) + '-wal')] = 'record', '-wal'
             if not path.exists():
@@ -118,7 +123,7 @@ def capture(service, records, *, issues=None, retain=False):
         if started > ended:
             note('unreadable', 'settings')
         foreign = int(getattr(service, 'non_accounting_writes', 0) or 0)
-        return (Reading(inputs, sql, ended, tuple(file_classes), tuple(young), started, foreign)
+        return (Reading(inputs, sql, ended, tuple(file_classes), tuple(young), started, foreign, frozenset(retained))
                 if (valid or retain) and started <= ended else None)
     except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
         note('unreadable', current_class)
@@ -142,8 +147,10 @@ def admit(service, before, records):
     names = {path for path, _ in added}
     files = tuple(sorted((*before.inputs[0], *added), key=lambda item: Path(item[0])))  # capture's own order
     classes = (*before.classes, *(item for item in fresh.classes if item[0] in names))
-    # Every field of 'before' is kept, the non-accounting count included: only its files and their classes grow.
-    return replace(before, inputs=(files, *before.inputs[1:]), classes=classes)
+    # Only a newly admitted record brings its resolution. Never rebind a key already watched at begin.
+    retained = before.retained.union((source, path) for source, path in fresh.retained
+                                     if path in names and source not in known)
+    return replace(before, inputs=(files, *before.inputs[1:]), classes=classes, retained=retained)
 
 
 def differences(before, after):

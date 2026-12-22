@@ -180,7 +180,8 @@ def global_equal(before, after, own=0, set_aside=()):
 class Partitions:
     def __init__(self):
         self.baseline = None
-        self.marks, self.owners = {}, {}
+        self.marks, self.listed, self.owners = {}, {}, {}
+        self.retained = {}  # physical keys proved at the stitch, separate from the inventory and ledger
         self.seats, self.dirty = set(), set()
         self.read = set()  # the seats the current job read whole: those its collect did not skip
         self.due = 0.0
@@ -199,6 +200,7 @@ class Partitions:
     def reject(self, *, keep_pending=False):
         self.baseline = None
         self.marks.clear()
+        self.retained = {}
         self.dirty.clear()
         self.certified, self.dirty_seats = {}, set()
         self.post_seen, self.post_names = None, None
@@ -256,7 +258,7 @@ class Partitions:
                 if named is None:
                     return None
                 for record in named:
-                    owners = self.owners.get(record, frozenset())
+                    owners = self.record_owners(record)
                     if not owners <= self.seats:
                         return None
                     dirty |= owners
@@ -288,7 +290,7 @@ class Partitions:
             return
         kept = set(self.seats) - set(moved)
         self.pending = dict(runtime=runtime, readings=[(before, after, kept, own, True)], discarded=0,
-                            scopes=[scopes], post_names=post_names(runtime))
+                            scopes=[scopes], post_names=post_names(runtime), owners=[self.owners])
 
     def discard_retry(self, own):
         """A retry that was itself reset: it certifies nothing, but its own ledger writes are the job's, not another
@@ -303,6 +305,26 @@ class Partitions:
         if self.pending is not None and before is not None and after is not None:
             self.pending['readings'].append((before, after, set(scope) & self.read, own, False))
             self.pending['scopes'].append(scopes)
+            self.pending['owners'].append(self.owners)
+
+    def retained_owners(self, pairs, indices):
+        """Bind a retained file and its WAL together. No direct or historical claim may contradict the
+        current logical owner. An entirely unlisted record keeps the ordinary full-job rule."""
+        result = {}
+        for source, path in pairs:
+            names = self.listed.get(source, frozenset())
+            keys = (source, source + '-wal', path, path + '-wal')
+            if any(not index.get(key, frozenset()) <= names for index in indices for key in keys):
+                return None
+            if not names:
+                continue
+            if len(names) != 1 or not names <= self.seats:
+                return None
+            for key in (path, path + '-wal'):
+                if key in result and result[key] != names:
+                    return None
+                result[key] = names
+        return result
 
     def stitch(self, now, backstop):
         """The full job's continuation has emptied: every seat was read whole once, by the full job or by a retry.
@@ -340,12 +362,28 @@ class Partitions:
                 self.reject()  # a retried seat's identity moved again within its own retry: nothing certified
                 self.refusal = ['retried-seat-moved']
                 return False
+        # Retirement between jobs is covered by a settled retry. A return to the original, or a move
+        # within the retry, cannot use that proof. Include owners from before scoped replacement too.
+        retained = self.retained_owners(last.retained, pending['owners'])
+        locations = [r.retained for before, after, *_ in readings for r in (before, after)]
+        if (retained is None or any(not a <= b for a, b in zip(locations, locations[1:]))
+                or any(before.retained != after.retained for before, after, *_ in readings[1:])):
+            self.reject()
+            self.refusal = ['record-owner']
+            return False
+        self.retained = retained
         marks, observed = {}, set()
-        for before, after, seats, _, full in readings:
+        for (before, after, seats, _, full), index in zip(readings, pending['owners']):
             old, current = records(before), records(after)
             observed.update(old.keys() | current.keys())
+            # A physical key might already have been watched independently of its new logical name.
+            unbound = {key for source, path in last.retained
+                       if (source, path) not in before.retained or index.get(source) != self.owners.get(source)
+                       for key in (path, path + '-wal')}
             for path, stamp in current.items():
-                owners = self.owners.get(path, frozenset())
+                if path in unbound:
+                    continue
+                owners = self.record_owners(path)
                 # A record is the job's to certify that read every one of its owners; one no seat lists is the full
                 # job's, which read the whole inventory and the ledger.
                 if not (owners <= seats if owners else full):
@@ -390,11 +428,11 @@ class Partitions:
                 owners[str(Path(os.path.abspath(path)))].add(item['name'])
         for path, seat in service.ledger.db.execute('SELECT DISTINCT record,seat FROM turns'):
             owners[str(Path(os.path.abspath(path)))].add(seat)
-        expanded = {name: frozenset(names) for path, names in owners.items()
-                    for name in (path, path + '-wal')}
+        listed = {path: frozenset(names) for path, names in owners.items()}
         self.read = {item['name'] for item in inventory}
         if scope is None:
-            self.owners = expanded
+            self.retained = {}
+            self.listed = listed
             self.seats = {item['name'] for item in inventory}
             self.pending = None  # a new full job: an earlier one's stitch is no longer its to complete
         else:
@@ -403,10 +441,16 @@ class Partitions:
             # is never removed, so a record another seat also lists stays ambiguous, and a change to it still calls
             # for the full job.
             scoped = set(scope) & self.read
-            merged = {path: names - scoped for path, names in self.owners.items()}
-            for path, names in expanded.items():
+            merged = {path: names - scoped for path, names in self.listed.items()}
+            for path, names in listed.items():
                 merged[path] = merged.get(path, frozenset()) | names
-            self.owners = {path: frozenset(names) for path, names in merged.items() if names}
+            self.listed = {path: names for path, names in merged.items() if names}
+        # A WAL key can itself have a direct claim. Only a listed record may lend its owner to an alias.
+        self.owners = self.listed.copy()
+        for path, names in self.listed.items():
+            self.owners[path + '-wal'] = self.owners.get(path + '-wal', frozenset()) | names
+        if self.retained and self.retained_owners(self.baseline.retained, [self.owners]) != self.retained:
+            self.reject()  # confirm must replan if the scoped inventory invalidated the binding
 
     def refresh_dirty(self, reading):
         current = records(reading)
@@ -415,8 +459,11 @@ class Partitions:
                           or current[path] != self.marks[path] or path in reading.young)
         return current
 
+    def record_owners(self, path):
+        return self.retained.get(path, self.owners.get(path, frozenset()))
+
     def dirty_owner(self, path):
-        owners = self.owners.get(path, frozenset())
+        owners = self.record_owners(path)
         return next(iter(owners)) if len(owners) == 1 and owners <= self.seats else None
 
     def choose(self, reading, now, *, catching_up=False):
@@ -424,6 +471,8 @@ class Partitions:
         if self.baseline is None or catching_up or now >= self.due:
             return None
         if not global_equal(self.baseline, reading, set_aside=self.set_aside(self.baseline, reading)):
+            return None
+        if self.retained and reading.retained != self.baseline.retained:
             return None
         self.refresh_dirty(reading)
         selected = set()
@@ -447,7 +496,8 @@ class Partitions:
 
     def finish(self, before, after, own, now, backstop, *, scope, full, committed, retry, scopes=None, runtime=None):
         if (not committed or retry or not global_equal(before, after, own, set_aside=self.set_aside(before, after))
-                or scope is None and not full):
+                or scope is None and not full
+                or self.retained and before.retained != after.retained):
             self.reject()
             return
         old, current = records(before), records(after)
@@ -484,7 +534,7 @@ class Partitions:
                     self.dirty.remove(path)
         for path, stamp in current.items():
             if scope is not None:
-                owners = self.owners.get(path)
+                owners = self.record_owners(path)
                 if not owners or not owners <= scope:
                     continue
             if path not in stale:
