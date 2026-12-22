@@ -83,7 +83,7 @@ TURN_FAILURE_WITHHELD = HeldOn(TURN_FAILURE_HOLD)
 # drain checkpoint runs is 'other', never the duty it interrupts.
 ADMISSION_HOLDERS = {'deliveries': 'delivery', 'inboxes': 'inbox render', 'model_differences': 'model mismatch',
                      'compactions': 'compaction', 'file_drops': 'qd post', 'fresh_handoffs': 'fresh start',
-                     'fresh_after_order': 'fresh start'}
+                     'fresh_after_order': 'fresh start', 'requested_starts': 'fresh start'}
 MAIL_CHECK_SECONDS = 0.25  # cooperative, only between independent seats
 QUICK_REQUEST_SECONDS = 0.02
 QUICK_REQUEST_OPERATIONS = 128
@@ -574,7 +574,7 @@ class Service:
         self.loop_stamp('drain')
         self._drain_between_duties()
         follow_windows = (self.update_follow_windows,) if self.__dict__.get('follow_windows') is not None else ()
-        for step in (self.server_recovery, self.relaunch_intents, self.reconcile, self.file_drops, self.groups, self.fleet_post, self.inboxes, self.views, self.recoveries, self.refusals, self.set_asides, self.answers, self.looks, self.jailed_watches, self.write_bound_floor, self.launch_openings, self.deliveries, self.crew_exits, self.follow, self.requests, *follow_windows, self.fresh_handoffs, self.compactions, self.output_limits, self.person_quiet, self.fresh_after_order,
+        for step in (self.server_recovery, self.relaunch_intents, self.reconcile, self.file_drops, self.groups, self.fleet_post, self.inboxes, self.views, self.recoveries, self.refusals, self.set_asides, self.answers, self.looks, self.jailed_watches, self.write_bound_floor, self.launch_openings, self.deliveries, self.crew_exits, self.follow, self.requests, *follow_windows, self.fresh_handoffs, self.compactions, self.requested_starts, self.output_limits, self.person_quiet, self.fresh_after_order,
                      self.rebrief, self.push_reminders, self.credentials, self.authentications, self.model_differences, self.failover, self.retire_hand_transcripts, self.account, self.refresh_usage, self.pool_forecasts, self.record_growth, self.retire_post,
                      self.retire_watch_markers, self.retire_scratch):
             self.loop_stamp(step.__name__)  # a slow duty reads as busy, then stuck, never as ok; the beat thread
@@ -3628,7 +3628,7 @@ class Service:
 
     @resting_failover.reading_pass()
     def compactions(self) -> None:
-        from . import compaction, compaction_alert
+        from . import break_alert, compaction, compaction_alert
         selected = {spec.name for spec in self.ship.seats.values()
                     if spec.fresh_after_compactions or compaction.path(self.runtime, spec.name).exists()
                     or compaction_alert.path(self.runtime, spec.name).exists()}
@@ -3644,12 +3644,31 @@ class Service:
                 except BusyHeld as busy:
                     held = str(busy)
                 compaction_alert.step(self, seat)
+                break_alert.step(self, seat)  # the requester's one wake about this seat's break (compaction._break)
             except ship_locks.Busy as busy:
                 self.log('skipped', step='compactions', seat=seat.name, reason=str(busy))
             except (OSError, ShipError) as error:
                 self.log('error', step='compactions', seat=seat.name, error=repr(error))
             finally:
                 Service.seat_hold(self, 'compactions', seat, held)
+
+    @resting_failover.reading_pass()
+    def requested_starts(self) -> None:
+        """The ship's own counted start of a refresh-enabled crew seat at its break, on its systems seat's request
+        (requested_start): decided under the seat's post, filed after it, and its one wake (break_alert.requested)."""
+        from . import break_alert, requested_start
+        for seat in self.resolved_seats():
+            if not requested_start.eligible(seat) and not requested_start.path(self.runtime, seat.name).exists():
+                continue
+            try:
+                filing = requested_start.step(seat, self.store)
+                if filing is not None:
+                    requested_start.file(seat, *filing)
+                break_alert.requested(self, seat)
+            except ship_locks.Busy as busy:
+                self.log('skipped', step='requested-starts', seat=seat.name, reason=str(busy))
+            except (OSError, ShipError) as error:
+                self.log('error', step='requested-starts', seat=seat.name, error=repr(error))
 
     def output_limits(self) -> None:
         """A seat whose last turn stopped at its output limit with its order open: its alarm, once, to the systems seats."""

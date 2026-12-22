@@ -30,19 +30,50 @@ SUBJECT = 'Prepare your handoff for a fresh start'
 WAIT_SECONDS = 90.0
 # 'asked': the operator's own ask, given with a request alone; nothing starts a seat on it by itself.
 REASONS = {'compactions': 'reason given: two or more compactions', 'plan-spent': 'reason given: its plan is spent',
-           'asked': 'reason given: its operator asked for it'}
+           'asked': 'reason given: its operator asked for it',
+           'requested': 'reason given: its systems seat asked for it, and it answered with a clean report'}
+# 'requested': the ship acts (the service files the act itself, compaction.requested_step) on a systems seat's request,
+# answered by the crew seat's one clean report; the act names both, and checks both again (_requested_problem).
 
 
 def compactions(count) -> str:
     return f'{count} compaction' if count == 1 else f'{count} compactions'
 
 
-def given(reason, count=None) -> str:
+def given(reason, count=None, *, issuer=None, report=None) -> str:
     """The reason's words. Where the ship asked by itself after COUNT compactions, it says that count, never a
-    fixed one; a request's own reason stays as it was given."""
+    fixed one; a request's own reason stays as it was given. A systems request answered by a clean report names its
+    issuer and that report: the ship is the actor, the issuer asked."""
     if reason == 'compactions' and isinstance(count, int) and not isinstance(count, bool) and count > 0:
         return f'reason given: {compactions(count)}'
+    if reason == 'requested' and issuer and report:
+        return f'reason given: {issuer} asked for it, and its clean report {report} answered; the ship starts it'
     return REASONS[reason]
+
+
+def _requested_problem(seat, store, order_id, requested) -> str | None:
+    """Why the ship may not act on a systems request answered by a clean report, or None. Checked before the act's
+    claim, again under it before anything is saved or told, and again at its recheck after the notice, just before the
+    start. The act must be exactly the one the service saved and filed (requested_start.bound: its name, issuer,
+    report, handoff and the seat's current launch); the seat a refresh-enabled crew seat; its issuer still a systems
+    seat in the current ship file and the request's sender; the request still the newest to this launch in its
+    canonical words; and its answer still exactly that handoff and report, posted from that recorded turn."""
+    from . import compaction, requested_start
+    if not requested_start.eligible(seat):
+        return 'it is not a crew seat the ship starts by itself'
+    if (why := requested_start.bound(seat, requested.get('act'), requested)) is not None:
+        return why
+    order = requested_start.request(seat, store)
+    if order is None or order.id != order_id or order.sender != requested.get('issuer'):
+        return 'its request is not the newest from its systems seat to this launch'
+    try:
+        record, reading, _ = compaction.current(seat)
+    except ShipError as error:
+        return f'its record cannot be read ({error})'
+    _, _, why = requested_start.proof(seat, store, order, record, reading, report_id=requested.get('report'),
+                                      handoff_id=requested.get('handoff'))
+    return why
+
 POST_LIMIT = 30.0  # one deadline from the act's start, its checks' time included, for every post wait before the stop
 FINAL_RESERVE = 5.0  # one floor for the final counted transition admission alone (post.final_reserve)
 ASKER_SECONDS = WAIT_SECONDS + POST_LIMIT + FINAL_RESERVE  # how long qd refresh waits for its answer; past it, unknown
@@ -1558,7 +1589,15 @@ def act(service, data) -> str:
     with post.ordinary_waits(), post.shared_limit(POST_LIMIT), post.holder('fresh start'):
         try:
             with seat._lifecycle(automatic=True):
-                asked = dict(count=data.get('count')) if data.get('asker') == post.SHIP else {}  # the ship's own asking
+                if why == 'requested':  # the ship acts on a systems request: never a count, its issuer and report
+                    if data.get('asker') != post.SHIP:
+                        return refused_early(f'refused: {name}: not started fresh on request {order_id}: only the ship '
+                                             'files a requested start; nothing was ended')
+                    act_name = path.stem if path is not None else None  # the act's own file: the name the journal saved
+                    asked = dict(requested=dict(act=act_name, issuer=data.get('issuer'), report=data.get('report'),
+                                                handoff=data.get('handoff'), launch=data.get('launch')))
+                else:
+                    asked = dict(count=data.get('count')) if data.get('asker') == post.SHIP else {}  # the ship's own
                 result = _claimed(service, seat, store, desk, name, order_id, why, **asked)
                 if result.startswith('refused:'):
                     _release_refused(service, name, order_id)
@@ -1662,7 +1701,8 @@ def first_check(service, seat, name, order_id, store, *, acting=None, evidence=N
     return handoff, None
 
 
-def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None, acting=None, explicit_start=None) -> str:
+def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None, acting=None, explicit_start=None,
+             requested=None) -> str:
     """The act under its claim (_claimed_act), its shared limit named by its path: 'direct' for the explicit counted
     fresh start (Seat._fresh_with_counted_handoff), 'queued' for the service's refresh request."""
     label = 'direct' if explicit_start is not None else 'queued'
@@ -1672,7 +1712,7 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None, 
     try:
         with post.limit_label(label):
             answer = _claimed_act(service, seat, store, desk, name, order_id, reason, count=count, acting=acting,
-                                  explicit_start=explicit_start)
+                                  explicit_start=explicit_start, requested=requested)
         outcome = next((kind for kind in ('refused', 'failed', 'unknown') if answer.startswith(kind + ':')), 'started')
         return answer
     except BaseException as error:
@@ -1760,7 +1800,7 @@ def _approved_unspent(seat, target) -> bool:
 
 
 def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=None, acting=None,
-                 explicit_start=None) -> str:
+                 explicit_start=None, requested=None) -> str:
     """The act under its claim: every check, the one use, the notice, every check again, then the start.
 
     The notices go to the desk, never to the old conversation of the seat being started: where that seat is the desk
@@ -1768,7 +1808,15 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     ``count`` is set where the ship asked by itself, after that many compactions."""
     from . import approval_words
     approved_act = bool(getattr(acting, 'approval', None))
-    words = given(reason, count)
+    requested = requested if reason == 'requested' else None
+    words = given(reason, count, **({key: requested[key] for key in ('issuer', 'report')} if requested else {}))
+    if reason == 'requested':
+        # The ship's own start on a systems request, checked under the claim before anything is saved or told.
+        problem = ('it was filed without its issuer and report' if requested is None
+                   else _requested_problem(seat, store, order_id, requested))
+        if problem is not None:
+            return f'refused: {name}: not started fresh on request {order_id}: {problem}; nothing was ended'
+    issuer = requested['issuer'] if requested else None
     automatic = count is not None
     own = name == desk  # the desk's own start: no post to its old conversation, whose watch would print it
     from . import compaction, relaunch_intent
@@ -1793,6 +1841,9 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
                    at=start.isoformat(), launch=launch, why=reason, count=count,
                    notices=[before_line(name, handoff.id, at=start, order_id=order_id, count=count,
                                         remote_input=remote_input)])
+        if issuer is not None:  # the actor and the issuer, both named, with the report it answered
+            use.update(actor=post.SHIP, issuer=issuer, report=requested['report'])
+            use['notices'][0] += f' The ship acts on it: {words}.'
         approval = getattr(acting, 'approval', None)
         approved_target = None
         if isinstance(approval, str) and approval:
@@ -1830,6 +1881,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
                 pass  # the act's own answer still says it
         elif desk is not None:
             _tell(store, desk, text)
+        if issuer is not None and issuer != desk:
+            _tell(store, issuer, text)
 
     def settled(why):
         """Record the refusal; the words that say so when it could not be recorded, or ''."""
@@ -1862,6 +1915,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     try:
         if not own and desk is not None:
             store.new('report', post.SHIP, desk, use['notices'][0])
+        if issuer is not None and issuer != desk:
+            store.new('report', post.SHIP, issuer, use['notices'][0])
     except Exception as error:
         _end('notice')
         unsaved = settled('the notice could not be posted')
@@ -1877,6 +1932,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     except Exception as error:
         why = approval_words.failure(error, 'unknown') if approved_act else f'a check could not be made ({error})'
     _end('recheck')
+    if why is None and issuer is not None:
+        why = _requested_problem(seat, store, order_id, requested)  # its issuer and report again, at the commit
     if why is not None:
         return not_started(why)
     if rechecked != evidence:
@@ -1955,6 +2012,9 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
             named = f' Handoff {handoff.id}.' if explicit_start is not None else ''
             _tell(store, desk, f'{after} (request {order_id}, {words}){named} {first}')
+    if issuer is not None and issuer != desk:
+        with post.shared_limit(POST_LIMIT):
+            _tell(store, issuer, f'{after} (request {order_id}, {words}) {first}')
     from .end_proof import on_handoff  # the hand fresh start's own words for going ahead on a counting handoff
     return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip() + f'\n{name}: {on_handoff(handoff.id)}'
 

@@ -18,7 +18,8 @@ DESK_RECOVERY_LEFT_FILE = 'desk-recovery-left-alert.json'  # an uncertain step w
 FILES = {'human': 'human-alert.json', 'detached': 'unconfirmed-delivery-alert.json',
          'selection': 'selection-alert.json', 'manual-fresh': 'manual-fresh-alert.json',
          'write-bound-floor': 'write-bound-floor-alert.json', 'jail-sweep': 'jail-sweep-alert.json',
-         'output-limit': 'output-limit-alert.json', 'provider-wait': PROVIDER_WAIT_FILE}
+         'output-limit': 'output-limit-alert.json', 'provider-wait': PROVIDER_WAIT_FILE,
+         'break': 'break-alert.json', 'requested': 'requested-start-alert.json'}
 OVERDUE_FILE = 'overdue-mail-alert.json'  # service-owned from its first version: never a file that moved (seat_migration)
 
 

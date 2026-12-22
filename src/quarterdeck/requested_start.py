@@ -1,0 +1,284 @@
+"""The ship's own counted start of a crew seat at its break, on its systems seat's request (Pike, 22 December 2026).
+
+A systems seat asks a crew seat for its handoff with the fixed request (handoff_refresh.SUBJECT and request_text). The
+seat answers in one turn: its handoff, an open order to itself re the request, and one clean report to ship. Until now
+that report woke nobody and the start waited for the issuer's own qd fresh. Here the service is the actor and the
+systems seat the issuer: once the posting turn has ended and the same exact-turn gate holds nothing, the service files
+the existing counted act (handoff_refresh.act, kind refresh, why 'requested', asker ship) for that request, naming the
+issuer, the report, the handoff and the launch, which the act binds and checks again through its commit.
+
+What it answers: only a refresh-enabled crew seat (no person's session, no hand), only the newest request to its
+current launch, in the canonical words, from a seat the current ship file names systems, with no use yet, answered by
+exactly its one self-handoff and one clean report, whose handoff's recorded publication (delivery_hold) names this
+very posting turn. Anything unproved or refused is told to Systems once (break_alert, channel 'requested') and stops.
+
+Its journal, beside the seat's other trusted files, keeps the replies already decided ('seen'), the one filed act
+('filed', saved before it is filed, so a restart never files it twice and an act that never ran reads as unknown) and
+the one standing outcome to tell ('told'). Nothing here starts, stops or types into a seat.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+
+from . import durable, post, trusted_files
+from .ship import ShipError
+
+FILE = 'requested-start.json'
+VERSION = 1
+WHY = 'requested'  # the act's service-only reason; the CLI's --why never offers it
+OUTCOMES = ('refused', 'stale', 'duplicate', 'failed')
+LAUNCH_CHANGED = 'its launch changed before its start was filed'
+
+
+def path(runtime, name):
+    return trusted_files.path(runtime, name, FILE)
+
+
+def load(runtime, name) -> dict:
+    try:
+        data = json.loads(path(runtime, name).read_text())
+    except FileNotFoundError:
+        return dict(version=VERSION, seen=None, filed=None, told=None)
+    except (OSError, ValueError) as error:
+        raise ShipError('requested start journal unreadable; nothing is filed') from error
+    if (not isinstance(data, dict) or data.get('version') != VERSION
+            or any(data.get(key) is not None and not isinstance(data[key], dict) for key in ('seen', 'filed', 'told'))):
+        raise ShipError('requested start journal unsupported; nothing is filed')
+    return data
+
+
+def save(runtime, name, data) -> None:
+    target = path(runtime, name)
+    text = json.dumps(data, sort_keys=True) + '\n'
+    if target.exists() and target.read_text() == text:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    durable.replace_file(target, text)
+
+
+def eligible(seat) -> bool:
+    """A crew seat set for refresh: up, not a person's session, not a hand. Its compaction threshold does not matter."""
+    spec = seat.spec
+    return bool(spec.up and getattr(spec, 'refresh', False) and not seat.session.human and spec.role != 'hand')
+
+
+def request(seat, store):
+    """The one request the ship may act on, or None: exactly the newest "Prepare your handoff" order to this launch
+    (after its last fresh start), in the canonical words for a crew seat, from a seat the current ship file names
+    systems. A newer request from anyone supersedes it, so there is then none."""
+    from . import handoff_refresh
+    found = handoff_refresh.current_refresh_request(store, seat.name, seat.launched())
+    if found is None:
+        return None
+    spec = seat.ship.seats.get(found.sender)
+    if (spec is None or spec.role != 'systems' or spec.name == seat.name or found.re is not None
+            or found.body != handoff_refresh.request_text(False) or (found.due, found.speed) != (None, None)):
+        return None
+    return found
+
+
+def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=None):
+    """(report, handoff, why) for ORDER's one clean answer: why is None only when every part is proved.
+
+    Its replies are exactly its one self-handoff (the open order the request asks for, which is not a second answer)
+    and one report from the seat to ship; acknowledgments claim and do not count. The report's statement is clean
+    (handoff_refresh._statement) and names that very handoff. The handoff's recorded publication (delivery_hold) is
+    its digest and this posting turn (compaction._posting_turn), and both posts are in the last completed turn
+    (compaction.posted_in_last_turn). REPORT_ID and HANDOFF_ID, where given, must still be those very posts."""
+    from . import compaction, delivery_hold, handoff_refresh
+    replies = [reply for reply in store.replies(order) if reply.kind != 'ack']
+    handoffs = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('order', seat.name, seat.name)]
+    reports = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
+    if len(reports) > 1:
+        return None, None, 'more than one report on its request'
+    if len(replies) != len(handoffs) + len(reports) or len(handoffs) > 1:
+        return None, None, 'its request has another answer besides its handoff and its report'
+    if not reports or not handoffs:
+        return None, None, 'its request has no handoff and report from it'
+    report, handoff = reports[0], handoffs[0]
+    if report_id is not None and report.id != report_id or handoff_id is not None and handoff.id != handoff_id:
+        return None, None, 'its handoff or report is not the one the start was filed on'
+    named, why = handoff_refresh._statement(report, False, seat.ship, store, seat)
+    if why is not None:
+        return report, handoff, why
+    if named not in (handoff.id, handoff.short):
+        return report, handoff, 'its report does not name its open handoff'
+    if handoff.re != order.id or not order.at <= handoff.at <= report.at or not store.is_open(handoff):
+        return report, handoff, 'its report does not name its open handoff'
+    state = reading.state
+    if state is None or not reading.complete or state.last_input_at is None:
+        return report, handoff, 'its record does not prove its last turn'
+    if not compaction.posted_in_last_turn(state, handoff.at, report.at):
+        return report, handoff, 'its handoff and report are not both in its last turn'
+    try:
+        evidence = delivery_hold.publication(delivery_hold.load(seat.ship.runtime, seat.name), handoff.id)
+    except ShipError:
+        evidence = None
+    if (evidence is None or evidence.get('digest') != delivery_hold.digest(handoff)
+            or evidence.get('turn') != compaction._posting_turn(seat, record, reading)):
+        return report, handoff, 'its handoff is not proved posted from this turn'
+    return report, handoff, None
+
+
+def hold(seat, order, record, reading):
+    """The exact-turn gate an armed compaction start passes, for this answer: arm_uncertainty with no lift (the
+    counted-turn lift is the threshold's alone), the holds compaction.obstruction keeps, then the shared idle proof
+    with its second witness, and the screen. Its words, or None."""
+    from . import compaction, idle, pending, recovery, relaunch_intent
+    from .door import Door
+    state = reading.state
+    if (uncertain := compaction.arm_uncertainty(state, recovery.held(seat), Door(seat).screen())) is not None:
+        return uncertain
+    if recovery.held(seat) or pending.active(seat):
+        return 'recovery or delivery uncertainty; automatic fresh held'
+    if compaction.lifecycle_pending(seat.ship.runtime, seat.name):
+        return 'explicit lifecycle request pending or uncertain; automatic fresh held'
+    if reason := compaction.refresh_hold(seat):
+        return reason
+    if relaunch_intent.pending(seat):
+        return compaction.UNFINISHED
+    attempts, store = post.Attempts(seat.ship.runtime), post.Store(seat.ship.runtime)
+    if any(value in (None, 'pending', 'blind', 'queued') for value in attempts.latest(seat.name).values()):
+        return 'unconfirmed or queued post receipt; automatic fresh held'
+    if any(message.id != order.id for message in attempts.undelivered(store, seat.name)):
+        # The request itself is answered by the seat's own report, as the gate excludes its threshold request.
+        return 'incoming work has not reached the seat; automatic fresh held'
+    proved = idle.reading(seat)
+    if proved.hold is not None:
+        return f'{proved.hold.reason}; automatic fresh held'
+    screen = Door(seat).screen()
+    if (screen is None or screen.working is not False or screen.unknown or screen.interruption or screen.starting
+            or screen.box != '' or screen.queued):
+        return 'composer/queue not proved empty and idle'
+    return None
+
+
+def _tell(data, *, order, report, handoff, issuer, outcome, word):
+    data['told'] = dict(request=order, report=report, handoff=handoff, issuer=issuer, outcome=outcome, word=word)
+
+
+def step(seat, store, *, now=None):
+    """One look, on the service pass. Returns (order id, act name) for the caller to file after this returns, or None.
+
+    Under the seat's post: a filed act's outcome is read (and told once); otherwise its newest systems request is
+    decided once per exact set of replies, at the exact end of the posting turn. The act's name and every bound field
+    are saved before the caller files it."""
+    from . import auto_refresh, compaction
+    if not eligible(seat):
+        return None
+    runtime, now = seat.ship.runtime, now or datetime.now(timezone.utc)
+    with post.admission(runtime, seat.name):
+        data = load(runtime, seat.name)
+        filed = data.get('filed')
+        if filed is not None and filed.get('outcome') is None:
+            if _outcome(seat, data, filed, store, now):
+                save(runtime, seat.name, data)
+            return None  # one act at a time: while its outcome is open, nothing else is decided
+        order = request(seat, store)
+        if order is None or filed is not None and filed.get('id') == order.id:
+            return None  # its act settled: that request is never filed again, whatever its outcome
+        if auto_refresh._used(runtime, order.id):
+            return None  # spent by another act, its issuer's own qd fresh among them: that act reports its outcome
+        replies = store.replies(order)
+        if not any((reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP) for reply in replies):
+            return None  # nothing answered yet: no record is read for it
+        ids = sorted(reply.id for reply in replies)
+        seen = data.get('seen') or {}
+        if seen.get('request') == order.id and seen.get('replies') == ids:
+            return None  # these exact replies were decided once: never a second start nor a second wake on them
+        try:
+            record, reading, _ = compaction.current(seat)
+        except ShipError:
+            return None  # its record cannot be read now; the next pass looks again, and nothing is decided
+        if not reading.complete or reading.state.turn_open is not False:
+            return None  # the report waits for the exact end of its posting turn
+        data['seen'] = dict(request=order.id, replies=ids)
+        reports = [reply for reply in replies
+                   if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
+        common = dict(order=order.id, report=reports[-1].id, issuer=order.sender)
+        report, handoff, why = proof(seat, store, order, record, reading)
+        if why is not None:
+            if report is not None and report.body.strip() == _not_ready():
+                save(runtime, seat.name, data)
+                return None  # 'Not ready': the report itself tells its issuer, and the ship was asked nothing
+            outcome = 'duplicate' if why.startswith('more than one') else 'stale'
+            _tell(data, handoff=handoff.id if handoff is not None else None, outcome=outcome, word=why, **common)
+            save(runtime, seat.name, data)
+            return None
+        common['report'] = report.id
+        if (held := hold(seat, order, record, reading)) is not None:
+            _tell(data, handoff=handoff.id, outcome='refused', word=held, **common)
+            save(runtime, seat.name, data)
+            return None
+        name = auto_refresh._act_name(now, order.id)
+        data['filed'] = dict(id=order.id, act=name, filed=now.isoformat(), report=report.id, handoff=handoff.id,
+                             issuer=order.sender, launch=compaction.launch_key(seat), outcome=None)
+        save(runtime, seat.name, data)  # before it is filed: a restart finds it filed, never files it again
+        return order.id, name
+
+
+def file(seat, order_id, name) -> None:
+    """The existing counted act's request, filed by the service as its own act: why 'requested', asker the ship, with
+    the issuer, report, handoff and launch the journal saved first, under the name it saved. Never a caller proof.
+
+    Between the saved decision and this filing the seat may have exited and been started again (crew exit recovery):
+    under the seat's post, a launch that is no longer the saved one stops this request here, settled and told once,
+    and it is never filed. A launch that changes after the filing is refused by the act itself (bound)."""
+    from . import compaction, request_queue
+    runtime = seat.ship.runtime
+    with post.admission(runtime, seat.name):
+        data = load(runtime, seat.name)
+        filed = data.get('filed') or {}
+        if filed.get('id') != order_id or filed.get('act') != name or filed.get('outcome') is not None:
+            return
+        if compaction.launch_key(seat) != filed.get('launch'):
+            filed['outcome'] = 'refused'
+            _tell(data, order=order_id, report=filed.get('report'), handoff=filed.get('handoff'),
+                  issuer=filed.get('issuer'), outcome='refused', word=LAUNCH_CHANGED)
+            save(runtime, seat.name, data)
+            return
+    request_queue.enqueue(seat.ship.runtime, 'refresh', dict(
+        seat=seat.name, order=order_id, why=WHY, asker=post.SHIP, issuer=filed['issuer'], report=filed['report'],
+        handoff=filed['handoff'], launch=filed['launch']), name=name)
+
+
+def bound(seat, name, requested) -> str | None:
+    """Why the act named NAME may not act on REQUESTED (its issuer, report, handoff and launch), or None: it must be
+    exactly the act this journal saved and filed, for the seat's current launch."""
+    from . import compaction
+    try:
+        filed = load(seat.ship.runtime, seat.name).get('filed') or {}
+    except ShipError:
+        return 'its requested start journal cannot be read'
+    if (filed.get('act') != name or filed.get('outcome') is not None
+            or any(filed.get(key) != requested.get(key) for key in ('issuer', 'report', 'handoff', 'launch'))):
+        return 'it is not the start the ship filed for this request'
+    if compaction.launch_key(seat) != filed['launch']:
+        return 'its launch is not the launch the start was filed for'
+    return None
+
+
+def _outcome(seat, data, filed, store, now) -> bool:
+    """A filed act's outcome, from its use record or its own answer (auto_refresh._outcome): Systems is told once
+    where the act told nobody (refused before it saved a use, or never ran). Returns whether anything changed."""
+    from . import auto_refresh
+    outcome = auto_refresh._outcome(seat.ship.runtime, store, seat, filed, now)
+    if outcome in (None, 'answered', 'not-ready'):
+        return False  # the act waits or is under way; its use decides
+    filed['outcome'] = outcome
+    if outcome == 'done' or outcome != 'unknown' and auto_refresh._used(seat.ship.runtime, filed['id']):
+        return True  # it started, or its act saved a use and told its issuer itself: one notice, never two
+    why = auto_refresh._refusal(seat.ship.runtime, filed, seat.name) or {
+        'stale': 'its counted start found its handoff stale', 'refused-before-stop': 'its counted start was refused',
+        'refused': 'its counted start was refused', 'failed': 'its counted start failed',
+        'unknown': 'the outcome of its counted start is unknown'}.get(outcome, 'its counted start was refused')
+    _tell(data, order=filed['id'], report=filed.get('report'), handoff=filed.get('handoff'),
+          issuer=filed.get('issuer'), outcome='failed' if outcome in ('failed', 'unknown') else 'refused', word=why)
+    return True
+
+
+def _not_ready():
+    from .handoff_refresh import NOT_READY
+    return NOT_READY

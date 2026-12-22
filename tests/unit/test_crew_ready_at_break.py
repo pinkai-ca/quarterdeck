@@ -1,0 +1,432 @@
+"""A crew seat that reports ready at a break is started at that break, through gates that already exist.
+
+A threshold clearance arms the same gate as fresh-ready, at the exact end of its posting turn. A clean answer to a
+systems seat's request is started by the ship itself through the existing counted act, with the service as the actor
+and Systems as the issuer. Whatever is unproved or refused wakes the requester once and stops. Everything runs
+through the real service pass and compaction tick, on synthetic records (tests.compaction_shapes), and every name
+here is synthetic.
+"""
+
+from dataclasses import replace
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import (break_alert, compaction, delivery_hold, handoff_refresh, post, provenance, record_owner,
+                         request_queue, requested_start)
+from quarterdeck.harness.base import Join, Screen
+from quarterdeck.seat import Launched
+from quarterdeck.service import Service
+from quarterdeck.ship import Pool, SeatSpec, Session, Ship, ShipError
+from tests.compaction_shapes import AT, Native
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
+@pytest.fixture(params=['claude', 'codex'])
+def crew(tmp_path, monkeypatch, request):
+    """One crew seat set for refresh with a compaction mark, a systems seat and a desk, on a synthetic record; its
+    stop and start are stood in, as tests/unit/test_compaction_protocol.py does."""
+    program = request.param
+    spec = SeatSpec('worker', 'crew', 'engineering', program, ('synthetic',), fresh_after_compactions=2, refresh=True)
+    seats = {'worker': spec, 'systems': SeatSpec('systems', 'crew', 'systems', program, ('synthetic',)),
+             'desk': SeatSpec('desk', 'office', 'desk', program, ('synthetic',))}
+    ship = Ship(tmp_path/'ship', 'synthetic', 'operator', tmp_path, {'synthetic': Pool('synthetic', program)},
+                {'crew': Session('crew', 'Synthetic'), 'office': Session('office', 'Office', human=True)}, seats)
+    pane = SimpleNamespace(id='%1', pid=123, dead=False)
+    tmux = SimpleNamespace(pane=lambda _: pane, capture=lambda *a, **k: 'synthetic screen')
+    svc = Service(ship, tmux)
+    seat = svc.seat('worker')
+    seat.folder.mkdir(parents=True)
+    seat.trusted.mkdir(parents=True, exist_ok=True)
+    source = [Native(seat.home/'synthetic-record', program)]
+    monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=source[0].serial + 0.5))
+    route = provenance.provider_route(seat.pool)
+    Launched('%1', 123, AT.isoformat(), 'synthetic', None, [program], 'synthetic', harness=program,
+             start='1', provider_route=route).write(seat.trusted/'launch.json')
+
+    def pin():
+        (seat.trusted/'record').write_text(str(source[0].path))
+        record_owner.register(seat.trusted, source[0].path, program)
+        provenance.remember_launch(seat.trusted, source[0].path, seat.launched())
+    pin()
+    monkeypatch.setattr(seat, 'record', lambda: source[0].path)
+    monkeypatch.setattr(seat, 'join', lambda: Join(source[0].path))
+    monkeypatch.setattr(seat.harness, 'screen',
+                        lambda _: Screen('synthetic', '', working=seat.harness.state(source[0].path).turn_open))
+    calls, carried = [], []
+
+    def down():
+        calls.append('down')
+        return 'synthetic down'
+
+    def up(resume=True, *, observation=None, target=None):
+        first, messages = seat.first_message(resume_id=source[0].conversation if resume else None)
+        carried.append(messages)
+        calls.append('resume' if resume else 'fresh')
+        if not resume:
+            source[0] = Native(seat.home/f'synthetic-record-{len(calls)}', program, f'synthetic-successor-{len(calls)}')
+        Launched('%1', 123, (AT + timedelta(microseconds=len(calls))).isoformat(), 'synthetic',
+                 source[0].conversation if resume else None, [program], 'synthetic', harness=program, start='1',
+                 provider_route=route).write(seat.trusted/'launch.json')
+        pin()
+        return 'synthetic launch'
+    monkeypatch.setattr(seat, '_down', down)
+    monkeypatch.setattr(seat, '_up', up)
+    monkeypatch.setattr(svc, 'resolved_seats', lambda: [seat])
+    monkeypatch.setattr(svc, 'seat', lambda _name: seat)
+    monkeypatch.setattr(svc, 'systems_recipients', lambda _seat: ['systems'])
+    # The pane-ancestry proof of a post is stood in, as tests/unit/test_delivery_hold.py does.
+    monkeypatch.setattr(delivery_hold, '_seat', lambda ship, name: seat)
+    monkeypatch.setattr(delivery_hold, '_seat_at', lambda runtime, name: seat)
+    monkeypatch.setattr(request_queue, 'own_proof', lambda seat_name, origin: dict(
+        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='9'))
+    yield SimpleNamespace(svc=svc, seat=seat, source=source, calls=calls, carried=carried, program=program,
+                          store=svc.store, runtime=svc.runtime)
+    svc.ledger.close()
+
+
+def posted(w, kind, to, body, *, re):
+    """A post as qd post files it from the seat's own open turn: prepared, proved at drop time, then filed."""
+    message = w.store.prepare(kind, w.seat.name, to, body, re=re)
+    delivery_hold.prove(w.svc.ship, message)
+    w.store.write(message)
+    return message
+
+
+def to_ship(w):
+    return [m for m in w.store.all() if m.sender == post.SHIP and m.to == 'systems' and m.kind == 'report']
+
+
+def filed(w):
+    return [request_queue.load(path) for path in sorted((w.runtime / 'requests').glob('*.json'))]
+
+
+# --- A: the threshold clearance -----------------------------------------------------------------------------------
+
+def threshold(w):
+    w.source[0].compact()
+    compaction.tick(w.seat)
+    w.source[0].compact()
+    compaction.tick(w.seat)
+    return post.Message.from_json(compaction.load(w.runtime, w.seat.name)['request'])
+
+
+def clearance(w, request, *, protected='none open'):
+    w.source[0].call()
+    hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
+    report = posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: {protected}', re=request.id)
+    w.source[0].result()
+    return hand, report
+
+
+def test_a_clearance_waits_for_its_turn_then_arms_the_same_gate_and_starts_once(crew):
+    w = crew
+    request = threshold(w)
+    hand, _ = clearance(w, request)
+    compaction.tick(w.seat)
+    data = compaction.load(w.runtime, w.seat.name)
+    assert data['ready'] is None and data['attestation'] is None and not w.calls, 'an open turn waits'
+    w.source[0].finish()
+    compaction.tick(w.seat)
+    assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+    for _ in range(3):
+        compaction.tick(w.seat)
+    assert w.calls == ['down', 'fresh'], 'one start on one handoff'
+    assert w.store.is_open(hand)
+
+
+def test_a_clearance_after_an_explicit_attestation_is_not_a_second_arm(crew):
+    w = crew
+    request = threshold(w)
+    w.source[0].call()
+    hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
+    act = compaction.prepare_ready(w.seat, request.id, hand.id)
+    compaction.arm(w.seat, **act)
+    revision = compaction.load(w.runtime, w.seat.name)['attestation']['revision']
+    posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: none open', re=request.id)
+    w.source[0].result()
+    w.source[0].finish()
+    compaction.tick(w.seat)
+    assert w.calls == ['down', 'fresh']
+    data = compaction.load(w.runtime, w.seat.name)
+    assert (data.get('attestation') or {}).get('form') != 'clearance' and revision
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_a_refused_clearance_is_withdrawn_the_manual_route_stays_and_systems_is_told_once(crew, monkeypatch):
+    w = crew
+    request = threshold(w)
+    hand, report = clearance(w, request)
+    w.source[0].finish()
+    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'typed', working=False))
+    w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    assert not w.calls and data['ready'] is None and data['attestation'] is None
+    assert data['reserved'] == hand.id and hand.id not in data['used'], 'the reservation stays for the manual route'
+    assert data['reason'] == 'readiness refused: composer not empty'
+    assert data['break'] == dict(request=request.id, handoff=hand.id, report=report.id, outcome='refused',
+                                 word='composer not empty', issuer=post.SHIP)
+    [told] = to_ship(w)
+    assert 'composer not empty' in told.body and request.id in told.body and hand.id in told.body
+    for _ in range(3):
+        w.svc.compactions()
+    assert to_ship(w) == [told], 'once'
+    again = Service(w.svc.ship, w.svc.tmux)  # a restarted service reads the same alarm journal
+    again.resolved_seats = lambda: [w.seat]
+    again.systems_recipients = lambda _seat: ['systems']
+    again.compactions()
+    again.ledger.close()
+    assert to_ship(w) == [told], 'never twice across a restart'
+
+
+def test_two_clearances_arm_nothing_and_say_so_once(crew):
+    w = crew
+    request = threshold(w)
+    hand, _ = clearance(w, request)
+    w.source[0].call()
+    posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: finished', re=request.id)
+    w.source[0].result()
+    w.source[0].finish()
+    w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    assert not w.calls and data['ready'] is None and data['break']['outcome'] == 'duplicate'
+    w.svc.compactions()
+    assert len(to_ship(w)) == 1
+
+
+def test_a_clearance_whose_turn_took_new_input_is_stale_and_starts_nothing(crew):
+    w = crew
+    request = threshold(w)
+    clearance(w, request)
+    w.source[0].finish()
+    w.source[0].begin('Synthetic later work')  # a later turn: its input after the clearance
+    w.source[0].finish()
+    w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    assert not w.calls and data['ready'] is None
+    assert data['break']['outcome'] == 'stale' and len(to_ship(w)) == 1
+
+
+def test_a_persons_seat_stays_manual(crew):
+    w = crew
+    w.svc.ship.sessions['crew'] = Session('crew', 'Synthetic', human=True)  # the seat reads its session from here
+    request = threshold(w)
+    clearance(w, request)
+    w.source[0].finish()
+    for _ in range(2):
+        w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    assert not w.calls and data['ready'] is None and data['attestation'] is None and not to_ship(w)
+
+
+def test_an_explicit_arm_refusal_keeps_its_word_and_is_told_once(crew, monkeypatch):
+    w = crew
+    request = threshold(w)
+    w.source[0].call()
+    hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
+    act = compaction.prepare_ready(w.seat, request.id, hand.id)
+    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'typed', working=True))
+    with pytest.raises(ShipError, match='readiness cannot arm with queue/composer/recovery uncertainty: composer'):
+        compaction.arm(w.seat, **act)
+    data = compaction.load(w.runtime, w.seat.name)
+    assert data['break']['outcome'] == 'refused' and data['break']['word'] == 'composer not empty'
+    break_alert.step(w.svc, w.seat)
+    break_alert.step(w.svc, w.seat)
+    assert len(to_ship(w)) == 1 and 'composer not empty' in to_ship(w)[0].body
+
+
+# --- B: the ship's own counted start on a systems request --------------------------------------------------------
+
+def asked(w, *, sender='systems', body=None, subject=handoff_refresh.SUBJECT):
+    return w.store.new('order', sender, w.seat.name, body or handoff_refresh.request_text(False), subject=subject)
+
+
+def answered(w, request, *, protected='none open', handed='Handed on: none'):
+    w.source[0].call()
+    hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
+    report = posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: {protected}\n{handed}',
+                    re=request.id)
+    w.source[0].result()
+    return hand, report
+
+
+def test_a_clean_answer_files_the_existing_counted_act_once_with_both_names(crew):
+    w = crew
+    request = asked(w)
+    hand, report = answered(w, request)
+    w.svc.requested_starts()
+    assert filed(w) == [], 'an open turn waits'
+    w.source[0].finish()
+    w.svc.requested_starts()
+    assert filed(w) == [dict(kind='refresh', seat=w.seat.name, order=request.id, why='requested', asker=post.SHIP,
+                             issuer='systems', report=report.id, handoff=hand.id,
+                             launch=compaction.launch_key(w.seat))]
+    [path] = (w.runtime / 'requests').glob('*.json')
+    assert path.stem == requested_start.load(w.runtime, w.seat.name)['filed']['act'], 'filed under its saved name'
+    for _ in range(3):
+        w.svc.requested_starts()
+    assert len(list((w.runtime / 'requests').glob('*.json'))) == 1 and not to_ship(w), 'filed once, no wake'
+
+
+def test_the_filed_act_starts_it_and_tells_systems_and_the_desk(crew):
+    w = crew
+    request = asked(w)
+    hand, report = answered(w, request)
+    w.source[0].finish()
+    w.svc.requested_starts()
+    w.svc.requests()
+    assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+    [use] = [use for use in handoff_refresh.records(w.runtime) if use['order'] == request.id]
+    assert (use['phase'], use['why'], use['actor'], use['issuer'], use['report']) == (
+        'done', 'requested', post.SHIP, 'systems', report.id)
+    for name in ('systems', 'desk'):
+        lines = [m.body for m in w.store.all() if m.sender == post.SHIP and m.to == name]
+        assert any('starts fresh now' in line and 'systems asked for it' in line for line in lines), name
+        assert any('started fresh' in line for line in lines), name
+    w.svc.requested_starts()
+    assert w.calls == ['down', 'fresh'], 'never a second start'
+
+
+@pytest.mark.parametrize('case', ['wrong issuer', 'other words', 'superseded', 'used', 'prior answer',
+                                  'second report', 'not ready', 'protected', 'later turn', 'hand', 'person',
+                                  'off', 'before its launch'])
+def test_anything_unproved_files_nothing(crew, case, monkeypatch):
+    w = crew
+    if case == 'hand':
+        w.seat.spec = replace(w.seat.spec, role='hand')
+    if case == 'person':
+        w.svc.ship.sessions['crew'] = Session('crew', 'Synthetic', human=True)
+    if case == 'off':
+        w.seat.spec = replace(w.seat.spec, refresh=False)
+    if case == 'before its launch':
+        monkeypatch.setattr(post, 'now', lambda: AT - timedelta(minutes=1))
+    request = asked(w, sender='desk' if case == 'wrong issuer' else 'systems',
+                    body='Synthetic other words' if case == 'other words' else None)
+    if case == 'before its launch':
+        monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=w.source[0].serial + 0.5))
+    if case == 'prior answer':
+        w.store.new('answer', w.seat.name, 'systems', 'Synthetic early answer', re=request.id)
+    hand, report = answered(w, request, protected='open' if case == 'protected' else 'none open')
+    if case == 'superseded':
+        asked(w)
+    if case == 'second report':
+        posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: finished\nHanded on: none', re=request.id)
+    if case == 'not ready':
+        w.store.new('report', w.seat.name, post.SHIP, handoff_refresh.NOT_READY, re=request.id)
+    if case == 'used':
+        handoff_refresh._save(w.runtime, dict(version=1, seat=w.seat.name, order=request.id, handoff=hand.id,
+                                              phase='done', at=AT.isoformat(), launch=None, why='compactions'))
+    w.source[0].finish()
+    if case == 'later turn':
+        w.source[0].begin('Synthetic later work')
+        w.source[0].finish()
+    for _ in range(2):
+        w.svc.requested_starts()
+    assert filed(w) == [] and not w.calls, case
+    told = to_ship(w)
+    quiet = ('wrong issuer', 'other words', 'superseded', 'used', 'hand', 'person', 'off', 'before its launch')
+    assert len(told) == (0 if case in quiet else 1), (case, [m.body for m in told])
+
+
+def test_a_seat_without_a_compaction_mark_or_journal_is_still_started(crew):
+    w = crew
+    w.seat.spec = replace(w.seat.spec, fresh_after_compactions=None)
+    request = asked(w)
+    answered(w, request)
+    w.source[0].finish()
+    assert not compaction.path(w.runtime, w.seat.name).exists()
+    w.svc.requested_starts()
+    assert [item['why'] for item in filed(w)] == ['requested']
+
+
+def test_a_gate_hold_at_the_break_is_told_once_and_files_nothing(crew, monkeypatch):
+    w = crew
+    request = asked(w)
+    answered(w, request)
+    w.source[0].finish()
+    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'typed', working=False))
+    for _ in range(3):
+        w.svc.requested_starts()
+    assert filed(w) == []
+    [told] = to_ship(w)
+    assert 'composer not empty' in told.body and request.id in told.body
+
+
+def test_a_restart_between_saving_and_filing_is_unknown_once_and_never_filed(crew, monkeypatch):
+    w = crew
+    request = asked(w)
+    answered(w, request)
+    w.source[0].finish()
+    monkeypatch.setattr(requested_start, 'file', lambda *a, **k: None)  # the service stops before it files
+    w.svc.requested_starts()
+    data = requested_start.load(w.runtime, w.seat.name)
+    assert data['filed']['id'] == request.id and filed(w) == []
+    later = AT + timedelta(minutes=10)
+    for _ in range(3):
+        assert requested_start.step(w.seat, w.store, now=later) is None
+        break_alert.requested(w.svc, w.seat)
+    data = requested_start.load(w.runtime, w.seat.name)
+    assert data['filed']['outcome'] == 'unknown' and data['told']['outcome'] == 'failed'
+    assert filed(w) == [] and len(to_ship(w)) == 1
+
+
+def test_a_new_launch_between_the_decision_and_its_filing_stops_it_with_one_wake(crew, monkeypatch):
+    """Crew exit recovery can start the seat again between the saved decision and its filing: the old request stops
+    there, is told once in its own words, and is never filed nor started."""
+    w = crew
+    request = asked(w)
+    answered(w, request)
+    w.source[0].finish()
+    decided = requested_start.step(w.seat, w.store)
+    assert decided is not None and filed(w) == []
+    launched = w.seat.launched()
+    replace(launched, pid=launched.pid + 1).write(w.seat.trusted/'launch.json')  # the recovered launch
+    requested_start.file(w.seat, *decided)
+    for _ in range(3):
+        w.svc.requested_starts()
+    data = requested_start.load(w.runtime, w.seat.name)
+    assert filed(w) == [] and not w.calls
+    assert data['filed']['outcome'] == 'refused' and data['told']['word'] == requested_start.LAUNCH_CHANGED
+    [told] = to_ship(w)
+    assert requested_start.LAUNCH_CHANGED in told.body
+
+
+def test_an_explicit_start_by_systems_first_leaves_nothing_to_file(crew):
+    w = crew
+    request = asked(w)
+    hand, _ = answered(w, request)
+    w.source[0].finish()
+    handoff_refresh._save(w.runtime, dict(version=1, seat=w.seat.name, order=request.id, handoff=hand.id,
+                                          phase='starting', at=AT.isoformat(), launch=None, why='asked'))
+    w.svc.requested_starts()
+    assert filed(w) == [] and not to_ship(w)
+
+
+def test_the_act_refuses_what_it_was_not_filed_for(crew):
+    w = crew
+    request = asked(w)
+    hand, report = answered(w, request)
+    w.source[0].finish()
+    w.svc.requested_starts()
+    [path] = (w.runtime / 'requests').glob('*.json')
+    bound = dict(act=path.stem, issuer='systems', report=report.id, handoff=hand.id,
+                 launch=compaction.launch_key(w.seat))
+    assert handoff_refresh._requested_problem(w.seat, w.store, request.id, bound) is None
+    for key, value in (('act', 'synthetic-other-act'), ('issuer', 'desk'), ('report', 'rep-synthetic'),
+                       ('handoff', 'ord-synthetic'), ('launch', dict(bound['launch'], pid=999))):
+        assert handoff_refresh._requested_problem(w.seat, w.store, request.id, dict(bound, **{key: value})), key
+    w.source[0].begin('Synthetic later work')  # a later turn before the commit
+    w.source[0].finish()
+    assert handoff_refresh._requested_problem(w.seat, w.store, request.id, bound) is not None
+    assert handoff_refresh.act(w.svc, dict(seat=w.seat.name, order=request.id, why='requested', asker='systems',
+                                           issuer='systems', report=report.id)).startswith('refused:')
+
+
+def test_the_cli_offers_no_requested_reason():
+    from quarterdeck import cli
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(['refresh', 'worker', 'ord-synthetic', '--why', 'requested'])
+    assert parser.parse_args(['refresh', 'worker', 'ord-synthetic', '--why', 'asked']).why == 'asked'

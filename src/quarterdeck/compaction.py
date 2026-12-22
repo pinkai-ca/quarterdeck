@@ -740,27 +740,138 @@ def arm(seat, revision, report, binding):
                 or not open_handoff(runtime, data)
                 or post.Store(runtime).get(report_ref).to_json() != intent['report']):
             raise ShipError('readiness control is stale or does not name the exact seat attestation')
-        from . import recovery
-        from .door import Door
-        state, screen = reading.state, Door(seat).screen()
-        # The tool state is not asked here: the gate reads it once, after the turn has ended.
-        waiting = state.queue_error or state.queued or screen is not None and (screen.box != '' or screen.queued)
-        ignore = bool(waiting) and _counted_turn(seat, data, record, reading)
-        uncertain = arm_uncertainty(state, recovery.held(seat), screen, ignore_waiting=ignore)
+        uncertain = _arm_locked(seat, data, record, reading, intent, bound)
         if uncertain is not None:
-            # Kept against this exact attestation, which stays unarmed, in place of the provisional reason.
-            intent['refused'] = data['reason'] = f'readiness refused: {uncertain}'
+            if not seat.session.human:
+                _break(data, request=decode(data['request']).id, handoff=data.get('reserved'),
+                       report=decode(intent['report']).id, outcome='refused', word=uncertain, issuer=post.SHIP)
             save(runtime, seat.name, data)
-            raise ShipError('readiness cannot arm with queue/composer/recovery uncertainty')
-        intent.pop('refused', None)
-        if data.get('ready') != bound or data.get('manual_revision') != revision:
-            # A standing alert survives handoff publication. Only this turn's gate can offer the new arm.
-            data.pop('manual', None)
-            data.pop('manual_revision', None)
-        data['ready'] = bound
-        data['reason'] = 'manual-only readiness' if seat.session.human else 'ready; waiting for exact turn completion'
+            # The fixed class, then the word itself, so the request's answer keeps what refused it.
+            raise ShipError(f'readiness cannot arm with queue/composer/recovery uncertainty: {uncertain}')
         save(runtime, seat.name, data)
         return data['reason']
+
+
+def _arm_locked(seat, data, record, reading, intent, bound):
+    """The one arming decision, for the explicit attestation and the clearance alike, under the seat's post: the
+    waiting-input lift only where _counted_turn proves this turn, then arm_uncertainty. The word that refused it, kept
+    against this exact attestation (which stays unarmed), or None once armed."""
+    from . import recovery
+    from .door import Door
+    state, screen = reading.state, Door(seat).screen()
+    # The tool state is not asked here: the gate reads it once, after the turn has ended.
+    waiting = state.queue_error or state.queued or screen is not None and (screen.box != '' or screen.queued)
+    ignore = bool(waiting) and _counted_turn(seat, data, record, reading)
+    uncertain = arm_uncertainty(state, recovery.held(seat), screen, ignore_waiting=ignore)
+    if uncertain is not None:
+        # Kept against this exact attestation, which stays unarmed, in place of the provisional reason.
+        intent['refused'] = data['reason'] = f'readiness refused: {uncertain}'
+        return uncertain
+    intent.pop('refused', None)
+    told = data.get('break') if isinstance(data.get('break'), dict) else {}
+    if told.get('outcome') == 'refused' and told.get('report') == decode(intent['report']).id:
+        data.pop('break', None)  # the same attestation armed after all: its refusal no longer stands to be told
+    if data.get('ready') != bound or data.get('manual_revision') != intent['revision']:
+        # A standing alert survives handoff publication. Only this turn's gate can offer the new arm.
+        data.pop('manual', None)
+        data.pop('manual_revision', None)
+    data['ready'] = bound
+    data['reason'] = 'manual-only readiness' if seat.session.human else 'ready; waiting for exact turn completion'
+    return None
+
+
+def _break(data, *, request, handoff, report, outcome, word, issuer):
+    """The fallback's one standing record in this journal: what the requester is told, once (break_alert). A new
+    record replaces it, and the alarm journal's key keeps each one told only once, across a restart too."""
+    data['break'] = dict(request=request, handoff=handoff, report=report, outcome=outcome, word=word, issuer=issuer)
+
+
+def posted_in_last_turn(state, handoff_at, report_at) -> bool:
+    """The exact posting turn, from the record alone: its turn has ended, and its last completed turn is timed with
+    started <= input <= handoff <= report <= ended, no allowance: the shape the counted act's own stale check takes."""
+    last = state.completed_turns[-1] if state.completed_turns else None
+    given = state.last_input_at
+    return bool(state.turn_open is False and last is not None and last.timed and last.started is not None
+                and last.ended is not None and given is not None
+                and last.started <= given <= handoff_at <= report_at <= last.ended)
+
+
+def _clean_reports(store, name, request, handoff, clean):
+    """The seat's own reports to ship on REQUEST, filed at or after HANDOFF, that CLEAN reads as a clearance of that
+    exact handoff (its full or short id); and how many reports it filed there in all."""
+    reports = [reply for reply in store.replies(request) if reply.kind == 'report'
+               and (reply.sender, reply.to, reply.re) == (name, post.SHIP, request.id) and reply.at >= handoff.at]
+    return [report for report in reports if clean(report) in (handoff.id, handoff.short)], len(reports)
+
+
+def clearance_arm(seat, data, record, reading, store) -> None:
+    """A crew seat's exact two-line clearance on its own threshold request arms the same gate as fresh-ready.
+
+    Only for its reserved, open, own, unused handoff, with no attestation already standing, once per report, and only
+    once the posting turn has ended with handoff and report both in it (posted_in_last_turn). The report waits for that
+    exact end and waives nothing: the decision is _arm_locked's, the explicit route's own, and from there the tick's
+    gate (obstruction, the shared idle proof and its second witness, carried_handoff) decides as for any arm. A refusal,
+    a stale or a doubled clearance is recorded for the requester's one wake (_break). The caller holds the seat's post.
+    """
+    if seat.session.human or data.get('ready') or data.get('transition') or data.get('attestation') is not None:
+        return
+    request = _request(seat.name, data)
+    if request is None or not data.get('reserved') or data['reserved'] in data['used']:
+        return
+    try:
+        handoff = store.get(data['reserved'])
+    except ShipError:
+        return
+    if digest(handoff.to_json()) != data.get('handoff_digest') or not open_self_handoff(store, seat.name, handoff):
+        return
+    clean, filed = _clean_reports(store, seat.name, request, handoff, clear_report_handoff)
+    if not clean:
+        return
+    seen = data.get('clearance') if isinstance(data.get('clearance'), dict) else {}
+    ids = sorted(report.id for report in clean)
+    if seen.get('reports') == ids and seen.get('handoff') == handoff.id:
+        return  # each report is considered once: never a second arm, nor a second wake, on the same words
+    state = reading.state
+    if not reading.complete or state.turn_open is not False:
+        data['reason'] = 'clearance received; waiting for the exact end of its turn'
+        return
+    report = clean[-1]
+    data['clearance'] = dict(reports=ids, handoff=handoff.id)
+    common = dict(request=request.id, handoff=handoff.id, report=report.id, issuer=post.SHIP)
+    if len(clean) != 1 or filed != 1:
+        data['reason'] = 'more than one report on its request; not armed'
+        _break(data, outcome='duplicate', word='more than one report on its request', **common)
+        return
+    if not posted_in_last_turn(state, handoff.at, report.at):
+        data['reason'] = 'clearance not in its last turn; not armed'
+        _break(data, outcome='stale', word='its handoff and report are not both in its last turn', **common)
+        return
+    bound = binding(seat, data, reading)
+    intent = dict(revision=secrets.token_hex(16), binding=bound, report=report.to_json(), form='clearance')
+    data['attestation'] = intent
+    uncertain = _arm_locked(seat, data, record, reading, intent, bound)
+    if uncertain is not None:
+        # Nothing stands armed or attested on its words: the reservation and the clearance stay for the requester's
+        # own explicit fresh start, as before this route; the refusal stays in the reason and the one wake.
+        data['attestation'] = None
+        _break(data, outcome='refused', word=uncertain, **common)
+
+
+def gate_held(seat, data, reading, reason) -> None:
+    """Once per armed attestation, after its turn has ended: the gate holds it for REASON, so the requester is told
+    (_break, outcome 'held'). The arm stands, and the gate starts the seat by itself if the hold clears first. What the
+    gate leaves for manual fresh is the existing manual-fresh alert's (compaction_alert), never told twice."""
+    intent = data.get('attestation')
+    if (seat.session.human or not data.get('ready') or not isinstance(intent, dict) or reason.startswith(MANUAL)
+            or not reading.complete or reading.state.turn_open is not False
+            or data.get('held_revision') == intent.get('revision')):
+        return
+    request = _request(seat.name, data)
+    if request is None or not data.get('reserved'):
+        return
+    data['held_revision'] = intent.get('revision')
+    _break(data, request=request.id, handoff=data['reserved'], report=decode(intent['report']).id, outcome='held',
+           word=reason, issuer=post.SHIP)
 
 
 def manual_reading(seat, data):
@@ -776,10 +887,17 @@ def manual_reading(seat, data):
     if data.get('attestation') is not None or not data.get('request'):
         return None
     try:
-        asked = decode(data['request']).at
+        request = decode(data['request'])
+        asked = request.at
     except ShipError:
         return None
-    return NOT_ATTESTED if (post.now() - asked).total_seconds() >= ESCALATE_SECONDS else None
+    if (post.now() - asked).total_seconds() < ESCALATE_SECONDS:
+        return None
+    told = data.get('break') if isinstance(data.get('break'), dict) else {}
+    if told.get('request') == request.id and told.get('outcome') == 'refused' and told.get('word') in ARM_UNCERTAINTIES:
+        # It attested, by fresh-ready or its clearance, and arming refused: say so, never 'not attested'.
+        return f"{MANUAL}attested, but readiness refused: {told['word']}; choose an idle break"
+    return NOT_ATTESTED
 
 
 def obstruction(seat, data, record, reading):
@@ -917,7 +1035,11 @@ def manual_ready_refusal(seat, data, store, selected, screen, *, read_only=False
     if not handoff_refresh.threshold_reserves(seat, order, handoff, data):
         return 'threshold-not-reserved'
     report = decode(intent['report'])
-    if refusal(seat.name, data, report):
+    if intent.get('form') == 'clearance':
+        # Armed by the seat's own two-line clearance (clearance_arm): its words name this reserved handoff exactly.
+        if clear_report_handoff(report) not in (handoff.id, handoff.short) or handoff.id != data.get('reserved'):
+            return 'report-refused'
+    elif refusal(seat.name, data, report):
         return 'report-refused'
     if report.kind != 'report':
         return 'report-kind'
@@ -1383,7 +1505,7 @@ def tick(seat, *, store=None):
                 declared = load_ship(seat.ship.folder).seats.get(seat.name)
                 if declared is None or not declared.fresh_after_compactions:
                     return  # a declaration edit won admission before this tick's older view
-            _, reading, _ = proved_observation(data, observation)
+            record, reading, _ = proved_observation(data, observation)
             recover(runtime, data, seat.name)
             automatic = auto_refresh.eligible(seat)
             at_threshold = data['count'] >= seat.spec.fresh_after_compactions
@@ -1397,6 +1519,8 @@ def tick(seat, *, store=None):
             prepared = data.get('ready') or (data.get('attestation') or {}).get('binding')
             if prepared and not valid_binding(seat, data, reading, prepared):
                 release(data, 'readiness stale; prepare a new handoff and renew readiness')
+            if at_threshold and not automatic and not seat.session.human:
+                clearance_arm(seat, data, record, reading, store or post.Store(runtime))
             manual = manual_reading(seat, data) if at_threshold and not automatic else None
             data['manual'] = manual
             save(runtime, seat.name, data)
@@ -1428,6 +1552,7 @@ def tick(seat, *, store=None):
                 reason = obstruction(seat, data, record, reading)
                 if reason:
                     data['reason'] = reason
+                    gate_held(seat, data, reading, reason)
                     save(runtime, seat.name, data)
                     return
                 latest_record, latest_reading, latest_launch = current(seat)
