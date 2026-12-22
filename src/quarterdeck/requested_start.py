@@ -1,4 +1,4 @@
-"""The ship's own counted start of a crew seat at its break, on its systems seat's request (Pike, 22 December 2026).
+"""The ship's own counted start of a crew seat at its break, on its systems seat's request.
 
 A systems seat asks a crew seat for its handoff with the fixed request (handoff_refresh.SUBJECT and request_text). The
 seat answers in one turn: its handoff, an open order to itself re the request, and one clean report to ship. Until now

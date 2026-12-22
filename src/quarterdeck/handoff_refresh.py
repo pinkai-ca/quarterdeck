@@ -32,7 +32,7 @@ WAIT_SECONDS = 90.0
 REASONS = {'compactions': 'reason given: two or more compactions', 'plan-spent': 'reason given: its plan is spent',
            'asked': 'reason given: its operator asked for it',
            'requested': 'reason given: its systems seat asked for it, and it answered with a clean report'}
-# 'requested': the ship acts (the service files the act itself, compaction.requested_step) on a systems seat's request,
+# 'requested': the ship acts (the service files the act itself, requested_start.step) on a systems seat's request,
 # answered by the crew seat's one clean report; the act names both, and checks both again (_requested_problem).
 
 
