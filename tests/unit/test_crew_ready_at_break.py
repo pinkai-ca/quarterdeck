@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import (break_alert, compaction, delivery_hold, handoff_refresh, post, provenance, record_owner,
-                         request_queue, requested_start)
+                         relaunch_intent, request_queue, requested_start)
 from quarterdeck.harness.base import Join, Screen
 from quarterdeck.seat import Launched
 from quarterdeck.service import Service
@@ -153,6 +153,85 @@ def test_a_clearance_after_an_explicit_attestation_is_not_a_second_arm(crew):
     assert w.calls == ['down', 'fresh']
     data = compaction.load(w.runtime, w.seat.name)
     assert (data.get('attestation') or {}).get('form') != 'clearance' and revision
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_a_clearance_then_an_explicit_arm_in_its_turn_starts_once_through_the_tick_in_order(crew, monkeypatch):
+    """The two-line clearance first, then the seat's explicit fresh-ready --at-break in the same turn: the explicit arm
+    stands, and at the exact end of that turn the automatic compaction path in tick starts it once. The desk's before
+    notice is in the store before the stop begins, nothing says it succeeded until the start has returned, and the one
+    outcome follows; later ticks add nothing."""
+    w = crew
+    request = threshold(w)
+    w.source[0].call()
+    hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
+    cleared = posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: none open', re=request.id)
+    compaction.tick(w.seat)  # a service pass inside the turn: the clearance waits for the turn's exact end
+    data = compaction.load(w.runtime, w.seat.name)
+    assert data['ready'] is None and data['attestation'] is None and not w.calls
+    compaction.arm(w.seat, **compaction.prepare_ready(w.seat, request.id, hand.id))  # fresh-ready --at-break
+    data = compaction.load(w.runtime, w.seat.name)
+    assert data['ready'], 'armed in its open turn'
+    assert data['attestation'].get('form') != 'clearance', 'the explicit arm stands'
+    assert data['attestation']['report'] != cleared.to_json()
+    w.source[0].result()
+    w.source[0].finish()
+
+    events = []
+
+    def persisted(label):
+        """What the store and the use records hold on disk at this boundary, read afresh."""
+        lines = tuple(m.body for m in post.Store(w.runtime).all() if m.sender == post.SHIP and m.to == 'desk')
+        events.append((label, lines, tuple(use['phase'] for use in handoff_refresh.records(w.runtime))))
+
+    real_section, real_down, real_up = relaunch_intent.section, w.seat._relaunch_down, w.seat._up
+
+    def section(service, seat, kind, *, resume, **kwargs):
+        events.append(('section', kind, resume))
+        persisted('section entered')
+        return real_section(service, seat, kind, resume=resume, **kwargs)
+
+    def relaunch_down():
+        persisted('stop begins')
+        return real_down()
+
+    def up(resume=True, **kwargs):
+        persisted('start begins')
+        launched = real_up(resume, **kwargs)
+        persisted('start returned')  # the end of the start callback, the successor's launch written
+        return launched
+    monkeypatch.setattr(relaunch_intent, 'section', section)
+    monkeypatch.setattr(w.seat, '_relaunch_down', relaunch_down)
+    monkeypatch.setattr(w.seat, '_up', up)
+
+    compaction.tick(w.seat)
+    persisted('tick returned')
+
+    before, after = desk_lines(w)
+    starting, done = ('starting',), ('done',)
+    assert events == [('section', 'compaction', False),
+                      ('section entered', (before,), starting),
+                      ('stop begins', (before,), starting),
+                      ('start begins', (before,), starting),
+                      ('start returned', (before,), starting),
+                      ('tick returned', (before, after), done)]
+    assert w.calls == ['down', 'fresh'] and hand in w.carried[-1], 'one fresh start, carrying its own handoff'
+    desk = [m for m in w.store.all() if m.sender == post.SHIP and m.to == 'desk']
+    assert [(m.kind, m.to) for m in desk] == [('report', 'desk'), ('report', 'desk')]
+    assert before.startswith(f'{w.seat.name} starts fresh now') and hand.id in before and 'may be lost' in before
+    assert 'started fresh' in after and request.id in after
+    [use] = handoff_refresh.records(w.runtime)
+    assert (use['seat'], use['order'], use['handoff'], use['phase'], use['why'], use['route'], use['actor']) == (
+        w.seat.name, request.id, hand.id, 'done', 'compactions', 'compaction', post.SHIP)
+    assert use['notices'] == [before, after]
+    assert handoff_refresh.status(w.svc.ship, lambda _name: w.seat) == [], 'a settled crew start leaves no line'
+    assert w.store.is_open(hand)
+
+    for _ in range(3):
+        compaction.tick(w.seat)
+    assert w.calls == ['down', 'fresh'], 'no second start'
+    assert desk_lines(w) == [before, after], 'no second notice'
+    assert [u['phase'] for u in handoff_refresh.records(w.runtime)] == ['done']
 
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)
