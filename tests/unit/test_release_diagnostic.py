@@ -17,7 +17,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import copy_state, journal_generation, post, release_diagnostic as rd, release_rehearsal as rr
+from quarterdeck import copy_state, journal_generation, post, release_chain, release_diagnostic as rd
+from quarterdeck import release_rehearsal as rr
 from quarterdeck import ship as shipmod
 from quarterdeck.post_message import Message
 
@@ -564,16 +565,16 @@ def test_an_exception_in_the_script_is_closed_and_spent(case):
 
 def test_a_killed_run_stays_spent_until_reconciled_and_after(case, tmp_path, monkeypatch):
     case.approve()
-    real = rd._write_new
+    real = rd._publish
 
-    def write(path, value):  # the process ends inside its script: it never writes its closed record
+    def publish(path, value, identity, *args):  # the process ends inside its script: it never closes
         if path.name.endswith('.closed.json'):
             raise KeyboardInterrupt
-        real(path, value)
-    monkeypatch.setattr(rd, '_write_new', write)
+        real(path, value, identity, *args)
+    monkeypatch.setattr(rd, '_publish', publish)
     with pytest.raises(KeyboardInterrupt):
         case.run()
-    monkeypatch.setattr(rd, '_write_new', real)
+    monkeypatch.setattr(rd, '_publish', real)
     assert rd.status(case.origin, PROGRAM, CANDIDATE) == 'interrupted: spent, needs reconciliation'
     with pytest.raises(rr.Refused, match='never repeated'):
         case.run()
@@ -591,8 +592,8 @@ def interrupted(case):
     """A positively identified reservation with no closed record, as a killed run leaves one."""
     reserved, _ = rd.reservation(case.origin, PROGRAM, CANDIDATE)
     rd.prepared(case.origin, PROGRAM)
-    rd._write_new(reserved, dict(approval=APPROVAL_ID, operator='operator', run='diagnostic-' + '0' * 12,
-                                 reserved_at='2026-12-22T17:00:00+00:00', line='e' * 64))
+    rd._publish(reserved, dict(approval=APPROVAL_ID, operator='operator', run='diagnostic-' + '0' * 12,
+                               reserved_at='2026-12-22T17:00:00+00:00', line='e' * 64), None, rd.RESERVATION_BYTES)
     return reserved
 
 
@@ -688,34 +689,42 @@ def test_status_and_reconcile_check_their_labels_before_any_filesystem_use(case,
 
 # -- durability, the fresh declaration and the clock's last readings -----------------------------------------------
 
-def test_the_reservation_its_folder_and_the_folders_entry_are_synced_before_the_script(case, monkeypatch):
+def spies(monkeypatch, events):
+    """The release journal's writer and folder sync, recorded in order and still run."""
+    real_durable, real_folder = release_chain._durable, release_chain._fsync_directory
+    monkeypatch.setattr(release_chain, '_durable', lambda place, name, value, **kwargs: (
+        events.append(('publish', name)), real_durable(place, name, value, **kwargs))[1])
+    monkeypatch.setattr(release_chain, '_fsync_directory', lambda path: (
+        events.append(('folder', str(path))), real_folder(path))[1])
+
+
+def test_the_reservation_is_published_by_the_journal_writer_after_the_folder_and_before_the_script(case, monkeypatch):
     case.approve()
     events = []
-    real_sync, real_folder = os.fsync, rd._sync_folder
-    monkeypatch.setattr(os, 'fsync', lambda fd: (events.append(('file', os.readlink(f'/proc/self/fd/{fd}'))),
-                                                 real_sync(fd))[1])
-    monkeypatch.setattr(rd, '_sync_folder', lambda path: (events.append(('folder', str(path))), real_folder(path))[1])
+    spies(monkeypatch, events)
 
     def execute(code, path, authorized):
         events.append(('execute', None))
         return rd._execute(code, path, authorized)
     case.run(execute=execute)
-    reserved, _ = rd.reservation(case.origin, PROGRAM, CANDIDATE)
-    before = events[:events.index(('execute', None))]
-    assert ('file', str(reserved)) in before
-    assert ('folder', str(reserved.parent)) in before and ('folder', str(reserved.parent.parent)) in before
-    assert before.index(('file', str(reserved))) < len(before) - 2, 'the folder and its entry follow the record'
+    reserved, closed = rd.reservation(case.origin, PROGRAM, CANDIDATE)
+    assert events == [('folder', str(reserved.parent)), ('folder', str(reserved.parent.parent)),
+                      ('publish', reserved.name), ('execute', None), ('publish', closed.name)]
+    for path in (reserved, closed):
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        assert path.read_bytes() == release_chain.canonical(json.loads(path.read_bytes())) + b'\n', 'the journal form'
+    assert sorted(entry.name for entry in reserved.parent.iterdir()) == sorted([rd.LOCK, reserved.name, closed.name])
 
 
 def test_a_folder_an_earlier_cut_left_is_still_made_durable(case, monkeypatch):
     case.approve()
     reserved, _ = rd.reservation(case.origin, PROGRAM, CANDIDATE)
-    reserved.parent.mkdir(mode=0o700)  # made by an interrupted creation, never synced
-    synced = []
-    real = rd._sync_folder
-    monkeypatch.setattr(rd, '_sync_folder', lambda path: (synced.append(str(path)), real(path))[1])
+    reserved.parent.mkdir(mode=0o755)  # made by an interrupted creation, never synced, its mode not yet set
+    events = []
+    spies(monkeypatch, events)
     rd.prepared(case.origin, PROGRAM)
-    assert synced == [str(reserved.parent), str(reserved.parent.parent)]
+    assert events == [('folder', str(reserved.parent)), ('folder', str(reserved.parent.parent))]
+    assert os.stat(reserved.parent).st_mode & 0o777 == 0o700, "the journal writer's private folder"
 
 
 def test_a_sync_that_fails_before_the_reservation_refuses_and_runs_nothing(case, monkeypatch):
@@ -723,28 +732,81 @@ def test_a_sync_that_fails_before_the_reservation_refuses_and_runs_nothing(case,
 
     def failing(path):
         raise OSError('generated')
-    monkeypatch.setattr(rd, '_sync_folder', failing)
+    monkeypatch.setattr(release_chain, '_fsync_directory', failing)
     ran = []
     refused(case, 'cannot be made durable', execute=lambda *args: ran.append(True))
     assert ran == []
 
 
-def test_a_sync_that_fails_after_the_reservation_leaves_it_spent_and_runs_nothing(case, monkeypatch):
+def test_a_publication_that_fails_before_its_name_appears_spends_nothing(case, monkeypatch):
     case.approve()
-    real = rd._sync_folder
-    calls = []
 
-    def failing(path):
-        calls.append(path)
-        if len(calls) > 2:  # the two of prepared() pass; the reservation's own fail
-            raise OSError('generated')
-        real(path)
-    monkeypatch.setattr(rd, '_sync_folder', failing)
+    def failing(place, name, value, **kwargs):
+        (place / f'.{name}.0a0b0c0d.tmp').write_text('partial')  # what a cut inside the writer can leave
+        raise OSError('generated')
+    monkeypatch.setattr(release_chain, '_durable', failing)
+    ran = []
+    with pytest.raises(OSError):
+        case.run(execute=lambda *args: ran.append(True))
+    assert ran == [] and rd.status(case.origin, PROGRAM, CANDIDATE) == 'none', 'a temporary is never a record'
+    monkeypatch.undo()
+    case.stand_ins()
+    assert case.run()['verdict'] == 'clean', 'the leftover temporary does not stand in the way'
+
+
+def test_a_publication_that_fails_after_its_name_appears_stays_spent_and_runs_nothing(case, monkeypatch):
+    case.approve()
+    real = release_chain._durable
+
+    def failing(place, name, value, **kwargs):
+        real(place, name, value, **kwargs)
+        raise OSError('generated: the folder sync after the link')
+    monkeypatch.setattr(release_chain, '_durable', failing)
     ran = []
     with pytest.raises(OSError):
         case.run(execute=lambda *args: ran.append(True))
     assert ran == []
     assert rd.status(case.origin, PROGRAM, CANDIDATE) == 'interrupted: spent, needs reconciliation'
+
+
+def test_a_readback_that_differs_stays_spent_and_runs_nothing(case, monkeypatch):
+    case.approve()
+    monkeypatch.setattr(release_chain, '_read_json', lambda path: {})
+    ran = []
+    with pytest.raises(rr.Refused, match='read back is not the one written'):
+        case.run(execute=lambda *args: ran.append(True))
+    assert ran == []
+    reserved, _ = rd.reservation(case.origin, PROGRAM, CANDIDATE)
+    assert reserved.is_file(), 'the record stands: spent'
+
+
+def test_a_record_over_its_bound_or_into_another_folder_is_never_published(case):
+    case.approve()
+    where = rd.prepared(case.origin, PROGRAM)
+    path = where / f'{CANDIDATE}.json'
+    with pytest.raises(rr.Refused, match='exceeds its bound'):
+        rd._publish(path, dict(note='x' * rd.RESERVATION_BYTES), rd._identity(where), rd.RESERVATION_BYTES)
+    with pytest.raises(release_chain.FolderChanged):
+        rd._publish(path, dict(note='x'), (0, 0))
+    assert not os.path.lexists(path)
+    assert [entry.name for entry in where.iterdir()] == [], 'no temporary either'
+
+
+def test_an_existing_record_is_never_replaced(case):
+    where = rd.prepared(case.origin, PROGRAM)
+    path = where / f'{CANDIDATE}.closed.json'
+    rd._publish(path, dict(outcome='first'), rd._identity(where))
+    with pytest.raises(FileExistsError):
+        rd._publish(path, dict(outcome='second'), rd._identity(where))
+    assert json.loads(path.read_text()) == dict(outcome='first')
+
+
+def test_the_module_makes_no_sync_of_its_own():
+    import ast
+    tree = ast.parse(Path(rd.__file__).read_text())
+    calls = [node.func.attr for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
+    assert not {'fsync', 'fdatasync', 'sync_folder'} & set(calls)
 
 
 def test_the_reservation_reads_the_ship_file_again(case):

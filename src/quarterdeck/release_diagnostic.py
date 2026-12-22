@@ -14,9 +14,10 @@ in the ship file; without the table the route refuses whole). The approval holds
 
 Only the operator runs it, from the installed copy. Every binding is checked, then checked again under the
 diagnostics lock with the ship file read again, the clock read once more after those reads, and one reservation is
-written before the script runs: created exclusively and synced, with its folder and that folder's own entry in its
-parent synced too, so a cut at any later moment finds the candidate spent. A candidate has one diagnostic ever, an
-interrupted one stays spent, and nothing retries.
+published before the script runs by the release journal's own writer, as release_retest publishes its spend: whole
+and synced, linked to its name only where none stands, into the locked folder, then read back exactly, the folder
+and its entry in its parent synced too; a cut at any later moment finds the candidate spent. No sync is made here. A
+candidate has one diagnostic ever, an interrupted one stays spent, and nothing retries.
 
 The script contract. The reviewed script defines observe(authorized), called once from the exact bytes checked,
 compiled with its own compiler flags only and run as a real module registered under a fresh name while it runs. It
@@ -58,7 +59,7 @@ import stat
 import sys
 import types
 
-from . import release_rehearsal
+from . import release_chain, release_rehearsal
 from .release_rehearsal import Bundle, Evidence, LiveGate, Refused, Result
 
 DIAGNOSTICS = 'diagnostics'  # under release-rehearsals/<program>/: reservations, closed records and the lock
@@ -323,14 +324,6 @@ def reservation(origin, program: str, candidate: str) -> tuple[Path, Path]:
     return where / f'{candidate}.json', where / f'{candidate}.closed.json'
 
 
-def _sync_folder(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _private(path: Path) -> None:
     info = os.lstat(path)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
@@ -341,8 +334,8 @@ def _private(path: Path) -> None:
 
 def prepared(origin, program: str) -> Path:
     """The diagnostics folder, made if missing under the program's existing evidence folder (the spent claim needs
-    it), then synced, with its entry in that parent synced too: every time, so a creation a cut left unsynced is
-    made durable before anything runs. Any failure refuses."""
+    it), then synced, with its entry in that parent synced too, by the release journal's own folder sync: every time,
+    so a creation a cut left unsynced is made durable before anything runs. Any failure refuses."""
     where = reservation(origin, program, '0' * 64)[0].parent
     try:
         _private(where.parent)
@@ -351,8 +344,8 @@ def prepared(origin, program: str) -> Path:
         except FileExistsError:
             pass
         _private(where)
-        _sync_folder(where)
-        _sync_folder(where.parent)
+        release_chain._fsync_directory(where)
+        release_chain._fsync_directory(where.parent)
     except Refused:
         raise
     except OSError as error:
@@ -360,15 +353,32 @@ def prepared(origin, program: str) -> Path:
     return where
 
 
-def _write_new(path: Path, value: dict) -> None:
-    """Created exclusively, written, synced, and its folder and that folder's entry synced."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w') as stream:
-        json.dump(value, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    _sync_folder(path.parent)
-    _sync_folder(path.parent.parent)
+RESERVATION_BYTES = 4096  # the reservation's own reader bound (_reserved), within the journal's RECORD_BYTES
+
+
+def _identity(where: Path) -> tuple[int, int]:
+    """The locked diagnostics folder's device and inode: every record is published into that folder alone."""
+    info = os.lstat(where)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise Refused('the diagnostics folder is not a private folder of this user')
+    return info.st_dev, info.st_ino
+
+
+def _publish(path: Path, value: dict, identity: tuple[int, int] | None,
+             limit: int = release_chain.RECORD_BYTES) -> None:
+    """Published by the release journal's own writer (release_chain._durable, exclusive, as release_retest publishes
+    its spend): whole and synced in a temporary, linked to its name only where no file stands, the locked folder
+    (IDENTITY) synced; then read back exactly. Bound by LIMIT as well as the journal's own. Before the name appears
+    nothing is published; once it appears the record stands, so any later failure raises and is treated as spent."""
+    if len(release_chain.canonical(value)) + 1 > limit:  # the journal writes its canonical form and one newline
+        raise Refused('the record exceeds its bound')
+    release_chain._durable(path.parent, path.name, value, exclusive=True, expected=identity)
+    try:
+        found = release_chain._read_json(path)
+    except Exception:
+        raise Refused('the record cannot be read back') from None
+    if not release_chain._same(found, value):
+        raise Refused('the record read back is not the one written')
 
 
 def locked(where: Path):
@@ -500,22 +510,25 @@ def run(origin, message_id: str, path: Path, project: Path, *, rehearsal=None, e
     """Check every binding, reserve once under the lock with every binding checked again, then run the script."""
     found, _, _ = bindings(origin, message_id, path, project, rehearsal, env)
     rehearsal = rehearsal or release_rehearsal.adapter(found.program)
-    fd = locked(prepared(origin, found.program))
+    where = prepared(origin, found.program)
+    fd = locked(where)
     try:
+        identity = _identity(where)
         found, code, bundle = bindings(origin, message_id, path, project, rehearsal, env, fresh=True)  # again
         reserved, closed = reservation(origin, found.program, found.candidate)
         if os.path.lexists(reserved) or os.path.lexists(closed):
             raise Refused('this candidate has had its one diagnostic; it is never repeated')
         clock(found, 'reservation')  # once more, after the reads above
         name = 'diagnostic-' + secrets.token_hex(6)
-        _write_new(reserved, dict(approval=found.id, operator=env.get('QD_SEAT'), run=name,
-                                  reserved_at=_now().isoformat(timespec='seconds'), line=found.line_digest()))
+        _publish(reserved, dict(approval=found.id, operator=env.get('QD_SEAT'), run=name,
+                                reserved_at=_now().isoformat(timespec='seconds'), line=found.line_digest()),
+                 identity, RESERVATION_BYTES)
         before = release_rehearsal.fence(origin)
         authorized = Authorized(origin, found.program, bundle, name, Evidence(origin.runtime, found.program, name),
                                 found, rehearsal, env)
         outcome, returned = 'raised', None
         try:
-            clock(found, 'execution')
+            clock(found, 'execution')  # last, after the reservation was read back, before the script
             returned = (execute or _execute)(code, path, authorized)
             outcome = 'returned'
         except Refused:
@@ -533,7 +546,7 @@ def run(origin, message_id: str, path: Path, project: Path, *, rehearsal=None, e
                           paid_turns=gate.result.paid_turns if gate else 0, fence_unchanged=after == before,
                           left=left if counts(left) else None)
             record['verdict'], record['reasons'] = verdict(record)
-            _write_new(closed, record)
+            _publish(closed, record, identity)
         return record
     finally:
         os.close(fd)
@@ -649,6 +662,7 @@ def reconcile(origin, program: str, candidate: str, env=os.environ, base: Path |
         raise Refused('there is no interrupted diagnostic of this candidate to reconcile')
     fd = locked(reserved.parent)
     try:
+        identity = _identity(reserved.parent)
         if os.path.lexists(closed) or _reserved(reserved) is None:
             raise Refused('there is no positively identified interrupted diagnostic of this candidate to reconcile')
         root = (base or Path('/tmp')) / f'{release_rehearsal.ROOT_PREFIX}{os.getuid()}'
@@ -672,7 +686,7 @@ def reconcile(origin, program: str, candidate: str, env=os.environ, base: Path |
                       disposables_present=disposables, server_records_present=records,
                       processes='unproved', listeners='unproved', verdict='held',
                       reasons=['the run was interrupted; its processes were never recorded'])
-        _write_new(closed, record)
+        _publish(closed, record, identity)
         return record
     finally:
         os.close(fd)
