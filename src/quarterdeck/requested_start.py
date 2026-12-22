@@ -223,8 +223,10 @@ def step(seat, store, *, now=None):
             record, reading, _ = compaction.current(seat)
         except (ShipError, OSError):  # either way its break cannot be proved: decided below, never later
             record = reading = None
-        if reading is not None and reading.complete and reading.state.turn_open is True:
-            return None  # its posting turn is positively open: the report waits for its exact end
+        if reading is not None and reading.state is not None and reading.state.turn_open is True:
+            # The record positively shows its posting turn open (reading.complete is that turn's own end, never true
+            # here): the report waits for its exact end. An unknown or unreadable turn is decided below, once.
+            return None
         if reading is None or not reading.complete or reading.state.turn_open is not False:
             # Its break cannot be proved: never a later automatic attempt on this request; Systems is told once.
             data['decided'] = dict(request=order.id, outcome='unproved')

@@ -951,9 +951,11 @@ def clearance_arm(seat, data, record, reading, store) -> None:
     if seen.get('request') == request.id and seen.get('handoff') == handoff.id:
         return  # one terminal decision per request and handoff: later reports or restarts never reopen it
     state = reading.state
-    if reading.complete and state.turn_open is True:
+    if state is not None and state.turn_open is True:
+        # The record positively shows its posting turn open (reading.complete is that turn's own end, so it is never
+        # true here): the clearance waits for its exact end. An unknown or unreadable turn is decided below, once.
         data['reason'] = 'clearance received; waiting for the exact end of its turn'
-        return  # its posting turn is positively open: the clearance waits for its exact end
+        return
     ids = sorted(report.id for report in clean)
     report = clean[-1]
     data['clearance'] = dict(request=request.id, handoff=handoff.id, reports=ids)
@@ -1714,7 +1716,11 @@ def tick(seat, *, store=None):
                     return
                 # First every check, under the seat's ordinary post; then the one use record and the before line, sent
                 # to the desk while the seat's post is not held. Nothing is claimed yet, and a refusal spends nothing.
-                with post.admission(runtime, seat.name):
+                with ExitStack() as checks:
+                    try:
+                        checks.enter_context(post.admission(runtime, seat.name))
+                    except ship_locks.Busy:  # its acquisition alone, before any effect: nothing noticed, claimed or ended
+                        raise BusyHeld('fresh start', 'fresh start') from None
                     data = load(runtime, seat.name)
                     reason, _ = gate(data)
                     if reason:
