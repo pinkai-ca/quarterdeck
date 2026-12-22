@@ -10,18 +10,32 @@ in the ship file; without the table the route refuses whole). The approval holds
 - the spent run's cleanup: its receipt file's exact bytes, with 'left' exactly the four counts of
   release_rehearsal.left, each 0, and 'settled' exactly the keys the approval names, each True;
 - the installed copy that verifies all this (commit and package digest), and the reviewed script it runs (sha256);
-- one interval, at most MAX_INTERVAL long, within which the whole run, its teardown included, must fall.
+- one interval, at most MAX_INTERVAL long: nothing starts later than TEARDOWN_RESERVE before its end.
 
 Only the operator runs it, from the installed copy. Every binding is checked, then checked again under the
-diagnostics lock, and one durable reservation is written (O_EXCL, synced) before the script runs: a candidate has
-one diagnostic ever, an interrupted one stays spent, and nothing retries. The script gets one DiagnosticGate,
-LiveGate's own bind, admit and take with the reservation in place of the ordinary claim, the clock checked again at
-the launch and before each paid input. Nothing here counts toward qualification or touches the ordinary attempt,
-the program's release state, the qualification state, the ship file or any declaration; the same fence as a
-rehearsal's is read before and after. Reconciliation of an interrupted one records what a sweep can prove and
-nothing more, never clears the spend and never runs beside an active diagnostic.
+diagnostics lock with the ship file read again, the clock read once more after those reads, and one reservation is
+written before the script runs: created exclusively and synced, with its folder and that folder's own entry in its
+parent synced too, so a cut at any later moment finds the candidate spent. A candidate has one diagnostic ever, an
+interrupted one stays spent, and nothing retries.
 
-Commands, run by the operator with the installed copy's own python:
+The script contract. The reviewed script defines observe(authorized), called once from the exact bytes checked. It
+calls authorized.launch() once, immediately before its real launch: that check is consumed before it runs, even when
+it fails, and reads the approval, the ship's declaration, the operator, the clock, the installed copy and the
+current candidate again. It takes its one gate with authorized.gate(result), for this run's own live Result and the
+approved candidate only: LiveGate's own bind, admit and take, the reservation in place of the ordinary claim, admit
+refused before a passed launch check and refused a second time, the clock read again at admit and before each paid
+input. Its teardown may run past the cutoff. It returns a dict whose 'left' holds release_rehearsal.left's counts.
+
+The closure. Whatever the script does, a closed record follows on every path the process survives: what happened
+(returned, refused or raised), the launch check, the gate, its admission and paid turns, whether the fence (ship
+file, release claims and fleet) is unchanged, the four left counts as returned, and whether it ended inside the
+interval. Its verdict is 'clean' only when the script returned after a passed launch check, the fence is unchanged,
+all four counts are 0 and it ended in time; otherwise 'held', with each reason. A closed attempt is not a proved
+cleanup. A killed run has no closed record: status reads it as spent and unreconciled. Reconciliation, for a
+positively identified interrupted run only, never beside an active diagnostic or rehearsal, removes nothing: it
+records what the disposable root holds, closes the record as 'held' and never clears the spend.
+
+Commands, run by the operator with the installed copy's own python (run exits 0 only on 'clean'):
     python -I -m quarterdeck.release_diagnostic run --ship SHIP --approval ID --script PATH
     python -I -m quarterdeck.release_diagnostic status --ship SHIP --program P --candidate DIGEST
     python -I -m quarterdeck.release_diagnostic reconcile --ship SHIP --program P --candidate DIGEST
@@ -51,6 +65,7 @@ MAX_INTERVAL = timedelta(hours=2)
 TEARDOWN_RESERVE = timedelta(minutes=10)  # no launch and no paid input later than this before the interval's end
 LEFT_KEYS = ('folders', 'listeners', 'processes', 'sockets')  # release_rehearsal.left's own four counts
 MAX_FILE = 256 * 1024  # a claim or a receipt larger than an evidence file's bound is refused unread
+STATE_BYTES = 4 * 1024 * 1024  # the program's release state, read whole or refused
 SHA = r'[0-9a-f]{64}'
 NAME = r'[a-z0-9][a-z0-9.+-]{0,63}'  # release_rehearsal.LABEL
 KEY = r'[a-z][a-z0-9_]{0,63}'
@@ -115,16 +130,29 @@ def parse(message_id: str, body: str) -> Approval:
 
 # -- the bindings ------------------------------------------------------------------------------------------------
 
-def declared(origin):
-    """[release_diagnostic], or a refusal: without it the route is off."""
-    table = getattr(origin, 'release_diagnostic', None)
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def declaration(origin):
+    """[release_diagnostic] as the ship file holds it now, read again from disk."""
+    from . import ship as shipmod
+    try:
+        return shipmod.load(origin.folder).release_diagnostic
+    except Exception:
+        raise Refused('the ship file cannot be read again') from None
+
+
+def declared(origin, fresh: bool = False):
+    """[release_diagnostic], or a refusal: without it the route is off. FRESH reads the ship file again."""
+    table = declaration(origin) if fresh else getattr(origin, 'release_diagnostic', None)
     if table is None:
         raise Refused('this ship declares no [release_diagnostic]; the route is off')
     return table
 
 
-def operator_check(origin, env=os.environ) -> None:
-    table = declared(origin)
+def operator_check(origin, env=os.environ, fresh: bool = False) -> None:
+    table = declared(origin, fresh)
     if env.get('QD_SEAT') != table.operator:
         raise Refused('only the declared operator carries out a release diagnostic')
     named = env.get('QD_SHIP')
@@ -132,10 +160,10 @@ def operator_check(origin, env=os.environ) -> None:
         raise Refused("the operator's ship is not this ship")
 
 
-def approval(origin, message_id: str) -> Approval:
+def approval(origin, message_id: str, fresh: bool = False) -> Approval:
     """The stored approval by its exact full id, from the declared approver to the declared operator."""
     from . import post
-    table = declared(origin)
+    table = declared(origin, fresh)
     if not FULL_ID.fullmatch(message_id or ''):
         raise Refused('the approval is named by its exact full message id')
     try:
@@ -153,12 +181,11 @@ def approval(origin, message_id: str) -> Approval:
 
 
 def clock(found: Approval, stage: str, now=None) -> None:
-    """Inside the interval, with the teardown's reserve still ahead for a launch or a paid input."""
-    now = now or datetime.now(UTC)
+    """Inside the interval, with the teardown's reserve still ahead: every stage that may start something."""
+    now = now or _now()
     if now < found.start:
         raise Refused(f'{stage}: the approved interval has not begun')
-    reserve = TEARDOWN_RESERVE if stage in ('launch', 'input', 'reservation') else timedelta(0)
-    if now > found.end - reserve:
+    if now > found.end - TEARDOWN_RESERVE:
         raise Refused(f'{stage}: too late in the approved interval')
 
 
@@ -187,23 +214,31 @@ def installed(origin, found: Approval) -> None:
         raise Refused('this route runs only from the installed copy')
 
 
-def _exact(path: Path, size: int, digest: str, what: str) -> bytes:
-    """A regular file of this user, not a link, read once by its descriptor: exactly SIZE bytes with DIGEST."""
+def _read(path: Path, what: str, limit: int = MAX_FILE) -> bytes:
+    """A regular file of this user, not a link, opened without blocking and read once by its descriptor."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         raise Refused(f'the {what} is missing or not a plain file') from None
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_FILE:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > limit:
             raise Refused(f'the {what} is not a plain file of this user within its bound')
         data = b''
-        while chunk := os.read(fd, MAX_FILE + 1 - len(data)):
+        while chunk := os.read(fd, limit + 1 - len(data)):
             data += chunk
-            if len(data) > MAX_FILE:
-                break
+            if len(data) > limit:
+                raise Refused(f'the {what} exceeds its bound')
+    except OSError:
+        raise Refused(f'the {what} cannot be read') from None
     finally:
         os.close(fd)
+    return data
+
+
+def _exact(path: Path, size: int, digest: str, what: str) -> bytes:
+    """Exactly SIZE bytes with DIGEST, read as _read reads."""
+    data = _read(path, what)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         raise Refused(f'the {what} is not the approved bytes')
     return data
@@ -227,20 +262,28 @@ def spent(origin, found: Approval) -> None:
     if not isinstance(data, dict) or data.get('run') != found.claim_run:
         raise Refused("the receipt is not the spent run's")
     left, settled = data.get('left'), data.get('settled')
-    if (not isinstance(left, dict) or set(left) != set(LEFT_KEYS)
-            or any(type(left[key]) is not int or left[key] != 0 for key in LEFT_KEYS)):
+    if not zeros(left):
         raise Refused('the receipt does not show the four left counts, each 0')
     if (not isinstance(settled, dict) or set(settled) != set(found.settled)
             or any(settled[key] is not True for key in found.settled)):
         raise Refused('the receipt does not show the approved settled keys, each True')
 
 
+def counts(left) -> bool:
+    """Exactly release_rehearsal.left's four keys, each an int (never a bool)."""
+    return isinstance(left, dict) and set(left) == set(LEFT_KEYS) and all(type(left[key]) is int for key in LEFT_KEYS)
+
+
+def zeros(left) -> bool:
+    return counts(left) and all(left[key] == 0 for key in LEFT_KEYS)
+
+
 def current(origin, found: Approval, rehearsal=None) -> Bundle:
     """The program's current verified candidate is still the approved one, and its bundle verifies whole now."""
     path = origin.runtime / 'program-releases' / found.program / 'state.json'
     try:
-        state = json.loads(path.read_text())
-    except (OSError, ValueError):
+        state = json.loads(_read(path, "program's release state", STATE_BYTES))
+    except (Refused, ValueError):
         raise Refused("the program's release state cannot be read") from None
     candidate = state.get('candidate') if isinstance(state, dict) else None
     if not isinstance(candidate, dict) or candidate.get('bundle_digest') != found.candidate:
@@ -267,30 +310,96 @@ def script(path: Path, found: Approval, project: Path) -> bytes:
     return _exact(path, size, found.script, 'script')
 
 
-def folder(origin, program: str) -> Path:
-    path = origin.runtime / release_rehearsal.EVIDENCE / program / DIAGNOSTICS
-    for part in (path.parent.parent, path.parent, path):
-        part.mkdir(mode=0o700, exist_ok=True)
-        release_rehearsal._private_directory(part)
-    return path
-
-
 def reservation(origin, program: str, candidate: str) -> tuple[Path, Path]:
-    where = folder(origin, program)
+    """The reservation and closed record paths, after the program label and the full digest are checked; nothing is
+    read, made or opened."""
+    if not isinstance(program, str) or not re.fullmatch(NAME, program):
+        raise Refused('a diagnostic names its program by its label')
+    if not isinstance(candidate, str) or not re.fullmatch(SHA, candidate):
+        raise Refused('a diagnostic names its candidate by its full bundle digest')
+    where = origin.runtime / release_rehearsal.EVIDENCE / program / DIAGNOSTICS
     return where / f'{candidate}.json', where / f'{candidate}.closed.json'
+
+
+def _sync_folder(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _private(path: Path) -> None:
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise Refused(f'{path.name} is not a private folder of this user')
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        os.chmod(path, 0o700)
+
+
+def prepared(origin, program: str) -> Path:
+    """The diagnostics folder, made if missing under the program's existing evidence folder (the spent claim needs
+    it), then synced, with its entry in that parent synced too: every time, so a creation a cut left unsynced is
+    made durable before anything runs. Any failure refuses."""
+    where = reservation(origin, program, '0' * 64)[0].parent
+    try:
+        _private(where.parent)
+        try:
+            os.mkdir(where, 0o700)
+        except FileExistsError:
+            pass
+        _private(where)
+        _sync_folder(where)
+        _sync_folder(where.parent)
+    except Refused:
+        raise
+    except OSError as error:
+        raise Refused(f'the diagnostics folder cannot be made durable ({type(error).__name__})') from None
+    return where
+
+
+def _write_new(path: Path, value: dict) -> None:
+    """Created exclusively, written, synced, and its folder and that folder's entry synced."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _sync_folder(path.parent)
+    _sync_folder(path.parent.parent)
+
+
+def locked(where: Path):
+    """The diagnostics lock in WHERE, exclusive and never waited for; the open descriptor, or a refusal."""
+    try:
+        fd = os.open(where / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError:
+        raise Refused('the diagnostics lock cannot be opened') from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused('the diagnostics lock is not a plain file')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise Refused('a diagnostic of this program is active') from None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 # -- the run -----------------------------------------------------------------------------------------------------
 
 class DiagnosticGate(LiveGate):
     """LiveGate's own bind, admit and take, for the one approved candidate, with the reservation already taken in
-    place of the ordinary claim: admit never claims, and the clock and the bundle are checked again at the launch
-    and before every paid input."""
+    place of the ordinary claim: admit never claims, needs the passed launch check, is given once, and reads the
+    clock and the bundle again; take reads the clock again before every paid input."""
 
     def __init__(self, authorized: 'Authorized', result: Result):
         super().__init__(authorized.origin, authorized.rehearsal, result, authorized.bundle, None)
         self.authorized = authorized
         self.claimed = True  # the diagnostic's reservation, taken before the script started
+        self.admissions = 0
 
     def bind(self, side: str, bundle: Bundle) -> None:
         if side != 'candidate' or bundle.digest != self.candidate.digest:
@@ -298,7 +407,12 @@ class DiagnosticGate(LiveGate):
         super().bind(side, bundle)
 
     def admit(self, ran) -> None:
-        clock(self.authorized.approval, 'launch')
+        if self.authorized.launches != ['passed']:
+            raise Refused('a diagnostic admits only after its one launch check passed')
+        if self.admissions:
+            raise Refused('a diagnostic admits its launch once')
+        self.admissions += 1  # spent before the checks: a refused admission is never tried again
+        clock(self.authorized.approval, 'admit')
         release_rehearsal.recheck(self.candidate)
         super().admit(ran)
 
@@ -309,7 +423,8 @@ class DiagnosticGate(LiveGate):
 
 @dataclass
 class Authorized:
-    """What the reviewed script receives: the bound candidate, a fresh run and its evidence, and one gate."""
+    """What the reviewed script receives: the bound candidate, a fresh run and its evidence, one launch check and one
+    gate."""
 
     origin: object
     program: str
@@ -318,7 +433,27 @@ class Authorized:
     evidence: Evidence
     approval: Approval
     rehearsal: object
+    env: object = None
     gates: list = field(default_factory=list)
+    launches: list = field(default_factory=list)
+
+    def launch(self) -> None:
+        """Immediately before the script's real launch, once: consumed before it checks, so a failed check is never
+        tried again. The approval, the ship's declaration, the operator, the clock, the installed copy and the
+        current candidate are read again."""
+        if self.launches:
+            raise Refused('a diagnostic launches once')
+        self.launches.append('attempted')
+        operator_check(self.origin, self.env if self.env is not None else os.environ, fresh=True)
+        found = approval(self.origin, self.approval.id, fresh=True)
+        if found.line_digest() != self.approval.line_digest():
+            raise Refused('the approval changed since the reservation')
+        clock(found, 'launch')
+        installed(self.origin, found)
+        bundle = current(self.origin, found, self.rehearsal)
+        if bundle.digest != self.bundle.digest:
+            raise Refused('the candidate changed since the reservation')
+        self.launches[0] = 'passed'
 
     def gate(self, result: Result) -> DiagnosticGate:
         if self.gates:
@@ -329,10 +464,10 @@ class Authorized:
         return self.gates[0]
 
 
-def bindings(origin, message_id: str, path: Path, project: Path, rehearsal=None, env=os.environ):
+def bindings(origin, message_id: str, path: Path, project: Path, rehearsal=None, env=os.environ, fresh=False):
     """Every binding, in order; any failure refuses whole."""
-    operator_check(origin, env)
-    found = approval(origin, message_id)
+    operator_check(origin, env, fresh)
+    found = approval(origin, message_id, fresh)
     clock(found, 'reservation')
     installed(origin, found)
     code = script(path, found, project)
@@ -341,67 +476,61 @@ def bindings(origin, message_id: str, path: Path, project: Path, rehearsal=None,
     return found, code, bundle
 
 
-def _sync_folder(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _write_new(path: Path, value: dict) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w') as stream:
-        json.dump(value, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    _sync_folder(path.parent)
-
-
-def locked(origin, program: str):
-    """The diagnostics lock of PROGRAM, exclusive and never waited for; the open descriptor, or a refusal."""
-    fd = os.open(folder(origin, program) / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        raise Refused('a diagnostic of this program is active') from None
-    return fd
+def verdict(record: dict) -> tuple[str, list[str]]:
+    """'clean' only when everything closed is proved; otherwise 'held' with each reason."""
+    reasons = []
+    if record['outcome'] != 'returned':
+        reasons.append(f"the script {record['outcome']}")
+    if record['launch'] != 'passed':
+        reasons.append('no launch check passed')
+    if not record['fence_unchanged']:
+        reasons.append('the ship file, the release claims or the fleet changed')
+    if record['left'] is None:
+        reasons.append('the cleanup was not shown')
+    elif not zeros(record['left']):
+        reasons.append('the cleanup left something')
+    if not record['within_interval']:
+        reasons.append('it ended after the approved interval')
+    return ('held' if reasons else 'clean'), reasons
 
 
 def run(origin, message_id: str, path: Path, project: Path, *, rehearsal=None, env=os.environ, execute=None) -> dict:
     """Check every binding, reserve once under the lock with every binding checked again, then run the script."""
     found, _, _ = bindings(origin, message_id, path, project, rehearsal, env)
     rehearsal = rehearsal or release_rehearsal.adapter(found.program)
-    fd = locked(origin, found.program)
+    fd = locked(prepared(origin, found.program))
     try:
-        found, code, bundle = bindings(origin, message_id, path, project, rehearsal, env)  # again, under the lock
+        found, code, bundle = bindings(origin, message_id, path, project, rehearsal, env, fresh=True)  # again
         reserved, closed = reservation(origin, found.program, found.candidate)
         if os.path.lexists(reserved) or os.path.lexists(closed):
             raise Refused('this candidate has had its one diagnostic; it is never repeated')
+        clock(found, 'reservation')  # once more, after the reads above
         name = 'diagnostic-' + secrets.token_hex(6)
         _write_new(reserved, dict(approval=found.id, operator=env.get('QD_SEAT'), run=name,
-                                  reserved_at=datetime.now(UTC).isoformat(timespec='seconds'),
-                                  line=found.line_digest()))
+                                  reserved_at=_now().isoformat(timespec='seconds'), line=found.line_digest()))
         before = release_rehearsal.fence(origin)
         authorized = Authorized(origin, found.program, bundle, name, Evidence(origin.runtime, found.program, name),
-                                found, rehearsal)
+                                found, rehearsal, env)
         outcome, returned = 'raised', None
         try:
+            clock(found, 'execution')
             returned = (execute or _execute)(code, path, authorized)
             outcome = 'returned'
+        except Refused:
+            outcome = 'refused'
+            raise
         finally:
             after = release_rehearsal.fence(origin)
             gate = authorized.gates[0] if authorized.gates else None
-            ended = datetime.now(UTC)
+            ended = _now()
             left = returned.get('left') if isinstance(returned, dict) else None
             record = dict(outcome=outcome, run=name, ended_at=ended.isoformat(timespec='seconds'),
-                          within_interval=ended <= found.end, gate=gate is not None,
-                          admitted=bool(gate and getattr(gate, 'admitted', False)),
-                          paid_turns=gate.result.paid_turns if gate else 0,
-                          fence_unchanged=after == before,
-                          left=left if isinstance(left, dict) and set(left) == set(LEFT_KEYS)
-                          and all(type(value) is int for value in left.values()) else None)
+                          within_interval=ended <= found.end,
+                          launch=authorized.launches[0] if authorized.launches else 'not-taken',
+                          gate=gate is not None, admitted=bool(gate and getattr(gate, 'admitted', False)),
+                          paid_turns=gate.result.paid_turns if gate else 0, fence_unchanged=after == before,
+                          left=left if counts(left) else None)
+            record['verdict'], record['reasons'] = verdict(record)
             _write_new(closed, record)
         return record
     finally:
@@ -418,37 +547,63 @@ def _execute(code: bytes, path: Path, authorized: Authorized):
     return observe(authorized)
 
 
+RESERVED_KEYS = {'approval', 'operator', 'run', 'reserved_at', 'line'}
+RUN = re.compile(r'diagnostic-[0-9a-f]{12}')
+
+
+def _reserved(path: Path) -> dict | None:
+    """The reservation, positively identified, or None: a record that cannot be read whole stays spent."""
+    try:
+        data = json.loads(_read(path, 'reservation', 4096))
+    except (Refused, ValueError):
+        return None
+    if (not isinstance(data, dict) or set(data) != RESERVED_KEYS or not isinstance(data['run'], str)
+            or not RUN.fullmatch(data['run']) or not all(isinstance(value, str) for value in data.values())):
+        return None
+    return data
+
+
 def status(origin, program: str, candidate: str) -> str:
-    """'none', 'closed: <outcome>', or 'interrupted: spent, needs reconciliation'."""
+    """Read only: 'none', 'closed: <outcome>, <verdict>', 'interrupted: spent, needs reconciliation', or
+    'uncertain: spent' for a record that cannot be read whole."""
     reserved, closed = reservation(origin, program, candidate)
     if not os.path.lexists(reserved):
-        return 'none'
+        return 'uncertain: spent' if os.path.lexists(closed) else 'none'
+    if _reserved(reserved) is None:
+        return 'uncertain: spent'
     if not os.path.lexists(closed):
         return 'interrupted: spent, needs reconciliation'
     try:
-        return 'closed: ' + str(json.loads(closed.read_text()).get('outcome'))
-    except (OSError, ValueError):
-        return 'closed: unreadable'
+        data = json.loads(_read(closed, 'closed record'))
+        return f"closed: {data['outcome']}, {data['verdict']}"
+    except (Refused, ValueError, KeyError, TypeError):
+        return 'uncertain: spent'
 
 
-def reconcile(origin, program: str, candidate: str, env=os.environ, root: Path | None = None) -> dict:
-    """An interrupted diagnostic only, by the operator, never beside an active one or an active rehearsal: sweep the
-    disposable root, record what that proves, and close it. The spend stays; no new run is permitted."""
-    operator_check(origin, env)
-    fd = locked(origin, program)
+def reconcile(origin, program: str, candidate: str, env=os.environ, base: Path | None = None) -> dict:
+    """A positively identified interrupted diagnostic only, by the operator, never beside an active diagnostic or
+    rehearsal. It removes nothing: it records what the disposable root holds, closes the record as 'held' and
+    leaves the spend."""
+    reserved, closed = reservation(origin, program, candidate)
+    operator_check(origin, env, fresh=True)
+    if not os.path.isdir(reserved.parent) or os.path.islink(reserved.parent):
+        raise Refused('there is no interrupted diagnostic of this candidate to reconcile')
+    fd = locked(reserved.parent)
     try:
-        reserved, closed = reservation(origin, program, candidate)
-        if not os.path.lexists(reserved) or os.path.lexists(closed):
-            raise Refused('there is no interrupted diagnostic of this candidate to reconcile')
-        root = release_rehearsal.disposable_root(root)
-        with release_rehearsal.owned_root(root):
-            swept = release_rehearsal.sweep(root)
-            others = sorted(entry for entry in os.listdir(root) if entry != LOCK)
-        kept = sum(1 for entry in swept if not entry.get('removed'))
-        record = dict(outcome='interrupted', reconciled_at=datetime.now(UTC).isoformat(timespec='seconds'),
-                      swept=len(swept), kept=kept, root_otherwise_empty=not others,
-                      disposables_settled=kept == 0 and not others,
-                      processes='unproved', listeners='unproved')  # an interrupted run's processes were never recorded
+        if os.path.lexists(closed) or _reserved(reserved) is None:
+            raise Refused('there is no positively identified interrupted diagnostic of this candidate to reconcile')
+        root = (base or Path('/tmp')) / f'{release_rehearsal.ROOT_PREFIX}{os.getuid()}'
+        disposables = records = 0
+        if os.path.isdir(root) and not os.path.islink(root):
+            with release_rehearsal.owned_root(root):  # refused while a rehearsal owns it: never beside one
+                disposables = sum(1 for name in os.listdir(root)
+                                  if name.startswith((release_rehearsal.STARTUP_PREFIX, release_rehearsal.LIVE_PREFIX)))
+                servers = root / release_rehearsal.SERVERS
+                records = len(os.listdir(servers)) if os.path.isdir(servers) else 0
+        record = dict(outcome='interrupted', reconciled_at=_now().isoformat(timespec='seconds'),
+                      disposables_present=disposables, server_records_present=records,
+                      processes='unproved', listeners='unproved', verdict='held',
+                      reasons=['the run was interrupted; its processes were never recorded'])
         _write_new(closed, record)
         return record
     finally:
@@ -472,9 +627,10 @@ def main(argv=None) -> int:
     try:
         origin = shipmod.load(Path(args.ship))
         if args.verb == 'run':
-            project = origin.folder.parent.parent
-            print(json.dumps(run(origin, args.approval, Path(args.script), project)))
-        elif args.verb == 'status':
+            record = run(origin, args.approval, Path(args.script), origin.folder.parent.parent)
+            print(json.dumps(record))
+            return 0 if record['verdict'] == 'clean' else 1
+        if args.verb == 'status':
             print(status(origin, args.program, args.candidate))
         else:
             print(json.dumps(reconcile(origin, args.program, args.candidate)))
