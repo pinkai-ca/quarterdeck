@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -9,11 +10,12 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import accounting_gate, hand_transcripts, record_location, record_owner, trusted_files
+from quarterdeck.accounting_scope import records
 from quarterdeck.accounting_slices import Driver
 from quarterdeck.ledger import Ledger
 from .test_accounting_scoped_jobs import world  # noqa: F401
 from .test_accounting_slices import finish, rows
-from .test_accounting_stitched import ALPHA, fresh_start, full_then_retry, two_seats
+from .test_accounting_stitched import ALPHA, BETA, fresh_start, full_then_retry, two_seats
 from .test_hand_transcripts import retire, transcript, world as pi_hand
 
 
@@ -100,42 +102,112 @@ def test_only_the_retained_record_or_its_wal_changes_during_the_full_job(world, 
     assert not e.gate.allowed(e.service), 'the retry read the settled input'
 
 
-@pytest.mark.parametrize('case', ['shared', 'retired-seat', 'unknown', 'missing-source', 'missing-parent'])
-def test_a_retry_cannot_infer_ownership_from_the_hand_directory(world, case):
-    e = world
-    directory = e.paths[ALPHA].parent / 'sessions'
-    if case != 'missing-parent':
-        directory.mkdir()
-    path = directory / 'older.jsonl'
-    e.gate.records.add(str(path))
-    if case in ('missing-source', 'missing-parent'):
-        # A missing source adds a watch on its parent. A sibling arriving changes that watch alone.
-        e.inventory[0]['sources'].append((str(path), 'pi', None, False))
-        target = directory
-    else:
-        path.write_text('synthetic source')
-        target = path
+def observations(e, change):
+    """Keep the gate's actual four readings, including ones it rejects."""
+    pending = []
+    full_then_retry(e, during_full=[change], between=[lambda: pending.append(e.gate.partitions.pending)])
+    full, retry = pending[0]['readings']
+    assert full[2] == {BETA} and retry[2] == {ALPHA}
+    return [records(reading) for reading in (*full[:2], *retry[:2])]
 
-        if case == 'shared':
-            for item in e.inventory:
-                item['sources'].append((str(path), 'pi', None, False))
-        elif case == 'retired-seat':
-            e.db.execute('INSERT INTO turns VALUES (?,?)', (str(path), 'former-seat'))
-            e.db.commit()
 
-    def change():
-        if case == 'unknown':
-            path.write_text('changed synthetic source')
-        elif target == directory:
-            directory.mkdir(exist_ok=True)
-            (directory / 'later.jsonl').write_text('synthetic sibling')
-
-    # Even a steady key cannot be marked when its owners span the two jobs or include an absent seat.
-    full_then_retry(e, during_full=[change])
+def refused(e, target):
     p = e.gate.partitions
     assert p.dirty_owner(str(target)) is None
     assert p.refusal == ['record-owner'] and p.baseline is None
     assert e.gate.allowed(e.service) and e.gate.scope is None
+
+
+@pytest.mark.parametrize('case', ['unique', 'new', 'unlisted-retained', 'shared', 'retired-seat', 'unknown'])
+def test_only_one_job_can_mark_the_record_and_its_absent_wal(world, case):
+    e = world
+    path = e.paths[ALPHA].parent / 'earlier.jsonl'
+    physical = record_location.destination(path) if case == 'unlisted-retained' else path
+    physical.parent.mkdir(parents=True, exist_ok=True)
+    source = (str(path), 'pi', None, False)
+    if case != 'new':
+        physical.write_text('synthetic source')
+        e.gate.records.add(str(path))
+    if case in ('unique', 'shared'):
+        e.inventory[0]['sources'].append(source)
+    if case == 'shared':
+        e.inventory[1]['sources'].append(source)
+    if case == 'retired-seat':
+        e.db.execute('INSERT INTO turns VALUES (?,?)', (str(path), 'former-seat'))
+        e.db.commit()
+
+    def change():
+        if case == 'unknown':
+            path.write_text('changed synthetic source')
+        if case == 'new':
+            path.write_text('new synthetic source')
+            e.inventory[0]['sources'].append(source)  # discovered by the retry
+
+    first, last, before, after = observations(e, change)
+    key, wal = str(physical), str(physical) + '-wal'
+    assert before[key] == after[key] and before[wal] is after[wal] is None
+    if case == 'new':
+        assert {key, wal}.isdisjoint(first.keys() | last.keys())
+    else:
+        assert first[wal] is last[wal] is None
+        assert (first[key] == last[key]) == (case != 'unknown')
+    p = e.gate.partitions
+    if case in ('shared', 'retired-seat', 'unknown'):
+        # Even unchanged files and absent WALs lack coverage for split or retired owners.
+        refused(e, key)
+        assert p.dirty_owner(wal) is None
+    else:
+        assert e.gate.previous['stitched'] == 1 and not e.gate.allowed(e.service)
+        assert p.marks[key] == after[key] and p.marks[wal] is None
+        owner = None if case == 'unlisted-retained' else ALPHA
+        assert p.dirty_owner(key) == p.dirty_owner(wal) == owner
+
+
+@pytest.mark.parametrize('case', ['steady', 'sibling', 'missing-parent', 'target-appears', 'replaced',
+                                 'shared-parent', 'unknown'])
+def test_a_missing_session_dates_its_absence_by_its_parent(world, case):
+    e = world
+    directory = e.paths[ALPHA].parent / 'sessions'
+    if case != 'missing-parent':
+        directory.mkdir()
+        os.utime(directory, (1, 1))  # distinguish a sibling created in the same filesystem tick
+    path = directory / 'missing.jsonl'
+    e.gate.records.add(str(path))
+    if case != 'unknown':
+        e.inventory[0]['sources'].append((str(path), 'pi', None, False))
+    other = directory / 'another-missing.jsonl'
+    if case == 'shared-parent':
+        e.inventory[1]['sources'].append((str(other), 'pi', None, False))
+
+    def change():
+        if case == 'target-appears':
+            path.write_text('synthetic session')
+        elif case == 'replaced':
+            directory.rename(directory.with_name('previous'))
+            directory.mkdir()
+        elif case != 'steady':
+            directory.mkdir(exist_ok=True)
+            (directory / 'later.jsonl').write_text('synthetic sibling')
+
+    first, last, before, after = observations(e, change)
+    parent, key = str(directory), str(path)
+    p = e.gate.partitions
+    assert first[key] is None and last[key] == before[key] == after[key]
+    assert (after[key] is not None) == (case == 'target-appears')
+    assert p.dirty_owner(key) == (None if case == 'unknown' else ALPHA)
+    if case == 'shared-parent':
+        assert p.dirty_owner(str(other)) == BETA and after[str(other)] is None
+    if case == 'steady':
+        assert first[parent] == p.marks[parent] == after[parent] and p.marks[key] is None
+        assert not e.gate.allowed(e.service)
+        return
+    if case == 'target-appears':
+        assert parent in first and all(parent not in reading for reading in (last, before, after))
+    else:
+        assert first[parent] != last[parent] == before[parent] == after[parent]
+        if case == 'replaced':
+            assert first[parent][:2] != last[parent][:2]
+    refused(e, parent)
 
 
 @pytest.mark.parametrize('case', ['complete', 'reset', 'mixed', 'incomplete', 'refused'])
