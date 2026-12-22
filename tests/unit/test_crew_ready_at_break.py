@@ -25,6 +25,49 @@ from tests.compaction_shapes import AT, Native
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 
+class Successor(Native):
+    """A fresh start's record: Native's own rows, its times continuing after its predecessor's (from AFTER seconds past
+    AT), so neither its rows nor a later post go back in time across the start."""
+
+    def __init__(self, path, program, conversation, after):
+        self.base = after
+        super().__init__(path, program, conversation)
+
+    def add(self, kind, **values):
+        row = super().add(kind, **values)
+        row['timestamp'] = (AT + timedelta(seconds=self.base + self.serial)).isoformat()
+        self.flush()
+        return row
+
+
+def seconds(native):
+    """The record's newest row, in seconds past AT."""
+    return getattr(native, 'base', 0) + native.serial
+
+
+class Clock:
+    """post.now for these cases: half a second after the record's newest row, so a post falls inside the turn that row
+    belongs to, and strictly later by a microsecond at every reading, so no two postings share a time and none goes
+    back, across a fresh start too. pin() holds it at another moment for a case that needs one; release() returns it
+    to the record, never earlier than it has already read."""
+
+    def __init__(self, source):
+        self.source, self.pinned, self.offset, self.last = source, None, timedelta(0), None
+
+    def __call__(self):
+        base = (self.pinned if self.pinned is not None
+                else AT + timedelta(seconds=seconds(self.source[0]) + 0.5) + self.offset)
+        moment = base if self.last is None or base > self.last else self.last + timedelta(microseconds=1)
+        self.last = moment
+        return moment
+
+    def pin(self, moment):
+        self.pinned, self.last = moment, None  # before anything else is posted: the case's own earlier time
+
+    def release(self):
+        self.pinned = None
+
+
 @pytest.fixture(params=['claude', 'codex'])
 def crew(tmp_path, monkeypatch, request):
     """One crew seat set for refresh with a compaction mark, a systems seat and a desk, on a synthetic record; its
@@ -42,7 +85,8 @@ def crew(tmp_path, monkeypatch, request):
     seat.folder.mkdir(parents=True)
     seat.trusted.mkdir(parents=True, exist_ok=True)
     source = [Native(seat.home/'synthetic-record', program)]
-    monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=source[0].serial + 0.5))
+    clock = Clock(source)
+    monkeypatch.setattr(post, 'now', clock)
     route = provenance.provider_route(seat.pool)
     Launched('%1', 123, AT.isoformat(), 'synthetic', None, [program], 'synthetic', harness=program,
              start='1', provider_route=route).write(seat.trusted/'launch.json')
@@ -66,9 +110,12 @@ def crew(tmp_path, monkeypatch, request):
         first, messages = seat.first_message(resume_id=source[0].conversation if resume else None)
         carried.append(messages)
         calls.append('resume' if resume else 'fresh')
+        # The new launch after everything posted so far, and before the successor's first row.
+        started = seconds(source[0])
         if not resume:
-            source[0] = Native(seat.home/f'synthetic-record-{len(calls)}', program, f'synthetic-successor-{len(calls)}')
-        Launched('%1', 123, (AT + timedelta(microseconds=len(calls))).isoformat(), 'synthetic',
+            source[0] = Successor(seat.home/f'synthetic-record-{len(calls)}', program,
+                                  f'synthetic-successor-{len(calls)}', started)
+        Launched('%1', 123, (AT + timedelta(seconds=started + 0.75, microseconds=len(calls))).isoformat(), 'synthetic',
                  source[0].conversation if resume else None, [program], 'synthetic', harness=program, start='1',
                  provider_route=route).write(seat.trusted/'launch.json')
         pin()
@@ -84,7 +131,7 @@ def crew(tmp_path, monkeypatch, request):
     monkeypatch.setattr(request_queue, 'own_proof', lambda seat_name, origin: dict(
         pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='9'))
     yield SimpleNamespace(svc=svc, seat=seat, source=source, calls=calls, carried=carried, program=program,
-                          store=svc.store, runtime=svc.runtime)
+                          store=svc.store, runtime=svc.runtime, clock=clock)
     svc.ledger.close()
 
 
@@ -169,11 +216,18 @@ def test_a_clearance_then_an_explicit_arm_in_its_turn_starts_once_through_the_ti
     compaction.tick(w.seat)  # a service pass inside the turn: the clearance waits for the turn's exact end
     data = compaction.load(w.runtime, w.seat.name)
     assert data['ready'] is None and data['attestation'] is None and not w.calls
-    compaction.arm(w.seat, **compaction.prepare_ready(w.seat, request.id, hand.id))  # fresh-ready --at-break
+    act = compaction.prepare_ready(w.seat, request.id, hand.id)  # fresh-ready --at-break
+    compaction.arm(w.seat, **act)
     data = compaction.load(w.runtime, w.seat.name)
     assert data['ready'], 'armed in its open turn'
     assert data['attestation'].get('form') != 'clearance', 'the explicit arm stands'
-    assert data['attestation']['report'] != cleared.to_json()
+    attested = w.store.get(act['report'])
+    assert attested.id != cleared.id and data['attestation']['report'] == attested.to_json()
+    assert request.at < hand.at < cleared.at < attested.at, 'request, handoff and both reports at distinct times'
+    armed = (data['ready'], data['attestation'])
+    compaction.tick(w.seat)  # another service pass inside the same turn: the explicit arm survives it
+    data = compaction.load(w.runtime, w.seat.name)
+    assert (data['ready'], data['attestation']) == armed and not w.calls and not desk_lines(w)
     w.source[0].result()
     w.source[0].finish()
 
@@ -324,7 +378,7 @@ def test_a_gate_refusal_after_its_turn_is_final_with_one_wake_and_no_manual_fres
     monkeypatch.setattr(compaction, 'obstruction', lambda *a, **k: 'synthetic hold')
     w.svc.compactions()
     monkeypatch.setattr(compaction, 'obstruction', gate)  # the hold clears: nothing starts by itself
-    monkeypatch.setattr(post, 'now', lambda: AT + timedelta(hours=1))  # past the manual-fresh alert's bound
+    w.clock.offset += timedelta(hours=1)  # past the manual-fresh alert's bound, still moving on
     for _ in range(3):
         w.svc.compactions()
     data = compaction.load(w.runtime, w.seat.name)
@@ -700,11 +754,11 @@ def test_anything_unproved_files_nothing(crew, case, monkeypatch):
     if case == 'off':
         w.seat.spec = replace(w.seat.spec, refresh=False)
     if case == 'before its launch':
-        monkeypatch.setattr(post, 'now', lambda: AT - timedelta(minutes=1))
+        w.clock.pin(AT - timedelta(minutes=1))
     request = asked(w, sender='desk' if case == 'wrong issuer' else 'systems',
                     body='Synthetic other words' if case == 'other words' else None)
     if case == 'before its launch':
-        monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=w.source[0].serial + 0.5))
+        w.clock.release()
     if case == 'prior answer':
         w.store.new('answer', w.seat.name, 'systems', 'Synthetic early answer', re=request.id)
     hand, report = answered(w, request, protected='open' if case == 'protected' else 'none open')
