@@ -18,7 +18,8 @@ written before the script runs: created exclusively and synced, with its folder 
 parent synced too, so a cut at any later moment finds the candidate spent. A candidate has one diagnostic ever, an
 interrupted one stays spent, and nothing retries.
 
-The script contract. The reviewed script defines observe(authorized), called once from the exact bytes checked. It
+The script contract. The reviewed script defines observe(authorized), called once from the exact bytes checked,
+compiled with its own compiler flags only and run as a real module registered under a fresh name while it runs. It
 calls authorized.launch() once, immediately before its real launch: that check is consumed before it runs, even when
 it fails, and reads the approval, the ship's declaration, the operator, the clock, the installed copy and the
 current candidate again. It takes its one gate with authorized.gate(result), for this run's own live Result and the
@@ -55,6 +56,7 @@ import re
 import secrets
 import stat
 import sys
+import types
 
 from . import release_rehearsal
 from .release_rehearsal import Bundle, Evidence, LiveGate, Refused, Result
@@ -448,11 +450,11 @@ class Authorized:
         found = approval(self.origin, self.approval.id, fresh=True)
         if found.line_digest() != self.approval.line_digest():
             raise Refused('the approval changed since the reservation')
-        clock(found, 'launch')
         installed(self.origin, found)
         bundle = current(self.origin, found, self.rehearsal)
         if bundle.digest != self.bundle.digest:
             raise Refused('the candidate changed since the reservation')
+        clock(found, 'launch')  # last: the slower checks above cannot make a passed check late
         self.launches[0] = 'passed'
 
     def gate(self, result: Result) -> DiagnosticGate:
@@ -537,14 +539,29 @@ def run(origin, message_id: str, path: Path, project: Path, *, rehearsal=None, e
         os.close(fd)
 
 
+SCRIPT_MODULE = 'quarterdeck_release_diagnostic_script_'
+
+
 def _execute(code: bytes, path: Path, authorized: Authorized):
-    """Exactly the bytes read and checked, compiled and run once; the script's observe(authorized) is called once."""
-    space = {'__name__': 'release_diagnostic_script', '__file__': str(path)}
-    exec(compile(code, str(path), 'exec'), space)
-    observe = space.get('observe')
-    if not callable(observe):
-        raise Refused('the script defines no observe(authorized)')
-    return observe(authorized)
+    """Exactly the bytes read and checked, compiled on their own (no future flag of this module is inherited) and run
+    once as a real module registered under its own fresh name while it runs, so what reads a class's module (a
+    dataclass's postponed annotations) finds it; observe(authorized) is called once. sys.modules is restored on every
+    exit."""
+    name = SCRIPT_MODULE + secrets.token_hex(6)
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    if name in sys.modules:
+        raise Refused('the script module name is taken')
+    sys.modules[name] = module
+    try:
+        exec(compile(code, str(path), 'exec', dont_inherit=True), module.__dict__)
+        observe = module.__dict__.get('observe')
+        if not callable(observe):
+            raise Refused('the script defines no observe(authorized)')
+        return observe(authorized)
+    finally:
+        if sys.modules.get(name) is module:
+            del sys.modules[name]
 
 
 RESERVED_KEYS = {'approval', 'operator', 'run', 'reserved_at', 'line'}
@@ -563,16 +580,40 @@ def _reserved(path: Path) -> dict | None:
     return data
 
 
+def _unheld(where: Path) -> bool | None:
+    """Whether no process holds the diagnostics lock: True when a shared lock is had at once (and let go), False when
+    one is held, None when the lock file is absent or not a plain file. Nothing is made or written."""
+    try:
+        fd = os.open(where / LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(fd)
+
+
 def status(origin, program: str, candidate: str) -> str:
-    """Read only: 'none', 'closed: <outcome>, <verdict>', 'interrupted: spent, needs reconciliation', or
-    'uncertain: spent' for a record that cannot be read whole."""
+    """Read only: 'none'; 'closed: <outcome>, <verdict>'; for a reservation with no closed record, 'active: spent'
+    while its run holds the lock, 'interrupted: spent, needs reconciliation' only when no process holds it, else
+    'unclosed: spent, not proved interrupted'; 'uncertain: spent' for a record that cannot be read whole."""
     reserved, closed = reservation(origin, program, candidate)
     if not os.path.lexists(reserved):
         return 'uncertain: spent' if os.path.lexists(closed) else 'none'
     if _reserved(reserved) is None:
         return 'uncertain: spent'
     if not os.path.lexists(closed):
-        return 'interrupted: spent, needs reconciliation'
+        unheld = _unheld(reserved.parent)
+        if unheld is False:
+            return 'active: spent'
+        return 'interrupted: spent, needs reconciliation' if unheld else 'unclosed: spent, not proved interrupted'
     try:
         data = json.loads(_read(closed, 'closed record'))
         return f"closed: {data['outcome']}, {data['verdict']}"
@@ -580,10 +621,28 @@ def status(origin, program: str, candidate: str) -> str:
         return 'uncertain: spent'
 
 
+def _kind(path: Path) -> str:
+    """'absent' (proved by lstat), 'folder' (a real folder of this user, not a link), or 'unsuitable'."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return 'absent'
+    except OSError:
+        return 'unsuitable'
+    return 'folder' if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() else 'unsuitable'
+
+
+def _listing(path: Path) -> list[str] | None:
+    try:
+        return os.listdir(path)
+    except OSError:
+        return None
+
+
 def reconcile(origin, program: str, candidate: str, env=os.environ, base: Path | None = None) -> dict:
     """A positively identified interrupted diagnostic only, by the operator, never beside an active diagnostic or
-    rehearsal. It removes nothing: it records what the disposable root holds, closes the record as 'held' and
-    leaves the spend."""
+    rehearsal. It removes nothing: it records what the disposable root holds, a count only from a real listing or a
+    proved absence and 'unknown' otherwise, closes the record as 'held' and leaves the spend."""
     reserved, closed = reservation(origin, program, candidate)
     operator_check(origin, env, fresh=True)
     if not os.path.isdir(reserved.parent) or os.path.islink(reserved.parent):
@@ -593,13 +652,22 @@ def reconcile(origin, program: str, candidate: str, env=os.environ, base: Path |
         if os.path.lexists(closed) or _reserved(reserved) is None:
             raise Refused('there is no positively identified interrupted diagnostic of this candidate to reconcile')
         root = (base or Path('/tmp')) / f'{release_rehearsal.ROOT_PREFIX}{os.getuid()}'
-        disposables = records = 0
-        if os.path.isdir(root) and not os.path.islink(root):
+        disposables = records = 'unknown'
+        kind = _kind(root)
+        if kind == 'absent':
+            disposables = records = 0
+        elif kind == 'folder':
             with release_rehearsal.owned_root(root):  # refused while a rehearsal owns it: never beside one
-                disposables = sum(1 for name in os.listdir(root)
-                                  if name.startswith((release_rehearsal.STARTUP_PREFIX, release_rehearsal.LIVE_PREFIX)))
+                names = _listing(root)
+                if names is not None:
+                    disposables = sum(1 for name in names
+                                      if name.startswith((release_rehearsal.STARTUP_PREFIX, release_rehearsal.LIVE_PREFIX)))
                 servers = root / release_rehearsal.SERVERS
-                records = len(os.listdir(servers)) if os.path.isdir(servers) else 0
+                found = _kind(servers)
+                if found == 'absent':
+                    records = 0
+                elif found == 'folder' and (listed := _listing(servers)) is not None:
+                    records = len(listed)
         record = dict(outcome='interrupted', reconciled_at=_now().isoformat(timespec='seconds'),
                       disposables_present=disposables, server_records_present=records,
                       processes='unproved', listeners='unproved', verdict='held',

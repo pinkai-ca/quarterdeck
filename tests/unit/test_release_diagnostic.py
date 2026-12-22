@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -880,3 +881,124 @@ def test_the_table_names_two_declared_different_seats(drydock):
 def test_a_malformed_table_refuses_loading(drydock, table, match):
     with pytest.raises(shipmod.ShipError, match=match):
         declare(drydock, table)
+
+
+# -- the script loader: a real transient module, the script's own compiler flags, sys.modules restored ------------
+
+POSTPONED = '''from __future__ import annotations
+import dataclasses
+import sys
+from typing import ClassVar
+
+
+@dataclasses.dataclass
+class Stamp:
+    at: int
+    count: int = 0
+    kind: ClassVar[str] = 'stamp'
+
+
+def observe(authorized):
+    return dict(fields=[item.name for item in dataclasses.fields(Stamp)], value=Stamp(1, 2).count,
+                registered=sys.modules[__name__].Stamp is Stamp, name=__name__, annotation=Stamp.__annotations__['at'])
+'''
+EAGER = POSTPONED.replace('from __future__ import annotations\n', '')
+
+
+def scripts() -> list[str]:
+    return [name for name in sys.modules if name.startswith(rd.SCRIPT_MODULE)]
+
+
+def test_a_script_with_postponed_annotations_loads_its_dataclass_as_a_real_module(tmp_path):
+    found = rd._execute(POSTPONED.encode(), tmp_path / 'observe.py', SimpleNamespace())
+    assert found['fields'] == ['at', 'count'] and found['value'] == 2, 'its ClassVar is read through its module'
+    assert found['registered'] is True and found['name'].startswith(rd.SCRIPT_MODULE)
+    assert found['annotation'] == 'int', "the script's own future import holds"
+    assert not scripts(), 'the module is gone once it returned'
+
+
+def test_a_script_inherits_no_compiler_flag_of_the_runner(tmp_path):
+    found = rd._execute(EAGER.encode(), tmp_path / 'observe.py', SimpleNamespace())
+    assert found['annotation'] is int, "the runner's own postponed annotations are not the script's"
+    assert found['fields'] == ['at', 'count']
+
+
+@pytest.mark.parametrize('body, raised', [
+    (POSTPONED.replace("    return dict(", "    raise RuntimeError('generated')\n    return dict("), RuntimeError),
+    ('VALUE = 1\n', rr.Refused),
+    ('raise KeyboardInterrupt\n', KeyboardInterrupt),
+])
+def test_sys_modules_is_restored_on_every_exit(tmp_path, body, raised):
+    with pytest.raises(raised):
+        rd._execute(body.encode(), tmp_path / 'observe.py', SimpleNamespace())
+    assert not scripts()
+
+
+def test_the_approved_run_loads_a_postponed_dataclass_script(case):
+    case.script.write_text(POSTPONED + (
+        '\n\n_inner = observe\n\n\ndef observe(authorized):\n    authorized.launch()\n'
+        "    assert _inner(authorized)['fields'] == ['at', 'count']\n"
+        '    return dict(left=dict(folders=0, listeners=0, processes=0, sockets=0))\n'))
+    case.approve()
+    record = case.run()
+    assert record['outcome'] == 'returned' and record['verdict'] == 'clean'
+
+
+# -- the launch check reads the clock last; status tells an active run from a proved interruption ------------------
+
+def test_the_launch_check_reads_the_clock_after_its_slower_checks(case, monkeypatch):
+    case.approve()
+    events = []
+
+    def execute(code, path, authorized):
+        for name in ('installed', 'current', 'clock'):
+            real = getattr(rd, name)
+            monkeypatch.setattr(rd, name, lambda *args, real=real, name=name, **kwargs: (
+                events.append(name), real(*args, **kwargs))[1])
+        authorized.launch()
+        return dict(left=LEFT)
+    case.run(execute=execute)
+    assert events == ['installed', 'current', 'clock']
+
+
+def test_status_tells_an_active_run_from_a_proved_interruption(case):
+    reserved = interrupted(case)
+    assert rd.status(case.origin, PROGRAM, CANDIDATE) == 'unclosed: spent, not proved interrupted', 'no lock to read'
+    fd = rd.locked(reserved.parent)
+    try:
+        assert rd.status(case.origin, PROGRAM, CANDIDATE) == 'active: spent'
+    finally:
+        os.close(fd)
+    assert rd.status(case.origin, PROGRAM, CANDIDATE) == 'interrupted: spent, needs reconciliation'
+
+
+# -- reconciliation counts only what it could list or proved absent ------------------------------------------------
+
+def test_reconciliation_counts_zero_only_for_a_proved_absence(case, tmp_path):
+    interrupted(case)
+    record = rd.reconcile(case.origin, PROGRAM, CANDIDATE, env=case.env, base=tmp_path / 'tmp')
+    assert record['disposables_present'] == 0 and record['server_records_present'] == 0
+
+
+@pytest.mark.parametrize('shape', ['root-link', 'root-file', 'servers-link'])
+def test_reconciliation_reports_unknown_for_what_it_cannot_list(case, tmp_path, shape):
+    interrupted(case)
+    base = tmp_path / 'tmp'
+    base.mkdir()
+    root = base / f'{rr.ROOT_PREFIX}{os.getuid()}'
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    if shape == 'root-link':
+        root.symlink_to(elsewhere)
+    elif shape == 'root-file':
+        root.write_text('generated')
+    else:
+        root.mkdir(mode=0o700)
+        (root / f'{rr.LIVE_PREFIX}generated').mkdir()
+        (root / rr.SERVERS).symlink_to(elsewhere)
+    record = rd.reconcile(case.origin, PROGRAM, CANDIDATE, env=case.env, base=base)
+    if shape == 'servers-link':
+        assert record['disposables_present'] == 1 and record['server_records_present'] == 'unknown'
+    else:
+        assert record['disposables_present'] == 'unknown' and record['server_records_present'] == 'unknown'
+    assert record['verdict'] == 'held'
