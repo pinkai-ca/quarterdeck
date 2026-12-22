@@ -37,7 +37,7 @@ from . import shutdown, lifecycle, resting_failover, signed_out
 from .harness import admission_keys, held_reading
 from . import pending as pending_delivery, delivery_record
 from . import accounting_health, credential, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
-from .door import CONFIRM_SECONDS, PROVIDER_WAIT_ALARM, Door
+from .door import CONFIRM_SECONDS, PROVIDER_WAIT_ALARM, TURN_FAILURE_HOLD, Door
 from .harness.base import record_fingerprint
 from .harness.record_presence import source_present
 from .harness.capabilities import provider_wait_reader, validate_effort, validate_mode
@@ -65,6 +65,17 @@ SCRATCH_REPORT_INTERVAL = 60 * 60
 REQUEST_BUSY = 'its post is busy for the moment, so nothing was ended; the request waits for the next pass'
 SELF_REPLY = 'its own report or answer to itself; filed in its thread, not typed'
 UNREAD_FRAME = '\x00no frame read\x00'  # a withholding's remembered frame when none could be read: no screen's text
+
+
+@dataclass(frozen=True)
+class HeldOn:
+    """A withholding remembered by the named hold it was decided on (door.Delivery.hold), not by a frame."""
+    hold: str
+
+
+# The one named hold: a turn failure recorded after the door's first reading (door.py, turn_failure.obstruction). It can
+# clear with the screen unchanged, and a redraw does not clear it, so its retry reads the hold itself, never the screen.
+TURN_FAILURE_WITHHELD = HeldOn(TURN_FAILURE_HOLD)
 
 # The holder kind (post.holder) of each duty whose post admissions a long hold names; any other duty is 'other', and
 # a fresh start inside a duty names its own (Service.relaunch, handoff_refresh.act).
@@ -173,7 +184,8 @@ class Service:
         self.quick_request_retry = None
         self.stale_claims_pending = True
         self.log_path = self.runtime / "log" / "service.jsonl"
-        self.withheld: dict[tuple[str, str], str] = {}  # (message, seat) -> the screen it was withheld on
+        # (message, seat) -> what its withholding waits on: the screen it was withheld on, or a named hold (HeldOn)
+        self.withheld: dict[tuple[str, str], str | HeldOn] = {}
         self.told: dict[str, str | None] = {}  # seat -> the obstruction the desk was last told of
         self.wake_errors: set[tuple[str, str]] = set()  # safe seat/reason log deduplication only
         self.status_framework = presentation.framework_stamp()
@@ -1751,11 +1763,21 @@ class Service:
                          pressed_at=done.get("at"), outcome=done.get("outcome"))
 
     def _due(self, message: post.Message, seat: Seat) -> bool:
-        """A withheld message is tried again when the screen has changed since, not on a clock (law: events-not-clocks)."""
+        """A withheld message is tried again when the screen has changed since, not on a clock (law: events-not-clocks).
+        One withheld on a recorded turn failure is tried again when that hold reads cleared, whatever the screen."""
         last = self.withheld.get((message.id, seat.name))
         if last is None:
             return True
         service_wait.defer(self)  # withheld input still needs its one-tick screen-change check
+        if last == TURN_FAILURE_WITHHELD:
+            # The real hold first, by the door's own check, before any attempt opens and whatever the screen shows:
+            # still in force, nothing is tried or typed, even after a redraw or on an unread frame; cleared, the message
+            # is due and the door decides that delivery afresh, every check included. A hold that cannot be read holds.
+            from . import turn_failure
+            try:
+                return turn_failure.obstruction(seat, self.store) is None
+            except (OSError, ValueError, KeyError):
+                return False
         screen = Door(seat).screen()
         return screen is None or screen.text != last  # law: events-not-clocks
 
@@ -2073,6 +2095,9 @@ class Service:
                 key = attempt.message, seat.name
                 if detail.startswith('held: '):
                     self.withheld.pop(key, None)  # a record can clear a turn hold while the screen stays the same
+                elif getattr(delivery, 'hold', None) == TURN_FAILURE_HOLD:
+                    # Named by the door's decision itself, never read from its words: it replaces any earlier memory.
+                    self.withheld[key] = TURN_FAILURE_WITHHELD
                 else:
                     # The frame the withholding itself was decided on, never a later capture: a redraw between the
                     # two (a box finishing its drawing) would otherwise be the frame every later retry waits to see

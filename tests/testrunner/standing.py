@@ -102,6 +102,7 @@ GROUPS = {
         'tests/unit/test_thinking_recovery.py',
         'tests/unit/test_thread_settlement.py',
         'tests/unit/test_undeclared_launch_pool.py',
+        'tests/unit/test_withheld_hold_clears.py',
         'tests/unit/test_withheld_retry_frame.py',
     ),
 }

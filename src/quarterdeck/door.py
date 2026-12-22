@@ -155,10 +155,18 @@ def echoed(echo: str, wanted: str) -> bool:
     return flat == wanted
 
 
+# A withholding's named hold that can clear with no change on the screen: a recorded turn failure
+# (turn_failure.obstruction).
+TURN_FAILURE_HOLD = 'turn-failure'
+
+
 @dataclass(frozen=True)
 class Delivery:
     result: str
     detail: str = ""
+    # The named hold a withholding was decided on (TURN_FAILURE_HOLD), carried out of the decision as it is made, so the
+    # service can read that hold again before another attempt (Service._due): never read back from the detail's words.
+    hold: str | None = None
 
     def __str__(self) -> str:
         return f"{self.result}: {self.detail}" if self.detail else self.result
@@ -935,7 +943,9 @@ class Door:
         if reason := self.turn_hold():
             return Delivery('withheld', reason)
         if reason := obstruction(self.seat):
-            return Delivery("withheld", reason)  # before any dismissal, interrupt or paste (law: one-door)
+            # Before any dismissal, interrupt or paste (law: one-door). Named, since it can clear with the screen
+            # unchanged: the service rechecks it before another attempt rather than wait for a redraw.
+            return Delivery("withheld", reason, hold=TURN_FAILURE_HOLD)
         if any(ord(c) < 32 and c not in "\n\t" or ord(c) == 127 for c in text):
             return Delivery("withheld", "message contains unsupported terminal control characters; revise it")
         from . import paste_refusal
