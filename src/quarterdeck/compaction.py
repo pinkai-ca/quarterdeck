@@ -807,8 +807,9 @@ def _clean_reports(store, name, request, handoff, clean):
 def clearance_arm(seat, data, record, reading, store) -> None:
     """A crew seat's exact two-line clearance on its own threshold request arms the same gate as fresh-ready.
 
-    Only for its reserved, open, own, unused handoff, with no attestation already standing, once per report, and only
-    once the posting turn has ended with handoff and report both in it (posted_in_last_turn). The report waits for that
+    Only for its reserved, open, own, unused handoff, with no attestation already standing, decided once per request
+    and handoff, and only once the posting turn has ended with handoff and report both in it (posted_in_last_turn); a
+    turn the record cannot prove ended is decided too, never waited on. The report waits for that
     exact end and waives nothing: the decision is _arm_locked's, the explicit route's own, and from there the tick's
     gate (obstruction, the shared idle proof and its second witness, carried_handoff) decides as for any arm. A refusal,
     a stale or a doubled clearance is recorded for the requester's one wake (_break). The caller holds the seat's post.
@@ -828,16 +829,20 @@ def clearance_arm(seat, data, record, reading, store) -> None:
     if not clean:
         return
     seen = data.get('clearance') if isinstance(data.get('clearance'), dict) else {}
-    ids = sorted(report.id for report in clean)
-    if seen.get('reports') == ids and seen.get('handoff') == handoff.id:
-        return  # each report is considered once: never a second arm, nor a second wake, on the same words
+    if seen.get('request') == request.id and seen.get('handoff') == handoff.id:
+        return  # one terminal decision per request and handoff: later reports or restarts never reopen it
     state = reading.state
-    if not reading.complete or state.turn_open is not False:
+    if reading.complete and state.turn_open is True:
         data['reason'] = 'clearance received; waiting for the exact end of its turn'
-        return
+        return  # its posting turn is positively open: the clearance waits for its exact end
+    ids = sorted(report.id for report in clean)
     report = clean[-1]
-    data['clearance'] = dict(reports=ids, handoff=handoff.id)
+    data['clearance'] = dict(request=request.id, handoff=handoff.id, reports=ids)
     common = dict(request=request.id, handoff=handoff.id, report=report.id, issuer=post.SHIP)
+    if not reading.complete or state.turn_open is not False:
+        data['reason'] = 'clearance received, but the end of its turn cannot be proved; not armed'
+        _break(data, outcome='stale', word='its turn cannot be proved ended', **common)
+        return
     if len(clean) != 1 or filed != 1:
         data['reason'] = 'more than one report on its request; not armed'
         _break(data, outcome='duplicate', word='more than one report on its request', **common)

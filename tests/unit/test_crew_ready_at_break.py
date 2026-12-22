@@ -393,6 +393,75 @@ def test_a_new_launch_between_the_decision_and_its_filing_stops_it_with_one_wake
     assert requested_start.LAUNCH_CHANGED in told.body
 
 
+def test_a_refusal_is_final_for_its_request_whatever_replies_follow(crew, monkeypatch):
+    """A refused request is decided once: an acknowledgment, another reply or a restart never reopens it."""
+    w = crew
+    request = asked(w)
+    answered(w, request)
+    w.source[0].finish()
+    screen = w.seat.harness.screen
+    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'typed', working=False))
+    w.svc.requested_starts()
+    monkeypatch.setattr(w.seat.harness, 'screen', screen)  # the hold has cleared
+    w.store.new('ack', 'systems', w.seat.name, 'Synthetic acknowledgment', re=request.id)
+    w.store.new('ack', w.seat.name, 'systems', 'Synthetic acknowledgment', re=request.id)
+    again = Service(w.svc.ship, w.svc.tmux)
+    again.resolved_seats = lambda: [w.seat]
+    again.seat = lambda _name: w.seat
+    again.systems_recipients = lambda _seat: ['systems']
+    for service in (w.svc, again):
+        service.requested_starts()
+    again.ledger.close()
+    assert filed(w) == [] and not w.calls
+    data = requested_start.load(w.runtime, w.seat.name)
+    assert data['decided'] == dict(request=request.id, outcome='refused')
+    [told] = to_ship(w)
+    assert 'composer not empty' in told.body
+
+
+def test_a_break_that_cannot_be_proved_is_told_once_and_never_started_later(crew, monkeypatch):
+    w = crew
+    request = asked(w)
+    answered(w, request)
+    w.source[0].finish()
+    current = compaction.current
+
+    def unreadable(seat, **kwargs):
+        raise ShipError('synthetic unreadable record')
+    monkeypatch.setattr(compaction, 'current', unreadable)
+    w.svc.requested_starts()
+    monkeypatch.setattr(compaction, 'current', current)  # readable again
+    for _ in range(2):
+        w.svc.requested_starts()
+    assert filed(w) == [] and not w.calls
+    data = requested_start.load(w.runtime, w.seat.name)
+    assert data['decided'] == dict(request=request.id, outcome='unproved')
+    [told] = to_ship(w)
+    assert requested_start.RECORD_UNREADABLE in told.body
+
+
+def test_a_new_request_after_a_refused_one_is_decided_anew_and_the_old_notice_stays(crew, monkeypatch):
+    w = crew
+    first = asked(w)
+    answered(w, first)
+    w.source[0].finish()
+    screen = w.seat.harness.screen
+    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'typed', working=False))
+    w.svc.requested_starts()
+    [told] = to_ship(w)
+    monkeypatch.setattr(w.seat.harness, 'screen', screen)
+    launched = w.seat.launched()
+    attempts = post.Attempts(w.runtime)  # the first request reached the seat, as it had in its own turn
+    attempts.close(attempts.open(first, w.seat.name, launched.pane, launched.pid, launched.at), 'delivered')
+    w.source[0].begin('Synthetic next request')
+    second = asked(w)
+    hand, report = answered(w, second)
+    w.source[0].finish()
+    w.svc.requested_starts()
+    assert [item['order'] for item in filed(w)] == [second.id]
+    assert to_ship(w) == [told], 'the earlier notice stands; the new request needed none'
+
+
 def test_an_explicit_start_by_systems_first_leaves_nothing_to_file(crew):
     w = crew
     request = asked(w)

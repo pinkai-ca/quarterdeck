@@ -29,7 +29,8 @@ FIXED = frozenset({'more than one report on its request', 'its handoff and repor
                    'its report does not name its open handoff', 'its request has another answer besides its one report',
                    'its counted start found its handoff stale', 'its counted start was refused',
                    'its counted start failed', 'the outcome of its counted start is unknown',
-                   'its launch changed before its start was filed'})
+                   'its launch changed before its start was filed',
+                   'its record cannot be read, so its break cannot be proved', 'its turn cannot be proved ended'})
 
 
 def reading(seat, told, data, store):

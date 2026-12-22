@@ -12,9 +12,11 @@ current launch, in the canonical words, from a seat the current ship file names 
 exactly its one self-handoff and one clean report, whose handoff's recorded publication (delivery_hold) names this
 very posting turn. Anything unproved or refused is told to Systems once (break_alert, channel 'requested') and stops.
 
-Its journal, beside the seat's other trusted files, keeps the replies already decided ('seen'), the one filed act
-('filed', saved before it is filed, so a restart never files it twice and an act that never ran reads as unknown) and
-the one standing outcome to tell ('told'). Nothing here starts, stops or types into a seat.
+Its journal, beside the seat's other trusted files, keeps the one terminal decision per request ('decided'), which
+replies, acknowledgments and restarts after it never reopen; the one filed act ('filed', saved before it is filed, so a
+restart never files it twice and an act that never ran reads as unknown); and the one standing outcome to tell
+('told'). Only a positively open posting turn waits: a break that cannot be proved is told once and decided. Nothing
+here starts, stops or types into a seat.
 """
 
 from __future__ import annotations
@@ -30,6 +32,8 @@ VERSION = 1
 WHY = 'requested'  # the act's service-only reason; the CLI's --why never offers it
 OUTCOMES = ('refused', 'stale', 'duplicate', 'failed')
 LAUNCH_CHANGED = 'its launch changed before its start was filed'
+RECORD_UNREADABLE = 'its record cannot be read, so its break cannot be proved'
+TURN_UNPROVED = 'its turn cannot be proved ended'
 
 
 def path(runtime, name):
@@ -40,11 +44,12 @@ def load(runtime, name) -> dict:
     try:
         data = json.loads(path(runtime, name).read_text())
     except FileNotFoundError:
-        return dict(version=VERSION, seen=None, filed=None, told=None)
+        return dict(version=VERSION, decided=None, filed=None, told=None)
     except (OSError, ValueError) as error:
         raise ShipError('requested start journal unreadable; nothing is filed') from error
     if (not isinstance(data, dict) or data.get('version') != VERSION
-            or any(data.get(key) is not None and not isinstance(data[key], dict) for key in ('seen', 'filed', 'told'))):
+            or any(data.get(key) is not None and not isinstance(data[key], dict)
+                   for key in ('decided', 'filed', 'told'))):
         raise ShipError('requested start journal unsupported; nothing is filed')
     return data
 
@@ -177,41 +182,52 @@ def step(seat, store, *, now=None):
                 save(runtime, seat.name, data)
             return None  # one act at a time: while its outcome is open, nothing else is decided
         order = request(seat, store)
-        if order is None or filed is not None and filed.get('id') == order.id:
-            return None  # its act settled: that request is never filed again, whatever its outcome
+        if order is None:
+            return None
+        decided = data.get('decided') or {}
+        if decided.get('request') == order.id or filed is not None and filed.get('id') == order.id:
+            # One terminal decision per request, whatever replies, acknowledgments or restarts come after it: a new
+            # request from Systems is a new decision, and a refused one keeps the notice it was given.
+            return None
         if auto_refresh._used(runtime, order.id):
             return None  # spent by another act, its issuer's own qd fresh among them: that act reports its outcome
         replies = store.replies(order)
-        if not any((reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP) for reply in replies):
+        reports = [reply for reply in replies
+                   if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
+        if not reports:
             return None  # nothing answered yet: no record is read for it
-        ids = sorted(reply.id for reply in replies)
-        seen = data.get('seen') or {}
-        if seen.get('request') == order.id and seen.get('replies') == ids:
-            return None  # these exact replies were decided once: never a second start nor a second wake on them
+        common = dict(order=order.id, report=reports[-1].id, issuer=order.sender)
         try:
             record, reading, _ = compaction.current(seat)
         except ShipError:
-            return None  # its record cannot be read now; the next pass looks again, and nothing is decided
-        if not reading.complete or reading.state.turn_open is not False:
-            return None  # the report waits for the exact end of its posting turn
-        data['seen'] = dict(request=order.id, replies=ids)
-        reports = [reply for reply in replies
-                   if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
-        common = dict(order=order.id, report=reports[-1].id, issuer=order.sender)
+            record = reading = None
+        if reading is not None and reading.complete and reading.state.turn_open is True:
+            return None  # its posting turn is positively open: the report waits for its exact end
+        if reading is None or not reading.complete or reading.state.turn_open is not False:
+            # Its break cannot be proved: never a later automatic attempt on this request; Systems is told once.
+            data['decided'] = dict(request=order.id, outcome='unproved')
+            _tell(data, handoff=None, outcome='stale',
+                  word=RECORD_UNREADABLE if reading is None else TURN_UNPROVED, **common)
+            save(runtime, seat.name, data)
+            return None
         report, handoff, why = proof(seat, store, order, record, reading)
         if why is not None:
             if report is not None and report.body.strip() == _not_ready():
+                data['decided'] = dict(request=order.id, outcome='not-ready')
                 save(runtime, seat.name, data)
                 return None  # 'Not ready': the report itself tells its issuer, and the ship was asked nothing
+            data['decided'] = dict(request=order.id, outcome='refused')
             outcome = 'duplicate' if why.startswith('more than one') else 'stale'
             _tell(data, handoff=handoff.id if handoff is not None else None, outcome=outcome, word=why, **common)
             save(runtime, seat.name, data)
             return None
         common['report'] = report.id
         if (held := hold(seat, order, record, reading)) is not None:
+            data['decided'] = dict(request=order.id, outcome='refused')
             _tell(data, handoff=handoff.id, outcome='refused', word=held, **common)
             save(runtime, seat.name, data)
             return None
+        data['decided'] = dict(request=order.id, outcome='filed')
         name = auto_refresh._act_name(now, order.id)
         data['filed'] = dict(id=order.id, act=name, filed=now.isoformat(), report=report.id, handoff=handoff.id,
                              issuer=order.sender, launch=compaction.launch_key(seat), outcome=None)
