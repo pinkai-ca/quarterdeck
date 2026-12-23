@@ -83,9 +83,10 @@ def later_turn(w):
     w.source[0].finish()
 
 
-def lapsed(w, monkeypatch, case='lapsed'):
+def lapsed(w, monkeypatch, case='lapsed', *, queued=True):
     """The timing, generated: the reservation, its hold's end, a later turn; then Systems' request answered in one
-    turn; then the unresolved queue row. CASE varies one fact."""
+    turn; then the unresolved queue row (QUEUED). CASE varies one fact. 'pre-change': the newer handoff's post kept no
+    candidate, as a post before this rule could not, while the older hold it replaced is gone."""
     request, first = reserved(w)
     if case == 'unproved':
         delivery_hold.path(w.runtime, w.seat.name).unlink()  # replaced before any proof was kept: none on record
@@ -100,12 +101,18 @@ def lapsed(w, monkeypatch, case='lapsed'):
                                               phase='refused', at=post.now().isoformat(), launch=None,
                                               why='requested'))
     hand, report = answered(w, newer)
+    if case == 'pre-change':
+        with post.admission(w.runtime, w.seat.name):
+            data = compaction.load(w.runtime, w.seat.name)
+            data.pop('lapse')
+            compaction.save(w.runtime, w.seat.name, data)
     if case == 'superseded':
         asked(w)
     w.source[0].finish()
     if case == 'later turn':
         later_turn(w)
-    queue_row(w.seat, monkeypatch)
+    if queued:
+        queue_row(w.seat, monkeypatch)
     return request, first, newer, hand, report
 
 
@@ -126,9 +133,28 @@ def test_the_lapsed_reservation_s_proof_is_bound_before_the_newer_hold_replaces_
     assert first.id not in data['used']
 
 
+def treatments(monkeypatch):
+    """The waiting-input treatment each of the act's later-input reads actually received, in order."""
+    from quarterdeck.harness import after_turn
+    seen, later_input, later_work = [], handoff_refresh._later_input, after_turn.later_work
+
+    def input_read(*args, waiting_input_lifted=False, **kwargs):
+        seen.append(('input', waiting_input_lifted))
+        return later_input(*args, waiting_input_lifted=waiting_input_lifted, **kwargs)
+
+    def work_read(*args, waiting_input_lifted=False, **kwargs):
+        seen.append(('work', waiting_input_lifted))
+        return later_work(*args, waiting_input_lifted=waiting_input_lifted, **kwargs)
+    monkeypatch.setattr(handoff_refresh, '_later_input', input_read)
+    monkeypatch.setattr(after_turn, 'later_work', work_read)
+    return seen
+
+
 def test_the_ship_starts_the_newer_handoff_once_over_the_queue_row(crew, monkeypatch):
     w = crew
     request, first, newer, hand, report = lapsed(w, monkeypatch)
+    seen = treatments(monkeypatch)
+    monkeypatch.setattr(end_proof, 'require', lambda *a: pytest.fail('the input proof ran on the counted answer'))
     w.svc.requested_starts()
     data = compaction.load(w.runtime, w.seat.name)
     assert data['displaced'] == newer.id and 'lapse' not in data
@@ -138,8 +164,10 @@ def test_the_ship_starts_the_newer_handoff_once_over_the_queue_row(crew, monkeyp
     assert first.id in data['used'], 'the lapsed handoff is spent'
     [item] = filed(w)
     assert (item['order'], item['handoff'], item['report']) == (newer.id, hand.id, report.id)
+    assert w.seat.harness.state(w.source[0].path).queue_error, "the queue row stands at both of the act's checks"
     w.svc.requests()
     assert w.calls == ['down', 'fresh']
+    assert len(seen) >= 2 and all(lifted for _, lifted in seen), seen  # first check and recheck, both lifted
     assert hand in w.carried[-1] and first not in w.carried[-1], 'the newer handoff is carried, once'
     [use] = [use for use in handoff_refresh.records(w.runtime) if use['order'] == newer.id]
     assert (use['phase'], use['handoff']) == ('done', hand.id)
@@ -148,13 +176,48 @@ def test_the_ship_starts_the_newer_handoff_once_over_the_queue_row(crew, monkeyp
         w.svc.requests()
     assert w.calls == ['down', 'fresh'], 'never a second start'
     assert not any(use['handoff'] == first.id for use in handoff_refresh.records(w.runtime))
+    w.svc.compactions()  # the proved fresh successor's first observation
+    data = compaction.load(w.runtime, w.seat.name)
+    assert data['lapsed'] == [kept] and data.get('displaced') is None and data['request'] is None
 
 
-@pytest.mark.parametrize('case', ['live', 'taken', 'unproved', 'unreadable', 'wrong issuer', 'superseded', 'used',
-                                  'later turn'])
-def test_nothing_is_displaced_without_its_proof(crew, monkeypatch, case):
+def test_genuine_later_work_still_refuses_the_displaced_act(crew, monkeypatch):
+    """The lift is the waiting input alone: a later turn between the filing and the act still refuses it."""
     w = crew
-    request, first, newer, hand, report = lapsed(w, monkeypatch, case)
+    lapsed(w, monkeypatch)
+    w.svc.requested_starts()
+    assert len(filed(w)) == 1 and compaction.load(w.runtime, w.seat.name)['displaced']
+    later_turn(w)
+    w.svc.requests()
+    assert not w.calls
+
+
+def test_an_unrelated_use_still_holds_the_displaced_act(crew, monkeypatch):
+    """Only the act's own decision and use are its own: an unsettled start of another request still holds it."""
+    w = crew
+    lapsed(w, monkeypatch)
+    w.svc.requested_starts()
+    handoff_refresh._save(w.runtime, dict(version=1, seat=w.seat.name, order='ord-20300101-0000-systems-0ther0',
+                                          handoff='ord-20300101-0000-worker-0ther0', phase='starting',
+                                          at=post.now().isoformat(), launch=compaction.launch_key(w.seat),
+                                          why='requested'))
+    w.svc.requests()
+    assert not w.calls
+
+
+TOLD = {'live': compaction.LAPSE_LIVE, 'taken': compaction.LAPSE_TAKEN, 'unproved': compaction.LAPSE_UNPROVED,
+        'unreadable': compaction.LAPSE_UNREADABLE, 'pre-change': compaction.LAPSE_UNPROVED,
+        'later turn': requested_start.NOT_LAST}
+
+
+@pytest.mark.parametrize('case', ['live', 'taken', 'unproved', 'unreadable', 'pre-change', 'wrong issuer',
+                                  'superseded', 'used', 'later turn'])
+@pytest.mark.parametrize('queued', [True, False])
+def test_nothing_is_displaced_without_its_proof(crew, monkeypatch, case, queued):
+    """Neither reservation is released; the issuer is told the specific reason once, whatever the queue reads, and an
+    unreadable older hold is told as itself, never as the newer handoff's missing publication."""
+    w = crew
+    request, first, newer, hand, report = lapsed(w, monkeypatch, case, queued=queued)
     for _ in range(2):
         w.svc.requested_starts()
         w.svc.requests()
@@ -162,15 +225,39 @@ def test_nothing_is_displaced_without_its_proof(crew, monkeypatch, case):
     assert not w.calls and filed(w) == [], case
     assert data.get('displaced') is None and not data.get('lapsed'), case
     assert compaction._request(w.seat.name, data) == request, "the older request stays the journal's own"
+    assert data['reserved'] == first.id and first.id not in data['used'], 'the older reservation is not released'
     lapse = data.get('lapse')
-    if case in ('unproved', 'unreadable'):
-        assert lapse['hold'] is None and lapse['word'] == {
-            'unproved': compaction.LAPSE_UNPROVED, 'unreadable': compaction.LAPSE_UNREADABLE}[case]
-    elif case in ('live', 'taken', 'wrong issuer'):
-        assert lapse is None, 'a running or taken hold, or another issuer, binds nothing'
-    if case == 'unproved':
-        [told] = to_ship(w)
-        assert compaction.LAPSE_UNPROVED in told.body, 'its issuer is told the specific reason once'
+    if case in ('live', 'taken', 'unproved', 'unreadable'):
+        assert lapse['hold'] is None and lapse['word'] == TOLD[case]
+    elif case in ('wrong issuer', 'pre-change'):
+        assert lapse is None
+    told = to_ship(w)
+    if case in TOLD:
+        [one] = told
+        assert TOLD[case] in one.body and newer.id in one.body, (case, one.body)
+    else:
+        assert told == [], case  # another issuer, a superseded or a used request: the ship decides nothing here
+
+
+def test_a_pre_change_reservation_is_told_once_across_a_restart(crew, monkeypatch):
+    """No candidate on file, the older hold already replaced, and a clear queue: unproved, told once by the first pass
+    and never again by a service built anew."""
+    from quarterdeck.service import Service
+    w = crew
+    lapsed(w, monkeypatch, 'pre-change', queued=False)
+    again = Service(w.svc.ship, w.svc.tmux)
+    monkeypatch.setattr(again, 'resolved_seats', lambda: [w.seat])
+    monkeypatch.setattr(again, 'seat', lambda _name: w.seat)
+    monkeypatch.setattr(again, 'systems_recipients', lambda _seat: ['systems'])
+    try:
+        w.svc.requested_starts()
+        for _ in range(2):
+            again.requested_starts()
+            again.requests()
+    finally:
+        again.ledger.close()
+    [told] = to_ship(w)
+    assert compaction.LAPSE_UNPROVED in told.body and not w.calls
 
 
 def test_a_canonical_answer_without_a_displacement_keeps_its_refusal_and_loses_its_evidence(crew, monkeypatch):
@@ -247,6 +334,7 @@ def test_fresh_ready_on_another_form_names_the_one_form_and_wakes_its_issuer_onc
     w.source[0].finish()
     for _ in range(3):
         w.svc.compactions()
+        w.svc.requested_starts()  # another form is never the ship's own start's: no second wake on its channel
     [told] = to_ship(w)
     assert f'qd refresh {w.seat.name} --request-text' in told.body and hand.id in told.body
     assert 'Synthetic other' not in told.body, 'none of its own words are quoted'
@@ -293,6 +381,20 @@ def test_fresh_ready_on_the_one_form_says_where_its_answer_stands_and_adds_nothi
     assert data['displaced'] == newer.id and data['lapsed'][0]['reserved'] == first.id, 'committed, not stranded'
     assert data['ready'] is None and data['attestation'] is None
     assert reports_of(w, newer) == [report], 'never a second report'
+    # A repeat in another open turn after the commit: never the ship-only readiness, never an attestation report.
+    w.source[0].begin('Synthetic next turn')
+    assert ready(w, newer, hand) == compaction.SYSTEMS_OPEN.format(report=report.id, **words)
+    data = compaction.load(w.runtime, w.seat.name)
+    assert data['ready'] is None and data['attestation'] is None and data['intents'] == []
+    assert reports_of(w, newer) == [report]
+    attestation = w.store.prepare('report', w.seat.name, 'systems',
+                                  compaction.ATTESTATION_BODY.format(request=newer.id, handoff=hand.id), re=newer.id)
+    assert compaction.refusal(w.seat.name, data, newer) == 'a systems request is never published from the journal'
+    assert compaction.refusal(w.seat.name, data, attestation) is not None, 'nor an attestation on it, after a restart'
+    assert compaction.refusal(w.seat.name, data, hand) is None, "the seat's own handoff stays its own"
+    assert delivery_hold._compaction_request(w.runtime, w.seat.name) is None, 'never a ship publication'
+    w.source[0].finish()
+    assert ready(w, newer, hand) == compaction.SYSTEMS_REFUSED.format(why=requested_start.NOT_LAST, **words)
 
 
 @pytest.mark.parametrize('case', ['no handed-on line', 'two reports', 'later turn'])
@@ -396,3 +498,74 @@ def test_qd_down_says_fresh_replaces_it_and_qd_fresh_goes_ahead_on_the_newer_han
     [use] = [use for use in handoff_refresh.records(runtime) if use['order'] == newer.id]
     assert (use['phase'], use['handoff']) == ('done', second.id)
     assert not any(use['handoff'] == first.id for use in handoff_refresh.records(runtime))
+
+
+@pytest.mark.parametrize('case', ['unproved', 'used', 'no reservation'])
+def test_fresh_ready_says_ready_only_on_an_actual_displacement(crew, case):
+    w = crew
+    if case == 'no reservation':
+        threshold(w)
+    else:
+        reserved(w)
+        if case == 'unproved':
+            delivery_hold.path(w.runtime, w.seat.name).unlink()
+        else:
+            expire(w)
+        later_turn(w)
+    newer = asked(w)
+    hand, report = answered(w, newer)
+    if case == 'used':
+        handoff_refresh._save(w.runtime, dict(version=1, seat=w.seat.name, order=newer.id, handoff=hand.id,
+                                              phase='refused', at=post.now().isoformat(), launch=None,
+                                              why='requested'))
+    w.source[0].finish()
+    words = dict(request=newer.id, handoff=hand.id, seat=w.seat.name, issuer='systems',
+                 subject=handoff_refresh.SUBJECT, report=report.id)
+    expected = {'unproved': compaction.SYSTEMS_REFUSED.format(why=compaction.LAPSE_UNPROVED, **words),
+                'used': compaction.SYSTEMS_REFUSED.format(why=compaction.USED, **words),
+                'no reservation': compaction.SYSTEMS_ORDINARY.format(**words)}[case]
+    assert ready(w, newer, hand) == expected
+    data = compaction.load(w.runtime, w.seat.name)
+    assert data.get('displaced') is None and not data.get('lapsed') and reports_of(w, newer) == [report]
+
+
+def test_a_report_to_systems_alone_is_refused_and_told_once(crew):
+    """The one form answered to the wrong seat: never asked for a second report, refused at its break with that word,
+    and its issuer told once on one channel."""
+    w = crew
+    threshold(w)
+    newer = asked(w)
+    w.source[0].call()
+    hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=newer.id)
+    wrong = posted(w, 'report', 'systems', f'Handoff: {hand.id}\nProtected work: none open\nHanded on: none',
+                   re=newer.id)
+    w.source[0].result()
+    words = dict(request=newer.id, handoff=hand.id, seat=w.seat.name, issuer='systems',
+                 subject=handoff_refresh.SUBJECT, report=wrong.id)
+    refusal = compaction.SYSTEMS_REFUSED.format(why=requested_start.WRONG_DESTINATION, **words)
+    assert ready(w, newer, hand) == refusal, 'never a prompt for a second report'
+    w.source[0].finish()
+    assert ready(w, newer, hand) == refusal
+    for _ in range(3):
+        w.svc.requested_starts()
+        w.svc.compactions()
+    [told] = to_ship(w)
+    assert requested_start.WRONG_DESTINATION in told.body and newer.id in told.body
+    assert reports_of(w, newer) == [wrong] and not w.calls and filed(w) == []
+
+
+def test_an_unbound_start_after_the_displacement_takes_the_ordinary_choice(crew):
+    """Between the displacement and its start, an ordinary carriage reads no ship publication of this conversation: the
+    displaced request is not the ship's, so nothing holds it on a reply the refresh rule owns."""
+    w = crew
+    reserved(w)
+    expire(w)
+    later_turn(w)
+    newer = asked(w)
+    hand, report = answered(w, newer)
+    w.source[0].finish()
+    ready(w, newer, hand)
+    data = compaction.load(w.runtime, w.seat.name)
+    assert data['displaced'] == newer.id
+    choice = compaction._choose_reply(w.seat, w.store, list(w.store.open_for(w.seat.name)), (), data, None)
+    assert not choice.required and choice.handoff is None

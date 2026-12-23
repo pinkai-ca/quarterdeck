@@ -43,8 +43,9 @@ NOT_POSTED = 'its handoff is not proved posted from this turn'
 NOT_RECORDED = 'its record does not prove its last turn'
 NOT_FILED = 'its handoff or report is not the one the start was filed on'
 NO_HANDOFF = 'its request has no handoff and report from it'
+WRONG_DESTINATION = 'its report on its request is not addressed to ship'
 FIXED_WORDS = frozenset({LAUNCH_CHANGED, RECORD_UNREADABLE, TURN_UNPROVED, DUPLICATE, ANSWERED, NOT_CLEAN, NOT_NAMED,
-                         NOT_LAST, NOT_POSTED, NOT_RECORDED, NOT_FILED, NO_HANDOFF,
+                         NOT_LAST, NOT_POSTED, NOT_RECORDED, NOT_FILED, NO_HANDOFF, WRONG_DESTINATION,
                          'its counted start found its handoff stale',
                          'its counted start was refused', 'its counted start failed',
                          'the outcome of its counted start is unknown'})
@@ -392,11 +393,11 @@ def step(seat, store, *, now=None):
         if auto_refresh._used(runtime, order.id):
             return None  # spent by another act, its issuer's own qd fresh among them: that act reports its outcome
         replies = store.replies(order)
-        reports = [reply for reply in replies
-                   if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
-        if not reports:
+        answers = [reply for reply in replies if (reply.kind, reply.sender) == ('report', seat.name)]
+        reports = [reply for reply in answers if reply.to == post.SHIP]
+        if not answers:
             return None  # nothing answered yet: no record is read for it
-        common = dict(order=order.id, report=reports[-1].id, issuer=order.sender)
+        common = dict(order=order.id, report=(reports or answers)[-1].id, issuer=order.sender)
         try:
             record, reading, _ = compaction.current(seat)
         except (ShipError, OSError):  # either way its break cannot be proved: decided below, never later
@@ -412,6 +413,22 @@ def step(seat, store, *, now=None):
                   word=RECORD_UNREADABLE if reading is None else TURN_UNPROVED, **common)
             save(runtime, seat.name, data)
             return None
+        handoffs = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('order', seat.name, seat.name)]
+        newest = max(handoffs, key=lambda reply: (reply.at, reply.id), default=None)
+        if not reports:
+            # Its only report went to another seat than ship: never a clean answer, and never asked again for one here.
+            data['decided'] = dict(request=order.id, outcome='refused')
+            _tell(data, handoff=newest.id if newest is not None else None, outcome='stale', word=WRONG_DESTINATION,
+                  **common)
+            save(runtime, seat.name, data)
+            return None
+        if newest is not None and (word := compaction.lapse_block(runtime, seat.name, order.id, newest.id)) is not None:
+            # Another reservation stands against this answer and its lapse is not proved for it: refused, whatever the
+            # queue reads or the proof would say of a hold that cannot be read, and neither reservation is released.
+            data['decided'] = dict(request=order.id, outcome='refused')
+            _tell(data, handoff=newest.id, outcome='refused', word=word, **common)
+            save(runtime, seat.name, data)
+            return None
         proved = {}  # the hold record the proof itself read, under this admission
         report, handoff, why = proof(seat, store, order, record, reading, held=proved)
         if why is not None:
@@ -425,13 +442,17 @@ def step(seat, store, *, now=None):
             save(runtime, seat.name, data)
             return None
         common['report'] = report.id
-        displaced, lapse_word = _displacement(seat, store, order, handoff)
+        displaced, lapse_why = _displacement(seat, store, order, handoff)
+        if lapse_why is not None:
+            # A lapse bound to this very answer that cannot be established refuses it, whatever the queue reads:
+            # uncertainty never falls through to a start. Systems is told its word once.
+            data['decided'] = dict(request=order.id, outcome='refused')
+            _tell(data, handoff=handoff.id, outcome='refused', word=lapse_why, **common)
+            save(runtime, seat.name, data)
+            return None
         if (held := hold(seat, order, record, reading, displaced=displaced)) is not None:
             data['decided'] = dict(request=order.id, outcome='refused')
-            # Where only the recorded queue held it and a lapsed reservation could not be proved, that is the reason.
-            lifted = lapse_word is not None and hold(seat, order, record, reading, displaced=True) is None
-            _tell(data, handoff=handoff.id, outcome='refused', word=lapse_word if lifted else compaction.fixed_word(held),
-                  **common)
+            _tell(data, handoff=handoff.id, outcome='refused', word=compaction.fixed_word(held), **common)
             if (binding := _hold_binding(order, handoff, proved.get('hold'))) is not None:
                 # Its own delivery hold, as it stands for exactly this proved answer, to be ended after this decision
                 # (release_refused); another request's pending release stays as it is.
@@ -479,10 +500,11 @@ def displace(seat) -> bool:
 
 
 def _displacement(seat, store, order, handoff):
-    """(displaced, word) for ORDER's proved answer HANDOFF, under the seat's post: whether the compaction journal holds
-    it as its committed displacement of a lapsed reservation, committing a bound candidate now (compaction.
-    lapse_commit), and the candidate's own word where its lapse could not be proved, else None. A journal that cannot
-    be read holds no displacement and says nothing."""
+    """(displaced, why) for ORDER's proved answer HANDOFF, under the seat's post, by the one rule every caller shares
+    (compaction.lapse_commit, which commits a bound candidate that passes): displaced where the compaction journal holds
+    it as its committed displacement of a lapsed reservation; WHY, a fixed word, where a lapse bound to that very answer
+    cannot be established; neither where no lapse names it, so the ordinary semantics of a systems request stand. A
+    journal that cannot be read binds nothing here, and its own holds speak for it."""
     from . import compaction
     try:
         data = compaction.load(seat.ship.runtime, seat.name)
@@ -490,14 +512,13 @@ def _displacement(seat, store, order, handoff):
         return False, None
     if data is None or not seat.spec.fresh_after_compactions:
         return False, None
-    if compaction.lapse_commit(seat, data, store, order, handoff):
-        compaction.save(seat.ship.runtime, seat.name, data)
+    before = dict(data)
+    state, why = compaction.lapse_commit(seat, data, store, order, handoff)
+    if state == 'committed':
+        if data != before:
+            compaction.save(seat.ship.runtime, seat.name, data)
         return True, None
-    lapse = data.get('lapse')
-    if (isinstance(lapse, dict) and (lapse.get('request'), lapse.get('handoff')) == (order.id, handoff.id)
-            and lapse.get('word') in (compaction.LAPSE_UNREADABLE, compaction.LAPSE_UNPROVED)):
-        return False, lapse['word']
-    return False, None
+    return False, why
 
 
 def file(seat, order_id, name) -> None:

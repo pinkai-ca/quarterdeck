@@ -185,9 +185,7 @@ def admitting(runtime, message):
     manual = data.pop('manual_attestation', None) if message.kind != 'ack' else None
     request = post.Message.from_json(data['request']) if data.get('request') else None
     if (lapse := _lapse_candidate(runtime, data, message)) is not None:
-        data['lapse'] = lapse  # a candidate only: nothing is released until its one clean answer is proved (lapse_commit)
-        save(runtime, message.to, data)
-        return
+        data['lapse'] = lapse  # a candidate only: nothing is released for it until its one clean answer (lapse_commit)
     if (request and message.kind == 'order' and message.sender == message.to
             and message.re == request.id and not data.get('disabled')):
         release(data, 'handoff published; waiting for explicit readiness')
@@ -201,7 +199,7 @@ def admitting(runtime, message):
         if clearance:
             data['reask'] = True  # the tick retires its request, and the ship asks for a new handoff
         save(runtime, message.to, data)
-    elif manual is not None:
+    elif manual is not None or lapse is not None:
         save(runtime, message.to, data)
 
 
@@ -214,6 +212,8 @@ def _for_successor(runtime, message):
 LAPSE_UNREADABLE = "its earlier reservation's delivery hold cannot be read, so its lapse cannot be proved"
 LAPSE_UNPROVED = ("its earlier reservation's delivery hold is not on record as that reservation's own, so its expiry "
                   "with no start taking it cannot be proved")
+LAPSE_LIVE = 'its earlier reservation is still live, so it is not displaced'
+LAPSE_TAKEN = 'its earlier reservation was taken by a start, so it did not lapse'
 LAPSED = 'its reservation lapsed; a newer request from its systems seat took its place'
 
 
@@ -241,7 +241,7 @@ def _lapse_reading(runtime, data, message):
     from . import delivery_hold, requested_start
     if message.kind != 'order' or message.sender != message.to or not message.re:
         return None
-    if data.get('disabled') or data.get('transition') or data.get('ready') or data.get('attestation'):
+    if data.get('disabled') or data.get('transition'):
         return None
     old = _request(message.to, data)
     if old is None or message.re == old.id or not data.get('reserved') or data['reserved'] in data['used']:
@@ -259,6 +259,8 @@ def _lapse_reading(runtime, data, message):
     candidate = dict(request=request.id, handoff=message.id, digest=digest(message.to_json()), hold=None, word=None,
                      prior=dict(request=data['request'], reserved=data['reserved'],
                                 handoff_digest=data['handoff_digest']))
+    if data.get('ready') or data.get('attestation'):
+        return dict(candidate, word=LAPSE_LIVE)  # an armed or attested reservation is live
     try:
         held = delivery_hold.load(runtime, message.to)
     except ShipError:
@@ -266,53 +268,151 @@ def _lapse_reading(runtime, data, message):
     owner = 'compaction' if old.sender == post.SHIP else 'refresh'  # a displacing request's hold is the refresh rule's
     if (held is None or held['owner'] != owner or held['request'] != old.id or held['handoff'] != prior.id
             or held['digest'] != delivery_hold.digest(prior)):
-        return dict(candidate, word=LAPSE_UNPROVED)
+        return dict(candidate, word=LAPSE_UNPROVED)  # not that reservation's own: its proof was not kept
     if held['state'] in ('holding', 'taken') and post.now() >= delivery_hold._deadline(held):
         delivery_hold._expire_locked(runtime, message.to, held, now=post.now())
         held = delivery_hold.load(runtime, message.to)
-    if held is None or held['state'] != 'expired' or held.get('started'):
-        return None
+    if held is None:
+        return dict(candidate, word=LAPSE_UNPROVED)
+    if held['state'] == 'holding':
+        return dict(candidate, word=LAPSE_LIVE)  # still running: the older reservation stands, never displaced
+    if held['state'] == 'taken' or held.get('started'):
+        return dict(candidate, word=LAPSE_TAKEN)  # a start took it: not lapsed
+    if held['state'] != 'expired':
+        return dict(candidate, word=LAPSE_UNPROVED)  # ended otherwise than by its own expiry: not proved lapsed
     proof = {key: held[key] for key in ('request', 'handoff', 'digest', 'launch', 'at', 'until', 'state')}
     return dict(candidate, hold=dict(proof, started=False))
 
 
-def lapse_commit(seat, data, store, order, handoff) -> bool:
-    """Whether ORDER's handoff HANDOFF is this journal's committed displacement, committing a bound candidate now.
+LAPSE_NOT_CREW = 'its seat is not a crew seat set for refresh and for its compaction threshold'
+LAPSE_LAUNCH = 'its current launch identity is not proved'
+LAPSE_CHANGED = 'its compaction record changed after its newer handoff was posted'
+LAPSE_NOT_NEWEST = "its request is no longer its systems seat's newest"
+LAPSE_DECIDED = 'its request was already decided by the ship'
+LAPSE_CLOSED = 'its handoff is no longer open'
+LAPSE_WORDS = frozenset({LAPSE_UNREADABLE, LAPSE_UNPROVED, LAPSE_LIVE, LAPSE_TAKEN, LAPSE_NOT_CREW, LAPSE_LAUNCH,
+                         LAPSE_CHANGED, LAPSE_NOT_NEWEST, LAPSE_DECIDED, LAPSE_CLOSED})
 
-    Under the seat's post, the caller having proved ORDER's one clean current answer (requested_start.proof: the one
-    self-handoff and one clean report to ship, both in the last completed turn, with that handoff's publication from
-    it); the caller saves the journal. Every condition of the candidate is checked again: its own proof, kept before the
-    older hold could be replaced, still names this journal's request and reservation exactly; the handoff's digest; the
-    request still its systems seat's newest in the ship's form, unused; nothing armed, attested, claimed or disabled.
-    Then the older reservation is kept as lapsed, whole, with its proof, and its handoff spent (release); the request
-    and the newer handoff become this journal's own (_request reads it while 'displaced' names it)."""
-    from . import auto_refresh, requested_start
-    if data.get('displaced') == order.id:
-        return (data.get('reserved') == handoff.id and handoff.id not in data['used']
-                and _request(seat.name, data) == order)
+
+def _competing(name, data, order_id) -> bool:
+    """Whether another reservation stands in this journal against ORDER_ID: its own request, not that one and not its
+    committed displacement, with a reserved handoff not yet spent. The journal is this conversation's own."""
+    if not data or data.get('disabled') or data.get('displaced') == order_id:
+        return False
+    old = _request(name, data)
+    return old is not None and old.id != order_id and bool(data.get('reserved')) and data['reserved'] not in data['used']
+
+
+def _lapse_block(name, data, order_id, handoff_id) -> str | None:
+    """Against a competing reservation (_competing): the fixed word that refuses ORDER_ID's answer HANDOFF_ID, or None
+    only for a candidate bound to exactly that answer with its older hold's proof kept, which lapse_state decides. No
+    candidate at all is the older reservation's proof lost before it could be bound (a hold replaced before this rule
+    kept it): unproved, never inferred from absence or time."""
+    if data.get('ready') or data.get('attestation'):
+        return LAPSE_LIVE
     lapse = data.get('lapse')
-    if (not isinstance(lapse, dict) or lapse.get('word') is not None or not isinstance(lapse.get('hold'), dict)
-            or (lapse.get('request'), lapse.get('handoff')) != (order.id, handoff.id)
-            or lapse.get('digest') != digest(handoff.to_json())):
-        return False
-    prior, held = lapse.get('prior') or {}, lapse['hold']
-    old = _request(seat.name, data)
-    if (data.get('disabled') or data.get('transition') or data.get('ready') or data.get('attestation') or old is None
-            or (data.get('request'), data.get('reserved'), data.get('handoff_digest'))
-            != (prior.get('request'), prior.get('reserved'), prior.get('handoff_digest'))
-            or data['reserved'] in data['used']
-            or (held.get('request'), held.get('handoff'), held.get('state'), held.get('started'))
-            != (old.id, data['reserved'], 'expired', False)):
-        return False
-    if (requested_start.request(seat, store) != order or auto_refresh._used(seat.ship.runtime, order.id)
-            or not open_self_handoff(store, seat.name, handoff)):
-        return False
+    if not isinstance(lapse, dict) or (lapse.get('request'), lapse.get('handoff')) != (order_id, handoff_id):
+        return LAPSE_UNPROVED
+    if lapse.get('word') is not None:
+        return lapse['word'] if lapse['word'] in LAPSE_WORDS else LAPSE_UNPROVED
+    if not isinstance(lapse.get('hold'), dict):
+        return LAPSE_UNPROVED
+    return None
+
+
+def lapse_state(seat, data, store, order, handoff):
+    """(state, why) of ORDER's handoff HANDOFF against this journal's lapse, read under the seat's post: 'none' where
+    no other reservation stands against it and no displacement names it (the ordinary semantics of a systems request
+    stand), 'committed' where its displacement stands or may be committed now, 'refused' with its fixed word otherwise:
+    a competing reservation without its lapse proved for exactly this answer (_lapse_block) among them.
+
+    The one rule every caller shares (requested_start.step, qd fresh through requested_start.displace, fresh-ready):
+    a crew seat set for refresh and for its threshold, its live launch identity, the candidate's own proof word, the
+    journal's prior exactly as the candidate bound it (request, reservation and digest, nothing armed, attested,
+    claimed or disabled), the bound hold proof naming that prior, expired with no start taking it, the request still
+    its systems seat's newest in the ship's form, no fresh start record of it and no decision of the ship's own start
+    on it, and its handoff open. Its caller has proved the request's one clean current answer (requested_start.proof)."""
+    from . import auto_refresh, requested_start
+    lapse = data.get('lapse') if isinstance(data.get('lapse'), dict) else {}
+    displaced = data.get('displaced') == order.id
+    if not displaced:
+        if not _competing(seat.name, data, order.id):
+            return 'none', None  # no other reservation stands: the ordinary semantics of a systems request
+        if (word := _lapse_block(seat.name, data, order.id, handoff.id)) is not None:
+            return 'refused', word
+    if not requested_start.eligible(seat) or not seat.spec.fresh_after_compactions:
+        return 'refused', LAPSE_NOT_CREW
+    if not live_identity(seat):
+        return 'refused', LAPSE_LAUNCH
+    if displaced:
+        if (data.get('reserved') != handoff.id or handoff.id in data['used'] or _request(seat.name, data) != order
+                or data.get('disabled') or data.get('transition')):
+            return 'refused', LAPSE_CHANGED
+    else:
+        prior, held = lapse.get('prior') or {}, lapse.get('hold')
+        old = _request(seat.name, data)
+        if (lapse.get('digest') != digest(handoff.to_json()) or data.get('disabled') or data.get('transition')
+                or data.get('ready') or data.get('attestation') or old is None
+                or (data.get('request'), data.get('reserved'), data.get('handoff_digest'))
+                != (prior.get('request'), prior.get('reserved'), prior.get('handoff_digest'))
+                or data['reserved'] in data['used']):
+            return 'refused', LAPSE_CHANGED
+        if (not isinstance(held, dict) or (held.get('request'), held.get('handoff'), held.get('state'),
+                                           held.get('started')) != (old.id, data['reserved'], 'expired', False)):
+            return 'refused', LAPSE_UNPROVED
+    if requested_start.request(seat, store) != order:
+        return 'refused', LAPSE_NOT_NEWEST
+    if auto_refresh._used(seat.ship.runtime, order.id):
+        return 'refused', USED
+    try:
+        journal = requested_start.load(seat.ship.runtime, seat.name)
+    except ShipError:
+        return 'refused', LAPSE_DECIDED  # unknown is never taken for undecided
+    if (journal.get('decided') or {}).get('request') == order.id or (journal.get('filed') or {}).get('id') == order.id:
+        return 'refused', LAPSE_DECIDED
+    if not open_self_handoff(store, seat.name, handoff):
+        return 'refused', LAPSE_CLOSED
+    return 'committed', None
+
+
+def lapse_commit(seat, data, store, order, handoff):
+    """lapse_state, committing a bound candidate when it passes: the older reservation kept whole as lapsed, with its
+    proof, its handoff spent (release), and the request and the newer handoff made this journal's own (_request reads
+    it while 'displaced' names it). The caller holds the seat's post and saves the journal. Returns (state, why)."""
+    state, why = lapse_state(seat, data, store, order, handoff)
+    if state != 'committed' or data.get('displaced') == order.id:
+        return state, why
+    lapse = data['lapse']
     lapsed = [item for item in data.get('lapsed') or () if isinstance(item, dict)]
-    data['lapsed'] = [*lapsed, dict(prior, hold=held, by=order.id, at=post.now().isoformat())]
+    data['lapsed'] = [*lapsed, dict(lapse['prior'], hold=lapse['hold'], by=order.id, at=post.now().isoformat())]
     release(data, LAPSED)
     data.update(request=order.to_json(), displaced=order.id, reserved=handoff.id, handoff_digest=lapse['digest'])
     data.pop('lapse', None)
-    return True
+    return state, why
+
+
+def displaced_answer(runtime, name, order_id, handoff_id) -> bool:
+    """Whether the journal holds exactly ORDER_ID and HANDOFF_ID as its committed displacement, still reserved and
+    unspent: the counted turn of that one answer (handoff_refresh._check). Unreadable is not."""
+    try:
+        data = load(runtime, name)
+    except ShipError:
+        return False
+    return bool(data and data.get('displaced') == order_id and data.get('reserved') == handoff_id
+                and handoff_id not in data['used'] and decode(data['request']).id == order_id)
+
+
+def lapse_block(runtime, name, order_id, handoff_id) -> str | None:
+    """_lapse_block read from the journal on file: the word that refuses this answer where another reservation stands
+    against it and no proof of its lapse was kept for exactly this answer; None where no reservation competes, or where
+    a bound proof leaves the decision to lapse_state. An unreadable journal binds nothing here: its own holds speak."""
+    try:
+        data = load(runtime, name)
+    except ShipError:
+        return None
+    if not _competing(name, data, order_id):
+        return None
+    return _lapse_block(name, data, order_id, handoff_id)
 
 
 def _systems_form(name, request) -> bool:
@@ -462,9 +562,13 @@ def refusal(name, data, message) -> str | None:
             return None  # the ship's own fixed refresh request to this seat (auto_refresh), and no other words
         return 'not the refresh request the service wrote'
     request = _request(name, data)
+    displaced = request is not None and request.id == data.get('displaced')  # its systems seat's own post
     if request is not None and message.id == request.id:
+        if displaced:
+            return 'a systems request is never published from the journal'
         return None if message == request else 'not the threshold request the service wrote'
-    if (request is not None and message.kind == 'report' and message.sender == name and message.to == request.sender
+    if (request is not None and not displaced and message.kind == 'report' and message.sender == name
+            and message.to == request.sender
             and message.re == request.id and isinstance(data.get('reserved'), str)
             and (message.subject, message.due, message.speed) == (None, None, None)
             and message.body == ATTESTATION_BODY.format(request=request.id, handoff=data['reserved'])):
@@ -655,6 +759,8 @@ def observe(seat, data, record, reading, launched):
         replacement = new()
         recover(seat.ship.runtime, data, seat.name)
         replacement['protocol_requests'] = data['protocol_requests']
+        if isinstance(data.get('lapsed'), list) and data['lapsed']:
+            replacement['lapsed'] = data['lapsed']  # the lapsed reservations, in order: kept, never dropped
         manual = data.get('manual_attestation')
         if manual and manual['launch'] == key:
             replacement['manual_attestation'] = manual
@@ -789,9 +895,14 @@ SYSTEMS_BEFORE = ('request {request} is its systems seat\'s request: report on i
 SYSTEMS_OPEN = ('request {request} has its report {report} to ship; the ship reads that answer at the exact end of '
                 'this turn and starts it only if it counts; fresh-ready arms nothing and adds no second report')
 SYSTEMS_REFUSED = ('request {request}: its answer does not count ({why}); fresh-ready arms nothing and adds no report')
+SYSTEMS_ORDINARY = ('request {request} is answered by its report {report} to ship; the ship decides it at its break by '
+                    'its own start, as it does every request from its systems seat; fresh-ready arms nothing and adds no '
+                    'second report')
 SYSTEMS_ENDED = ('request {request} is answered by its report {report} to ship, and that answer counts: the ship starts it '
                  'at its break when every check holds, or qd fresh {seat} does; fresh-ready arms nothing and adds no '
                  'second report')
+SYSTEMS_DISPLACED = ('request {request} is its systems seat\'s request in place of a lapsed reservation; the ship decides '
+                     'it by its own start; fresh-ready arms nothing and adds no report')
 CUSTOM_WORD = 'its request is not in the ship\'s form for a refresh request'
 
 
@@ -814,7 +925,8 @@ def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
     except ShipError:
         return None
     spec = seat.ship.seats.get(request.sender)
-    if (request.id == own or request.kind != 'order' or request.to != seat.name or request.re is not None
+    if ((request.id == own and own != data.get('displaced')) or request.kind != 'order' or request.to != seat.name
+            or request.re is not None
             or spec is None or spec.role != 'systems' or spec.name == seat.name or handoff.re != request.id
             or handoff.at < request.at or not open_self_handoff(store, seat.name, handoff)):
         return None
@@ -825,10 +937,14 @@ def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
         _break(data, request=request.id, handoff=handoff.id, report=None, outcome='custom', word=CUSTOM_WORD,
                issuer=request.sender)
         return SYSTEMS_CUSTOM.format(**words)
-    reports = [reply for reply in store.replies(request)
-               if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP) and reply.at >= handoff.at]
-    if not reports:
-        return SYSTEMS_BEFORE.format(**words)
+    answers = [reply for reply in store.replies(request) if (reply.kind, reply.sender) == ('report', seat.name)]
+    reports = [reply for reply in answers if reply.to == post.SHIP and reply.at >= handoff.at]
+    if not answers:
+        return SYSTEMS_BEFORE.format(**words)  # no report of any kind yet: the one place a report is asked for
+    from . import requested_start
+    if not reports:  # answered, but not to ship: refused, and never asked for a second report
+        words['report'] = answers[-1].id
+        return SYSTEMS_REFUSED.format(why=requested_start.WRONG_DESTINATION, **words)
     words['report'] = reports[-1].id
     try:
         record, reading, _ = current(seat)
@@ -836,7 +952,6 @@ def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
         return SYSTEMS_OPEN.format(**words)  # its turn cannot be read: no claim that it counts
     if reading is None or not reading.complete or reading.state is None or reading.state.turn_open is not False:
         return SYSTEMS_OPEN.format(**words)  # before the exact end of its turn nothing counts yet, either way
-    from . import requested_start
     if requested_start.request(seat, store) != request:
         return SYSTEMS_REFUSED.format(why='it is not its systems seat\'s newest request to this launch', **words)
     _, answered, why = requested_start.proof(seat, store, request, record, reading)
@@ -844,8 +959,10 @@ def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
         why = requested_start.NOT_FILED
     if why is not None:
         return SYSTEMS_REFUSED.format(why=why, **words)  # a missing, unclean, doubled or stale answer: never ready words
-    lapse_commit(seat, data, store, request, handoff)  # a bound lapse candidate is committed now, not stranded
-    return SYSTEMS_ENDED.format(**words)
+    state, why = lapse_commit(seat, data, store, request, handoff)  # by the one rule; committed now, never stranded
+    if state == 'refused':
+        return SYSTEMS_REFUSED.format(why=why, **words)
+    return (SYSTEMS_ENDED if state == 'committed' else SYSTEMS_ORDINARY).format(**words)
 
 
 def prepare_ready(seat, request_ref, handoff_ref):
@@ -868,6 +985,8 @@ def prepare_ready(seat, request_ref, handoff_ref):
             raise ShipError('current conversation is below its compaction threshold')
         store = post.Store(runtime)
         request, handoff = store.get(request_ref), store.get(handoff_ref)
+        if request.id == data.get('displaced'):
+            raise ShipError(SYSTEMS_DISPLACED.format(request=request.id))  # never an attestation report on it
         if (request.to_json() != data['request'] or handoff.id != data.get('reserved')
                 or digest(handoff.to_json()) != data.get('handoff_digest') or handoff.id in data['used']
                 or not open_self_handoff(store, seat.name, handoff)):
@@ -1855,6 +1974,10 @@ def _choose_reply(seat, store, roots, refused, data, unknown, *, hold=LIVE):
     whole = isinstance(counted, dict) and all(counted.get(key) not in (None, '') for key in LAUNCH_KEYS)
     requested = data is not None and bool(data.get('request')) and not data.get('disabled')
     request = _request(name, data) if requested else None
+    if request is not None and request.id == data.get('displaced'):
+        # Its systems seat's request in place of a lapsed reservation: no ship publication of this conversation. Its
+        # handoff is the refresh rule's to carry, as any systems request's is; the ordinary choice stands here.
+        requested, request = False, None
     if requested and request is not None:
         try:
             stored = store.get(request.id)
@@ -2418,7 +2541,7 @@ NO_DESK = 'the ship has no single desk for its notice'
 CLEARANCE_STALE = 'its handoff and clearance are no longer in its last turn'
 STALE_REASONS = frozenset({'readiness stale; prepare a new handoff and renew readiness', CLEARANCE_STALE})
 FIXED_WORDS = frozenset({RECORD_CHANGED, RECORD_UNREADABLE, TURN_UNPROVED, NOTICE_FAILED, PREFLIGHT_REFUSED, USED,
-                         GATE_WORD, NO_DESK, CLEARANCE_STALE, CUSTOM_WORD, LAPSE_UNREADABLE, LAPSE_UNPROVED,
+                         GATE_WORD, NO_DESK, CLEARANCE_STALE, CUSTOM_WORD, *LAPSE_WORDS,
                          'its handoff and clearance are not proved posted from this turn',
                          'more than one report on its request'})
 

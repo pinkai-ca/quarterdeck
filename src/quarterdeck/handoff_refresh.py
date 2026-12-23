@@ -1187,7 +1187,25 @@ def _grouped_delivery_clear(seat, store, attempts, inventory):
     return store.reply_inventory_complete() and attempts.inventory_complete()
 
 
-def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None):
+def _displaced_act(seat, order_id, handoff_id, requested) -> bool:
+    """Whether this check is the ship's own requested act (REQUESTED: its act, issuer, report, handoff and launch) that
+    its journal saved and filed for exactly this request and handoff on the current launch (requested_start.bound),
+    and that answer is the compaction journal's committed displacement (compaction.displaced_answer). Its own decision
+    and use, on file by then, are that act's; every other use still holds where the check reads it."""
+    if not isinstance(requested, dict) or requested.get('handoff') != handoff_id:
+        return False
+    from . import compaction, requested_start
+    try:
+        if requested_start.bound(seat, requested.get('act'), requested) is not None:
+            return False
+        filed = requested_start.load(seat.ship.runtime, seat.name).get('filed') or {}
+    except (ShipError, OSError, ValueError, TypeError):
+        return False
+    return filed.get('id') == order_id and compaction.displaced_answer(seat.ship.runtime, seat.name, order_id,
+                                                                       handoff_id)
+
+
+def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None, requested=None):
     """(handoff, why) for this request: why is None only when every check passes. ``own`` is this act's own saved
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
     whose own relaunch intent and request (lifecycle_hold) do not count against it. The act's evidence list
@@ -1213,7 +1231,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         if why is None and selected[0].id != order_id:
             why = 'its counted handoff no longer answers the same request'
     if why is None:
-        found, why = _check(service, seat, order_id, store, own=own, acting=acting, evidence=evidence,
+        found, why = _check(service, seat, order_id, store, own=own, acting=acting, evidence=evidence, requested=requested,
                             explicit=explicit, selected=selected, inventory=inventory)
     if why is not None and getattr(acting, 'approval', None):
         from .approval_words import checked
@@ -1221,7 +1239,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     return found, why
 
 
-def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory):
+def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None):
     from . import pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
@@ -1285,6 +1303,13 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         return None, f'{handoff_id} is not its newest open order to itself, so a recovery would carry another'
     if any(use.get('handoff') == handoff_id for use in uses):
         return None, f'handoff {handoff_id} was already used'
+    from . import compaction, requested_start
+    if (not threshold and requested_start.request(seat, store) == order
+            and (lapsed := compaction.lapse_block(service.runtime, seat.name, order_id, handoff_id)) is not None):
+        return None, lapsed  # its systems seat's request, against a reservation whose lapse is not proved for it
+    # The counted turn: an explicit handoff, or the ship's own requested act filed for exactly this answer when that
+    # answer is the compaction journal's committed displacement of a lapsed reservation. Only these lift waiting input.
+    counted_turn = explicit is not None or _displaced_act(seat, order_id, handoff_id, requested)
     if handoff_id in refusal.excluded(service.runtime, seat.name):
         return None, f'its provider refused the turn that took {handoff_id}; it is withheld'
     launched = seat.launched()
@@ -1344,7 +1369,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     measured_human = not threshold and seat.session.human and close is not NotImplemented and prove_turn is not None
     ordinary_refusal = None
     from .harness import after_turn
-    waiting = {'waiting_input_lifted': True} if explicit is not None else {}
+    waiting = {'waiting_input_lifted': True} if counted_turn else {}
     if close is not NotImplemented:
         if measured_human and state.failure is not None:
             return None, f'its last turn ended with a {state.failure.kind}'
@@ -1355,7 +1380,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         elif explicit is not None and (not turns or (turns[-1].index, turns[-1].started, turns[-1].ended) !=
                                        (close.turn.index, close.turn.started, close.turn.ended)):
             return None, 'its counted handoff is stale or its latest turn is unproved'
-        elif not close.tail_clear and (explicit is None or after_turn.later_work(
+        elif not close.tail_clear and (not counted_turn or after_turn.later_work(
                 seat.harness.name, record, close.turn.ended, waiting_input_lifted=True) is not None):
             ordinary_refusal = TAIL_UNPROVED
         if ordinary_refusal is not None and not measured_human:
@@ -1750,12 +1775,13 @@ def _disarm_unless_held(seat) -> str | None:
     return None
 
 
-def first_check(service, seat, name, order_id, store, *, acting=None, evidence=None):
+def first_check(service, seat, name, order_id, store, *, acting=None, evidence=None, requested=None):
     """(handoff, None), or (None, the act's refusal in its own words): the counted act's first check, before its use
     is saved, so no use of its own is excluded. A crew seat's refused down quotes it (Seat._fresh_verdict)."""
     try:
         options = {'acting': acting} if acting is not None else {}
-        handoff, why = check(service, seat, order_id, store, evidence=[] if evidence is None else evidence, **options)
+        handoff, why = check(service, seat, order_id, store, evidence=[] if evidence is None else evidence,
+                             requested=requested, **options)
     except Exception as error:
         from . import approval_words
         handoff = None
@@ -1889,7 +1915,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     evidence = []
     options = {'acting': acting} if acting is not None else {}  # the recheck below takes the same act
     _begin('first_check')
-    handoff, refused = first_check(service, seat, name, order_id, store, acting=acting, evidence=evidence)
+    handoff, refused = first_check(service, seat, name, order_id, store, acting=acting, evidence=evidence,
+                                   requested=requested)
     _end('first_check')
     if refused is not None:
         return refused
@@ -1993,7 +2020,7 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     _begin('recheck')
     rechecked = []
     try:
-        _, why = check(service, seat, order_id, store, own=order_id, evidence=rechecked, **options)
+        _, why = check(service, seat, order_id, store, own=order_id, evidence=rechecked, requested=requested, **options)
     except Exception as error:
         why = approval_words.failure(error, 'unknown') if approved_act else f'a check could not be made ({error})'
     _end('recheck')

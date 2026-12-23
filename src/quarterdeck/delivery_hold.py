@@ -343,8 +343,11 @@ def _compaction_request(runtime, seat) -> str | None:
     from .post import Message
     try:
         data = compaction.load(runtime, seat)
-        return Message.from_json(data['request']).id if data and data.get('request') and not data.get('disabled') \
-            else None
+        if not data or not data.get('request') or data.get('disabled'):
+            return None
+        identifier = Message.from_json(data['request']).id
+        # A systems request in place of a lapsed reservation is the refresh rule's, never a ship publication.
+        return None if identifier == data.get('displaced') else identifier
     except (ShipError, ValueError, TypeError, KeyError):
         return None
 
