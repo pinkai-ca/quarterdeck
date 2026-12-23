@@ -2010,7 +2010,7 @@ def bound_recorded_inputs(record: Path, binding) -> list[Input]:
         return result
 
 
-def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
+def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=()) -> list[Input]:
     found, queued = _ClaudeInputs(), []
     dequeue = _TextlessDequeue()
     background = BackgroundBash(record, binding)
@@ -2077,7 +2077,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
                 task_queue.version = row_version(row)
             continue
         if kind in DATA_FLOW_ROWS:
-            if remote_disposition != 'event' and not data_flow_metadata(row):
+            if line not in inbox_notes and remote_disposition != 'event' and not data_flow_metadata(row):
                 found.skip(line, kind, MIXED_REMOTE_INPUT if mixed_remote_input(row)
                            else 'unknown native data-flow metadata')
             continue
@@ -2095,7 +2095,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
             stamp = at
             background.observe(row, stamp)
             background.observe_tools(row, stamp)
-            if kind in INPUT_IGNORED:
+            if kind in INPUT_IGNORED or line in inbox_notes:
                 continue  # known non-input metadata does not establish the program format
             if kind not in _Reader.kinds:
                 found.skip(line, 'unknown', 'unknown row kind')
@@ -5152,7 +5152,7 @@ class _Reader(JsonLinesReader):
 
 
 class _MarkedReadExecution(_Reader):
-    """For a requested refresh's fallback alone (ClaudeHarness.refresh_tools_at_rest): a separate, uncached reread of
+    """For the refresh fallback and the scoped inbox view only. A separate, uncached reread of
     execution that knows two measured 2.1.331 bookkeeping rows of the record's own session, which the quiet reader
     already proves. One is the plain row holding one native Read event marked no_message, alone
     (_marked_bookkeeping). The other is a compaction snapshot restating only such Reads already read so, earlier
@@ -5188,6 +5188,61 @@ class _MarkedReadExecution(_Reader):
             return False
         self.marked_rows += 1
         return True
+
+
+class _InboxExecution(_MarkedReadExecution):
+    """Uncached .331 inbox proof. Preserve every observer and name only the physical bookkeeping rows
+    that the wake can account for independently of its ordinary receipt reading."""
+
+    def __init__(self, record, snapshot, binding):
+        self.notes = set()
+        super().__init__(record, snapshot, binding)
+
+    def marked_read_bookkeeping(self, entry):
+        return self.root_version == LINKED_VERSION and super().marked_read_bookkeeping(entry)
+
+    def take(self, entry, *, line=None):
+        before = self.marked_rows
+        super().take(entry, line=line)
+        if self.marked_rows != before or (
+                entry.get('type') == HISTORY_SUPPRESSION and self.queue_version == LINKED_VERSION
+                and entry.get('sessionId') == self.record.stem and _history_suppression(entry)):
+            self.notes.add(line)
+
+    def inbox_hold(self, state, original):
+        """Explain doubt before the queue overrides the tools. Only the ordinary notice proof may lift a queue."""
+        if self.remote_input.pending:
+            return 'remote input request unproved'
+        if self.metadata_session is not None and self.children.sessions != {self.metadata_session}:
+            return 'metadata session mismatch'
+        startup = self.remote_control_startup
+        if startup.linked and self.children.sessions - {startup.session}:
+            return 'linked session mismatch'
+        if self.children.added_doubt:
+            return 'child doubt'
+        if state.pending_tools is None and getattr(state, 'own_watch_completion', None) is None:
+            return getattr(state, '_background_blocker', 'unresolved background task')
+        if (not self.notes or self.root_version != LINKED_VERSION
+                or state.turn_open is not False or state.queued != () or state.queue_error != original.queue_error
+                or state.open_tool is not None or state.active_tools != original.active_tools
+                or state.last_input_at != original.last_input_at or state.completed_turns != original.completed_turns):
+            return 'completed turn or tool evidence changed'
+        if getattr(state, 'own_watch_completion', None) is not None:
+            return None
+        if state.pending_tools == () and not state.active_tools:
+            return None
+        if state.pending_tools != ('Bash',) or len(state.active_tools) != 1:
+            return 'other tools are active'
+        called = state.active_tools[0].inbox_watch_started
+        bg = self.background
+        matches = [task for task in bg.tasks.values() if task.inbox_watch_started == called]
+        if (called is None or len(matches) != 1 or matches[0].version != LINKED_VERSION
+                or bg.unbound or bg.early or matches[0].call in bg.unknown_calls
+                or matches[0].invalid or matches[0].undated_evidence
+                or matches[0].phase != 'pending' or matches[0].watch is None
+                or not matches[0].watch.exact_acknowledgement):
+            return 'single acknowledged inbox watch unproved'
+        return None
 
 
 state = _Reader.read_state
@@ -5750,6 +5805,26 @@ class ClaudeHarness(Harness):
         if version != LINKED_VERSION and (version is None or getattr(state, '_refresh_version', None) != version):
             return NotImplemented
         return getattr(state, '_refresh_close', None)
+
+    inbox_version = LINKED_VERSION
+
+    def inbox_view(self, record, launch, state, *, receipts=False):
+        """For a person's move or fixed wake alone. A separate walk must explain all the tool doubt.
+        A wake must also account for every input skip at its own line. No shared state or receipt is changed."""
+        if launch.version != LINKED_VERSION:
+            return None, 'inbox tool proof unmeasured on this version'
+        binding = self.binding(record)
+        with json_record._read_lock:
+            snapshot = claude_record.parse(record)
+            if snapshot.skipped or not snapshot.ends_newline:
+                return None, 'an unread or unfinished row'
+            reader = _InboxExecution(record, snapshot, binding)
+            view = reader.state(read_history_note=True)
+            if reason := reader.inbox_hold(view, state):
+                return None, reason
+            if receipts and _recorded_inputs(record, snapshot, binding, inbox_notes=reader.notes).skip_counts:
+                return None, 'other input evidence unresolved'
+        return view, None
 
     @staticmethod
     def refresh_tools_at_rest(record, launch, *, snapshot=None) -> bool:

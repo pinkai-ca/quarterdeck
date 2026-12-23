@@ -4432,6 +4432,9 @@ class Service:
             else:
                 Service._clear_relaunch_retry(self, seat, 'pool move')
             return
+        if isinstance(allowance, idle.InboxProof) and not self.resumes_on(seat, target):
+            move_hold.publish_wall(seat, binding, came_from, 'resume-unproved', target=target)
+            return
         if unproved is not None and not self.resumes_on(seat, target):
             category = 'record-missing' if hold.reason == 'it has no joined record' else hold.dimension
             move_hold.publish_wall(seat, binding, came_from, category, detail=hold.reason)
@@ -4501,7 +4504,12 @@ class Service:
                     if not quota.current_walled(seat, self.ledger) or pending_delivery.active(seat):
                         return False
                     hold, again = Service._wall_move_reading(self, seat)
-                    return hold is None and again == allowance and idle.at_rest(Door(seat).screen())
+                    if hold is not None or again != allowance:
+                        return False
+                    screen = Door(seat).screen()
+                    if isinstance(allowance, idle.InboxProof):
+                        return self.resumes_on(seat, pool) and idle.same_inbox(seat, allowance, screen)
+                    return idle.at_rest(screen)
                 except Exception:
                     return False  # a last reading that fails proves nothing: the move holds
         if not program_holds.policy(seat).permits(seat, pool):
@@ -4526,6 +4534,8 @@ class Service:
                               else 'the existing conversation could not be identified')
                     raise resume_target.Unproved(seat.name, reason, launch=seat.launched(), pool=pool)
                 last = {} if ready is None else {'ready': ready}  # an allowed move's last boundary, under its claim
+                if isinstance(allowance, idle.InboxProof):
+                    last['recheck'] = True
                 if not returning and quota.by_key(seat.ship.pools.get(pool)):
                     proof = seat.failover_to(pool, key_rule=True, **last)  # the key rule again, the step before the down
                 else:
@@ -4720,10 +4730,11 @@ class Service:
         _, hold = idle.reading(seat)
         return hold.reason if hold is not None else None
 
-    def _wall_move_reading(self, seat: Seat) -> tuple[idle.Hold | None, str | None]:
+    def _wall_move_reading(self, seat: Seat) -> tuple[idle.Hold | None, str | idle.InboxProof | None]:
         """The automatic move off a walled pool, and qd recover's first step at one: (hold, allowance).
 
-        _wall_idle_hold first, as ever. Two allowances may pass its hold, for this move only, and only while the
+        A person's inbox proof carries the same launch, registration and record extent through the last check.
+        The ordinary wall proof also has these allowances, for this move only, and only while the
         seat's current pool is walled; the move then proves everything again at its last boundary (_move_at_break)
         and keeps its conversation or does not happen. Turn accounting and the generic idle reading are unchanged.
 
@@ -4743,7 +4754,15 @@ class Service:
         BACKGROUND_NOTICES, for a person's seat alone, past the program's background-notice items and the background
         Bash it cannot end (_background_notices_proved). Its value names the items and tasks at risk by fixed kind and
         count, so the last boundary must read the very same."""
-        hold = self._wall_idle_hold(seat)
+        if getattr(getattr(seat, 'session', None), 'human', False) and hasattr(seat.harness, 'inbox_version'):
+            reading = idle.move_reading(seat)
+            hold = reading.hold
+            if hold is None and isinstance(reading.witness, idle.InboxProof):
+                return None, reading.witness
+            if hold and hold.reason in (idle.WATCH_VERSION, idle.NOTICE_VERSION, idle.EMPTY_VERSION):
+                return hold, None
+        else:
+            hold = self._wall_idle_hold(seat)
         if hold is None:
             return None, None
         if hold.dimension == 'turn-open' and Service._limit_refused_proved(self, seat):
@@ -4983,7 +5002,9 @@ class Service:
         where a queued input may be the person's own typing, which no carriage brings back. A person's seat whose
         own inbox watch completed with its notice waiting may move (idle.move_reading).
         """
-        state, hold = idle.move_reading(seat)
+        # Only _wall_move_reading and select_request carry a new inbox witness into failover_to.
+        state, hold = (idle.ordinary_move(seat) if getattr(getattr(seat, 'session', None), 'human', False)
+                       and hasattr(seat.harness, 'inbox_version') else idle.move_reading(seat))
         if hold is None:
             return None
         if (hold.dimension in ('queue-pending', 'queue-unrecorded') and state is not None and not seat.session.human
@@ -5027,30 +5048,39 @@ class Service:
                 return None
             return f'{seat.name} not moved: {reason}'
         seat._accept_pool(seat.declaration.for_pool(pool), self.ship.pool(pool))
-        proved_record = None
+        proved_record = proved_inbox = None
 
         def ready():
-            nonlocal proved_record
+            nonlocal proved_record, proved_inbox
             if request_queue.launch_binding(seat) != origin or not seat.is_up:
                 raise ShipError(f'{seat.name}: its launch changed or ended before the pool move')
             if reason := relaunch_intent.held(seat):
                 raise ShipError(f'{seat.name}: {reason}')
             try:
                 record = seat.record()
-                _, hold = idle.move_reading(seat)
-                if hold is not None:
-                    return wait(hold.dimension, hold.reason)
+                reading = idle.move_reading(seat)
+                if reading.hold is not None:
+                    return wait(reading.hold.dimension, reading.hold.reason)
+                inbox = reading.witness if isinstance(reading.witness, idle.InboxProof) else None
+                if proved_record is not None and proved_inbox != inbox:
+                    return wait('identity', 'the inbox move proof changed')
+                if inbox is not None and not self.resumes_on(seat, pool):
+                    return wait('resume-unproved', 'the destination cannot resume this conversation')
                 if pending_delivery.active(seat):
                     return wait('delivery', 'a delivery to the seat is not confirmed')
-                if not idle.at_rest(Door(seat).screen()):
+                screen = Door(seat).screen()
+                if not idle.at_rest(screen):
                     return wait(idle.BOX.dimension, idle.BOX.reason)
+                if inbox is not None and not idle.same_inbox(seat, inbox, screen):
+                    return wait('identity', 'the inbox move proof changed')
                 if (request_queue.launch_binding(seat) != origin or seat.record() != record
                         or proved_record is not None and record != proved_record):
                     return wait('identity', 'launch or record changed during the idle proof')
             except (OSError, TmuxError):
                 return wait('idle-unknown', 'the record, delivery or composer could not be read')
-            proved_record = record
-            return True
+            proved_record, proved_inbox = record, inbox
+            # A true reading with an inbox witness also requests the pre-teardown recheck.
+            return inbox if inbox is not None else True
 
         try:
             if dialog is None:
@@ -5108,7 +5138,8 @@ class Service:
         refused, unknown = self.select_destination(seat, pool)
         if refused:
             return f"{seat.name} not moved: {refused}"
-        if ready is not None and not ready():
+        admission = ready() if ready is not None else True
+        if not admission:
             return None
         came_from = seat.pool.name
         binding = move_hold.generation(seat)
@@ -5125,7 +5156,10 @@ class Service:
         with relaunch_intent.section(self, seat, 'select', resume=lambda: self.resumes_on(seat, pool),
                                      selected_pool=pool):
             try:
-                proof = seat.failover_to(pool) if ready is None else seat.failover_to(pool, ready=ready)
+                if isinstance(admission, idle.InboxProof):
+                    proof = seat.failover_to(pool, ready=ready, recheck=True)
+                else:
+                    proof = seat.failover_to(pool) if ready is None else seat.failover_to(pool, ready=ready)
             except resume_target.Unproved as error:
                 if seat.session.human:
                     raise

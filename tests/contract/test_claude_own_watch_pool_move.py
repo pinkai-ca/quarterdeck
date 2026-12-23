@@ -27,7 +27,8 @@ from quarterdeck import door, idle, inbox_watch, post, request_queue, service, t
 from quarterdeck.harness import claude, claude_background
 
 from tests.contract import test_claude_own_watch as forms
-from tests.unit.test_idle_second_witness import NOTHING, Case, case, text  # noqa: F401 (the case fixture)
+from tests.unit.test_claude_marked_read_tools import conversation, plain_marked_read, restating_snapshot
+from tests.unit.test_idle_second_witness import NOTHING, ONE_SHELL, Case, case, text  # noqa: F401 (the case fixture)
 
 NEW, OLD = forms.NEW, forms.OLD
 OTHER_CALL, OTHER_TASK, OTHER_OUT = 'toolu_OtherShell', 'othershell', '/synthetic/other.output'
@@ -271,3 +272,229 @@ def test_the_move_leaves_the_ship_message_a_file_in_the_seats_inbox(case, tmp_pa
     assert made.moved == ['pool-oak']
     assert [entry.id for entry in store.open_for(made.seat.name)] == [message.id]
     assert sorted(path.name for path in (made.seat.ship.runtime / 'post').rglob('*') if path.is_file()) == before
+
+
+# The same synthetic launch with the real execution reader, including its unknown-tool projection.
+SINGLE = ONE_SHELL + ' · ↓ to manage'
+LINKED = [forms.bridge_pointer(), forms.bridge_status(-1, None, 'synthetic-bridge-status'),
+          forms.flow('data-flow-records', snapshot=True,
+                     records=[dict(tool_name='RemoteControlLinked', event_id=forms.REMOTE_EVENT)])]
+NOTE = dict(type=claude.HISTORY_SUPPRESSION, sessionId=forms.SESSION, ts=forms.stamp(4), cause='migration')
+BOOKKEEPING = [plain_marked_read(), restating_snapshot(), NOTE]
+
+
+def inbox_case(case, path, *, bottom=NOTHING, **options):
+    made = case(None, text(bottom), **dict(dict(version=NEW, human=True, alone=True), **options))
+    seat = made.seat
+    seat.record = lambda: path
+    native = claude.ClaudeHarness()
+    for name in ('state', 'inbox_view', 'inbox_version', 'reading_fingerprint'):
+        setattr(seat.harness, name, getattr(native, name))
+    return made
+
+
+def dispatch(made, monkeypatch, entry, *, resume=True, change=None):
+    svc = made.service(monkeypatch)
+    seat = made.seat
+    seat.spec.harness = 'claude'
+    seat.resumable = lambda: resume
+    seat.declaration = SimpleNamespace(pools=seat.spec.pools, for_pool=lambda pool: seat.spec)
+    seat._accept_pool = lambda declaration, pool: None
+    seat.retiring = lambda: None
+    svc.ship = SimpleNamespace(pool=lambda pool: pool, pools=seat.ship.pools)
+    svc.request_metadata = {}
+    monkeypatch.setattr(service, 'Door', door.Door)
+
+    def failover_to(pool, *, ready, recheck):
+        assert recheck
+        if change:
+            change()
+        if not ready():
+            return None
+        assert svc.resumes_on(seat, pool)
+        made.moved.append(pool)
+        seat.pool = SimpleNamespace(name=pool)
+        made.launch.pid += 1
+        return 'synthetic resume'
+
+    seat.failover_to = failover_to
+    if entry == 'select':
+        svc.select_request(seat, 'pool-oak', {'origin': request_queue.launch_binding(seat)})
+    else:
+        svc.failover()
+    return made.moved
+
+
+@pytest.mark.parametrize('entry', ENTRIES)
+@pytest.mark.parametrize('form', ['empty', 'armed', 'notice', 'known-armed', 'known-notice'])
+def test_inbox_move_proves_the_same_conversation_at_both_boundaries(tmp_path, case, monkeypatch, entry, form):
+    rows = conversation() if form == 'empty' else ARMED
+    if not form.startswith('known'):
+        rows = rows + BOOKKEEPING
+    if form.endswith('notice'):
+        rows = rows + [completion()]
+    path = forms.record(tmp_path, LINKED + rows)
+    assert claude._Reader(path).remote_control_startup.linked
+    made = inbox_case(case, path, bottom=SINGLE if form.endswith('armed') else NOTHING)
+    monkeypatch.setattr(inbox_watch, 'completed', lambda seat, called: called == forms.AT + timedelta(seconds=1))
+    if not form.startswith('known'):
+        state = claude.state(path)
+        assert state.pending_tools is None and len(state.active_tools) == int(form != 'empty')
+        assert idle.reading(made.seat).hold
+    assert dispatch(made, monkeypatch, entry) == ['pool-oak']
+
+
+@pytest.mark.parametrize('entry', ENTRIES)
+@pytest.mark.parametrize('difference', [
+    'crew', 'other-shell', 'older-shell', 'another-tool', 'queued', 'typed', 'other-notice', 'unregistered',
+    'not-alone', 'wrong-footer', 'unknown-row', 'unmeasured', 'no-resume', 'changed-record', 'changed-watch',
+    'changed-child', 'unread-child', 'no-completion', 'late-input', 'pending-remote', 'linked-mismatch',
+])
+def test_each_independent_doubt_still_holds(tmp_path, case, monkeypatch, entry, difference):
+    rows = ARMED + BOOKKEEPING
+    if difference in ('other-shell', 'older-shell'):
+        rows = with_other_shell(rows)
+        if difference == 'older-shell':
+            rows[3].update(timestamp=forms.stamp(.5))
+            rows[4].update(timestamp=forms.stamp(.7))
+            rows = [rows[0], *rows[3:5], *rows[1:3], *rows[5:]]
+    if difference == 'another-tool':
+        rows = [*rows[:3], forms.tool(2.5, NEW, 'other', 'Read', file_path='/synthetic'), *rows[3:]]
+    if difference == 'queued':
+        rows += [forms.queue('enqueue', 7, content='Synthetic follow-up')]
+    if difference == 'other-notice':
+        rows += [forms.queue('enqueue', 7, content=other_notice())]
+    if difference == 'unknown-row':
+        rows += [dict(type='unmeasured-native-row')]
+    if difference == 'no-completion':
+        rows = rows[:3] + BOOKKEEPING
+    if difference == 'late-input':
+        rows += [forms.typed(8, 'another', 'Synthetic later input')]
+    if difference == 'pending-remote':
+        rows += forms.remote_typed(8, 'Synthetic remote input')[:-1]
+    if difference == 'linked-mismatch':
+        rows[0] = dict(rows[0], sessionId='different-session')
+    path = forms.record(tmp_path, LINKED + rows)
+    made = inbox_case(case, path, bottom=NOTHING if difference == 'wrong-footer' else SINGLE,
+                      version='2.1.357' if difference == 'unmeasured' else NEW,
+                      human=difference != 'crew', alone=difference != 'not-alone',
+                      registered=difference != 'unregistered')
+    if difference == 'typed':
+        made.shown = text(SINGLE, box='❯ Synthetic draft')
+    if difference == 'pending-remote':
+        assert claude._Reader(path).remote_input.pending
+    if difference == 'unread-child':
+        child = path.with_suffix('') / 'subagents' / 'agent-unread.jsonl'
+        child.parent.mkdir(parents=True)
+        child.write_text('incomplete')
+    if difference.startswith('changed-'):
+        def change():
+            if difference == 'changed-record':
+                path.write_bytes(path.read_bytes() + (json.dumps(NOTE) + '\n').encode())
+            elif difference == 'changed-watch':
+                marker = inbox_watch.generation_path(made.seat.ship.runtime, made.seat.name)
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text('1' * 32)
+            else:
+                (path.with_suffix('') / 'subagents').mkdir(parents=True)
+    else:
+        change = None
+    assert dispatch(made, monkeypatch, entry, resume=difference != 'no-resume', change=change) == []
+
+
+@pytest.mark.parametrize('rows, reason', [
+    (ARMED, idle.WATCH_VERSION), (COMPLETED, idle.NOTICE_VERSION),
+    (conversation(plain_marked_read()), idle.EMPTY_VERSION),
+])
+def test_unmeasured_move_names_the_missing_proof(tmp_path, case, rows, reason):
+    from quarterdeck import move_hold
+    made = inbox_case(case, forms.record(tmp_path, rows), version='2.1.357')
+    assert idle.move_reading(made.seat).hold.reason == reason
+    assert move_hold.reading(made.seat) == reason
+
+
+def test_inbox_reread_still_requires_the_linked_child_and_its_terminal_notice(tmp_path, case):
+    from tests.contract import test_claude_2331_background as child
+    marked = dict(plain_marked_read(), sessionId=child.SESSION)
+    root = [child.prompt(0), *child.agent_rows(), child.duration(6), *child.agent_notice(7), child.duration(8), marked]
+    path = child.fixture(tmp_path, root, child.child_rows())
+    made = inbox_case(case, path)
+    assert idle.move_reading(made.seat).hold is None
+    child.child_path(path).unlink()
+    assert idle.move_reading(made.seat).hold is not None
+
+
+@pytest.mark.parametrize('rows, base_pending', [([NOTE], ()), ([plain_marked_read()], None)])
+def test_linked_zero_watch_distinguishes_the_initial_projection_from_the_later_hold(tmp_path, rows, base_pending):
+    path = forms.record(tmp_path, LINKED + conversation(*rows))
+    reader = claude._Reader(path)
+    assert reader.remote_control_startup.linked and not reader.remote_input.pending
+    assert reader.children.sessions == {forms.SESSION}
+    base = reader.children.project(claude.JsonLinesReader.state(reader), reader.background,
+                                   claude.INPUT_IGNORED, claude.ai_title)
+    assert base.pending_tools == base_pending and base.active_tools == ()
+    held = reader.state()
+    assert held.pending_tools is None and held.active_tools == () and held.queue_error is None
+    view, reason = claude.ClaudeHarness().inbox_view(path, SimpleNamespace(version=NEW), held, receipts=True)
+    assert reason is None and idle.check(view) is None
+    assert claude.state(path).pending_tools is None and claude.inputs(path).skip_counts
+
+
+@pytest.mark.parametrize('difference, label', [
+    ('foreign-session', 'linked session mismatch'), ('metadata', 'metadata session mismatch'),
+    ('remote', 'remote input request unproved'), ('child', 'child doubt'),
+])
+def test_inbox_reread_names_independent_doubts_without_input_text(tmp_path, difference, label):
+    rows = LINKED + conversation(NOTE)
+    if difference == 'foreign-session':
+        rows[3] = dict(rows[3], sessionId='other-session')
+    if difference == 'metadata':
+        rows += [dict(forms.flow('data-flow-records', records=[]), sessionId='other-session')]
+    if difference == 'remote':
+        rows += forms.remote_typed(8, 'Synthetic remote input')[:-1]
+    path = forms.record(tmp_path, rows)
+    if difference == 'child':
+        child = path.with_suffix('') / 'subagents' / 'agent-unread.jsonl'
+        child.parent.mkdir(parents=True)
+        child.write_text('incomplete')
+    assert claude.ClaudeHarness().inbox_view(path, SimpleNamespace(version=NEW), claude.state(path)) == (None, label)
+
+
+def test_changed_registration_during_completion_never_publishes_a_clear_move(tmp_path, case, monkeypatch):
+    made = inbox_case(case, forms.record(tmp_path, COMPLETED))
+
+    def changed(seat, called):
+        marker = inbox_watch.generation_path(seat.ship.runtime, seat.name)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('2' * 32)
+        return True
+
+    monkeypatch.setattr(inbox_watch, 'completed', changed)
+    assert idle.move_reading(made.seat).hold.dimension == 'identity'
+
+
+def test_the_wall_keeps_the_fixed_watch_refusal(tmp_path, case, monkeypatch):
+    from quarterdeck import move_hold
+    made = inbox_case(case, forms.record(tmp_path, ARMED + BOOKKEEPING), bottom=SINGLE, alone=False)
+    made.service(monkeypatch).failover()
+    reason, observed = move_hold.wall_reading(made.seat)
+    assert observed and idle.WATCH_PROCESS in reason
+
+
+@pytest.mark.parametrize('entry', ENTRIES)
+@pytest.mark.parametrize('difference', ['unproved-retirement', 'other-notice', 'unrecorded', 'typed'])
+def test_an_inbox_reread_cannot_set_aside_any_other_notice_or_input(tmp_path, case, monkeypatch, entry, difference):
+    rows = ARMED + BOOKKEEPING + [completion()]
+    if difference == 'other-notice':
+        rows += [completion()]
+    if difference == 'unrecorded':
+        rows += [forms.queue('enqueue', 11)]
+    if difference == 'typed':
+        rows += [forms.queue('enqueue', 11, content='Synthetic follow-up')]
+    made = inbox_case(case, forms.record(tmp_path, rows))
+    monkeypatch.setattr(inbox_watch, 'completed', lambda *args: difference != 'unproved-retirement')
+    held = idle.move_reading(made.seat).hold
+    assert held is not None
+    if difference == 'unproved-retirement':
+        assert held.reason == idle.WATCH_ENDED
+    assert dispatch(made, monkeypatch, entry) == []

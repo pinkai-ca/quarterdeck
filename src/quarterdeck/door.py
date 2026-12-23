@@ -995,12 +995,12 @@ class Door:
         if verify is not None and not verify():
             return Delivery('withheld', 'bound source changed before paste; no keys sent')
         if self.human_wake:
-            from .human_wake import eligible, screen_hold, width_hold
+            from .human_wake import eligible, final_screen_hold, width_hold
             # Exclude metadata holds and prove the record before the last capture.
             if reason := eligible(self.seat, proof=proof):
                 return Delivery('withheld', reason)
             screen = self.screen()
-            if reason := screen_hold(screen):
+            if reason := final_screen_hold(self.seat, screen, proof):
                 return Delivery('withheld', reason)
             if reason := width_hold(self.harness, self.captured_pane):
                 return Delivery('withheld', reason)

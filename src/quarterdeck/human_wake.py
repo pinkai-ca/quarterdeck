@@ -317,7 +317,7 @@ def action_required(seat, reason) -> bool:
     return False
 
 
-def prior_receipt(seat, record, since, proof=None) -> str | None:
+def prior_receipt(seat, record, since, proof=None, *, attempt=None) -> str | None:
     """An old identical input must not qualify as this fixed line's fresh receipt."""
     if reason := candidate_hold(seat, proof):
         return reason
@@ -333,8 +333,14 @@ def prior_receipt(seat, record, since, proof=None) -> str | None:
             from .harness.capabilities import unrelated_input_skips
             skips = {(item['kind'], item['reason']) for item in diagnostics()['counts']}
             tolerated = unrelated_input_skips(getattr(seat.harness, 'name', None))
-            if not tolerated or not skips <= tolerated or not notice_queue_alone(seat, record):
-                return 'human wake prior receipt parse incomplete; no waking input'
+            if not (tolerated and skips <= tolerated and notice_queue_alone(seat, record)):
+                # A physical row is excused only by the independent execution and input walks on this extent.
+                from . import idle
+                inbox = getattr(attempt, 'inbox_extent', None)
+                if inbox is None:
+                    return 'human wake prior receipt parse incomplete; no waking input'
+                if idle.inbox_extent(seat, record) != inbox:
+                    return 'human wake prior receipt source changed; no waking input'
         result = input_receipt.confirmed(seat.harness, record, LINE, since)
         if record_fingerprint(record) != stamp or seat.record() != record:
             return 'human wake prior receipt source changed; no waking input'
@@ -464,14 +470,36 @@ def completed_turn(state, unknown, harness) -> bool:
     return idle.check(replace(rest, queue_error=None)) is None
 
 
-def eligible(seat, screen=NO_SCREEN, proof=None) -> str | None:
+def final_screen_hold(seat, screen, proof):
+    """The last capture through the same door. A special proof lives only for this attempt."""
+    if reason := screen_hold(screen):
+        return reason
+    inbox = getattr(proof, 'inbox_extent', None)
+    if inbox is not None:
+        from . import idle
+        if not idle.inbox_screen(seat, inbox.launch, screen):
+            return 'human wake held: ' + idle.EMPTY_SCREEN
+        try:
+            if seat.record() != inbox.record or idle.inbox_extent(seat, inbox.record) != inbox:
+                return 'human wake held: inbox evidence changed'
+        except (OSError, ValueError, TypeError):
+            return RECORD_UNREADABLE
+        return candidate_hold(seat, proof)
+    return None
+
+
+def eligible(seat, screen=NO_SCREEN, proof=None, *, attempt=None) -> str | None:
     """Metadata holds, owned identity, record proof, then the supplied screen last."""
     if reason := candidate_hold(seat, proof):
         return reason
+    attempt = proof if proof is not None else attempt
+    previous = getattr(attempt, 'inbox_extent', None)
     launch, pane = seat.launched(), seat.pane()
     if launch is None or pane is None or pane.dead or pane.in_mode:
         return 'human wake launch/pane identity unavailable or pane in copy mode'
     joined = seat.join()
+    if previous is not None and joined.record != previous.record:
+        return 'human wake held: inbox evidence changed'
     if joined.record is None:
         if joined.reason != 'no record yet':
             return RECORD_MISSING
@@ -484,6 +512,8 @@ def eligible(seat, screen=NO_SCREEN, proof=None) -> str | None:
         except (OSError, ValueError, TypeError):
             return RECORD_UNREADABLE
         unknown = record_unknown(state)
+        if previous is not None and unknown != ['tools']:
+            return 'human wake held: inbox evidence changed'
         if unknown:
             # A hold the adapter names from measured rows is said by its name; any other unknown stays unnamed.
             from .harness.capabilities import named_record_holds
@@ -491,17 +521,43 @@ def eligible(seat, screen=NO_SCREEN, proof=None) -> str | None:
             named = [fact for fact in (state.queue_error, getattr(state, 'input_hold', None)) if fact in declared]
             held = ('human wake held: record activity unknown (' + ', '.join(unknown) + ')'
                     + ''.join(f'; {fact}' for fact in named))
-            if not completed_turn(state, unknown, seat.harness):
+            from . import idle
+            inbox = None
+            person = getattr(getattr(seat, 'session', None), 'human', False)
+            supported = person and hasattr(seat.harness, 'inbox_version')
+            version = getattr(launch, 'version', None)
+            if (supported and state.queue_error == idle.OWN_WATCH_NOTICE
+                    and version != seat.harness.inbox_version and version not in seat.harness.background_rest_versions):
+                return held + '; ' + idle.NOTICE_VERSION
+            if supported and unknown == ['tools']:
+                try:
+                    inbox = idle.inbox_extent(seat, joined.record)
+                    if previous is not None and previous != inbox:
+                        return held + '; inbox evidence changed'
+                    _, reason = idle.inbox_record(seat, joined.record, launch, state, wake=True)
+                    if reason:
+                        return held + '; ' + reason
+                    if (seat.record() != joined.record or record_fingerprint(joined.record) != stamp
+                            or inbox.launch != launch or idle.inbox_extent(seat, joined.record) != inbox):
+                        return held + '; inbox evidence changed'
+                    if attempt is not None:
+                        attempt.inbox_extent = inbox  # in memory only, never part of the reservation
+                except (OSError, ValueError, TypeError):
+                    return RECORD_UNREADABLE
+            elif not completed_turn(state, unknown, seat.harness):
                 return held
-            # The record proves the turn completed; only its tools or queue evidence is absent or unresolved, such
-            # as a notice an earlier process queued and never took. The composer, read on its own, decides.
+            # The record proved completion and either the measured inbox view or the established notice
+            # exception. Both still require the ordinary failure, receipt and final composer checks.
             if state.failure:
                 from .auth_failure import wakeable
                 if not wakeable(seat, state):
                     return 'human wake recorded turn error; person must intervene'
             if proof is not None:
-                if reason := prior_receipt(seat, joined.record, datetime.fromisoformat(proof.data['since']), proof):
+                if reason := prior_receipt(seat, joined.record, datetime.fromisoformat(proof.data['since']), proof,
+                                           attempt=attempt):
                     return reason
+            if screen is not NO_SCREEN and inbox is not None and not idle.inbox_screen(seat, launch, screen):
+                return held + '; ' + idle.EMPTY_SCREEN
             if screen is NO_SCREEN:
                 return None  # every caller reads the screen next, and screen_hold decides before any input
             return f'{held}; screen not proved ready and empty' if screen_hold(screen) else None
@@ -634,16 +690,17 @@ def _run(seat, *, observe_delivery=None) -> str | None:
         return episode(proof, watch)
     if watch.armed or not waiting:
         return None
-    if reason := eligible(seat):
+    proof = pending.Proof(seat.trusted / trusted_files.HUMAN_WAKE, {})
+    if reason := eligible(seat, attempt=proof):
         return reason
     identity = pending.identity(seat)
     record = seat.record()
     since = post.now()
-    if reason := prior_receipt(seat, record, since):
+    if reason := prior_receipt(seat, record, since, attempt=proof):
         return reason
     door = Door(seat)
     screen = door.screen()
-    if reason := eligible(seat, screen):  # the record read again beside the screen: its own hold names it
+    if reason := eligible(seat, screen, attempt=proof):  # the record read again beside the screen
         return reason
     reading = door._reading(screen)
     if not reading.open:
@@ -651,7 +708,6 @@ def _run(seat, *, observe_delivery=None) -> str | None:
     if reason := width_hold(seat.harness, door.captured_pane):
         return reason
     at = since.isoformat()
-    proof = pending.Proof(seat.trusted / trusted_files.HUMAN_WAKE, {})
     proof.save(format=1, seat=seat.name, identity=identity, at=at, since=at,
                payload=LINE, phase='prepared', record=str(record) if record else None,
                shown=None, attempts=[], generation=watch.generation, ended=False)

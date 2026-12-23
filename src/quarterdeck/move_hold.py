@@ -53,7 +53,7 @@ def publish(seat, binding, hold):
     if category is not None and category not in idle.REASONS:
         raise ValueError('unsupported move hold category')
     kept = (category == 'tools-pending' and not seat.session.human) or category in NAMED
-    detail = hold.reason if kept else None
+    detail = hold.reason if kept or (hold and _inbox_reason(category, hold.reason)) else None
     _write(path(seat), dict(version=1, generation=binding, category=category, detail=detail))
 
 
@@ -88,8 +88,14 @@ def _fresh(seat, target):
 NAMED = ('input-unknown', 'queue-unknown', 'limit-dialog')  # holds whose exact name the wall reading shows
 
 
+def _inbox_reason(category, detail):
+    return category in ('tools-unknown', 'tools-pending') and detail in idle.INBOX_REASONS
+
+
 def _idle_reason(seat, data):
     category, detail = data['category'], data.get('detail')
+    if _inbox_reason(category, detail):
+        return detail
     if category in NAMED and detail is not None:
         if not isinstance(detail, str) or len(detail) > 512 or any(not c.isprintable() for c in detail):
             raise ValueError('invalid move detail')
@@ -116,8 +122,10 @@ def publish_wall(seat, binding, source, category=None, *, target=None, detail=No
         if binding is None or generation(seat) != binding or seat.pool.name != source:
             return
         kept = (category == 'tools-pending' and not seat.session.human) or category in NAMED
+        if not kept and isinstance(detail, str):
+            detail = detail.partition('; background notices held: ')[0]
         data = dict(version=1, generation=binding, source=source, category=category, target=target,
-                    detail=detail if kept else None)
+                    detail=detail if kept or _inbox_reason(category, detail) else None)
         _write(seat.trusted / WALL_MOVE, data)
     except (OSError, ShipError):
         pass  # this optional reading grants no clearance and never changes the move

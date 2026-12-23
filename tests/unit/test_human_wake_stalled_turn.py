@@ -246,3 +246,78 @@ def test_the_existing_restart_refusal_holds_a_known_open_turn(desk):
     assert Service._relaunch(service, desk.seat, True) is None
     assert service.request_wait == ('turn-open', idle.REASONS['turn-open'])
     assert desk.tmux.typed() == []
+
+
+def inbox_execution(desk, monkeypatch, *, version=VERSION, bottom=()):
+    """Same synthetic door and receipt. Read a native record with the real measured inbox view."""
+    from quarterdeck.harness import claude
+    from tests.unit.test_claude_marked_read_tools import plain_marked_read
+    adapter = claude.ClaudeHarness()
+    for name in ('inbox_version', 'inbox_view', 'reading_fingerprint', 'background_rest_versions'):
+        monkeypatch.setattr(desk.seat.harness, name, getattr(adapter, name), raising=False)
+    monkeypatch.setattr(desk.seat.harness, 'background', lambda screen, version: bottom, raising=False)
+    replace(desk.seat.launched(), version=version).write(desk.seat.trusted / 'launch.json')
+    desk.record.path.write_text('')
+    completed(desk)
+    rows(desk, dict(plain_marked_read(), sessionId=desk.record.session))
+    ordinary = desk.seat.harness.state(desk.record.path)
+    assert ordinary.pending_tools is None and not ordinary.active_tools
+    assert ordinary.queued == () and not ordinary.queue_error and ordinary.completed_turns
+    assert desk.seat.harness.inputs(desk.record.path).diagnostics()['total']
+
+
+def test_ended_unwatched_turn_with_only_measured_bookkeeping_gets_one_wake(desk, monkeypatch):
+    inbox_execution(desk, monkeypatch)
+    human_wake.run(desk.seat)
+    assert desk.tmux.typed() == []
+    waiting = desk.order()
+    for _ in range(3):
+        human_wake.run(desk.seat)
+    assert desk.pastes() == [EXACT] and desk.keys() == [('Enter',)]
+    assert received(desk)
+    assert waiting.id in {message.id for message in desk.store.open_for('desk')}
+
+
+@pytest.mark.parametrize('difference', [
+    'unknown-row', 'working', 'draft', 'not-empty', 'unknown-footer', 'unmeasured', 'active-turn', 'queued',
+    'watch', 'changed-extent', 'changed-footer', 'other-input', 'unread-child',
+])
+def test_unwatched_inbox_needs_each_independent_fact_at_the_last_capture(desk, monkeypatch, difference):
+    inbox_execution(desk, monkeypatch, version='2.1.357' if difference == 'unmeasured' else VERSION,
+                    bottom=idle.WATCH_ALONE if difference == 'not-empty' else None if difference == 'unknown-footer' else ())
+    if difference == 'unknown-row':
+        rows(desk, dict(type='unmeasured-bookkeeping'))
+    if difference == 'working':
+        desk.tmux.working = True
+    if difference == 'draft':
+        desk.tmux.box = 'Synthetic draft'
+    if difference == 'active-turn':
+        rows(desk, typed(desk, 1))
+    if difference == 'queued':
+        rows(desk, dict(type='queue-operation', operation='enqueue', timestamp=at(1),
+                        sessionId=desk.record.session, content='Synthetic queued input'))
+    if difference == 'watch':
+        import os
+        desk.watch(os.getpid())
+    if difference == 'unread-child':
+        path = desk.record.path.with_suffix('') / 'subagents' / 'agent-unread.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text('incomplete')
+    if difference == 'other-input':
+        rows(desk, dict(type='ai-title', title=[]))
+    if difference.startswith('changed-'):
+        original = human_wake.final_screen_hold
+
+        def final(seat, screen, proof):
+            if difference == 'changed-extent':
+                rows(desk, typed(desk, 0))
+            else:
+                monkeypatch.setattr(seat.harness, 'background', lambda *args: idle.WATCH_ALONE)
+            return original(seat, screen, proof)
+
+        monkeypatch.setattr(human_wake, 'final_screen_hold', final)
+    desk.order()
+    reason = human_wake.run(desk.seat)
+    if difference == 'unmeasured':
+        assert idle.EMPTY_VERSION in reason
+    assert desk.tmux.typed() == []
