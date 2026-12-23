@@ -98,6 +98,8 @@ Before it launches anything, a check reads the selected executable with the seat
 
 Muse checks wait for this launch's contributor disclosure when its measured startup screen is still drawing. The check saves the frame used for its verdict, when available, in the owner-only `runtime/check/<check-seat>/startup/` directory. `styled.ansi` contains the original capture and `plain.txt` contains the same frame with styling removed.
 
+An Antigravity minimal check that fails its report wait, or its turn-end wait after a report, explains the first such failure on that failing row. At that deadline only, it reads the seat's joined record once, as a read-only snapshot. It names the last stage the record proves for the turn its exact confirmed input opened: only that input, a planner reply, a tool pending, a tool completed, the turn ended, or unknown. It then reads one screen frame and names its class. The row holds fixed words only, never a prompt, box text, output, path, id, model, tool name or error text. A reading that fails or drifts is unknown and is never retried. Nothing is inferred from an open turn or from time: neither a request in flight nor a status code. The check's steps, result, reason, waits and teardown are unchanged.
+
 - Every check ran on the ship that builds Quarterdeck: one ship, one person, that person's own hardware.
 - Each harness is proven as one agent's harness in a crew. The [single-provider crew tests](#single-provider-crew-tests) also exercised the whole default crew.
 

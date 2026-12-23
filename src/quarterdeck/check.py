@@ -28,15 +28,14 @@ import shutil
 import signal
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from . import first_install, trusted_files, version_reading
 from . import keyfile
-from . import check_outcome, harness as harnesses, durable, human_wake, pending, post, providers, record_owner, sandbox, standing
+from . import check_outcome, check_timeout, harness as harnesses, durable, human_wake, pending, post, providers, record_owner, sandbox, standing
 from .door import Delivery, Door
 from .drill import Check, wait_for
 from .harness.base import _version_in_runtime, program_where, record_fingerprint
-from .harness.capabilities import screen_forms
 from .seat import (
     ProgramObservationChanged, Seat, collect_check_cleanup_notices, program_path, seat_program_path, temporary_seat,
 )
@@ -64,15 +63,7 @@ class CleanupNotice(Check):
 
 def account_question(door: Door) -> str | None:
     """Only an adapter's own descriptor supplies an account question classification."""
-    screen = door.screen()
-    if screen is None or screen.interruption is None:
-        return None
-    forms = screen_forms(door.harness.name)
-    questions = door.harness.check_account_questions()
-    if forms is not None:
-        questions += forms.ACCOUNT_QUESTIONS
-    return next((reason for descriptor, reason in questions
-                 if screen.interruption is descriptor), None)
+    return check_timeout.account_reason(door.harness, door.screen())
 
 
 def ready_for_probe(seat: Seat, door: Door) -> bool:
@@ -680,9 +671,14 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
             checks.append(ProbeCheck('account-holder question', False, check_outcome.REASONS[reason][1], reason))
         return checks
     stage('task-completion')
+    # An Antigravity minimal check reads its record once, then one frame, at its first failed wait (law: record-first).
+    diagnosis = check_timeout.Diagnosis(seat, door, text) if check_timeout.applies(seat, minimal) else None
     closed = wait_for(lambda: closing_report(seat, store, order), patience)
-    checks.append(ProbeCheck("task: the report closed the order", closed is not None,
-                             f"report {closed.short}: {closed.body[:40]!r}" if closed else "no report within the patience", 'report'))  # law: can-post
+    if closed is not None:
+        reported = f"report {closed.short}: {closed.body[:40]!r}"
+    else:
+        reported = "no report within the patience" + (diagnosis.at_deadline() if diagnosis is not None else '')
+    checks.append(ProbeCheck("task: the report closed the order", closed is not None, reported, 'report'))  # law: can-post
     checks.append(proof_check(proof_file, proof_line))
     if tended is not None:
         checks.append(tended_read_check(seat, *tended))
@@ -697,7 +693,10 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
 
     stage('turn-end-wait')
     ended = wait_for(_turn_ended, min(60, patience))
-    checks.append(_probe_record_check(seat, requested_model, bool(ended)))
+    turn = _probe_record_check(seat, requested_model, bool(ended))
+    if not ended and diagnosis is not None and (found := diagnosis.at_deadline()):
+        turn = replace(turn, detail=turn.detail + found)
+    checks.append(turn)
     if requested_model is not None:
         checks.append(model_confirmation(seat, requested_model, require_record=True))
     return checks
