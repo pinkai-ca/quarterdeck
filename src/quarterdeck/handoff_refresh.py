@@ -1212,6 +1212,13 @@ def _systems_decision(seat, store, order, handoff, own, requested, projected) ->
         return None
     if _displaced_act(seat, order.id, handoff.id, requested):
         return None
+    if projected and data.get('displaced') != order.id:
+        # qd down's verdict weighs a proof that would commit: the same complete proof the commit takes, read only.
+        answered, why = requested_start.proved_answer(seat, store, order, read_only=True)
+        if why is not None:
+            return why
+        if answered.id != handoff.id:
+            return requested_start.NOT_FILED
     state, why = compaction.lapse_state(seat, json.loads(json.dumps(data)), store, order, handoff, own=own)
     if state != 'committed':
         return why or compaction.LAPSE_UNPROVED

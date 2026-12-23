@@ -471,9 +471,10 @@ def step(seat, store, *, now=None):
 def displace_locked(seat, store):
     """Under the seat's post: (state, why) of its systems seat's current request by the one rule (compaction.
     lapse_commit), committing a bound candidate where that request's one clean answer is proved now (proof, at the
-    exact end of its posting turn). 'none' where no request, no proved answer or no competing reservation names it;
-    'committed' where its displacement stands; 'refused' with the fixed word otherwise, a failed save among them.
-    Nothing is decided, told or filed here."""
+    exact end of its posting turn). 'none' where no request names a competing reservation or a displacement (the
+    ordinary semantics stand); 'committed' where its displacement stands; 'refused' with the fixed word otherwise:
+    against a competing reservation, an answer whose record cannot be read or whose proof fails is refused in that
+    proof's own word, never taken for 'none'. Nothing is decided, told or filed here."""
     from . import compaction
     if not eligible(seat) or not seat.spec.fresh_after_compactions:
         return 'none', None
@@ -481,27 +482,38 @@ def displace_locked(seat, store):
     if order is None:
         return 'none', None
     try:
-        record, reading, _ = compaction.current(seat)
-    except (ShipError, OSError):
+        data = compaction.load(seat.ship.runtime, seat.name)
+    except ShipError:
+        return 'none', None  # the journal's own holds speak for it
+    if not data or (data.get('displaced') != order.id and not compaction._competing(seat.name, data, order.id)):
         return 'none', None
-    if reading is None or not reading.complete or reading.state is None or reading.state.turn_open is not False:
-        return 'none', None
-    _, handoff, why = proof(seat, store, order, record, reading)
+    handoff, why = proved_answer(seat, store, order)
     if why is not None:
-        return 'none', None  # the counted act's own checks refuse an answer that does not count, in their own words
+        return 'refused', why
     displaced, word = _displacement(seat, store, order, handoff)
-    return ('committed', None) if displaced else ('refused', word) if word is not None else ('none', None)
+    return ('committed', None) if displaced else ('refused', word or compaction.LAPSE_UNPROVED)
+
+
+def proved_answer(seat, store, order, *, read_only=False):
+    """(handoff, None) for ORDER's one clean current answer at the exact end of its posting turn (proof), or (None,
+    the fixed word): an open or unreadable turn, a missing, unclean, doubled or extra answer, a stale or unposted one.
+    READ_ONLY reads the record as qd down's verdict does (compaction.current(read_only=True)), writing nothing."""
+    from . import compaction
+    try:
+        record, reading, _ = compaction.current(seat, read_only=read_only)
+    except (ShipError, OSError):
+        return None, RECORD_UNREADABLE
+    if reading is None or not reading.complete or reading.state is None or reading.state.turn_open is not False:
+        return None, TURN_UNPROVED
+    _, handoff, why = proof(seat, store, order, record, reading)
+    return (None, why) if why is not None else (handoff, None)
 
 
 def displace(seat):
-    """displace_locked under the seat's own post, for qd fresh before it selects. A failure to read or save is refused
-    with its word, never taken for 'none'."""
-    from . import compaction
-    try:
-        with post.admission(seat.ship.runtime, seat.name):
-            return displace_locked(seat, post.Store(seat.ship.runtime))
-    except Exception:
-        return 'refused', compaction.LAPSE_UNSAVED
+    """displace_locked under the seat's own post, for qd fresh before it selects. A busy post or another failure is
+    its own error, raised as it is: never 'none', and never another route."""
+    with post.admission(seat.ship.runtime, seat.name):
+        return displace_locked(seat, post.Store(seat.ship.runtime))
 
 
 def _displacement(seat, store, order, handoff):
@@ -526,7 +538,13 @@ def _displacement(seat, store, order, handoff):
         try:
             compaction.save(seat.ship.runtime, seat.name, data)
         except (OSError, ShipError):
-            return False, compaction.LAPSE_UNSAVED  # nothing committed on file: neither reservation was released
+            # Read back what the failed save left: the record before it (refused, nothing released) or one it may have
+            # replaced (refused as uncertain, never claimed unchanged, never committed again by itself).
+            try:
+                left = compaction.load(seat.ship.runtime, seat.name)
+            except ShipError:
+                left = None
+            return False, (compaction.LAPSE_UNSAVED if left == before else compaction.LAPSE_SAVE_UNCERTAIN)
     return True, None
 
 

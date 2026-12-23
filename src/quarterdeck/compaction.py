@@ -291,10 +291,11 @@ LAPSE_NOT_NEWEST = "its request is no longer its systems seat's newest"
 LAPSE_DECIDED = 'its request was already decided by the ship'
 LAPSE_CLOSED = 'its handoff is no longer open'
 LAPSE_UNSAVED = 'its lapse could not be saved'
+LAPSE_SAVE_UNCERTAIN = 'its lapse may have been saved before its save failed; its record must be checked'
 LAPSE_NOT_COMMITTED = 'its lapse is not committed'
 LAPSE_WORDS = frozenset({LAPSE_UNREADABLE, LAPSE_UNPROVED, LAPSE_LIVE, LAPSE_TAKEN, LAPSE_NOT_CREW, LAPSE_LAUNCH,
                          LAPSE_CHANGED, LAPSE_NOT_NEWEST, LAPSE_DECIDED, LAPSE_CLOSED, LAPSE_UNSAVED,
-                         LAPSE_NOT_COMMITTED})
+                         LAPSE_SAVE_UNCERTAIN, LAPSE_NOT_COMMITTED})
 PROOF_KEYS = frozenset({'request', 'handoff', 'digest', 'launch', 'at', 'until', 'state', 'started'})
 
 
@@ -307,17 +308,27 @@ def _proof_whole(store, lapse) -> bool:
     prior, held = lapse.get('prior'), lapse.get('hold')
     if not isinstance(prior, dict) or not isinstance(held, dict) or set(held) != PROOF_KEYS:
         return False
+    def moment(text):
+        value = datetime.fromisoformat(text) if isinstance(text, str) else None
+        if value is None or value.utcoffset() is None:
+            raise ValueError('not an aware moment')
+        return value
+
     try:
         old = decode(prior['request'])
         handoff = store.get(prior['reserved'])
         launch = held['launch']
         if (digest(handoff.to_json()) != prior.get('handoff_digest') or held['request'] != old.id
-                or held['handoff'] != handoff.id or held['digest'] != delivery_hold.digest(handoff)
+                or (handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', old.to, old.to, old.id)
+                or held['handoff'] != handoff.id or not isinstance(held['digest'], str)
+                or held['digest'] != delivery_hold.digest(handoff)
                 or not isinstance(launch, dict) or set(launch) != {'pane', 'pid', 'at'}
-                or not all(launch.values()) or held['state'] != 'expired' or held['started'] is not False):
+                or not isinstance(launch['pane'], str) or not launch['pane']
+                or type(launch['pid']) is not int or launch['pid'] <= 0
+                or held['state'] != 'expired' or held['started'] is not False):
             return False
-        at, until = datetime.fromisoformat(held['at']), datetime.fromisoformat(held['until'])
-        return at.utcoffset() is not None and until.utcoffset() is not None and at < until
+        moment(launch['at'])
+        return moment(held['at']) < moment(held['until'])
     except (ShipError, KeyError, TypeError, ValueError, AttributeError):
         return False
 
@@ -360,8 +371,9 @@ def lapse_state(seat, data, store, order, handoff, *, own=None):
     claimed or disabled), the bound hold proof naming that prior, expired with no start taking it, the request still
     its systems seat's newest in the ship's form, no fresh start record of it and no decision of the ship's own start
     on it, and its handoff open. Its caller has proved the request's one clean current answer (requested_start.proof).
-    OWN, the counted act's own request at its recheck, excludes only that act's own fresh start record."""
-    from . import auto_refresh, requested_start
+    OWN, the counted act's own request at its recheck, excludes only that act's own saved use: exactly one record of
+    the request, this seat's, this handoff's, still starting (_used_by_another)."""
+    from . import requested_start
     lapse = data.get('lapse') if isinstance(data.get('lapse'), dict) else {}
     displaced = data.get('displaced') == order.id
     if not displaced:
@@ -374,10 +386,10 @@ def lapse_state(seat, data, store, order, handoff, *, own=None):
     if not live_identity(seat):
         return 'refused', LAPSE_LAUNCH
     if displaced:
-        # The act's own disarm moves its reservation into used before its last check: only that act's own (OWN).
-        released = own == order.id and data.get('reserved') is None and handoff.id in data['used']
-        if (not released and (data.get('reserved') != handoff.id or handoff.id in data['used'])
-                or _request(seat.name, data) != order or data.get('disabled') or data.get('transition')):
+        # Every check precedes the act's own disarm (handoff_refresh._claimed_act's recheck, Seat._require_counted_
+        # handoff): a reservation released before it was released by another, and refuses.
+        if (data.get('reserved') != handoff.id or handoff.id in data['used'] or _request(seat.name, data) != order
+                or data.get('disabled') or data.get('transition')):
             return 'refused', LAPSE_CHANGED
     else:
         prior, held = lapse.get('prior') or {}, lapse.get('hold')
@@ -394,7 +406,7 @@ def lapse_state(seat, data, store, order, handoff, *, own=None):
             return 'refused', LAPSE_UNPROVED
     if requested_start.request(seat, store) != order:
         return 'refused', LAPSE_NOT_NEWEST
-    if own != order.id and auto_refresh._used(seat.ship.runtime, order.id):
+    if _used_by_another(seat, order, handoff, own):
         return 'refused', USED
     try:
         journal = requested_start.load(seat.ship.runtime, seat.name)
@@ -405,6 +417,17 @@ def lapse_state(seat, data, store, order, handoff, *, own=None):
     if not open_self_handoff(store, seat.name, handoff):
         return 'refused', LAPSE_CLOSED
     return 'committed', None
+
+
+def _used_by_another(seat, order, handoff, own) -> bool:
+    """Whether a fresh start record of ORDER stands other than the counted act's own saved use: at its recheck (OWN is
+    that request) the one record of it, this seat's, on this handoff, still starting; anything more or else is used."""
+    from . import handoff_refresh
+    uses = [use for use in handoff_refresh.records(seat.ship.runtime) if use.get('order') == order.id]
+    if own != order.id:
+        return bool(uses)
+    return not (len(uses) == 1 and uses[0].get('seat') == seat.name and uses[0].get('handoff') == handoff.id
+                and uses[0].get('phase') == 'starting')
 
 
 def lapse_commit(seat, data, store, order, handoff):
