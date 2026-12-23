@@ -1150,10 +1150,25 @@ integers and signs, empty lists, empty strings and mixed lists. Only
 schema names, fixed labels, booleans and bounded counts enter these facts.
 Additional keys are counted without copying their names.
 
-Separate structural links compare identities inside the disposable. A
-prior link needs an earlier row in the same turn segment with a readable
-timestamp no later than the current one. A command completion cannot retire
-an opaque call. A gap, unreadable row, unfinished tail or cut at the line,
+The isolated reader takes other rows through the normal event and response
+dispatch. An unfamiliar row that makes the reader lose track of tools is
+reported in record order, even before the first completion. A later failure
+cannot replace it. The reader keeps its native process state across turns.
+
+The additional links require ordered dates, a start and end for the same
+turn segment and either consecutive ordinals throughout or none throughout.
+A tracked process may exit directly or return a session. A continuation
+requires a unique earlier return, a matching input at the time of the call
+and either the same handle on return or an explicit exit. The input type
+and join are separate from the output shape. Where a unique link exists,
+`origin_back` counts detail rows back to the original session return. It
+ranges from 1 to 47. An opaque call supplies no process evidence, even if
+its output resembles a handle. No link proves settlement.
+
+Duplicate calls or outputs withdraw the segment's links, including earlier
+ones. Reused handles, overlapping writes or unproved process joins withdraw
+that segment's process links. The affected side has `links_known` false.
+A gap, missing boundary, unreadable row, unfinished tail or cut at the line,
 shape or 48 detail row limit leaves overall coverage and the first failure
 unknown. List lengths and extra key counts saturate at 99.
 
@@ -1162,7 +1177,7 @@ optional observations go to `turn-facts.json` within the same ordinary
 budget. Only that final file counts. Read each side with the same side's
 version and manifest digest in the adjacent `result.json`. Binding requires
 the matching recorded version and observed executable. Completeness also
-requires a whole scan, both live turns, unchanged fence, successful
+requires a whole scan, known links, both live turns, unchanged fence, successful
 teardown and no hold. A missing file or side, failed capture, unbound
 version or incomplete observation cannot support a version entry. A
 reader rejection recorded in a complete observation explains the rejection.

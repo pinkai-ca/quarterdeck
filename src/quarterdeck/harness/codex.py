@@ -862,7 +862,7 @@ class _Reader(JsonLinesReader):
 
 
 class ToolReport(_Reader):
-    """An isolated reader for the rehearsal's call and output rows. No file, open turn or published state."""
+    """An isolated reader for rehearsal rows. No file or published state."""
 
     def __init__(self):
         from types import SimpleNamespace
@@ -870,18 +870,20 @@ class ToolReport(_Reader):
 
     def tool_gap(self, reason):
         self.failure = self.failure or reason
+        if reason == 'opaque-call':
+            self.opaque = True
         super().tool_gap(reason)
 
-    def report(self, sub, payload, at):
-        # Keep the native live-call and process joins across rows. Only the label is per row.
+    def report(self, row):
+        # Keep native state across rows. Only the diagnostics are per row.
         self.failure = None
+        self.opaque = False
         self.tools_known = True
-        try:
-            self.item(sub, payload, at)
-        except (TypeError, ValueError, AttributeError, KeyError):
-            self.tool_gap('malformed-tool')
+        self.take_rows((row,))
         if not self.tools_known and self.failure is None:
-            return 'call-identity'  # the common reader's open_call rejected the binding
+            if row.get('type') == 'response_item':
+                return 'call-identity' if row['payload'].get('type') in CALLS else 'response-unknown'
+            return 'event-unknown' if row.get('type') == 'event_msg' else 'row-unknown'
         return self.failure or 'none'
 
 

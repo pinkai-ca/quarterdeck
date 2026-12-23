@@ -711,62 +711,205 @@ def _completion_facts(payload, shape, dated, version):
     return facts
 
 
+class _TurnLinks:
+    """Correlate only within one bounded turn. Never settle a tool or publish an identifier."""
+
+    def __init__(self):
+        self.calls, self.outputs, self.sessions = {}, {}, {}
+        self.inputs, self.origins = {}, {}
+        self.writing, self.ended = set(), set()
+        self.ambiguous = self.process_gap = self.uncertain = False
+
+    def join(self, index, key, at):
+        if _identity(key) != 'present':
+            return _identity(key)
+        if at is None or key in index and index[key] is None:
+            self.uncertain = True
+            return 'unknown'
+        if key not in index:
+            return 'no-prior'
+        return 'prior' if index[key] <= at else 'reversed-clock'
+
+    def command(self, facts, item, at, position):
+        for name, key in (('item', 'id'), ('process', 'process_id')):
+            value = item.get(key, _ABSENT)
+            facts[name + '_call'] = self.join(self.calls, value, at)
+            facts[name + '_output'] = self.join(self.outputs, value, at)
+        process = item.get('process_id', _ABSENT)
+        facts['process_session'] = self.join(self.sessions, process, at)
+        if facts['process_session'] == 'prior':
+            facts['origin_back'] = position - self.origins[process]
+
+    def tool(self, facts, payload, at, reader, position):
+        from . import codex
+        call = payload.get('call_id', _ABSENT)
+        facts.update(call=_identity(call), call_type=_type(call))
+        if facts['call'] != 'present':
+            self.ambiguous = True
+            return
+        calling = facts['row'] in codex.CALLS
+        index = self.calls if calling else self.outputs
+        facts['duplicate'] = call in index
+        if facts['duplicate'] or facts['failure'] == 'duplicate-call':
+            self.ambiguous = True
+        elif calling:
+            self.calls[call] = at
+            role, arguments = reader.process_inputs.get(call, ('opaque' if reader.opaque else 'other', {}))
+            facts['role'] = role
+            handle = self._input(facts, arguments, at, position) if role == 'write_stdin' else None
+            self.inputs[call] = facts, handle
+        else:
+            facts['call_link'] = self.join(self.calls, call, at)
+            self.outputs[call] = at if facts['call_link'] == 'prior' else None
+            if call not in self.inputs:
+                self.ambiguous = True
+                return
+            source, handle = self.inputs[call]
+            facts['role'] = source['role']
+            if source['role'] in ('exec_command', 'write_stdin'):
+                self._result(facts, source, handle, payload, at, reader, position)
+
+    def _input(self, facts, arguments, at, position):
+        value = arguments.get('session_id', _ABSENT)
+        facts['input_type'] = _type(value)
+        handle = str(value) if type(value) is int or isinstance(value, str) else None
+        link = self.join(self.sessions, handle if value is not _ABSENT else _ABSENT, at)
+        if handle in self.writing:
+            self.process_gap = True
+        if handle in self.ended:
+            link = 'ended'
+        if handle is not None:
+            self.writing.add(handle)
+        facts['input_link'] = link
+        if link == 'prior':
+            facts['origin_back'] = position - self.origins[handle]
+        return handle
+
+    def _result(self, facts, source, handle, payload, at, reader, position):
+        from . import codex
+        ended, session = codex.process_result(payload.get('output'))
+        facts['result'] = 'exit' if ended else 'session' if session is not None else 'unknown'
+        facts['result_link'] = 'unknown'
+        continuation = source['role'] == 'write_stdin'
+        if continuation:
+            self.writing.discard(handle)
+            facts['input_link'] = source['input_link']
+            if session is not None:
+                facts['return_matches'] = session == handle if handle is not None else 'unknown'
+        # Native success alone does not prove uniqueness or order. The session must
+        # already have been known when the continuation was requested.
+        if (facts['call_link'] != 'prior' or source['failure'] != 'none' or facts['failure'] != 'none'
+                or continuation and source['input_link'] != 'prior'):
+            self.process_gap = True
+            return
+        if continuation:
+            facts['origin_back'] = position - self.origins[handle]
+        if session is not None:
+            if continuation:
+                if session != handle or handle in self.ended:
+                    self.process_gap = True
+                    return
+            else:
+                if session in self.sessions or reader.active_processes.get(session) != {payload['call_id']}:
+                    self.process_gap = True
+                    return
+                self.origins[session] = position
+            facts['result_link'] = 'continuation' if continuation else 'origin'
+            self.sessions[session] = at
+        elif ended:
+            facts['result_link'] = 'terminal' if continuation else 'direct'
+            if continuation:
+                self.ended.add(handle)
+
+    @staticmethod
+    def withdraw(rows, *, all_links=True):
+        # A later collision can invalidate a join already observed in this segment.
+        keys = ('process_session', 'input_link', 'result_link')
+        if all_links:
+            keys += ('item_call', 'process_call', 'item_output', 'process_output', 'call_link')
+        for row in rows:
+            row.pop('origin_back', None)
+            for key in keys:
+                if not all_links and key == 'input_link' and row.get(key) == 'no-prior':
+                    continue  # a known wrong input remains distinct from an ambiguous earlier return
+                if key in row and row[key] not in ('absent', 'invalid'):
+                    row[key] = 'unknown'
+
+
 class _TurnFacts:
     """In record order. Identities and dates stay here, never in the returned rows."""
 
     def __init__(self):
+        from . import codex
         self.version = self.thread = self.turn = _ABSENT
-        self.ordinal = None
+        self.ordinal = self.numbered = None
         self.before_version = False
-        self.calls, self.outputs, self.sessions = {}, {}, {}
         self.rows = []
-        self.tools = None
-        self.gap = self.cut = False
+        self.tools = codex.ToolReport()
+        self.links = _TurnLinks()
+        self.segment = 0
+        self.links_known = True
+        self.gap = self.cut = self.unframed = False
         self.first = 'none'
 
-    def _join(self, index, key, at):
-        if _identity(key) != 'present':
-            return _identity(key)
-        if self.gap or at is None:
-            return 'unknown'
-        if key not in index:
-            return 'no-prior'
-        previous = index[key]
-        if previous is None:
-            return 'unknown'
-        return 'prior' if previous <= at else 'reversed-clock'
+    def _boundary(self, turn):
+        if self.links.uncertain:
+            self.links_known = False
+        if self.links.ambiguous or self.links.process_gap:
+            self.links_known = False
+            self.links.withdraw(self.rows[self.segment:], all_links=self.links.ambiguous)
+        self.segment = len(self.rows)
+        self.links = _TurnLinks()
+        self.turn = turn
 
     def take(self, row, shape):
         from . import codex
         if not isinstance(row, dict) or not isinstance(row.get('payload'), dict):
             self.gap = True
             return
-        if 'ordinal' in row:
+        numbered = 'ordinal' in row
+        if self.numbered is not None and self.numbered != numbered:
+            self.gap = True
+        self.numbered = numbered
+        if numbered:
             ordinal = row['ordinal']
             if type(ordinal) is not int or ordinal < 0 or self.ordinal is not None and ordinal != self.ordinal + 1:
                 self.gap = True
             self.ordinal = ordinal if type(ordinal) is int else None
         payload = row['payload']
         kind, sub = row.get('type'), payload.get('type')
+        if kind not in KINDS and kind not in codex.INPUT_IGNORED:
+            self.gap = True
+        if kind in ('event_msg', 'response_item') and not isinstance(sub, str):
+            self.gap = True
+            return
         if kind == 'session_meta':
             if self.version is not _ABSENT:
                 self.gap = True
             self.version = payload.get('cli_version', _ABSENT)
             self.thread = payload.get('id', _ABSENT)
-            return
-        if kind not in KINDS and kind not in codex.INPUT_IGNORED:
-            self.gap = True
-        if kind == 'event_msg' and sub in ('task_started', 'task_complete', 'turn_aborted'):
-            self.turn = codex._root_turn_id(payload) if sub == 'task_started' else None
-            self.calls.clear()
-            self.outputs.clear()
-            self.sessions.clear()
-        if not isinstance(sub, str):
-            if kind in ('event_msg', 'response_item'):
+        if kind == 'event_msg' and sub == 'task_started':
+            if self.turn is not _ABSENT:
                 self.gap = True
-            return
-        if not (sub == 'item_completed' or kind == 'response_item' and sub in codex.CALLS | codex.OUTPUTS):
-            return
+            self._boundary(codex._root_turn_id(payload))
+        elif kind == 'event_msg' and sub in codex.ENDS_TURN:
+            end = codex._root_turn_id(payload)
+            if self.turn is _ABSENT or end is not None and self.turn is not None and self.turn != end:
+                self.gap = True
+            self._boundary(_ABSENT)
+
+        # Completion metadata has its own shared predicate and no other reader effects.
+        # Feed every other row to the actual reader, including unfamiliar event and response types.
+        if sub != 'item_completed':
+            if self.gap or self.cut:
+                return
+            failure = self.tools.report(row)
+            if self.first == 'none':
+                self.first = failure
+            if kind != 'response_item' or sub not in codex.CALLS | codex.OUTPUTS:
+                if failure != 'none':
+                    self.links.ambiguous = True
+                return
         if len(self.rows) >= FACT_LIMIT:
             self.cut = True
             return
@@ -776,63 +919,46 @@ class _TurnFacts:
         facts = dict(row=sub, envelope=kind if kind in KINDS else 'other',
                      timestamp=_type(row.get('timestamp', _ABSENT)), dated=at is not None)
         self.rows.append(facts)
-        if sub == 'item_completed':
-            if kind != 'event_msg':
-                self.gap = True
-                facts['failure'] = 'not-event'
-                return
-            facts['version'] = _identity(self.version)
-            if isinstance(self.version, (dict, list)):
-                self.gap = True
-            version = self.version if isinstance(self.version, str) else None
-            facts.update(_completion_facts(payload, shape, facts['dated'], version))
-            if self.gap:
-                facts['failure'] = 'unknown'
-            if self.first == 'none':
-                self.first = facts['failure']
-            for name, expected in (('thread_id', self.thread), ('turn_id', self.turn)):
-                facts[name + '_matches'] = (expected == payload.get(name)
-                                            if not self.gap and _identity(expected) == 'present' else 'unknown')
-            item = payload.get('item')
-            if facts.get('kind') == 'CommandExecution':
-                # A match here is a structural link only. It cannot end a response call.
-                facts.update(item_call=self._join(self.calls, item.get('id', _ABSENT), at),
-                             process_call=self._join(self.calls, item.get('process_id', _ABSENT), at),
-                             item_output=self._join(self.outputs, item.get('id', _ABSENT), at),
-                             process_output=self._join(self.outputs, item.get('process_id', _ABSENT), at),
-                             process_session=self._join(self.sessions, item.get('process_id', _ABSENT), at))
+        if self.turn is _ABSENT:
+            self.unframed = True
+            self.links.ambiguous = True
+        if sub != 'item_completed':
+            facts['failure'] = failure
+            if sub in codex.CALLS:
+                facts['tool'] = shape['tool']
+            self.links.tool(facts, payload, at, self.tools, len(self.rows))
             return
-        if self.tools is None:
-            self.tools = codex.ToolReport()
-        facts['failure'] = 'unknown' if self.gap else self.tools.report(sub, payload, at)
+        if kind != 'event_msg':
+            self.gap = True
+            facts['failure'] = 'not-event'
+            return
+        facts['version'] = _identity(self.version)
+        if isinstance(self.version, (dict, list)):
+            self.gap = True
+        version = self.version if isinstance(self.version, str) else None
+        facts.update(_completion_facts(payload, shape, facts['dated'], version))
+        if self.gap:
+            facts['failure'] = 'unknown'
         if self.first == 'none':
             self.first = facts['failure']
-        call = payload.get('call_id', _ABSENT)
-        facts['call'] = _identity(call)
-        facts['call_type'] = _type(call)
-        if sub in codex.CALLS:
-            index = self.calls
-            facts['tool'] = shape['tool']
-        else:
-            index = self.outputs
-            facts['call_link'] = self._join(self.calls, call, at)
-            try:
-                ended, session = codex.process_result(payload.get('output'))
-            except RecursionError:
-                self.gap = True
-                return
-            facts['result'] = 'exit' if ended else 'session' if session is not None else 'unknown'
-            if session is not None and facts['call_link'] == 'prior' and call not in index:
-                self.sessions[session] = at
-        if facts['call'] == 'present':
-            facts['duplicate'] = call in index
-            ambiguous = facts['duplicate'] or (index is self.outputs and facts['call_link'] != 'prior')
-            index[call] = None if ambiguous else at
+        for name, expected in (('thread_id', self.thread), ('turn_id', self.turn)):
+            facts[name + '_matches'] = (expected == payload.get(name)
+                                        if not self.gap and _identity(expected) == 'present' else 'unknown')
+        if facts.get('kind') == 'CommandExecution':
+            if facts['turn_id_matches'] is False or facts['thread_id_matches'] is False:
+                self.links.ambiguous = True
+            self.links.command(facts, payload['item'], at, len(self.rows))
 
     def finish(self, cut, expected_version):
+        if self.unframed or self.turn is not _ABSENT:
+            self.gap = True
+        self._boundary(_ABSENT)
         whole = not (cut or self.cut or self.gap)
+        if not whole:
+            _TurnLinks.withdraw(self.rows)
         completions = sum(row['row'] == 'item_completed' for row in self.rows)
         return dict(coverage='complete' if whole else 'unknown', cut=cut or self.cut, gap=self.gap,
+                    links_known=whole and self.links_known,
                     version_matches=not self.before_version and bool(expected_version) and self.version == expected_version,
                     completions=completions if whole else 'unknown',
                     first_failure=self.first if whole else 'unknown', rows=self.rows)
@@ -1025,6 +1151,7 @@ def turn_evidence(result, extra):
                  and live.get('ran') == [identity.get('manifest_digest')])
         teardown = live.get('teardown') or {}
         complete = (bound and facts.get('coverage') == 'complete' and not facts.get('failed')
+                    and facts.get('links_known') is True
                     and result.live and not result.held and _live_whole(version)
                     and result.fence.get('unchanged') is True and teardown.get('exit') == 0
                     and not teardown.get('not_tested') and not rehearsal.live_cleanup_unresolved(live))
