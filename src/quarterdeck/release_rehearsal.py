@@ -958,8 +958,17 @@ def _report(evidence: Evidence, result: Result, deliver) -> None:
     """Written on every path, then delivered where a recipient is named; neither may undo the other. A result too
     large for its bounds, by its file or by the run's total, becomes its held record before anything is written, so
     the saved result, the returned one, the report, its delivery and the command's outcome all say the same."""
+    overflow = {}
     try:
         whole = evidence.fits(asdict(result), report_text(result))
+        if not whole and result.program == 'codex':
+            # Optional observations must never turn a result that used to fit into a hold.
+            for side, version in result.versions.items():
+                record = (version.get('live') or {}).get('record')
+                if isinstance(record, dict) and 'turn_facts' in record:
+                    overflow[side] = record.pop('turn_facts')
+            if overflow:
+                whole = evidence.fits(asdict(result), report_text(result))
     except Exception:
         whole = True  # an unreadable size is no bound: the writes below refuse or write as before
     if not whole:
@@ -983,6 +992,11 @@ def _report(evidence: Evidence, result: Result, deliver) -> None:
         try:
             evidence.write('delivery.json', dict(delivered=result.delivered), reserved=True)
         except Exception:
+            pass
+    if whole and overflow:
+        try:
+            evidence.write('turn-facts.json', overflow)  # ordinary budget only, after the required files
+        except (Refused, OSError):
             pass
 
 

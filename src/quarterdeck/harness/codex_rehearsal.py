@@ -636,10 +636,203 @@ def line_shape(row) -> dict:
     return shape
 
 
+# Separate from the six comparisons. Keep only fixed vocabulary, even for future schemas.
+FACT_LIMIT = 48
+_ABSENT = object()
+
+
+def _type(value):
+    if value is _ABSENT:
+        return 'absent'
+    return {str: 'string', int: 'integer', bool: 'boolean', float: 'float', list: 'list',
+            dict: 'object', type(None): 'null'}[type(value)]
+
+
+def _fields(value, schema):
+    """Only names from the reader schema, never the names of additions."""
+    return dict(types={key: _type(value.get(key, _ABSENT)) for key in schema},
+                extra=min(sum(key not in schema for key in value), 99))
+
+
+def _identity(value):
+    if value is _ABSENT:
+        return 'absent'
+    return 'present' if isinstance(value, str) and value else 'invalid'
+
+
+def _sign(value):
+    if type(value) is not int:
+        return 'absent' if value is _ABSENT else 'invalid'
+    return 'negative' if value < 0 else 'positive' if value > 0 else 'zero'
+
+
+def _parts(value):
+    if not isinstance(value, list):
+        return _type(value)
+    return dict(count=min(len(value), 99), types=sorted({_type(part) for part in value}),
+                empty_strings=any(part == '' for part in value))
+
+
+def _completion_facts(payload, shape, dated, version):
+    """Report structure even behind a version gate. Only the reader names the failed check."""
+    from . import codex
+    item = payload.get('item')
+    start, end = (payload.get(key, _ABSENT) for key in ('started_at_ms', 'completed_at_ms'))
+    facts = dict(failure=codex.completion_failure(payload, version, dated=dated) or 'none',
+                 payload=_fields(payload, codex.COUNTED_FIELDS),
+                 thread=_identity(payload.get('thread_id', _ABSENT)), turn=_identity(payload.get('turn_id', _ABSENT)),
+                 start=_sign(start), end=_sign(end),
+                 ordered=start <= end if type(start) is type(end) is int else 'unknown',
+                 count=_sign(payload.get('content_token_count', _ABSENT)))
+    if not isinstance(item, dict):
+        return facts
+    fields = codex.completion_fields(item)
+    kind = item.get('type')
+    facts.update(kind=kind if fields else 'other', item=_fields(item, fields or ('type', 'id')),
+                 identity=_identity(item.get('id', _ABSENT)))
+    if kind in ('AgentMessage', 'UserMessage'):
+        if kind == 'AgentMessage':
+            facts['phase'] = shape['phase']
+        blocks = item.get('content')
+        if isinstance(blocks, list):
+            facts['blocks'] = min(len(blocks), 99)
+            facts['content_failure'] = codex.content_failure(kind, blocks) or 'none'
+    elif kind == 'Reasoning':
+        facts.update(raw=_parts(item.get('raw_content', _ABSENT)), summary=_parts(item.get('summary_text', _ABSENT)))
+    elif kind == 'Extension':
+        subtype = item.get('kind')
+        facts['extension'] = subtype if subtype in ('clock.sleep', 'web.search') else 'other'
+    elif kind == 'CommandExecution':
+        facts['status'] = shape['status']
+        facts['process'] = _identity(item.get('process_id', _ABSENT))
+        duration = item.get('duration')
+        if isinstance(duration, dict):
+            facts['duration'] = _fields(duration, codex.DURATION_FIELDS)
+    return facts
+
+
+class _TurnFacts:
+    """In record order. Identities and dates stay here, never in the returned rows."""
+
+    def __init__(self):
+        self.version = self.thread = self.turn = _ABSENT
+        self.ordinal = None
+        self.calls, self.outputs, self.sessions = {}, {}, {}
+        self.rows = []
+        self.gap = self.cut = False
+        self.first = 'none'
+
+    def _join(self, index, key, at):
+        if _identity(key) != 'present':
+            return _identity(key)
+        if self.gap or at is None:
+            return 'unknown'
+        if key not in index:
+            return 'no-prior'
+        previous = index[key]
+        if previous is None:
+            return 'unknown'
+        return 'prior' if previous <= at else 'reversed-clock'
+
+    def take(self, row, shape):
+        from . import codex
+        if not isinstance(row, dict) or not isinstance(row.get('payload'), dict):
+            self.gap = True
+            return
+        if 'ordinal' in row:
+            ordinal = row['ordinal']
+            if type(ordinal) is not int or ordinal < 0 or self.ordinal is not None and ordinal != self.ordinal + 1:
+                self.gap = True
+            self.ordinal = ordinal if type(ordinal) is int else None
+        payload = row['payload']
+        kind, sub = row.get('type'), payload.get('type')
+        if kind == 'session_meta':
+            if self.version is not _ABSENT:
+                self.gap = True
+            self.version = payload.get('cli_version', _ABSENT)
+            self.thread = payload.get('id', _ABSENT)
+            return
+        if kind not in KINDS and kind not in codex.INPUT_IGNORED:
+            self.gap = True
+        if kind == 'event_msg' and sub in ('task_started', 'task_complete', 'turn_aborted'):
+            self.turn = codex._root_turn_id(payload) if sub == 'task_started' else None
+            self.calls.clear()
+            self.outputs.clear()
+            self.sessions.clear()
+        if not isinstance(sub, str):
+            if kind in ('event_msg', 'response_item'):
+                self.gap = True
+            return
+        if not (sub == 'item_completed' or kind == 'response_item' and sub in codex.CALLS | codex.OUTPUTS):
+            return
+        if len(self.rows) >= FACT_LIMIT:
+            self.cut = True
+            return
+        at = codex.when(row.get('timestamp'))
+        facts = dict(row=sub, envelope=kind if kind in KINDS else 'other',
+                     timestamp=_type(row.get('timestamp', _ABSENT)), dated=at is not None)
+        self.rows.append(facts)
+        if sub == 'item_completed':
+            if kind != 'event_msg':
+                self.gap = True
+                facts['failure'] = 'not-event'
+                return
+            facts['version'] = _identity(self.version)
+            if isinstance(self.version, (dict, list)):
+                self.gap = True
+            version = self.version if isinstance(self.version, str) else None
+            facts.update(_completion_facts(payload, shape, facts['dated'], version))
+            if self.gap:
+                facts['failure'] = 'unknown'
+            if self.first == 'none':
+                self.first = facts['failure']
+            for name, expected in (('thread_id', self.thread), ('turn_id', self.turn)):
+                facts[name + '_matches'] = (expected == payload.get(name)
+                                            if not self.gap and _identity(expected) == 'present' else 'unknown')
+            item = payload.get('item')
+            if facts.get('kind') == 'CommandExecution':
+                # A match here is a structural link only. It cannot end a response call.
+                facts.update(item_call=self._join(self.calls, item.get('id', _ABSENT), at),
+                             process_call=self._join(self.calls, item.get('process_id', _ABSENT), at),
+                             item_output=self._join(self.outputs, item.get('id', _ABSENT), at),
+                             process_output=self._join(self.outputs, item.get('process_id', _ABSENT), at),
+                             process_session=self._join(self.sessions, item.get('process_id', _ABSENT), at))
+            return
+        call = payload.get('call_id', _ABSENT)
+        facts['call'] = _identity(call)
+        facts['call_type'] = _type(call)
+        if sub in codex.CALLS:
+            index = self.calls
+            facts['tool'] = shape['tool']
+        else:
+            index = self.outputs
+            facts['call_link'] = self._join(self.calls, call, at)
+            try:
+                ended, session = codex.process_result(payload.get('output'))
+            except RecursionError:
+                self.gap = True
+                return
+            facts['result'] = 'exit' if ended else 'session' if session is not None else 'unknown'
+            if session is not None and facts['call_link'] == 'prior' and call not in index:
+                self.sessions[session] = at
+        if facts['call'] == 'present':
+            facts['duplicate'] = call in index
+            ambiguous = facts['duplicate'] or (index is self.outputs and facts['call_link'] != 'prior')
+            index[call] = None if ambiguous else at
+
+    def finish(self, cut):
+        whole = not (cut or self.cut or self.gap)
+        completions = sum(row['row'] == 'item_completed' for row in self.rows)
+        return dict(coverage='complete' if whole else 'unknown', cut=cut or self.cut, gap=self.gap,
+                    completions=completions if whole else 'unknown',
+                    first_failure=self.first if whole else 'unknown', rows=self.rows)
+
+
 def record_structure(path: Path, limit: int = RECORD_LINES) -> dict:
     """The record read into structure: its lines' shapes, consecutive repeats counted, and the tool calls'
-    joins worked out here, from the values, and kept only as counts."""
+    joins worked out here, from the values, and kept only as counts and fixed labels."""
     shapes, calls, outputs, completions = [], set(), [], []
+    facts = _TurnFacts()
     count, truncated = 0, False
     with open(path, 'rb') as stream:
         for raw in stream:
@@ -647,12 +840,18 @@ def record_structure(path: Path, limit: int = RECORD_LINES) -> dict:
                 truncated = True
                 break
             count += 1
+            whole = raw.endswith(b'\n')
+            if not whole:
+                facts.cut = True  # even parseable JSON may still be extended by the writer
             try:
                 row = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
+                facts.gap = True
                 shapes.append(dict(kind='unreadable'))
                 continue
             shape = line_shape(row)
+            if whole:
+                facts.take(row, shape)
             payload = row.get('payload') if isinstance(row, dict) else None
             if isinstance(payload, dict):
                 if shape['sub'] in ('function_call', 'custom_tool_call') and isinstance(payload.get('call_id'), str):
@@ -666,10 +865,11 @@ def record_structure(path: Path, limit: int = RECORD_LINES) -> dict:
                 shapes[-1]['repeat'] += 1
             else:
                 shapes.append(dict(shape=shape, repeat=1))
-    linked = sum(1 for identity, _ in completions if identity in calls)
+    linked = sum(1 for identity, _ in completions if isinstance(identity, str) and identity in calls)
     return dict(lines=min(count, limit), truncated=truncated, shapes=shapes[:600],
+                turn_facts=facts.finish(truncated or len(shapes) > 600 or not count),
                 tools=dict(calls=min(len(calls), 99), outputs=min(len(outputs), 99),
-                           outputs_joined=all(call in calls for call in outputs) if outputs else None,
+                           outputs_joined=all(isinstance(call, str) and call in calls for call in outputs) if outputs else None,
                            completions=min(len(completions), 99), completions_linked=min(linked, 99)))
 
 

@@ -442,24 +442,56 @@ def _compacted_row(row):
                                             'previous_window_id', 'window_id')))
 
 
-def _completed_extension(item):
+# Schemas name only fields the reader knows. Rehearsal uses these same names when
+# reporting field types, even if a version gate fails before the nested checks.
+COMPLETION_FIELDS = {'type': str, 'thread_id': str, 'turn_id': str, 'item': dict,
+                     'started_at_ms': int, 'completed_at_ms': int}
+COUNTED_FIELDS = {**COMPLETION_FIELDS, 'content_token_count': int}
+ITEM_FIELDS = {
+    'ContextCompaction': {'type': str, 'id': str},
+    'UserMessage': {'type': str, 'id': str, 'client_id': str, 'content': list},
+    'AgentMessage': {'type': str, 'id': str, 'phase': str, 'content': list},
+    'Reasoning': {'type': str, 'id': str, 'raw_content': list, 'summary_text': list},
+    'CommandExecution': {'type': str, 'id': str, 'command': list, 'cwd': str, 'duration': dict,
+                         'exit_code': int, 'parsed_cmd': list, 'process_id': str, 'source': str,
+                         'status': str, 'aggregated_output': str},
+    'FileChange': {'type': str, 'id': str, 'changes': dict, 'status': str, 'stdout': str, 'stderr': str},
+}
+SLEEP_FIELDS = {'type': str, 'id': str, 'kind': str, 'durationMs': int}
+SEARCH_FIELDS = {'type': str, 'id': str, 'kind': str, 'query': str, 'action': dict, 'results': list}
+DURATION_FIELDS = {'secs': int, 'nanos': int}
+MESSAGE_FIELDS = {'UserMessage': {'type': str, 'text': str, 'text_elements': list},
+                  'AgentMessage': {'type': str, 'text': str}}
+
+
+def completion_fields(item):
+    kind = item.get('type')
+    if kind == 'Extension':
+        return SLEEP_FIELDS if item.get('kind') == 'clock.sleep' else SEARCH_FIELDS
+    return ITEM_FIELDS.get(kind) if isinstance(kind, str) else None
+
+
+def _extension_failure(item):
     """Only the measured sleep and web completion metadata, never tool results."""
-    if item.get('kind') == 'clock.sleep':
-        return (_shape(item, {'type': str, 'id': str, 'kind': str, 'durationMs': int})
-                and item['durationMs'] >= 0)
-    if not _shape(item, {'type': str, 'id': str, 'kind': str, 'query': str,
-                         'action': dict, 'results': list}) or item['kind'] != 'web.search':
-        return False
+    if item['kind'] == 'clock.sleep':
+        return None if item['durationMs'] >= 0 else 'sleep-duration'
+    if item['kind'] != 'web.search':
+        return 'extension-kind'
     action = item['action']
     fields = {'type': str, 'url': str}
     if action.get('type') == 'findInPage':
         fields['pattern'] = str
     elif action.get('type') != 'openPage':
-        return False
-    return (_shape(action, fields)
-            and all(_shape(result, {'type': str, 'domain': str, 'ref_id': str,
-                                    'snippet': str, 'thumbnail_url': str, 'title': str, 'url': str})
-                    and result['type'] == 'text_result' for result in item['results']))
+        return 'action-kind'
+    if not _shape(action, fields):
+        return 'action-shape'
+    for result in item['results']:
+        if not _shape(result, {'type': str, 'domain': str, 'ref_id': str,
+                               'snippet': str, 'thumbnail_url': str, 'title': str, 'url': str}):
+            return 'result-shape'
+        if result['type'] != 'text_result':
+            return 'result-kind'
+    return None
 
 
 # The record versions whose completion forms were measured on the subscription: 0.172.0's AgentMessage carries a
@@ -470,62 +502,87 @@ COUNTED_VERSIONS = frozenset({'0.172.0', '0.177.1', '0.178.0'})
 SUMMARY_VERSIONS = frozenset({'0.177.1'})
 
 
-def _completed_item(payload, version=None):
-    """Measured native completion metadata; never a result for a response-item call.
+def content_failure(kind, blocks):
+    for block in blocks:
+        if not _shape(block, MESSAGE_FIELDS[kind]):
+            return 'content-shape'
+        if block['type'] != ('text' if kind == 'UserMessage' else 'Text'):
+            return 'content-kind'
+    return None
 
-    In particular, this cannot establish completion of an opaque exec wrapper or
-    its detached children. Unknown and progress variants remain unknown.
+
+def _completed_item(payload, version=None, *, dated=True):
+    return completion_failure(payload, version, dated=dated) is None
+
+
+def completion_failure(payload, version, *, dated):
+    """First failed reader predicate, or None. Pure so rehearsal can report it without reading a turn.
+
+    Completion metadata cannot close an opaque exec wrapper or its detached children.
+    The caller has already dispatched an event_msg of type item_completed.
     """
-    fields = {'type': str, 'thread_id': str, 'turn_id': str, 'item': dict,
-              'started_at_ms': int, 'completed_at_ms': int}
+    if not dated:
+        return 'timestamp'
     counted = version in COUNTED_VERSIONS and isinstance(payload, dict) and 'content_token_count' in payload
-    if counted:
-        fields['content_token_count'] = int
-    if not _shape(payload, fields):
-        return False
-    if (not payload['thread_id'] or not payload['turn_id']
-            or not 0 <= payload['started_at_ms'] <= payload['completed_at_ms']):
-        return False
+    if not _shape(payload, COUNTED_FIELDS if counted else COMPLETION_FIELDS):
+        if not counted and isinstance(payload, dict) and 'content_token_count' in payload:
+            return 'count-version'
+        return 'payload-shape'
+    if not payload['thread_id']:
+        return 'thread-id'
+    if not payload['turn_id']:
+        return 'turn-id'
+    if payload['started_at_ms'] < 0:
+        return 'start-negative'
+    if payload['started_at_ms'] > payload['completed_at_ms']:
+        return 'clock-order'
     item = payload['item']
     kind = item.get('type')
-    if counted and (kind != 'AgentMessage' or payload['content_token_count'] < 0
-                    or item.get('phase') not in ('commentary', 'final_answer')):
-        return False
+    if counted:
+        if kind != 'AgentMessage':
+            return 'count-kind'
+        if payload['content_token_count'] < 0:
+            return 'count-negative'
+        if item.get('phase') not in ('commentary', 'final_answer'):
+            return 'count-phase'
+    fields = completion_fields(item)
+    if fields is None:
+        return 'item-kind'
+    if kind == 'Extension' and not item.get('id'):
+        return 'item-id'
+    if not _shape(item, fields):
+        return 'item-shape'
+    if not item['id']:
+        return 'item-id'
     if kind == 'Extension':
-        return bool(item.get('id')) and _completed_extension(item)
-    if kind == 'ContextCompaction':
-        return _shape(item, {'type': str, 'id': str}) and bool(item['id'])
-    schemas = {
-        'UserMessage': {'type': str, 'id': str, 'client_id': str, 'content': list},
-        'AgentMessage': {'type': str, 'id': str, 'phase': str, 'content': list},
-        'Reasoning': {'type': str, 'id': str, 'raw_content': list, 'summary_text': list},
-        'CommandExecution': {'type': str, 'id': str, 'command': list, 'cwd': str, 'duration': dict,
-                             'exit_code': int, 'parsed_cmd': list, 'process_id': str, 'source': str,
-                             'status': str, 'aggregated_output': str},
-        'FileChange': {'type': str, 'id': str, 'changes': dict, 'status': str,
-                       'stdout': str, 'stderr': str},
-    }
-    if not isinstance(kind, str) or kind not in schemas or not _shape(item, schemas[kind]) or not item['id']:
-        return False
-    if kind in ('UserMessage', 'AgentMessage'):
-        fields = {'type': str, 'text': str}
-        if kind == 'UserMessage':
-            fields['text_elements'] = list
-        return all(_shape(block, fields) and block['type'] == ('text' if kind == 'UserMessage' else 'Text')
-                   for block in item['content'])
-    if kind == 'Reasoning':
+        return _extension_failure(item)
+    if kind in MESSAGE_FIELDS:
+        return content_failure(kind, item['content'])
+    elif kind == 'Reasoning':
         if item['raw_content']:
-            return False  # raw reasoning text is no measured subscription form
-        summary = item['summary_text']
-        return not summary or (version in SUMMARY_VERSIONS
-                               and all(isinstance(part, str) and part for part in summary))
-    if kind == 'CommandExecution':
+            return 'raw-content'
+        if item['summary_text']:
+            if version not in SUMMARY_VERSIONS:
+                return 'summary-version'
+            if not all(isinstance(part, str) and part for part in item['summary_text']):
+                return 'summary-part'
+    elif kind == 'CommandExecution':
+        if item['status'] not in ('completed', 'failed'):
+            return 'command-status'
+        if not item['process_id']:
+            return 'process-id'
+        if not item['command'] or not all(isinstance(part, str) for part in item['command']):
+            return 'command'
         duration = item['duration']
-        return (item['status'] in ('completed', 'failed') and bool(item['process_id'])
-                and bool(item['command']) and all(isinstance(part, str) for part in item['command'])
-                and _shape(duration, {'secs': int, 'nanos': int})
-                and duration['secs'] >= 0 and 0 <= duration['nanos'] < 1_000_000_000)
-    return item['status'] == 'completed'  # FileChange: no unmeasured progress/failure variant
+        if not _shape(duration, DURATION_FIELDS):
+            return 'duration-shape'
+        if duration['secs'] < 0:
+            return 'duration-seconds'
+        if not 0 <= duration['nanos'] < 1_000_000_000:
+            return 'duration-nanos'
+    elif kind == 'FileChange' and item['status'] != 'completed':
+        return 'file-status'
+    return None
 
 
 def _root_turn_id(payload: dict) -> str | None:
@@ -626,7 +683,7 @@ class _Reader(JsonLinesReader):
 
     def event(self, sub: str | None, payload: dict, at: datetime | None, *, whole: bool) -> None:
         if sub == 'item_completed':
-            if at is None or not _completed_item(payload, self.record_version):
+            if not _completed_item(payload, self.record_version, dated=at is not None):
                 self.tools_known = False
         elif sub == "task_started":
             self.orphan_failure = None

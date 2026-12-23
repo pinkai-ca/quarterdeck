@@ -1142,6 +1142,29 @@ input boundary, the counted finished messages, the reasoning summary's shape,
 the long-path status wrap and the opaque tool finish. Nothing is expected of
 any of them.
 
+The Codex record pass also keeps `turn_facts` under each version's live
+record in `result.json`. These rows explain the reader's completion checks
+without contributing to a verdict or to the six comparisons. They record
+the first failed predicate from the reader itself, even for a release whose
+count or summary form has no reader entry yet. The earlier session metadata
+supplies the version. A missing field differs from a null, a boolean from an
+integer, and an empty list from a list containing an empty string. Only
+schema names, fixed labels, booleans and bounded counts enter these facts.
+Additional keys are counted without copying their names.
+
+Process links compare identities inside the disposable. A prior link needs
+an earlier row in the same turn with a readable timestamp no later than the
+current one. A command completion cannot retire an opaque call. A gap,
+unreadable row, unfinished tail or cut at the line, shape or 48 detail row
+limit leaves overall coverage and the first failure unknown. Counts of list
+members and extra keys saturate at 99. No extra input or record pass is needed.
+
+If adding these facts alone would make the result too large, the original
+result takes priority. The rehearsal then saves the facts by version in
+`turn-facts.json` if they fit the remaining ordinary budget. A missing
+reading is unknown. An oversized original result still keeps only its held
+record. The same limits apply to both locations.
+
 The disposables lie under the system's temporary folder in a private root that
 one rehearsal owns at a time, never under `~/dev`, `~/data` or the scratch
 disk. Cleanup runs on every path, interruptions included. Afterwards the run
