@@ -13,7 +13,7 @@ import json
 
 import pytest
 
-from quarterdeck import delivery_wait, pending, pending_delivery, post, service, watch
+from quarterdeck import delivery_wait, pending, post, service, watch
 from quarterdeck.door import PROVIDER_WAIT, TURN_FAILURE_HOLD, Door, Reading
 from quarterdeck.service import Service
 from .test_pending_delivery import input_row, setup  # noqa: F401  (the delivering pane and record)
@@ -293,7 +293,7 @@ def test_a_restarted_service_repeats_no_first_line_and_logs_the_end(setup, monke
 
 def test_an_unproved_launch_is_its_own_word(setup, monkeypatch):  # noqa: F811
     svc, seat, live, record = setup
-    monkeypatch.setattr(pending_delivery, 'current_identity', lambda _seat: None)
+    monkeypatch.setattr(pending, 'current_identity', lambda _seat: None)
     message = svc.store.new('order', 'desk', seat.name, 'a task with no proved launch')
     svc.deliveries()
     assert [(row['event'], row['reason']) for row in lines(svc)] == [('delivery-wait', 'identity unproved')]
