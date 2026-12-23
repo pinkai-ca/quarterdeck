@@ -1577,7 +1577,7 @@ class Service:
             Service.mail_checkpoint(self, 'deliveries')
 
     def deliveries(self, *, only=None) -> None:
-        from . import delivery_hold, program_rollout, seat_exit
+        from . import delivery_hold, delivery_wait, program_rollout, seat_exit
 
         with (post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers,
               contextlib.closing(post_notices.DeliveryPass(self.store)) as notices):
@@ -1601,13 +1601,17 @@ class Service:
                         if seat.name in getattr(self.ship, 'forward', {}):
                             continue  # the old address cannot take delivery
                         launch_held = program_rollout.launch_held(seat)
+                        aside = None
                         if not launch_held and not seat.session.human:
                             if candidates is not None:
                                 results = candidates.results()
                                 if not self.attempts.inventory_complete():
                                     service_wait.defer(self)
                             replied = []
-                            waiting = self.attempts.undelivered(self.store, seat.name, results=results, replied=replied)
+                            aside = delivery_wait.watching(getattr(self, 'runtime', None), seat.name)  # for the log
+                            with post.delivery_aside(seat.name, aside):
+                                waiting = self.attempts.undelivered(self.store, seat.name, results=results,
+                                                                    replied=replied)
                             pending = [m for m in waiting if self._due(m, seat)]
                             observation = notices.observation_for_selection()
                     if launch_held:
@@ -1647,12 +1651,18 @@ class Service:
                         with post.suspend_reading(), post.admission(self.runtime, seat.name):
                             pending = self.attempts.after_replies(self.store, seat.name, pending, replied)
                         observation = None  # a candidate with a visible reply cannot reuse a negative check
-                    if pending and seat.is_up:
+                    up = bool(pending) and seat.is_up
+                    if up:
                         service_wait.defer(self)
                         with notices.selected(observation, pending):
                             self.deliver(seat, pending)
                     elif getattr(self, 'batch_tried', None):
                         self.batch_tried.pop(seat.name, None)
+                    if pending and not up:
+                        for message in pending:
+                            delivery_wait.note(self, seat.name, message, 'seat down')
+                    # The log of this seat's waits, after its delivery returned and outside every claim (delivery_wait).
+                    delivery_wait.settle(self, seat.name, filtered=aside, results=results)
                     self.needs_human(seat)
 
     def desk_recovery_alarm(self, seat: Seat) -> None:
@@ -1951,14 +1961,21 @@ class Service:
             with lifecycle.claim(self.runtime, seat.name):
                 return self._deliver_claimed(seat, messages, resend)
         except lifecycle.Busy as error:
+            if not resend:
+                from . import delivery_wait
+                for message in messages:
+                    delivery_wait.note(self, seat.name, message, 'seat busy')
             return str(error)
 
     def _deliver_claimed(self, seat: Seat, messages: list[post.Message], resend: bool = False,
                          carried_head: str | None = None) -> str:
         """One seat's batch, with its existing lifecycle claim already held. ``carried_head``: the standing-orders
         head an earlier typing of this one message held (the door's one look retypes it with it)."""
-        from . import program_rollout
+        from . import delivery_wait, program_rollout
         if reason := program_rollout.launch_held(seat):
+            if not resend:
+                for message in messages:
+                    delivery_wait.note(self, seat.name, message, 'launch held')
             return f'{seat.name}: delivery held ({reason})'
         if resend:
             from . import paste_refusal
@@ -1986,6 +2003,9 @@ class Service:
             lines.append(self._deliver_current(seat, message, resend, carried_head))
             reading = Door(seat).reading()
             if not reading.open and reading.clears != "dismissable":
+                if not resend:  # the rest wait on this same reading (delivery_wait, in memory only)
+                    for later in ordered[index + 1:]:
+                        delivery_wait.note(self, seat.name, later, delivery_wait.door_word(reading))
                 break  # an occupied or uncertain door holds every remaining item
             if automatic and index + 1 < len(ordered):
                 tried.add(message.id)
@@ -2011,67 +2031,90 @@ class Service:
     def _deliver_current(self, seat: Seat, message: post.Message, resend: bool = False,
                          carried_head: str | None = None) -> str:
         """The caller owns the same seat claim as every lifecycle transition."""
+        from . import delivery_wait
+
+        def waits(word, end=False):  # in memory only, for the log settled after this delivery (delivery_wait)
+            if not resend:
+                (delivery_wait.note_end if end else delivery_wait.note)(self, seat.name, message, word)
         if post_notices.delivery_settled(self.store, seat.name, message, resend=resend):
+            waits('settled', end=True)
             return f'{message.short} to {seat.name} · settled notice; not delivered'
         from . import pr_screen
         if not pr_screen.admits(self.runtime, seat.name, message.id):
             # A hand's conversation holds an outsider's text while its screen's hold stands: nothing but the screen's
             # own instruction is typed there. The message waits, unread and with no attempt, until the release.
+            waits('screening')
             return f'{message.short} to {seat.name} · waits: {pr_screen.SCREENING}'
         from . import hand_door, program_rollout
         if held := hand_door.held(seat, self.store, getattr(self, 'attempts', None), message):
             # A hand holds one order at a time: what does not belong to its order in hand waits, unread and with
             # no attempt, for the report on it and the fresh start that carries the next (hand_door).
+            waits('hand order')
             return f'{message.short} to {seat.name} · {held}'
         if program_rollout.fresh_candidate_delivery_wait(seat, self.store, getattr(self, 'attempts', None), message):
+            waits('program release')
             return f'{message.short} to {seat.name} · waits: its order starts on the next program release'
         door = Door(seat)
         speed = message.speed
         reading = door.reading()
         clearable = reading.clears == "dismissable" or (speed == "interrupt" and reading.clears == "time")
         if not reading.open and not clearable:  # the door itself clears a known notice or interrupts; this only spares an attempt file
+            waits(delivery_wait.door_word(reading))
             return f"{seat.name}: {reading}"
         with ExitStack() as delivery_scope:
             with post.admission(self.runtime, seat.name):
                 if post_notices.delivery_settled(self.store, seat.name, message, resend=resend):
+                    waits('settled', end=True)
                     return f'{message.short} to {seat.name} · settled notice; not delivered'
                 from . import compaction, fresh_handoff
                 if fresh_handoff.blocks_delivery(self.runtime, message):
+                    waits('next conversation')
                     return f'{seat.name}: handoff waits for the next conversation'
                 if post.successor_only(self.runtime, self.store, message):
+                    waits('successor handoff')
                     return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
                 if post.self_reply(message):
                     return f'{message.short} to {seat.name} · {SELF_REPLY}'
                 reserved, transitioning = compaction.withheld(self.runtime, seat.name)
                 if transitioning or message.id in reserved:
+                    waits('reserved')
                     return f"{seat.name}: compaction handoff/transition reserved; held for successor"
                 from . import delivery_hold  # read under the same admission that armed it: no attempt is opened
                 if message.id in delivery_hold.handoffs(self.runtime, seat.name):
+                    waits('successor handoff')
                     return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
                 # The one look of an attempt already open goes on: it was in flight before any hold.
                 if (not pending_delivery.retyping(seat.name, message.id)
                         and delivery_hold.holds(self.runtime, self.store, seat.name, message, now=post.now())):
+                    waits('delivery hold')
                     return f'{message.short} to {seat.name} · {delivery_hold.HELD_DETAIL}'
                 if not pr_screen.admits(self.runtime, seat.name, message.id):  # a hold set since the first look
+                    waits('screening')
                     return f'{message.short} to {seat.name} · waits: {pr_screen.SCREENING}'
                 if held := hand_door.held(seat, self.store, getattr(self, 'attempts', None), message):  # read again under admission
+                    waits('hand order')
                     return f'{message.short} to {seat.name} · {held}'
                 if program_rollout.fresh_candidate_delivery_wait(seat, self.store, getattr(self, 'attempts', None), message):
+                    waits('program release')
                     return f'{message.short} to {seat.name} · waits: its order starts on the next program release'
                 if (message.obligation and not resend and not pending_delivery.retyping(seat.name, message.id)
                         and not post_notices.still_selected(self.store, seat.name, message)
                         and self.attempts.settle_replies(self.store, seat.name, [message])):
+                    waits('replied', end=True)
                     return f'{message.short} to {seat.name} · already replied'
                 bound = pending_delivery.current_identity(seat)
                 if bound is None:
+                    waits('identity unproved')
                     return f'{seat.name}: current pane/process/launch unproved; message waits unread'
                 # Read mutable history before the first delivery write, while TERM
                 # may still exit immediately. Keep attempt creation through submit together.
                 history = self.attempts.for_message(message.id)
                 if not resend and post.delivery_attempt_pass(self.runtime) is not None:
                     if not self.attempts.inventory_complete():
+                        waits('inventory incomplete')
                         return f'{message.short} to {seat.name} · current attempt inventory incomplete; delivery waits'
                     if history and post.attempt_holds_delivery(history[-1].result):
+                        waits('attempt holding')
                         return f'{message.short} to {seat.name} · current attempt holds delivery'
                 delivery_scope.enter_context(shutdown.transaction_scope(self))
                 attempt = self.attempts.open(message, seat.name, bound['pane'], bound['pid'], bound['launch'])
@@ -2091,12 +2134,15 @@ class Service:
                     proof = pending_delivery.Proof.begin(seat, attempt, text, before_paste=True, attempt_history=history)
                 except pending_delivery.NoCurrentLaunch as error:
                     self.attempts.close(attempt, 'withheld', 'launch ended before reservation; no input typed')
+                    waits('withheld')
                     return str(error)
             delivery = door.deliver(text, speed, proof=proof)
             if proof:
                 proof.finish(delivery.result)
             detail = delivery.detail + (" · resend" if resend else "")
             self.attempts.close(attempt, delivery.result, detail)
+            if not resend:  # a final result ends a wait; withheld waits on; any other result ends nothing
+                delivery_wait.note_attempt(self, seat.name, message, delivery.result)
             if changed and delivery.result != "withheld":
                 told_errors = self.__dict__.setdefault('brief_told_errors', {})  # the last failure per seat, logged once
                 try:

@@ -252,6 +252,17 @@ _FILED = ContextVar('service_filed_recipients', default=None)
 _APPEND = ContextVar('service_delivery_append', default=None)
 _LIMIT: ContextVar[dict | None] = ContextVar('shared_admission_limit', default=None)
 _FINAL: ContextVar[dict | None] = ContextVar('final_transition_reserve', default=None)
+_ASIDE: ContextVar[tuple | None] = ContextVar('delivery_aside', default=None)
+
+
+@contextmanager
+def delivery_aside(seat, why):
+    """For the log alone (delivery_wait): one seat's waiting read, inside this scope, tells WHY what it set aside."""
+    token = _ASIDE.set((seat, why))
+    try:
+        yield
+    finally:
+        _ASIDE.reset(token)
 _OWNING: ContextVar[tuple | None] = ContextVar('owning_admission_wait', default=None)
 
 
@@ -2880,7 +2891,9 @@ class Attempts:
         neither is sent again by the service (law: one-door); an acknowledgment claims and
         never wakes, so it is never delivered at all (law: open-until-closed). A delivery owner can collect
         otherwise eligible messages with closing replies. They stay in the batch until the owner
-        calls after_replies under admission outside this read-only pass.
+        calls after_replies under admission outside this read-only pass. Inside delivery_aside for this seat, it also
+        tells that scope what this same read set aside and why, in fixed words (delivery_wait): for the log alone,
+        never changing the list.
         """
         results = self.latest() if results is None else results
         if for_launch:
@@ -2889,6 +2902,15 @@ class Attempts:
             return self._waiting(store, seat, results, for_launch, replied)
 
     def _waiting(self, store, seat, results, for_launch, replied):
+        scope = _ASIDE.get()
+        why = scope[1] if scope is not None and scope[0] == seat and not for_launch else None
+
+        def aside(messages, kept, word):
+            if why is not None:  # what this read set aside, from the reading it already made
+                kept, watched = {m.id for m in kept}, getattr(why, 'watched', None)
+                why.update((m.id, (word, m.at)) for m in messages if m.id not in kept and m.id not in why
+                           and (watched is None or word not in why.ENDS or m.id in watched))
+
         def skipped(identifier: str) -> bool:
             # No attempt and an unfinished attempt are distinct observations.
             return identifier in results and attempt_holds_delivery(results[identifier], for_launch=for_launch)
@@ -2903,18 +2925,28 @@ class Attempts:
             if transitioning:
                 return []
         # Only the seat's own messages are judged, never every message's latest result.
-        waiting = [m for m in store.for_seat(seat)
+        mine = store.for_seat(seat)
+        waiting = [m for m in mine
                    if m.id not in reserved and m.id not in read and not skipped(m.id) and m.kind != "ack"
                    and not self_reply(m)]  # law: open-until-closed; a seat's reply to itself stays filed, untyped
+        if why is not None:  # from this same reading: a watched wait now read, and a reservation that holds one
+            if watched := getattr(why, 'watched', None):
+                aside([m for m in mine if m.id in watched and m.id in read], (), 'read in thread')
+            if reserved:
+                aside([m for m in mine if m.id in reserved and m.id not in read and not skipped(m.id)
+                       and m.kind != "ack" and not self_reply(m)], (), 'reserved')
         if not for_launch:  # handoffs held from the current conversation still belong to the next opening
             runtime = store.dir.parent.parent
-            waiting = [m for m in waiting if not successor_only(runtime, store, m)]
+            before, waiting = waiting, [m for m in waiting if not successor_only(runtime, store, m)]
+            aside(before, waiting, 'successor handoff')
             from . import delivery_hold  # a seat's handoff to its fresh start: the successor carries what it holds
             armed = delivery_hold.handoffs(runtime, seat)
-            waiting = [m for m in waiting if m.id not in armed]
+            before, waiting = waiting, [m for m in waiting if m.id not in armed]
+            aside(before, waiting, 'successor handoff')
             hold = delivery_hold.in_force(runtime, store, seat) if any(map(delivery_hold.ordinary, waiting)) else None
             if hold is not None:
-                waiting = [m for m in waiting if not delivery_hold.ordinary(m, hold)]
+                before, waiting = waiting, [m for m in waiting if not delivery_hold.ordinary(m, hold)]
+                aside(before, waiting, 'delivery hold')
 
             def needs_delivery(message):
                 if not message.obligation or results.get(message.id) == 'resend':
@@ -2934,7 +2966,9 @@ class Attempts:
         if not any(m.sender == SHIP and m.kind == 'report' for m in waiting):
             return waiting
         settled = store.settled_notices(seat)
-        return [m for m in waiting if m.id not in settled]
+        before, waiting = waiting, [m for m in waiting if m.id not in settled]
+        aside(before, waiting, 'settled')
+        return waiting
 
 
 class _DeliveryAttemptPass:
