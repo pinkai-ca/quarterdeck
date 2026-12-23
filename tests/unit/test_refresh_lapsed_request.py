@@ -830,3 +830,111 @@ def test_qd_fresh_refuses_the_refresh_subject_in_another_form_and_its_issuer_hea
         svc.ledger.close()
     told = [m for m in store.all() if m.sender == post.SHIP and m.to == 'systems' and m.kind == 'report']
     assert len(told) == 1 and f'qd refresh worker --request-text' in told[0].body
+
+
+# --- a failed save of the commit is terminal on every path --------------------------------------------------------
+
+def replaced_then_failing(monkeypatch):
+    """compaction.save writes the committing record, then fails: the record on file may hold the commit."""
+    saving = compaction.save
+
+    def replaced(runtime, name, data):
+        saving(runtime, name, data)
+        if data.get('displaced'):
+            raise OSError('synthetic failure after the rename')
+    monkeypatch.setattr(compaction, 'save', replaced)
+
+
+def stand_in_service(r, monkeypatch):
+    from quarterdeck.service import Service
+    svc = Service(r.ship, r.seat.tmux)
+    monkeypatch.setattr(svc, 'seat', lambda _name: r.seat)
+    monkeypatch.setattr(svc, 'resolved_seats', lambda: [r.seat])
+    monkeypatch.setattr(svc, 'systems_recipients', lambda _seat: ['systems'])
+    return svc
+
+
+def told_systems(store):
+    return [m for m in store.all() if m.sender == post.SHIP and m.to == 'systems' and m.kind == 'report']
+
+
+@pytest.mark.parametrize('when', ['after replacement', 'before replacement'])
+def test_qd_fresh_s_failed_commit_save_is_terminal_across_a_rebuilt_service(seat, monkeypatch, when):
+    r = seat
+    newer, first, second = stand_in_lapsed(r)
+    saving = compaction.save
+    if when == 'after replacement':
+        replaced_then_failing(monkeypatch)
+    else:
+        failing_commit(monkeypatch)
+    word = compaction.LAPSE_SAVE_UNCERTAIN if when == 'after replacement' else compaction.LAPSE_UNSAVED
+    with pytest.raises(end_proof.Held) as held:
+        rip.direct_fresh(r)()
+    assert word in str(held.value) and not r.live['killed'] and not r.launches
+    assert requested_start.load(r.ship.runtime, 'worker')['decided'] == dict(request=newer.id, outcome='refused')
+    monkeypatch.setattr(compaction, 'save', saving)  # healthy again
+    svc = stand_in_service(r, monkeypatch)
+    try:
+        for _ in range(3):
+            svc.requested_starts()
+            svc.requests()
+    finally:
+        svc.ledger.close()
+    assert not r.live['killed'] and not r.launches and not list((r.ship.runtime / 'requests').glob('*.json'))
+    [told] = told_systems(post.Store(r.ship.runtime))
+    assert word in told.body, 'its issuer is told once, in the precise word'
+    with pytest.raises((end_proof.Held, ShipError)) as again:
+        rip.direct_fresh(r)()  # no explicit retry past it
+    assert not r.live['killed'] and not r.launches, str(again.value)
+
+
+@pytest.mark.parametrize('when', ['after replacement', 'before replacement'])
+def test_fresh_ready_s_failed_commit_save_is_terminal_across_a_rebuilt_service(crew, monkeypatch, when):
+    from quarterdeck.service import Service
+    w = crew
+    reserved(w)
+    expire(w)
+    later_turn(w)
+    newer = asked(w)
+    hand, report = answered(w, newer)
+    w.source[0].finish()
+    saving = compaction.save
+    if when == 'after replacement':
+        replaced_then_failing(monkeypatch)
+    else:
+        failing_commit(monkeypatch)
+    word = compaction.LAPSE_SAVE_UNCERTAIN if when == 'after replacement' else compaction.LAPSE_UNSAVED
+    words = dict(request=newer.id, handoff=hand.id, seat=w.seat.name, issuer='systems',
+                 subject=handoff_refresh.SUBJECT, report=report.id)
+    assert ready(w, newer, hand) == compaction.SYSTEMS_REFUSED.format(why=word, **words)
+    monkeypatch.setattr(compaction, 'save', saving)
+    again = Service(w.svc.ship, w.svc.tmux)
+    monkeypatch.setattr(again, 'resolved_seats', lambda: [w.seat])
+    monkeypatch.setattr(again, 'seat', lambda _name: w.seat)
+    monkeypatch.setattr(again, 'systems_recipients', lambda _seat: ['systems'])
+    try:
+        for _ in range(3):
+            again.requested_starts()
+            again.requests()
+    finally:
+        again.ledger.close()
+    assert not w.calls and filed(w) == []
+    [told] = to_ship(w)
+    assert word in told.body
+    refusal = direct_check(w, newer, hand)
+    assert refusal is not None and not w.calls, 'no explicit retry past it'
+
+
+def test_a_reply_added_after_the_commit_never_counts_at_the_verdict_or_qd_fresh(seat, monkeypatch):
+    r = seat
+    newer, first, second = stand_in_lapsed(r)
+    with pytest.raises(ShipError) as ended:
+        compaction.prepare_ready(r.seat, newer.id, second.id)
+    assert 'that answer counts' in str(ended.value)
+    assert compaction.load(r.ship.runtime, 'worker')['displaced'] == newer.id, 'committed by fresh-ready'
+    post.Store(r.ship.runtime).new('answer', 'worker', 'systems', 'Generated extra answer', re=newer.id)
+    verdict = r.seat._fresh_verdict()
+    assert verdict is not None and requested_start.ANSWERED in verdict, 'the verdict promises no start'
+    with pytest.raises(end_proof.Held) as held:
+        rip.direct_fresh(r)()
+    assert requested_start.ANSWERED in str(held.value) and not r.live['killed'] and not r.launches

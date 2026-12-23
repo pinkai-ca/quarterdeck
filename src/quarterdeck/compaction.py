@@ -972,7 +972,8 @@ def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
     words are compared, exactly, with the ship's one form (handoff_refresh.SUBJECT and request_text). Another form is
     refused, and its issuer is told once (_break, outcome 'custom', break_alert). The ship's form is never armed here and
     no report is added: the ship counts it by its own start, and the words say where the seat stands, before its report
-    or after it, in its open turn or after that turn has ended. The caller holds the seat's post and saves."""
+    or after it, in its open turn or after that turn has ended. The caller holds the seat's post; what this changes it
+    saves itself, and a commit whose save fails is a terminal refusal (requested_start.commit)."""
     from . import handoff_refresh
     if seat.session.human or seat.spec.role == 'hand':
         return None
@@ -994,6 +995,7 @@ def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
             != (handoff_refresh.SUBJECT, handoff_refresh.request_text(False), None, None)):
         _break(data, request=request.id, handoff=handoff.id, report=None, outcome='custom', word=CUSTOM_WORD,
                issuer=request.sender)
+        save(seat.ship.runtime, seat.name, data)
         return SYSTEMS_CUSTOM.format(**words)
     answers = [reply for reply in store.replies(request) if (reply.kind, reply.sender) == ('report', seat.name)]
     to_ship = [reply for reply in answers if reply.to == post.SHIP]
@@ -1021,7 +1023,10 @@ def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
         why = requested_start.NOT_FILED
     if why is not None:
         return SYSTEMS_REFUSED.format(why=why, **words)  # a missing, unclean, doubled or stale answer: never ready words
-    state, why = lapse_commit(seat, data, store, request, handoff)  # by the one rule; committed now, never stranded
+    state, why = lapse_state(seat, data, store, request, handoff)  # by the one rule
+    if state == 'committed':
+        committed, why = requested_start.commit(seat, store, data, request, handoff)  # saved, or a terminal refusal
+        state = 'committed' if committed else 'refused'
     if state == 'refused':
         return SYSTEMS_REFUSED.format(why=why, **words)
     return (SYSTEMS_ENDED if state == 'committed' else SYSTEMS_ORDINARY).format(**words)
@@ -1035,8 +1040,7 @@ def prepare_ready(seat, request_ref, handoff_ref):
         data = load(runtime, seat.name)
         if data is not None and not data.get('disabled') and seat.spec.fresh_after_compactions:
             if (systems := _systems_ready(seat, data, request_ref, handoff_ref)) is not None:
-                save(runtime, seat.name, data)
-                raise ShipError(systems)
+                raise ShipError(systems)  # whatever it changed it saved itself; a failed commit is never saved again
         if data is None or not data.get('request') or data.get('disabled') or not seat.spec.fresh_after_compactions:
             raise ShipError('no enabled compaction threshold request')
         if not live_identity(seat):

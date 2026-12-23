@@ -99,17 +99,10 @@ def request(seat, store):
     return found
 
 
-def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=None, held=None):
-    """(report, handoff, why) for ORDER's one clean answer: why is None only when every part is proved.
-
-    Its replies are exactly its one self-handoff (the open order the request asks for, which is not a second answer)
-    and one report from the seat to ship; acknowledgments claim and do not count. The report's statement is clean
-    (handoff_refresh._statement) and names that very handoff. The handoff's recorded publication (delivery_hold) is
-    its digest and this posting turn (compaction._posting_turn), and both posts are in the last completed turn
-    (compaction.posted_in_last_turn). REPORT_ID and HANDOFF_ID, where given, must still be those very posts. HELD,
-    where given (a dict), receives under 'hold' the delivery hold record this proof read, only when every part is
-    proved: the very reading the publication was proved from, for the caller's decision."""
-    from . import compaction, delivery_hold, handoff_refresh
+def answer_shape(seat, store, order):
+    """(report, handoff, why) of ORDER's replies alone, read from the store: exactly its one self-handoff and one
+    report from the seat to ship, acknowledgments aside, and no other answer; why is None when that shape holds."""
+    from . import handoff_refresh
     replies = [reply for reply in store.replies(order) if reply.kind != 'ack']
     handoffs = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('order', seat.name, seat.name)]
     reports = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
@@ -121,7 +114,23 @@ def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=Non
         return reports[0], None, NOT_CLEAN  # 'Not ready': no handoff, by its own words
     if not reports or not handoffs:
         return None, None, NO_HANDOFF
-    report, handoff = reports[0], handoffs[0]
+    return reports[0], handoffs[0], None
+
+
+def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=None, held=None):
+    """(report, handoff, why) for ORDER's one clean answer: why is None only when every part is proved.
+
+    Its replies are exactly its one self-handoff (the open order the request asks for, which is not a second answer)
+    and one report from the seat to ship; acknowledgments claim and do not count. The report's statement is clean
+    (handoff_refresh._statement) and names that very handoff. The handoff's recorded publication (delivery_hold) is
+    its digest and this posting turn (compaction._posting_turn), and both posts are in the last completed turn
+    (compaction.posted_in_last_turn). REPORT_ID and HANDOFF_ID, where given, must still be those very posts. HELD,
+    where given (a dict), receives under 'hold' the delivery hold record this proof read, only when every part is
+    proved: the very reading the publication was proved from, for the caller's decision."""
+    from . import compaction, delivery_hold, handoff_refresh
+    report, handoff, why = answer_shape(seat, store, order)
+    if why is not None:
+        return report, handoff, why
     if report_id is not None and report.id != report_id or handoff_id is not None and handoff.id != handoff_id:
         return None, None, NOT_FILED
     named, why = handoff_refresh._statement(report, False, seat.ship, store, seat)
@@ -442,7 +451,7 @@ def step(seat, store, *, now=None):
             save(runtime, seat.name, data)
             return None
         common['report'] = report.id
-        displaced, lapse_why = _displacement(seat, store, order, handoff)
+        displaced, lapse_why = _displacement(seat, store, order, handoff, terminal=False)  # decided just below
         if lapse_why is not None:
             # A lapse bound to this very answer that cannot be established refuses it, whatever the queue reads:
             # uncertainty never falls through to a start. Systems is told its word once.
@@ -516,13 +525,12 @@ def displace(seat):
         return displace_locked(seat, post.Store(seat.ship.runtime))
 
 
-def _displacement(seat, store, order, handoff):
-    """(displaced, why) for ORDER's proved answer HANDOFF, under the seat's post, by the one rule every caller shares
-    (compaction.lapse_commit, which commits a bound candidate that passes): displaced where the compaction journal holds
-    it as its committed displacement of a lapsed reservation, saved; WHY, a fixed word, where a lapse bound to that
-    very answer cannot be established or its commit cannot be saved; neither where no reservation competes and none
-    names it, so the ordinary semantics of a systems request stand. A journal that cannot be read binds nothing here,
-    and its own holds speak for it."""
+def _displacement(seat, store, order, handoff, *, terminal=True):
+    """(displaced, why) for ORDER's proved answer HANDOFF, under the seat's post, by the one rule every caller shares:
+    commit (lapse_commit, then its save). Displaced where the compaction journal holds it as its committed displacement
+    of a lapsed reservation; WHY, a fixed word, where a lapse bound to that very answer cannot be established or its
+    commit cannot be saved; neither where no reservation competes and none names it, so the ordinary semantics of a
+    systems request stand. A journal that cannot be read binds nothing here, and its own holds speak for it."""
     from . import compaction
     try:
         data = compaction.load(seat.ship.runtime, seat.name)
@@ -530,22 +538,58 @@ def _displacement(seat, store, order, handoff):
         return False, None
     if data is None or not seat.spec.fresh_after_compactions:
         return False, None
+    return commit(seat, store, data, order, handoff, terminal=terminal)
+
+
+def commit(seat, store, data, order, handoff, *, terminal=True):
+    """(displaced, why): lapse_commit on DATA, the compaction journal its caller read under the seat's post, then its
+    save. A save that fails is a terminal refusal: LAPSE_UNSAVED where the record on file is still the one before it,
+    LAPSE_SAVE_UNCERTAIN where it is not (it may hold the commit: no rollback is claimed or tried). DATA is left as the
+    file now reads, so no caller saves the commit again. TERMINAL (every command path) records the request decided and
+    its issuer told once (refuse); the ship's own pass, which keeps its own journal open, records that itself."""
+    from . import compaction
     before = json.loads(json.dumps(data))
     state, why = compaction.lapse_commit(seat, data, store, order, handoff)
     if state != 'committed':
         return False, why
-    if data != before:
+    if data == before:
+        return True, None
+    try:
+        compaction.save(seat.ship.runtime, seat.name, data)
+    except (OSError, ShipError):
         try:
-            compaction.save(seat.ship.runtime, seat.name, data)
-        except (OSError, ShipError):
-            # Read back what the failed save left: the record before it (refused, nothing released) or one it may have
-            # replaced (refused as uncertain, never claimed unchanged, never committed again by itself).
-            try:
-                left = compaction.load(seat.ship.runtime, seat.name)
-            except ShipError:
-                left = None
-            return False, (compaction.LAPSE_UNSAVED if left == before else compaction.LAPSE_SAVE_UNCERTAIN)
+            left = compaction.load(seat.ship.runtime, seat.name)
+        except ShipError:
+            left = None
+        word = compaction.LAPSE_UNSAVED if left == before else compaction.LAPSE_SAVE_UNCERTAIN
+        data.clear()
+        data.update(left if isinstance(left, dict) else before)
+        if terminal:
+            refuse(seat, store, order, handoff, word)
+        return False, word
     return True, None
+
+
+def refuse(seat, store, order, handoff, word) -> bool:
+    """Record ORDER decided, refused in WORD, with its issuer's one notice (told: break_alert.requested), under the
+    seat's post, unless an earlier decision of it or an act still open stands. False where this journal cannot be read
+    or written: then nothing durable records the refusal (the command still refuses)."""
+    runtime = seat.ship.runtime
+    try:
+        data = load(runtime, seat.name)
+        decided, filed = data.get('decided') or {}, data.get('filed') or {}
+        if (decided.get('request') == order.id or filed.get('id') == order.id
+                or filed and filed.get('outcome') is None):
+            return False
+        reports = [reply for reply in store.replies(order)
+                   if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
+        data['decided'] = dict(request=order.id, outcome='refused')
+        _tell(data, order=order.id, report=reports[-1].id if reports else None, handoff=handoff.id,
+              issuer=order.sender, outcome='refused', word=word)
+        save(runtime, seat.name, data)
+        return True
+    except (OSError, ShipError):
+        return False
 
 
 def file(seat, order_id, name) -> None:

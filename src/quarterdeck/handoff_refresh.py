@@ -1212,13 +1212,17 @@ def _systems_decision(seat, store, order, handoff, own, requested, projected, in
         return None
     if _displaced_act(seat, order.id, handoff.id, requested):
         return None
-    if projected and data.get('displaced') != order.id:
-        # qd down's verdict weighs a proof that would commit: the same complete proof the commit takes, read only.
+    if projected:
+        # qd down's verdict, committed or not: the same complete proof the commit takes, read only.
         answered, why = requested_start.proved_answer(seat, store, order, read_only=True)
-        if why is not None:
-            return why
-        if answered.id != handoff.id:
-            return requested_start.NOT_FILED
+    else:
+        # Every other check: the same one answer, from the store alone, so no new reply counts after the selection;
+        # this check's own record read proves its turn and posting.
+        _, answered, why = requested_start.answer_shape(seat, store, order)
+    if why is not None:
+        return why
+    if answered.id != handoff.id:
+        return requested_start.NOT_FILED
     state, why = compaction.lapse_state(seat, json.loads(json.dumps(data)), store, order, handoff, own=own,
                                         uses=inventory)  # this check's own one reading of the use records
     if state != 'committed':
