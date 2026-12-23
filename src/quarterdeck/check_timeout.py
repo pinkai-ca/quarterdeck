@@ -82,10 +82,13 @@ DONE = 3  # a step's own "done": the one status that proves a planner reply whol
 def stage_of(steps, exec_rows, payload_text: str) -> str:
     """The last stage proved for the turn the one exact input opened; unknown wherever a step cannot be placed.
 
-    A tool is completed only when a planner step asked for it by id and a tool step with that id is done; one
+    The input must open its own execution: one already seen on an earlier step was taken into a running turn. A
+    reply is a done planner step carrying the reply text the reader reads (its fields 8 or 1) and no call.
+    A tool is completed only when a planner step asked for it by one id and a tool step with that id is done; one
     canceled, interrupted, in error or otherwise finished is unknown, and so is a result no request pairs. The turn
     is ended only where the record reader would close it: its executor ended past the turn's last step, for a
-    reason the reader knows, and not with a step still active unless it was canceled.
+    reason the reader knows, and not with a step still active unless it was canceled. As in the reader, the last
+    executor row of the execution decides.
     """
     rows = []
     for idx, kind, status, _, meta_blob, _, payload_blob in steps:
@@ -100,6 +103,8 @@ def stage_of(steps, exec_rows, payload_text: str) -> str:
     execution = _str(meta, 12)
     if not execution or status not in KNOWN_STATUSES:
         return 'unknown'
+    if any(row[0] < start and _str(row[3], 12) == execution for row in rows):
+        return 'unknown'  # an input taken into a running execution, not the opening of its own turn
     later = [row for row in rows if row[0] > start]
     if any(row[2] not in KNOWN_STATUSES or _str(row[3], 12) != execution for row in later):
         return 'unknown'  # another execution, an unplaced step or a status the reader does not know
@@ -111,8 +116,9 @@ def stage_of(steps, exec_rows, payload_text: str) -> str:
     ends = [(_int(executor, 1), _int(executor, 3)) for executor in (_proto(data) for _, data in exec_rows)
             if _str(executor, 9) == execution]
     if ends:
-        if any(reason in TERMINATION_REASONS and (reason == EXECUTOR_CANCELED or not active)
-               and (through is None or through >= final) for reason, through in ends):
+        reason, through = ends[-1]  # the reader keeps the last row of an execution, in the query's order
+        if reason in TERMINATION_REASONS and (reason == EXECUTOR_CANCELED or not active) \
+                and (through is None or through >= final):
             return 'ended'
         return 'unknown'  # an execution whose end the reader would not accept
     requested: set[str] = set()
@@ -122,9 +128,12 @@ def stage_of(steps, exec_rows, payload_text: str) -> str:
         if kind == STEP_PLANNER_RESPONSE:
             if status != DONE:
                 return 'unknown'  # a reply still generating, or cut off: incomplete
-            calls = [_str(_proto(call), 1) for call in _proto(_bytes(payload, 20)).get(7, ())]
-            if any(not call or call in requested for call in calls):
-                return 'unknown'  # a call without its id, or asked twice: no pairing is proved
+            planner = _proto(_bytes(payload, 20))
+            calls = [_str(_proto(call), 1) for call in planner.get(7, ())]
+            if any(not call or call in requested for call in calls) or len(set(calls)) != len(calls):
+                return 'unknown'  # a call without its id, or asked twice in any step: no pairing is proved
+            if not calls and not (_str(planner, 8) or _str(planner, 1)):
+                return 'unknown'  # neither a call nor a reply the reader would read: not proved a reply
             requested.update(calls)
             pending.update(calls)
             last = 'tool-pending' if calls else 'planner-reply'

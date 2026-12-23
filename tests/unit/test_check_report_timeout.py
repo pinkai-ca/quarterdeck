@@ -12,7 +12,8 @@ import pytest
 from quarterdeck import check, check_outcome, check_timeout, door as doormod, post
 from quarterdeck.harness.antigravity import AntigravityHarness, LOGIN_QUESTION, SURVEY, TRUST_QUESTION
 from quarterdeck.harness.types import Screen
-from tests.antigravity_shapes import AntigravityShape, _pb_str, _pb_uint
+from quarterdeck.harness.synthetic_record import now
+from tests.antigravity_shapes import AntigravityShape, _pb_bytes, _pb_str, _pb_ts, _pb_uint
 from .test_input_receipt import bind
 from .test_pending_delivery import setup  # noqa: F401
 from .test_screen_queue import CONFIRM
@@ -114,6 +115,73 @@ def test_an_execution_whose_end_the_reader_would_not_accept_is_unknown(tmp_path,
     assert stage(shape) == 'unknown'
 
 
+@pytest.mark.parametrize('second', [(5, None), (4, 0)], ids=['then-an-unknown-reason', 'then-a-short-boundary'])
+def test_a_valid_executor_row_followed_by_one_the_reader_rejects_is_unknown(tmp_path, second):
+    shape = opened(tmp_path)
+    planner_reply(shape)
+    executor(shape, 4)
+    executor(shape, *second)
+    assert stage(shape) == 'unknown'  # the reader keeps the last row: the earlier valid one cannot say ended
+
+
+def test_the_last_executor_row_decides_as_in_the_reader(tmp_path):
+    shape = opened(tmp_path)
+    planner_reply(shape)
+    executor(shape, 5)
+    executor(shape, 4)
+    assert stage(shape) == 'ended'
+
+
+def test_the_input_taken_into_a_running_execution_is_not_its_turns_opening(tmp_path):
+    shape = AntigravityShape(tmp_path / 'home', tmp_path, 'synthetic-check', MODEL)
+    shape.begin('Synthetic opening brief', MODEL, 'medium')
+    shape.consumed(PAYLOAD)  # the same execution as the opening: no turn of its own
+    planner_reply(shape)
+    assert stage(shape) == 'unknown'
+    shape.end('SENTINEL-REPLY')
+    assert stage(shape) == 'unknown'  # nor an end of its own
+
+
+def planner_with_calls(shape, *calls):
+    """One done planner step asking for the given calls, each by its id, in one step."""
+    with shape._conn() as con:
+        idx, stamp = shape._next_idx(con), now()
+        meta = _pb_ts(1, stamp) + _pb_ts(6, stamp) + _pb_ts(8, stamp) + _pb_bytes(12, shape.exec_id.encode())
+        requested = b''.join(_pb_bytes(7, _pb_str(1, call) + _pb_str(2, 'SENTINEL-TOOL')) for call in calls)
+        con.execute('INSERT INTO steps VALUES (?, 15, 3, 0, ?, ?, ?)',
+                    (idx, meta, b'', _pb_bytes(5, meta) + _pb_bytes(20, requested)))
+
+
+def tool_result(shape, call, status=3):
+    with shape._conn() as con:
+        idx, stamp = shape._next_idx(con), now()
+        meta = (_pb_ts(1, stamp) + _pb_bytes(4, _pb_str(1, call) + _pb_str(2, 'SENTINEL-TOOL')) + _pb_ts(8, stamp)
+                + _pb_str(12, shape.exec_id))
+        con.execute('INSERT INTO steps VALUES (?, 132, ?, 0, ?, ?, ?)', (idx, status, meta, b'', _pb_bytes(5, meta)))
+
+
+def test_two_identical_calls_in_one_step_and_one_result_prove_nothing(tmp_path):
+    shape = opened(tmp_path)
+    planner_with_calls(shape, 'call_same', 'call_same')
+    tool_result(shape, 'call_same')
+    assert stage(shape) == 'unknown'
+
+
+def test_two_distinct_calls_with_one_result_leave_a_tool_pending(tmp_path):
+    shape = opened(tmp_path)
+    planner_with_calls(shape, 'call_first', 'call_second')
+    tool_result(shape, 'call_first')
+    assert stage(shape) == 'tool-pending'
+    tool_result(shape, 'call_second')
+    assert stage(shape) == 'tool-completed'
+
+
+def test_a_done_planner_step_without_a_call_or_a_readable_reply_is_not_a_reply(tmp_path):
+    shape = opened(tmp_path)
+    planner_reply(shape, reply='')
+    assert stage(shape) == 'unknown'
+
+
 def test_a_tool_still_running_is_pending(tmp_path):
     shape = opened(tmp_path)
     shape.tool_start('SENTINEL-TOOL', 'SENTINEL-INPUT')
@@ -211,6 +279,18 @@ def test_the_real_antigravity_screen_classes_generated_frames():
     assert check_timeout.screen_class(door_of(adapter.screen(frame(True, '')))) == 'working'
     assert check_timeout.screen_class(door_of(adapter.screen(frame(False, '')))) == 'empty-idle'
     assert check_timeout.screen_class(door_of(adapter.screen(frame(False, 'SENTINEL-BOX')))) == 'box-text'
+
+
+@pytest.mark.parametrize('shown', [None, screen(box='', working=True)])
+def test_the_account_question_helper_returns_before_touching_the_harness(shown):
+    class Door:
+        def screen(self):
+            return shown
+
+        @property
+        def harness(self):
+            raise AssertionError('the harness was read for a missing or uninterrupted frame')
+    assert check.account_question(Door()) is None
 
 
 def test_the_account_question_helper_still_reads_one_frame():

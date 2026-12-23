@@ -63,7 +63,10 @@ class CleanupNotice(Check):
 
 def account_question(door: Door) -> str | None:
     """Only an adapter's own descriptor supplies an account question classification."""
-    return check_timeout.account_reason(door.harness, door.screen())
+    screen = door.screen()
+    if screen is None or screen.interruption is None:
+        return None
+    return check_timeout.account_reason(door.harness, screen)
 
 
 def ready_for_probe(seat: Seat, door: Door) -> bool:
