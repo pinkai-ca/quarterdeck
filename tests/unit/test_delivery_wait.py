@@ -187,7 +187,7 @@ def test_each_time_is_its_own_observation_never_the_end_of_the_walk(tmp_path, mo
     early = post.Message('ord-synthetic-f', 'order', 'desk', 'worker', base - timedelta(seconds=10), 'early')
     late = post.Message('ord-synthetic-g', 'order', 'desk', 'worker', base - timedelta(seconds=10), 'late')
     aside = delivery_wait.observe(stand, 'worker')
-    aside[early.id] = ('delivery hold', early.at, clock[0])  # set aside by the read, at base
+    aside.update({early.id: ('delivery hold', early.at, clock[0])})  # set aside by the read, at base
     clock[0] = base + timedelta(seconds=120)  # a later door, two minutes on
     delivery_wait.note(stand, 'worker', late, 'activity unknown')
     delivery_wait.visit(stand, 'worker', aside, {}, True)
@@ -407,6 +407,117 @@ def test_a_stand_in_service_with_no_runtime_keeps_no_journal(tmp_path):
     delivery_wait.note(bare, 'worker', message('ord-synthetic-z'), 'working')
     delivery_wait.flush(bare)
     assert delivery_wait.observe(bare, 'worker') == {}
+
+
+# -- every path, every visit: the first wait and the first proved end, each on its own ----------------------------
+
+def counting(monkeypatch, *names):
+    """Each call of delivery_wait's NAMES, with its seat, in order."""
+    calls = []
+    for name in names:
+        real = getattr(delivery_wait, name)
+        monkeypatch.setattr(delivery_wait, name,
+                            lambda *a, _real=real, _name=name, **k: (calls.append((_name, a[1])), _real(*a, **k))[1])
+    return calls
+
+
+def fixed_clock(monkeypatch):
+    moment = post.now()
+    monkeypatch.setattr(post, 'now', lambda: moment)
+    return moment
+
+
+def test_a_first_wait_set_aside_by_the_read_stands_over_a_later_door_even_at_the_same_moment(tmp_path, monkeypatch):
+    moment = fixed_clock(monkeypatch)
+    stand, item = Stand(tmp_path), message('ord-synthetic-ab')
+    aside = delivery_wait.observe(stand, 'worker')
+    aside.update({item.id: ('delivery hold', item.at, moment)})  # the read, first
+    delivery_wait.note(stand, 'worker', item, 'activity unknown')  # a later door, the same moment
+    delivery_wait.visit(stand, 'worker', aside, {}, True)
+    delivery_wait.flush(stand)
+    assert [(row['event'], row['reason']) for row in stand.rows] == [('delivery-wait', 'delivery hold')]
+
+
+@pytest.mark.parametrize('word', ['read or reported on', 'settled'])
+@pytest.mark.parametrize('clock', ['moving', 'same moment'])
+def test_a_wait_noted_this_pass_is_watched_on_a_revisit_and_its_end_is_kept(tmp_path, monkeypatch, word, clock):
+    if clock == 'same moment':
+        fixed_clock(monkeypatch)
+    stand, item = Stand(tmp_path), message('ord-synthetic-ac')
+    saves = counting(monkeypatch, 'save')
+    first = delivery_wait.observe(stand, 'worker')
+    delivery_wait.note(stand, 'worker', item, 'working')  # the first visit's door
+    delivery_wait.visit(stand, 'worker', first, {}, True)
+    second = delivery_wait.observe(stand, 'worker')  # a drain revisits the seat in the same pass
+    assert item.id in second.watched, 'a wait noted this pass is watched on the next visit'
+    second.update({item.id: (word, item.at, post.now())})
+    delivery_wait.visit(stand, 'worker', second, {}, True)
+    delivery_wait.flush(stand)
+    assert [(row['event'], row.get('reason') or row.get('outcome')) for row in stand.rows] == [
+        ('delivery-wait', 'working'), ('delivery-wait-end', word)]
+    assert saves == [], 'nothing left open, nothing changed: no write'
+
+
+def test_a_wait_in_a_first_read_never_hides_an_end_in_a_second_for_an_active_entry(tmp_path):
+    stand, item = Stand(tmp_path), message('ord-synthetic-ad')
+    started(stand, item)
+    first = delivery_wait.observe(stand, 'worker')
+    first.update({item.id: ('delivery hold', item.at, post.now())})
+    delivery_wait.visit(stand, 'worker', first, {}, True)
+    second = delivery_wait.observe(stand, 'worker')
+    second.update({item.id: ('settled', item.at, post.now())})
+    delivery_wait.visit(stand, 'worker', second, {}, True)
+    delivery_wait.flush(stand)
+    assert (stand.rows[-1]['event'], stand.rows[-1]['outcome']) == ('delivery-wait-end', 'settled')
+
+
+def test_a_wait_and_its_end_in_one_pass_never_rewrite_an_unrelated_open_journal(tmp_path, monkeypatch):
+    stand, other, item = Stand(tmp_path), message('ord-synthetic-ae'), message('ord-synthetic-af')
+    started(stand, other)  # an unrelated open entry
+    before = delivery_wait.path(tmp_path, 'worker').read_bytes()
+    saves = counting(monkeypatch, 'save')
+    delivery_wait.note(stand, 'worker', item, 'working')
+    delivery_wait.note_attempt(stand, 'worker', item, 'delivered')
+    delivery_wait.flush(stand)
+    assert saves == [] and delivery_wait.path(tmp_path, 'worker').read_bytes() == before
+    assert [row['event'] for row in stand.rows][-2:] == ['delivery-wait', 'delivery-wait-end']
+
+
+def test_the_first_flush_after_a_restart_settles_with_the_read_it_found_the_journal_by(tmp_path, monkeypatch):
+    item = message('ord-synthetic-ag')
+    started(Stand(tmp_path), item)
+    loads = counting(monkeypatch, 'load')
+    restarted = Stand(tmp_path)
+    delivery_wait.note_attempt(restarted, 'worker', item, 'delivered')
+    delivery_wait.flush(restarted)
+    assert loads == [('load', 'worker')], 'one read: the discovery read, reused to settle'
+    assert (restarted.rows[-1]['event'], restarted.rows[-1]['outcome']) == ('delivery-wait-end', 'delivered')
+    assert not delivery_wait.path(tmp_path, 'worker').exists()
+
+
+def test_the_walk_bounds_its_record_and_never_loses_an_end_of_an_active_or_retained_wait(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_wait, 'BOUND', 2)
+    stand = Stand(tmp_path)
+    active = message('ord-synthetic-ah')
+    started(stand, active)  # one active entry
+    stand.rows.clear()
+    kept, also, dropped = message('ord-synthetic-ai'), message('ord-synthetic-aj'), message('ord-synthetic-ak')
+    for item in (kept, also, dropped):  # three new waits in one pass: two places
+        delivery_wait.note(stand, 'worker', item, 'working')
+    for n in range(3):  # ends of messages neither active nor retained: two places
+        delivery_wait.note_end(stand, 'worker', message(f'ord-synthetic-unknown-{n}'), 'replied')
+    delivery_wait.note_attempt(stand, 'worker', active, 'delivered')  # an active wait's end, with every place taken
+    record = stand.__dict__['delivery_wait_pass']['worker']
+    assert len(record['obs']) == 5 and record['overflow'] == 2, 'stored within the bounds, the rest counted'
+    delivery_wait.flush(stand)
+    assert [(row['event'], row.get('reason') or row.get('outcome') or row.get('dropped')) for row in stand.rows] == [
+        ('delivery-wait', 'working'), ('delivery-wait', 'working'), ('delivery-wait-end', 'delivered'),
+        ('delivery-wait-bound', 2)]
+    assert set(delivery_wait.load(tmp_path, 'worker')) == {kept.id, also.id}
+    stand.rows.clear()
+    delivery_wait.note_attempt(stand, 'worker', kept, 'delivered')  # a later end for a retained wait
+    delivery_wait.flush(stand)
+    assert [(row['event'], row['outcome']) for row in stand.rows] == [('delivery-wait-end', 'delivered')]
 
 
 # -- quiet in the service's pacing --------------------------------------------------------------------------------

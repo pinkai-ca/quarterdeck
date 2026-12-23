@@ -3,15 +3,19 @@
 Logging only: nothing here decides, delays or changes a delivery, and nothing here raises into one. It costs the
 delivery walk nothing on disk: no journal or log I/O of this module sits between one seat's delivery and the next.
 
-- During the walk, memory only. The waiting read is told which of the seat's waits are active from an index kept in
-  memory (observe), and sets aside its own words with the moment it saw them (post._waiting, contained there). The
-  delivery notes waits and ends with the moment it saw them (note, note_end, note_attempt). After the seat, the walk
-  folds that visit into the pass's record (visit): what was set aside, and the final attempt results of the seat's
-  active and noted messages from a complete inventory. A seat visited twice in a pass (a drain between seats) adds to
-  the same record: a first wait stays first, and an end follows it.
+- During the walk, memory only. Every path keeps its observations in the pass's one record per seat, each with its
+  moment and its place in the order of observation: the waiting read, told from memory which waits to watch (the
+  seat's active ones and those this pass has already noted for it), sets aside its words (post._waiting, contained
+  there, through Aside.update); the delivery notes waits and ends (note, note_end, note_attempt); after the seat, a
+  final attempt result from a complete inventory ends an active or retained wait (visit). A message keeps its first
+  wait and its first proved end independently, whichever path saw them and on whichever visit, so a seat visited twice
+  in a pass (a drain between seats) loses neither. New waits take at most BOUND places a seat per pass, and ends of
+  messages neither active nor retained another BOUND; past them an observation is only counted, and an active or
+  retained message always keeps its end.
 - After the walk's last seat, outside every claim and admission, one step (flush, by the walk decorator on
-  Service.deliveries) reads the journal of each seat that has something to settle, writes only what changed and
-  appends the lines. A seat with nothing deferred and no open entry is not touched at all. A walk entered inside
+  Service.deliveries) reads the journal of each seat that has something to settle (the first flush of a run reuses the
+  read it found it with), writes it only if it changed and appends the lines; a wait and its end in one pass log both
+  lines and write nothing. A count of what the walk's bounds left out is said there too, once a run and seat. A seat with nothing deferred and no open entry is not touched at all. A walk entered inside
   another (a drain between seats) never flushes; the outer walk does, after its own last seat. A drain on its own
   flushes after its seat.
 - A first wait writes one line, event 'delivery-wait': a fixed reason word and since_post, the whole seconds from the
@@ -84,13 +88,26 @@ ENDS = frozenset({*FINAL.values(), READ, SETTLED})
 
 class Aside(dict):
     """What one waiting read set aside, {message id: (word, posted, seen)}, SEEN the moment it set it aside. WATCHED
-    is the seat's active waits, from memory: an end word (READ, SETTLED) is kept only for them, so a pass never collects
-    every read message. OBSERVED is the moment just after the attempt results this visit is settled with were read."""
+    is the seat's active waits and the waits this pass has already noted for it, from memory: an end word (READ,
+    SETTLED) is kept only for them, so a pass never collects every read message. OBSERVED is the moment just after the
+    attempt results this visit is settled with were read. Given its service and seat, each entry is kept in the pass's
+    record the moment the read sets it aside (update), in that order, within the walk's bounds."""
     ENDS = frozenset({READ, SETTLED})
 
-    def __init__(self, watched=(), observed=None):
+    def __init__(self, watched=(), observed=None, *, service=None, seat=None):
         super().__init__()
         self.watched, self.observed = frozenset(watched), observed
+        self._service, self._seat = service, seat
+
+    def update(self, pairs=(), **kwargs):
+        for identifier, entry in (pairs.items() if isinstance(pairs, dict) else pairs):
+            kept = True
+            if self._service is not None:
+                word, at, seen = entry
+                kept = _keep(self._service, self._seat, identifier, 'end' if word in Aside.ENDS else 'wait',
+                             word, at, seen)
+            if kept and identifier not in self and len(self) < 2 * BOUND:
+                dict.__setitem__(self, identifier, entry)
 
 
 def door_word(reading) -> str:
@@ -126,14 +143,49 @@ def _state(service):
 
 
 def _record(service, seat):
-    """The pass's record for SEAT: notes {id: {'wait': (word, at, seen), 'end': (...)}}, aside {id: (word, at, seen)},
-    results {id: (result, seen)} from complete inventories only."""
+    """The pass's record for SEAT: obs {id: {'wait': (word, at, seen, order), 'end': (...)}}, each the first of its kind
+    observed in this pass, by every path; and its bounds' counts: waits new to the seat, ends of messages neither active
+    nor retained, and what overflowed."""
     records = _state(service).setdefault('delivery_wait_pass', {})
-    return records.setdefault(seat, dict(notes={}, aside={}, results={}))
+    return records.setdefault(seat, dict(obs={}, waits=0, ends=0, overflow=0))
 
 
 def _active(service, seat):
     return _state(service).setdefault('delivery_wait_active', {}).get(seat, frozenset())
+
+
+def _order(service):
+    state = _state(service)
+    state['delivery_wait_order'] = state.get('delivery_wait_order', 0) + 1
+    return state['delivery_wait_order']
+
+
+def _keep(service, seat, identifier, kind, word, at, seen) -> bool:
+    """Keep one observation in the pass's record, in memory: the first wait and the first proved end of a message, each
+    independently, with its own moment and its place in the order of observation. A message new to the seat takes one
+    of BOUND places for waits, an end of a message neither active nor retained one of BOUND places for ends; past them
+    it is counted, not kept. An active or retained message always keeps its end. Never raises."""
+    try:
+        if kind == 'wait' and not (isinstance(word, str) and word in REASONS):
+            return False
+        if kind == 'end' and not (isinstance(word, str) and word in ENDS):
+            return False
+        record = _record(service, seat)
+        found = record['obs'].get(identifier)
+        if found is None:
+            active = identifier in _active(service, seat)
+            if not active:
+                count = 'waits' if kind == 'wait' else 'ends'
+                if record[count] >= BOUND:
+                    record['overflow'] += 1
+                    return False
+                record[count] += 1
+            found = record['obs'][identifier] = {}
+        if kind not in found:
+            found[kind] = (word, at, seen, _order(service))
+        return True
+    except Exception:
+        return False
 
 
 def start_pass(service) -> None:
@@ -145,11 +197,9 @@ def start_pass(service) -> None:
 
 
 def note(service, seat, message, word) -> None:
-    """In memory only: MESSAGE waits on WORD before it is typed, observed now. The first wait in a pass stands."""
+    """In memory only: MESSAGE waits on WORD before it is typed, observed now."""
     try:
-        if isinstance(word, str) and word in REASONS:
-            _record(service, seat)['notes'].setdefault(message.id, {}).setdefault(
-                'wait', (word, message.at, _now()))
+        _keep(service, seat, message.id, 'wait', word, message.at, _now())
     except Exception:
         pass  # a note never touches the delivery
 
@@ -157,9 +207,7 @@ def note(service, seat, message, word) -> None:
 def note_end(service, seat, message, outcome) -> None:
     """In memory only: the delivery itself decided MESSAGE's end (replied, settled, a final attempt), observed now."""
     try:
-        if isinstance(outcome, str) and outcome in ENDS:
-            _record(service, seat)['notes'].setdefault(message.id, {}).setdefault(
-                'end', (outcome, message.at, _now()))
+        _keep(service, seat, message.id, 'end', outcome, message.at, _now())
     except Exception:
         pass
 
@@ -172,28 +220,33 @@ def note_attempt(service, seat, message, result) -> None:
         note(service, seat, message, 'withheld')
 
 
-def observe(service, seat) -> Aside:
-    """For the seat's waiting read, from memory only: its active waits, and the moment now. Never raises."""
+def _retained(service, seat):
     try:
-        return Aside(_active(service, seat), _now())
+        return frozenset(identifier for identifier, found in _record(service, seat)['obs'].items() if 'wait' in found)
+    except Exception:
+        return frozenset()
+
+
+def observe(service, seat) -> Aside:
+    """For the seat's waiting read, from memory only: what it watches (its active waits and the waits this pass has
+    noted for it), the moment now, and the pass's record to keep its entries in. Never raises."""
+    try:
+        return Aside(_active(service, seat) | _retained(service, seat), _now(), service=service, seat=seat)
     except Exception:
         return Aside()
 
 
 def visit(service, seat, aside, results, complete) -> None:
-    """In memory only, after the seat's delivery: fold this visit into the pass's record. A result counts only from a
-    complete inventory, and only for the seat's active and noted messages: never a rescan. Never raises."""
+    """In memory only, after the seat's delivery: a final attempt result from a complete inventory ends the wait of an
+    active or retained message, at the moment that inventory was read. Never a rescan. Never raises."""
     try:
-        record = _record(service, seat)
-        if aside is not None:
-            for identifier, entry in aside.items():
-                record['aside'].setdefault(identifier, entry)
-        if complete and results is not None:
-            seen = aside.observed if aside is not None and aside.observed is not None else _now()
-            for identifier in _active(service, seat) | set(record['notes']) | set(record['aside']):
-                result = results.get(identifier)
-                if isinstance(result, str) and result in FINAL:
-                    record['results'].setdefault(identifier, (result, seen))
+        if not complete or results is None:
+            return
+        seen = aside.observed if aside is not None and aside.observed is not None else _now()
+        for identifier in _active(service, seat) | _retained(service, seat):
+            result = results.get(identifier)
+            if isinstance(result, str) and result in FINAL:
+                _keep(service, seat, identifier, 'end', FINAL[result], None, seen)
     except Exception:
         pass
 
@@ -297,11 +350,11 @@ def since(observed, posted) -> int:
     return max(0, int((observed - moment).total_seconds()))
 
 
-def _once(service, kind, seat, **fields) -> None:
+def _once(service, kind, seat, *, key=None, **fields) -> None:
     try:
         told = _state(service).setdefault('delivery_wait_told', set())
-        if (kind, seat) not in told:
-            told.add((kind, seat))
+        if (key or kind, seat) not in told:
+            told.add((key or kind, seat))
             service.log(kind, seat=seat, **fields)
     except Exception:
         pass  # a log that cannot be written changes nothing
@@ -309,10 +362,12 @@ def _once(service, kind, seat, **fields) -> None:
 
 def _discover(service, runtime) -> None:
     """Once per service run: the seats with open entries, from one listing of the folder and a read of each journal
-    there. A journal out of form is left as it is and not read again in this run."""
+    there, kept for this flush so a journal settled in it is not read twice. A journal out of form is left as it is and
+    not read again in this run."""
     state = _state(service)
     state['delivery_wait_found'] = True
     active, unreadable = state.setdefault('delivery_wait_active', {}), state.setdefault('delivery_wait_unreadable', set())
+    cache = state.setdefault('delivery_wait_read', {})
     try:
         names = os.listdir(runtime.joinpath(*FOLDER))
     except FileNotFoundError:
@@ -322,14 +377,16 @@ def _discover(service, runtime) -> None:
             continue
         seat = name[:-len('.json')]
         try:
-            active[seat] = frozenset(load(runtime, seat))
+            waits = load(runtime, seat)
         except ValueError:
             unreadable.add(seat)
+            continue
+        active[seat], cache[seat] = frozenset(waits), waits
 
 
 def flush(service) -> None:
     """After the walk's last seat, outside every claim: for each seat with something to settle, read its journal, end
-    what is proved resolved, journal each first wait, write what changed, then log. Never raises."""
+    what is proved resolved, journal each first wait, write only what changed, then log. Never raises."""
     try:
         records = _state(service).pop('delivery_wait_pass', {})
     except Exception:
@@ -342,78 +399,73 @@ def flush(service) -> None:
             _discover(service, runtime)
     except Exception:
         _once(service, 'delivery-wait-error', '', step='discover')
-    for seat, record in records.items():
-        try:
-            _settle(service, runtime, seat, record)
-        except Exception:  # one seat's settling never keeps another's, nor names an exception
-            _once(service, 'delivery-wait-error', seat, step='settle')
+    try:
+        for seat, record in records.items():
+            try:
+                _settle(service, runtime, seat, record)
+            except Exception:  # one seat's settling never keeps another's, nor names an exception
+                _once(service, 'delivery-wait-error', seat, step='settle')
+            if record['overflow']:  # the walk's bound, said after it
+                _once(service, 'delivery-wait-bound', seat, key='walk-bound', dropped=record['overflow'])
+    finally:
+        _state(service).pop('delivery_wait_read', None)
 
 
 def _settle(service, runtime, seat, record) -> None:
     state = _state(service)
-    notes, aside, results = record['notes'], record['aside'], record['results']
+    obs = record['obs']
     active = state.setdefault('delivery_wait_active', {}).get(seat, frozenset())
-
-    def end_of(identifier):
-        found = notes.get(identifier, {}).get('end')
-        if found is not None:
-            return found[0], found[2]
-        if identifier in results:
-            result, seen = results[identifier]
-            return FINAL[result], seen
-        entry = aside.get(identifier)
-        if entry is not None and entry[0] in Aside.ENDS:
-            return entry[0], entry[2]
-        return None
-
-    waits_noted = {identifier: note_['wait'] for identifier, note_ in notes.items() if 'wait' in note_}
-    waits_noted.update({identifier: entry for identifier, entry in aside.items()
-                        if entry[0] in REASONS and identifier not in waits_noted})
-    starting = [identifier for identifier in waits_noted if identifier not in active]
-    ending = [identifier for identifier in active if end_of(identifier) is not None]
+    starting = sorted((identifier for identifier, found in obs.items() if 'wait' in found and identifier not in active),
+                      key=lambda identifier: obs[identifier]['wait'][3])  # in the order they were observed
+    ending = [identifier for identifier in active if 'end' in obs.get(identifier, {})]
     if not starting and not ending:
         return  # nothing to settle: no journal read, no write, no line
     if seat in state.setdefault('delivery_wait_unreadable', set()):
         _once(service, 'delivery-wait-journal', seat, state='unreadable')
         return
+    cached = state.get('delivery_wait_read', {}).pop(seat, None)
     try:
-        waits = load(runtime, seat)
+        waits = dict(cached) if cached is not None else load(runtime, seat)
     except ValueError:
         state['delivery_wait_unreadable'].add(seat)
         _once(service, 'delivery-wait-journal', seat, state='unreadable')
         return
+    initial = dict(waits)
     started, ended, full = [], [], False
-    for identifier in sorted(waits_noted, key=lambda key: waits_noted[key][2]):  # in the order they were observed
+    closing = []
+    for identifier in ending:  # first: an end frees its place for a new wait
+        if identifier not in waits:
+            continue
+        end = obs[identifier]['end']
+        posted = waits.pop(identifier)[1]
+        closing.append((end[0], since(end[2], posted)))
+    for identifier in starting:
         if identifier in waits:
             continue
-        word, at, seen = waits_noted[identifier]
-        end = end_of(identifier)
-        if end is not None and end[1] < seen:
-            continue  # ended before this wait was seen: not a wait of this message
-        if len(waits) >= BOUND:
-            full = True
+        word, at, seen, order = obs[identifier]['wait']
+        end = obs[identifier].get('end')
+        if end is not None and end[3] < order:
+            continue  # ended before this wait was observed: not a wait of this message
+        if end is None and len(waits) >= BOUND:
+            full = True  # no place for one more open entry
             continue
         posted = at.isoformat() if isinstance(at, datetime) else at
         started.append((word, since(seen, posted)))
-        if end is not None:  # a first wait and its end in the same pass: both lines, in that order
-            ended.append((end[0], since(end[1], posted)))
+        if end is not None:  # a first wait and its first end in the same pass: both lines, in that order, no entry
+            ended.append((end[0], since(end[2], posted)))
         else:
             waits[identifier] = [word, posted]
-    for identifier, (reason, posted) in list(waits.items()):
-        end = end_of(identifier)
-        if end is not None and identifier in active:
-            del waits[identifier]
-            ended.append((end[0], since(end[1], posted)))
-    if started or ended:
+    ended = closing + ended
+    if waits != initial:
         try:
-            save(runtime, seat, waits)  # first: a crash before the lines loses them, never repeats them
+            save(runtime, seat, waits)  # only a change, and first: a crash before the lines loses them, never repeats
         except ValueError:
-            _once(service, 'delivery-wait-bound', seat, active=len(waits))
+            _once(service, 'delivery-wait-bound', seat, active=len(initial))
             return
         state['delivery_wait_active'][seat] = frozenset(waits)
-        for word, seconds in started:
-            service.log('delivery-wait', seat=seat, reason=word, since_post=seconds)
-        for word, seconds in ended:
-            service.log('delivery-wait-end', seat=seat, outcome=word, since_post=seconds)
+    for word, seconds in started:
+        service.log('delivery-wait', seat=seat, reason=word, since_post=seconds)
+    for word, seconds in ended:
+        service.log('delivery-wait-end', seat=seat, outcome=word, since_post=seconds)
     if full:
         _once(service, 'delivery-wait-bound', seat, active=len(waits))
