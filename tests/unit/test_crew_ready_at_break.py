@@ -619,21 +619,100 @@ def channel_reports(w, channel):
     return {post.Message.from_json(intent).id for intent in alarms.load(w.runtime, w.seat.name, channel)['reports']}
 
 
-def neither_new_route_and_only_the_manual_alert(w):
+def alarm_publications(monkeypatch):
+    """Every alarm publication of the whole case, as the service made it: alarms.publish is called exactly as before,
+    once, with its own arguments, and only a call that returned is recorded, by channel, exact id, intended recipient
+    and words. A spy only: what was expected, and what exists, are read elsewhere."""
+    published, real = [], alarms.publish
+
+    def publish(service, runtime, name, channel, data, intent):
+        result = real(service, runtime, name, channel, data, intent)
+        message = compaction.decode(intent)
+        published.append(dict(channel=channel, seat=name, id=message.id, to=message.to, body=message.body))
+        return result
+    monkeypatch.setattr(alarms, 'publish', publish)
+    return published
+
+
+def manual_reading(w):
+    """After one service pass, before the next can replace it: the manual-fresh alarm's standing reading as its own
+    journal holds it (its key, its words and the reports planned for it, by id and recipient), with the systems seats
+    the service reads as up for this seat at that pass. None while no reading stands. Read from the journal and the
+    service, never from the spy."""
+    data = alarms.load(w.runtime, w.seat.name, 'manual-fresh')
+    if data['key'] is None:
+        return None
+    return dict(key=json.dumps(data['key'], sort_keys=True, default=str), body=data['body'],
+                reports={(m.id, m.to) for m in map(compaction.decode, data['reports'])},
+                up=list(w.svc.systems_recipients(w.seat)))
+
+
+def passes(w, count=2, between=None):
+    """COUNT service passes, each followed by its manual reading; BETWEEN, if given, runs after each pass's reading."""
+    observed = []
+    for _ in range(count):
+        w.svc.compactions()
+        observed.append(manual_reading(w))
+        if between is not None:
+            between()
+    return observed
+
+
+def manual_audience(w, up):
+    """The production rule for this alert's recipients (alarms.py:153-160), from the ship file, the seat's session and
+    the systems seats up at the reading: for a person's seat the systems seats up and then every desk, or the desks
+    alone when no systems seat is up; for any other seat, before any escalation, the systems seats up, or the desks
+    alone when none is."""
+    desks = by_role(w, 'desk') - {w.seat.name}
+    if not up:
+        return desks
+    return set(up) | desks if w.seat.session.human else set(up)
+
+
+def neither_new_route_and_only_the_manual_alert(w, published, observed, *, alerted):
     """For a person's seat: neither new route acted or told anyone (no break or requested-start wake, no requested
-    filing, no use of route 'compaction'), and every report the ship made is the existing manual-fresh alert, by its
-    own channel's journal, to the seat holding the systems role."""
+    filing, no use of route 'compaction'), and every report the ship made is the existing manual-fresh alert.
+
+    OBSERVED is each pass's manual reading, read from the alarm's own journal after that pass. ALERTED says whether
+    this route raises the alert: if so, at least one reading stands, and every report its journal planned for each
+    reading was published (by exact id and recipient), each reading to exactly its audience by the production rule;
+    if not, no reading stood and nothing was published, both asserted. Every publication belongs to an observed reading
+    and is in the immutable store exactly (its id, the ship's report, its intended recipient and words), and every
+    report the ship made in the store is one of those publications, so no unrelated or automatic notice exists. Those
+    the service reads as up are systems seats of the ship file."""
     assert not channel_reports(w, 'break') and not channel_reports(w, 'requested'), 'neither new route told anyone'
     assert not any(item.get('why') == 'requested' for item in filed(w)), 'no requested start'
     assert not any(use.get('route') == 'compaction' for use in handoff_refresh.records(w.runtime)), 'no notice of it'
-    manual, systems = channel_reports(w, 'manual-fresh'), by_role(w)
-    reports = [m for m in w.store.all() if m.sender == post.SHIP and m.kind == 'report']
-    assert all(m.id in manual and m.to in systems for m in reports), 'no notice but the manual alert, to Systems'
+    assert all(item['channel'] == 'manual-fresh' and item['seat'] == w.seat.name for item in published), \
+        'no alarm published but the manual alert of this seat'
+    stored = {m.id: m for m in w.store.all()}
+    for item in published:
+        found = stored.get(item['id'])
+        assert found is not None, 'a published manual alert is in the store'
+        assert (found.kind, found.sender, found.to, found.body) == ('report', post.SHIP, item['to'], item['body']), \
+            'exactly as published'
+    readings = {reading['key']: reading for reading in observed if reading is not None}
+    assert all(set(reading['up']) <= by_role(w) for reading in readings.values()), 'only systems seats are up'
+    if alerted:
+        assert readings, 'the manual alert was raised'
+    else:
+        assert not readings and published == [], 'no manual alert on this route'
+    sent = {(item['id'], item['to']) for item in published}
+    for reading in readings.values():
+        told = reading['reports'] & sent
+        assert told, 'each expected reading was published'
+        assert told == reading['reports'], 'each reading published exactly its planned reports'
+        assert {to for _, to in told} == manual_audience(w, reading['up']), 'each alert reached exactly its audience'
+    planned = set().union(*(reading['reports'] for reading in readings.values()))
+    assert sent <= planned, 'every publication belongs to an observed reading'
+    reports = {(m.id, m.to) for m in stored.values() if m.sender == post.SHIP and m.kind == 'report'}
+    assert reports == {(item['id'], item['to']) for item in published}, 'no notice but the manual alert'
 
 
 @pytest.mark.parametrize('who', ['hand', 'person set for refresh', 'person not set for refresh'])
-def test_hands_and_persons_have_neither_route(crew, who):
+def test_hands_and_persons_have_neither_route(crew, monkeypatch, who):
     w = crew
+    published = alarm_publications(monkeypatch)
     if who == 'hand':
         w.seat.spec = replace(w.seat.spec, role='hand')
     else:
@@ -651,14 +730,14 @@ def test_hands_and_persons_have_neither_route(crew, who):
     asked_too = asked(w)
     answered(w, asked_too)
     w.source[0].finish()
-    for _ in range(2):
-        w.svc.compactions()
-        w.svc.requested_starts()
+    observed = passes(w, between=w.svc.requested_starts)
     assert not w.calls
     if who == 'hand':
         assert not to_ship(w) and filed(w) == []
     else:
-        neither_new_route_and_only_the_manual_alert(w)
+        assert all(r['up'] == sorted(by_role(w)) for r in observed if r is not None), 'its systems seat is up'
+        neither_new_route_and_only_the_manual_alert(w, published, observed,
+                                                    alerted=who == 'person not set for refresh')
         if who == 'person not set for refresh':
             assert filed(w) == []
 
@@ -809,8 +888,9 @@ def test_an_os_error_reading_the_requested_record_is_final(crew, monkeypatch):
 
 
 @pytest.mark.parametrize('refresh', [True, False], ids=['set for refresh', 'not set for refresh'])
-def test_a_persons_seat_stays_manual(crew, refresh):
+def test_a_persons_seat_stays_manual(crew, monkeypatch, refresh):
     w = crew
+    published = alarm_publications(monkeypatch)
     w.svc.ship.sessions['crew'] = Session('crew', 'Synthetic', human=True)  # the seat reads its session from here
     w.seat.spec = replace(w.seat.spec, refresh=refresh)
     if refresh:
@@ -827,12 +907,75 @@ def test_a_persons_seat_stays_manual(crew, refresh):
         request = threshold(w)
         clearance(w, request)
     w.source[0].finish()
-    for _ in range(2):
-        w.svc.compactions()
+    observed = passes(w)
     data = compaction.load(w.runtime, w.seat.name) or {}
     assert not w.calls and not data.get('ready') and not data.get('attestation')
     assert not data.get('clearance') and not data.get('break')
-    neither_new_route_and_only_the_manual_alert(w)
+    assert all(r['up'] == sorted(by_role(w)) for r in observed if r is not None), 'its systems seat is up'
+    neither_new_route_and_only_the_manual_alert(w, published, observed, alerted=not refresh)
+
+
+FAULTS = {
+    'missing': 'a published manual alert is in the store',
+    'misdirected': 'only systems seats are up',
+    'unrelated': 'no notice but the manual alert',
+    'reading unpublished': 'each expected reading was published',
+    'alert on a quiet route': 'no manual alert on this route',
+}
+
+
+@pytest.mark.parametrize('fault', list(FAULTS))
+def test_the_manual_alert_check_rejects_a_missing_misdirected_or_unrelated_notice(crew, monkeypatch, fault):
+    """Negative controls for the check above, on a person's seat not set for refresh, whose threshold request and
+    answered clearance raise the existing manual alert. 'missing': the alert's publication returns but writes nothing,
+    so it is not in the store. 'misdirected': its systems recipients name the desk alone, so the alert is sent to the
+    desk and never reaches the systems seat. 'unrelated': another report of the ship stands beside it. 'reading
+    unpublished': the alert's reading stands in its journal but nothing is published, so the spy and the store are both
+    empty. 'alert on a quiet route': the alert is raised where the route must raise none. Each is rejected, by its own
+    assertion."""
+    from quarterdeck import compaction_alert
+    w = crew
+    published = alarm_publications(monkeypatch)
+    w.svc.ship.sessions['crew'] = Session('crew', 'Synthetic', human=True)
+    w.seat.spec = replace(w.seat.spec, refresh=False)
+    if fault == 'missing':
+        monkeypatch.setattr(compaction_alert, 'publish', lambda runtime, intent: None)
+    elif fault == 'misdirected':
+        monkeypatch.setattr(w.svc, 'systems_recipients', lambda _seat: ['desk'])
+    elif fault == 'reading unpublished':
+        monkeypatch.setattr(alarms, '_rebuilt', lambda *args, **kwargs: None)
+    request = threshold(w)
+    clearance(w, request)
+    w.source[0].finish()
+    observed = passes(w)
+    assert any(r is not None for r in observed), 'the manual alert reading stood'
+    if fault == 'reading unpublished':
+        assert published == [] and not [m for m in w.store.all() if m.sender == post.SHIP and m.kind == 'report']
+    else:
+        assert any(item['channel'] == 'manual-fresh' for item in published), 'the manual alert was published'
+    if fault == 'misdirected':
+        assert {item['to'] for item in published} == {'desk'}
+    elif fault == 'unrelated':
+        w.store.new('report', post.SHIP, 'systems', 'Synthetic unrelated notice')
+    with pytest.raises(AssertionError, match=FAULTS[fault]):
+        neither_new_route_and_only_the_manual_alert(w, published, observed, alerted=fault != 'alert on a quiet route')
+
+
+def test_with_no_systems_seat_up_a_person_s_manual_alert_goes_to_the_desks_alone(crew, monkeypatch):
+    """The audience rule's other branch (alarms.py:153-160): with no systems seat up, a person's seat's manual alert
+    goes to the desks alone, and the check accepts exactly that."""
+    w = crew
+    published = alarm_publications(monkeypatch)
+    w.svc.ship.sessions['crew'] = Session('crew', 'Synthetic', human=True)
+    w.seat.spec = replace(w.seat.spec, refresh=False)
+    monkeypatch.setattr(w.svc, 'systems_recipients', lambda _seat: [])
+    request = threshold(w)
+    clearance(w, request)
+    w.source[0].finish()
+    observed = passes(w)
+    assert all(r['up'] == [] for r in observed if r is not None)
+    neither_new_route_and_only_the_manual_alert(w, published, observed, alerted=True)
+    assert {item['to'] for item in published} == by_role(w, 'desk')
 
 
 def test_an_explicit_arm_refusal_keeps_its_word_and_is_told_once(crew, monkeypatch):
