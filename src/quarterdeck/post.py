@@ -1588,6 +1588,34 @@ def _hold_name(folder: str, reason: str) -> str:
     return hashlib.sha256(f"{folder}\n{reason}".encode()).hexdigest()[:16]
 
 
+def drop_admission_words(runtime: Path, seat: str, *, succeeded: bool | None = None) -> str:
+    """The words for a drop held on DROP_ADMISSION_REASON, from the seat's own facts (compaction.start_succeeded, read
+    once here unless the caller passes its one reading as SUCCEEDED): once its fresh start has succeeded, they say so,
+    and never that a successor still waits. The stored reason, the hold's key, its sweep and every behaviour stay the
+    fixed reason's; only the words read the facts."""
+    if succeeded is None:
+        from .compaction import start_succeeded
+        succeeded = start_succeeded(runtime, seat)
+    if succeeded:
+        # Only the report's own filing: never that a successor waits, that delivery is held, or how the old hold ended.
+        return ("it would close the handoff its fresh start carried; that start has succeeded, and this report is "
+                f"filed by itself once that start is settled, or after qd fresh-ready {shlex.quote(seat)} --cancel")
+    return ("it would close the handoff reserved for the seat's fresh start; "
+            f"filed by itself after that start, or after qd fresh-ready {shlex.quote(seat)} --cancel")
+
+
+def drop_event_reason(runtime: Path, folder: str, reason: str) -> str:
+    """The reason a drop-held event records: the stored reason, except that a drop held on DROP_ADMISSION_REASON
+    after its seat's fresh start has succeeded is told in drop_admission_words, from the same facts as the status
+    line. Before that, the event keeps its fixed reason as ever."""
+    root, _, seat = folder.partition("/")
+    if reason != DROP_ADMISSION_REASON or root != "drop" or not seat:
+        return reason
+    from .compaction import start_succeeded
+    succeeded = start_succeeded(runtime, seat)  # one reading for this event: a later change cannot reverse its words
+    return drop_admission_words(runtime, seat, succeeded=True) if succeeded else reason
+
+
 def drop_alarms(runtime: Path, *, seats: Collection[str] = ()) -> list[str]:
     """Status-line lines for drops the service refused. Each names the folder."""
     folder = _hold_dir(runtime)
@@ -1624,10 +1652,7 @@ def drop_alarms(runtime: Path, *, seats: Collection[str] = ()) -> list[str]:
                             or name != f"{_hold_name(drop, reason)}.json"):
                         lines.append("post drop held: drop-holds")
                         continue
-                    reason = (
-                        "it would close the handoff reserved for the seat's fresh start; "
-                        f"filed by itself after that start, or after qd fresh-ready {shlex.quote(seat)} --cancel"
-                    )
+                    reason = drop_admission_words(runtime, seat)
                 lines.append(f"post drop held: {drop}: {reason}")
                 continue
         except FileNotFoundError:

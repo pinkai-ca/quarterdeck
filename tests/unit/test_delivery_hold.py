@@ -343,12 +343,17 @@ def test_cancel_resumes_ordinary_delivery(held):
 
 
 def test_a_fresh_start_takes_the_hold_over_and_ends_it_done(held):
+    """Done once the start has succeeded: its successor's launch is recorded (tests/unit/test_fresh_hold_success.py
+    has every route and every refusal)."""
     w = held
     hand = handoff(w)
     later = ordinary(w)
     with delivery_hold.taken_into(w.svc.runtime, w.seat.name) as taken:
         assert taken['state'] == 'taken' and state(w)['state'] == 'taken'
         assert later.id not in waiting(w), 'still held while the start runs'
+        launch = w.seat.trusted / 'launch.json'
+        data = json.loads(launch.read_text())
+        launch.write_text(json.dumps(dict(data, pid=data['pid'] + 1, at='2031-01-01T00:00:00+00:00')))
     assert state(w)['state'] == 'done'
     assert hand.id not in waiting(w)
 

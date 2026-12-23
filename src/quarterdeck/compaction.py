@@ -206,6 +206,27 @@ def _for_successor(runtime, message):
     return delivery_hold.holds(runtime, post.Store(runtime), message.to, message, now=post.now())
 
 
+def start_succeeded(runtime, name) -> bool:
+    """Whether the seat's claimed fresh start has succeeded, from the facts its delivery hold's settlement reads: the
+    journal's transition names its handoff and the launch that start ended, the seat's launch on file now is complete
+    and another, and this start's own use (the seat, the journal's request, that handoff, that launch) is saved done.
+    A launch field missing or out of form, or anything unreadable, is not proved. For words only: nothing is allowed
+    or closed on it."""
+    from . import delivery_hold
+    try:
+        data = load(runtime, name)
+        transition = (data or {}).get('transition')
+        if not isinstance(transition, dict) or not data.get('request'):
+            return False
+        request, ended, handoff = decode(data['request']).id, transition.get('source'), transition.get('handoff')
+    except (ShipError, ValueError, TypeError, KeyError):
+        return False
+    old, current = delivery_hold._identity(ended), delivery_hold._identity(delivery_hold.launch(runtime, name))
+    if old is None or current is None or current == old or not isinstance(handoff, str):
+        return False
+    return delivery_hold.this_use(runtime, seat=name, request=request, handoff=handoff, old_launch=ended) == 'done'
+
+
 def protect_closure(runtime, message):
     """A report can close only an order to its sender; that admission lock is held."""
     if message.kind != 'report' or not message.re:
@@ -1775,7 +1796,8 @@ def tick(seat, *, store=None):
                     data['reason'] = 'fresh transition claimed; waiting for proved successor'
                     save(runtime, seat.name, data)
                 # The post stays held: an arrival waits (qd post's drop is saved at once) and belongs to the successor.
-                from . import relaunch_intent
+                from . import delivery_hold, relaunch_intent
+                old_launch = delivery_hold.launch(runtime, seat.name)  # the launch this start ends
                 seat.bound_handoff = data['reserved']  # the start carries this handoff or none
                 seat._retirement_attempted = False
                 try:
@@ -1804,8 +1826,15 @@ def tick(seat, *, store=None):
                         seat._up(resume=False)
                 finally:
                     seat.bound_handoff = None
-                line, use = handoff_refresh_words('done', seat, settle_use(seat, use, 'done'))
+                settled = settle_use(seat, use, 'done')
+                # This route's own success: settle_use saved this very use done (it returns the use unchanged when
+                # the record is no longer its own or the save failed, whatever another writer left on disk).
+                own_success = settled is not use and settled.get('phase') == 'done'
+                line, use = handoff_refresh_words('done', seat, settled)
                 after.append((desk, line))
+                if own_success:  # its own delivery hold ends now, so that the successor's deliveries go on at once
+                    delivery_hold.settle_success(runtime, seat.name, request=settled['order'],
+                                                 handoff=settled['handoff'], old_launch=old_launch, counted=True)
         except BaseException as error:
             if use is not None and use.get('phase') == 'starting':
                 if claimed_transition is None:  # nothing was claimed or ended

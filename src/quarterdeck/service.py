@@ -2223,7 +2223,8 @@ class Service:
             self.log("error", step="views", error=repr(error))
             before = {}
         for folder, reason in post.file_drops(self.store, self.ship, filing=self.drop_filer):
-            self.log("drop-held", folder=folder, reason=reason)
+            # Its words from the seat's own facts: a fresh start that has succeeded is never told as still waiting.
+            self.log("drop-held", folder=folder, reason=post.drop_event_reason(self.runtime, folder, reason))
         left = [name for name, names in before.items() if names - self._drop_names(name)]
         if left:
             self._refresh_views(left)

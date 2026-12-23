@@ -1940,6 +1940,10 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         return not_started(approval_words.words('remote') if approved_act else
                            'its Remote Control evidence changed while its fresh start was being prepared')
     seat.bound_handoff = handoff.id
+    # A counted start: its delivery hold is not ended when the start returns, but here, once its use is saved done.
+    seat.counted_start = True
+    from . import delivery_hold
+    old_launch = delivery_hold.launch(service.runtime, name)  # the launch this start ends, as delivery reads it
     if own:  # the fresh desk finds both lines in its opening; the second is true wherever that opening is read
         seat.staged_notices = (use['notices'][0], started_unconfirmed(name, start, remote_input=remote_input))
     _begin('start')
@@ -2001,6 +2005,7 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     finally:
         seat.bound_handoff = None
         seat.staged_notices = ()
+        seat.counted_start = False
     first = (proof or '').splitlines()[0] if (proof or '').strip() else 'the start gave no proof line'
     after = started_unconfirmed(name, start, post.now(), remote_input=remote_input)
     use['notices'] = [*use['notices'], after]
@@ -2008,6 +2013,11 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         _save(service.runtime, {**use, 'phase': 'done'})
     except Exception:
         pass  # a later launch, now up, settles the use by the records
+    else:
+        # Succeeded and saved done: its own delivery hold ends now, on the same proof every route reads (its use done
+        # read again from its record), so that the successor's deliveries go on at once.
+        delivery_hold.settle_success(service.runtime, name, request=order_id, handoff=handoff.id,
+                                     old_launch=old_launch, counted=True)
     if not own and desk is not None:
         with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
             named = f' Handoff {handoff.id}.' if explicit_start is not None else ''

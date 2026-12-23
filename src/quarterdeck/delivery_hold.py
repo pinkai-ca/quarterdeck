@@ -977,6 +977,98 @@ def end(runtime, seat, state, *, handoff=None) -> dict | None:
     return data
 
 
+def _identity(value):
+    """A launch's identity, (pane, pid, at), or None where any part is missing or out of form, its time read as
+    seat.parse_launch reads it (datetime.fromisoformat): a launch that cannot be named establishes nothing."""
+    if not isinstance(value, dict):
+        return None
+    pane, pid, at = value.get('pane'), value.get('pid'), value.get('at')
+    if not isinstance(pane, str) or not pane or type(pid) is not int or pid <= 0 or not isinstance(at, str) or not at:
+        return None
+    try:
+        datetime.fromisoformat(at)
+    except ValueError:
+        return None
+    return pane, pid, at
+
+
+def succeeded(runtime, seat, data, *, request, handoff, old_launch, use_done) -> bool:
+    """Whether DATA is the hold of a fresh start that has succeeded, read from the same facts every route has: the
+    hold's own request and handoff (its first or its current publication) are those the caller names, its launch is
+    the old launch the start ended, the seat's launch now on file is complete and another, the boot is the hold's own,
+    and USE_DONE (this start's own use, where its route creates one). An uncounted start names the hold it took on
+    entry (taken_into passes that hold's own request, handoff and launch), so this identifies that hold and nothing
+    more; a counted start, the counted act or compaction's own start, names the handoff it was bound to and its own
+    use. A done state, and the delivery-hold log line that records it, establish no choice of the successor's opening,
+    which is the carriage's own. Anything else, or anything unreadable, is not proved."""
+    if not isinstance(data, dict) or data.get('state') not in ('holding', 'taken'):
+        return False
+    published = data.get('publication') if isinstance(data.get('publication'), dict) else {}
+    if data.get('request') != request or handoff not in (data.get('handoff'), published.get('handoff')):
+        return False
+    old, current = _identity(old_launch), _identity(launch(runtime, seat))
+    return (use_done is True and old is not None and _identity(data.get('launch')) == old
+            and current is not None and current != old
+            and bool(data.get('boot')) and data.get('boot') == (boot() or ''))
+
+
+def _use_record(runtime, request):
+    """The use record of REQUEST as its own file reads now: a dict, None when there is none, or False unreadable."""
+    from . import handoff_refresh
+    try:
+        use = json.loads((handoff_refresh.folder(runtime) / f'{request}.json').read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return False
+    return use if isinstance(use, dict) else False
+
+
+def this_use(runtime, *, seat, request, handoff, old_launch) -> str:
+    """The use record of REQUEST, read once from its own file: 'done' when it is this start's own use, saved done (its
+    seat, its exact request, its actual handoff and the old launch it ended, by identity); 'none' when there is no
+    record; otherwise 'other' (not done, another seat's, handoff's or launch's, unreadable or malformed)."""
+    use = _use_record(runtime, request)
+    if use is None:
+        return 'none'
+    old = _identity(old_launch)
+    if (not isinstance(use, dict) or old is None or use.get('seat') != seat or use.get('order') != request
+            or use.get('handoff') != handoff or _identity(use.get('launch')) != old):
+        return 'other'
+    return 'done' if use.get('phase') == 'done' else 'other'
+
+
+def settle_success(runtime, seat, *, request, handoff, old_launch, counted, wait=None) -> dict | None:
+    """End a succeeded fresh start's own hold 'done' at once, under the seat's post admission (taken here: a start's
+    transition has released it once the new launch was recorded), so that the successor's deliveries go on, and log
+    it. Only on the proof of succeeded(). COUNTED says the start's route creates a use of the request (the counted act,
+    compaction's own start): this start's own use must then be saved done (this_use, read once under the admission).
+    A route that creates none says so itself (COUNTED False); a missing record never makes a start uncounted, and a
+    use of the request on record that is not this start's own, saved done, proves nothing. A hold of another launch,
+    request or handoff, or one that cannot be read, is left exactly as it is; a failed start never calls this. Best
+    effort throughout: nothing here raises into the start, a post that stays busy for the whole wait leaves the hold to
+    its own expiry, and a log that cannot be written changes nothing of a settled hold."""
+    from . import post
+    try:
+        with post.admission(runtime, seat, wait=wait):
+            data = load(runtime, seat)
+            reading = this_use(runtime, seat=seat, request=request, handoff=handoff, old_launch=old_launch)
+            if not succeeded(runtime, seat, data, request=request, handoff=handoff, old_launch=old_launch,
+                             use_done=(reading == 'done') if counted else (reading in ('none', 'done'))):
+                return None
+            ended = end(runtime, seat, 'done', handoff=data['handoff'])
+    except Exception:
+        return None  # busy, unreadable or unsaved: the hold is as it was, or ended, and the start is unchanged
+    if ended is not None:
+        try:
+            from .servicectl import append_log
+            append_log(runtime, 'delivery-hold', seat=seat, state=ended['state'], request=ended['request'],
+                       handoff=ended['handoff'], until=data['until'], taken=data['state'] == 'taken')
+        except Exception:
+            pass  # the log is best effort: the hold is ended either way
+    return ended
+
+
 def _expire_locked(runtime, seat, data, *, now):
     """End and record only the elapsed window under recipient admission, before it can be replaced."""
     from .servicectl import append_log
@@ -1053,10 +1145,11 @@ def take_over(runtime, store, seat, *, now) -> dict | None:
 
 
 @contextmanager
-def taken_into(runtime, seat):
+def taken_into(runtime, seat, *, counted=False):
     """A fresh start's launch, under the seat's admission that it already owns: a running hold is taken over on
-    entry, and ends done when the start returns and failed when it raises, so that ordinary delivery then goes on
-    by the lifecycle as ever."""
+    entry, and ends failed when the start raises, as ever. When the start returns, an uncounted start's hold ends
+    done only on the proof of its success (settle_success); a COUNTED start's hold is left taken, for its counted act
+    to end once its use is saved done, at the act's own boundary."""
     from . import post
     data = take_over(runtime, post.Store(runtime), seat, now=post.now())
     try:
@@ -1065,8 +1158,9 @@ def taken_into(runtime, seat):
         if data is not None:
             end(runtime, seat, 'failed', handoff=data['handoff'])
         raise
-    if data is not None:
-        end(runtime, seat, 'done', handoff=data['handoff'])
+    if data is not None and not counted:
+        settle_success(runtime, seat, request=data['request'], handoff=data['handoff'], old_launch=data['launch'],
+                       counted=False)
 
 
 def line(runtime, store, seat, *, now) -> str | None:

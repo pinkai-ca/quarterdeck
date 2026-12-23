@@ -3300,7 +3300,8 @@ class Seat:
             proving['retired'] = True
             from . import compaction, delivery_hold
             # The old hold remains in force and post admission stays owned through retirement and takeover.
-            proving['delivery'].enter_context(delivery_hold.taken_into(self.ship.runtime, self.name))
+            proving['delivery'].enter_context(delivery_hold.taken_into(
+                self.ship.runtime, self.name, counted=getattr(self, 'counted_start', False)))
             if compaction.path(self.ship.runtime, self.name).exists():
                 compaction.disarm_locked(self, 'ordinary lifecycle action; prepare a current handoff',
                                          adopt_successor=True)
@@ -3689,7 +3690,7 @@ class Seat:
         proving = getattr(self, '_end_proof', None)
         if proving is not None and proving['verb'] == 'fresh':
             return nullcontext()  # explicit fresh claims the hold only after the last check in _end_down
-        return delivery_hold.taken_into(self.ship.runtime, self.name)
+        return delivery_hold.taken_into(self.ship.runtime, self.name, counted=getattr(self, 'counted_start', False))
 
     @_transitional
     def _fresh(self) -> str:
