@@ -81,6 +81,10 @@ TURN_FAILURE_WITHHELD = HeldOn(TURN_FAILURE_HOLD)
 # a fresh start inside a duty names its own (Service.relaunch, handoff_refresh.act).
 # The drains between duties name their own (drain_drops, drain_deliveries) wherever they are entered; anything else a
 # drain checkpoint runs is 'other', never the duty it interrupts.
+# Lines that are no work of the pass: logging them leaves pass_had_work as it was, so the service's pacing (_rest) and
+# its idle retirement (retire_post) read the same pass either way. The delivery wait lines are diagnostics only.
+QUIET_EVENTS = ('post-retired', 'service-timing', 'delivery-wait', 'delivery-wait-end', 'delivery-wait-journal',
+                'delivery-wait-bound', 'delivery-wait-error')
 ADMISSION_HOLDERS = {'deliveries': 'delivery', 'inboxes': 'inbox render', 'model_differences': 'model mismatch',
                      'compactions': 'compaction', 'file_drops': 'qd post', 'fresh_handoffs': 'fresh start',
                      'fresh_after_order': 'fresh start', 'requested_starts': 'fresh start'}
@@ -1188,7 +1192,7 @@ class Service:
             self.log('server-environment-cleaned', names=removed)
 
     def log(self, event: str, **data) -> None:
-        if event not in ('post-retired', 'service-timing'):
+        if event not in QUIET_EVENTS:
             self.pass_had_work = True
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a") as f:

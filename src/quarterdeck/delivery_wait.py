@@ -30,6 +30,8 @@ import json
 from . import durable
 
 FOLDER = ('post', 'delivery-waits')
+# Every line this module logs; each is quiet, no work of the pass (service.QUIET_EVENTS).
+EVENTS = ('delivery-wait', 'delivery-wait-end', 'delivery-wait-journal', 'delivery-wait-bound', 'delivery-wait-error')
 BOUND = 500
 LIMIT = 128 * 1024
 KEY_LIMIT = 200
@@ -68,8 +70,9 @@ ENDS = frozenset({*FINAL.values(), READ, SETTLED})
 
 class Aside(dict):
     """The seat's journal as read once for this pass, and what the walk's own waiting read set aside,
-    {message id: (word, posted)}, observed at OBSERVED. An end word (READ, SETTLED) is kept only for a message whose
-    wait is active (watched), so a pass never collects every read message."""
+    {message id: (word, posted, seen)}, SEEN the moment that read set it aside. OBSERVED is the moment of the journal
+    read, just after the attempt results it is settled with were read. An end word (READ, SETTLED) is kept only for a
+    message whose wait is active (watched), so a pass never collects every read message."""
     ENDS = frozenset({READ, SETTLED})
 
     def __init__(self, waits=None, *, readable=True, observed=None):
@@ -170,27 +173,34 @@ def load(runtime, seat) -> dict:
         if len(raw) > LIMIT:
             raise ValueError('too large')
         data = json.loads(raw)
-        if type(data) is not dict or set(data) != {'version', 'waits'} or data['version'] != 1:
+        if (type(data) is not dict or set(data) != {'version', 'waits'} or type(data['version']) is not int
+                or data['version'] != 1):  # the integer 1: never true, never 1.0
             raise ValueError('out of form')
-        waits = data['waits']
-        if type(waits) is not dict or len(waits) > BOUND:
-            raise ValueError('out of form')
-        for key, value in waits.items():
-            if (type(key) is not str or not 0 < len(key) <= KEY_LIMIT or type(value) is not list or len(value) != 2
-                    or type(value[0]) is not str or value[0] not in REASONS):
-                raise ValueError('out of form')
-            _aware(value[1])
-        return waits
+        return _checked(data['waits'])
     except ValueError:
         raise
     except Exception as error:  # nesting too deep, a field of the wrong type: out of form, by one class
         raise ValueError('out of form') from error
 
 
+def _checked(waits):
+    """The waits in the one form load accepts and save writes, or ValueError."""
+    if type(waits) is not dict or len(waits) > BOUND:
+        raise ValueError('out of form')
+    for key, value in waits.items():
+        if (type(key) is not str or not 0 < len(key) <= KEY_LIMIT or type(value) is not list or len(value) != 2
+                or type(value[0]) is not str or value[0] not in REASONS):
+            raise ValueError('out of form')
+        _aware(value[1])
+    return waits
+
+
 def save(runtime, seat, waits) -> None:
-    """Written whole, within the same limits it is read by; past them nothing is written (ValueError)."""
+    """Written whole, in the same form and limits it is read by, so nothing published is refused on the next read;
+    out of form or past them, nothing is written (ValueError)."""
+    _checked(waits)
     text = json.dumps(dict(version=1, waits=waits), sort_keys=True) + '\n'
-    if len(waits) > BOUND or len(text.encode()) > LIMIT:
+    if len(text.encode()) > LIMIT:
         raise ValueError('past the bound')
     target = path(runtime, seat)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -245,18 +255,18 @@ def settle(service, seat, *, aside=None, results=None, complete=False) -> None:
             return
         results = results if complete and results is not None else {}
         waits = dict(aside.waits)
-        if not notes and not waits and not any(word in REASONS for word, _ in aside.values()):
+        if not notes and not waits and not any(entry[0] in REASONS for entry in aside.values()):
             return
         ended, started, done = [], [], set()
         for identifier, (reason, posted) in list(waits.items()):
             kind, word, _, seen = notes.get(identifier, (None, None, None, None))
-            filter_word = aside.get(identifier, (None, None))[0]
+            filter_word, _, filter_seen = aside.get(identifier, (None, None, None))
             if kind == 'end':
                 outcome, observed = word, seen
             elif results.get(identifier) in FINAL:
-                outcome, observed = FINAL[results[identifier]], aside.observed  # first observed by this pass's read
+                outcome, observed = FINAL[results[identifier]], aside.observed  # first observed with this pass's results
             elif filter_word in Aside.ENDS:
-                outcome, observed = filter_word, aside.observed
+                outcome, observed = filter_word, filter_seen
             else:
                 continue
             del waits[identifier]
@@ -264,7 +274,7 @@ def settle(service, seat, *, aside=None, results=None, complete=False) -> None:
             ended.append((outcome, since(observed, posted)))
         candidates = [(identifier, word, at, seen) for identifier, (kind, word, at, seen) in notes.items()
                       if kind == 'wait']
-        candidates += [(identifier, word, at, aside.observed) for identifier, (word, at) in aside.items()
+        candidates += [(identifier, word, at, seen) for identifier, (word, at, seen) in aside.items()
                        if word in REASONS and identifier not in notes]
         full = False
         for identifier, word, at, observed in candidates:

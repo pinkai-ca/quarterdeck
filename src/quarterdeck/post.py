@@ -2906,9 +2906,9 @@ class Attempts:
         why = scope[1] if scope is not None and scope[0] == seat and not for_launch else None
 
         def aside(messages, kept, word):
-            if why is not None:  # what this read set aside, from the reading it already made
-                kept, watched = {m.id for m in kept}, getattr(why, 'watched', None)
-                why.update((m.id, (word, m.at)) for m in messages if m.id not in kept and m.id not in why
+            if why is not None:  # what this read set aside, from the reading it already made, and when it did
+                kept, watched, seen = {m.id for m in kept}, getattr(why, 'watched', None), now()
+                why.update((m.id, (word, m.at, seen)) for m in messages if m.id not in kept and m.id not in why
                            and (watched is None or word not in why.ENDS or m.id in watched))
 
         def skipped(identifier: str) -> bool:
