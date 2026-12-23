@@ -17,7 +17,7 @@ from .test_pending_delivery import setup  # noqa: F401  (the delivering pane and
 from .test_withheld_hold_clears import frame_hold, receipt
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
-EVENTS = ('delivery-wait', 'delivery-wait-end', 'delivery-wait-journal', 'delivery-wait-bound')
+EVENTS = ('delivery-wait', 'delivery-wait-end', 'delivery-wait-journal', 'delivery-wait-bound', 'delivery-wait-error')
 
 
 def lines(svc):
@@ -156,20 +156,26 @@ def test_the_rest_of_a_batch_behind_a_closed_door_waits_on_that_reading(setup, m
     assert list(journal(svc, seat)) == [second.id] and first.id not in journal(svc, seat)
 
 
-def test_an_unreadable_journal_logs_nothing_keeps_the_file_and_the_delivery_goes_on(setup, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('text', ['{not json',
+                                  '{"version": 1, "waits": {"ord-synthetic-x": [["a"], "2031-01-01T00:00:00+00:00"]}}',
+                                  '[' * 200000])
+def test_a_journal_out_of_form_logs_nothing_keeps_the_file_and_the_delivery_completes(setup, monkeypatch, text):  # noqa: F811
     svc, seat, live, record = setup
     path = delivery_wait.path(svc.runtime, seat.name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('{not json')
+    path.write_text(text)
     state = closed(monkeypatch, 'current activity unknown')
-    svc.store.new('order', 'desk', seat.name, 'a task beside an unreadable journal')
+    message = svc.store.new('order', 'desk', seat.name, 'a task beside a journal out of form')
     svc.deliveries()
     svc.deliveries()
     assert [row['event'] for row in lines(svc)] == ['delivery-wait-journal'], 'said once, never guessed'
-    assert path.read_text() == '{not json'
+    assert path.read_text() == text
     state['closed'] = False
     svc.deliveries()
-    assert live['pasted'] == 1, 'the delivery is unchanged'
+    assert live['pasted'] == live['submitted'] == 1, 'the seat was not skipped: its delivery goes on'
+    receipt(svc, seat, record, live)
+    svc.deliveries()
+    assert svc.attempts.latest()[message.id] == 'delivered' and path.read_text() == text
 
 
 def test_a_log_that_cannot_be_written_never_changes_the_delivery(setup, monkeypatch):  # noqa: F811
@@ -203,7 +209,7 @@ def test_the_waiting_read_tells_its_scope_what_it_set_aside_without_changing_the
     watched = delivery_wait.Aside({read.id})
     with post.delivery_aside('worker', watched):
         assert attempts.undelivered(store, 'worker') == plain == []
-    assert {key: value[0] for key, value in watched.items()} == {read.id: 'read in thread', kept.id: 'reserved'}
+    assert {key: value[0] for key, value in watched.items()} == {read.id: 'read or reported on', kept.id: 'reserved'}
     unwatched = delivery_wait.Aside()
     with post.delivery_aside('worker', unwatched):
         attempts.undelivered(store, 'worker')
@@ -258,91 +264,192 @@ def started(stand, *messages, word='activity unknown'):
     delivery_wait.settle(stand, 'worker')
 
 
+def read_now(stand, **entries):
+    """This pass's one journal read, with what its waiting read set aside: ENTRIES, {id: (word, posted)}."""
+    aside = delivery_wait.watching(stand.runtime, 'worker')
+    aside.update(entries)
+    return aside
+
+
+def events(stand):
+    return [row['event'] for row in stand.rows]
+
+
 @pytest.mark.parametrize('result', [None, 'withheld', 'queued', 'blind', 'pending', 'unconfirmed', 'unacted',
-                                    'uncertain', 'resend'])
+                                    'uncertain', 'resend', 'not-in-closed-record'])
 def test_a_result_that_can_still_wait_ends_nothing(tmp_path, result):
     stand, item = Stand(tmp_path), message('ord-synthetic-a')
     started(stand, item)
-    delivery_wait.settle(stand, 'worker', results={item.id: result})
+    delivery_wait.settle(stand, 'worker', results={item.id: result}, complete=True)
     delivery_wait.note_attempt(stand, 'worker', item, result)
     delivery_wait.settle(stand, 'worker')
-    assert [row['event'] for row in stand.rows] == ['delivery-wait']
-    assert item.id in delivery_wait.load(tmp_path, 'worker')
+    assert events(stand) == ['delivery-wait'] and item.id in delivery_wait.load(tmp_path, 'worker')
 
 
-@pytest.mark.parametrize('result, outcome', list(delivery_wait.FINAL.items()))
-def test_each_final_result_ends_the_wait_with_its_own_fixed_word(tmp_path, result, outcome):
+@pytest.mark.parametrize('result, outcome', [('delivered', 'delivered'), ('replied', 'replied'),
+                                             ('abandoned', 'abandoned'), ('watch', 'delivered by watch'),
+                                             ('launch', 'in a launch opening')])
+def test_each_final_result_from_a_complete_inventory_ends_the_wait_with_its_own_word(tmp_path, result, outcome):
     stand, item = Stand(tmp_path), message('ord-synthetic-b')
     started(stand, item)
-    delivery_wait.settle(stand, 'worker', results={item.id: result})
+    delivery_wait.settle(stand, 'worker', results={item.id: result}, complete=False)
+    assert events(stand) == ['delivery-wait'], 'an incomplete inventory proves nothing'
+    delivery_wait.settle(stand, 'worker', results={item.id: result}, complete=True)
     end = stand.rows[-1]
     assert (end['event'], end['outcome']) == ('delivery-wait-end', outcome) and end['since_post'] >= 299
     assert delivery_wait.load(tmp_path, 'worker') == {}
 
 
+def test_not_in_its_record_stays_active_until_a_later_delivery(tmp_path):
+    stand, item = Stand(tmp_path), message('ord-synthetic-c')
+    started(stand, item)
+    delivery_wait.settle(stand, 'worker', results={item.id: 'not-in-closed-record'}, complete=True)
+    assert events(stand) == ['delivery-wait']
+    delivery_wait.settle(stand, 'worker', results={item.id: 'delivered'}, complete=True)
+    assert (stand.rows[-1]['event'], stand.rows[-1]['outcome']) == ('delivery-wait-end', 'delivered')
+
+
+def test_the_delivery_s_own_final_attempt_ends_it_whatever_the_inventory(tmp_path):
+    stand, item = Stand(tmp_path), message('ord-synthetic-d')
+    started(stand, item)
+    delivery_wait.note_attempt(stand, 'worker', item, 'delivered')
+    delivery_wait.settle(stand, 'worker', results={}, complete=False)
+    assert (stand.rows[-1]['event'], stand.rows[-1]['outcome']) == ('delivery-wait-end', 'delivered')
+
+
+def test_each_time_is_its_own_observation_never_the_end_of_the_batch(tmp_path, monkeypatch):
+    stand, base = Stand(tmp_path), post.now()
+    clock = [base]
+    monkeypatch.setattr(post, 'now', lambda: clock[0])
+    early = post.Message('ord-synthetic-e', 'order', 'desk', 'worker', base - timedelta(seconds=10), 'early')
+    late = post.Message('ord-synthetic-f', 'order', 'desk', 'worker', base - timedelta(seconds=10), 'late')
+    aside = delivery_wait.watching(tmp_path, 'worker')  # the read, observed at base
+    aside[early.id] = ('delivery hold', early.at)
+    clock[0] = base + timedelta(seconds=120)  # a later door, two minutes on
+    delivery_wait.note(stand, 'worker', late, 'activity unknown')
+    clock[0] = base + timedelta(seconds=600)  # settled long after
+    delivery_wait.settle(stand, 'worker', aside=aside)
+    seconds = {row['reason']: row['since_post'] for row in stand.rows}
+    assert seconds == {'delivery hold': 10, 'activity unknown': 130}
+
+
+def test_an_end_learned_in_a_later_pass_is_timed_at_that_pass_s_first_observation(tmp_path, monkeypatch):
+    stand, base = Stand(tmp_path), post.now()
+    clock = [base]
+    monkeypatch.setattr(post, 'now', lambda: clock[0])
+    item = post.Message('ord-synthetic-g', 'order', 'desk', 'worker', base - timedelta(seconds=30), 'body')
+    started(stand, item)
+    clock[0] = base + timedelta(seconds=300)
+    aside = read_now(stand)  # this pass's read, observed now
+    clock[0] = base + timedelta(seconds=900)
+    delivery_wait.settle(stand, 'worker', aside=aside, results={item.id: 'delivered'}, complete=True)
+    assert stand.rows[-1]['since_post'] == 330
+
+
 def test_suppression_by_a_hold_reservation_or_successor_keeps_the_wait_and_starts_one(tmp_path):
     stand = Stand(tmp_path)
-    active, fresh = message('ord-synthetic-c'), message('ord-synthetic-d', minutes=2)
+    active, fresh = message('ord-synthetic-h'), message('ord-synthetic-i', minutes=2)
     started(stand, active)
     for word in ('delivery hold', 'reserved', 'successor handoff'):
-        aside = delivery_wait.Aside({active.id})
-        aside.update({active.id: (word, active.at), fresh.id: (word, fresh.at)})
-        delivery_wait.settle(stand, 'worker', filtered=aside)
+        delivery_wait.settle(stand, 'worker', aside=read_now(stand, **{active.id: (word, active.at),
+                                                                        fresh.id: (word, fresh.at)}))
     waits = delivery_wait.load(tmp_path, 'worker')
     assert waits[active.id][0] == 'activity unknown' and waits[fresh.id][0] == 'delivery hold'
-    assert [row['event'] for row in stand.rows] == ['delivery-wait', 'delivery-wait'], 'no end, one start each'
+    assert events(stand) == ['delivery-wait', 'delivery-wait'], 'no end, one start each'
 
 
-@pytest.mark.parametrize('word', ['read in thread', 'settled'])
-def test_a_read_receipt_or_settled_notice_from_the_same_read_ends_the_wait(tmp_path, word):
-    stand, item = Stand(tmp_path), message('ord-synthetic-e')
+@pytest.mark.parametrize('word', ['read or reported on', 'settled'])
+def test_a_read_or_report_receipt_or_settled_notice_from_the_same_read_ends_the_wait(tmp_path, word):
+    stand, item = Stand(tmp_path), message('ord-synthetic-j')
     started(stand, item)
-    aside = delivery_wait.Aside({item.id})
-    aside[item.id] = (word, item.at)
-    delivery_wait.settle(stand, 'worker', filtered=aside)
+    delivery_wait.settle(stand, 'worker', aside=read_now(stand, **{item.id: (word, item.at)}))
     assert (stand.rows[-1]['event'], stand.rows[-1]['outcome']) == ('delivery-wait-end', word)
 
 
 def test_an_end_word_for_a_message_with_no_active_wait_writes_nothing(tmp_path):
-    stand, item = Stand(tmp_path), message('ord-synthetic-f')
+    stand, item = Stand(tmp_path), message('ord-synthetic-k')
     delivery_wait.note_end(stand, 'worker', item, 'replied')
-    delivery_wait.note_attempt(stand, 'worker', message('ord-synthetic-g'), 'delivered')
+    delivery_wait.note_attempt(stand, 'worker', message('ord-synthetic-l'), 'delivered')
     delivery_wait.settle(stand, 'worker')
     assert stand.rows == [] and not delivery_wait.path(tmp_path, 'worker').exists()
 
 
 def test_an_unknown_word_is_never_noted(tmp_path):
-    stand, item = Stand(tmp_path), message('ord-synthetic-h')
+    stand, item = Stand(tmp_path), message('ord-synthetic-m')
     delivery_wait.note(stand, 'worker', item, 'some synthetic free text')
+    delivery_wait.note(stand, 'worker', item, ['not', 'a', 'word'])
     delivery_wait.note_end(stand, 'worker', item, 'some synthetic free text')
     delivery_wait.settle(stand, 'worker')
     assert stand.rows == []
 
 
+def test_notes_left_by_a_pass_that_failed_are_dropped_at_the_next(tmp_path):
+    stand, item = Stand(tmp_path), message('ord-synthetic-n')
+    delivery_wait.note(stand, 'worker', item, 'working')  # a pass that never reached its settle
+    delivery_wait.begin(stand, 'worker')
+    delivery_wait.settle(stand, 'worker')
+    assert stand.rows == [] and not delivery_wait.path(tmp_path, 'worker').exists()
+
+
 def test_the_bound_never_drops_an_active_wait_and_says_so_once(tmp_path, monkeypatch):
     monkeypatch.setattr(delivery_wait, 'BOUND', 2)
     stand = Stand(tmp_path)
-    started(stand, message('ord-synthetic-i'), message('ord-synthetic-j'))
-    started(stand, message('ord-synthetic-k'))
-    started(stand, message('ord-synthetic-l'))
-    assert set(delivery_wait.load(tmp_path, 'worker')) == {'ord-synthetic-i', 'ord-synthetic-j'}
-    assert [row['event'] for row in stand.rows] == ['delivery-wait', 'delivery-wait', 'delivery-wait-bound']
+    started(stand, message('ord-synthetic-o'), message('ord-synthetic-p'))
+    started(stand, message('ord-synthetic-q'))
+    started(stand, message('ord-synthetic-r'))
+    assert set(delivery_wait.load(tmp_path, 'worker')) == {'ord-synthetic-o', 'ord-synthetic-p'}
+    assert events(stand) == ['delivery-wait', 'delivery-wait', 'delivery-wait-bound']
     assert stand.rows[-1]['active'] == 2
 
 
-def test_the_journal_is_written_before_the_lines_and_a_failed_write_logs_none(tmp_path, monkeypatch):
-    stand, item = Stand(tmp_path), message('ord-synthetic-m')
+@pytest.mark.parametrize('text', [
+    '{"version": 1, "waits": {"ord-synthetic-s": [["a", "list"], "2031-01-01T00:00:00+00:00"]}}',
+    '{"version": 1, "waits": {"ord-synthetic-s": ["working", "2031-01-01T00:00:00"]}}',
+    '{"version": 1, "waits": {"ord-synthetic-s": ["some free text", "2031-01-01T00:00:00+00:00"]}}',
+    '{"version": 1, "waits": {"ord-synthetic-s": ["working", 7]}}',
+    '{"version": 1, "waits": []}',
+    '{"version": 2, "waits": {}}',
+    '[]',
+    '{not json',
+    '[' * 200000,
+    'deep-object',
+    'too-many',
+    'too-large',
+])
+def test_a_journal_out_of_form_is_read_as_unreadable_said_once_and_kept(tmp_path, text):
+    path = delivery_wait.path(tmp_path, 'worker')
+    path.parent.mkdir(parents=True)
+    if text == 'deep-object':
+        text = '{"a": ' * 100000 + '1' + '}' * 100000
+    elif text == 'too-many':
+        text = json.dumps(dict(version=1, waits={f'ord-synthetic-{n}': ['working', '2031-01-01T00:00:00+00:00']
+                                                 for n in range(delivery_wait.BOUND + 1)}))
+    elif text == 'too-large':
+        text = json.dumps(dict(version=1, waits={'ord-synthetic-s': ['working', '2031-01-01T00:00:00+00:00']},
+                               pad='x' * delivery_wait.LIMIT))
+    path.write_text(text)
+    assert delivery_wait.watching(tmp_path, 'worker').readable is False
+    stand = Stand(tmp_path)
+    for _ in range(2):
+        delivery_wait.note(stand, 'worker', message('ord-synthetic-t'), 'working')
+        delivery_wait.settle(stand, 'worker', aside=delivery_wait.watching(tmp_path, 'worker'))
+    assert stand.rows == [dict(event='delivery-wait-journal', seat='worker', state='unreadable')]
+    assert path.read_text() == text
+
+
+def test_a_failed_journal_write_logs_no_line_and_names_no_exception(tmp_path, monkeypatch):
+    stand, item = Stand(tmp_path), message('ord-synthetic-u')
 
     def broken(*args, **kwargs):
         raise OSError('synthetic write failure')
     monkeypatch.setattr(delivery_wait, 'save', broken)
     started(stand, item)
-    assert [row['event'] for row in stand.rows] == ['error'], 'no line for what was not kept'
+    assert stand.rows == [dict(event='delivery-wait-error', seat='worker', step='settle')]
     assert not delivery_wait.path(tmp_path, 'worker').exists()
 
 
 def test_a_failed_log_after_the_journal_raises_nothing_and_loses_only_those_lines(tmp_path):
-    item = message('ord-synthetic-n')
+    item = message('ord-synthetic-v')
 
     class Silent(Stand):
         def log(self, event, **data):
@@ -360,6 +467,6 @@ def test_a_stand_in_service_with_no_runtime_keeps_no_journal(tmp_path):
         def log(self, event, **data):
             raise AssertionError('nothing is logged')
     bare = Bare()
-    delivery_wait.note(bare, 'worker', message('ord-synthetic-o'), 'working')
+    delivery_wait.note(bare, 'worker', message('ord-synthetic-w'), 'working')
     delivery_wait.settle(bare, 'worker')
-    assert delivery_wait.watching(None, 'worker') == {}
+    assert delivery_wait.watching(None, 'worker').readable is False

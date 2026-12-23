@@ -2931,7 +2931,7 @@ class Attempts:
                    and not self_reply(m)]  # law: open-until-closed; a seat's reply to itself stays filed, untyped
         if why is not None:  # from this same reading: a watched wait now read, and a reservation that holds one
             if watched := getattr(why, 'watched', None):
-                aside([m for m in mine if m.id in watched and m.id in read], (), 'read in thread')
+                aside([m for m in mine if m.id in watched and m.id in read], (), 'read or reported on')
             if reserved:
                 aside([m for m in mine if m.id in reserved and m.id not in read and not skipped(m.id)
                        and m.kind != "ack" and not self_reply(m)], (), 'reserved')

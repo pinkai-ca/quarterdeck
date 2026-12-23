@@ -1585,9 +1585,11 @@ class Service:
             select_results = candidates.results if candidates is not None else getattr(
                 self.attempts, 'delivery_results', self.attempts.latest)
             results = select_results()
-            if not getattr(self.attempts, 'inventory_complete', lambda: False)():
+            complete = getattr(self.attempts, 'inventory_complete', lambda: False)()
+            if not complete:
                 service_wait.defer(self)
             for seat in Service.delivery_seats(self, only):
+                delivery_wait.begin(self, seat.name)  # a seat's wait notes belong to this pass alone
                 if only is None and getattr(self, 'runtime', None) is not None:
                     with Service.seat_guard(self, 'delivery-hold', seat):
                         delivery_hold.settle_expiry(self, seat.name)
@@ -1605,7 +1607,8 @@ class Service:
                         if not launch_held and not seat.session.human:
                             if candidates is not None:
                                 results = candidates.results()
-                                if not self.attempts.inventory_complete():
+                                complete = self.attempts.inventory_complete()
+                                if not complete:
                                     service_wait.defer(self)
                             replied = []
                             aside = delivery_wait.watching(getattr(self, 'runtime', None), seat.name)  # for the log
@@ -1662,7 +1665,7 @@ class Service:
                         for message in pending:
                             delivery_wait.note(self, seat.name, message, 'seat down')
                     # The log of this seat's waits, after its delivery returned and outside every claim (delivery_wait).
-                    delivery_wait.settle(self, seat.name, filtered=aside, results=results)
+                    delivery_wait.settle(self, seat.name, aside=aside, results=results, complete=complete)
                     self.needs_human(seat)
 
     def desk_recovery_alarm(self, seat: Seat) -> None:
