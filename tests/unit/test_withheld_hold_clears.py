@@ -304,11 +304,12 @@ def test_the_rest_of_a_batch_behind_a_closed_door_waits_on_that_reading(setup, m
     svc, seat, live, record = setup
     first = svc.store.new('order', 'desk', seat.name, 'the first task')
     second = svc.store.new('order', 'desk', seat.name, 'the second task')
-    original, calls = Door.reading, []
+    original = Door.reading
 
-    def reading(self, *args, **kwargs):  # open for the first message, then working: the second is never examined
-        calls.append(True)
-        return original(self, *args, **kwargs) if len(calls) == 1 else Reading(False, PROVIDER_WAIT, working=True)
+    def reading(self, *args, **kwargs):  # real through the whole first delivery; working once it is submitted
+        if live['submitted'] == 0:
+            return original(self, *args, **kwargs)
+        return Reading(False, PROVIDER_WAIT, working=True)
     monkeypatch.setattr(Door, 'reading', reading)
     svc.deliveries()
     assert live['pasted'] == 1 and not svc.attempts.for_message(second.id)
