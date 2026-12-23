@@ -938,3 +938,64 @@ def test_a_reply_added_after_the_commit_never_counts_at_the_verdict_or_qd_fresh(
     with pytest.raises(end_proof.Held) as held:
         rip.direct_fresh(r)()
     assert requested_start.ANSWERED in str(held.value) and not r.live['killed'] and not r.launches
+
+
+# --- one act at a time, one decision per call ----------------------------------------------------------------------
+
+def open_earlier_act(w):
+    """The ship's own start of an earlier systems request, filed and still open, in the requested journal."""
+    data = requested_start.load(w.runtime, w.seat.name)
+    data['filed'] = dict(id='ord-20300101-0000-systems-e4r1er', act='synthetic-earlier-act', filed=post.now().isoformat(),
+                         report='rep-20300101-0000-worker-e4r1er', handoff='ord-20300101-0000-worker-e4r1er',
+                         issuer='systems', launch=compaction.launch_key(w.seat), outcome=None)
+    requested_start.save(w.runtime, w.seat.name, data)
+    return requested_start.load(w.runtime, w.seat.name)
+
+
+@pytest.mark.parametrize('save', ['healthy', 'failing'])
+def test_an_open_earlier_act_holds_every_decision_before_anything_changes(crew, monkeypatch, save):
+    """While the ship's own start of an earlier request is open, fresh-ready, the explicit check and the verdict's
+    projection refuse before any commit: the compaction journal, the earlier act and its outcome stay as they were,
+    so no failed save can lose a terminal refusal behind it."""
+    w = crew
+    reserved(w)
+    expire(w)
+    later_turn(w)
+    newer = asked(w)
+    hand, report = answered(w, newer)
+    w.source[0].finish()
+    journal = open_earlier_act(w)
+    before = compaction.load(w.runtime, w.seat.name)
+    if save == 'failing':
+        failing_commit(monkeypatch)
+    words = dict(request=newer.id, handoff=hand.id, seat=w.seat.name, issuer='systems',
+                 subject=handoff_refresh.SUBJECT, report=report.id)
+    assert ready(w, newer, hand) == compaction.SYSTEMS_REFUSED.format(why=compaction.LAPSE_OPEN_ACT, **words)
+    refusal = direct_check(w, newer, hand)
+    assert refusal is not None and compaction.LAPSE_OPEN_ACT in refusal
+    projected = handoff_refresh.first_check(
+        SimpleNamespace(runtime=w.runtime), w.seat, w.seat.name, newer.id, w.store,
+        acting=SimpleNamespace(request=None, handoff=hand.id, counted_record=None, direct=True), projected=True)[1]
+    assert projected is not None and compaction.LAPSE_OPEN_ACT in projected
+    assert compaction.load(w.runtime, w.seat.name) == before, 'nothing changed: no commit was attempted'
+    assert requested_start.load(w.runtime, w.seat.name) == journal, "the earlier act's journal is its own"
+    assert not w.calls
+
+
+def test_a_successful_fresh_ready_reads_the_use_records_once(crew, monkeypatch):
+    w = crew
+    reserved(w)
+    expire(w)
+    later_turn(w)
+    newer = asked(w)
+    hand, report = answered(w, newer)
+    w.source[0].finish()
+    records, reads = handoff_refresh.records, []
+
+    def counted(runtime):
+        reads.append(1)
+        return records(runtime)
+    monkeypatch.setattr(handoff_refresh, 'records', counted)
+    assert 'that answer counts' in ready(w, newer, hand)
+    assert len(reads) == 1, reads
+    assert compaction.load(w.runtime, w.seat.name)['displaced'] == newer.id

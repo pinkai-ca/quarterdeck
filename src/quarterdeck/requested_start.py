@@ -451,7 +451,8 @@ def step(seat, store, *, now=None):
             save(runtime, seat.name, data)
             return None
         common['report'] = report.id
-        displaced, lapse_why = _displacement(seat, store, order, handoff, terminal=False)  # decided just below
+        state, lapse_why = _displacement(seat, store, order, handoff, terminal=False)  # decided just below
+        displaced = state == 'committed'
         if lapse_why is not None:
             # A lapse bound to this very answer that cannot be established refuses it, whatever the queue reads:
             # uncertainty never falls through to a start. Systems is told its word once.
@@ -483,7 +484,8 @@ def displace_locked(seat, store):
     exact end of its posting turn). 'none' where no request names a competing reservation or a displacement (the
     ordinary semantics stand); 'committed' where its displacement stands; 'refused' with the fixed word otherwise:
     against a competing reservation, an answer whose record cannot be read or whose proof fails is refused in that
-    proof's own word, never taken for 'none'. Nothing is decided, told or filed here."""
+    proof's own word, never taken for 'none'. Nothing is filed here; a commit whose save fails is decided and told
+    once (commit, refuse), and nothing else is decided or told."""
     from . import compaction
     if not eligible(seat) or not seat.spec.fresh_after_compactions:
         return 'none', None
@@ -499,8 +501,8 @@ def displace_locked(seat, store):
     handoff, why = proved_answer(seat, store, order)
     if why is not None:
         return 'refused', why
-    displaced, word = _displacement(seat, store, order, handoff)
-    return ('committed', None) if displaced else ('refused', word or compaction.LAPSE_UNPROVED)
+    state, word = _displacement(seat, store, order, handoff)
+    return (state, None) if state == 'committed' else ('refused', word or compaction.LAPSE_UNPROVED)
 
 
 def proved_answer(seat, store, order, *, read_only=False):
@@ -526,34 +528,35 @@ def displace(seat):
 
 
 def _displacement(seat, store, order, handoff, *, terminal=True):
-    """(displaced, why) for ORDER's proved answer HANDOFF, under the seat's post, by the one rule every caller shares:
-    commit (lapse_commit, then its save). Displaced where the compaction journal holds it as its committed displacement
-    of a lapsed reservation; WHY, a fixed word, where a lapse bound to that very answer cannot be established or its
-    commit cannot be saved; neither where no reservation competes and none names it, so the ordinary semantics of a
-    systems request stand. A journal that cannot be read binds nothing here, and its own holds speak for it."""
+    """(state, why) for ORDER's proved answer HANDOFF, under the seat's post, by the one rule every caller shares:
+    commit, read on the compaction journal on file. 'committed' where the journal holds it as its committed
+    displacement of a lapsed reservation, saved; 'refused' with a fixed word where a lapse bound to that very answer
+    cannot be established or its commit cannot be saved; 'none' where no reservation competes and none names it, so
+    the ordinary semantics of a systems request stand. A journal that cannot be read binds nothing here, and its own
+    holds speak for it."""
     from . import compaction
     try:
         data = compaction.load(seat.ship.runtime, seat.name)
     except ShipError:
-        return False, None
+        return 'none', None
     if data is None or not seat.spec.fresh_after_compactions:
-        return False, None
+        return 'none', None
     return commit(seat, store, data, order, handoff, terminal=terminal)
 
 
 def commit(seat, store, data, order, handoff, *, terminal=True):
-    """(displaced, why): lapse_commit on DATA, the compaction journal its caller read under the seat's post, then its
-    save. A save that fails is a terminal refusal: LAPSE_UNSAVED where the record on file is still the one before it,
-    LAPSE_SAVE_UNCERTAIN where it is not (it may hold the commit: no rollback is claimed or tried). DATA is left as the
-    file now reads, so no caller saves the commit again. TERMINAL (every command path) records the request decided and
-    its issuer told once (refuse); the ship's own pass, which keeps its own journal open, records that itself."""
+    """(state, why): one decision (compaction.lapse_commit, which reads the rule once and commits a candidate that
+    passes) on DATA, the compaction journal its caller read under the seat's post, then its save. 'none' and 'refused'
+    are lapse_commit's own. A save that fails is a terminal refusal: LAPSE_UNSAVED where the record on file is still
+    the one before it, LAPSE_SAVE_UNCERTAIN where it is not (it may hold the commit: no rollback is claimed or tried).
+    DATA is left as the file now reads, so no caller saves the commit again. TERMINAL (every command path) records the
+    request decided and its issuer told once (refuse); the ship's own pass, which keeps its own journal open, records
+    that itself."""
     from . import compaction
     before = json.loads(json.dumps(data))
     state, why = compaction.lapse_commit(seat, data, store, order, handoff)
-    if state != 'committed':
-        return False, why
-    if data == before:
-        return True, None
+    if state != 'committed' or data == before:
+        return state, why
     try:
         compaction.save(seat.ship.runtime, seat.name, data)
     except (OSError, ShipError):
@@ -566,8 +569,8 @@ def commit(seat, store, data, order, handoff, *, terminal=True):
         data.update(left if isinstance(left, dict) else before)
         if terminal:
             refuse(seat, store, order, handoff, word)
-        return False, word
-    return True, None
+        return 'refused', word
+    return 'committed', None
 
 
 def refuse(seat, store, order, handoff, word) -> bool:

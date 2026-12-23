@@ -293,9 +293,10 @@ LAPSE_CLOSED = 'its handoff is no longer open'
 LAPSE_UNSAVED = 'its lapse could not be saved'
 LAPSE_SAVE_UNCERTAIN = 'its lapse may have been saved before its save failed; its record must be checked'
 LAPSE_NOT_COMMITTED = 'its lapse is not committed'
+LAPSE_OPEN_ACT = "the ship's own start of an earlier request of it is still open"
 LAPSE_WORDS = frozenset({LAPSE_UNREADABLE, LAPSE_UNPROVED, LAPSE_LIVE, LAPSE_TAKEN, LAPSE_NOT_CREW, LAPSE_LAUNCH,
                          LAPSE_CHANGED, LAPSE_NOT_NEWEST, LAPSE_DECIDED, LAPSE_CLOSED, LAPSE_UNSAVED,
-                         LAPSE_SAVE_UNCERTAIN, LAPSE_NOT_COMMITTED})
+                         LAPSE_SAVE_UNCERTAIN, LAPSE_NOT_COMMITTED, LAPSE_OPEN_ACT})
 PROOF_KEYS = frozenset({'request', 'handoff', 'digest', 'launch', 'at', 'until', 'state', 'started'})
 
 
@@ -413,8 +414,13 @@ def lapse_state(seat, data, store, order, handoff, *, own=None, uses=None):
         journal = requested_start.load(seat.ship.runtime, seat.name)
     except ShipError:
         return 'refused', LAPSE_DECIDED  # unknown is never taken for undecided
-    if (journal.get('decided') or {}).get('request') == order.id or (journal.get('filed') or {}).get('id') == order.id:
+    filed = journal.get('filed') or {}
+    if (journal.get('decided') or {}).get('request') == order.id or filed.get('id') == order.id:
         return 'refused', LAPSE_DECIDED
+    if filed and filed.get('outcome') is None:
+        # The ship's own start of an earlier request is still open: one act at a time, as its pass serializes them
+        # (requested_start.step), before anything changes, so its outcome and journal stay its own.
+        return 'refused', LAPSE_OPEN_ACT
     if not open_self_handoff(store, seat.name, handoff):
         return 'refused', LAPSE_CLOSED
     return 'committed', None
@@ -1023,10 +1029,7 @@ def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
         why = requested_start.NOT_FILED
     if why is not None:
         return SYSTEMS_REFUSED.format(why=why, **words)  # a missing, unclean, doubled or stale answer: never ready words
-    state, why = lapse_state(seat, data, store, request, handoff)  # by the one rule
-    if state == 'committed':
-        committed, why = requested_start.commit(seat, store, data, request, handoff)  # saved, or a terminal refusal
-        state = 'committed' if committed else 'refused'
+    state, why = requested_start.commit(seat, store, data, request, handoff)  # one decision: saved, or refused
     if state == 'refused':
         return SYSTEMS_REFUSED.format(why=why, **words)
     return (SYSTEMS_ENDED if state == 'committed' else SYSTEMS_ORDINARY).format(**words)
