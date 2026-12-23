@@ -805,9 +805,10 @@ def checking(desk, monkeypatch):
 
     @contextmanager
     def temporary(ship, tmux, spec, orders, purpose, *, installed_version=None, human=False, check_inbox=False,
-                  program_observation=None):
+                  check_teardown=False, program_observation=None):
         assert program_observation.version == version['value']
         assert check_inbox is True, 'every check seat is admitted to its own inbox by the check alone'
+        assert check_teardown is True
         launched.append((spec.name, human))
         seat = SimpleNamespace(name=spec.name, ship=ship, folder=ship.runtime / 'seats' / spec.name, trusted=ship.runtime / 'seats' / spec.name)
         seat.folder.mkdir(parents=True, exist_ok=True)
