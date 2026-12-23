@@ -2860,9 +2860,10 @@ class Seat:
     def current_handoffs(self, launched) -> set[str]:
         """Every handoff the current launch has given, counted or not: its compaction reservation, the handoffs of
         its compaction journal and of its delivery hold that this launch posted, and its own orders answering this
-        launch's compaction or refresh request, closed or released included. A bare request with no reply or
-        reservation is none. Anything that cannot be read raises."""
-        from . import compaction, delivery_hold, handoff_refresh
+        launch's compaction or refresh request, or the ship's staged handoff order (fresh_handoff: the record-size
+        start among them), closed or released included. A bare request with no reply or reservation is none.
+        Anything that cannot be read raises."""
+        from . import compaction, delivery_hold, fresh_handoff, handoff_refresh
         runtime, name = self.ship.runtime, self.name
         since = datetime.fromisoformat(launched.at)
         store = post.Store(runtime)
@@ -2881,7 +2882,10 @@ class Seat:
         asked = compaction._compaction_requests(store, name, data) | {
             message.id for message in store.for_seat(name)
             if (message.kind, message.to, message.subject) == ('order', name, handoff_refresh.SUBJECT)
-            and message.sender != name}
+            and message.sender != name} | {
+            message.id for message in store.for_seat(name)
+            if (message.kind, message.sender, message.to, message.subject)
+            == ('order', post.SHIP, name, fresh_handoff.SUBJECT)}
         found.update(message.id for message in store.for_seat(name)
                      if own(message) and message.re in asked and message.at > store.get(message.re).at)
         hold = delivery_hold.load(runtime, name)

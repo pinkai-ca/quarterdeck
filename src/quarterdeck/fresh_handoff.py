@@ -363,29 +363,104 @@ def _can_prepare(seat):
 
 def _ready(service, seat, data, order, launched):
     """Return the unavailable flag and the report/notes proof, or None while the handoff waits."""
+    return _readiness(service, seat, data, order, launched).ready
+
+
+@dataclass(frozen=True)
+class Readiness:
+    """READY as _ready gives it. Once the seat's report and handoff are proved and it is still not ready: HANDOFF and
+    WHY, the first reason in the ship's own words: a refusal, shown at once and told to its systems seat. Before any
+    proved report, and while the turn in which it reported is still running, there is none: that is its preparation."""
+    ready: tuple | None
+    handoff: post.Message | None = None
+    why: str | None = None
+
+
+def _reporting_turn_running(state, report) -> bool:
+    """Its record has not yet proved the end of the turn in which it reported (no completed turn ends at or after the
+    report): its preparation, not a refusal. A later turn, after that end, is not this."""
+    last = state.completed_turns[-1] if state is not None and state.completed_turns else None
+    return last is None or last.ended is None or last.ended < report.at
+
+
+def _readiness(service, seat, data, order, launched) -> Readiness:
     pane = seat._lifecycle_pane(launched)
-    if _unavailable(seat, launched, pane):
-        return (True, None) if data['restart'] else None  # a forecast never reopens a stopped seat
+    stopped = _unavailable(seat, launched, pane)
+    if stopped and data['restart']:
+        return Readiness((True, None))
     result = _reported_handoff(service.store, order)
-    if result is None or pane is None or pending.active(seat):
-        return None
+    if result is None:
+        return Readiness(None)
     report, handoff = result
+    if stopped:  # a forecast never reopens a stopped seat
+        return Readiness(None, handoff, 'its observed launch is no longer running')
+    if pane is None:
+        return Readiness(None, handoff, 'its window cannot be identified')
+    if pending.active(seat):
+        return Readiness(None, handoff, 'a delivery to it is not settled')
     if data['record'] is not None and _current_record(seat) != data['record']:
-        return None
-    state, hold = idle.reading(seat)
+        return Readiness(None, handoff, 'its record is no longer the one its handoff was asked on')
+    proved = idle.reading(seat)
+    state, hold = proved
+    # Its handoff counts once its report lies in its last completed turn, with no input after it: no row of its queue
+    # then holds the start (the orders), and the rest of the idle proof is checked again without that one dimension.
+    counted = state is not None and compaction.posted_in_last_turn(state, handoff.at, report.at)
     if hold is not None and hold.dimension == 'queue-unrecorded':
         hold = None  # a fresh start on the seat's own handoff goes ahead whatever waits in its program (the orders)
-    if hold is not None or service.handoff_quiet(seat, state, hold, unrecorded=True) is not None:
-        return None
-    if state.completed_turns[-1].ended < report.at:
-        return None  # the turn in which the seat reported has not yet proved its end
+    elif hold is not None and counted and hold.dimension in compaction.QUEUE_HOLDS:
+        hold, _ = compaction.counted_idle(seat, proved, None)
+    if hold is not None:
+        if hold.dimension == 'turn-open' and _reporting_turn_running(state, report):
+            return Readiness(None)
+        return Readiness(None, handoff, hold.reason)
+    if _reporting_turn_running(state, report):
+        return Readiness(None)  # the turn in which the seat reported has not yet proved its end
+    if (quiet := service.handoff_quiet(seat, state, hold, unrecorded=True, counted=counted)) is not None:
+        return Readiness(None, handoff, quiet[1])
     if any(message.id != handoff.id for message in service.attempts.undelivered(service.store, seat.name)):
-        return None
-    return False, result
+        return Readiness(None, handoff, 'incoming work has not reached it yet')
+    return Readiness((False, result))
+
+
+def _refused_words(name, handoff_id, why):
+    return f'{name}: its fresh start on handoff {handoff_id} is refused: {why}'
+
+
+def _tell_refusal(service, seat, data, order):
+    """The first refusal of this handoff, told once to the systems seat: its words are the ones kept first in the
+    handoff file (data['refused']), so a later reason never tells again, across a restart too (the alarm journal keys
+    it by the order and the handoff)."""
+    refused = data.get('refused') if isinstance(data.get('refused'), dict) else None
+    if refused is None:
+        return
+    name = seat.name
+    body = (_refused_words(name, refused['handoff'], refused['why'])
+            + '. It is not started while that holds; the ship checks again on every pass.')
+    systems = alarms.systems(service, name, ship=seat.ship, dormant=True)
+    alarms.notify(service, name, None, [order.id, refused['handoff']], body, channel='fresh-handoff', up=systems)
+
+
+class _Refused(Exception):
+    """A refusal after the seat's proved report, raised out of the seat's post so it is shown and told outside it."""
+
+    def __init__(self, words, data, order):
+        super().__init__(words)
+        self.words, self.data, self.order = words, data, order
 
 
 @resting_failover.reading_pass()
 def tick(service, seat):
+    """One pass for this seat's staged handoff. A refusal after its proved report is named at once: on the status line,
+    by the service's seat guard, while it holds (it clears on the first pass it no longer does), and to its systems
+    seat once (_tell_refusal)."""
+    try:
+        return _tick(service, seat)
+    except _Refused as refused:
+        _tell_refusal(service, seat, refused.data, refused.order)
+        raise ShipError(refused.words) from None  # the service's seat guard publishes the named hold
+
+
+def _tick(service, seat):
     from . import service_wait
     runtime, name = seat.ship.runtime, seat.name
     data = None if seat.session.human else load(runtime, name)
@@ -451,7 +526,14 @@ def tick(service, seat):
                     return  # let the pending or ordinary wall path take over
             if pool is not None and destination is None:
                 return
-            ready = _ready(service, seat, data, order, launched)
+            found = _readiness(service, seat, data, order, launched)
+            ready = found.ready
+            if found.why is not None:
+                refused = data.get('refused') if isinstance(data.get('refused'), dict) else {}
+                if refused.get('handoff') != found.handoff.id:  # the first reason for this handoff is the one kept
+                    data['refused'] = dict(handoff=found.handoff.id, why=found.why)
+                    save(runtime, name, data)
+                raise _Refused(_refused_words(name, found.handoff.id, found.why), data, order)
             if (ready is None or (pool is not None and ready != readiness)
                     or data['launch'] != compaction.launch_key(seat)):
                 return

@@ -3175,10 +3175,11 @@ class Service:
         return answer if answer is not None else Service.own_fresh_bound(self, seat, deadline)
 
     def handoff_quiet(self, seat: Seat, state, hold, *, action: str = 'own fresh start after its handoff',
-                      unrecorded: bool = False) -> tuple[str, str] | None:
+                      unrecorded: bool = False, counted: bool = False) -> tuple[str, str] | None:
         """Why this is not yet a quiet moment for the relaunch, or None. ``unrecorded``: a fresh start on the seat's
         own handoff, which the orders start whatever waits, so queued input whose text is not recorded does not hold
-        it (all other queued input still does)."""
+        it (all other queued input still does). ``counted``: that handoff is proved to count (reported in its last
+        completed turn, with no input after it), so no row of its queue holds it; every other row still does."""
         if state is None:
             return (hold.dimension, hold.reason) if hold is not None else ('record', 'turn state unknown')
         if state.turn_open is not False:
@@ -3189,9 +3190,9 @@ class Service:
                 or state.last_input_at > ending.ended):
             return ('turn-end', 'no proved turn end after the latest input')
         only_unrecorded = bool(state.queued) and getattr(state, 'unrecorded_queued', 0) == len(state.queued)
-        if state.queue_error:  # what it lists is candidate history, never proved membership: the queue is unknown
+        if state.queue_error and not counted:  # what it lists is candidate history, never proved membership
             return ('queue-unknown', "the seat's queue cannot be read")
-        if state.queued and not (unrecorded and only_unrecorded):
+        if state.queued and not counted and not (unrecorded and only_unrecorded):
             return ('queued', 'an input is queued in the seat')
         if any(result in (None, 'pending', 'blind', 'queued')
                for result in Attempts(self.runtime).latest(seat.name).values()):

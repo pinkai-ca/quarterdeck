@@ -45,6 +45,8 @@ def path(runtime, name, channel):
         return runtime / 'post' / 'exit-orders-alerts' / f'{name}.json'  # service-owned from its first version
     if channel == 'staged-move':
         return runtime / 'post' / 'staged-move-alerts' / f'{name}.json'  # service-owned from its first version
+    if channel == 'fresh-handoff':  # a staged handoff's first refusal (fresh_handoff._tell_refusal)
+        return runtime / 'post' / 'fresh-handoff-alerts' / f'{name}.json'  # service-owned from its first version
     if channel == 'desk-recovery':
         return compaction.path(runtime, name).with_name(DESK_RECOVERY_FILE)  # the desk's trusted folder, beside the rest
     if channel == 'desk-recovery-left':
