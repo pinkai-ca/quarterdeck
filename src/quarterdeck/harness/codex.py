@@ -1333,6 +1333,32 @@ def _unframed_rest_suffix(lines: list[str], start_at: int) -> bool:
             and lines[start_at + 3].rstrip(" ") == UNFRAMED_FOOTER.rstrip(" "))
 
 
+# A three-part version in a previous prompt can end in what looks like a count.
+# Keep COUNT_FRAGMENT unchanged for live rows and the independent background proofs.
+_VERSION_PROSE = re.compile(r" [0-9]+\.[0-9]+\.[0-9]+ background (?!terminal)[a-z]+ ")
+_REPLY_TIME = re.compile(r"▸ Worked for (?:[1-9][0-9]*m [0-5][0-9]|[1-9][0-9]*)s • (?:[1-9]|1[0-2]):[0-5][0-9] [AP]M")
+
+
+def _version_in_previous_input(above: list[str], at: int) -> bool:
+    """The sole fragment is inside the last indented input row before a completed reply.
+
+    Recognize the history independently of the new box. The door needs the same reading after its paste.
+    """
+    if len(above) - at != 8 or not above[at].startswith('  ') or not _VERSION_PROSE.search(above[at].rstrip(' ')):
+        return False
+    match [row.rstrip(' ') for row in above[at + 1:]]:
+        case ['', '', header, '', reply, '', '']:
+            if not _REPLY_TIME.fullmatch(header) or not reply.startswith('• ') or ACTIVITY_ELAPSED.search(reply):
+                return False
+        case _:
+            return False
+    while at > 0 and above[at].startswith('  ') and above[at].strip(' '):
+        at -= 1
+    prompt = BOX_START.match(above[at])
+    return bool(prompt and prompt[1].strip())
+
+
+
 def _composer_activity(lines: list[str], start_at: int):
     """What the rows above the composer (never the draft, which is the composer's own rows) say of the program's
     activity: True, False, None where it cannot be placed, or COUNT_ONLY.
@@ -1343,6 +1369,7 @@ def _composer_activity(lines: list[str], start_at: int):
     PLACED_ROWS layouts over the empty unframed composer with its measured suffix (the standard 'Working' row eight
     rows from the bottom, a task's activity row nine rows up): never extended to frames or drafts. Any such text
     anywhere else, a second marker, stale-looking transcript text included, is None: never rest, never placed activity.
+    Only a version in the preceding completed input can disprove a lone fragment on a plain composer.
     One sole count with no activity at all is COUNT_ONLY, for the screen's full measured rest validation alone to
     decide; more than one is None. A screen that shows none of them is False."""
     at = start_at - 1
@@ -1370,6 +1397,8 @@ def _composer_activity(lines: list[str], start_at: int):
         return True if marked == [head] and counted in ([], [head]) else None
     if marked or len(counted) > 1:
         return None
+    if counted and not framed and _version_in_previous_input(above, counted[0]):
+        return False
     return COUNT_ONLY if counted else False
 
 

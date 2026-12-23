@@ -218,3 +218,34 @@ def test_a_scrolled_pane_is_delivered_through(captain: seatmod.Seat, tmux: Tmux)
     delivery = Door(captain).deliver(post.typed([order(captain, "read while scrolled")]))
     assert delivery.result == "delivered", delivery
     assert tmux.pane(captain.pane().id).in_mode, "the reader keeps their place"
+
+
+def test_codex_history_keeps_the_door_open_through_paste_and_submit(captain, monkeypatch):
+    """Carry the same generated history across the fake's real empty and pasted box readings."""
+    from tests.unit.test_codex_activity_placement import previous_input, read_rows, WORKING
+
+    original = captain.harness.screen
+    active = True
+
+    def with_history(text):
+        current = original(text)
+        if current.box is None or current.working is not False:
+            return current
+        rows = previous_input(box=current.box.strip() or None)
+        if active:
+            rows[71] = WORKING
+        return read_rows(rows)
+
+    monkeypatch.setattr(captain.harness, 'screen', with_history)
+    door = Door(captain)
+    payload = post.typed([order(captain, 'Review the generated palette')])
+    held = door.deliver(payload)
+    assert held.result == 'withheld' and 'current activity unknown' in held.detail
+    assert not door.paste_started and captain.record() is None
+    active = False
+    assert door.reading().open
+    delivery = door.deliver(payload)
+    assert delivery.result == 'delivered', delivery
+    assert door.after_paste.working is False and door.submit_frame.working is False
+    assert door.after_paste.box.strip() and door.submit_frame.box == door.after_paste.box
+    assert [row.text.strip() for row in captain.harness.inputs(captain.record())] == [payload.strip()]
