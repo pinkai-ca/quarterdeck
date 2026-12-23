@@ -10,6 +10,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from quarterdeck import check, check_outcome, check_timeout, door as doormod, post
+from quarterdeck.harness import antigravity_record
 from quarterdeck.harness.antigravity import AntigravityHarness, LOGIN_QUESTION, SURVEY, TRUST_QUESTION
 from quarterdeck.harness.types import Screen
 from quarterdeck.harness.synthetic_record import now
@@ -180,6 +181,46 @@ def test_a_done_planner_step_without_a_call_or_a_readable_reply_is_not_a_reply(t
     shape = opened(tmp_path)
     planner_reply(shape, reply='')
     assert stage(shape) == 'unknown'
+
+
+def test_a_later_input_taken_into_the_turn_never_lets_it_read_ended(tmp_path):
+    shape = opened(tmp_path)
+    shape.tool_start('SENTINEL-TOOL', 'SENTINEL-INPUT')  # a tool still active
+    shape.consumed('SENTINEL-OTHER')
+    with shape._conn() as con:  # the taken input canceled, and the executor ended through it
+        con.execute('UPDATE steps SET status = 6 WHERE idx = (SELECT MAX(idx) FROM steps)')
+    executor(shape, 4)
+    assert antigravity_record.state(shape.path).turn_open is True  # the reader keeps the turn open
+    assert stage(shape) == 'unknown'
+
+
+def test_a_done_tool_with_error_details_is_not_a_completed_tool(tmp_path):
+    shape = opened(tmp_path)
+    shape.tool('SENTINEL-TOOL', 'SENTINEL-INPUT', 'SENTINEL-OUTPUT', False)
+    with shape._conn() as con:
+        con.execute('UPDATE steps SET error_details = ? WHERE idx = ?', (_pb_str(1, 'SENTINEL-ERROR'), shape.tool_idx))
+    assert stage(shape) == 'unknown'
+    shape.end('SENTINEL-REPLY')
+    assert antigravity_record.turns(shape.path)[-1].tools[-1].failed is True  # the reader reads it failed
+
+
+def test_a_done_tool_whose_command_failed_is_not_a_completed_tool(tmp_path):
+    shape = opened(tmp_path)
+    shape.tool('SENTINEL-TOOL', 'SENTINEL-INPUT', 'SENTINEL-OUTPUT', True)
+    with shape._conn() as con:  # status done, its command's own outcome a failure
+        con.execute('UPDATE steps SET status = 3 WHERE idx = ?', (shape.tool_idx,))
+    assert stage(shape) == 'unknown'
+    shape.end('SENTINEL-REPLY')
+    assert antigravity_record.turns(shape.path)[-1].tools[-1].failed is True
+
+
+def test_a_done_tool_without_proof_of_success_is_still_completed(tmp_path):
+    shape = opened(tmp_path)
+    planner_with_calls(shape, 'call_plain')
+    tool_result(shape, 'call_plain')  # a done step with no result payload: neither failure nor success proved
+    assert stage(shape) == 'tool-completed'
+    shape.tool('SENTINEL-TOOL', 'SENTINEL-INPUT', 'SENTINEL-OUTPUT', False)  # a command that exited 0
+    assert stage(shape) == 'tool-completed'
 
 
 def test_a_tool_still_running_is_pending(tmp_path):

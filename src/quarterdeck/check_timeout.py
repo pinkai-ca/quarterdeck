@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from .harness.antigravity_record import (
     ABORTED_STATUSES, ACTIVE_STATUSES, EXECUTOR_CANCELED, KNOWN_STATUSES, STEP_GENERIC, STEP_PLANNER_RESPONSE,
-    STEP_USER_INPUT, TERMINATION_REASONS,
+    STEP_USER_INPUT, TERMINATION_REASONS, _tool_failed,
 )
 from .harness.antigravity_wire import _bytes, _int, _proto, _snapshot_query, _str
 from .harness.base import record_fingerprint
@@ -85,16 +85,20 @@ def stage_of(steps, exec_rows, payload_text: str) -> str:
     The input must open its own execution: one already seen on an earlier step was taken into a running turn. A
     reply is a done planner step carrying the reply text the reader reads (its fields 8 or 1) and no call.
     A tool is completed only when a planner step asked for it by one id and a tool step with that id is done; one
-    canceled, interrupted, in error or otherwise finished is unknown, and so is a result no request pairs. The turn
+    canceled, interrupted, in error or otherwise finished is unknown, and so is a result no request pairs, or one done
+    whose error details or command outcome the reader's own _tool_failed reads as failed. A later input in the
+    execution, which the reader takes into the turn, is unknown. The turn
     is ended only where the record reader would close it: its executor ended past the turn's last step, for a
     reason the reader knows, and not with a step still active unless it was canceled. As in the reader, the last
     executor row of the execution decides.
     """
     rows = []
-    for idx, kind, status, _, meta_blob, _, payload_blob in steps:
+    errors = {}
+    for idx, kind, status, _, meta_blob, err_blob, payload_blob in steps:
         payload = _proto(payload_blob)
         meta = _proto(meta_blob) or (_proto(_bytes(payload, 5)) if 5 in payload else {})
         rows.append((idx, kind, status, meta, payload))
+        errors[idx] = err_blob
     opened = [row for row in rows if row[1] == STEP_USER_INPUT
               and (text := _input_text(row[4])) is not None and same_text(text, payload_text)]
     if len(opened) != 1:
@@ -108,6 +112,8 @@ def stage_of(steps, exec_rows, payload_text: str) -> str:
     later = [row for row in rows if row[0] > start]
     if any(row[2] not in KNOWN_STATUSES or _str(row[3], 12) != execution for row in later):
         return 'unknown'  # another execution, an unplaced step or a status the reader does not know
+    if any(row[1] == STEP_USER_INPUT for row in later):
+        return 'unknown'  # an input the reader takes into the turn, leaving its activity as it was: never decided here
     active = status in ACTIVE_STATUSES  # as the reader keeps it: the latest active or aborted status decides
     for row in later:
         if row[2] in ACTIVE_STATUSES | ABORTED_STATUSES:
@@ -144,6 +150,8 @@ def stage_of(steps, exec_rows, payload_text: str) -> str:
             if status in ACTIVE_STATUSES:
                 last = 'tool-pending'
             elif status == DONE:
+                if _tool_failed(status, errors[idx], payload) is True:
+                    return 'unknown'  # done, but the reader's own helper proves the tool failed
                 pending.discard(call)
                 last = 'tool-completed'
             else:
