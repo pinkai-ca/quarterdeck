@@ -182,6 +182,100 @@ def hold(seat, order, record, reading):
     return None
 
 
+RELEASES_KEPT = 8  # pending releases kept; each lasts at most its hold's own deadline
+
+
+def _hold_binding(seat, order, handoff):
+    """Under the decision's admission: the seat's delivery hold as it stands for exactly this refused answer (the
+    refresh rule's, still holding, for this request and its published handoff, with that handoff's digest and the
+    seat's current launch), or None. Nothing else is ever bound."""
+    from . import delivery_hold
+    runtime = seat.ship.runtime
+    try:
+        held = delivery_hold.load(runtime, seat.name)
+    except ShipError:
+        return None
+    current = delivery_hold.launch(runtime, seat.name)
+    if (not isinstance(held, dict) or held.get('owner') != 'refresh' or held.get('state') != 'holding'
+            or (held.get('request'), held.get('handoff')) != (order.id, handoff.id)
+            or held.get('digest') != delivery_hold.digest(handoff) or current is None
+            or held.get('launch') != current):
+        return None
+    return dict(request=order.id, handoff=handoff.id, digest=held['digest'], launch=current)
+
+
+def _pending(data) -> list:
+    """The journal's pending releases, each a complete binding; a malformed list reads as none and is never acted
+    on or rewritten by a guess."""
+    releases = data.get('releases') if isinstance(data, dict) else None
+    if not isinstance(releases, list):
+        return []
+    return [entry for entry in releases
+            if isinstance(entry, dict) and isinstance(entry.get('launch'), dict)
+            and all(isinstance(entry.get(key), str) for key in ('request', 'handoff', 'digest'))]
+
+
+def _bound(seat, entry):
+    """True while the delivery hold in force is still exactly this binding and unclaimed; False once it is proved
+    over (ended, expired, taken, replaced or rebound); None where it cannot be read."""
+    from . import delivery_hold
+    runtime = seat.ship.runtime
+    try:
+        held = delivery_hold.active(runtime, post.Store(runtime), seat.name, now=post.now())
+    except ShipError:
+        return None
+    if held is None:
+        return False
+    return bool(held.get('owner') == 'refresh' and held.get('state') == 'holding'
+                and (held.get('request'), held.get('handoff'), held.get('digest'), held.get('launch'))
+                == (entry['request'], entry['handoff'], entry['digest'], entry['launch']))
+
+
+def release_refused(seat) -> None:
+    """After the pass's decision, outside it: end the delivery hold of a request this journal refused after proving
+    its answer, and nothing else. The seat's lifecycle claim is taken first, without waiting (another act holds the
+    seat: a later pass looks again), then its post; everything is read again under both, and the hold is ended by
+    delivery_hold.release_refused_refresh with its own checks (the refresh owner, holding, current, this request, no
+    live use). Whether it ended is read again from the hold itself, never taken from the call. A binding proved over
+    is dropped; one that cannot be read is kept. No lock is taken unless a hold is still bound, so attempts end with
+    the hold's own deadline. A save that fails after the hold ended leaves it ended; the next pass drops the binding."""
+    from . import delivery_hold, lifecycle
+    runtime = seat.ship.runtime
+    try:
+        pending = _pending(load(runtime, seat.name))
+    except ShipError:
+        return
+    states = [_bound(seat, entry) for entry in pending]
+    if True not in states:
+        if False in states:
+            try:  # only drop bindings proved over, under the post; the lifecycle claim is not needed for that
+                with post.admission(runtime, seat.name):
+                    data = load(runtime, seat.name)
+                    kept = [entry for entry in _pending(data) if _bound(seat, entry) is not False]
+                    if kept != _pending(data):
+                        data['releases'] = kept
+                        save(runtime, seat.name, data)
+            except (OSError, ShipError):
+                pass
+        return
+    try:
+        with seat._lifecycle(automatic=True):
+            with post.admission(runtime, seat.name):
+                data = load(runtime, seat.name)
+                kept = []
+                for entry in _pending(data):
+                    state = _bound(seat, entry)
+                    if state is True:
+                        delivery_hold.release_refused_refresh(runtime, seat.name, entry['request'], now=post.now())
+                        state = _bound(seat, entry)  # read again from the hold itself
+                    if state is not False:
+                        kept.append(entry)  # still holding, or unreadable: kept, never guessed over
+                data['releases'] = kept
+                save(runtime, seat.name, data)
+    except (lifecycle.Busy, OSError, ShipError):
+        return  # another act holds the seat, or a state cannot be read or saved: a later pass looks again
+
+
 def _tell(data, *, order, report, handoff, issuer, outcome, word):
     data['told'] = dict(request=order, report=report, handoff=handoff, issuer=issuer, outcome=outcome, word=word)
 
@@ -249,6 +343,11 @@ def step(seat, store, *, now=None):
         if (held := hold(seat, order, record, reading)) is not None:
             data['decided'] = dict(request=order.id, outcome='refused')
             _tell(data, handoff=handoff.id, outcome='refused', word=compaction.fixed_word(held), **common)
+            if (binding := _hold_binding(seat, order, handoff)) is not None:
+                # Its own delivery hold, as it stands for exactly this proved answer, to be ended after this decision
+                # (release_refused); another request's pending release stays as it is.
+                others = [entry for entry in _pending(data) if entry['request'] != order.id]
+                data['releases'] = (others + [binding])[-RELEASES_KEPT:]
             save(runtime, seat.name, data)
             return None
         data['decided'] = dict(request=order.id, outcome='filed')

@@ -3665,6 +3665,7 @@ class Service:
                 if filing is not None:
                     requested_start.file(seat, *filing)
                 break_alert.requested(self, seat)
+                requested_start.release_refused(seat)  # after the decision: its refused request's own hold, if any
             except ship_locks.Busy as busy:
                 self.log('skipped', step='requested-starts', seat=seat.name, reason=str(busy))
             except (OSError, ShipError) as error:
