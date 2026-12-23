@@ -4759,10 +4759,10 @@ class Service:
             hold = reading.hold
             if hold is None and isinstance(reading.witness, idle.InboxProof):
                 return None, reading.witness
-            if hold and hold.reason in (idle.WATCH_VERSION, idle.NOTICE_VERSION, idle.EMPTY_VERSION):
-                return hold, None
         else:
             hold = self._wall_idle_hold(seat)
+        if isinstance(hold, idle.InboxHold):
+            return hold, None
         if hold is None:
             return None, None
         if hold.dimension == 'turn-open' and Service._limit_refused_proved(self, seat):

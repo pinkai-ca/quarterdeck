@@ -269,13 +269,15 @@ WATCH_VERSION = 'single inbox watch footer and registration unmeasured on this v
 NOTICE_VERSION = 'completed inbox watch notice at rest unmeasured on this version'
 EMPTY_VERSION = 'unwatched inbox at rest unmeasured on this version'
 WATCH_REGISTRATION = 'sole inbox watch registration unproved'
+WATCH_EXTRA = 'extra shell beside the inbox watch'
 WATCH_SCREEN = 'single inbox watch footer unproved'
 WATCH_PROCESS = 'registered inbox watch alone in its shell unproved'
 EMPTY_SCREEN = 'empty composer and measured no-shell footer unproved'
 WATCH_NOTICE = 'single completed inbox watch notice unproved'
 WATCH_ENDED = 'completed inbox watch retirement unproved'
 INBOX_REASONS = (
-    WATCH_VERSION, EMPTY_VERSION, WATCH_REGISTRATION, WATCH_SCREEN, WATCH_PROCESS, EMPTY_SCREEN,
+    WATCH_VERSION, EMPTY_VERSION, WATCH_REGISTRATION, WATCH_SCREEN, WATCH_PROCESS,
+    WATCH_EXTRA, EMPTY_SCREEN, 'no measured bookkeeping explains the tool doubt',
     'remote input request unproved', 'metadata session mismatch', 'linked session mismatch',
     'child doubt', 'unknown tool rows', 'unresolved background task',
     'an unbound, early or unknown call', 'an unread or unfinished row', 'other tools are active',
@@ -360,9 +362,13 @@ def _inbox_composer(seat, launch, state, form, hold=None):
         screen = Door(seat).screen()
     except (OSError, TmuxError):
         return Reading(state, Hold('tools-unknown', 'the composer could not be read'))
+    if screen is None or screen.box is None or screen.unknown:
+        return Reading(state, Hold('tools-unknown', 'the composer could not be read'))
     if not at_rest(screen):
         return Reading(state, Hold('tools-unknown', BOX.reason))
     if form == 'single inbox watch':
+        if seat.harness.extra_shells(screen):
+            return Reading(state, Hold('tools-unknown', WATCH_EXTRA))
         if seat.harness.background(screen, launch.version) != WATCH_ALONE:
             return Reading(state, Hold('tools-unknown', WATCH_SCREEN))
         if not own_watch_call(seat, state):
@@ -376,25 +382,36 @@ def _inbox_composer(seat, launch, state, form, hold=None):
     return Reading(state, None, form)
 
 
+class InboxHold(Hold):
+    """An inbox refusal is final even at a wall."""
+
+
 def _inbox_move(seat, record, launch, original, proved):
     """Read a person's move inside the launch, record and registration checks, including the last witness."""
     state, hold = proved
     version = getattr(launch, 'version', None)
     measured = version == seat.harness.inbox_version
     watch = any(tool.inbox_watch_started is not None for tool in original.active_tools)
+    # The existing wall proof has its own reader for closed items. A waiting notice is open,
+    # and independent tool doubt prevents the reader from issuing that historical proof.
+    prior = getattr(original, '_background_notices', None)
+    if (measured and hold and getattr(original, 'own_watch_completion', None) is None
+            and (getattr(original, '_closed_history', None) is not None
+                 or prior is not None and prior.items and not any(item.open for item in prior.items))):
+        return proved
     if hold and hold.dimension == 'queue-unknown' and state.queue_error == OWN_WATCH_NOTICE:
         if not measured:
             return Reading(state, Hold('queue-unknown', NOTICE_VERSION))
         if state.queued != ():
             return Reading(state, Hold('queue-unknown', 'other input queued beside an inbox notice'))
-        if len(state.active_tools) > 1:
-            return Reading(state, Hold('queue-unknown', 'other tools beside an inbox notice'))
-        if getattr(state, 'own_watch_completion', None) is None and state.pending_tools is None and watch:
+        if getattr(state, 'own_watch_completion', None) is None and state.pending_tools is None:
             view, reason = seat.harness.inbox_view(record, launch, state)
             if view is not None:
                 state = view
             elif reason in INBOX_REASONS:
                 return Reading(state, Hold('queue-unknown', WATCH_NOTICE + ': ' + reason))
+        if len(state.active_tools) > 1:
+            return Reading(state, Hold('queue-unknown', 'other tools beside an inbox notice'))
         if getattr(state, 'own_watch_completion', None) is None:
             return Reading(state, Hold('queue-unknown', WATCH_NOTICE))
         rest = own_watch_rest(seat, state, hold)
@@ -424,14 +441,6 @@ def _inbox_move(seat, record, launch, original, proved):
 
 def move_reading(seat) -> Reading:
     """Only a person's pool move may set aside a single proved completion or use the inbox reread."""
-    if not getattr(getattr(seat, 'session', None), 'human', False):
-        proved = reading(seat)
-        if (proved.hold and proved.hold.dimension in ('tools-unknown', 'queue-unknown')
-                and hasattr(seat.harness, 'inbox_version')
-                and getattr(seat.launched(), 'version', None) == seat.harness.inbox_version
-                and any(tool.inbox_watch_started is not None for tool in proved.state.active_tools)):
-            return Reading(proved.state, Hold(proved.hold.dimension, 'inbox move exception requires a human seat'))
-        return proved
     if hasattr(seat.harness, 'inbox_version'):
         return reading(seat, _inbox_move_requested=True)
     return ordinary_move(seat)
@@ -510,7 +519,8 @@ def reading(seat, *, explicit=False, relaunch=False, observe=None, _inbox_move_r
     witness = RECORD
     try:
         record = seat.record()
-        extent = inbox_extent(seat, record) if _inbox_move_requested and record is not None else None
+        person = _inbox_move_requested and getattr(getattr(seat, 'session', None), 'human', False)
+        extent = inbox_extent(seat, record) if person and record is not None else None
         state = original = seat.harness.state(record) if record is not None else None
         if state is not None:
             state = execution(seat, state)
@@ -530,14 +540,21 @@ def reading(seat, *, explicit=False, relaunch=False, observe=None, _inbox_move_r
         _tell(observe, 'record', state=state, hold=hold)
         if (extent is not None and state is not None and extent.launch is not None
                 and getattr(extent.launch, 'version', None) not in seat.harness.background_rest_versions):
-            result = _inbox_move(seat, record, extent.launch, original, Reading(state, hold))
+            ordinary = Reading(state, hold)
+            result = _inbox_move(seat, record, extent.launch, original, ordinary)
             state, hold = result
+            if result is not ordinary and hold is not None:
+                hold = InboxHold(hold.dimension, hold.reason)
             if seat.record() != record or extent != inbox_extent(seat, record):
                 state, hold = None, Hold('identity', REASONS['identity'])
             elif hold is None and result.witness != RECORD:
                 called = original.active_tools[0].inbox_watch_started if len(original.active_tools) == 1 else None
                 witness = InboxProof(result.witness, extent, called)
             published_hold = hold
+        elif (_inbox_move_requested and not person and hold and hold.dimension in ('tools-unknown', 'queue-unknown')
+              and getattr(seat.launched(), 'version', None) == seat.harness.inbox_version
+              and any(tool.inbox_watch_started is not None for tool in state.active_tools)):
+            hold = published_hold = InboxHold(hold.dimension, 'inbox move exception requires a human seat')
         elif hold is not None and hold.dimension == 'tools-unknown':
             # The screen says the same of the launch-scoped view and of the ordinary one: what runs now.
             state, hold, saw = second(seat, state, hold, explicit=explicit, observe=observe)

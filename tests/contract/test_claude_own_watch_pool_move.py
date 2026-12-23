@@ -288,13 +288,14 @@ def inbox_case(case, path, *, bottom=NOTHING, **options):
     seat = made.seat
     seat.record = lambda: path
     native = claude.ClaudeHarness()
-    for name in ('state', 'inbox_view', 'inbox_version', 'reading_fingerprint'):
+    for name in ('state', 'inbox_view', 'inbox_version', 'reading_fingerprint', 'extra_shells'):
         setattr(seat.harness, name, getattr(native, name))
     return made
 
 
 def dispatch(made, monkeypatch, entry, *, resume=True, change=None):
     svc = made.service(monkeypatch)
+    made.svc = svc
     seat = made.seat
     seat.spec.harness = 'claude'
     seat.resumable = lambda: resume
@@ -498,3 +499,178 @@ def test_an_inbox_reread_cannot_set_aside_any_other_notice_or_input(tmp_path, ca
     if difference == 'unproved-retirement':
         assert held.reason == idle.WATCH_ENDED
     assert dispatch(made, monkeypatch, entry) == []
+
+
+@pytest.mark.parametrize('entry', ENTRIES)
+@pytest.mark.parametrize('difference, label', [
+    ('no-notes', 'no measured bookkeeping explains the tool doubt'),
+    ('footer', idle.WATCH_SCREEN), ('shell', idle.WATCH_EXTRA),
+    ('composer', 'the composer could not be read'),
+    ('process', idle.WATCH_PROCESS), ('crew', 'inbox move exception requires a human seat'),
+    ('version', idle.WATCH_VERSION), ('notice-version', idle.NOTICE_VERSION),
+    ('empty-version', idle.EMPTY_VERSION), ('child', idle.WATCH_NOTICE + ': child doubt'),
+    ('remote', idle.WATCH_NOTICE + ': remote input request unproved'),
+])
+def test_inbox_refusal_is_published_without_wall_fallback(tmp_path, case, monkeypatch, entry, difference, label):
+    from quarterdeck import move_hold
+    rows = ARMED + BOOKKEEPING
+    if difference == 'no-notes':
+        rows = ARMED
+    if difference == 'empty-version':
+        rows = conversation(NOTE)
+    if difference in ('notice-version', 'child', 'remote'):
+        rows += [completion()]
+    path = forms.record(tmp_path, rows)
+    if difference == 'child':
+        child = path.with_suffix('') / 'subagents' / 'agent-unread.jsonl'
+        child.parent.mkdir(parents=True)
+        child.write_text('incomplete')
+    footer = {'footer': '  unrecognized footer', 'shell': SINGLE.replace('1 shell', '2 shells')}.get(difference, SINGLE)
+    made = inbox_case(case, path, bottom=footer, version='2.1.357' if difference.endswith('version') else NEW,
+                      human=difference != 'crew', alone=difference != 'process')
+    if difference == 'no-notes':
+        from dataclasses import replace
+        made.seat.harness.state = lambda record: replace(claude.state(record), pending_tools=None)
+    if difference == 'composer':
+        made.shown = None
+    if difference == 'remote':
+        # Exercise forwarding independently. An actual new remote turn can hold earlier.
+        made.seat.harness.inbox_view = lambda *args: (None, 'remote input request unproved')
+
+    def forbidden(*args):
+        pytest.fail('an inbox refusal reached another wall allowance')
+
+    monkeypatch.setattr(service.Service, '_background_notices_proved', forbidden)
+    monkeypatch.setattr(service.Service, '_closed_history_proved', forbidden)
+    assert dispatch(made, monkeypatch, entry) == []
+    seat = made.seat
+    assert move_hold.reading(seat) == label
+    if entry == 'select':
+        runtime = seat.ship.runtime
+        request = request_queue.enqueue(runtime, 'select', dict(seat=seat.name, pool='pool-oak',
+                                                              origin=request_queue.launch_binding(seat)))
+        request_queue.hold(request, request_queue.metadata(request), *made.svc.request_wait)
+        row, = request_queue.pending(runtime, seat.name)
+        assert label in request_queue.describe(row)
+    else:
+        reason, observed = move_hold.wall_reading(seat)
+        assert observed and label in reason
+
+
+def test_the_watch_alone_cannot_explain_an_unknown_tool_reading(tmp_path):
+    from dataclasses import replace
+    path = forms.record(tmp_path, ARMED)
+    held = replace(claude.state(path), pending_tools=None)
+    assert claude.ClaudeHarness().inbox_view(path, SimpleNamespace(version=NEW), held) == (
+        None, 'no measured bookkeeping explains the tool doubt')
+
+
+@pytest.mark.parametrize('notes', [[plain_marked_read()], [NOTE]])
+def test_completion_was_vetoed_before_the_queue_override(tmp_path, notes):
+    path = forms.record(tmp_path, ARMED + notes)
+    assert claude.state(path).pending_tools is None
+    forms.record(tmp_path, ARMED + notes + [completion()])
+    state = claude.state(path)
+    assert state.queue_error == idle.OWN_WATCH_NOTICE and state.own_watch_completion is None
+    view, reason = claude.ClaudeHarness().inbox_view(path, SimpleNamespace(version=NEW), state)
+    assert reason is None and view.own_watch_completion == forms.AT + timedelta(seconds=1)
+
+
+@pytest.mark.parametrize('entry', ENTRIES)
+@pytest.mark.parametrize('form', ['armed', 'notice', 'empty'])
+@pytest.mark.parametrize('changed', [False, True])
+def test_inbox_move_rechecks_before_retirement_and_resumes_the_joined_record(
+        tmp_path, monkeypatch, entry, form, changed):
+    """Real request, wall, Seat.failover_to and down. Only the terminal, process, provider and startup are inert."""
+    from dataclasses import replace
+    from quarterdeck import credential, provenance, quota, record_owner, seat as seatmod
+    from quarterdeck.seat import Launched, Seat
+    from quarterdeck.ship import Pool, SeatSpec, Session, Ship
+    from quarterdeck.tmux import Pane
+
+    names = ('first', 'second')
+    pools = {name: Pool(name, 'anthropic') for name in names}
+    spec = SeatSpec('quill', 'office', 'worker', 'claude', names, model='synthetic',
+                    sandbox=False, pool_choices={name: {} for name in names})
+    ship = Ship(tmp_path / 'ship', 'synthetic', 'operator', tmp_path, pools,
+                {'office': Session('office', 'Synthetic', human=True)}, {spec.name: spec})
+    pane = Pane('%1', 'Synthetic', spec.name, 1201, 100, 40, False, False, None)
+    footer = SINGLE if form == 'armed' else NOTHING
+    live = SimpleNamespace(pane=pane, shown=text(footer))
+    actions = []
+
+    def retire(ident, *, expected_pid):
+        assert (ident, expected_pid) == (pane.id, pane.pid)
+        actions.append('retire')
+        live.pane = None
+
+    tmux = SimpleNamespace(pane=lambda ident: live.pane if live.pane and live.pane.id == ident else None,
+                           capture=lambda *args, **kwargs: live.shown, kill_window=retire)
+    seat = Seat(ship, spec, tmux)
+    seat.home.mkdir(parents=True)
+    seat.move_to('first')
+    path = seat.home / 'projects' / 'workspace' / f'{forms.SESSION}.jsonl'
+    path.parent.mkdir(parents=True)
+    rows = conversation(NOTE) if form == 'empty' else ARMED + BOOKKEEPING
+    if form == 'notice':
+        rows += [completion()]
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    when = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    before = Launched(pane.id, pane.pid, when, 'first', None, [seat.harness.program], NEW, 'claude',
+                      start=str(pane.pid), provider_route=provenance.provider_route(seat.pool))
+    before.write(seat.trusted / trusted_files.LAUNCH)
+    (seat.trusted / trusted_files.RECORD).write_text(str(path))
+    record_owner.register(seat.trusted, path, 'claude')
+    assert seat.record() == path
+    original = seat._final_down_binding
+
+    def final(launched):
+        assert post.admission_owner(ship.runtime, seat.name) is not None
+        assert callable(seat._pool_recheck)
+        actions.append('check')
+        if changed:
+            live.shown = text(footer, box='❯ Synthetic draft')
+        original(launched)
+
+    def start(resume, *, observation=None, target=None):
+        assert resume and target.id == forms.SESSION and target.record == path
+        actions.append('resume')
+        live.pane = replace(pane, id='%2', pid=1202)
+        replace(before, pane=live.pane.id, pid=live.pane.pid, pool=seat.pool.name, resume=target.id).write(
+            seat.trusted / trusted_files.LAUNCH)
+        return 'synthetic resume'
+
+    monkeypatch.setattr(seat, '_final_down_binding', final)
+    monkeypatch.setattr(seat, '_up', start)
+    monkeypatch.setattr(seat, '_observe_selection', lambda *_: ('synthetic', None))
+    monkeypatch.setattr(credential, 'reseed', lambda *args, **kwargs: [])
+    monkeypatch.setattr(seatmod, 'process_start', lambda pid: str(pid))
+    monkeypatch.setattr(seatmod, 'process_alive', lambda *args: False)
+    monkeypatch.setattr(service.machine, 'processes', lambda: {})
+    monkeypatch.setattr(service, 'seats', lambda *args: [seat])
+    monkeypatch.setattr(quota, 'current_walled', lambda *args: True)
+    monkeypatch.setattr(quota, 'candidate_pools', lambda target: ['second'])
+    for method in ('current', 'alone', 'completed'):
+        monkeypatch.setattr(inbox_watch, method, lambda *args: True)
+    svc = service.Service(ship, tmux)
+    monkeypatch.setattr(svc, 'seat', lambda name: seat)
+    monkeypatch.setattr(svc, 'resolved_seats', lambda **kwargs: [seat])
+    monkeypatch.setattr(svc, 'known_open', lambda *_: True)
+    try:
+        if entry == 'select':
+            request = request_queue.enqueue(ship.runtime, 'select', dict(
+                seat=seat.name, pool='second', origin=request_queue.launch_binding(seat)))
+            svc.requests()
+            if changed:
+                assert request.exists() and request_queue.metadata(request)['select_wait']
+        else:
+            svc.failover()
+        assert not hasattr(seat, '_pool_recheck')
+        if changed:
+            assert actions == ['check'] and live.pane == pane
+            assert seat.pool.name == 'first' and seat.launched().pid == pane.pid
+        else:
+            assert actions == ['check', 'retire', 'resume']
+            assert seat.pool.name == 'second' and seat.launched().resume == forms.SESSION
+    finally:
+        svc.ledger.close()

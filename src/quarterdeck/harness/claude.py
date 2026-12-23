@@ -5222,7 +5222,9 @@ class _InboxExecution(_MarkedReadExecution):
             return 'child doubt'
         if state.pending_tools is None and getattr(state, 'own_watch_completion', None) is None:
             return getattr(state, '_background_blocker', 'unresolved background task')
-        if (not self.notes or self.root_version != LINKED_VERSION
+        if not self.notes:
+            return 'no measured bookkeeping explains the tool doubt'
+        if (self.root_version != LINKED_VERSION
                 or state.turn_open is not False or state.queued != () or state.queue_error != original.queue_error
                 or state.open_tool is not None or state.active_tools != original.active_tools
                 or state.last_input_at != original.last_input_at or state.completed_turns != original.completed_turns):
@@ -6447,6 +6449,12 @@ class ClaudeHarness(Harness):
     background_versions = frozenset(BOTTOM_LINES)
     # The new footer reports its shell count. It cannot settle unknown record evidence.
     background_rest_versions = background_versions - {LINKED_VERSION}
+
+    @staticmethod
+    def extra_shells(screen: Screen) -> bool:
+        """A refusal only. A plural shell count cannot prove the single watch."""
+        return re.fullmatch(r"  ⏵⏵ bypass permissions on · (?:[2-9]|[1-9][0-9]+) shells(?: · ↓ to manage)?",
+                            screen.text.rstrip().split("\n")[-1]) is not None
 
     def background(self, screen: Screen, version: str | None) -> tuple[tuple[str, int], ...] | None:
         form = BOTTOM_LINES.get(version)
