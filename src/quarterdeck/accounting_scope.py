@@ -246,6 +246,7 @@ class Partitions:
         self.marks, self.listed, self.owners = {}, {}, {}
         self.retained = {}  # physical keys proved at the stitch, separate from the inventory and ledger
         self.seats, self.dirty = set(), set()
+        self.duplicate = False
         self.read = set()  # the seats the current job read whole: those its collect did not skip
         self.due = 0.0
         self.pending = None  # a full job some seats moved under, waiting for its retries (stitch)
@@ -360,7 +361,7 @@ class Partitions:
         self.pending = dict(runtime=runtime, readings=[(before, after, kept, own, True)], discarded=0,
                             scopes=[scopes], post_names=post_names(runtime), owners=[self.owners],
                             sources=self.sources, retry=set(moved), reset=False,
-                            inventory=set(self.sources), raw=[self.raw])
+                            inventory=set(self.sources), raw=[self.raw], duplicate=self.duplicate)
 
     def discard_retry(self, own):
         """A retry that was itself reset: it certifies nothing, but its own ledger writes are the job's, not another
@@ -374,6 +375,7 @@ class Partitions:
         """A retry of moved seats read them whole: its readings certify those seats' records. A seat its read failed
         for was not read whole: the retry certifies nothing of it, and its records go dirty at the stitch."""
         if self.pending is not None and before is not None and after is not None:
+            self.pending['duplicate'] |= self.duplicate
             if set(scope) != self.read:
                 self.pending['partial'] = True
             self.pending['readings'].append((before, after, set(scope) & self.read, own, False))
@@ -630,6 +632,7 @@ class Partitions:
             owners[str(Path(os.path.abspath(path)))].add(seat)
         listed = {path: frozenset(names) for path, names in owners.items()}
         self.read = {item['name'] for item in inventory}
+        self.duplicate = len(self.read) != len(inventory)
         if scope is None:
             self.retained = {}
             self.listed = listed

@@ -120,7 +120,9 @@ def test_one_unstable_or_ambiguous_key_denies_the_exception(earlier, case):
     require_full(e)
 
 
-@pytest.mark.parametrize('case', ['complete', 'marked', 'skipped', 'reset', 'post', 'before-collect', 'epoch'])
+@pytest.mark.parametrize('case', [
+    'complete', 'marked', 'skipped', 'reset', 'post', 'active-post', 'retried-post', 'before-collect', 'epoch',
+])
 def test_child_compares_real_historical_scopes_without_a_historical_reader(tmp_path, monkeypatch, case):
     svc, changed, other = two_seats(tmp_path, monkeypatch)
     path = svc.runtime / 'earlier'
@@ -162,8 +164,10 @@ def test_child_compares_real_historical_scopes_without_a_historical_reader(tmp_p
         assert driver.invalid == driver.retry_seats == {changed.name}
         initial = driver.scopes[FORMER]
         assert initial and calls == [{changed.name, other.name}]
-        if case == 'post':
-            svc.store.new('order', 'ordinary-supervisor', FORMER, 'synthetic change')
+        previous = driver.scopes.copy()
+        recipients = {'post': FORMER, 'active-post': other.name, 'retried-post': changed.name}
+        if case in recipients:
+            svc.store.new('order', 'ordinary-supervisor', recipients[case], 'synthetic change')
         finish(driver, svc)
         if case == 'reset':
             assert driver.retry_seats == {changed.name}
@@ -180,8 +184,19 @@ def test_child_compares_real_historical_scopes_without_a_historical_reader(tmp_p
         if case == 'epoch':
             assert driver.epoch_mixed == driver.full_generation
             assert db.execute('SELECT * FROM accounting_completion').fetchall() == []
-        if case in ('complete', 'marked'):
+        if case in recipients:
+            assert {name for name in previous if previous[name] != driver.scopes[name]} == {recipients[case]}
+        if case in ('complete', 'marked', 'active-post', 'retried-post'):
             assert driver.gate.previous['stitched'] == 1 and p.marks[str(path)]
+            assert p.certified == {other.name: previous[other.name], changed.name: driver.scopes[changed.name]}
+            if case == 'active-post':
+                assert p.dirty_seats == {other.name}
+                assert driver.gate.allowed(svc) and driver.gate.scope == {other.name}
+                saved = p.marks[str(path)]
+                finish(driver, svc)
+                assert driver.scope == calls[-1] == {other.name} and len(calls) == 3
+                assert p.certified[other.name] == driver.scopes[other.name] != previous[other.name]
+                assert p.marks[str(path)] == saved and not p.dirty_seats
             assert not driver.gate.allowed(svc)
         else:
             assert not driver.gate.previous['stitched'] and p.baseline is None and not p.marks
@@ -189,3 +204,30 @@ def test_child_compares_real_historical_scopes_without_a_historical_reader(tmp_p
     finally:
         driver.close()
         svc.ledger.close()
+
+
+@pytest.mark.parametrize('leg', ['full', 'retry'])
+@pytest.mark.parametrize('case', ['missing', 'empty', 'duplicate'])
+def test_history_requires_complete_current_comparisons_and_inventory(earlier, monkeypatch, leg, case):
+    e, _ = earlier
+    def incomplete():
+        if case == 'duplicate':
+            e.inventory.append(e.inventory[0])
+        else:
+            values = stitched.scopes_of(e.gate)
+            if case == 'missing':
+                del values[BETA]
+            else:
+                values[BETA] = ''
+            monkeypatch.setattr(stitched, 'scopes_of', lambda gate: values)
+
+    def restore():
+        if case == 'duplicate':
+            e.inventory.pop()
+        else:
+            monkeypatch.setattr(stitched, 'scopes_of', lambda gate: {**scopes_of(gate), FORMER: 'constant'})
+
+    if leg == 'full':
+        incomplete()
+    full_then_retry(e, between=[restore if leg == 'full' else incomplete])
+    require_full(e)

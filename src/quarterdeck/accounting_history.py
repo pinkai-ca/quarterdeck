@@ -245,22 +245,26 @@ def stable(partitions, pending):
         return {}
     if any(r.raw != first.raw for r in span) or any(raw != first.raw for raw in pending['raw']):
         return None
-    if not first.history or pending['reset'] or pending.get('partial') or len(readings) < 2:
+    if not first.history or pending['duplicate'] or pending['reset'] or pending.get('partial') or len(readings) < 2:
         return {}
     seats = partitions.seats
-    if ({row[0] for row in first.inputs[1]} != seats
-            or set().union(*(leg[2] for leg in readings[1:])) != pending['retry']
-            or set().union(*(leg[2] for leg in readings)) != seats):
+    coverage = Counter(name for leg in readings for name in leg[2])
+    if (Counter(row[0] for row in first.inputs[1]) != Counter(seats)
+            or coverage != Counter(seats) or seats - readings[0][2] != pending['retry']):
         return {}
     scopes = pending['scopes']
-    if any(not scope for scope in scopes):
+
+    def known(scope, name):
+        return isinstance(scope, dict) and isinstance(scope.get(name), str) and bool(scope[name])
+
+    # Each seat must have a scope on every leg. Current readers can replay changes:
+    # record_scopes compares their last whole read with the final child's digest.
+    if len(scopes) != len(readings) or any(not known(s, name) for s in scopes for name in seats):
         return {}
 
     def fixed(name):
-        return bool(scopes[0].get(name)) and all(s.get(name) == scopes[0][name] for s in scopes)
+        return all(known(s, name) and s[name] == scopes[0][name] for s in scopes)
 
-    if not all(fixed(name) for name in seats):
-        return {}
     # The global gate already checks endpoints. A change and return at an intervening boundary
     # must also bar borrowing the full job's observation for a historical seat.
     if any(r.inputs[1:] != first.inputs[1:] or r.sql[:2] != first.sql[:2] or r.sql[3:] != first.sql[3:]
