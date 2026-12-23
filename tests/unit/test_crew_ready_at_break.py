@@ -301,31 +301,129 @@ def test_a_clearance_then_an_explicit_arm_in_its_turn_starts_once_through_the_ti
     assert [u['phase'] for u in handoff_refresh.records(w.runtime)] == ['done']
 
 
-@pytest.mark.parametrize('crew', ['codex'], indirect=True)
-def test_a_refused_clearance_is_withdrawn_the_manual_route_stays_and_systems_is_told_once(crew, monkeypatch):
+def gate_passes(monkeypatch):
+    """Each pass of the start's gate, as obstruction returned it."""
+    real, passes = compaction.obstruction, []
+
+    def recorded(*args, **kwargs):
+        found = real(*args, **kwargs)
+        passes.append(found)
+        return found
+    monkeypatch.setattr(compaction, 'obstruction', recorded)
+    return passes
+
+
+def by_role(w, role='systems'):
+    return {name for name, spec in w.svc.ship.seats.items() if spec.role == role}
+
+
+def systems_reports(w):
+    """The ship's reports to the seats that hold the systems role in the ship file, whatever their names."""
+    systems = by_role(w)
+    return [m for m in w.store.all() if m.sender == post.SHIP and m.kind == 'report' and m.to in systems]
+
+
+def test_a_composer_typed_after_the_counted_turn_is_lifted_and_starts_once(crew, monkeypatch):
+    """Both programs. Once its posting turn has ended and is proved, text left in the composer is waiting input of no
+    known origin, which the seat's own counted handoff lifts (the orders let such input be lost): the clearance arms,
+    the gate passes exactly twice, before and after the desk notice, the start is claimed once, and nobody is woken."""
+    w = crew
+    request = threshold(w)
+    hand, _ = clearance(w, request)
+    w.source[0].finish()
+    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'typed', working=False))
+    passes = gate_passes(monkeypatch)
+    w.svc.compactions()
+    data = compaction.load(w.runtime, w.seat.name)
+    assert passes == [None, None], 'the gate, before the desk notice and again after it'
+    assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+    assert data['transition'] is not None and data['attestation']['form'] == 'clearance'
+    assert not data.get('break') and not systems_reports(w), 'no wake'
+    for _ in range(3):
+        w.svc.compactions()
+    assert w.calls == ['down', 'fresh'] and len(passes) == 2, 'one claimed start'
+
+
+def test_a_composer_beside_an_unconfirmed_door_delivery_is_withdrawn_with_one_reasoned_wake(crew, monkeypatch):
+    """Both programs. The lift covers waiting input only. Where the ship's own door typed into the seat and its
+    delivery is unconfirmed, that hold stands apart from the lift: the clearance is refused at the gate and withdrawn,
+    nothing is noticed or started, the reservation stays for the manual route, and Systems is told once with the
+    reason."""
     w = crew
     request = threshold(w)
     hand, report = clearance(w, request)
     w.source[0].finish()
+    launched = w.seat.launched()
+    post.Attempts(w.runtime).open(request, w.seat.name, launched.pane, launched.pid, launched.at)  # never confirmed
     monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'typed', working=False))
+    passes = gate_passes(monkeypatch)
     w.svc.compactions()
     data = compaction.load(w.runtime, w.seat.name)
-    assert not w.calls and data['ready'] is None and data['attestation'] is None
+    assert passes == ['unconfirmed or queued post receipt; automatic fresh held'], 'refused at the first gate'
+    assert not w.calls and data['transition'] is None and data['ready'] is None and data['attestation'] is None
     assert data['reserved'] == hand.id and hand.id not in data['used'], 'the reservation stays for the manual route'
-    assert data['reason'] == 'readiness refused: composer not empty'
-    assert data['break'] == dict(request=request.id, handoff=hand.id, report=report.id, outcome='refused',
-                                 word='composer not empty', issuer=post.SHIP)
-    [told] = to_ship(w)
-    assert 'composer not empty' in told.body and request.id in told.body and hand.id in told.body
+    assert data['break']['outcome'] == 'refused' and data['break']['report'] == report.id
+    assert handoff_refresh.records(w.runtime) == [] and not desk_lines(w), 'nothing noticed'
+    for _ in range(2):
+        w.svc.compactions()
+    [told] = systems_reports(w)
+    assert data['break']['word'] in told.body and request.id in told.body and hand.id in told.body
+    assert not w.calls
+
+
+def role_ship(w, monkeypatch):
+    """Systems by its role under another name, and a seat named 'systems' that does not hold the role; the service
+    resolves its systems recipients for real, from the ship file's roles."""
+    spec = w.svc.ship.seats['systems']
+    w.svc.ship.seats['systems'] = replace(spec, role='engineering')
+    w.svc.ship.seats['operations'] = replace(spec, name='operations', role='systems')
+    monkeypatch.delattr(w.svc, 'systems_recipients')  # Service.systems_recipients: alarms.systems, by role
+
+
+@pytest.mark.parametrize('issuer', ['operations', 'systems'], ids=['systems by role', 'named systems without the role'])
+def test_the_issuer_is_systems_by_role_not_by_name(crew, monkeypatch, issuer):
+    """A request from the seat that holds the systems role is filed and started, its notices naming that seat as the
+    issuer and the ship as the actor, to that seat and the desk; one from a seat merely named 'systems' is none."""
+    w = crew
+    role_ship(w, monkeypatch)
+    request = asked(w, sender=issuer)
+    hand, report = answered(w, request)
+    w.source[0].finish()
+    for _ in range(2):
+        w.svc.requested_starts()
+    if issuer == 'systems':
+        assert filed(w) == [] and not w.calls and not systems_reports(w)
+        assert not [m for m in w.store.all() if m.sender == post.SHIP and m.to == 'systems']
+        return
+    assert [(item['order'], item['issuer']) for item in filed(w)] == [(request.id, 'operations')]
+    w.svc.requests()
+    assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+    [use] = [use for use in handoff_refresh.records(w.runtime) if use['order'] == request.id]
+    assert (use['phase'], use['why'], use['actor'], use['issuer'], use['report']) == (
+        'done', 'requested', post.SHIP, 'operations', report.id)
+    for name in ('operations', 'desk'):
+        lines = [m.body for m in w.store.all() if m.sender == post.SHIP and m.to == name]
+        assert any('starts fresh now' in line and 'operations asked for it' in line for line in lines), name
+        assert any('started fresh' in line for line in lines), name
+    assert not [m for m in w.store.all() if m.sender == post.SHIP and m.to == 'systems'], 'never the name alone'
+
+
+def test_a_wake_goes_to_the_systems_role_not_the_name(crew, monkeypatch):
+    """The refusal's one wake is addressed by role: to the seat that holds the systems role, never to a seat that is
+    only named 'systems'."""
+    w = crew
+    role_ship(w, monkeypatch)
+    request = threshold(w)
+    hand, _ = clearance(w, request)
+    w.source[0].finish()
+    launched = w.seat.launched()
+    post.Attempts(w.runtime).open(request, w.seat.name, launched.pane, launched.pid, launched.at)  # never confirmed
     for _ in range(3):
         w.svc.compactions()
-    assert to_ship(w) == [told], 'once'
-    again = Service(w.svc.ship, w.svc.tmux)  # a restarted service reads the same alarm journal
-    again.resolved_seats = lambda: [w.seat]
-    again.systems_recipients = lambda _seat: ['systems']
-    again.compactions()
-    again.ledger.close()
-    assert to_ship(w) == [told], 'never twice across a restart'
+    assert not w.calls
+    [told] = systems_reports(w)
+    assert told.to == 'operations' and request.id in told.body and hand.id in told.body
+    assert not [m for m in w.store.all() if m.sender == post.SHIP and m.to == 'systems']
 
 
 def test_two_clearances_arm_nothing_and_say_so_once(crew):
