@@ -578,7 +578,11 @@ class Partitions:
             self.unrouted = dirty
             retired = {name: proof for name, proof in first.retired.items()
                        if all(r.retired.get(name) == proof for a, b, *_ in readings for r in (a, b))}
-            self.claim_counts = accounting_history.split(self, dirty - parents, retired, last.retained)
+            mixed, unknown = set(), set()
+            for before, after, *_ in readings:
+                mixed.update(before.mixed, after.mixed)
+                unknown.update(before.unknown, after.unknown)
+            self.claim_counts = accounting_history.split(self, dirty - parents, retired, last.retained, mixed, unknown)
             return self.refuse_records(causes)
         # The post, seat by seat: each seat is certified at the scope its own reading's child used, and the newest
         # child's scopes say which seats the post has moved since. The certificate's post stands only at the stamps

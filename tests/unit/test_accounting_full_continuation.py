@@ -127,6 +127,9 @@ def test_active_record_scope_yields_to_the_full_backstop(tmp_path, monkeypatch):
         monkeypatch.setattr(driver, 'start', start)
         finish(driver, svc)
         assert driver.scope is None and not svc.ledger.catching_up()
+        assert driver.gate.decision['backstop'] == driver.gate.decision['previous-job']['backstop'] == 1
+        assert 'lost-certificate-after-scoped-reset' not in driver.gate.decision
+        assert 'no-completed-certificate' not in driver.gate.decision
         assert driver.full_generation > scoped_generation
         assert driver.gate.partitions.due > time.monotonic()
     finally:

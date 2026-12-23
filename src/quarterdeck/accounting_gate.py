@@ -35,6 +35,8 @@ class Reading:
     absences: frozenset = field(default=frozenset(), repr=False, compare=False)  # (exclusive watch, missing key)
     retired: dict = field(default_factory=dict, compare=False, repr=False)
     raw: frozenset = field(default=frozenset(), compare=False, repr=False)
+    mixed: frozenset = field(default=frozenset(), compare=False, repr=False)
+    unknown: frozenset = field(default=frozenset(), compare=False, repr=False)
     history: dict = field(default_factory=dict, compare=False, repr=False)
 
 
@@ -265,11 +267,15 @@ class Gate:
         if reading is None:
             return {}
         keys = p.unrouted - {parent for parent, _ in reading.absences}
-        names = {name for owners in p.listed.values() for name in owners} - p.seats
-        proof = accounting_history.retirements(service, reading, names)
-        return accounting_history.split(p, keys, proof, reading.retained)
+        locations = dict(reading.retained)
+        claims = {(key, owner) for key, owners in p.listed.items()
+                  if locations.get(key, key) in keys or locations.get(key, key) + '-wal' in keys
+                  for owner in owners - p.seats}
+        proof = accounting_history.retirements(service, reading, {name for _, name in claims})
+        _, mixed, unknown = accounting_history.corroborate(service.ledger.db, claims, locations)
+        return accounting_history.split(p, keys, proof, reading.retained, mixed, unknown)
 
-    def reject(self):
+    def reject(self, *, backstop=False):
         self.previous = dict(completed=0, rejected=1, begin_valid=int(self.started is not None),
                              begin=evidence(None, None, self.begin_issues))
         self.completed = self.started = None
@@ -277,8 +283,7 @@ class Gate:
         if self.partitions is not None:
             self.partitions.reject()
             self.previous['partition-certified'] = 0
-            if self.job_scope is not None and not self.job_retry:
-                self.previous['lost-certificate-after-scoped-reset'] = 1
+            self.previous['backstop' if backstop else 'no-completed-certificate'] = 1
 
     def allowed(self, service, *, retry=False):
         self.scope = None
@@ -297,7 +302,7 @@ class Gate:
                 reason = ('no-completed-certificate' if p.baseline is None else
                           'catch-up' if self.catching_up(service) else 'backstop')
                 if reason == 'no-completed-certificate':
-                    for cause in ('changed-claims-without-route', 'lost-certificate-after-scoped-reset'):
+                    for cause in ('backstop', 'changed-claims-without-route', 'lost-certificate-after-scoped-reset'):
                         if cause in self.previous:
                             reason = cause
                             break
@@ -323,6 +328,8 @@ class Gate:
                 self.decision['changed-claims-without-route'] = 1
                 if counts := self.route_counts(service, reading):
                     self.decision['claim-counts'] = counts
+            elif self.scope is None:
+                self.decision['no-completed-certificate'] = 1  # this reading cannot reuse the baseline
             if post_only:
                 self.decision['post-scopes'] = 1
             if due and allowed:
@@ -389,14 +396,15 @@ class Gate:
         if self.started and self.started.history and self.started.inputs[4] != service.accounting_epoch:
             self.started = replace(self.started, history={})  # the child will read under another epoch
         if self.partitions is not None and self.job_scope is not None and not self.job_retry:
-            chosen = self.partitions.choose(self.started, time.monotonic(), catching_up=self.catching_up(service))
+            now = time.monotonic()
+            chosen = self.partitions.choose(self.started, now, catching_up=self.catching_up(service))
             if chosen is not None and self.held:
                 chosen = chosen | self.held  # the seats allowed() added for their due holds
             if chosen != self.job_scope:
                 counts = self.route_counts(service, self.started) if self.partitions.unrouted else {}
-                self.reject()
+                self.reject(backstop=self.partitions.baseline is not None and now >= self.partitions.due)
                 if self.partitions.unrouted:
-                    self.previous.pop('lost-certificate-after-scoped-reset', None)
+                    self.previous.pop('no-completed-certificate', None)
                     self.previous['changed-claims-without-route'] = 1
                     if counts:
                         self.previous['claim-counts'] = counts
@@ -407,7 +415,8 @@ class Gate:
         if self.started is not None:
             self.own_changes += after - max(before, self.started.sql[2])
 
-    def finish(self, service, step_before, *, full, committed=True, moved=(), emptied=False, scopes=None):
+    def finish(self, service, step_before, *, full, committed=True, moved=(), emptied=False, scopes=None,
+               reset=False):
         """``moved``: the seats a full job found moved, whose continuation retries them; ``emptied``: this retry
         emptied that continuation, so every seat has now been read whole once (Partitions.stitch); ``scopes``: every
         seat's attribution scope at the post the job's child read (Partitions.record_scopes)."""
@@ -468,8 +477,12 @@ class Gate:
                 split = self.partitions.claim_counts if emptied else self.route_counts(service, after)
                 if split:
                     self.previous['claim-counts'] = split
-            elif self.job_scope is not None and not self.job_retry and self.partitions.baseline is None:
-                self.previous['lost-certificate-after-scoped-reset'] = 1
+            elif self.partitions.baseline is None and not moved and (not self.job_retry or emptied):
+                # Only the Driver knows whether identity validation reset an ordinary scope.
+                if reset and self.job_scope is not None and not self.job_retry:
+                    self.previous['lost-certificate-after-scoped-reset'] = 1
+                else:
+                    self.previous['no-completed-certificate'] = 1
             if self.partitions.refusal and not stitched and emptied:
                 self.previous['stitch-refused'] = list(self.partitions.refusal)
                 if self.partitions.refusal_counts:

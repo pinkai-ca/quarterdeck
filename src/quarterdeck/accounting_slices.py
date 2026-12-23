@@ -362,9 +362,9 @@ class Driver:
         """Collect retired children without waiting for one that is still exiting."""
         self.reaping[:] = [child for child in self.reaping if child.poll() is None]
 
-    def close(self) -> bool:
+    def close(self, *, backstop=False) -> bool:
         """Close the parent's writer resources and say whether all its children were reaped."""
-        self.gate.reject()
+        self.gate.reject(backstop=backstop)
         self.full_generation += 1
         self.full_continuation = self.continuing = None
         self.retry_generation = None
@@ -634,7 +634,7 @@ class Driver:
                 self.gate.finish(service, self.step_changes, full=self.scope is None and not self.invalid
                                  and not service.ledger.catching_up(),
                                  committed=not self.invalid and not service.ledger.catching_up(),
-                                 moved=moved, emptied=emptied, scopes=self.scopes)
+                                 moved=moved, emptied=emptied, scopes=self.scopes, reset=bool(self.invalid))
         return not self.active
 
     def step(self, service, *, seconds=None, wait=True):
@@ -650,10 +650,10 @@ class Driver:
             self.reap()  # even a gated step retires the previous pass's exiting child
             if (self.active and self.scope is not None
                     and self.continuing is None
-                    and (self.gate.full_due() or service.ledger.catching_up())):
+                    and ((due := self.gate.full_due()) or service.ledger.catching_up())):
                 # Each prior slice is already committed. Discard only the remaining
                 # private plan, so a long scoped job cannot postpone the full scan.
-                self.close()
+                self.close(backstop=due)
                 self.active = False
                 self.inventory = self.observations = None
                 self.incoming.clear()

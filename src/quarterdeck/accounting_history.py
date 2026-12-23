@@ -63,6 +63,10 @@ def retired(runtime, name):
     return None
 
 
+def known_owner(name):
+    return isinstance(name, str) and name != UNKNOWN and valid_name(name)
+
+
 def retirements(service, reading, names):
     """Only a known declaration and a local launch check can exclude an outside reader."""
     if not names or reading is None:
@@ -86,7 +90,7 @@ def retirements(service, reading, names):
         return {}
     result = {}
     for name in candidates:
-        if not isinstance(name, str) or name == UNKNOWN or not valid_name(name):
+        if not known_owner(name):
             continue
         try:
             proof = retired(service.runtime, name)
@@ -97,7 +101,7 @@ def retirements(service, reading, names):
     return result
 
 
-def split(partitions, keys, retired, bindings=()):
+def split(partitions, keys, retired, bindings, mixed, unknown):
     """One count per actual outside key. A direct WAL collision counts once as a mixed record."""
     logical = {path + suffix: source + suffix for source, path in bindings for suffix in ('', '-wal')}
     counts = {}
@@ -109,11 +113,12 @@ def split(partitions, keys, retired, bindings=()):
         if not counts:
             counts = {f'{group}-{role}': 0 for group in ('retired', 'mixed', 'outside') for role in ('record', 'wal')}
         direct = key in partitions.listed
-        if (len(owners) != 1 or direct and key.endswith('-wal') and key[:-4] in partitions.listed
+        if (key in mixed or sum(known_owner(owner) for owner in owners) > 1
+                or direct and key.endswith('-wal') and key[:-4] in partitions.listed
                 or physical != key and physical in partitions.owners):
             group = 'mixed'
         else:
-            group = 'retired' if owners <= retired.keys() else 'outside'
+            group = 'retired' if key not in unknown and owners <= retired.keys() else 'outside'
         counts[group + ('-record' if direct else '-wal')] += 1
     return counts
 
@@ -129,31 +134,66 @@ def outside(rows, runtime, readers):
                      if name not in readers and os.path.abspath(key).startswith(prefix))
 
 
-def corroborate(db, keys):
-    """Check the other ownership sources used by SourceSeats, in batches by exact ledger key."""
-    evidence = defaultdict(set)
+def corroborate(db, claims, locations):
+    """Batch the other SourceSeats evidence. Keep disagreement separate from unreadable evidence."""
+    related = set()
+    for key, _ in claims:
+        for path in (key, locations.get(key, key)):
+            related.update((path, path + '-wal'))
+            if path.endswith('-wal'):
+                related.add(path[:-4])
+    if not related:
+        return {}, frozenset(), frozenset()
+    keys = sorted(related)
+    evidence, unread = defaultdict(set), set()
     for table in ('records', 'record_launches', 'launch_harnesses', 'launch_prices',
                   'unread_spans', 'unread_projection_spans', 'record_accounting'):
-        columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
-        if not columns:
-            continue
-        checkpoint = table == 'record_accounting'
-        field = 'evidence' if checkpoint else 'seat'
-        fields = ','.join([field, *(key for key in ('at', 'pool', 'harness') if key in columns)])
-        for offset in range(0, len(keys), 400):
-            batch = keys[offset:offset + 400]
-            params = ','.join('?' for _ in batch)
-            query = f'SELECT record,{fields} FROM {table} WHERE record IN ({params})'
-            for key, value, *identity in db.execute(query, batch):
-                if checkpoint:
-                    identity.append(value)
-                    item = json.loads(value)
-                    if (not isinstance(item, list) or len(item) != 5 or not item[1]
-                            or item[2] is not None or not item[4]):
-                        raise ValueError('unproved checkpoint')
-                    value = item[0]
-                evidence[key].add((table, value, *identity))
-    return evidence
+        try:
+            columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+            if not columns:
+                continue
+            checkpoint = table == 'record_accounting'
+            field = 'evidence' if checkpoint else 'seat'
+            fields = ','.join([field, *(key for key in ('at', 'pool', 'harness') if key in columns)])
+            for offset in range(0, len(keys), 400):
+                batch = keys[offset:offset + 400]
+                params = ','.join('?' for _ in batch)
+                query = f'SELECT record,{fields} FROM {table} WHERE record IN ({params})'
+                for key, value, *identity in db.execute(query, batch):
+                    if checkpoint:
+                        identity.append(value)
+                        try:
+                            item = json.loads(value)
+                        except (ValueError, TypeError, RecursionError):
+                            item = None
+                        if (not isinstance(item, list) or len(item) != 5 or not item[1]
+                                or item[2] is not None or not item[4]):
+                            unread.add(key)
+                            continue
+                        value = item[0]
+                    if not known_owner(value):
+                        unread.add(key)
+                        continue
+                    evidence[key].add((table, value, *identity))
+        except (sqlite3.Error, ValueError, TypeError):
+            unread.update(keys)
+    mixed, unknown = set(), set()
+    for key, name in claims:
+        # A record claim extends to its WAL. A direct WAL collision concerns that key alone.
+        pair = (key, key + '-wal')
+        for path in {key, locations.get(key, key)}:
+            if path in unread or path + '-wal' in unread or path.endswith('-wal') and path[:-4] in unread:
+                unknown.update(pair)
+            others = {owner for _, owner, *_ in evidence.get(path, ())}
+            if known_owner(name):
+                others.add(name)
+            if len(others) > 1 or path != key and evidence.get(path):
+                mixed.update(pair)
+            if evidence.get(path + '-wal'):
+                mixed.add(pair[1])
+            if path.endswith('-wal') and evidence.get(path[:-4]):
+                mixed.add(key)
+    return evidence, frozenset(mixed), frozenset(unknown)
 
 
 def unaliased(key, stamp):
@@ -174,23 +214,13 @@ def observe(service, reading, rows):
     if not raw:
         return reading
     proof = retirements(service, reading, {name for _, name, _ in raw})
-    reading = replace(reading, raw=raw, retired=proof)
+    locations = dict(reading.retained)
+    extra, mixed, unknown = corroborate(service.ledger.db, {(key, name) for key, name, _ in raw}, locations)
+    reading = replace(reading, raw=raw, retired=proof, mixed=mixed, unknown=unknown)
     if not proof:
         return reading
-    locations = dict(reading.retained)
     destinations = Counter(locations.values())
     direct = Counter(os.path.abspath(key) for key, _, _ in rows)
-    related = set()
-    for key, name, _ in raw:
-        if name in proof:
-            for path in (key, locations.get(key, key)):
-                related.update((path, path + '-wal'))
-                if path.endswith('-wal'):
-                    related.add(path[:-4])
-    try:
-        extra = corroborate(service.ledger.db, sorted(related))
-    except (sqlite3.Error, ValueError, TypeError, RecursionError):
-        return reading
     stamps = dict(reading.inputs[0])
     classes = dict(reading.classes)
     identities = Counter(stamp[:2] for stamp in stamps.values() if stamp)
@@ -209,21 +239,17 @@ def observe(service, reading, rows):
             metadata[name] = entries
     history = {}
     for key, name, _ in raw:
-        if name not in metadata or os.path.abspath(key) != key or direct[key] != 1:
+        if name not in metadata or key in unknown or os.path.abspath(key) != key or direct[key] != 1:
             continue
         path = locations.get(key, key)
         aliases = {key, path}
         if key in destinations or destinations[path] > 1:
             continue  # a retained destination cannot also establish an independent claim
-        if path != key and (path in direct or extra.get(path)):
+        if key in mixed or key + '-wal' in mixed or path != key and path in direct:
             continue
-        if any(alias + '-wal' in direct or extra.get(alias + '-wal')
-               or alias.endswith('-wal') and (alias[:-4] in direct or extra.get(alias[:-4]))
-               for alias in aliases):
+        if any(alias + '-wal' in direct or alias.endswith('-wal') and alias[:-4] in direct for alias in aliases):
             continue
         claims = frozenset(extra.get(key, ()))
-        if any(owner != name for _, owner, *_ in claims):
-            continue
         pair = (path, path + '-wal')
         if (classes.get(path) != 'record' or classes.get(pair[1]) != '-wal'
                 or any(k in parents or k in young or k not in stamps for k in pair)):
