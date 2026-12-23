@@ -1104,3 +1104,143 @@ def test_a_generated_wake_checks_current_admission_record_and_composer(human_del
                    'receipt': 'receipt-time boundary ambiguous'}
         assert reasons[late] in outcome.detail
     assert final_waits and all(results is None for _, results in final_waits)
+
+
+# -- the delivery wait log costs the walk nothing: memory during it, one flush after its last seat -------------------
+
+def two_seats(tmp_path, monkeypatch, runtime=None):
+    """Two crew seats through the real walk, each with its own message: 'worker' finds its door closed while it is in
+    HELD, 'writer' takes its message at once. ORDER records each delivery, each journal step of the flush and each
+    line, as they happen."""
+    from quarterdeck import delivery_hold, delivery_wait
+    runtime = runtime or tmp_path / 'runtime'
+    seats = [SimpleNamespace(name=name, session=SimpleNamespace(human=False), is_up=True,
+                             ship=SimpleNamespace(runtime=runtime),
+                             launched=lambda: SimpleNamespace(at='2031-01-01T00:00:00+00:00'))
+             for name in ('worker', 'writer')]
+    svc = object.__new__(Service)
+    svc.ship = SimpleNamespace(runtime=runtime, forward={})
+    svc.runtime, svc.log_path = runtime, runtime / 'log' / 'service.jsonl'
+    svc.store, svc.attempts = post.Store(runtime), post.Attempts(runtime)
+    svc.withheld = {}
+    svc.resolved_seats = lambda: seats
+    order, held = [], {'worker'}
+
+    def deliver(subject, messages):
+        order.append(('deliver', subject.name))
+        for message in messages:
+            if subject.name in held:  # as _deliver_current notes a closed door
+                delivery_wait.note(svc, subject.name, message, 'activity unknown')
+                continue
+            attempt = svc.attempts.open(message, subject.name, '%1', 123, subject.launched().at)
+            svc.attempts.close(attempt, 'delivered')
+            delivery_wait.note_attempt(svc, subject.name, message, 'delivered')
+
+    def log(event, **data):
+        if event.startswith('delivery-wait'):
+            order.append(('log', event, data.get('seat')))
+        Service.log(svc, event, **data)
+    svc.deliver, svc.needs_human, svc.log = deliver, lambda subject: None, log
+    monkeypatch.setattr(delivery_hold, 'settle_expiry', lambda service, name: None)  # its own step, not this change's
+    for name in ('load', 'save', '_discover'):
+        real = getattr(delivery_wait, name)
+
+        def step(*args, _real=real, _name=name, **kwargs):
+            order.append(('io', _name, args[1] if _name != '_discover' else None))
+            return _real(*args, **kwargs)
+        monkeypatch.setattr(delivery_wait, name, step)
+    return SimpleNamespace(svc=svc, seats=seats, order=order, held=held, runtime=runtime)
+
+
+def lines_of(w):
+    return [(event, seat) for kind, event, seat in (row for row in w.order if row[0] == 'log')]
+
+
+def after_every_delivery(w):
+    """Every journal step and line of this change comes after the walk's last delivery."""
+    last = max(index for index, row in enumerate(w.order) if row[0] == 'deliver')
+    return all(index > last for index, row in enumerate(w.order) if row[0] in ('io', 'log'))
+
+
+def test_two_seats_no_journal_or_line_between_deliveries_and_none_for_an_idle_seat(tmp_path, monkeypatch):
+    w = two_seats(tmp_path, monkeypatch)
+    w.svc.store.new('order', 'operator', 'worker', 'a task behind a closed door')
+    w.svc.store.new('order', 'operator', 'writer', 'a task taken at once')
+    w.svc.deliveries()
+    assert [row[1] for row in w.order if row[0] == 'deliver'] == ['worker', 'writer']
+    assert after_every_delivery(w), 'nothing of the log between one seat and the next'
+    assert all(row[2] != 'writer' for row in w.order if row[0] in ('io', 'log')), 'the idle seat is never touched'
+    assert lines_of(w) == [('delivery-wait', 'worker')]
+    w.order.clear()
+    w.held.clear()
+    w.svc.deliveries()
+    assert after_every_delivery(w) and lines_of(w) == [('delivery-wait-end', 'worker')]
+    from quarterdeck import delivery_wait
+    assert not delivery_wait.path(w.runtime, 'worker').exists(), 'its last entry closed'
+    w.order.clear()
+    w.svc.deliveries()
+    assert [row for row in w.order if row[0] in ('io', 'log')] == [], 'nothing open, nothing deferred: no I/O at all'
+
+
+def test_a_drain_between_seats_adds_to_the_pass_and_never_flushes_inside_the_walk(tmp_path, monkeypatch):
+    w = two_seats(tmp_path, monkeypatch)
+    w.svc.store.new('order', 'operator', 'worker', 'a task that waits, then is taken in the drain')
+    w.svc.store.new('order', 'operator', 'writer', 'a task taken at once')
+    drained = []
+
+    def checkpoint(self, duty):  # the walk's mail checkpoint, draining the first seat again between seats
+        if not drained:
+            drained.append(True)
+            w.held.clear()
+            self.deliveries(only=w.seats[0])
+    monkeypatch.setattr(Service, 'mail_checkpoint', checkpoint)
+    w.svc.deliveries()
+    assert [row[1] for row in w.order if row[0] == 'deliver'] == ['worker', 'worker', 'writer']
+    assert after_every_delivery(w), 'the drain inside the walk flushed nothing'
+    assert lines_of(w) == [('delivery-wait', 'worker'), ('delivery-wait-end', 'worker')], 'first wait, then its end'
+
+
+def test_a_drain_on_its_own_flushes_after_its_seat(tmp_path, monkeypatch):
+    w = two_seats(tmp_path, monkeypatch)
+    w.svc.store.new('order', 'operator', 'worker', 'a task behind a closed door')
+    w.svc.deliveries(only=w.seats[0])
+    assert [row[1] for row in w.order if row[0] == 'deliver'] == ['worker']
+    assert after_every_delivery(w) and lines_of(w) == [('delivery-wait', 'worker')]
+
+
+def test_a_restart_reads_only_the_journal_with_open_entries_and_closes_it(tmp_path, monkeypatch):
+    first = two_seats(tmp_path, monkeypatch)
+    first.svc.store.new('order', 'operator', 'worker', 'a task across a restart')
+    first.svc.deliveries()
+    restarted = two_seats(tmp_path, monkeypatch, runtime=first.runtime)
+    restarted.svc.deliveries()
+    steps = [row for row in restarted.order if row[0] == 'io']
+    assert steps[0] == ('io', '_discover', None) and ('io', 'load', 'writer') not in steps
+    assert lines_of(restarted) == [], 'no first line repeated'
+    restarted.order.clear()
+    restarted.held.clear()
+    restarted.svc.deliveries()
+    assert lines_of(restarted) == [('delivery-wait-end', 'worker')] and after_every_delivery(restarted)
+    restarted.order.clear()
+    restarted.svc.deliveries()
+    assert [row for row in restarted.order if row[0] in ('io', 'log')] == []
+
+
+def test_a_failing_journal_or_set_aside_record_never_changes_the_walk_s_deliveries(tmp_path, monkeypatch):
+    from quarterdeck import delivery_wait
+    w = two_seats(tmp_path, monkeypatch)
+    w.svc.store.new('order', 'operator', 'worker', 'a task behind a closed door')
+    taken = w.svc.store.new('order', 'operator', 'writer', 'a task taken at once')
+
+    def broken(*args, **kwargs):
+        raise OSError('synthetic journal failure')
+    monkeypatch.setattr(delivery_wait, 'save', broken)
+
+    class Broken(delivery_wait.Aside):
+        def update(self, *args, **kwargs):
+            raise RuntimeError('synthetic record failure')
+    monkeypatch.setattr(delivery_wait, 'observe', lambda service, seat: Broken())
+    w.svc.deliveries()
+    assert [row[1] for row in w.order if row[0] == 'deliver'] == ['worker', 'writer']
+    assert w.svc.attempts.latest()[taken.id] == 'delivered', 'the delivery as before'
+    assert lines_of(w) == [('delivery-wait-error', 'worker')]

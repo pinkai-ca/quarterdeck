@@ -36,7 +36,7 @@ from . import file_watch, service_status, service_timing, service_wait
 from . import shutdown, lifecycle, resting_failover, signed_out
 from .harness import admission_keys, held_reading
 from . import pending as pending_delivery, delivery_record
-from . import accounting_health, credential, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
+from . import accounting_health, credential, delivery_wait, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
 from .door import CONFIRM_SECONDS, PROVIDER_WAIT_ALARM, TURN_FAILURE_HOLD, Door
 from .harness.base import record_fingerprint
 from .harness.record_presence import source_present
@@ -1580,8 +1580,9 @@ class Service:
             yield seat
             Service.mail_checkpoint(self, 'deliveries')
 
+    @delivery_wait.walk  # the pass's delivery wait log, flushed after the outermost walk's last seat
     def deliveries(self, *, only=None) -> None:
-        from . import delivery_hold, delivery_wait, program_rollout, seat_exit
+        from . import delivery_hold, program_rollout, seat_exit
 
         with (post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers,
               contextlib.closing(post_notices.DeliveryPass(self.store)) as notices):
@@ -1593,7 +1594,6 @@ class Service:
             if not complete:
                 service_wait.defer(self)
             for seat in Service.delivery_seats(self, only):
-                delivery_wait.begin(self, seat.name)  # a seat's wait notes belong to this pass alone
                 if only is None and getattr(self, 'runtime', None) is not None:
                     with Service.seat_guard(self, 'delivery-hold', seat):
                         delivery_hold.settle_expiry(self, seat.name)
@@ -1615,7 +1615,7 @@ class Service:
                                 if not complete:
                                     service_wait.defer(self)
                             replied = []
-                            aside = delivery_wait.watching(getattr(self, 'runtime', None), seat.name)  # for the log
+                            aside = delivery_wait.observe(self, seat.name)  # for the log, from memory only
                             with post.delivery_aside(seat.name, aside):
                                 waiting = self.attempts.undelivered(self.store, seat.name, results=results,
                                                                     replied=replied)
@@ -1668,8 +1668,8 @@ class Service:
                     if pending and not up:
                         for message in pending:
                             delivery_wait.note(self, seat.name, message, 'seat down')
-                    # The log of this seat's waits, after its delivery returned and outside every claim (delivery_wait).
-                    delivery_wait.settle(self, seat.name, aside=aside, results=results, complete=complete)
+                    # This visit, into the pass's record in memory; the log is flushed after the walk (delivery_wait).
+                    delivery_wait.visit(self, seat.name, aside, results, complete)
                     self.needs_human(seat)
 
     def desk_recovery_alarm(self, seat: Seat) -> None:

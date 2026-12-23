@@ -2902,14 +2902,23 @@ class Attempts:
             return self._waiting(store, seat, results, for_launch, replied)
 
     def _waiting(self, store, seat, results, for_launch, replied):
-        scope = _ASIDE.get()
-        why = scope[1] if scope is not None and scope[0] == seat and not for_launch else None
+        try:
+            scope = _ASIDE.get()
+            why = scope[1] if scope is not None and scope[0] == seat and not for_launch else None
+        except Exception:
+            why = None
 
         def aside(messages, kept, word):
-            if why is not None:  # what this read set aside, from the reading it already made, and when it did
+            """For the log alone (delivery_wait), in memory: contained here, so nothing of it can raise into this read
+            or change its list."""
+            if why is None:
+                return
+            try:  # what this read set aside, from the reading it already made, and when it did
                 kept, watched, seen = {m.id for m in kept}, getattr(why, 'watched', None), now()
                 why.update((m.id, (word, m.at, seen)) for m in messages if m.id not in kept and m.id not in why
                            and (watched is None or word not in why.ENDS or m.id in watched))
+            except Exception:
+                pass
 
         def skipped(identifier: str) -> bool:
             # No attempt and an unfinished attempt are distinct observations.
@@ -2930,11 +2939,14 @@ class Attempts:
                    if m.id not in reserved and m.id not in read and not skipped(m.id) and m.kind != "ack"
                    and not self_reply(m)]  # law: open-until-closed; a seat's reply to itself stays filed, untyped
         if why is not None:  # from this same reading: a watched wait now read, and a reservation that holds one
-            if watched := getattr(why, 'watched', None):
-                aside([m for m in mine if m.id in watched and m.id in read], (), 'read or reported on')
-            if reserved:
-                aside([m for m in mine if m.id in reserved and m.id not in read and not skipped(m.id)
-                       and m.kind != "ack" and not self_reply(m)], (), 'reserved')
+            try:
+                if watched := getattr(why, 'watched', None):
+                    aside([m for m in mine if m.id in watched and m.id in read], (), 'read or reported on')
+                if reserved:
+                    aside([m for m in mine if m.id in reserved and m.id not in read and not skipped(m.id)
+                           and m.kind != "ack" and not self_reply(m)], (), 'reserved')
+            except Exception:
+                pass
         if not for_launch:  # handoffs held from the current conversation still belong to the next opening
             runtime = store.dir.parent.parent
             before, waiting = waiting, [m for m in waiting if not successor_only(runtime, store, m)]
