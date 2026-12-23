@@ -469,42 +469,48 @@ def step(seat, store, *, now=None):
 
 
 def displace_locked(seat, store):
-    """Under the seat's post: commit a bound lapse candidate for its systems seat's current request, where that request's
-    one clean answer is proved now (proof, at the exact end of its posting turn). Returns whether its displacement now
-    stands. Nothing is decided, told or filed here; anything unproved leaves the candidate as it is."""
+    """Under the seat's post: (state, why) of its systems seat's current request by the one rule (compaction.
+    lapse_commit), committing a bound candidate where that request's one clean answer is proved now (proof, at the
+    exact end of its posting turn). 'none' where no request, no proved answer or no competing reservation names it;
+    'committed' where its displacement stands; 'refused' with the fixed word otherwise, a failed save among them.
+    Nothing is decided, told or filed here."""
     from . import compaction
     if not eligible(seat) or not seat.spec.fresh_after_compactions:
-        return False
+        return 'none', None
     order = request(seat, store)
     if order is None:
-        return False
+        return 'none', None
     try:
         record, reading, _ = compaction.current(seat)
     except (ShipError, OSError):
-        return False
+        return 'none', None
     if reading is None or not reading.complete or reading.state is None or reading.state.turn_open is not False:
-        return False
+        return 'none', None
     _, handoff, why = proof(seat, store, order, record, reading)
     if why is not None:
-        return False
-    return _displacement(seat, store, order, handoff)[0]
+        return 'none', None  # the counted act's own checks refuse an answer that does not count, in their own words
+    displaced, word = _displacement(seat, store, order, handoff)
+    return ('committed', None) if displaced else ('refused', word) if word is not None else ('none', None)
 
 
-def displace(seat) -> bool:
-    """displace_locked under the seat's own post, for qd fresh before it selects: never raises."""
+def displace(seat):
+    """displace_locked under the seat's own post, for qd fresh before it selects. A failure to read or save is refused
+    with its word, never taken for 'none'."""
+    from . import compaction
     try:
         with post.admission(seat.ship.runtime, seat.name):
             return displace_locked(seat, post.Store(seat.ship.runtime))
     except Exception:
-        return False
+        return 'refused', compaction.LAPSE_UNSAVED
 
 
 def _displacement(seat, store, order, handoff):
     """(displaced, why) for ORDER's proved answer HANDOFF, under the seat's post, by the one rule every caller shares
     (compaction.lapse_commit, which commits a bound candidate that passes): displaced where the compaction journal holds
-    it as its committed displacement of a lapsed reservation; WHY, a fixed word, where a lapse bound to that very answer
-    cannot be established; neither where no lapse names it, so the ordinary semantics of a systems request stand. A
-    journal that cannot be read binds nothing here, and its own holds speak for it."""
+    it as its committed displacement of a lapsed reservation, saved; WHY, a fixed word, where a lapse bound to that
+    very answer cannot be established or its commit cannot be saved; neither where no reservation competes and none
+    names it, so the ordinary semantics of a systems request stand. A journal that cannot be read binds nothing here,
+    and its own holds speak for it."""
     from . import compaction
     try:
         data = compaction.load(seat.ship.runtime, seat.name)
@@ -512,13 +518,16 @@ def _displacement(seat, store, order, handoff):
         return False, None
     if data is None or not seat.spec.fresh_after_compactions:
         return False, None
-    before = dict(data)
+    before = json.loads(json.dumps(data))
     state, why = compaction.lapse_commit(seat, data, store, order, handoff)
-    if state == 'committed':
-        if data != before:
+    if state != 'committed':
+        return False, why
+    if data != before:
+        try:
             compaction.save(seat.ship.runtime, seat.name, data)
-        return True, None
-    return False, why
+        except (OSError, ShipError):
+            return False, compaction.LAPSE_UNSAVED  # nothing committed on file: neither reservation was released
+    return True, None
 
 
 def file(seat, order_id, name) -> None:

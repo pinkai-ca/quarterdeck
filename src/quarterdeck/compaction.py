@@ -290,8 +290,36 @@ LAPSE_CHANGED = 'its compaction record changed after its newer handoff was poste
 LAPSE_NOT_NEWEST = "its request is no longer its systems seat's newest"
 LAPSE_DECIDED = 'its request was already decided by the ship'
 LAPSE_CLOSED = 'its handoff is no longer open'
+LAPSE_UNSAVED = 'its lapse could not be saved'
+LAPSE_NOT_COMMITTED = 'its lapse is not committed'
 LAPSE_WORDS = frozenset({LAPSE_UNREADABLE, LAPSE_UNPROVED, LAPSE_LIVE, LAPSE_TAKEN, LAPSE_NOT_CREW, LAPSE_LAUNCH,
-                         LAPSE_CHANGED, LAPSE_NOT_NEWEST, LAPSE_DECIDED, LAPSE_CLOSED})
+                         LAPSE_CHANGED, LAPSE_NOT_NEWEST, LAPSE_DECIDED, LAPSE_CLOSED, LAPSE_UNSAVED,
+                         LAPSE_NOT_COMMITTED})
+PROOF_KEYS = frozenset({'request', 'handoff', 'digest', 'launch', 'at', 'until', 'state', 'started'})
+
+
+def _proof_whole(store, lapse) -> bool:
+    """Whether a lapse candidate's saved proof is whole and its own: the prior reservation's handoff on file with the
+    digest the journal bound, and the older hold's proof with exactly its fields, typed, that handoff's own digest, its
+    launch whole, its window in order, ended expired with no start taking it."""
+    from datetime import datetime
+    from . import delivery_hold
+    prior, held = lapse.get('prior'), lapse.get('hold')
+    if not isinstance(prior, dict) or not isinstance(held, dict) or set(held) != PROOF_KEYS:
+        return False
+    try:
+        old = decode(prior['request'])
+        handoff = store.get(prior['reserved'])
+        launch = held['launch']
+        if (digest(handoff.to_json()) != prior.get('handoff_digest') or held['request'] != old.id
+                or held['handoff'] != handoff.id or held['digest'] != delivery_hold.digest(handoff)
+                or not isinstance(launch, dict) or set(launch) != {'pane', 'pid', 'at'}
+                or not all(launch.values()) or held['state'] != 'expired' or held['started'] is not False):
+            return False
+        at, until = datetime.fromisoformat(held['at']), datetime.fromisoformat(held['until'])
+        return at.utcoffset() is not None and until.utcoffset() is not None and at < until
+    except (ShipError, KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def _competing(name, data, order_id) -> bool:
@@ -320,7 +348,7 @@ def _lapse_block(name, data, order_id, handoff_id) -> str | None:
     return None
 
 
-def lapse_state(seat, data, store, order, handoff):
+def lapse_state(seat, data, store, order, handoff, *, own=None):
     """(state, why) of ORDER's handoff HANDOFF against this journal's lapse, read under the seat's post: 'none' where
     no other reservation stands against it and no displacement names it (the ordinary semantics of a systems request
     stand), 'committed' where its displacement stands or may be committed now, 'refused' with its fixed word otherwise:
@@ -331,7 +359,8 @@ def lapse_state(seat, data, store, order, handoff):
     journal's prior exactly as the candidate bound it (request, reservation and digest, nothing armed, attested,
     claimed or disabled), the bound hold proof naming that prior, expired with no start taking it, the request still
     its systems seat's newest in the ship's form, no fresh start record of it and no decision of the ship's own start
-    on it, and its handoff open. Its caller has proved the request's one clean current answer (requested_start.proof)."""
+    on it, and its handoff open. Its caller has proved the request's one clean current answer (requested_start.proof).
+    OWN, the counted act's own request at its recheck, excludes only that act's own fresh start record."""
     from . import auto_refresh, requested_start
     lapse = data.get('lapse') if isinstance(data.get('lapse'), dict) else {}
     displaced = data.get('displaced') == order.id
@@ -345,8 +374,10 @@ def lapse_state(seat, data, store, order, handoff):
     if not live_identity(seat):
         return 'refused', LAPSE_LAUNCH
     if displaced:
-        if (data.get('reserved') != handoff.id or handoff.id in data['used'] or _request(seat.name, data) != order
-                or data.get('disabled') or data.get('transition')):
+        # The act's own disarm moves its reservation into used before its last check: only that act's own (OWN).
+        released = own == order.id and data.get('reserved') is None and handoff.id in data['used']
+        if (not released and (data.get('reserved') != handoff.id or handoff.id in data['used'])
+                or _request(seat.name, data) != order or data.get('disabled') or data.get('transition')):
             return 'refused', LAPSE_CHANGED
     else:
         prior, held = lapse.get('prior') or {}, lapse.get('hold')
@@ -358,11 +389,12 @@ def lapse_state(seat, data, store, order, handoff):
                 or data['reserved'] in data['used']):
             return 'refused', LAPSE_CHANGED
         if (not isinstance(held, dict) or (held.get('request'), held.get('handoff'), held.get('state'),
-                                           held.get('started')) != (old.id, data['reserved'], 'expired', False)):
+                                           held.get('started')) != (old.id, data['reserved'], 'expired', False)
+                or not _proof_whole(store, lapse)):
             return 'refused', LAPSE_UNPROVED
     if requested_start.request(seat, store) != order:
         return 'refused', LAPSE_NOT_NEWEST
-    if auto_refresh._used(seat.ship.runtime, order.id):
+    if own != order.id and auto_refresh._used(seat.ship.runtime, order.id):
         return 'refused', USED
     try:
         journal = requested_start.load(seat.ship.runtime, seat.name)
@@ -903,6 +935,7 @@ SYSTEMS_ENDED = ('request {request} is answered by its report {report} to ship, 
                  'second report')
 SYSTEMS_DISPLACED = ('request {request} is its systems seat\'s request in place of a lapsed reservation; the ship decides '
                      'it by its own start; fresh-ready arms nothing and adds no report')
+REPORT_EARLY = 'its report on its request precedes its handoff'
 CUSTOM_WORD = 'its request is not in the ship\'s form for a refresh request'
 
 
@@ -938,13 +971,17 @@ def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
                issuer=request.sender)
         return SYSTEMS_CUSTOM.format(**words)
     answers = [reply for reply in store.replies(request) if (reply.kind, reply.sender) == ('report', seat.name)]
-    reports = [reply for reply in answers if reply.to == post.SHIP and reply.at >= handoff.at]
+    to_ship = [reply for reply in answers if reply.to == post.SHIP]
+    reports = [reply for reply in to_ship if reply.at >= handoff.at]
     if not answers:
         return SYSTEMS_BEFORE.format(**words)  # no report of any kind yet: the one place a report is asked for
     from . import requested_start
-    if not reports:  # answered, but not to ship: refused, and never asked for a second report
+    if not to_ship:  # answered, but not to ship: refused, and never asked for a second report
         words['report'] = answers[-1].id
         return SYSTEMS_REFUSED.format(why=requested_start.WRONG_DESTINATION, **words)
+    if not reports:  # to ship, but before its handoff: its timing, not its destination
+        words['report'] = to_ship[-1].id
+        return SYSTEMS_REFUSED.format(why=REPORT_EARLY, **words)
     words['report'] = reports[-1].id
     try:
         record, reading, _ = current(seat)
@@ -2541,7 +2578,7 @@ NO_DESK = 'the ship has no single desk for its notice'
 CLEARANCE_STALE = 'its handoff and clearance are no longer in its last turn'
 STALE_REASONS = frozenset({'readiness stale; prepare a new handoff and renew readiness', CLEARANCE_STALE})
 FIXED_WORDS = frozenset({RECORD_CHANGED, RECORD_UNREADABLE, TURN_UNPROVED, NOTICE_FAILED, PREFLIGHT_REFUSED, USED,
-                         GATE_WORD, NO_DESK, CLEARANCE_STALE, CUSTOM_WORD, *LAPSE_WORDS,
+                         GATE_WORD, NO_DESK, CLEARANCE_STALE, CUSTOM_WORD, REPORT_EARLY, *LAPSE_WORDS,
                          'its handoff and clearance are not proved posted from this turn',
                          'more than one report on its request'})
 

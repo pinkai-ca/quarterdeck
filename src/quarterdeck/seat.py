@@ -2935,8 +2935,9 @@ class Seat:
             if len([spec for spec in self.ship.seats.values() if spec.role == 'desk']) > 1:
                 return f'{self.name}: the counted fresh start has more than one desk for its notices'
             acting = SimpleNamespace(request=None, handoff=handoff.id, counted_record=None, direct=True)
+            # Read only: a lapsed reservation's successor counts here on a proof that would commit whole, unwritten.
             _, refused = handoff_refresh.first_check(SimpleNamespace(runtime=self.ship.runtime), self, self.name,
-                                                     order.id, store, acting=acting)
+                                                     order.id, store, acting=acting, projected=True)
             if refused is not None:
                 return refused
             require_clear(self)

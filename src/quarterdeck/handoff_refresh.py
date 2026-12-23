@@ -1187,6 +1187,39 @@ def _grouped_delivery_clear(seat, store, attempts, inventory):
     return store.reply_inventory_complete() and attempts.inventory_complete()
 
 
+def _systems_decision(seat, store, order, handoff, own, requested, projected) -> str | None:
+    """The refusal of a refresh check for a request from its systems seat, or None. Only that order's own fields are
+    read, never another's. A crew seat's request from a seat the ship file names systems, with the refresh subject but
+    not the one form (request_text, no reply, due or speed), never counts (compaction.CUSTOM_WORD). In the one form,
+    where another reservation competes with it or a displacement names it, the decision is the one rule's
+    (compaction.lapse_state, read here without writing): the filed requested act itself counts on its own decision
+    and use (_displaced_act); every other check counts only the exact committed displacement, and qd down's read-only
+    verdict (PROJECTED) also a proof that would commit whole. With neither, a systems request keeps its ordinary
+    semantics, and so does every other issuer's."""
+    from . import compaction, requested_start
+    spec = seat.ship.seats.get(order.sender)
+    if spec is None or spec.role != 'systems' or seat.session.human or order.subject != SUBJECT:
+        return None
+    if (order.body, order.re, order.due, order.speed) != (request_text(False), None, None, None):
+        return compaction.CUSTOM_WORD
+    if requested_start.request(seat, store) != order:
+        return None  # not its newest: the ordinary checks below refuse it in their own words
+    try:
+        data = compaction.load(seat.ship.runtime, seat.name)
+    except ShipError:
+        return None  # the journal's own holds speak for it
+    if not data or (data.get('displaced') != order.id and not compaction._competing(seat.name, data, order.id)):
+        return None
+    if _displaced_act(seat, order.id, handoff.id, requested):
+        return None
+    state, why = compaction.lapse_state(seat, json.loads(json.dumps(data)), store, order, handoff, own=own)
+    if state != 'committed':
+        return why or compaction.LAPSE_UNPROVED
+    if data.get('displaced') != order.id and not projected:
+        return compaction.LAPSE_NOT_COMMITTED  # a proof that would commit is not a displacement until it is saved
+    return None
+
+
 def _displaced_act(seat, order_id, handoff_id, requested) -> bool:
     """Whether this check is the ship's own requested act (REQUESTED: its act, issuer, report, handoff and launch) that
     its journal saved and filed for exactly this request and handoff on the current launch (requested_start.bound),
@@ -1205,7 +1238,7 @@ def _displaced_act(seat, order_id, handoff_id, requested) -> bool:
                                                                        handoff_id)
 
 
-def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None, requested=None):
+def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None, requested=None, projected=False):
     """(handoff, why) for this request: why is None only when every check passes. ``own`` is this act's own saved
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
     whose own relaunch intent and request (lifecycle_hold) do not count against it. The act's evidence list
@@ -1232,6 +1265,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
             why = 'its counted handoff no longer answers the same request'
     if why is None:
         found, why = _check(service, seat, order_id, store, own=own, acting=acting, evidence=evidence, requested=requested,
+                            projected=projected,
                             explicit=explicit, selected=selected, inventory=inventory)
     if why is not None and getattr(acting, 'approval', None):
         from .approval_words import checked
@@ -1239,7 +1273,8 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     return found, why
 
 
-def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None):
+def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None,
+           projected=False):
     from . import pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
@@ -1303,10 +1338,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         return None, f'{handoff_id} is not its newest open order to itself, so a recovery would carry another'
     if any(use.get('handoff') == handoff_id for use in uses):
         return None, f'handoff {handoff_id} was already used'
-    from . import compaction, requested_start
-    if (not threshold and requested_start.request(seat, store) == order
-            and (lapsed := compaction.lapse_block(service.runtime, seat.name, order_id, handoff_id)) is not None):
-        return None, lapsed  # its systems seat's request, against a reservation whose lapse is not proved for it
+    if not threshold and (why := _systems_decision(seat, store, order, handoff, own, requested, projected)):
+        return None, why
     # The counted turn: an explicit handoff, or the ship's own requested act filed for exactly this answer when that
     # answer is the compaction journal's committed displacement of a lapsed reservation. Only these lift waiting input.
     counted_turn = explicit is not None or _displaced_act(seat, order_id, handoff_id, requested)
@@ -1775,13 +1808,13 @@ def _disarm_unless_held(seat) -> str | None:
     return None
 
 
-def first_check(service, seat, name, order_id, store, *, acting=None, evidence=None, requested=None):
+def first_check(service, seat, name, order_id, store, *, acting=None, evidence=None, requested=None, projected=False):
     """(handoff, None), or (None, the act's refusal in its own words): the counted act's first check, before its use
     is saved, so no use of its own is excluded. A crew seat's refused down quotes it (Seat._fresh_verdict)."""
     try:
         options = {'acting': acting} if acting is not None else {}
         handoff, why = check(service, seat, order_id, store, evidence=[] if evidence is None else evidence,
-                             requested=requested, **options)
+                             requested=requested, projected=projected, **options)
     except Exception as error:
         from . import approval_words
         handoff = None
