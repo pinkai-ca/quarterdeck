@@ -37,8 +37,7 @@ def env(tmp_path, monkeypatch):
                            (SECOND, 'systems', False), ('desk-fern', 'desk', True)):
         spec = SimpleNamespace(name=name, role=role, up=True, fresh_after_compactions=2, harness='codex')
         ship.seats[name] = spec
-        # A crew seat's session, as every real seat has one (the break wake reads it).
-        seats[name] = SimpleNamespace(name=name, spec=spec, ship=ship, is_up=up, session=SimpleNamespace(human=False),
+        seats[name] = SimpleNamespace(name=name, spec=spec, ship=ship, is_up=up,
                                       launched=lambda: None)
     store = post.Store(ship.runtime)
     request = post.Message('ord-synthetic-request-orchid', 'order', post.SHIP, SUBJECT,
@@ -91,6 +90,9 @@ def step(env):
 
 
 def test_idle_threshold_handoff_reports_once_through_existing_pass(env, monkeypatch):
+    # The service pass now also runs the break wake (break_alert.step), which reads the seat's session: this one case
+    # goes through that pass, so its subject is a crew seat with one, as every real seat has.
+    env.subject.session = SimpleNamespace(human=False)
     message = handoff(env)
     ticks = []
     monkeypatch.setattr(compaction, 'tick', lambda seat, *, store: ticks.append((seat.name, store)))

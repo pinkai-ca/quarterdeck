@@ -15,8 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import (break_alert, compaction, delivery_hold, handoff_refresh, post, provenance, record_owner,
-                         relaunch_intent, request_queue, requested_start)
+from quarterdeck import (alarms, break_alert, compaction, delivery_hold, handoff_refresh, post, provenance,
+                         record_owner, relaunch_intent, request_queue, requested_start)
 from quarterdeck.harness.base import Join, Screen
 from quarterdeck.seat import Launched
 from quarterdeck.service import Service
@@ -258,12 +258,16 @@ def test_a_clearance_then_an_explicit_arm_in_its_turn_starts_once_through_the_ti
         persisted('section entered')
         return real_section(service, seat, kind, resume=resume, **kwargs)
 
+    pending = []  # the status line's refresh words at each pending boundary, read as a status collection reads them
+
     def relaunch_down():
         persisted('stop begins')
+        pending.append(('stop begins', handoff_refresh.status(w.svc.ship, lambda _name: w.seat)))
         return real_down()
 
     def up(resume=True, **kwargs):
         persisted('start begins')
+        pending.append(('start begins', handoff_refresh.status(w.svc.ship, lambda _name: w.seat)))
         launched = real_up(resume, **kwargs)
         persisted('start returned')  # the end of the start callback, the successor's launch written
         return launched
@@ -275,6 +279,7 @@ def test_a_clearance_then_an_explicit_arm_in_its_turn_starts_once_through_the_ti
     persisted('tick returned')
 
     before, after = desk_lines(w)
+    assert pending == [('stop begins', [before]), ('start begins', [before])], 'pending: the before line, alone'
     starting, done = ('starting',), ('done',)
     assert events == [('section', 'compaction', False),
                       ('section entered', (before,), starting),
@@ -609,6 +614,23 @@ def test_a_start_that_fails_after_the_stop_stays_spent_visible_and_is_never_retr
     assert compaction.load(w.runtime, w.seat.name)['transition'] is not None
 
 
+def channel_reports(w, channel):
+    """The reports this seat's alarm journal for CHANNEL recorded, by id."""
+    return {post.Message.from_json(intent).id for intent in alarms.load(w.runtime, w.seat.name, channel)['reports']}
+
+
+def neither_new_route_and_only_the_manual_alert(w):
+    """For a person's seat: neither new route acted or told anyone (no break or requested-start wake, no requested
+    filing, no use of route 'compaction'), and every report the ship made is the existing manual-fresh alert, by its
+    own channel's journal, to the seat holding the systems role."""
+    assert not channel_reports(w, 'break') and not channel_reports(w, 'requested'), 'neither new route told anyone'
+    assert not any(item.get('why') == 'requested' for item in filed(w)), 'no requested start'
+    assert not any(use.get('route') == 'compaction' for use in handoff_refresh.records(w.runtime)), 'no notice of it'
+    manual, systems = channel_reports(w, 'manual-fresh'), by_role(w)
+    reports = [m for m in w.store.all() if m.sender == post.SHIP and m.kind == 'report']
+    assert all(m.id in manual and m.to in systems for m in reports), 'no notice but the manual alert, to Systems'
+
+
 @pytest.mark.parametrize('who', ['hand', 'person set for refresh', 'person not set for refresh'])
 def test_hands_and_persons_have_neither_route(crew, who):
     w = crew
@@ -632,11 +654,13 @@ def test_hands_and_persons_have_neither_route(crew, who):
     for _ in range(2):
         w.svc.compactions()
         w.svc.requested_starts()
-    assert not w.calls and not to_ship(w)
-    assert not any(item.get('why') == 'requested' for item in filed(w)), 'no requested start'
-    assert not any(use.get('route') == 'compaction' for use in handoff_refresh.records(w.runtime)), 'no notice of it'
-    if who != 'person set for refresh':
-        assert filed(w) == []
+    assert not w.calls
+    if who == 'hand':
+        assert not to_ship(w) and filed(w) == []
+    else:
+        neither_new_route_and_only_the_manual_alert(w)
+        if who == 'person not set for refresh':
+            assert filed(w) == []
 
 
 def test_the_wake_journals_are_service_owned_and_named_status_inputs(crew):
@@ -806,9 +830,9 @@ def test_a_persons_seat_stays_manual(crew, refresh):
     for _ in range(2):
         w.svc.compactions()
     data = compaction.load(w.runtime, w.seat.name) or {}
-    assert not w.calls and not data.get('ready') and not data.get('attestation') and not to_ship(w)
+    assert not w.calls and not data.get('ready') and not data.get('attestation')
     assert not data.get('clearance') and not data.get('break')
-    assert not any(use.get('route') == 'compaction' for use in handoff_refresh.records(w.runtime))
+    neither_new_route_and_only_the_manual_alert(w)
 
 
 def test_an_explicit_arm_refusal_keeps_its_word_and_is_told_once(crew, monkeypatch):
