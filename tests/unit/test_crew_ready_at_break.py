@@ -1112,6 +1112,146 @@ def test_a_break_that_cannot_be_proved_is_told_once_and_never_started_later(crew
     assert requested_start.RECORD_UNREADABLE in told.body
 
 
+def held(w):
+    return delivery_hold.load(w.runtime, w.seat.name)
+
+
+def refused_on_its_composer(w, monkeypatch, *, between=None):
+    """A request answered cleanly in its turn, then refused at its break on the typed composer (requested_start.hold,
+    which lifts nothing), through the service pass. BETWEEN, where given, runs once after the decision and its wake
+    and before the release (inside break_alert.requested), as another actor would."""
+    request = asked(w)
+    hand, report = answered(w, request)
+    w.source[0].finish()
+    screen = w.seat.harness.screen
+    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'typed', working=False))
+    if between is not None:
+        wake, done = break_alert.requested, []
+
+        def then(service, seat):
+            wake(service, seat)
+            if not done:
+                done.append(1)
+                between()
+        monkeypatch.setattr(break_alert, 'requested', then)
+    w.svc.requested_starts()
+    monkeypatch.setattr(w.seat.harness, 'screen', screen)
+    if between is not None:
+        monkeypatch.setattr(break_alert, 'requested', wake)
+    return request, hand, report
+
+
+def test_a_refused_request_s_own_hold_is_ended_and_its_wake_stays(crew, monkeypatch):
+    """After a proved answer refused at its break, its own unclaimed delivery hold is ended (cancelled) after the
+    decision; the decision, the one wake and its words are as before."""
+    w = crew
+    request, hand, report = refused_on_its_composer(w, monkeypatch)
+    data = requested_start.load(w.runtime, w.seat.name)
+    assert data['decided'] == dict(request=request.id, outcome='refused') and data['told']['outcome'] == 'refused'
+    assert (held(w)['handoff'], held(w)['state']) == (hand.id, 'cancelled')
+    assert data.get('releases') == [], 'nothing pending once the hold is proved over'
+    [told] = to_ship(w)
+    assert 'composer not empty' in told.body and request.id in told.body and hand.id in told.body
+    for _ in range(2):
+        w.svc.requested_starts()
+    assert to_ship(w) == [told] and not w.calls and filed(w) == []
+
+
+def test_the_release_waits_for_a_held_lifecycle_then_ends_its_own_hold(crew, monkeypatch):
+    """Zero-wait: another act holding the seat's lifecycle defers the release, nothing changes, and a later pass ends
+    the hold once the claim is free."""
+    from quarterdeck import lifecycle
+    w = crew
+    with lifecycle.claim(w.runtime, w.seat.name):
+        _, hand, _ = refused_on_its_composer(w, monkeypatch)
+        assert held(w)['state'] == 'holding'
+        assert [entry['handoff'] for entry in requested_start.load(w.runtime, w.seat.name)['releases']] == [hand.id]
+    w.svc.requested_starts()
+    assert held(w)['state'] == 'cancelled' and requested_start.load(w.runtime, w.seat.name)['releases'] == []
+
+
+@pytest.mark.parametrize('case', ['rebound', 'taken', 'unreadable'])
+def test_a_hold_that_changed_or_cannot_be_read_is_never_released(crew, monkeypatch, case):
+    """Generation and faults: a hold rebound to another handoff or taken by a start between the decision and the
+    release is left as it is, and its binding dropped; an unreadable hold is left byte for byte, and its binding
+    kept."""
+    w = crew
+    path = delivery_hold.path(w.runtime, w.seat.name)
+
+    def change():
+        if case == 'rebound':
+            data = held(w)
+            data['handoff'] = 'ord-20300101-0000-worker-0ther0'
+            delivery_hold.save(w.runtime, w.seat.name, data)
+        elif case == 'taken':
+            assert delivery_hold.take_over(w.runtime, post.Store(w.runtime), w.seat.name, now=post.now()) is not None
+        else:
+            path.write_text('not a hold')
+    refused_on_its_composer(w, monkeypatch, between=change)
+    releases = requested_start.load(w.runtime, w.seat.name).get('releases')
+    if case == 'unreadable':
+        assert path.read_text() == 'not a hold' and len(releases) == 1
+    else:
+        assert held(w)['state'] == ('holding' if case == 'rebound' else 'taken') and releases == []
+
+
+def test_a_save_failure_after_the_release_leaves_it_ended_and_a_later_pass_settles_it(crew, monkeypatch):
+    """The hold is ended under the claim; the journal's save failing after that does not bring it back, and the next
+    pass, finding it over, drops its binding without taking the lifecycle claim."""
+    w = crew
+    save, calls = requested_start.save, []
+
+    def failing(runtime, name, data):
+        calls.append(1)
+        if len(calls) == 2:  # the release's own save, after the decision's
+            raise OSError('synthetic save failure')
+        return save(runtime, name, data)
+    monkeypatch.setattr(requested_start, 'save', failing)
+    refused_on_its_composer(w, monkeypatch)
+    assert held(w)['state'] == 'cancelled' and len(requested_start.load(w.runtime, w.seat.name)['releases']) == 1
+    monkeypatch.setattr(requested_start, 'save', save)
+    monkeypatch.setattr(w.seat, '_lifecycle', lambda **_: pytest.fail('no claim for a hold proved over'))
+    w.svc.requested_starts()
+    assert held(w)['state'] == 'cancelled' and requested_start.load(w.runtime, w.seat.name)['releases'] == []
+
+
+def test_a_pending_release_ends_with_its_hold_s_deadline(crew, monkeypatch):
+    """Bounded: a release deferred until its hold's deadline has passed takes no lifecycle claim; its binding is
+    dropped and the expired hold is not touched."""
+    from quarterdeck import lifecycle
+    w = crew
+    with lifecycle.claim(w.runtime, w.seat.name):
+        refused_on_its_composer(w, monkeypatch)
+    w.clock.offset += delivery_hold.HOLD + timedelta(minutes=1)
+    monkeypatch.setattr(w.seat, '_lifecycle', lambda **_: pytest.fail('no claim past the deadline'))
+    w.svc.requested_starts()
+    assert held(w)['state'] == 'holding' and requested_start.load(w.runtime, w.seat.name)['releases'] == []
+
+
+@pytest.mark.parametrize('case', ['filed', 'duplicate', 'not ready'])
+def test_no_hold_is_released_outside_a_proved_refusal(crew, case):
+    """Negative controls: a filed act owns its hold; a refusal of an answer not proved (a second report) and a 'Not
+    ready' bind nothing; the hold stays as it is."""
+    w = crew
+    request = asked(w)
+    if case == 'not ready':
+        w.source[0].call()
+        posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
+        posted(w, 'report', post.SHIP, handoff_refresh.NOT_READY, re=request.id)
+        w.source[0].result()
+    else:
+        hand, _ = answered(w, request)
+        if case == 'duplicate':
+            posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: none open\nHanded on: none',
+                   re=request.id)
+    w.source[0].finish()
+    w.svc.requested_starts()
+    data = requested_start.load(w.runtime, w.seat.name)
+    assert data.get('releases') in (None, [])
+    assert held(w)['state'] == 'holding'
+    assert data['decided']['outcome'] == {'filed': 'filed', 'duplicate': 'refused', 'not ready': 'not-ready'}[case]
+
+
 def test_a_new_request_after_a_refused_one_is_decided_anew_and_the_old_notice_stays(crew, monkeypatch):
     w = crew
     first = asked(w)
