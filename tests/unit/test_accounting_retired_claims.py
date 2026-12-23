@@ -169,6 +169,12 @@ def test_complete_retry_refuses_uncertain_or_changed_history(world, case, monkey
         (full if case == 'dropped' else retry).append(revise_claim)
     e.db.commit()
     full_then_retry(e, during_full=full, between=between, during_retry=retry, retry_read=case != 'partial-retry')
+    if case == 'scope':
+        assert e.gate.previous['stitched'] == 1
+        assert e.gate.partitions.marks[str(path)]
+        assert e.gate.partitions.dirty_seats == {BETA}
+        assert e.gate.allowed(e.service) and e.gate.scope == {BETA}
+        return
     refused(e)
 
 
