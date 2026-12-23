@@ -577,7 +577,7 @@ def test_completion_was_vetoed_before_the_queue_override(tmp_path, notes):
 
 
 @pytest.mark.parametrize('entry', ENTRIES)
-@pytest.mark.parametrize('form', ['armed', 'notice', 'empty'])
+@pytest.mark.parametrize('form', ['armed', 'notice', 'empty', 'known-armed'])
 @pytest.mark.parametrize('changed', [False, True])
 def test_inbox_move_rechecks_before_retirement_and_resumes_the_joined_record(
         tmp_path, monkeypatch, entry, form, changed):
@@ -595,7 +595,7 @@ def test_inbox_move_rechecks_before_retirement_and_resumes_the_joined_record(
     ship = Ship(tmp_path / 'ship', 'synthetic', 'operator', tmp_path, pools,
                 {'office': Session('office', 'Synthetic', human=True)}, {spec.name: spec})
     pane = Pane('%1', 'Synthetic', spec.name, 1201, 100, 40, False, False, None)
-    footer = SINGLE if form == 'armed' else NOTHING
+    footer = SINGLE if form.endswith('armed') else NOTHING
     live = SimpleNamespace(pane=pane, shown=text(footer))
     actions = []
 
@@ -612,6 +612,8 @@ def test_inbox_move_rechecks_before_retirement_and_resumes_the_joined_record(
     path = seat.home / 'projects' / 'workspace' / f'{forms.SESSION}.jsonl'
     path.parent.mkdir(parents=True)
     rows = conversation(NOTE) if form == 'empty' else ARMED + BOOKKEEPING
+    if form == 'known-armed':
+        rows = ARMED
     if form == 'notice':
         rows += [completion()]
     path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
@@ -629,7 +631,8 @@ def test_inbox_move_rechecks_before_retirement_and_resumes_the_joined_record(
         assert callable(seat._pool_recheck)
         actions.append('check')
         if changed:
-            live.shown = text(footer, box='❯ Synthetic draft')
+            live.shown = (text(SINGLE.replace('1 shell', '2 shells')) if form == 'known-armed'
+                          else text(footer, box='❯ Synthetic draft'))
         original(launched)
 
     def start(resume, *, observation=None, target=None):
@@ -674,3 +677,75 @@ def test_inbox_move_rechecks_before_retirement_and_resumes_the_joined_record(
             assert seat.pool.name == 'second' and seat.launched().resume == forms.SESSION
     finally:
         svc.ledger.close()
+
+
+@pytest.mark.parametrize('entry', ENTRIES)
+def test_visible_extra_shell_vetoes_an_otherwise_registered_watch(tmp_path, case, monkeypatch, entry):
+    from quarterdeck import move_hold
+    made = inbox_case(case, forms.record(tmp_path, ARMED), bottom=SINGLE)
+    proof = idle.move_reading(made.seat).witness
+    assert proof.form == 'registered watch'
+    made.shown = text(SINGLE.replace('1 shell', '2 shells'))
+    assert not idle.same_inbox(made.seat, proof, door.Door(made.seat).screen())
+    assert dispatch(made, monkeypatch, entry) == []
+    assert move_hold.reading(made.seat) == idle.WATCH_EXTRA
+
+
+@pytest.mark.parametrize('entry', ENTRIES)
+@pytest.mark.parametrize('watch', [False, True])
+@pytest.mark.parametrize('earlier', ['turn', 'typed', 'unknown-input', 'queue'])
+def test_unmeasured_launch_preserves_earlier_holds(tmp_path, case, monkeypatch, entry, watch, earlier):
+    from dataclasses import replace
+    rows = copy.deepcopy(ARMED)
+    if not watch:
+        rows[1]['message']['content'][0]['input']['command'] = 'sleep 600'
+    path = forms.record(tmp_path, rows)
+    made = inbox_case(case, path, bottom=SINGLE, version='2.1.357')
+    native = claude.state(path)
+    assert native.pending_tools == ('Bash',)
+    assert bool(native.active_tools[0].inbox_watch_started) == watch
+    change = {'turn': dict(turn_open=True), 'typed': dict(queued=('synthetic',)),
+              'unknown-input': dict(input_hold=claude.MIXED_REMOTE_INPUT),
+              'queue': dict(queue_error='unknown queue operation')}[earlier]
+    state = replace(native, **change)
+    made.seat.harness.state = lambda record: state
+    expected = idle.check(state)
+    assert idle.move_reading(made.seat).hold == expected
+    assert dispatch(made, monkeypatch, entry) == []
+
+
+@pytest.mark.parametrize('entry', ENTRIES)
+@pytest.mark.parametrize('kind', ['unrelated', 'missing-call', 'unknown-bash', 'other-tool', 'other-notice'])
+def test_work_without_a_watch_candidate_never_identifies_a_watch(tmp_path, case, monkeypatch, entry, kind):
+    from dataclasses import replace
+    from quarterdeck import move_hold
+    from quarterdeck.harness.types import ActiveTool
+    rows = copy.deepcopy(ARMED)
+    rows[1]['message']['content'][0]['input']['command'] = 'sleep 600'
+    path = forms.record(tmp_path, rows)
+    made = inbox_case(case, path, bottom=SINGLE, version='2.1.357')
+    state = claude.state(path)
+    assert state.pending_tools == ('Bash',) and state.active_tools[0].inbox_watch_started is None
+    expected = idle.tool_reason(state)
+    if kind == 'missing-call':
+        state = replace(state, active_tools=())
+        expected = idle.BASH_UNKNOWN
+    elif kind == 'unknown-bash':
+        state = replace(state, pending_tools=None)
+        expected = idle.BASH_UNKNOWN
+    elif kind == 'other-tool':
+        state = replace(state, pending_tools=None, active_tools=(ActiveTool('Read', forms.AT),))
+        expected = 'other tools are active'
+    elif kind == 'other-notice':
+        state = replace(state, pending_tools=None, queue_error=idle.OWN_WATCH_NOTICE)
+        expected = idle.NOTICE_UNKNOWN
+    made.seat.harness.state = lambda record: state
+    hold = idle.move_reading(made.seat).hold
+    assert hold.reason == expected and 'watch' not in hold.reason
+    assert dispatch(made, monkeypatch, entry) == []
+    assert 'watch' not in move_hold.reading(made.seat)
+    if entry == 'select':
+        assert expected in made.svc.request_wait[1]
+    else:
+        reason, observed = move_hold.wall_reading(made.seat)
+        assert observed and 'watch' not in reason

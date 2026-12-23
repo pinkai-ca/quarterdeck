@@ -528,7 +528,7 @@ def eligible(seat, screen=NO_SCREEN, proof=None, *, attempt=None) -> str | None:
             version = getattr(launch, 'version', None)
             if (supported and state.queue_error == idle.OWN_WATCH_NOTICE
                     and version != seat.harness.inbox_version and version not in seat.harness.background_rest_versions):
-                return held + '; ' + idle.NOTICE_VERSION
+                return held + '; ' + idle.notice_version_hold(state)
             if supported and unknown == ['tools']:
                 try:
                     inbox = idle.inbox_extent(seat, joined.record)
