@@ -157,7 +157,7 @@ def test_the_comparators_are_unchanged():
 
 @pytest.fixture
 def seat_on(drydock, monkeypatch):
-    def make(text, model='gpt-6.2-sol'):
+    def make(text, model='gpt-6.2-sol', version='0.177.1'):
         ship = shipmod.load(drydock)
         spec = replace(ship.seat('worker-1'), harness='codex', model=model, effort='high')
         ship.seats[spec.name] = spec
@@ -173,7 +173,7 @@ def seat_on(drydock, monkeypatch):
         monkeypatch.setattr(seat, 'join', lambda: Join(None, 'no record yet'))
         monkeypatch.setattr(seat, 'record', lambda: None)
         launched = Launched('%1', 123, datetime.now(timezone.utc).isoformat(), spec.pools[0], None, ['codex'],
-                            '0.177.1', 'codex')
+                            version, 'codex')
         monkeypatch.setattr(seat, 'launched', lambda: launched)
         return seat
     return make
@@ -346,3 +346,96 @@ def test_the_launch_model_check_passes_on_the_measured_astra_footer(seat_on, mon
 ])
 def test_the_astra_alias_is_exact_and_framed(seat_on, frame, requested):
     assert check.model_confirmation(seat_on(frame, model=requested), requested).passed is False
+
+
+# Generated from the 0.180.0 catalog formatter in the existing composer layout. No capture of that launch.
+DISPLAY = [('GPT-6.3 Astra', 'gpt-6.3-astra'), ('GPT-6.2 Sol', 'gpt-6.2-sol')]
+CONTROLS = {control.name: control for control in NATIVE.controls()}
+
+
+def display_frame(label, *, fields='high', row='› Ask Codex to do anything', **rules):
+    status = [f'  {label} {fields} · /generated/workspace', codex.UNFRAMED_FOOTER]
+    return framed(row, status=status, **rules).replace('v0.177.1', 'v0.180.0')
+
+
+@pytest.mark.parametrize(('label', 'model'), DISPLAY)
+@pytest.mark.parametrize(('fields', 'tier'), [('high', 'standard'), ('high fast', 'fast')])
+def test_display_names_confirm_the_declared_launch_and_controls(seat_on, monkeypatch, label, model, fields, tier):
+    seat = seat_on(display_frame(label, fields=fields), model=model, version='0.180.0')
+    door = Door(seat)
+    screen = door.screen()
+    assert isinstance(screen, codex.FramedScreen) and screen.shown_model == label
+    assert (screen.box, screen.working, screen.unknown) == ('', False, None)
+    assert screen.shows == {'model': model, 'effort': 'high', 'service_tier': tier}
+    assert NATIVE.background(screen, '0.180.0') is None
+    assert NATIVE.background_failure(screen, '0.177.1') == 'status'
+    for key, value in screen.shows.items():
+        assert NATIVE.confirms(CONTROLS[key], value, screen, None) is True
+    other = next(slug for _, slug in DISPLAY if slug != model)
+    assert NATIVE.confirms(CONTROLS['model'], other, screen, None) is False
+    assert check.ready_for_probe(seat, door) is True
+    assert check.model_confirmation(seat, model).passed is True
+    assert check.model_confirmation(seat, model, require_record=True).passed is False
+    monkeypatch.setattr(seat, 'record', lambda: Path('synthetic-record'))
+    monkeypatch.setattr(seat.harness, 'state', lambda record: SimpleNamespace(model=model))
+    assert check.model_confirmation(seat, model, require_record=True).passed is True
+    monkeypatch.setattr(seat.harness, 'state', lambda record: SimpleNamespace(model=other))
+    assert check.model_confirmation(seat, model).passed is False
+
+
+@pytest.mark.parametrize(('label', 'model'), DISPLAY)
+@pytest.mark.parametrize('fields', ['high', 'high fast'])
+@pytest.mark.parametrize(('upper', 'lower'), [(None, None), (RULE, None), (None, RULE), (RULE[:-1], RULE)])
+def test_display_names_without_a_matching_pair_stay_unread(label, model, fields, upper, lower):
+    text = display_frame(label, fields=fields, upper=upper, lower=lower)
+    screen = NATIVE.screen(text)
+    assert screen.box is None and not screen.shows and not isinstance(screen, codex.FramedScreen)
+    assert NATIVE.confirms(CONTROLS['model'], model, screen, None) is None
+    assert not codex._unframed_fast(text)
+
+
+@pytest.mark.parametrize(('label', 'model'), DISPLAY)
+@pytest.mark.parametrize('fields', ['high', 'high fast'])
+def test_display_names_need_the_pane_width_for_admission(seat_on, label, model, fields):
+    text = display_frame(label, fields=fields, upper='─' * 80, lower='─' * 80)
+    assert NATIVE.screen_at_width(text, 80).shows['model'] == model
+    seat = seat_on(text, model=model, version='0.180.0')
+    door = Door(seat)
+    screen = door.screen()
+    assert (screen.box, screen.unknown, screen.shows['model']) == (None, codex.FRAME_UNMATCHED, label)
+    assert NATIVE.confirms(CONTROLS['model'], model, screen, None) is None
+    assert check.ready_for_probe(seat, door) is False
+    assert check.model_confirmation(seat, model).passed is False
+
+
+@pytest.mark.parametrize('label', [
+    'GPT-6.3 Sol', 'GPT-6.2 Astra', 'GPT-6 Astra', 'GPT-6x3 Astra', 'GPT-6.3 Astra Pro',
+    'GPT-6.3 astra', 'GPT-6.3  Astra', 'GPT-6.2\tSol', 'GPT-6.2 Sol+', 'GPT-6.3 high', 'GPT-6.2 fast',
+])
+def test_only_exact_catalog_labels_can_span_words(label):
+    screen = NATIVE.screen(display_frame(label))
+    assert screen.box is None and not screen.shows
+
+
+@pytest.mark.parametrize('fields', ['default', 'persistent', 'fast', 'fast max', 'high flex', 'max Fast', 'max fast fast'])
+def test_display_names_do_not_extend_efforts_or_tiers(fields):
+    screen = NATIVE.screen(display_frame('GPT-6.3 Astra', fields=fields))
+    assert screen.box is None and not screen.shows
+
+
+def test_display_names_keep_the_effort_glyph_draft_and_status_order():
+    text = display_frame('GPT-6.2 Sol', fields='ultra fast', row='» first\n  second')
+    screen = NATIVE.screen(EMPTY + text)
+    assert screen.box == 'first\nsecond'
+    assert screen.shows == {'model': 'gpt-6.2-sol', 'effort': 'ultra', 'service_tier': 'fast'}
+    assert NATIVE.screen(text.replace('»', '›')).box is None
+    assert NATIVE.screen(text + EMPTY).shows['effort'] == 'high'
+    assert NATIVE.screen(EMPTY + '  GPT-6.3 Astra high · /generated\n').shows['model'] == 'gpt-6.2-sol'
+
+
+def test_an_unframed_row_cannot_hide_a_framed_draft_or_its_activity():
+    text = display_frame('GPT-6.3 Astra', fields='max', row='› generated draft')
+    text = text.replace('\n' + RULE, '\n• Working (0s • esc to interrupt)\n\n' + RULE, 1)
+    screen = NATIVE.screen(text + display_frame('GPT-6.2 Sol', upper=None, lower=None))
+    assert screen.box == 'generated draft' and screen.working is True
+    assert screen.shows['model'] == 'gpt-6.3-astra'

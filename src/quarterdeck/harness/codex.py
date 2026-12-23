@@ -1260,21 +1260,31 @@ BOX_START = re.compile(r"^› (.*)$")
 # in its bundled model catalog. The alternate glyph is read only where the status line names ultra.
 ULTRA_BOX_START = re.compile(r"^» (.*)$")
 PLACEHOLDER = "Ask Codex to do anything"
-STATUS_LINE = re.compile(r"^\s+(\S+) (low|medium|high|xhigh|max|ultra) · ")
+_STATUS_EFFORT = r"(low|medium|high|xhigh|max|ultra)"
+STATUS_LINE = re.compile(rf"^\s+(\S+) {_STATUS_EFFORT} · ")
 # Fast mode adds the processing tier's name, lowercased, after the effort (status_surfaces.rs,
 # model_with_reasoning_display_name: '{model} {effort} {tier}'). Measured on 0.177.1 on the subscription, structure only,
 # with service_tier 'fast' from launch at 319x78: 'GPT-6.3-Astra max fast · …' at start, working and rest, the framed
 # composer otherwise unchanged. Only that measured tier word is read, and only where the composer's 0.177.1 frame
 # matches (CodexHarness.screen): an unframed screen with it reads as it always did. Any other tier name stays unknown.
-FAST_STATUS_LINE = re.compile(r"^\s+(\S+) (low|medium|high|xhigh|max|ultra) fast · ")
+FAST_STATUS_LINE = re.compile(rf"^\s+(\S+) {_STATUS_EFFORT} fast · ")
 # 0.177.1 frames its composer between two full-width rules of ─ at column 0: one directly above the first `› ` row
 # and one directly above the status row (measured empty, credential-free, at 120 columns). Composer rows are indented,
 # so a rule typed into a draft never starts at column 0. 0.166.0 draws neither.
 COMPOSER_RULE = re.compile(r"^─+$")
 FRAME_UNMATCHED = "Codex composer frame not matched"
-# A model's display name, measured beside a matched 0.177.1 composer frame, read as the declared name it stands for:
-# that frame's status row shows GPT-6.2-Sol for gpt-6.2-sol. Unframed and unmatched screens keep the name they show.
-SCREEN_MODEL_NAMES = {"GPT-6.2-Sol": "gpt-6.2-sol", "GPT-6.3-Astra": "gpt-6.3-astra"}
+# Only a matched frame maps a display name to a declared model. The hyphenated names were measured on
+# 0.177.1. In openai/codex rust-v0.180.0, codex-rs/tui/src/app_server_session.rs:3075 applies
+# model_catalog.rs:40-72 to the catalog label. Each new row cites the release and models-manager/models.json.
+SCREEN_MODEL_NAMES = {
+    "GPT-6.2-Sol": "gpt-6.2-sol",
+    "GPT-6.3-Astra": "gpt-6.3-astra",
+    "GPT-6.2 Sol": "gpt-6.2-sol",  # cc8ab2ea5654c15673ca3095fee461c88429a0c3 lines 182,219
+    "GPT-6.3 Astra": "gpt-6.3-astra",  # cc8ab2ea5654c15673ca3095fee461c88429a0c3 lines 4,44
+}
+# Only the composer checks a candidate against both rules. Other status readers keep the one-token forms.
+_DISPLAY_NAMES = "|".join(map(re.escape, SCREEN_MODEL_NAMES))
+_COMPOSER_STATUS = re.compile(rf"^\s+(\S+|{_DISPLAY_NAMES}) {_STATUS_EFFORT}( fast)? · ")
 WORKING = re.compile(r"• Working \([^)]*esc to interrupt")  # the elapsed time reads 10s, then 1m 05s
 # 0.177.1's activity row under the program's own task header instead of 'Working' (measured on the shuttle's seats,
 # structure only): '• <header> (<elapsed> • esc to interrupt)', and after it the background-terminal note. It counts
@@ -1956,29 +1966,33 @@ class CodexHarness(Harness):
     def _screen(self, text: str, *, fast: bool) -> tuple[Screen, bool]:
         """The screen, and whether its status row was read by the fast tier."""
         lines = text.rstrip("\n").split("\n")
-        patterns = (STATUS_LINE, FAST_STATUS_LINE) if fast else (STATUS_LINE,)
-        status_at = next((i for i in range(len(lines) - 1, -1, -1)
-                          if any(pattern.match(lines[i]) for pattern in patterns)), None)
-        if status_at is None and _starting(lines):
-            return Screen(text, box=None, starting=True), False
         shows = {}
         tiered = False
-        if status_at is not None:
-            status = STATUS_LINE.match(lines[status_at])
-            tiered = status is None
-            status = status or FAST_STATUS_LINE.match(lines[status_at])
-            shows = {"model": status.group(1), "effort": status.group(2)}
         box = None
         start_at = None  # the composer's first row, where one was found
         frame = None  # (rule width, model name as shown) of a matched composer frame
-        if status_at is not None:
-            box_start = ULTRA_BOX_START if shows["effort"] == "ultra" else BOX_START
-            start_at = next((i for i in range(status_at - 1, -1, -1) if box_start.match(lines[i])), None)
+        # Search upward once per glyph, even if several rows look like display names without a frame.
+        arrows = {}
+        for status_at in range(len(lines) - 1, -1, -1):
+            status = _COMPOSER_STATUS.match(lines[status_at])
+            if not status or (status.group(3) and not fast):
+                continue
+            model, effort, tier = status.groups()
+            box_start = ULTRA_BOX_START if effort == "ultra" else BOX_START
+            first = arrows.get(box_start, status_at)
+            if first is not None and first >= status_at:
+                first = next((i for i in range(status_at - 1, -1, -1) if box_start.match(lines[i])), None)
+                arrows[box_start] = first
+            end_at, lone = _framed_end(lines, first, status_at) if first is not None else (status_at, False)
+            if " " in model and (end_at is None or end_at == status_at):
+                continue  # outside a matched frame this row was never a status, including on the Fast pass
+            start_at = first
+            tiered = tier is not None
+            shows = {"model": model, "effort": effort}
             if start_at is not None:
-                end_at, lone = _framed_end(lines, start_at, status_at)
                 if end_at is None:  # two rules that do not match: never read as a box
                     return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows), tiered
-                if end_at < status_at:  # the matched 0.177.1 frame alone names its model by the measured display name
+                if end_at < status_at:
                     frame = (len(lines[end_at].rstrip(" ")), shows["model"])
                     shows["model"] = SCREEN_MODEL_NAMES.get(shows["model"], shows["model"])
                     # and its tier: the measured fast word, or none, which is the standard tier (measured live)
@@ -1988,6 +2002,10 @@ class CodexHarness(Harness):
                 box = "" if len(body) == 1 and body[0].rstrip(" ") == PLACEHOLDER else "\n".join(body)
                 if lone and not box.strip():  # a lone rule beside what would read empty: a possible partial frame
                     return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows), tiered
+            break
+        else:
+            if _starting(lines):
+                return Screen(text, box=None, starting=True), False
         # With a composer, its rows above say it (_composer_activity: placed, absent, or unplaced and so unknown);
         # without one the screen's box is unread and the reading is as before.
         working = _composer_activity(lines, start_at) if start_at is not None else bool(WORKING.search(text))
@@ -2201,7 +2219,7 @@ class CodexHarness(Harness):
             return None
         if control.name == 'model':
             # One identity on both sides: case alone is folded, every other character counts (gpt-6.3-astra is never
-            # gpt-63-astra), and the row's display name was mapped only by the measured SCREEN_MODEL_NAMES.
+            # gpt-63-astra), and the row's display name was mapped only by SCREEN_MODEL_NAMES.
             shown_identity, wanted = self.model_identity(shown), self.model_identity(value)
             if shown_identity is None or wanted is None:
                 return None
