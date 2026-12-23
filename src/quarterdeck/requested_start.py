@@ -185,23 +185,34 @@ def hold(seat, order, record, reading):
 RELEASES_KEPT = 8  # pending releases kept; each lasts at most its hold's own deadline
 
 
+ACTIVE, OVER, UNKNOWN = 'active', 'over', 'unknown'  # a binding's hold, as read now
+
+
 def _hold_binding(seat, order, handoff):
-    """Under the decision's admission: the seat's delivery hold as it stands for exactly this refused answer (the
-    refresh rule's, still holding, for this request and its published handoff, with that handoff's digest and the
-    seat's current launch), or None. Nothing else is ever bound."""
+    """Under the decision's admission: what to release for exactly this refused, proved answer, or None.
+
+    The binding is the request, its published handoff and that handoff's digest, from the proof itself, with the
+    hold's own launch and deadline where its record names exactly them. A hold record that cannot be read now still
+    binds (its launch unknown), so a transient error never loses the release; one that is absent or names another
+    request, handoff or owner binds nothing. Every binding carries a bound: its hold's deadline, or two HOLDs from now
+    where that cannot be read."""
     from . import delivery_hold
-    runtime = seat.ship.runtime
+    runtime, now = seat.ship.runtime, post.now()
+    entry = dict(request=order.id, handoff=handoff.id, digest=delivery_hold.digest(handoff), launch=None,
+                 until=(now + 2 * delivery_hold.HOLD).isoformat())
     try:
         held = delivery_hold.load(runtime, seat.name)
     except ShipError:
-        return None
-    current = delivery_hold.launch(runtime, seat.name)
+        return entry  # its record cannot be read now: bound by the proof alone, and read again at the release
     if (not isinstance(held, dict) or held.get('owner') != 'refresh' or held.get('state') != 'holding'
-            or (held.get('request'), held.get('handoff')) != (order.id, handoff.id)
-            or held.get('digest') != delivery_hold.digest(handoff) or current is None
-            or held.get('launch') != current):
-        return None
-    return dict(request=order.id, handoff=handoff.id, digest=held['digest'], launch=current)
+            or (held.get('request'), held.get('handoff'), held.get('digest'))
+            != (order.id, handoff.id, entry['digest'])):
+        return None  # no hold of this answer's own: nothing to release
+    if isinstance(held.get('launch'), dict):
+        entry['launch'] = held['launch']
+    if _moment(held.get('until')) is not None:
+        entry['until'] = held['until']
+    return entry
 
 
 def _pending(data) -> list:
@@ -211,47 +222,101 @@ def _pending(data) -> list:
     if not isinstance(releases, list):
         return []
     return [entry for entry in releases
-            if isinstance(entry, dict) and isinstance(entry.get('launch'), dict)
-            and all(isinstance(entry.get(key), str) for key in ('request', 'handoff', 'digest'))]
+            if isinstance(entry, dict) and isinstance(entry.get('launch'), (dict, type(None)))
+            and all(isinstance(entry.get(key), str) for key in ('request', 'handoff', 'digest', 'until'))
+            and _moment(entry['until']) is not None]
 
 
-def _bound(seat, entry):
-    """True while the delivery hold in force is still exactly this binding and unclaimed; False once it is proved
-    over (ended, expired, taken, replaced or rebound); None where it cannot be read."""
-    from . import delivery_hold
-    runtime = seat.ship.runtime
+def _moment(text):
+    """An aware moment from its ISO text, or None."""
     try:
-        held = delivery_hold.active(runtime, post.Store(runtime), seat.name, now=post.now())
-    except ShipError:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
         return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _state(seat, entry, now):
+    """ACTIVE only where the hold is positively this binding's, unclaimed and releasable now: its record readable and
+    exactly this request, handoff and digest, the refresh rule's, holding, before its deadline, on the boot and the
+    seat's launch read now (and the binding's launch, where it named one), with no use of the request but a refused
+    one and its handoff published with that digest. OVER only on proof: past the binding's own bound, no hold on
+    file, another request, handoff, digest or owner, an ended or taken hold, its deadline passed, or a boot or launch
+    read now that differs. UNKNOWN for anything that cannot be read now, or a live use: kept, never acted on."""
+    from . import delivery_hold, handoff_refresh
+    runtime = seat.ship.runtime
+    if now >= _moment(entry['until']) + delivery_hold.HOLD:
+        return OVER  # the binding's own bound: a taken hold runs at most one more HOLD
+    try:
+        held = delivery_hold.load(runtime, seat.name)
+    except ShipError:
+        return UNKNOWN
     if held is None:
-        return False
-    return bool(held.get('owner') == 'refresh' and held.get('state') == 'holding'
-                and (held.get('request'), held.get('handoff'), held.get('digest'), held.get('launch'))
-                == (entry['request'], entry['handoff'], entry['digest'], entry['launch']))
+        return OVER
+    if not isinstance(held, dict):
+        return UNKNOWN
+    if ((held.get('request'), held.get('handoff'), held.get('digest')) != (entry['request'], entry['handoff'],
+                                                                           entry['digest'])
+            or held.get('owner') != 'refresh'):
+        return OVER  # replaced: another request, handoff, digest or owner
+    state = held.get('state')
+    if state == 'taken' or state in delivery_hold.ENDED:
+        return OVER  # taken over by a start, or ended
+    if state != 'holding':
+        return UNKNOWN
+    until = _moment(held.get('until'))
+    if until is None:
+        return UNKNOWN
+    if now >= until:
+        return OVER  # expired
+    if entry['launch'] is not None and held.get('launch') != entry['launch']:
+        return OVER  # rebound to another launch
+    current, booted = delivery_hold.launch(runtime, seat.name), delivery_hold.boot()
+    if current is None or not booted:
+        return UNKNOWN
+    if held.get('launch') != current or held.get('boot') != booted:
+        return OVER  # the seat now runs another launch or boot: this hold no longer holds it
+    try:
+        uses = [use for use in handoff_refresh.records(runtime) if use.get('order') == entry['request']]
+    except OSError:
+        return UNKNOWN
+    if any(use.get('phase') != 'refused' for use in uses):
+        return UNKNOWN  # a live, failed or unreadable use: never released here, and never dropped on it
+    try:
+        published = post.Store(runtime).get(entry['handoff'])
+    except ShipError:
+        return UNKNOWN
+    if delivery_hold.digest(published) != entry['digest']:
+        return UNKNOWN
+    return ACTIVE
 
 
 def release_refused(seat) -> None:
     """After the pass's decision, outside it: end the delivery hold of a request this journal refused after proving
-    its answer, and nothing else. The seat's lifecycle claim is taken first, without waiting (another act holds the
-    seat: a later pass looks again), then its post; everything is read again under both, and the hold is ended by
-    delivery_hold.release_refused_refresh with its own checks (the refresh owner, holding, current, this request, no
-    live use). Whether it ended is read again from the hold itself, never taken from the call. A binding proved over
-    is dropped; one that cannot be read is kept. No lock is taken unless a hold is still bound, so attempts end with
-    the hold's own deadline. A save that fails after the hold ended leaves it ended; the next pass drops the binding."""
+    its answer, and nothing else. Only for a seat still eligible (a refresh-enabled crew seat, up): a seat now a
+    person's, a hand's or off keeps its bindings untouched. No lock is taken unless a binding's hold reads ACTIVE now.
+    Then the seat's lifecycle claim is taken first, without waiting (another act holds the seat: a later pass looks
+    again), then its post; everything is read again under both, the hold is ended by
+    delivery_hold.release_refused_refresh with its own checks, and whether it ended is read again from the hold,
+    never taken from the call. A binding is dropped only on proof (OVER); one ACTIVE or UNKNOWN is kept, each within its
+    own bound. A save that fails after the hold ended leaves it ended; a later pass drops the binding."""
     from . import delivery_hold, lifecycle
+    if not eligible(seat):
+        return
     runtime = seat.ship.runtime
     try:
         pending = _pending(load(runtime, seat.name))
     except ShipError:
         return
-    states = [_bound(seat, entry) for entry in pending]
-    if True not in states:
-        if False in states:
-            try:  # only drop bindings proved over, under the post; the lifecycle claim is not needed for that
+    if not pending:
+        return
+    states = [_state(seat, entry, post.now()) for entry in pending]
+    if ACTIVE not in states:
+        if OVER in states:
+            try:  # drop only what is proved over, under the post; no lifecycle claim for that
                 with post.admission(runtime, seat.name):
                     data = load(runtime, seat.name)
-                    kept = [entry for entry in _pending(data) if _bound(seat, entry) is not False]
+                    kept = [entry for entry in _pending(data) if _state(seat, entry, post.now()) != OVER]
                     if kept != _pending(data):
                         data['releases'] = kept
                         save(runtime, seat.name, data)
@@ -264,12 +329,12 @@ def release_refused(seat) -> None:
                 data = load(runtime, seat.name)
                 kept = []
                 for entry in _pending(data):
-                    state = _bound(seat, entry)
-                    if state is True:
+                    state = _state(seat, entry, post.now())
+                    if state == ACTIVE:
                         delivery_hold.release_refused_refresh(runtime, seat.name, entry['request'], now=post.now())
-                        state = _bound(seat, entry)  # read again from the hold itself
-                    if state is not False:
-                        kept.append(entry)  # still holding, or unreadable: kept, never guessed over
+                        state = _state(seat, entry, post.now())  # read again from the hold itself
+                    if state != OVER:
+                        kept.append(entry)
                 data['releases'] = kept
                 save(runtime, seat.name, data)
     except (lifecycle.Busy, OSError, ShipError):

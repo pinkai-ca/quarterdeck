@@ -1228,6 +1228,80 @@ def test_a_pending_release_ends_with_its_hold_s_deadline(crew, monkeypatch):
     assert held(w)['state'] == 'holding' and requested_start.load(w.runtime, w.seat.name)['releases'] == []
 
 
+def no_claim(w, monkeypatch, why):
+    monkeypatch.setattr(w.seat, '_lifecycle', lambda **_: pytest.fail(why))
+
+
+def test_a_transient_unreadable_launch_keeps_the_binding_and_a_later_pass_releases(crew, monkeypatch):
+    """Uncertainty is not proof: the seat's launch unreadable at the release keeps the binding, takes no lifecycle
+    claim and ends nothing; once it reads again, the next pass ends the hold."""
+    w = crew
+    lifecycle_, launch = w.seat._lifecycle, delivery_hold.launch
+
+    def unreadable():
+        monkeypatch.setattr(delivery_hold, 'launch', lambda *a, **k: None)
+        no_claim(w, monkeypatch, 'no claim while the hold cannot be read as active')
+    _, hand, _ = refused_on_its_composer(w, monkeypatch, between=unreadable)
+    assert held(w)['state'] == 'holding'
+    assert [entry['handoff'] for entry in requested_start.load(w.runtime, w.seat.name)['releases']] == [hand.id]
+    monkeypatch.setattr(delivery_hold, 'launch', launch)
+    monkeypatch.setattr(w.seat, '_lifecycle', lifecycle_)
+    w.svc.requested_starts()
+    assert held(w)['state'] == 'cancelled' and requested_start.load(w.runtime, w.seat.name)['releases'] == []
+
+
+def test_a_hold_unreadable_at_the_decision_still_binds_and_is_released(crew, monkeypatch):
+    """The decision's own read of the hold failing does not lose the release: the binding stands on the proof (request,
+    handoff, digest) and is read against the hold at the release, which then ends it."""
+    w = crew
+    binding = requested_start._hold_binding
+
+    def unreadable_then(seat, order, handoff):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(delivery_hold, 'load', lambda *a, **k: (_ for _ in ()).throw(ShipError('synthetic')))
+            found = binding(seat, order, handoff)
+        assert found is not None and found['launch'] is None
+        return found
+    monkeypatch.setattr(requested_start, '_hold_binding', unreadable_then)
+    refused_on_its_composer(w, monkeypatch)
+    assert held(w)['state'] == 'cancelled' and requested_start.load(w.runtime, w.seat.name)['releases'] == []
+
+
+@pytest.mark.parametrize('case', ['refresh off', 'person'])
+def test_a_seat_no_longer_eligible_keeps_its_hold_and_binding(crew, monkeypatch, case):
+    """A seat that has become a person's, or whose refresh is off, between the decision and the release is not
+    released for: its hold and its binding stay as they are, pass after pass."""
+    w = crew
+
+    def ineligible():
+        if case == 'person':
+            w.svc.ship.sessions['crew'] = Session('crew', 'Synthetic', human=True)
+        else:
+            w.seat.spec = replace(w.seat.spec, refresh=False)
+    _, hand, _ = refused_on_its_composer(w, monkeypatch, between=ineligible)
+    for _ in range(2):
+        assert held(w)['state'] == 'holding'
+        assert [entry['handoff'] for entry in requested_start.load(w.runtime, w.seat.name)['releases']] == [hand.id]
+        w.svc.requested_starts()
+
+
+def test_a_live_use_of_the_request_is_a_no_op_that_keeps_the_binding(crew, monkeypatch):
+    """A use of the request other than a refused one (a start under way) is never released here, nor taken as proof
+    that the binding is over: no lifecycle claim, the hold and the binding as they were."""
+    w = crew
+
+    def live():
+        data = requested_start.load(w.runtime, w.seat.name)
+        [entry] = data['releases']
+        handoff_refresh._save(w.runtime, dict(version=1, seat=w.seat.name, order=entry['request'],
+                                              handoff=entry['handoff'], phase='starting', at=post.now().isoformat(),
+                                              why='requested', launch=None))
+        no_claim(w, monkeypatch, 'no claim for a request with a live use')
+    _, hand, _ = refused_on_its_composer(w, monkeypatch, between=live)
+    assert held(w)['state'] == 'holding'
+    assert [entry['handoff'] for entry in requested_start.load(w.runtime, w.seat.name)['releases']] == [hand.id]
+
+
 @pytest.mark.parametrize('case', ['filed', 'duplicate', 'not ready'])
 def test_no_hold_is_released_outside_a_proved_refusal(crew, case):
     """Negative controls: a filed act owns its hold; a refusal of an answer not proved (a second report) and a 'Not
