@@ -779,8 +779,10 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
         if data is not None and data['reserved'] is not None:
             order = compaction._request(seat.name, data)
             handoff = store.get(data['reserved'])
+            # A displacing request is its systems seat's, whose handoff's hold is the refresh rule's (selected below).
             if (order is not None and store.get(order.id) == order and threshold_reserves(seat, order, handoff, data)
-                    and compaction.open_self_handoff(store, seat.name, handoff) and handoff.re == order.id):
+                    and compaction.open_self_handoff(store, seat.name, handoff) and handoff.re == order.id
+                    and order.id != data.get('displaced')):
                 candidates.append((order, handoff, 'compaction'))
         elif proved:
             # The reservation this stop released. A different id still reserved is another current
@@ -789,7 +791,7 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
             order = compaction._request(seat.name, data)
             handoff = store.get(expected)
             if (order is not None and store.get(order.id) == order and not data.get('disabled')
-                    and seat.spec.fresh_after_compactions
+                    and seat.spec.fresh_after_compactions and order.id != data.get('displaced')
                     and compaction.open_self_handoff(store, seat.name, handoff) and handoff.re == order.id):
                 candidates.append((order, handoff, 'compaction'))
         if seat.spec.refresh and (order := current_refresh_request(store, seat.name, launch)) is not None:

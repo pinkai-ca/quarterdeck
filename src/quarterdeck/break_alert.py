@@ -2,7 +2,9 @@
 
 The compaction tick records one standing outcome in the seat's journal (compaction._break): a threshold clearance or
 an explicit attestation whose arming refused, a stale or doubled clearance, or, for a counted request, whether the
-exact-turn decision proved its break. This step, on the same pass and at once, tells the requester through the alarm
+exact-turn decision proved its break; or, where fresh-ready named the seat's handoff on its systems seat's request in
+another form than the ship's one, that it cannot be counted ('custom', told to that systems seat with no report). This
+step, on the same pass and at once, tells the requester through the alarm
 journal (channel 'break'): its key is the outcome itself, saved before publication, so each outcome is told once,
 across a restart too. The ship's own threshold request goes to the systems seats; a counted request's goes to its
 issuer. The journal sits where the seat's jail can write, so every field is checked against the store and the fixed
@@ -21,6 +23,11 @@ WORDS = {
                   'It was not started, and nothing is tried again by itself.'),
     'failed': ('{seat}: the ship\'s counted start on request {request}, handoff {handoff}, did not complete ({word}). '
                'Nothing is tried again by itself; check its state before it is started again.'),
+    # fresh-ready named its handoff on its systems seat's request in another form (compaction._systems_ready).
+    'custom': ('{seat}: its handoff {handoff} answers request {request}, which is not in the ship\'s form for a refresh '
+               'request, so it cannot be counted. It was not started, and nothing is tried again by itself. Ask again '
+               'with qd refresh {seat} --request-text: the subject "{subject}", answered by its three-line report to '
+               'ship.'),
 }
 TAIL = 'Choose its idle break under the ship\'s orders.'
 
@@ -30,27 +37,35 @@ def reading(seat, told, data, store):
     not hold up against the store. DATA is the journal that holds it."""
     if not isinstance(told, dict) or told.get('outcome') not in WORDS:
         return None, None, None
+    custom = told['outcome'] == 'custom'  # told before any report: its request, its handoff and its issuer alone
     try:
         request = store.get(told['request'])
-        report = store.get(told['report'])
+        report = None if custom else store.get(told['report'])
         handoff = store.get(told['handoff']) if told.get('handoff') else None
     except (ShipError, KeyError, TypeError):
         return None, None, None
     issuer = told.get('issuer')
     if (request.kind != 'order' or request.to != seat.name or request.sender != issuer
-            or (report.kind, report.sender, report.re) != ('report', seat.name, request.id)
+            or not custom and (report.kind, report.sender, report.re) != ('report', seat.name, request.id)
             or handoff is not None and (handoff.kind, handoff.sender, handoff.to) != ('order', seat.name, seat.name)):
         return None, None, None
+    if custom:
+        spec = getattr(seat.ship, 'seats', {}).get(issuer)
+        if (told.get('report') is not None or handoff is None or handoff.re != request.id or request.re is not None
+                or spec is None or spec.role != 'systems'):
+            return None, None, None
     word = told.get('word')
     if not isinstance(word, str) or not (word in fixed() or word == _act_words(seat, data, told)):
         word = compaction.GATE_WORD  # never a free text from a file the seat's jail can write
     if told['outcome'] in ('refused', 'failed') and handoff is None and word != compaction.RECORD_UNREADABLE:
         return None, None, None
-    body = WORDS[told['outcome']].format(seat=seat.name, word=word, request=request.id,
+    from .handoff_refresh import SUBJECT
+    body = WORDS[told['outcome']].format(seat=seat.name, word=word, request=request.id, subject=SUBJECT,
                                          handoff=handoff.id if handoff is not None else 'none')
-    body += ' ' + TAIL
+    if not custom:
+        body += ' ' + TAIL
     generation = data.get('generation') if isinstance(data, dict) else None
-    key = dict(generation=generation, request=request.id, report=report.id,
+    key = dict(generation=generation, request=request.id, report=report.id if report is not None else None,
                handoff=handoff.id if handoff is not None else None, outcome=told['outcome'], word=word)
     # The ship's own threshold request wakes the systems seats; a counted request wakes its own issuer.
     initial = None if issuer == post.SHIP else [issuer]

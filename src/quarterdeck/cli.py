@@ -1251,6 +1251,8 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
                 caller=tended_access.caller(), origin=origin, expected_handoff=entry.get('handoff'),
                 counted_request=entry.get('counted_request'), counted_record=record), join_only=entry['attempt'],
                 direct=direct_contract(seat))
+        from . import requested_start
+        requested_start.displace(seat)  # a lapsed reservation's proved successor is committed before it selects
         candidate, why = handoff_refresh.explicit_handoff(seat, post.Store(ship.runtime))
         if candidate is not None:
             counted = candidate[1].id

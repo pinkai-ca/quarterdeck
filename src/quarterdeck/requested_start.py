@@ -148,14 +148,21 @@ def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=Non
     return report, handoff, None
 
 
-def hold(seat, order, record, reading):
+def hold(seat, order, record, reading, *, displaced=False):
     """The exact-turn gate an armed compaction start passes, for this answer: arm_uncertainty with no lift (the
     counted-turn lift is the threshold's alone), the holds compaction.obstruction keeps, then the shared idle proof
-    with its second witness, and the screen. Its words, or None."""
+    with its second witness, and the screen. Its words, or None.
+
+    DISPLACED: this proved answer is the compaction journal's committed displacement of a lapsed reservation
+    (compaction.lapse_commit), and so its counted turn, as a threshold's is. It then lifts the recorded queue alone, as
+    the threshold's counted turn does (compaction.counted_idle): arm_uncertainty and the idle proof read the same state
+    without that queue. The composer and the queue the screen shows still hold, and so does everything else."""
+    from dataclasses import replace
     from . import compaction, handoff_refresh, idle, pending, recovery, relaunch_intent
     from .door import Door
     state = reading.state
-    if (uncertain := compaction.arm_uncertainty(state, recovery.held(seat), Door(seat).screen())) is not None:
+    read = replace(state, queued=(), queue_error=None) if displaced else state
+    if (uncertain := compaction.arm_uncertainty(read, recovery.held(seat), Door(seat).screen())) is not None:
         return uncertain
     if recovery.held(seat) or pending.active(seat):
         return 'recovery or delivery uncertainty; automatic fresh held'
@@ -177,9 +184,19 @@ def hold(seat, order, record, reading):
     if any(message.id != order.id for message in attempts.undelivered(store, seat.name)):
         # The request itself is answered by the seat's own report, as the gate excludes its threshold request.
         return 'incoming work has not reached the seat; automatic fresh held'
-    proved = idle.reading(seat)
-    if proved.hold is not None:
-        return f'{proved.hold.reason}; automatic fresh held'
+    record_hold = None
+
+    def observe(event, **fields):
+        nonlocal record_hold
+        if event == 'record':
+            record_hold = fields['hold']
+
+    proved = idle.reading(seat, observe=observe)
+    found = proved.hold
+    if displaced and found is not None and found.dimension in compaction.QUEUE_HOLDS:
+        found, _ = compaction.counted_idle(seat, proved, record_hold)
+    if found is not None:
+        return f'{found.reason}; automatic fresh held'
     screen = Door(seat).screen()
     if (screen is None or screen.working is not False or screen.unknown or screen.interruption or screen.starting
             or screen.box != '' or screen.queued):
@@ -408,9 +425,13 @@ def step(seat, store, *, now=None):
             save(runtime, seat.name, data)
             return None
         common['report'] = report.id
-        if (held := hold(seat, order, record, reading)) is not None:
+        displaced, lapse_word = _displacement(seat, store, order, handoff)
+        if (held := hold(seat, order, record, reading, displaced=displaced)) is not None:
             data['decided'] = dict(request=order.id, outcome='refused')
-            _tell(data, handoff=handoff.id, outcome='refused', word=compaction.fixed_word(held), **common)
+            # Where only the recorded queue held it and a lapsed reservation could not be proved, that is the reason.
+            lifted = lapse_word is not None and hold(seat, order, record, reading, displaced=True) is None
+            _tell(data, handoff=handoff.id, outcome='refused', word=lapse_word if lifted else compaction.fixed_word(held),
+                  **common)
             if (binding := _hold_binding(order, handoff, proved.get('hold'))) is not None:
                 # Its own delivery hold, as it stands for exactly this proved answer, to be ended after this decision
                 # (release_refused); another request's pending release stays as it is.
@@ -424,6 +445,59 @@ def step(seat, store, *, now=None):
                              issuer=order.sender, launch=compaction.launch_key(seat), outcome=None)
         save(runtime, seat.name, data)  # before it is filed: a restart finds it filed, never files it again
         return order.id, name
+
+
+def displace_locked(seat, store):
+    """Under the seat's post: commit a bound lapse candidate for its systems seat's current request, where that request's
+    one clean answer is proved now (proof, at the exact end of its posting turn). Returns whether its displacement now
+    stands. Nothing is decided, told or filed here; anything unproved leaves the candidate as it is."""
+    from . import compaction
+    if not eligible(seat) or not seat.spec.fresh_after_compactions:
+        return False
+    order = request(seat, store)
+    if order is None:
+        return False
+    try:
+        record, reading, _ = compaction.current(seat)
+    except (ShipError, OSError):
+        return False
+    if reading is None or not reading.complete or reading.state is None or reading.state.turn_open is not False:
+        return False
+    _, handoff, why = proof(seat, store, order, record, reading)
+    if why is not None:
+        return False
+    return _displacement(seat, store, order, handoff)[0]
+
+
+def displace(seat) -> bool:
+    """displace_locked under the seat's own post, for qd fresh before it selects: never raises."""
+    try:
+        with post.admission(seat.ship.runtime, seat.name):
+            return displace_locked(seat, post.Store(seat.ship.runtime))
+    except Exception:
+        return False
+
+
+def _displacement(seat, store, order, handoff):
+    """(displaced, word) for ORDER's proved answer HANDOFF, under the seat's post: whether the compaction journal holds
+    it as its committed displacement of a lapsed reservation, committing a bound candidate now (compaction.
+    lapse_commit), and the candidate's own word where its lapse could not be proved, else None. A journal that cannot
+    be read holds no displacement and says nothing."""
+    from . import compaction
+    try:
+        data = compaction.load(seat.ship.runtime, seat.name)
+    except ShipError:
+        return False, None
+    if data is None or not seat.spec.fresh_after_compactions:
+        return False, None
+    if compaction.lapse_commit(seat, data, store, order, handoff):
+        compaction.save(seat.ship.runtime, seat.name, data)
+        return True, None
+    lapse = data.get('lapse')
+    if (isinstance(lapse, dict) and (lapse.get('request'), lapse.get('handoff')) == (order.id, handoff.id)
+            and lapse.get('word') in (compaction.LAPSE_UNREADABLE, compaction.LAPSE_UNPROVED)):
+        return False, lapse['word']
+    return False, None
 
 
 def file(seat, order_id, name) -> None:

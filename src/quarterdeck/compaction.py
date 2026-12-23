@@ -184,6 +184,10 @@ def admitting(runtime, message):
         return
     manual = data.pop('manual_attestation', None) if message.kind != 'ack' else None
     request = post.Message.from_json(data['request']) if data.get('request') else None
+    if (lapse := _lapse_candidate(runtime, data, message)) is not None:
+        data['lapse'] = lapse  # a candidate only: nothing is released until its one clean answer is proved (lapse_commit)
+        save(runtime, message.to, data)
+        return
     if (request and message.kind == 'order' and message.sender == message.to
             and message.re == request.id and not data.get('disabled')):
         release(data, 'handoff published; waiting for explicit readiness')
@@ -204,6 +208,119 @@ def admitting(runtime, message):
 def _for_successor(runtime, message):
     from . import delivery_hold
     return delivery_hold.holds(runtime, post.Store(runtime), message.to, message, now=post.now())
+
+
+# A reservation that lapsed: its delivery hold expired with no start taking it, and a newer handoff supersedes it.
+LAPSE_UNREADABLE = "its earlier reservation's delivery hold cannot be read, so its lapse cannot be proved"
+LAPSE_UNPROVED = ("its earlier reservation's delivery hold is not on record as that reservation's own, so its expiry "
+                  "with no start taking it cannot be proved")
+LAPSED = 'its reservation lapsed; a newer request from its systems seat took its place'
+
+
+def _lapse_candidate(runtime, data, message) -> dict | None:
+    """The lapse candidate a seat's newer handoff binds, or None; never raises, so no post is refused for it.
+
+    Under the seat's post, before the handoff is published and before its hold is armed, which would replace the older
+    hold and its proof (delivery_hold.arm): the handoff is the seat's order to itself replying to its systems seat's
+    request, in the ship's one form (requested_start.request: Systems' newest to this launch, after its last fresh start,
+    from the seat the ship file names systems), for a crew seat set for refresh, while this journal reserves an older
+    handoff, unused, on its own older request, with nothing armed, attested or claimed. The older hold is read as it
+    stands: one still holding past its own deadline is first ended by its own rule (_expire_locked), as arm would end
+    it. Only that reservation's own hold, ended expired with no start taking it, is the proof, kept whole with the
+    reservation it ends. A hold still running, taken by a start or ended otherwise proves the reservation is not lapsed:
+    nothing is kept or said. A hold that cannot be read, or that is not that reservation's own (replaced before this
+    change kept its proof), keeps the candidate with its specific word and no proof: it never commits, and its systems
+    seat is told the word once (requested_start). Nothing is released here."""
+    try:
+        return _lapse_reading(runtime, data, message)
+    except Exception:
+        return None
+
+
+def _lapse_reading(runtime, data, message):
+    from . import delivery_hold, requested_start
+    if message.kind != 'order' or message.sender != message.to or not message.re:
+        return None
+    if data.get('disabled') or data.get('transition') or data.get('ready') or data.get('attestation'):
+        return None
+    old = _request(message.to, data)
+    if old is None or message.re == old.id or not data.get('reserved') or data['reserved'] in data['used']:
+        return None
+    store = post.Store(runtime)
+    request = store.get(message.re)
+    seat = delivery_hold._seat_at(runtime, message.to)
+    if not requested_start.eligible(seat) or not seat.spec.fresh_after_compactions:
+        return None
+    if requested_start.request(seat, store) != request or old.at >= request.at:
+        return None
+    prior = store.get(data['reserved'])
+    if digest(prior.to_json()) != data.get('handoff_digest') or prior.at >= message.at:
+        return None
+    candidate = dict(request=request.id, handoff=message.id, digest=digest(message.to_json()), hold=None, word=None,
+                     prior=dict(request=data['request'], reserved=data['reserved'],
+                                handoff_digest=data['handoff_digest']))
+    try:
+        held = delivery_hold.load(runtime, message.to)
+    except ShipError:
+        return dict(candidate, word=LAPSE_UNREADABLE)
+    owner = 'compaction' if old.sender == post.SHIP else 'refresh'  # a displacing request's hold is the refresh rule's
+    if (held is None or held['owner'] != owner or held['request'] != old.id or held['handoff'] != prior.id
+            or held['digest'] != delivery_hold.digest(prior)):
+        return dict(candidate, word=LAPSE_UNPROVED)
+    if held['state'] in ('holding', 'taken') and post.now() >= delivery_hold._deadline(held):
+        delivery_hold._expire_locked(runtime, message.to, held, now=post.now())
+        held = delivery_hold.load(runtime, message.to)
+    if held is None or held['state'] != 'expired' or held.get('started'):
+        return None
+    proof = {key: held[key] for key in ('request', 'handoff', 'digest', 'launch', 'at', 'until', 'state')}
+    return dict(candidate, hold=dict(proof, started=False))
+
+
+def lapse_commit(seat, data, store, order, handoff) -> bool:
+    """Whether ORDER's handoff HANDOFF is this journal's committed displacement, committing a bound candidate now.
+
+    Under the seat's post, the caller having proved ORDER's one clean current answer (requested_start.proof: the one
+    self-handoff and one clean report to ship, both in the last completed turn, with that handoff's publication from
+    it); the caller saves the journal. Every condition of the candidate is checked again: its own proof, kept before the
+    older hold could be replaced, still names this journal's request and reservation exactly; the handoff's digest; the
+    request still its systems seat's newest in the ship's form, unused; nothing armed, attested, claimed or disabled.
+    Then the older reservation is kept as lapsed, whole, with its proof, and its handoff spent (release); the request
+    and the newer handoff become this journal's own (_request reads it while 'displaced' names it)."""
+    from . import auto_refresh, requested_start
+    if data.get('displaced') == order.id:
+        return (data.get('reserved') == handoff.id and handoff.id not in data['used']
+                and _request(seat.name, data) == order)
+    lapse = data.get('lapse')
+    if (not isinstance(lapse, dict) or lapse.get('word') is not None or not isinstance(lapse.get('hold'), dict)
+            or (lapse.get('request'), lapse.get('handoff')) != (order.id, handoff.id)
+            or lapse.get('digest') != digest(handoff.to_json())):
+        return False
+    prior, held = lapse.get('prior') or {}, lapse['hold']
+    old = _request(seat.name, data)
+    if (data.get('disabled') or data.get('transition') or data.get('ready') or data.get('attestation') or old is None
+            or (data.get('request'), data.get('reserved'), data.get('handoff_digest'))
+            != (prior.get('request'), prior.get('reserved'), prior.get('handoff_digest'))
+            or data['reserved'] in data['used']
+            or (held.get('request'), held.get('handoff'), held.get('state'), held.get('started'))
+            != (old.id, data['reserved'], 'expired', False)):
+        return False
+    if (requested_start.request(seat, store) != order or auto_refresh._used(seat.ship.runtime, order.id)
+            or not open_self_handoff(store, seat.name, handoff)):
+        return False
+    lapsed = [item for item in data.get('lapsed') or () if isinstance(item, dict)]
+    data['lapsed'] = [*lapsed, dict(prior, hold=held, by=order.id, at=post.now().isoformat())]
+    release(data, LAPSED)
+    data.update(request=order.to_json(), displaced=order.id, reserved=handoff.id, handoff_digest=lapse['digest'])
+    data.pop('lapse', None)
+    return True
+
+
+def _systems_form(name, request) -> bool:
+    """A request in the ship's one form from a seat to NAME (the form alone: who sent it was proved at its commit)."""
+    from .handoff_refresh import SUBJECT, request_text
+    return (request.kind == 'order' and request.to == name and request.sender not in (name, post.SHIP)
+            and request.re is None and request.subject == SUBJECT and request.body == request_text(False)
+            and (request.due, request.speed) == (None, None) and _id_of(request))
 
 
 def start_succeeded(runtime, name) -> bool:
@@ -297,11 +414,15 @@ def _id_of(message) -> bool:
 
 
 def _request(name, data):
-    """The journal's threshold request, when it is exactly the service's own to this seat; else None."""
+    """The journal's threshold request, when it is exactly the service's own to this seat, or its systems seat's request
+    committed in place of a lapsed reservation (lapse_commit); else None."""
     try:
         request = decode(data['request']) if data.get('request') else None
     except ShipError:
         return None
+    if (request is not None and request.sender != post.SHIP and data.get('displaced') == request.id
+            and _systems_form(name, request)):
+        return request  # its systems seat's request, committed in place of a lapsed reservation (lapse_commit)
     if (request is None or request.kind != 'order' or request.sender != post.SHIP or request.to != name
             or request.re is not None or request.body not in (THRESHOLD_BODY, LEGACY_THRESHOLD_BODY)
             or not _id_of(request)
@@ -578,7 +699,8 @@ def threshold(seat, data):
         data['intents'].append(message.to_json())
         data['reason'] = 'threshold reached; waiting for open handoff/readiness'
         save(runtime, seat.name, data)
-    publish(runtime, data['request'], name=seat.name, data=data)
+    if decode(data['request']).id != data.get('displaced'):  # a displacing request is its systems seat's, already posted
+        publish(runtime, data['request'], name=seat.name, data=data)
 
 
 def binding(seat, data, reading):
@@ -658,11 +780,84 @@ def manual_status(seat, data):
     return None
 
 
+# fresh-ready on its systems seat's request, which the ship counts by its own start (requested_start), never by an arm.
+SYSTEMS_CUSTOM = ('request {request} is not in the ship\'s form for a refresh request, so its handoff {handoff} cannot '
+                  'be counted; nothing was armed and no report was added. {issuer} asks again with qd refresh {seat} '
+                  '--request-text: the subject "{subject}", answered by the three-line report to ship')
+SYSTEMS_BEFORE = ('request {request} is its systems seat\'s request: report on it to ship, in this turn, with the three '
+                  'lines Handoff, Protected work and Handed on; fresh-ready arms nothing and adds no report')
+SYSTEMS_OPEN = ('request {request} has its report {report} to ship; the ship reads that answer at the exact end of '
+                'this turn and starts it only if it counts; fresh-ready arms nothing and adds no second report')
+SYSTEMS_REFUSED = ('request {request}: its answer does not count ({why}); fresh-ready arms nothing and adds no report')
+SYSTEMS_ENDED = ('request {request} is answered by its report {report} to ship, and that answer counts: the ship starts it '
+                 'at its break when every check holds, or qd fresh {seat} does; fresh-ready arms nothing and adds no '
+                 'second report')
+CUSTOM_WORD = 'its request is not in the ship\'s form for a refresh request'
+
+
+def _systems_ready(seat, data, request_ref, handoff_ref) -> str | None:
+    """fresh-ready's words for a crew seat's own open handoff on a request from its systems seat, or None for every
+    other pair (the ordinary refusal stands). Machine evidence alone decides it: the command names the request and the
+    handoff; the request is an order to the seat, not a reply, from a seat the ship file names systems, and is not this
+    journal's own; the handoff is the seat's open order to itself replying to it. Only that request's own subject and
+    words are compared, exactly, with the ship's one form (handoff_refresh.SUBJECT and request_text). Another form is
+    refused, and its issuer is told once (_break, outcome 'custom', break_alert). The ship's form is never armed here and
+    no report is added: the ship counts it by its own start, and the words say where the seat stands, before its report
+    or after it, in its open turn or after that turn has ended. The caller holds the seat's post and saves."""
+    from . import handoff_refresh
+    if seat.session.human or seat.spec.role == 'hand':
+        return None
+    store = post.Store(seat.ship.runtime)
+    try:
+        request, handoff = store.get(request_ref), store.get(handoff_ref)
+        own = decode(data['request']).id if data.get('request') else None
+    except ShipError:
+        return None
+    spec = seat.ship.seats.get(request.sender)
+    if (request.id == own or request.kind != 'order' or request.to != seat.name or request.re is not None
+            or spec is None or spec.role != 'systems' or spec.name == seat.name or handoff.re != request.id
+            or handoff.at < request.at or not open_self_handoff(store, seat.name, handoff)):
+        return None
+    words = dict(request=request.id, handoff=handoff.id, seat=seat.name, issuer=request.sender,
+                 subject=handoff_refresh.SUBJECT)
+    if ((request.subject, request.body, request.due, request.speed)
+            != (handoff_refresh.SUBJECT, handoff_refresh.request_text(False), None, None)):
+        _break(data, request=request.id, handoff=handoff.id, report=None, outcome='custom', word=CUSTOM_WORD,
+               issuer=request.sender)
+        return SYSTEMS_CUSTOM.format(**words)
+    reports = [reply for reply in store.replies(request)
+               if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP) and reply.at >= handoff.at]
+    if not reports:
+        return SYSTEMS_BEFORE.format(**words)
+    words['report'] = reports[-1].id
+    try:
+        record, reading, _ = current(seat)
+    except (OSError, ShipError):
+        return SYSTEMS_OPEN.format(**words)  # its turn cannot be read: no claim that it counts
+    if reading is None or not reading.complete or reading.state is None or reading.state.turn_open is not False:
+        return SYSTEMS_OPEN.format(**words)  # before the exact end of its turn nothing counts yet, either way
+    from . import requested_start
+    if requested_start.request(seat, store) != request:
+        return SYSTEMS_REFUSED.format(why='it is not its systems seat\'s newest request to this launch', **words)
+    _, answered, why = requested_start.proof(seat, store, request, record, reading)
+    if why is None and answered.id != handoff.id:
+        why = requested_start.NOT_FILED
+    if why is not None:
+        return SYSTEMS_REFUSED.format(why=why, **words)  # a missing, unclean, doubled or stale answer: never ready words
+    lapse_commit(seat, data, store, request, handoff)  # a bound lapse candidate is committed now, not stranded
+    return SYSTEMS_ENDED.format(**words)
+
+
 def prepare_ready(seat, request_ref, handoff_ref):
-    """The explicit seat command publishes its own ordinary attestation; never arms by prose."""
+    """The explicit seat command publishes its own ordinary attestation; never arms by prose. On its systems seat's
+    request it arms nothing and says where it stands (_systems_ready)."""
     runtime = seat.ship.runtime
     with post.admission(runtime, seat.name):
         data = load(runtime, seat.name)
+        if data is not None and not data.get('disabled') and seat.spec.fresh_after_compactions:
+            if (systems := _systems_ready(seat, data, request_ref, handoff_ref)) is not None:
+                save(runtime, seat.name, data)
+                raise ShipError(systems)
         if data is None or not data.get('request') or data.get('disabled') or not seat.spec.fresh_after_compactions:
             raise ShipError('no enabled compaction threshold request')
         if not live_identity(seat):
@@ -1150,7 +1345,8 @@ def unreadable_clearance(seat, data, store) -> None:
     if data.get('ready') or data.get('attestation') is not None:
         return
     request = _request(seat.name, data)
-    if request is None or not data.get('reserved') or data['reserved'] in data['used']:
+    if (request is None or not data.get('reserved') or data['reserved'] in data['used']
+            or request.id == data.get('displaced')):
         return
     seen = data.get('clearance') if isinstance(data.get('clearance'), dict) else {}
     if seen.get('request') == request.id and seen.get('handoff') == data['reserved']:
@@ -1183,7 +1379,8 @@ def clearance_arm(seat, data, record, reading, store) -> None:
             or data.get('attestation') is not None):
         return
     request = _request(seat.name, data)
-    if request is None or not data.get('reserved') or data['reserved'] in data['used']:
+    if (request is None or not data.get('reserved') or data['reserved'] in data['used']
+            or request.id == data.get('displaced')):  # its systems seat's request is counted by the ship's own start
         return
     try:
         handoff = store.get(data['reserved'])
@@ -1264,6 +1461,28 @@ def manual_reading(seat, data):
     return NOT_ATTESTED
 
 
+QUEUE_HOLDS = ('queue-pending', 'queue-unknown', 'queue-unrecorded')
+
+
+def counted_idle(seat, proved, record_hold):
+    """(hold, witness) of the shared idle proof PROVED once a counted answer lifts only its waiting-input queue: the
+    same execution state checked again without that one dimension. Its caller has proved the counted turn and reads a
+    queue hold (QUEUE_HOLDS); RECORD_HOLD is the record's own hold that proof observed, or None."""
+    from . import idle
+    hold, witness = proved.hold, proved.witness
+    # Only the screen can turn tools-unknown into the sole remaining unrecorded queue hold.
+    if hold.dimension == 'queue-unrecorded' and record_hold is not None and record_hold.dimension == 'tools-unknown':
+        witness = idle.RECORD_AND_SCREEN
+    # A queue can mask a second hold. Recheck the same execution state without that one dimension.
+    hold = idle.check(proved.state, ignore_waiting=True)
+    if hold is not None and hold.dimension == 'tools-unknown':
+        rest = replace(proved.state, queued=(), queue_error=None)
+        _, hold, _ = idle.second(seat, rest, hold)
+        if hold is None:
+            witness = idle.RECORD_AND_SCREEN
+    return hold, witness
+
+
 def obstruction(seat, data, record, reading, *, own=None):
     """Why the automatic fresh start may not go now, or None. The tool state is read here and nowhere else in the
     protocol, once, from the shared idle proof. Where that proof cannot settle it, ``data['manual']`` says ready for
@@ -1330,17 +1549,8 @@ def obstruction(seat, data, record, reading, *, own=None):
 
     proved = idle.reading(seat, observe=observe)
     hold, witness = proved.hold, proved.witness
-    if hold is not None and hold.dimension in ('queue-pending', 'queue-unknown', 'queue-unrecorded') and counted():
-        # Only the screen can turn tools-unknown into the sole remaining unrecorded queue hold.
-        if hold.dimension == 'queue-unrecorded' and record_hold is not None and record_hold.dimension == 'tools-unknown':
-            witness = idle.RECORD_AND_SCREEN
-        # A queue can mask a second hold. Recheck the same execution state without that one dimension.
-        hold = idle.check(proved.state, ignore_waiting=True)
-        if hold is not None and hold.dimension == 'tools-unknown':
-            rest = replace(proved.state, queued=(), queue_error=None)
-            _, hold, _ = idle.second(seat, rest, hold)
-            if hold is None:
-                witness = idle.RECORD_AND_SCREEN
+    if hold is not None and hold.dimension in QUEUE_HOLDS and counted():
+        hold, witness = counted_idle(seat, proved, record_hold)
     if hold is not None:
         if hold.dimension == 'tools-unknown':
             data['manual'] = f'{GATE_UNKNOWN} ({hold.reason}); choose an idle break'
@@ -2208,7 +2418,7 @@ NO_DESK = 'the ship has no single desk for its notice'
 CLEARANCE_STALE = 'its handoff and clearance are no longer in its last turn'
 STALE_REASONS = frozenset({'readiness stale; prepare a new handoff and renew readiness', CLEARANCE_STALE})
 FIXED_WORDS = frozenset({RECORD_CHANGED, RECORD_UNREADABLE, TURN_UNPROVED, NOTICE_FAILED, PREFLIGHT_REFUSED, USED,
-                         GATE_WORD, NO_DESK, CLEARANCE_STALE,
+                         GATE_WORD, NO_DESK, CLEARANCE_STALE, CUSTOM_WORD, LAPSE_UNREADABLE, LAPSE_UNPROVED,
                          'its handoff and clearance are not proved posted from this turn',
                          'more than one report on its request'})
 
