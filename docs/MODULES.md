@@ -9,7 +9,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `status_profile.py` | `qd profile-status`: one full status collection of the service's own profiled at a systems or engineering seat's request, one at a time, written to `runtime/status-profiles/` as code locations (folders included), call counts, times and callers only, with the collecting thread's own CPU and a note that other threads appear, bounded in size and number |
 | `status_snapshot.py` | service-produced full and dashboard JSON status, bounded by the reading’s age and owner, with the dashboard privacy policy applied on read and title withholding derived from the observed post graph |
 | `check.py` | `qd check`, the live proof of an installed program; scoped report filing through the shared post door when no service is alive |
-| `check_timeout.py` | an Antigravity minimal check's first failed wait for its report or its turn's end, explained on the failing row in fixed words: the last stage its joined record proves for the turn of its exact confirmed input, from one read-only snapshot, then one screen frame's class; unknown on any failure or drift, read at most once per check, and no step, result, reason, wait, launch or teardown changed |
+| `check_timeout.py` | a minimal check's first failed wait for its report or its turn's end, explained on the failing row in fixed words where the program's adapter supplies a check-only deadline reading: the last stage the record proves for the turn of its exact confirmed input, then one screen frame's class; unknown on any failure, drift or answer outside its stages, read at most once per check, and no step, result, reason, wait, launch or teardown changed |
 | `check_capacity.py` | a nightly check's one-pass reservation of an existing shared test slot, held through its cleanup |
 | `harness/scratch.py` | binds new Claude conversations to a private scratch directory and reports its allocated size and available space in detailed status |
 | `harness/scratch_retention.py` | records a settled Claude stop and a joined fresh successor, retains protected scratch, and prunes eligible crew scratch in bounded service slices |
@@ -91,6 +91,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | Module | What it holds |
 | --- | --- |
 | `admission_keys.py` | admission-scoped cache identities and launch-bound projection of owned input receipts |
+| `antigravity_deadline.py` | Antigravity's check-only deadline reading for `check_timeout`: one read-only snapshot of the check seat's joined record, and the last stage it proves for the turn of the check's exact confirmed input (only that input, a planner reply, a tool pending or completed, ended) as the record reader would read it, or unknown |
 | `antigravity_quota.py` | the Antigravity record's quota facts |
 | `antigravity_record.py` | the Antigravity record decoded from its snapshot |
 | `antigravity_wire.py` | the Antigravity record's wire format |
@@ -110,7 +111,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `claude_qualification_usage.py` | bounded root and child model response and token counts before disposable seat cleanup |
 | `claude_release.py` | Claude Code native publisher discovery, signed manifest verification and immutable candidate staging in private ship runtime |
 | `claude_reviewed_publication.py` | the reviewed publication entry's own proof, called by the common publication under its locks: the captain's original approval of exactly that attempt, its one recorded successful invocation in `retry-callers.jsonl`, and the approval's freshness at the claim bounded by that invocation's durable times; returns the attempt's started and result digests and writes nothing |
-| `capabilities.py` | what each adapter declares of its harness's efforts and defaults, the checks of a seat's `model` and `effort` against that, and the words for a program's own default |
+| `capabilities.py` | what each adapter declares of its harness's efforts and defaults, the checks of a seat's `model` and `effort` against that, and the words for a program's own default; and the optional readers a program supplies to generic code, such as `check_deadline_reader` for `check_timeout` |
 | `composer_frames.py` | a program's own composer frame, as its adapter's screen reader names it, so the systems seat's guard never takes it for a dialog's frame and reads the question above it; and the input frame a typed line is read under on an idle OpenCode or pi screen |
 | `costs.py` | an endpoint program's step costs: what its record states, what stated rates prove, and what stays unpriced |
 | `failures.py` | a recorded error's bounded first words |

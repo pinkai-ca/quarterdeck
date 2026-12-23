@@ -270,7 +270,7 @@ def test_every_look_and_queue_test_stands_on_a_change_to_pending_alone():
     found = look_callers()
     always = set(standing.FILES) | set(standing.CLAUDE_ONLY)
     assert set(standing.PENDING_CHANGED) == found - always, 'kept whole, and nothing else in it'
-    assert len(standing.PENDING_CHANGED) == len(set(standing.PENDING_CHANGED)) == 35
+    assert len(standing.PENDING_CHANGED) == len(set(standing.PENDING_CHANGED)) == 36
     assert not set(standing.PENDING_CHANGED) & always, 'never beside an unconditional set'
     assert set(standing.PENDING_CHANGED) & set(standing.SERVICE_CHANGED) == {'tests/unit/test_door_unread_screen.py'}
     assert 'tests/unit/test_grok_queue_settlement.py' in standing.PENDING_CHANGED  # the case a selection once omitted

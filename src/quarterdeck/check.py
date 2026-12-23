@@ -674,8 +674,10 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
             checks.append(ProbeCheck('account-holder question', False, check_outcome.REASONS[reason][1], reason))
         return checks
     stage('task-completion')
-    # An Antigravity minimal check reads its record once, then one frame, at its first failed wait (law: record-first).
-    diagnosis = check_timeout.Diagnosis(seat, door, text) if check_timeout.applies(seat, minimal) else None
+    # A minimal check whose adapter supplies a deadline reading reads its record once, then one frame, at its first
+    # failed wait (law: record-first).
+    reader = check_timeout.reader_for(seat, minimal)
+    diagnosis = check_timeout.Diagnosis(seat, door, text, reader) if reader is not None else None
     closed = wait_for(lambda: closing_report(seat, store, order), patience)
     if closed is not None:
         reported = f"report {closed.short}: {closed.body[:40]!r}"

@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from quarterdeck import check, check_outcome, check_timeout, door as doormod, post
-from quarterdeck.harness import antigravity_record
+from quarterdeck.harness import antigravity_deadline, antigravity_record, capabilities
 from quarterdeck.harness.antigravity import AntigravityHarness, LOGIN_QUESTION, SURVEY, TRUST_QUESTION
 from quarterdeck.harness.types import Screen
 from quarterdeck.harness.synthetic_record import now
@@ -34,7 +34,7 @@ def opened(tmp_path, *, payload=PAYLOAD):
 
 
 def stage(shape, payload=PAYLOAD):
-    return check_timeout.record_stage(NS(record=lambda: shape.path), payload)
+    return antigravity_deadline.record_stage(NS(record=lambda: shape.path), payload)
 
 
 def planner_reply(shape, reply='SENTINEL-REPLY'):
@@ -266,13 +266,13 @@ def test_a_step_the_classifier_cannot_place_is_unknown(tmp_path, change):
 
 def test_no_record_an_unreadable_record_or_drift_is_unknown(tmp_path, monkeypatch):
     shape = opened(tmp_path)
-    assert check_timeout.record_stage(NS(record=lambda: None), PAYLOAD) == 'unknown'
-    assert check_timeout.record_stage(NS(record=lambda: tmp_path / 'absent.db'), PAYLOAD) == 'unknown'
+    assert antigravity_deadline.record_stage(NS(record=lambda: None), PAYLOAD) == 'unknown'
+    assert antigravity_deadline.record_stage(NS(record=lambda: tmp_path / 'absent.db'), PAYLOAD) == 'unknown'
     def refuse(record):
         raise OSError('SENTINEL-PATH')
-    assert check_timeout.record_stage(NS(record=refuse), PAYLOAD) == 'unknown'
+    assert antigravity_deadline.record_stage(NS(record=refuse), PAYLOAD) == 'unknown'
     fingerprints = iter([('before',), ('moved',)])
-    monkeypatch.setattr(check_timeout, 'record_fingerprint', lambda record: next(fingerprints))
+    monkeypatch.setattr(antigravity_deadline, 'record_fingerprint', lambda record: next(fingerprints))
     assert stage(shape) == 'unknown'
 
 
@@ -345,9 +345,10 @@ def test_the_account_question_helper_still_reads_one_frame():
 
 def test_record_first_then_one_frame_and_never_again(tmp_path, monkeypatch):
     shape, log = opened(tmp_path), []
-    query = check_timeout._snapshot_query
-    monkeypatch.setattr(check_timeout, '_snapshot_query', lambda record: (log.append('record'), query(record))[1])
-    diagnosis = check_timeout.Diagnosis(NS(record=lambda: shape.path), door_of(screen(working=True), log=log), PAYLOAD)
+    query = antigravity_deadline._snapshot_query
+    monkeypatch.setattr(antigravity_deadline, '_snapshot_query', lambda record: (log.append('record'), query(record))[1])
+    diagnosis = check_timeout.Diagnosis(NS(record=lambda: shape.path), door_of(screen(working=True), log=log), PAYLOAD,
+                                        antigravity_deadline.record_stage)
     assert diagnosis.at_deadline() == ' · at the deadline: record: only the confirmed input; screen: working sign shown'
     assert diagnosis.at_deadline() == ''
     assert log == ['record', 'screen']
@@ -356,7 +357,7 @@ def test_record_first_then_one_frame_and_never_again(tmp_path, monkeypatch):
 def test_a_failed_reading_is_never_retried(tmp_path):
     log = []
     diagnosis = check_timeout.Diagnosis(NS(record=lambda: None), door_of(raises=RuntimeError('SENTINEL'), log=log),
-                                        PAYLOAD)
+                                        PAYLOAD, antigravity_deadline.record_stage)
     assert diagnosis.at_deadline() == ' · at the deadline: record: unknown; screen: unreadable'
     assert diagnosis.at_deadline() == '' and log == ['screen']
 
@@ -364,7 +365,25 @@ def test_a_failed_reading_is_never_retried(tmp_path):
 @pytest.mark.parametrize('name,minimal,expected', [('antigravity', True, True), ('antigravity', False, False),
                                                    ('codex', True, False), ('claude', True, False)])
 def test_only_the_antigravity_minimal_check_is_diagnosed(name, minimal, expected):
-    assert check_timeout.applies(NS(harness=NS(name=name)), minimal) is expected
+    assert (check_timeout.reader_for(NS(harness=NS(name=name)), minimal) is not None) is expected
+
+
+def test_only_the_antigravity_adapter_supplies_a_deadline_reading():
+    from quarterdeck import harness
+    assert capabilities.check_deadline_reader('antigravity') is antigravity_deadline.record_stage
+    assert all(capabilities.check_deadline_reader(name) is None for name in harness.NAMES if name != 'antigravity')
+    assert capabilities.check_deadline_reader(None) is None
+    assert set(antigravity_deadline.STAGES) == set(check_timeout.STAGES)
+
+
+@pytest.mark.parametrize('reading', [lambda seat, text: (_ for _ in ()).throw(RuntimeError('SENTINEL')),
+                                     lambda seat, text: 'SENTINEL-STAGE', lambda seat, text: None],
+                         ids=['raises', 'outside-the-stages', 'none'])
+def test_the_generic_check_keeps_any_other_reading_unknown(reading):
+    log = []
+    diagnosis = check_timeout.Diagnosis(NS(), door_of(screen(box='', working=True), log=log), PAYLOAD, reading)
+    assert diagnosis.at_deadline() == ' · at the deadline: record: unknown; screen: working sign shown'
+    assert log == ['screen'] and diagnosis.at_deadline() == ''
 
 
 # -- through the real probe, on generated Antigravity records -------------------------------------
@@ -395,14 +414,14 @@ def run_probe(setup, monkeypatch, *, after_input=(), minimal=True):  # noqa: F81
         live['submitted'] += 1
         live['queue'], live['box'] = live['box'], ''
 
-    query = check_timeout._snapshot_query
+    query = antigravity_deadline._snapshot_query
 
     def snapshot(record):
         if window:
             log.append('record')
         return query(record)
 
-    monkeypatch.setattr(check_timeout, '_snapshot_query', snapshot)
+    monkeypatch.setattr(antigravity_deadline, '_snapshot_query', snapshot)
     monkeypatch.setattr(doormod.Door, 'confirm', lambda self, payload: CONFIRM(self, payload, seconds=0))
     monkeypatch.setattr(svc.tmux, 'capture', capture)
     monkeypatch.setattr(svc.tmux, 'keys', keys)

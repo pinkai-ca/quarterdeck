@@ -24,6 +24,15 @@ def provider_wait_reader(harness: str):
     return None
 
 
+def check_deadline_reader(harness: str):
+    """Optional check-only reading at a minimal check's first failed wait: the last stage the joined record proves for
+    the turn of the check's exact confirmed input, one of check_timeout.STAGES (antigravity_deadline)."""
+    if harness == "antigravity":
+        from .antigravity_deadline import record_stage
+        return record_stage
+    return None
+
+
 def startup_animation_reader(harness: str):
     """Optional control-side reading of a new launch's start-up animation over its empty composer."""
     if harness == "codex":
