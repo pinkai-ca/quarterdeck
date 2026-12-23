@@ -359,7 +359,7 @@ def _lapse_block(name, data, order_id, handoff_id) -> str | None:
     return None
 
 
-def lapse_state(seat, data, store, order, handoff, *, own=None):
+def lapse_state(seat, data, store, order, handoff, *, own=None, uses=None):
     """(state, why) of ORDER's handoff HANDOFF against this journal's lapse, read under the seat's post: 'none' where
     no other reservation stands against it and no displacement names it (the ordinary semantics of a systems request
     stand), 'committed' where its displacement stands or may be committed now, 'refused' with its fixed word otherwise:
@@ -372,7 +372,8 @@ def lapse_state(seat, data, store, order, handoff, *, own=None):
     its systems seat's newest in the ship's form, no fresh start record of it and no decision of the ship's own start
     on it, and its handoff open. Its caller has proved the request's one clean current answer (requested_start.proof).
     OWN, the counted act's own request at its recheck, excludes only that act's own saved use: exactly one record of
-    the request, this seat's, this handoff's, still starting (_used_by_another)."""
+    the request, this seat's, this handoff's, still starting (_used_by_another). USES, a counted check's own one reading
+    of every use record, is read instead of reading them again."""
     from . import requested_start
     lapse = data.get('lapse') if isinstance(data.get('lapse'), dict) else {}
     displaced = data.get('displaced') == order.id
@@ -406,7 +407,7 @@ def lapse_state(seat, data, store, order, handoff, *, own=None):
             return 'refused', LAPSE_UNPROVED
     if requested_start.request(seat, store) != order:
         return 'refused', LAPSE_NOT_NEWEST
-    if _used_by_another(seat, order, handoff, own):
+    if _used_by_another(seat, order, handoff, own, uses):
         return 'refused', USED
     try:
         journal = requested_start.load(seat.ship.runtime, seat.name)
@@ -419,11 +420,12 @@ def lapse_state(seat, data, store, order, handoff, *, own=None):
     return 'committed', None
 
 
-def _used_by_another(seat, order, handoff, own) -> bool:
+def _used_by_another(seat, order, handoff, own, uses=None) -> bool:
     """Whether a fresh start record of ORDER stands other than the counted act's own saved use: at its recheck (OWN is
     that request) the one record of it, this seat's, on this handoff, still starting; anything more or else is used."""
     from . import handoff_refresh
-    uses = [use for use in handoff_refresh.records(seat.ship.runtime) if use.get('order') == order.id]
+    inventory = handoff_refresh.records(seat.ship.runtime) if uses is None else uses
+    uses = [use for use in inventory if use.get('order') == order.id]
     if own != order.id:
         return bool(uses)
     return not (len(uses) == 1 and uses[0].get('seat') == seat.name and uses[0].get('handoff') == handoff.id

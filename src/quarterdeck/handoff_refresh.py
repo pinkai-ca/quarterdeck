@@ -1187,7 +1187,7 @@ def _grouped_delivery_clear(seat, store, attempts, inventory):
     return store.reply_inventory_complete() and attempts.inventory_complete()
 
 
-def _systems_decision(seat, store, order, handoff, own, requested, projected) -> str | None:
+def _systems_decision(seat, store, order, handoff, own, requested, projected, inventory) -> str | None:
     """The refusal of a refresh check for a request from its systems seat, or None. Only that order's own fields are
     read, never another's. A crew seat's request from a seat the ship file names systems, with the refresh subject but
     not the one form (request_text, no reply, due or speed), never counts (compaction.CUSTOM_WORD). In the one form,
@@ -1219,7 +1219,8 @@ def _systems_decision(seat, store, order, handoff, own, requested, projected) ->
             return why
         if answered.id != handoff.id:
             return requested_start.NOT_FILED
-    state, why = compaction.lapse_state(seat, json.loads(json.dumps(data)), store, order, handoff, own=own)
+    state, why = compaction.lapse_state(seat, json.loads(json.dumps(data)), store, order, handoff, own=own,
+                                        uses=inventory)  # this check's own one reading of the use records
     if state != 'committed':
         return why or compaction.LAPSE_UNPROVED
     if data.get('displaced') != order.id and not projected:
@@ -1345,7 +1346,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         return None, f'{handoff_id} is not its newest open order to itself, so a recovery would carry another'
     if any(use.get('handoff') == handoff_id for use in uses):
         return None, f'handoff {handoff_id} was already used'
-    if not threshold and (why := _systems_decision(seat, store, order, handoff, own, requested, projected)):
+    if not threshold and (why := _systems_decision(seat, store, order, handoff, own, requested, projected,
+                                                   use_records)):
         return None, why
     # The counted turn: an explicit handoff, or the ship's own requested act filed for exactly this answer when that
     # answer is the compaction journal's committed displacement of a lapsed reservation. Only these lift waiting input.
