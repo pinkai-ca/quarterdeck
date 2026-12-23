@@ -1244,3 +1244,203 @@ def test_a_failing_journal_or_set_aside_record_never_changes_the_walk_s_deliveri
     assert [row[1] for row in w.order if row[0] == 'deliver'] == ['worker', 'writer']
     assert w.svc.attempts.latest()[taken.id] == 'delivered', 'the delivery as before'
     assert lines_of(w) == [('delivery-wait-error', 'worker')]
+
+
+# -- a closing report ends a logged wait: from the walk's own complete reading, even at the first flush ----------------
+
+def own_handoff(w, body='Synthetic notes for the next conversation', seat='worker'):
+    """A seat's own handoff, filed as qd post order --handoff files it: set aside for the successor, never attempted."""
+    from dataclasses import replace as replaced
+    handoff = replaced(w.svc.store.prepare('order', seat, seat, body), speed=post.HANDOFF_SPEED)
+    w.svc.store.write(handoff)
+    assert post.marked_handoff(w.runtime, handoff)
+    return handoff
+
+
+def closes(w, message, sender='worker', kind='report'):
+    return w.svc.store.new(kind, sender, 'ship', 'Synthetic closing words', re=message.id)
+
+
+def seeded(runtime, **entries):
+    """A journal written before any service of this run exists: ENTRIES {name: (message, first reason)}."""
+    from quarterdeck import delivery_wait
+    delivery_wait.save(runtime, 'worker', {message.id: [word, getattr(message.at, 'isoformat', lambda: message.at)()]
+                                           for message, word in entries.values()})
+
+
+def ends_of(w):
+    rows = [json.loads(line) for line in w.svc.log_path.read_text().splitlines()] if w.svc.log_path.exists() else []
+    return [(row['event'], row.get('reason') or row.get('outcome')) for row in rows if row['event'].startswith('delivery-wait')]
+
+
+def journal(w):
+    from quarterdeck import delivery_wait
+    return set(delivery_wait.load(w.runtime, 'worker'))
+
+
+def test_a_seeded_journal_ends_only_its_closed_entries_once_at_the_first_pass_after_a_restart(tmp_path, monkeypatch):
+    first = two_seats(tmp_path, monkeypatch)  # only to file the post: no pass of this service runs
+    closed, other, still = own_handoff(first, 'one'), own_handoff(first, 'two'), own_handoff(first, 'three')
+    closes(first, closed)
+    closes(first, other)
+    seeded(first.runtime, a=(closed, 'successor handoff'), b=(other, 'activity unknown'), c=(still, 'successor handoff'))
+    fresh = two_seats(tmp_path, monkeypatch, runtime=first.runtime)
+    fresh.svc.store.new('order', 'operator', 'writer', 'a task taken at once')
+    fresh.svc.deliveries()
+    assert ends_of(fresh) == [('delivery-wait-end', 'closed by its report')] * 2, 'whatever the first reason'
+    assert journal(fresh) == {still.id}, 'the open handoff is left alone'
+    assert after_every_delivery(fresh)
+    fresh.order.clear()
+    fresh.svc.deliveries()
+    assert [row for row in fresh.order if row[0] in ('io', 'log')] == [], 'settled once: the next pass touches nothing'
+    again = two_seats(tmp_path, monkeypatch, runtime=first.runtime)
+    again.svc.deliveries()
+    assert lines_of(again) == [] and journal(again) == {still.id}, 'no reappearance after another restart'
+
+
+def test_a_journal_of_closed_entries_alone_settles_on_an_otherwise_quiet_first_pass(tmp_path, monkeypatch):
+    first = two_seats(tmp_path, monkeypatch)
+    closed = own_handoff(first)
+    closes(first, closed)
+    seeded(first.runtime, a=(closed, 'successor handoff'))
+    fresh = two_seats(tmp_path, monkeypatch, runtime=first.runtime)
+    fresh.svc.deliveries()
+    assert [row for row in fresh.order if row[0] == 'deliver'] == [], 'nothing else to do in the pass'
+    assert lines_of(fresh) == [('delivery-wait-end', 'worker')]
+    assert ends_of(fresh) == [('delivery-wait-end', 'closed by its report')]
+    from quarterdeck import delivery_wait
+    assert not delivery_wait.path(fresh.runtime, 'worker').exists(), 'its last entry closed'
+    for world_ in (fresh, two_seats(tmp_path, monkeypatch, runtime=first.runtime)):
+        world_.order.clear()
+        world_.svc.deliveries()
+        assert lines_of(world_) == []
+
+
+def test_an_order_already_closed_is_never_journaled_and_one_closed_while_running_ends(tmp_path, monkeypatch):
+    w = two_seats(tmp_path, monkeypatch)
+    old = own_handoff(w, 'closed before any pass')
+    closes(w, old)
+    new = own_handoff(w, 'open at the first pass')
+    w.svc.store.new('order', 'operator', 'writer', 'a task taken at once')
+    w.svc.deliveries()
+    assert ends_of(w) == [('delivery-wait', 'successor handoff')] and journal(w) == {new.id}, 'only the open one waits'
+    closes(w, new)
+    w.order.clear()
+    w.svc.deliveries()
+    assert ends_of(w)[-1:] == [('delivery-wait-end', 'closed by its report')]
+    from quarterdeck import delivery_wait
+    assert not delivery_wait.path(w.runtime, 'worker').exists()
+
+
+@pytest.mark.parametrize('reply', ['another seat', 'acknowledgment', 'answer'])
+def test_only_the_addressee_s_report_closes_a_logged_wait(tmp_path, monkeypatch, reply):
+    w = two_seats(tmp_path, monkeypatch)
+    handoff = own_handoff(w)
+    w.svc.deliveries()
+    assert journal(w) == {handoff.id}
+    if reply == 'another seat':
+        closes(w, handoff, sender='writer')
+    else:
+        closes(w, handoff, kind='ack' if reply == 'acknowledgment' else 'answer')
+    for _ in range(2):
+        w.svc.deliveries()
+    assert ends_of(w) == [('delivery-wait', 'successor handoff')] and journal(w) == {handoff.id}, 'still open'
+
+
+def test_an_incomplete_reading_proves_no_closure_and_a_later_complete_one_does(tmp_path, monkeypatch):
+    first = two_seats(tmp_path, monkeypatch)
+    closed = own_handoff(first)
+    closes(first, closed)
+    seeded(first.runtime, a=(closed, 'successor handoff'))
+    fresh = two_seats(tmp_path, monkeypatch, runtime=first.runtime)
+    real = post.Store.reply_inventory_complete
+    with monkeypatch.context() as patch:
+        patch.setattr(post.Store, 'reply_inventory_complete', lambda self: False)
+        fresh.svc.deliveries()
+    assert ends_of(fresh) == [] and journal(fresh) == {closed.id}, 'no end from an incomplete reading'
+    assert post.Store.reply_inventory_complete is real
+    fresh.svc.deliveries()
+    assert ends_of(fresh) == [('delivery-wait-end', 'closed by its report')] and journal(fresh) == set()
+
+
+def test_closure_spends_no_place_of_the_walk_s_bounds_and_leaves_an_unrelated_wait_open(tmp_path, monkeypatch):
+    from quarterdeck import delivery_wait
+    monkeypatch.setattr(delivery_wait, 'BOUND', 2)
+    first = two_seats(tmp_path, monkeypatch)
+    history = [own_handoff(first, f'an older handoff {n}') for n in range(5)]  # more closed history than places
+    for handoff in history:
+        closes(first, handoff)
+    unrelated = first.svc.store.new('order', 'operator', 'worker', 'a task behind a closed door')
+    seeded(first.runtime, a=(history[0], 'successor handoff'), b=(unrelated, 'activity unknown'))
+    fresh = two_seats(tmp_path, monkeypatch, runtime=first.runtime)
+    new = own_handoff(fresh, 'a new open handoff')
+    fresh.svc.deliveries()
+    assert ends_of(fresh) == [('delivery-wait', 'successor handoff'), ('delivery-wait-end', 'closed by its report')]
+    assert journal(fresh) == {unrelated.id, new.id}, 'the unrelated wait stays, the new one has its place'
+    assert all(row['event'] != 'delivery-wait-bound' for row in map(json.loads, fresh.svc.log_path.read_text().splitlines()))
+
+
+def test_a_drain_that_sees_the_report_logs_the_wait_then_its_end_after_the_walk(tmp_path, monkeypatch):
+    w = two_seats(tmp_path, monkeypatch)
+    handoff = own_handoff(w)
+    w.svc.store.new('order', 'operator', 'writer', 'a task taken at once')
+    drained = []
+
+    def checkpoint(self, duty):  # between the seats the seat reports on its handoff, and a drain revisits it
+        if not drained:
+            drained.append(True)
+            closes(w, handoff)
+            self.deliveries(only=w.seats[0])
+    monkeypatch.setattr(Service, 'mail_checkpoint', checkpoint)
+    w.svc.deliveries()
+    assert after_every_delivery(w), 'nothing between the seats, the drain included'
+    assert ends_of(w) == [('delivery-wait', 'successor handoff'), ('delivery-wait-end', 'closed by its report')]
+    from quarterdeck import delivery_wait
+    assert not delivery_wait.path(w.runtime, 'worker').exists(), 'a wait and its end in one pass: no entry'
+
+
+def test_a_launch_result_still_ends_an_open_entry_and_a_closed_one_ends_once(tmp_path, monkeypatch):
+    w = two_seats(tmp_path, monkeypatch)
+    opened = w.svc.store.new('order', 'operator', 'worker', 'a task carried by a launch')
+    handoff = own_handoff(w)
+    w.svc.deliveries()
+    assert journal(w) == {opened.id, handoff.id}
+    closes(w, handoff)
+    for message in (opened, handoff):  # a launch carried both, as an index line or a fresh start's carriage
+        attempt = w.svc.attempts.open(message, 'worker', '%1', 123, '2031-01-01T00:00:00+00:00')
+        w.svc.attempts.close(attempt, 'launch')
+    w.order.clear()
+    w.svc.deliveries()
+    assert sorted(ends_of(w)[2:]) == [('delivery-wait-end', 'closed by its report'),
+                                       ('delivery-wait-end', 'in a launch opening')], 'one end each'
+    assert journal(w) == set()
+
+
+def test_the_closure_changes_no_delivery_and_reads_the_post_no_more(tmp_path, monkeypatch):
+    """The same walk with the log's scope and without it: the same deliveries, attempts and store reads."""
+    from quarterdeck import delivery_wait
+    outcomes = []
+    for logged in (True, False):
+        w = two_seats(tmp_path / str(logged), monkeypatch)
+        closed, still = own_handoff(w, 'closed'), own_handoff(w, 'open')
+        closes(w, closed)
+        held = w.svc.store.new('order', 'operator', 'worker', 'a task behind a closed door')
+        taken = w.svc.store.new('order', 'operator', 'writer', 'a task taken at once')
+        reads = []
+        with monkeypatch.context() as patch:
+            for name in ('_load_current', '_refresh_messages'):
+                real = getattr(post.Store, name)
+                patch.setattr(post.Store, name, lambda self, *a, _real=real, _name=name, **k: (
+                    reads.append(_name), _real(self, *a, **k))[1])
+            if not logged:
+                patch.setattr(delivery_wait, 'observe', lambda service, seat: None)  # no scope: the read as before
+            listed = []
+            real_undelivered = post.Attempts.undelivered
+            patch.setattr(post.Attempts, 'undelivered', lambda self, *a, **k: (
+                lambda found: (listed.append([m.id for m in found]), found)[1])(real_undelivered(self, *a, **k)))
+            w.svc.deliveries()
+        delivered = sorted(row[1] for row in w.order if row[0] == 'deliver')
+        latest = w.svc.attempts.latest()
+        outcomes.append((len(listed), [len(ids) for ids in listed], delivered, reads,
+                         latest.get(taken.id), latest.get(held.id), latest.get(still.id), latest.get(closed.id)))
+    assert outcomes[0] == outcomes[1]

@@ -520,6 +520,130 @@ def test_the_walk_bounds_its_record_and_never_loses_an_end_of_an_active_or_retai
     assert [(row['event'], row['outcome']) for row in stand.rows] == [('delivery-wait-end', 'delivered')]
 
 
+
+# -- a closing report, from the waiting read's own complete reading ----------------------------------------------
+
+def handoff(store, body='Synthetic notes for the next conversation'):
+    from dataclasses import replace
+    filed = replace(store.prepare('order', 'worker', 'worker', body), speed=post.HANDOFF_SPEED)
+    store.write(filed)
+    return filed
+
+
+def report_on(store, order, sender='worker', kind='report'):
+    return store.new(kind, sender, 'ship', 'Synthetic closing words', re=order.id)
+
+
+def test_the_waiting_read_hands_its_reply_reading_first_and_a_closed_handoff_is_no_wait(tmp_path, monkeypatch):
+    runtime = tmp_path / 'runtime'
+    store, attempts = post.Store(runtime), post.Attempts(runtime)
+    closed, still = handoff(store, 'closed'), handoff(store, 'open')
+    report_on(store, closed)
+    plain = attempts.undelivered(store, 'worker')
+    stand = Stand(runtime)
+    aside = delivery_wait.observe(stand, 'worker')
+    with post.delivery_aside('worker', aside):
+        assert attempts.undelivered(store, 'worker') == plain, 'the list is unchanged'
+    record = stand.__dict__['delivery_wait_pass']['worker']
+    assert len(record['closure']) == 1 and record['closure'][0].closes(closed.id)
+    assert set(record['obs']) == {still.id} and record['waits'] == 1, 'the closed handoff takes no place'
+    assert record['closure'][0].order < record['obs'][still.id]['wait'][3], 'the reading comes before what it sets aside'
+    delivery_wait.flush(stand)
+    assert [(row['event'], row['reason']) for row in stand.rows] == [('delivery-wait', 'successor handoff')]
+    assert set(delivery_wait.load(runtime, 'worker')) == {still.id}
+
+
+def test_an_incomplete_reading_hands_nothing_and_a_failing_hand_never_reaches_the_read(tmp_path, monkeypatch):
+    runtime = tmp_path / 'runtime'
+    store, attempts = post.Store(runtime), post.Attempts(runtime)
+    closed = handoff(store)
+    report_on(store, closed)
+    plain = [m.id for m in attempts.undelivered(store, 'worker')]
+    stand = Stand(runtime)
+    with monkeypatch.context() as patch:
+        patch.setattr(post.Store, 'reply_inventory_complete', lambda self: False)
+        with post.delivery_aside('worker', delivery_wait.observe(stand, 'worker')):
+            assert [m.id for m in attempts.undelivered(store, 'worker')] == plain
+    record = stand.__dict__['delivery_wait_pass']['worker']
+    assert record['closure'] == [] and set(record['obs']) == {closed.id}, 'no closure: the handoff is a wait'
+
+    class Broken(delivery_wait.Aside):
+        def closure(self, *args, **kwargs):
+            raise RuntimeError('synthetic closure failure')
+    with post.delivery_aside('worker', Broken(service=Stand(runtime), seat='worker')):
+        assert [m.id for m in attempts.undelivered(store, 'worker')] == plain
+
+
+def order(identifier, to='worker', kind='order'):
+    return post.Message(identifier, kind, 'desk', to, post.now() - timedelta(minutes=5), 'synthetic body')
+
+
+def reply(identifier, re, sender='worker', kind='report'):
+    return post.Message(identifier, kind, sender, 'ship', post.now(), 'synthetic words', re=re)
+
+
+@pytest.mark.parametrize('case, closes', [
+    ('the addressee reports', True),
+    ('another seat reports', False),
+    ('the addressee acknowledges', False),
+    ('the addressee answers', False),
+    ('a question, reported on', False),
+    ('not in the reading', False),
+    ('no reply', False),
+])
+def test_only_the_addressee_s_report_on_its_own_order_in_the_reading_closes_it(case, closes):
+    target = order('ord-synthetic-ca', kind='question' if case.startswith('a question') else 'order')
+    replies = {target.id: [{
+        'another seat reports': reply('rep-synthetic-1', target.id, sender='writer'),
+        'the addressee acknowledges': reply('ack-synthetic-1', target.id, kind='ack'),
+        'the addressee answers': reply('ans-synthetic-1', target.id, kind='answer'),
+    }.get(case, reply('rep-synthetic-1', target.id))]} if case != 'no reply' else {}
+    messages = [] if case == 'not in the reading' else [target]
+    found = delivery_wait.Closure('worker', messages, replies, post.now(), 1)
+    assert found.closes(target.id) is closes
+    assert delivery_wait.Closure('worker', [target], {target.id: object()}, post.now(), 2).closes(target.id) is False
+
+
+def test_a_pass_keeps_its_first_and_latest_reading_and_a_wait_seen_open_then_closed_logs_both(tmp_path):
+    runtime = tmp_path / 'runtime'
+    store, attempts = post.Store(runtime), post.Attempts(runtime)
+    item = handoff(store)
+    stand = Stand(runtime)
+    for visit in range(3):  # the walk's visit and two drains of the same seat, in one pass
+        if visit == 1:
+            report_on(store, item)
+        with post.delivery_aside('worker', delivery_wait.observe(stand, 'worker')):
+            attempts.undelivered(store, 'worker')
+    kept = stand.__dict__['delivery_wait_pass']['worker']['closure']
+    assert len(kept) == 2 and not kept[0].closes(item.id) and kept[1].closes(item.id)
+    delivery_wait.flush(stand)
+    assert [(row['event'], row.get('reason') or row.get('outcome')) for row in stand.rows] == [
+        ('delivery-wait', 'successor handoff'), ('delivery-wait-end', 'closed by its report')]
+    assert not delivery_wait.path(runtime, 'worker').exists(), 'a wait and its end in one pass: no entry'
+
+
+def test_a_failing_closure_match_at_the_flush_is_said_once_and_keeps_the_journal(tmp_path, monkeypatch):
+    runtime = tmp_path / 'runtime'
+    store, attempts = post.Store(runtime), post.Attempts(runtime)
+    item = handoff(store)
+    first = Stand(runtime)
+    with post.delivery_aside('worker', delivery_wait.observe(first, 'worker')):
+        attempts.undelivered(store, 'worker')
+    delivery_wait.flush(first)
+    report_on(store, item)
+    before = delivery_wait.path(runtime, 'worker').read_bytes()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('synthetic match failure')
+    monkeypatch.setattr(delivery_wait, '_closed', broken)
+    restarted = Stand(runtime)
+    for _ in range(2):
+        with post.delivery_aside('worker', delivery_wait.observe(restarted, 'worker')):
+            attempts.undelivered(store, 'worker')
+        delivery_wait.flush(restarted)
+    assert [row['event'] for row in restarted.rows] == ['delivery-wait-error']
+    assert delivery_wait.path(runtime, 'worker').read_bytes() == before
+
 # -- quiet in the service's pacing --------------------------------------------------------------------------------
 
 def logging_service(tmp_path):

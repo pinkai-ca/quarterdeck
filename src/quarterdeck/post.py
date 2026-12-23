@@ -2892,8 +2892,9 @@ class Attempts:
         never wakes, so it is never delivered at all (law: open-until-closed). A delivery owner can collect
         otherwise eligible messages with closing replies. They stay in the batch until the owner
         calls after_replies under admission outside this read-only pass. Inside delivery_aside for this seat, it also
-        tells that scope what this same read set aside and why, in fixed words (delivery_wait): for the log alone,
-        never changing the list.
+        tells that scope what this same read set aside and why, in fixed words, and hands it, by reference, the
+        complete reply index this read already holds, so a closing report ends a logged wait (delivery_wait): for
+        the log alone, never changing the list and never reading again.
         """
         results = self.latest() if results is None else results
         if for_launch:
@@ -2939,6 +2940,13 @@ class Attempts:
                    if m.id not in reserved and m.id not in read and not skipped(m.id) and m.kind != "ack"
                    and not self_reply(m)]  # law: open-until-closed; a seat's reply to itself stays filed, untyped
         if why is not None:  # from this same reading: a watched wait now read, and a reservation that holds one
+            try:  # first, before anything is set aside: the closing reports this same complete reading holds
+                closure = getattr(why, 'closure', None)
+                if (closure is not None and not isinstance(store, _OperatorInboxStore)
+                        and store.reply_inventory_complete()):
+                    closure(mine, store._loaded()[1])  # the reply index this pass already read: no new read
+            except Exception:
+                pass
             try:
                 if watched := getattr(why, 'watched', None):
                     aside([m for m in mine if m.id in watched and m.id in read], (), 'read or reported on')

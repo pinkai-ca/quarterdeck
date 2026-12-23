@@ -12,6 +12,16 @@ delivery walk nothing on disk: no journal or log I/O of this module sits between
   in a pass (a drain between seats) loses neither. New waits take at most BOUND places a seat per pass, and ends of
   messages neither active nor retained another BOUND; past them an observation is only counted, and an active or
   retained message always keeps its end.
+- A closing report ends a wait too. Before it sets anything aside, the waiting read hands its scope the complete reply
+  index it already holds, by reference (Aside.closure; none from an incomplete reading). The pass keeps the first and
+  the latest such reading of a seat (Closure), and asks it only about the messages that matter: a message it sets
+  aside that this same reading shows closed is no wait at all and takes no place; at the flush, an open entry or a
+  wait of this pass that a kept reading shows closed ends, 'closed by its report', timed at that reading and placed in
+  the order of observation, so a wait seen before its order closed logs both lines. An order is closed by its
+  addressee's report; an acknowledgment, another seat's report or a message the reading does not hold ends nothing.
+  This needs no attempt, so a seat's own handoff, set aside before any reply is looked at, still ends when its
+  report is filed; and it is the flush's own matching, so the first flush after a restart settles every closed entry
+  of a seat its walk visited, however quiet the pass.
 - After the walk's last seat, outside every claim and admission, one step (flush, by the walk decorator on
   Service.deliveries) reads the journal of each seat that has something to settle (the first flush of a run reuses the
   read it found it with), writes it only if it changed and appends the lines; a wait and its end in one pass log both
@@ -25,7 +35,8 @@ delivery walk nothing on disk: no journal or log I/O of this module sits between
   only on a proved resolution: the delivery's own final attempt in the pass; a final result recorded for it
   (delivered, replied, abandoned, delivered by watch, in a launch opening) read from a complete attempt inventory, at
   the moment that inventory was read; a read or report receipt or a settled notice from the waiting read itself; or
-  the delivery's own terminal decision (replied, settled). A withheld, unconfirmed, not-in-its-record, queued or
+  the delivery's own terminal decision (replied, settled); or an order's closing report by its addressee (closed by its
+  report, below). A withheld, unconfirmed, not-in-its-record, queued or
   pending attempt is no end, a result from an incomplete inventory proves nothing, and a message no longer listed as
   waiting has not ended: a hold, a reservation or a successor's handoff only suppresses it.
 - No message id, text, subject or sender is logged, and no seat beyond the one the delivery line already names; never
@@ -33,7 +44,8 @@ delivery walk nothing on disk: no journal or log I/O of this module sits between
 
 The index of active waits is found once per service run, at its first flush: one listing of the folder, and a read of
 each journal there (each is a seat with open entries). Until then, in the first pass after a restart, an end found only
-by the waiting read or by a recorded result is first observed by a later pass. The journal is written before its lines:
+by the waiting read's receipts or by a recorded result is first observed by a later pass; a closing report is not,
+since the flush matches it against the entries it has just found. The journal is written before its lines:
 a crash between them loses those lines, never repeats them. At most BOUND entries and LIMIT bytes a seat; past that a
 new wait is not journaled or logged (one 'delivery-wait-bound' line per run and seat) and no active wait is dropped as
 resolved. A journal out of form in any way is left as it is and not read again in that run (one 'delivery-wait-journal'
@@ -83,7 +95,33 @@ FINAL = {
 }
 READ = 'read or reported on'  # post.Store.read_ids: read whole, or a report on it by the seat
 SETTLED = 'settled'
-ENDS = frozenset({*FINAL.values(), READ, SETTLED})
+CLOSED = 'closed by its report'  # an order the seat itself reported on, in a complete reply reading (Closure)
+ENDS = frozenset({*FINAL.values(), READ, SETTLED, CLOSED})
+
+
+class Closure:
+    """One complete reply reading a waiting read already made, by reference: the seat's own messages and the reply
+    index of that same reading, SEEN its moment and ORDER its place in the order of observation. Asked in memory only,
+    and only for the messages that matter (a wait of this pass or an open entry): never a store call, never a scan of
+    every report. An order is closed by its addressee's report (law: open-until-closed); an acknowledgment, another
+    seat's report, a message of another kind or one this reading does not hold proves nothing."""
+    __slots__ = ('seat', 'messages', 'replies', 'seen', 'order', '_orders')
+
+    def __init__(self, seat, messages, replies, seen, order):
+        self.seat, self.messages, self.replies, self.seen, self.order = seat, messages, replies, seen, order
+        self._orders = None
+
+    def closes(self, identifier) -> bool:
+        try:
+            if not any(reply.kind == 'report' and reply.sender == self.seat and reply.re == identifier
+                       for reply in self.replies.get(identifier, ())):
+                return False
+            if self._orders is None:  # only once a report is found: an open entry costs one lookup
+                self._orders = frozenset(message.id for message in self.messages
+                                         if message.kind == 'order' and message.to == self.seat)
+            return identifier in self._orders
+        except Exception:
+            return False
 
 
 class Aside(dict):
@@ -98,14 +136,23 @@ class Aside(dict):
         super().__init__()
         self.watched, self.observed = frozenset(watched), observed
         self._service, self._seat = service, seat
+        self._closure = None
+
+    def closure(self, messages, replies) -> None:
+        """The read's own complete reply reading (post._waiting gives it before it sets anything aside), kept by
+        reference in the pass's record for the flush; a wait it already proves closed is not kept as a wait."""
+        if self._service is not None:
+            self._closure = _closure(self._service, self._seat, messages, replies)
 
     def update(self, pairs=(), **kwargs):
         for identifier, entry in (pairs.items() if isinstance(pairs, dict) else pairs):
             kept = True
             if self._service is not None:
                 word, at, seen = entry
-                kept = _keep(self._service, self._seat, identifier, 'end' if word in Aside.ENDS else 'wait',
-                             word, at, seen)
+                end = word in Aside.ENDS
+                if not end and self._closure is not None and self._closure.closes(identifier):
+                    continue  # closed in this same reading: no wait of it, and no place taken (flush ends an entry)
+                kept = _keep(self._service, self._seat, identifier, 'end' if end else 'wait', word, at, seen)
             if kept and identifier not in self and len(self) < 2 * BOUND:
                 dict.__setitem__(self, identifier, entry)
 
@@ -147,7 +194,7 @@ def _record(service, seat):
     observed in this pass, by every path; and its bounds' counts: waits new to the seat, ends of messages neither active
     nor retained, and what overflowed."""
     records = _state(service).setdefault('delivery_wait_pass', {})
-    return records.setdefault(seat, dict(obs={}, waits=0, ends=0, overflow=0))
+    return records.setdefault(seat, dict(obs={}, waits=0, ends=0, overflow=0, closure=[]))
 
 
 def _active(service, seat):
@@ -186,6 +233,30 @@ def _keep(service, seat, identifier, kind, word, at, seen) -> bool:
         return True
     except Exception:
         return False
+
+
+def _closure(service, seat, messages, replies):
+    """Keep one waiting read's complete reply reading in the pass's record, by reference: the first of the pass and
+    the latest, two at most a seat, so a closure is timed at the first reading that shows it within a visit or two.
+    Never raises; None when it cannot be kept."""
+    try:
+        found = Closure(seat, messages, replies, _now(), _order(service))
+        kept = _record(service, seat).setdefault('closure', [])
+        if len(kept) < 2:
+            kept.append(found)
+        else:
+            kept[1] = found
+        return found
+    except Exception:
+        return None
+
+
+def _closed(record, identifier):
+    """The end a closing report proves for IDENTIFIER, from the first kept reading that shows it, or None."""
+    for found in record.get('closure', ()):
+        if found.closes(identifier):
+            return CLOSED, None, found.seen, found.order
+    return None
 
 
 def start_pass(service) -> None:
@@ -415,9 +486,16 @@ def _settle(service, runtime, seat, record) -> None:
     state = _state(service)
     obs = record['obs']
     active = state.setdefault('delivery_wait_active', {}).get(seat, frozenset())
+    ends = {identifier: found['end'] for identifier, found in obs.items() if 'end' in found}
+    if record.get('closure'):  # only the messages that matter: an open entry and a wait of this pass
+        for identifier in active | {identifier for identifier, found in obs.items() if 'wait' in found}:
+            closed = _closed(record, identifier)
+            if closed is not None and (identifier not in ends or closed[3] < ends[identifier][3]):
+                ends[identifier] = closed  # each message keeps its first proved end
     starting = sorted((identifier for identifier, found in obs.items() if 'wait' in found and identifier not in active),
                       key=lambda identifier: obs[identifier]['wait'][3])  # in the order they were observed
-    ending = [identifier for identifier in active if 'end' in obs.get(identifier, {})]
+    ending = sorted((identifier for identifier in active if identifier in ends),
+                    key=lambda identifier: (ends[identifier][3], identifier))
     if not starting and not ending:
         return  # nothing to settle: no journal read, no write, no line
     if seat in state.setdefault('delivery_wait_unreadable', set()):
@@ -436,16 +514,16 @@ def _settle(service, runtime, seat, record) -> None:
     for identifier in ending:  # first: an end frees its place for a new wait
         if identifier not in waits:
             continue
-        end = obs[identifier]['end']
+        end = ends[identifier]
         posted = waits.pop(identifier)[1]
         closing.append((end[0], since(end[2], posted)))
     for identifier in starting:
         if identifier in waits:
             continue
         word, at, seen, order = obs[identifier]['wait']
-        end = obs[identifier].get('end')
+        end = ends.get(identifier)
         if end is not None and end[3] < order:
-            continue  # ended before this wait was observed: not a wait of this message
+            continue  # ended (or closed) before this wait was observed: not a wait of this message
         if end is None and len(waits) >= BOUND:
             full = True  # no place for one more open entry
             continue
