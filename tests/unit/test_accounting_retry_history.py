@@ -65,10 +65,10 @@ def continuation(e, *, discarded=0, transient=None, final_scope='historical-scop
     return pending
 
 
-def check_refusal(e, logs, count):
+def check_refusal(e, logs, count, reason):
     split = {'retired-record': count, 'retired-wal': count, 'mixed-record': 0, 'mixed-wal': 0,
              'outside-record': 0, 'outside-wal': 0}
-    counts = {'dirty-outside': count * 2}
+    counts = {'dirty-outside': count * 2, reason: count}
     assert logs == [('accounting-stitch-refused', dict(classes=['record-owner'], counts=counts, claims=split))]
     gate = e.gate
     assert gate.previous['stitched'] == gate.previous['partition-certified'] == 0
@@ -80,7 +80,7 @@ def check_refusal(e, logs, count):
 
 
 @pytest.mark.parametrize(('discarded', 'changed_scope'), [(0, False), (1, False), (2, False), (0, True)])
-def test_discarded_retry_and_changed_historical_scope_give_the_same_refusal_counts(world, discarded, changed_scope):
+def test_discarded_retry_and_changed_historical_scope_share_the_split_but_differ_in_reason(world, discarded, changed_scope):
     e = world
     first = history(e, folder=True)
     paths = [first, *(first.with_name(f'prior-{n}') for n in range(1, 182))]
@@ -99,7 +99,8 @@ def test_discarded_retry_and_changed_historical_scope_give_the_same_refusal_coun
     assert pending['owners'][0] == pending['owners'][1]
     assert pending['reset'] is bool(discarded)
     if discarded or changed_scope:
-        check_refusal(e, logs, len(paths))
+        reason = 'history-retry-discarded' if discarded else 'history-owner-scope-changed'
+        check_refusal(e, logs, len(paths), reason)
     else:
         assert e.gate.previous['stitched'] == 1 and not logs
         for key in facts:
@@ -134,4 +135,4 @@ def test_discarded_boundary_can_disagree_even_when_surviving_evidence_matches(wo
     assert observed[0] == observed[1] == observed[2] == observed[4] == observed[5]
     assert (observed[3] != observed[0]) == (transient == 'wal')
     assert [s[FORMER] for s in pending['scopes']] == ['historical-scope'] * 2
-    check_refusal(e, logs, 1)
+    check_refusal(e, logs, 1, 'history-retry-discarded')
