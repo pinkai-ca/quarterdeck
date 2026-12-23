@@ -242,6 +242,7 @@ class Partitions:
     def __init__(self):
         self.baseline = None
         self.sources, self.joins = {}, {}
+        self.raw = frozenset()
         self.marks, self.listed, self.owners = {}, {}, {}
         self.retained = {}  # physical keys proved at the stitch, separate from the inventory and ledger
         self.seats, self.dirty = set(), set()
@@ -326,6 +327,7 @@ class Partitions:
                 for record in named:
                     owners = self.record_owners(record)
                     if not owners <= self.seats:
+                        self.unrouted = {record}
                         return None
                     dirty |= owners
         return dirty
@@ -357,7 +359,8 @@ class Partitions:
         kept = set(self.seats) - set(moved)
         self.pending = dict(runtime=runtime, readings=[(before, after, kept, own, True)], discarded=0,
                             scopes=[scopes], post_names=post_names(runtime), owners=[self.owners],
-                            sources=self.sources, retry=set(moved), reset=False)
+                            sources=self.sources, retry=set(moved), reset=False,
+                            inventory=set(self.sources), raw=[self.raw])
 
     def discard_retry(self, own):
         """A retry that was itself reset: it certifies nothing, but its own ledger writes are the job's, not another
@@ -376,8 +379,10 @@ class Partitions:
             self.pending['readings'].append((before, after, set(scope) & self.read, own, False))
             self.pending['scopes'].append(scopes)
             self.pending['owners'].append(self.owners)
+            self.pending['raw'].append(self.raw)
+            self.pending['inventory'].update(self.sources)
 
-    def retained_owners(self, pairs, indices):
+    def retained_owners(self, pairs, indices, historical=None):
         """Bind a retained file and its WAL together. No direct or historical claim may contradict the
         current logical owner. An entirely unlisted record keeps the ordinary full-job rule."""
         result = {}
@@ -388,8 +393,12 @@ class Partitions:
                 return None
             if not names:
                 continue
-            if len(names) != 1 or not names <= self.seats:
+            if len(names) != 1:
                 return None
+            if not names <= self.seats:
+                if ((historical or {}).get(path) != names or path in self.owners
+                        or path + '-wal' in self.owners or source + '-wal' in self.listed):
+                    return None
             for key in (path, path + '-wal'):
                 if key in result and result[key] != names:
                     return None
@@ -505,7 +514,8 @@ class Partitions:
                 return False
         # Retirement between jobs is covered by a settled retry. A return to the original, or a move
         # within the retry, cannot use that proof. Include owners from before scoped replacement too.
-        retained = self.retained_owners(last.retained, pending['owners'])
+        historical = accounting_history.stable(self, pending)
+        retained = self.retained_owners(last.retained, pending['owners'], historical)
         locations = [r.retained for before, after, *_ in readings for r in (before, after)]
         causes = Counter()
         if retained is None:
@@ -546,7 +556,14 @@ class Partitions:
             for parent in self.covered_absences(pending, dirty & parents, marks, book):
                 marks[parent] = current[parent]
                 dirty.remove(parent)
-        if any(self.dirty_owner(path) is None for path in dirty):
+        # Do not contribute historical marks to a directory proof. Never mark a directory.
+        if historical is None:
+            causes['claim-changed'] = 1
+        else:
+            for path in historical.keys() - parents:
+                marks[path] = current[path]
+                dirty.discard(path)
+        if any(self.dirty_owner(path) is None for path in dirty) or causes:
             # Routing stops at one failure. Classify the entire set independently of that order.
             for path in dirty:
                 owners = self.record_owners(path)
@@ -559,7 +576,7 @@ class Partitions:
             self.unrouted = dirty
             retired = {name: proof for name, proof in first.retired.items()
                        if all(r.retired.get(name) == proof for a, b, *_ in readings for r in (a, b))}
-            self.claim_counts = accounting_history.split(self, dirty - parents, retired)
+            self.claim_counts = accounting_history.split(self, dirty - parents, retired, last.retained)
             return self.refuse_records(causes)
         # The post, seat by seat: each seat is certified at the scope its own reading's child used, and the newest
         # child's scopes say which seats the post has moved since. The certificate's post stands only at the stamps
@@ -606,7 +623,10 @@ class Partitions:
                     and joined not in self.pending['owners'][0]
                     and no_checkpoint(service.ledger.db, joined)):
                 self.joins[name] = (joined, item['launch'].get('at'))
-        for path, seat in service.ledger.db.execute('SELECT DISTINCT record,seat FROM turns'):
+        db = service.ledger.db
+        rows = list(accounting_history.turns(db)) if scope is None or self.pending else None
+        claims = rows if rows is not None else db.execute('SELECT DISTINCT record,seat FROM turns')
+        for path, seat, *_ in claims:
             owners[str(Path(os.path.abspath(path)))].add(seat)
         listed = {path: frozenset(names) for path, names in owners.items()}
         self.read = {item['name'] for item in inventory}
@@ -629,7 +649,8 @@ class Partitions:
         self.owners = self.listed.copy()
         for path, names in self.listed.items():
             self.owners[path + '-wal'] = self.owners.get(path + '-wal', frozenset()) | names
-        if self.retained and self.retained_owners(self.baseline.retained, [self.owners]) != self.retained:
+        self.raw = accounting_history.outside(rows or (), service.runtime, self.seats)
+        if self.retained and self.retained_owners(self.baseline.retained, [self.owners], self.retained) != self.retained:
             self.reject()  # confirm must replan if the scoped inventory invalidated the binding
 
     def refresh_dirty(self, reading):

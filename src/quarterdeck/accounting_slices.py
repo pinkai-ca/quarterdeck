@@ -449,7 +449,10 @@ class Driver:
             self.plan.truncate(0)
             os.lseek(self.plan.fileno(), 0, os.SEEK_SET)
         self.plan_offset = 0
-        names = sorted(self.gate.partitions.seats) if self.gate.partitions is not None else []
+        # Historical names ask only for Threads.scope. They are never seats to collect or retry.
+        names = set(self.gate.partitions.seats) if self.gate.partitions is not None else set()
+        if self.gate.started is not None:
+            names.update(self.gate.started.retired)
         self.scopes = None
         self.job_epoch = service.accounting_epoch
         if self.scope is None:
@@ -461,7 +464,7 @@ class Driver:
         self.outgoing.extend(frame(dict(runtime=str(service.runtime), epoch=self.job_epoch,
                                         trial=admission_keys.trial_job(getattr(service, 'ship', None)),
                                         admission=admission_keys.reference(getattr(service, 'ship', None)),
-                                        seats=self.seats, reset=self.reset_child, names=names,
+                                        seats=self.seats, reset=self.reset_child, names=sorted(names),
                                         scope=sorted(self.scope) if self.scope is not None else None)))
         self.reset_child = False
         self.started = time.monotonic()
@@ -700,7 +703,7 @@ class Driver:
                 self.context = (None, [])
                 self.seats, self.screens = [], []
                 # The certificate's 'before' precedes collection, so a change made while collecting starts the next job.
-                self.gate.begin(service)
+                self.gate.begin(service, history=self.scope is None or continuation is not None)
                 self.inventory = iter(self.collect(service))
             if self.inventory is not None:
                 while time.monotonic() < deadline:

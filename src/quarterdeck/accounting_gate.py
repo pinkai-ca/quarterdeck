@@ -34,6 +34,8 @@ class Reading:
     retained: frozenset = field(default=frozenset(), repr=False)  # (logical, physical) from this observation
     absences: frozenset = field(default=frozenset(), repr=False, compare=False)  # (exclusive watch, missing key)
     retired: dict = field(default_factory=dict, compare=False, repr=False)
+    raw: frozenset = field(default=frozenset(), compare=False, repr=False)
+    history: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 def capture(service, records, *, issues=None, retain=False):
@@ -260,9 +262,12 @@ class Gate:
 
     def route_counts(self, service, reading):
         p = self.partitions
-        names = {name for key in p.unrouted for name in p.owners.get(key, ())} - p.seats
+        if reading is None:
+            return {}
+        keys = p.unrouted - {parent for parent, _ in reading.absences}
+        names = {name for owners in p.listed.values() for name in owners} - p.seats
         proof = accounting_history.retirements(service, reading, names)
-        return accounting_history.split(p, p.unrouted, proof)
+        return accounting_history.split(p, keys, proof, reading.retained)
 
     def reject(self):
         self.previous = dict(completed=0, rejected=1, begin_valid=int(self.started is not None),
@@ -348,7 +353,7 @@ class Gate:
             self.decision['previous-job'] = self.previous
         return allowed
 
-    def begin(self, service, sources=()):
+    def begin(self, service, sources=(), *, history=True):
         """The certificate's 'before', read before the job collects its inventory.
 
         A change made while collecting is then newer than the certificate and
@@ -358,13 +363,15 @@ class Gate:
         self.begin_issues = {}
         self.records.update(sources)
         try:
-            names = set()
-            for path, name in service.ledger.db.execute('SELECT DISTINCT record,seat FROM turns'):
-                self.records.add(path)
-                names.add(name)
+            db = service.ledger.db
+            rows = list(accounting_history.turns(db)) if history else None
+            if rows is None:
+                self.records.update(row[0] for row in db.execute('SELECT DISTINCT record FROM turns'))
+            else:
+                self.records.update(row[0] for row in rows)
             self.started = capture(service, self.records, issues=self.begin_issues, retain=True)
-            if self.started is not None and self.scope is None:
-                self.started = replace(self.started, retired=accounting_history.retirements(service, self.started, names))
+            if self.started is not None and rows is not None:
+                self.started = accounting_history.observe(service, self.started, rows)
         except (AttributeError, sqlite3.Error):
             self.started = None
             self.begin_issues = {'unreadable': {'sql-revision': 1}}
@@ -379,12 +386,20 @@ class Gate:
         self.records.update(sources)
         if len(self.records) != known:
             self.started = admit(service, self.started, self.records)
+        if self.started and self.started.history and self.started.inputs[4] != service.accounting_epoch:
+            self.started = replace(self.started, history={})  # the child will read under another epoch
         if self.partitions is not None and self.job_scope is not None and not self.job_retry:
             chosen = self.partitions.choose(self.started, time.monotonic(), catching_up=self.catching_up(service))
             if chosen is not None and self.held:
                 chosen = chosen | self.held  # the seats allowed() added for their due holds
             if chosen != self.job_scope:
+                counts = self.route_counts(service, self.started) if self.partitions.unrouted else {}
                 self.reject()
+                if self.partitions.unrouted:
+                    self.previous.pop('lost-certificate-after-scoped-reset', None)
+                    self.previous['changed-claims-without-route'] = 1
+                    if counts:
+                        self.previous['claim-counts'] = counts
                 return False
         return True
 
@@ -413,8 +428,11 @@ class Gate:
         if self.partitions is not None:
             own = self.own_changes + extra
             if after is not None and (moved or self.job_retry and self.partitions.pending is not None):
-                names = {name for owners in self.partitions.listed.values() for name in owners} - self.partitions.seats
-                after = replace(after, retired=accounting_history.retirements(service, after, names))
+                try:
+                    after = accounting_history.observe(service, after, list(accounting_history.turns(service.ledger.db)))
+                except sqlite3.Error:
+                    after = None
+                    self.partitions.reject()
             if self.job_scope is None and moved:
                 self.partitions.hold_full(before, after, own, moved, service.runtime, scopes)
             elif self.job_retry and self.partitions.pending is not None:
@@ -445,7 +463,7 @@ class Gate:
         if self.partitions is not None:
             self.previous['partition-certified'] = int(self.partitions.baseline is not None)
             self.previous['dirty-records'] = len(self.partitions.dirty)
-            if self.partitions.unrouted:
+            if self.partitions.unrouted or 'claim-changed' in self.partitions.refusal_counts:
                 self.previous['changed-claims-without-route'] = 1
                 split = self.partitions.claim_counts if emptied else self.route_counts(service, after)
                 if split:

@@ -1,13 +1,17 @@
 """Local evidence for historical ledger owners. No part of this changes a record's owner or source status."""
 
+from collections import Counter, defaultdict
+from dataclasses import replace
 import json
+import os
+import sqlite3
 from pathlib import Path
 import stat
 
-from . import trusted_files
-from .ledger import seat_names
+from . import ship, trusted_files
+from .ledger import UNKNOWN, seat_names
 from .procstat import EXITED
-from .ship import Ship, ShipError, load, valid_name
+from .ship import ShipError, valid_name
 
 
 def distinct(pairs):
@@ -19,7 +23,7 @@ def distinct(pairs):
 
 def gone(pid, start):
     """Require a recorded identity even for a missing PID. An unreadable start is never PID reuse."""
-    if not start or not start.isascii() or not start.isdecimal() or start.startswith('0'):
+    if not isinstance(start, str) or not start or not start.isascii() or not start.isdecimal() or start.startswith('0'):
         return False
     try:
         raw = Path(f'/proc/{pid}/stat').read_text()
@@ -30,7 +34,7 @@ def gone(pid, start):
     if not sep or not head.startswith(f'{pid} (') or len(fields) < 20:
         return False
     ticks = fields[19]
-    return (ticks.isascii() and ticks.isdecimal() and not ticks.startswith('0')
+    return (fields[0] in EXITED | set('RSDTtIWPK') and ticks.isascii() and ticks.isdecimal() and not ticks.startswith('0')
             and (fields[0] in EXITED or ticks != start))
 
 
@@ -63,7 +67,6 @@ def retirements(service, reading, names):
     """Only a known declaration and a local launch check can exclude an outside reader."""
     if not names or reading is None:
         return {}
-    from .ledger import UNKNOWN
     try:
         declared = seat_names(service.ship.seats)
         if declared is None:
@@ -72,9 +75,14 @@ def retirements(service, reading, names):
         if not candidates:
             return {}
         # The service's declaration can predate a file replacement.
-        if isinstance(service.ship, Ship) and seat_names(load(service.ship.folder).seats) != declared:
-            return {}
-    except (OSError, ShipError, ValueError, TypeError, AttributeError, KeyError):
+        if isinstance(service.ship, ship.Ship):
+            if service.ship.runtime != service.runtime or not stat.S_ISREG(service.ship.file.lstat().st_mode):
+                return {}
+            current = ship._from_text(service.ship.file.read_text(), service.ship.folder, resolve_paths=False)
+            ship._validate(current, read_homes=False)
+            if seat_names(current.seats) != declared:
+                return {}
+    except (OSError, ShipError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
         return {}
     result = {}
     for name in candidates:
@@ -89,19 +97,183 @@ def retirements(service, reading, names):
     return result
 
 
-def split(partitions, keys, retired):
+def split(partitions, keys, retired, bindings=()):
     """One count per actual outside key. A direct WAL collision counts once as a mixed record."""
+    logical = {path + suffix: source + suffix for source, path in bindings for suffix in ('', '-wal')}
     counts = {}
-    for key in keys:
-        owners = partitions.owners.get(key, frozenset())
+    for physical in keys:
+        key = logical.get(physical, physical)
+        owners = partitions.owners.get(key, frozenset()) | partitions.owners.get(physical, frozenset())
         if owners <= partitions.seats:
             continue
         if not counts:
             counts = {f'{group}-{role}': 0 for group in ('retired', 'mixed', 'outside') for role in ('record', 'wal')}
         direct = key in partitions.listed
-        if len(owners) != 1 or direct and key.endswith('-wal') and key[:-4] in partitions.listed:
+        if (len(owners) != 1 or direct and key.endswith('-wal') and key[:-4] in partitions.listed
+                or physical != key and physical in partitions.owners):
             group = 'mixed'
         else:
             group = 'retired' if owners <= retired.keys() else 'outside'
         counts[group + ('-record' if direct else '-wal')] += 1
     return counts
+
+
+def turns(db):
+    """Keep raw names and multiplicity, before any scoped replacement or WAL expansion."""
+    return db.execute('SELECT record, seat, count(*) FROM turns GROUP BY record, seat')
+
+
+def outside(rows, runtime, readers):
+    prefix = str(runtime) + os.sep
+    return frozenset((key, name, count) for key, name, count in rows
+                     if name not in readers and os.path.abspath(key).startswith(prefix))
+
+
+def corroborate(db, keys):
+    """Check the other ownership sources used by SourceSeats, in batches by exact ledger key."""
+    evidence = defaultdict(set)
+    for table in ('records', 'record_launches', 'launch_harnesses', 'launch_prices',
+                  'unread_spans', 'unread_projection_spans', 'record_accounting'):
+        columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+        if not columns:
+            continue
+        checkpoint = table == 'record_accounting'
+        field = 'evidence' if checkpoint else 'seat'
+        fields = ','.join([field, *(key for key in ('at', 'pool', 'harness') if key in columns)])
+        for offset in range(0, len(keys), 400):
+            batch = keys[offset:offset + 400]
+            params = ','.join('?' for _ in batch)
+            query = f'SELECT record,{fields} FROM {table} WHERE record IN ({params})'
+            for key, value, *identity in db.execute(query, batch):
+                if checkpoint:
+                    identity.append(value)
+                    item = json.loads(value)
+                    if (not isinstance(item, list) or len(item) != 5 or not item[1]
+                            or item[2] is not None or not item[4]):
+                        raise ValueError('unproved checkpoint')
+                    value = item[0]
+                evidence[key].add((table, value, *identity))
+    return evidence
+
+
+def unaliased(key, stamp):
+    try:
+        info = Path(key).lstat()
+    except FileNotFoundError:
+        return stamp is None
+    except OSError:
+        return False
+    return (info.st_nlink == 1 and stat.S_ISREG(info.st_mode)
+            and (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns) == stamp)
+
+
+def observe(service, reading, rows):
+    """Only at job boundaries. Never extend idle capture to read a ledger or inspect a PID."""
+    readers = {row[0] for row in reading.inputs[1]}
+    raw = outside(rows, service.runtime, readers)
+    if not raw:
+        return reading
+    proof = retirements(service, reading, {name for _, name, _ in raw})
+    reading = replace(reading, raw=raw, retired=proof)
+    if not proof:
+        return reading
+    locations = dict(reading.retained)
+    destinations = Counter(locations.values())
+    direct = Counter(os.path.abspath(key) for key, _, _ in rows)
+    related = set()
+    for key, name, _ in raw:
+        if name in proof:
+            for path in (key, locations.get(key, key)):
+                related.update((path, path + '-wal'))
+                if path.endswith('-wal'):
+                    related.add(path[:-4])
+    try:
+        extra = corroborate(service.ledger.db, sorted(related))
+    except (sqlite3.Error, ValueError, TypeError, RecursionError):
+        return reading
+    stamps = dict(reading.inputs[0])
+    classes = dict(reading.classes)
+    identities = Counter(stamp[:2] for stamp in stamps.values() if stamp)
+    parents = {parent for parent, _ in reading.absences}
+    young = set(reading.young)
+    metadata = {}
+    for name in proof:
+        folder = trusted_files.folder(service.runtime, name)
+        files = [folder / leaf for leaf in (trusted_files.LAUNCH, trusted_files.RECORD, trusted_files.PRICE,
+                                            trusted_files.POOL, trusted_files.READERS, trusted_files.LAUNCHES)]
+        files.append(Path(service.runtime) / 'seats' / name / 'home' / 'conversations.owned')
+        entries = tuple(stamps.get(str(file)) for file in files)
+        launch = entries[0]
+        identity = (launch[0], launch[1], launch[5]) if launch else ()
+        if identity == proof[name][:3] and all(str(file) not in young for file in files):
+            metadata[name] = entries
+    history = {}
+    for key, name, _ in raw:
+        if name not in metadata or os.path.abspath(key) != key or direct[key] != 1:
+            continue
+        path = locations.get(key, key)
+        aliases = {key, path}
+        if key in destinations or destinations[path] > 1:
+            continue  # a retained destination cannot also establish an independent claim
+        if path != key and (path in direct or extra.get(path)):
+            continue
+        if any(alias + '-wal' in direct or extra.get(alias + '-wal')
+               or alias.endswith('-wal') and (alias[:-4] in direct or extra.get(alias[:-4]))
+               for alias in aliases):
+            continue
+        claims = frozenset(extra.get(key, ()))
+        if any(owner != name for _, owner, *_ in claims):
+            continue
+        pair = (path, path + '-wal')
+        if (classes.get(path) != 'record' or classes.get(pair[1]) != '-wal'
+                or any(k in parents or k in young or k not in stamps for k in pair)):
+            continue
+        if path != key and not unaliased(key, None):
+            continue
+        if any(not unaliased(k, stamps[k]) or stamps[k] and identities[stamps[k][:2]] != 1 for k in pair):
+            continue
+        history[key] = (name, path, proof[name], metadata[name], claims, stamps[path], stamps[pair[1]])
+    return replace(reading, history=history)
+
+
+def stable(partitions, pending):
+    """Return the proved physical keys, or None if a changed raw claim could be hidden by the merged listing."""
+    readings = pending['readings']
+    span = [r for before, after, *_ in readings for r in (before, after)]
+    first = span[0]
+    if not any(r.raw for r in span):
+        return {}
+    if any(r.raw != first.raw for r in span) or any(raw != first.raw for raw in pending['raw']):
+        return None
+    if not first.history or pending['reset'] or pending.get('partial') or len(readings) < 2:
+        return {}
+    seats = partitions.seats
+    if ({row[0] for row in first.inputs[1]} != seats
+            or set().union(*(leg[2] for leg in readings[1:])) != pending['retry']
+            or set().union(*(leg[2] for leg in readings)) != seats):
+        return {}
+    scopes = pending['scopes']
+    if any(not scope for scope in scopes):
+        return {}
+
+    def fixed(name):
+        return bool(scopes[0].get(name)) and all(s.get(name) == scopes[0][name] for s in scopes)
+
+    if not all(fixed(name) for name in seats):
+        return {}
+    # The global gate already checks endpoints. A change and return at an intervening boundary
+    # must also bar borrowing the full job's observation for a historical seat.
+    if any(r.inputs[1:] != first.inputs[1:] or r.sql[:2] != first.sql[:2] or r.sql[3:] != first.sql[3:]
+           for r in span):
+        return {}
+    accepted = {}
+    for key, fact in first.history.items():
+        name, path, *_ = fact
+        if not fixed(name) or any(r.history.get(key) != fact for r in span):
+            continue
+        if any(index.get(k) != {name} for index in pending['owners'] for k in (key, key + '-wal')):
+            continue
+        if any(k in pending['inventory'] for k in (key, key + '-wal', path, path + '-wal')):
+            continue
+        accepted[path] = accepted[path + '-wal'] = frozenset({name})
+    return accepted
