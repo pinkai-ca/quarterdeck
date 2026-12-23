@@ -135,9 +135,13 @@ def test_retry_needs_committed_evidence_for_both_records(tmp_path, monkeypatch, 
         book.close()
 
 
-def check_counts(e, logged, expected):
+def check_counts(e, logged, expected, claims=None):
     require_full(e)
-    assert logged == [('accounting-stitch-refused', dict(classes=['record-owner'], counts=expected))]
+    fields = dict(classes=['record-owner'], counts=expected)
+    if claims is not None:
+        fields['claims'] = claims
+        assert e.gate.previous['claim-counts'] == e.gate.decision['claim-counts'] == claims
+    assert logged == [('accounting-stitch-refused', fields)]
     assert e.gate.previous['record-owner-counts'] == expected
     assert list(e.gate.partitions.refusal_counts) == sorted(expected)
     assert all(type(value) is int for value in e.gate.partitions.refusal_counts.values())
@@ -175,6 +179,8 @@ def test_every_unroutable_key_counts_once_even_after_an_earlier_refusal(world, r
     logged = []
     e.service.log = lambda event, **fields: logged.append((event, fields))
     home = e.paths[ALPHA].parent
+    # The omitted seat is still declared. Its two keys must remain unroutable.
+    e.service.ship.seats = dict.fromkeys([*e.service.ship.seats, 'former'])
     retired = home / 'retired'
     retired.write_text('old')
     unlisted = home / 'unknown'
@@ -188,7 +194,9 @@ def test_every_unroutable_key_counts_once_even_after_an_earlier_refusal(world, r
         e.inventory.reverse()
     full_then_retry(e, during_full=[lambda: change(unlisted), lambda: (home / 'sibling').touch()])
     # File and WAL are both unmarkable for a split owner and for a former owner.
-    check_counts(e, logged, {'dirty-parent': 1, 'dirty-unlisted': 1, 'dirty-split': 2, 'dirty-outside': 2})
+    check_counts(e, logged, {'dirty-parent': 1, 'dirty-unlisted': 1, 'dirty-split': 2, 'dirty-outside': 2},
+                 {'retired-record': 0, 'retired-wal': 0, 'mixed-record': 0, 'mixed-wal': 0,
+                  'outside-record': 1, 'outside-wal': 1})
     e.db.execute('DELETE FROM turns WHERE record=?', (str(retired),))
     e.db.commit()
     if reverse:

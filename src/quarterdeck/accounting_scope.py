@@ -11,6 +11,8 @@ from pathlib import Path
 import sqlite3
 import stat
 
+from . import accounting_history
+
 
 RECORD_CLASSES = frozenset(('record', '-wal'))
 POST_CLASS = 'post-folder'
@@ -246,6 +248,8 @@ class Partitions:
         self.read = set()  # the seats the current job read whole: those its collect did not skip
         self.due = 0.0
         self.pending = None  # a full job some seats moved under, waiting for its retries (stitch)
+        self.unrouted = set()
+        self.claim_counts = {}
         self.refusal = []  # the barrier classes that refused the last stitch: classes only, never a path or seat
         self.refusal_counts = {}
         # The post, seat by seat: each seat's attribution scope (Threads.scope at SCOPE_END) as its last whole read
@@ -552,6 +556,10 @@ class Partitions:
                     causes['dirty-outside'] += 1
                 elif len(owners) > 1:
                     causes['dirty-split'] += 1
+            self.unrouted = dirty
+            retired = {name: proof for name, proof in first.retired.items()
+                       if all(r.retired.get(name) == proof for a, b, *_ in readings for r in (a, b))}
+            self.claim_counts = accounting_history.split(self, dirty - parents, retired)
             return self.refuse_records(causes)
         # The post, seat by seat: each seat is certified at the scope its own reading's child used, and the newest
         # child's scopes say which seats the post has moved since. The certificate's post stands only at the stamps
@@ -577,6 +585,8 @@ class Partitions:
     def configure(self, service, inventory, scope):
         self.runtime = getattr(service, 'runtime', None)
         self.refusal_counts = {}
+        self.unrouted = set()
+        self.claim_counts = {}
         owners = defaultdict(set)
         self.sources, self.joins = {}, {}
         parents = set()
@@ -638,6 +648,7 @@ class Partitions:
 
     def choose(self, reading, now, *, catching_up=False):
         """None means full, an empty set waits, otherwise these seats are dirty."""
+        self.unrouted = set()
         if self.baseline is None or catching_up or now >= self.due:
             return None
         if not global_equal(self.baseline, reading, set_aside=self.set_aside(self.baseline, reading)):
@@ -649,6 +660,7 @@ class Partitions:
         for path in self.dirty:
             owner = self.dirty_owner(path)
             if owner is None:
+                self.unrouted = self.dirty.copy()
                 return None  # ambiguous, retired or unknown ownership is a full-job barrier
             selected.add(owner)
         if not self.dirty_seats <= self.seats:
@@ -677,6 +689,7 @@ class Partitions:
         # Keep the committed partitions only when every stale path, including a vanished path, has a proven
         # owner to replay with its whole attribution history.
         if any(self.dirty_owner(path) is None for path in stale):
+            self.unrouted = stale
             self.reject()
             return
         if scope is not None:
