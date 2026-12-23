@@ -98,7 +98,7 @@ def assert_check(tmp_path, monkeypatch, rows, reason=None, *, asked=49, working=
     store.new('report', name, post.SHIP, f'Handoff: {handoff.id}\n{statement}', re=order.id)
     launch = SimpleNamespace(at=stamp(-1), pane='%synthetic', pid=123456789, version=version)
     seat = SimpleNamespace(name=name, spec=SimpleNamespace(refresh=True), session=SimpleNamespace(human=human),
-                           ship=SimpleNamespace(runtime=runtime), is_up=True, launched=lambda: launch,
+                           ship=SimpleNamespace(runtime=runtime, seats={}), is_up=True, launched=lambda: launch,
                            newest_handoff=lambda *_: handoff, record=lambda: record, tmux=None,
                            harness=harness or claude.ClaudeHarness())
     service = SimpleNamespace(runtime=runtime, attempts=post.Attempts(runtime))

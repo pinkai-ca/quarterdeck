@@ -1252,7 +1252,8 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
                 counted_request=entry.get('counted_request'), counted_record=record), join_only=entry['attempt'],
                 direct=direct_contract(seat))
         from . import requested_start
-        state, refusal = requested_start.displace(seat)  # a lapsed reservation's successor, by the one rule
+        # A lapsed reservation's successor, by the one rule.
+        state, refusal = requested_start.displace(seat, ship.runtime)
         if state == 'refused':
             from . import end_proof  # a refusal or a failed save: never a different route
             raise end_proof.Held(end_proof.words(seat, 'fresh', refusal, look=False))

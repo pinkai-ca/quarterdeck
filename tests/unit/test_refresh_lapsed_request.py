@@ -24,6 +24,7 @@ from quarterdeck import compaction, delivery_hold, end_proof, handoff_refresh, p
 from quarterdeck.ship import ShipError
 
 from . import test_restart_input_proof as rip
+from .test_codex_background_177 import framed
 from .test_crew_ready_at_break import answered, asked, crew, filed, posted, threshold, to_ship  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -139,6 +140,14 @@ def later_turn(w):
     w.source[0].finish()
 
 
+def request_turn(w, **kwargs):
+    """Systems' newer request as the input of a new turn, the one its answer is then posted in: main's own lifecycle
+    for a request after a closed turn (test_crew_ready_at_break's 'Synthetic next request'). Without it the answer's
+    rows follow a closed turn with no input of their own, and no turn of the record holds them."""
+    w.source[0].begin('Synthetic newer request')
+    return asked(w, **kwargs)
+
+
 def lapsed(w, monkeypatch, case='lapsed', *, queued=True):
     """The timing, generated: the reservation, its hold's end, a later turn; then Systems' request answered in one
     turn; then the unresolved queue row (QUEUED). CASE varies one fact. 'pre-change': the newer handoff's post kept no
@@ -151,7 +160,7 @@ def lapsed(w, monkeypatch, case='lapsed', *, queued=True):
     elif case != 'live':
         expire(w, taken=case == 'taken')
     later_turn(w)
-    newer = asked(w, sender='desk' if case == 'wrong issuer' else 'systems')
+    newer = request_turn(w, sender='desk' if case == 'wrong issuer' else 'systems')
     if case == 'used':
         handoff_refresh._save(w.runtime, dict(version=1, seat=w.seat.name, order=newer.id, handoff=first.id,
                                               phase='refused', at=post.now().isoformat(), launch=None,
@@ -402,7 +411,7 @@ def test_fresh_ready_on_the_one_form_says_where_its_answer_stands_and_adds_nothi
     request, first = reserved(w)
     expire(w)
     later_turn(w)
-    newer = asked(w)
+    newer = request_turn(w)
     w.source[0].call()
     hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=newer.id)
     words = dict(request=newer.id, handoff=hand.id, seat=w.seat.name, issuer='systems',
@@ -441,7 +450,7 @@ def test_fresh_ready_never_says_ready_for_an_answer_that_does_not_count(crew, ca
     reserved(w)
     expire(w)
     later_turn(w)
-    newer = asked(w)
+    newer = request_turn(w)
     w.source[0].call()
     hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=newer.id)
     lines = 'Protected work: none open' + ('' if case == 'no handed-on line' else '\nHanded on: none')
@@ -473,7 +482,9 @@ pool="only"
 
 @pytest.fixture
 def seat(tmp_path, monkeypatch):
-    """A crew seat set for refresh and for its compaction threshold, on a ship whose file names a systems seat."""
+    """A crew seat set for refresh and for its compaction threshold, on a ship whose file names a systems seat: main's
+    measured Codex 0.177.1 stand-in at rest (test_counted_stop_recovery.codex), whose record proves each turn's own end
+    to the compaction reading the one rule's proof takes."""
     original = rip.ship_with
 
     def ship_with_systems(path, harness, provider, **options):
@@ -482,12 +493,22 @@ def seat(tmp_path, monkeypatch):
         return rip.load(path)
 
     monkeypatch.setattr(rip, 'ship_with', ship_with_systems)
-    r = rip.stand_in(tmp_path, monkeypatch, refresh=True, threshold=True)
+    r = rip.stand_in(tmp_path, monkeypatch, harness='codex', version='0.177.1', refresh=True, threshold=True)
+    r.live['text'] = framed()
     monkeypatch.setattr(delivery_hold, '_seat', lambda *a: r.seat)
     monkeypatch.setattr(delivery_hold, '_seat_at', lambda *a: r.seat)
     monkeypatch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
         pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
     return r
+
+
+def ship_request(r):
+    """The ship's threshold request by main's own lifecycle (test_counted_stop_recovery.counted): two compactions in
+    the record, then the journal's own tick."""
+    for i in range(2):
+        r.source.line('compacted', {'message': f'Synthetic checkpoint {i}'})
+    compaction.tick(r.seat)
+    return compaction.decode(compaction.load(r.ship.runtime, 'worker')['request'])
 
 
 def handed(r, store, order, body=None):
@@ -507,10 +528,7 @@ def handed(r, store, order, body=None):
 def stand_in_lapsed(r):
     """The lapsed sequence on the stand-in program: (newer request, first handoff, second handoff)."""
     runtime, store = r.ship.runtime, post.Store(r.ship.runtime)
-    old = store.new('order', post.SHIP, 'worker', compaction.THRESHOLD_BODY)
-    data = compaction.new()
-    data.update(count=2, request=old.to_json())
-    compaction.save(runtime, 'worker', data)
+    old = ship_request(r)
     first = handed(r, store, old)
     with post.admission(runtime, 'worker'):
         held = delivery_hold.load(runtime, 'worker')
@@ -527,10 +545,7 @@ def stand_in_lapsed(r):
 def test_qd_down_says_fresh_replaces_it_and_qd_fresh_goes_ahead_on_the_newer_handoff(seat, monkeypatch):
     r = seat
     runtime, store = r.ship.runtime, post.Store(r.ship.runtime)
-    old = store.new('order', post.SHIP, 'worker', compaction.THRESHOLD_BODY)
-    data = compaction.new()
-    data.update(count=2, request=old.to_json())
-    compaction.save(runtime, 'worker', data)
+    old = ship_request(r)
     first = handed(r, store, old)
     assert compaction.load(runtime, 'worker')['reserved'] == first.id
     with post.admission(runtime, 'worker'):
@@ -570,6 +585,7 @@ def test_fresh_ready_says_ready_only_on_an_actual_displacement(crew, case):
     w = crew
     if case == 'no reservation':
         threshold(w)
+        newer = asked(w)
     else:
         reserved(w)
         if case == 'unproved':
@@ -577,7 +593,7 @@ def test_fresh_ready_says_ready_only_on_an_actual_displacement(crew, case):
         else:
             expire(w)
         later_turn(w)
-    newer = asked(w)
+        newer = request_turn(w)
     hand, report = answered(w, newer)
     if case == 'used':
         handoff_refresh._save(w.runtime, dict(version=1, seat=w.seat.name, order=newer.id, handoff=hand.id,
@@ -626,7 +642,7 @@ def test_an_unbound_start_after_the_displacement_takes_the_ordinary_choice(crew)
     reserved(w)
     expire(w)
     later_turn(w)
-    newer = asked(w)
+    newer = request_turn(w)
     hand, report = answered(w, newer)
     w.source[0].finish()
     ready(w, newer, hand)
@@ -808,11 +824,8 @@ def test_qd_fresh_refuses_the_refresh_subject_in_another_form_and_its_issuer_hea
     from quarterdeck import break_alert
     from quarterdeck.service import Service
     r = seat
-    runtime, store = r.ship.runtime, post.Store(r.ship.runtime)
-    old = store.new('order', post.SHIP, 'worker', compaction.THRESHOLD_BODY)
-    data = compaction.new()
-    data.update(count=2, request=old.to_json())
-    compaction.save(runtime, 'worker', data)
+    store = post.Store(r.ship.runtime)
+    ship_request(r)  # the ship's own reservation-less threshold request, as main's lifecycle files it
     other = store.new('order', 'systems', 'worker', 'Generated other request words', subject=handoff_refresh.SUBJECT)
     hand = handed(r, store, other, 'Handoff: {handoff}\nProtected work: none open\nHanded on: none')
     with pytest.raises(ShipError, match="not in the ship's form"):
@@ -829,7 +842,7 @@ def test_qd_fresh_refuses_the_refresh_subject_in_another_form_and_its_issuer_hea
     finally:
         svc.ledger.close()
     told = [m for m in store.all() if m.sender == post.SHIP and m.to == 'systems' and m.kind == 'report']
-    assert len(told) == 1 and f'qd refresh worker --request-text' in told[0].body
+    assert len(told) == 1 and 'qd refresh worker --request-text' in told[0].body
 
 
 # --- a failed save of the commit is terminal on every path --------------------------------------------------------
@@ -895,7 +908,7 @@ def test_fresh_ready_s_failed_commit_save_is_terminal_across_a_rebuilt_service(c
     reserved(w)
     expire(w)
     later_turn(w)
-    newer = asked(w)
+    newer = request_turn(w)
     hand, report = answered(w, newer)
     w.source[0].finish()
     saving = compaction.save
@@ -961,7 +974,7 @@ def test_an_open_earlier_act_holds_every_decision_before_anything_changes(crew, 
     reserved(w)
     expire(w)
     later_turn(w)
-    newer = asked(w)
+    newer = request_turn(w)
     hand, report = answered(w, newer)
     w.source[0].finish()
     journal = open_earlier_act(w)
@@ -987,7 +1000,7 @@ def test_a_successful_fresh_ready_reads_the_use_records_once(crew, monkeypatch):
     reserved(w)
     expire(w)
     later_turn(w)
-    newer = asked(w)
+    newer = request_turn(w)
     hand, report = answered(w, newer)
     w.source[0].finish()
     records, reads = handoff_refresh.records, []
@@ -999,3 +1012,16 @@ def test_a_successful_fresh_ready_reads_the_use_records_once(crew, monkeypatch):
     assert 'that answer counts' in ready(w, newer, hand)
     assert len(reads) == 1, reads
     assert compaction.load(w.runtime, w.seat.name)['displaced'] == newer.id
+
+
+def test_qd_fresh_reads_only_the_journal_where_nothing_competes(tmp_path):
+    """qd fresh's lapse step on its ordinary path: no journal, a journal with no reservation, or one whose reservation
+    is spent, is 'none' from the journal alone. The seat is a bare name, so any other read of it would fail."""
+    runtime, seat, spent = tmp_path / 'runtime', SimpleNamespace(name='worker'), 'ord-20300101-0000-worker-5pent0'
+    assert requested_start.displace(seat, runtime) == ('none', None)
+    data = compaction.new()
+    compaction.save(runtime, 'worker', data)
+    assert requested_start.displace(seat, runtime) == ('none', None)
+    data.update(reserved=spent, used=[spent])
+    compaction.save(runtime, 'worker', data)
+    assert requested_start.displace(seat, runtime) == ('none', None)

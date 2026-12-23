@@ -478,7 +478,7 @@ def step(seat, store, *, now=None):
         return order.id, name
 
 
-def displace_locked(seat, store):
+def displace_locked(seat, store, runtime):
     """Under the seat's post: (state, why) of its systems seat's current request by the one rule (compaction.
     lapse_commit), committing a bound candidate where that request's one clean answer is proved now (proof, at the
     exact end of its posting turn). 'none' where no request names a competing reservation or a displacement (the
@@ -487,16 +487,19 @@ def displace_locked(seat, store):
     proof's own word, never taken for 'none'. Nothing is filed here; a commit whose save fails is decided and told
     once (commit, refuse), and nothing else is decided or told."""
     from . import compaction
+    try:
+        data = compaction.load(runtime, seat.name)
+    except ShipError:
+        return 'none', None  # the journal's own holds speak for it
+    if not data or not (data.get('displaced') or (not data.get('disabled') and data.get('reserved')
+                                                  and data['reserved'] not in data['used'])):
+        return 'none', None  # no displacement and no unspent reservation on file: an ordinary path reads nothing more
     if not eligible(seat) or not seat.spec.fresh_after_compactions:
         return 'none', None
     order = request(seat, store)
     if order is None:
         return 'none', None
-    try:
-        data = compaction.load(seat.ship.runtime, seat.name)
-    except ShipError:
-        return 'none', None  # the journal's own holds speak for it
-    if not data or (data.get('displaced') != order.id and not compaction._competing(seat.name, data, order.id)):
+    if data.get('displaced') != order.id and not compaction._competing(seat.name, data, order.id):
         return 'none', None
     handoff, why = proved_answer(seat, store, order)
     if why is not None:
@@ -520,11 +523,11 @@ def proved_answer(seat, store, order, *, read_only=False):
     return (None, why) if why is not None else (handoff, None)
 
 
-def displace(seat):
-    """displace_locked under the seat's own post, for qd fresh before it selects. A busy post or another failure is
-    its own error, raised as it is: never 'none', and never another route."""
-    with post.admission(seat.ship.runtime, seat.name):
-        return displace_locked(seat, post.Store(seat.ship.runtime))
+def displace(seat, runtime):
+    """displace_locked under the seat's own post in the ship's RUNTIME, for qd fresh before it selects. A busy post or
+    another failure is its own error, raised as it is: never 'none', and never another route."""
+    with post.admission(runtime, seat.name):
+        return displace_locked(seat, post.Store(runtime), runtime)
 
 
 def _displacement(seat, store, order, handoff, *, terminal=True):

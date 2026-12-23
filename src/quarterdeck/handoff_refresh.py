@@ -1197,8 +1197,10 @@ def _systems_decision(seat, store, order, handoff, own, requested, projected, in
     verdict (PROJECTED) also a proof that would commit whole. With neither, a systems request keeps its ordinary
     semantics, and so does every other issuer's."""
     from . import compaction, requested_start
+    if seat.session.human or order.subject != SUBJECT:
+        return None  # a person's seat, or another subject: the ship file is not read
     spec = seat.ship.seats.get(order.sender)
-    if spec is None or spec.role != 'systems' or seat.session.human or order.subject != SUBJECT:
+    if spec is None or spec.role != 'systems':
         return None
     if (order.body, order.re, order.due, order.speed) != (request_text(False), None, None, None):
         return compaction.CUSTOM_WORD
