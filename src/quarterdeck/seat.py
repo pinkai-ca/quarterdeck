@@ -46,6 +46,8 @@ from .tmux import Pane, Tmux, TmuxError, check_private_folder
 
 CREW_DEFAULT_SIZE = "120x30"  # Headroom for 800-character literal drafts with up to two newlines.
 PROCESS_END_SECONDS = 10.0  # how long down watches a closed pane's program end before it leaves the rest to the tick
+# A check program still wrote 43.436 s after its pane closed. Round that lower bound up to the next 10 s.
+CHECK_END_SECONDS = 50.0
 RELAUNCH_END_SECONDS = 60.0  # a relaunch (restart, fresh, a pool move) watches a program end this long in all
 RETIRING = trusted_files.RETIRING
 TEMPORARY = 'temporary.json'  # in a temporary seat's trusted folder: its raising, for qd down if it is left behind
@@ -609,6 +611,7 @@ _LIVE = object()  # carriage loads the live journal and hold unless a projection
 
 class Seat:
     _withdrawn_launch: Launched | None = None
+    _check_teardown = False
     _check_opening_readiness = None  # set only by the temporary check that observes this launch
     # The release check's restart guard: called with a launch's final opening before its window opens (None: no guard).
     opening_guard = None
@@ -3094,6 +3097,14 @@ class Seat:
         finally:
             self._relaunching = False
 
+    def _check_down(self) -> str:
+        """Only the check owner's final down observes the longer shutdown."""
+        self._check_teardown = True
+        try:
+            return self.down()
+        finally:
+            self._check_teardown = False
+
     def _down(self, relaunch: bool = False) -> str:
         """Close the pane, observe the program end, then reseed and remove the launch.
 
@@ -3308,12 +3319,14 @@ class Seat:
         if program is not None:
             durable.replace_file(self.trusted / RETIRING, json.dumps(self._retirement_binding(launched)) + "\n")
         waited = ""
-        if program is not None and not wait_for_end(*program, PROCESS_END_SECONDS):
-            started = time.monotonic() - PROCESS_END_SECONDS
-            if not (relaunch and wait_for_end(*program, RELAUNCH_END_SECONDS - PROCESS_END_SECONDS)):
+        first = (CHECK_END_SECONDS if self._check_teardown and self.spec.temporary and not relaunch
+                 else PROCESS_END_SECONDS)
+        if program is not None and not wait_for_end(*program, first):
+            started = time.monotonic() - first
+            if not (relaunch and wait_for_end(*program, RELAUNCH_END_SECONDS - first)):
                 # The pane is closed but the program still runs: it may still write its credential or record.
                 # Nothing is reseeded and the launch stays, for the service's tick to finish once it has ended.
-                bound = RELAUNCH_END_SECONDS if relaunch else PROCESS_END_SECONDS
+                bound = RELAUNCH_END_SECONDS if relaunch else first
                 if relaunch:
                     durable.replace_file(self.trusted / REFUSED_RELAUNCH, json.dumps(dict(
                         at=datetime.now(timezone.utc).isoformat(), pid=program[0])) + "\n")
@@ -3321,7 +3334,7 @@ class Seat:
                     relaunch_intent.clear(self.ship.runtime, self.name, 'a relaunch refused while its program was ending')
                 return (f"{self.name} down · pane {pane.id} closed · process still ending after {bound:g}s; "
                         + ("relaunch refused; " if relaunch else "") + "credential and launch left for the next tick")
-            waited = (f" · still ending after {PROCESS_END_SECONDS:g}s, ended after "
+            waited = (f" · still ending after {first:g}s, ended after "
                       f"{time.monotonic() - started:.0f}s; the relaunch follows")
         from . import seat_exit
         seat_exit.retirement(self, launched, pane)
@@ -3892,7 +3905,7 @@ def collect_check_cleanup_notices(notices: list[str]) -> Iterator[None]:
 @contextmanager
 def temporary_seat(ship: Ship, tmux: Tmux, spec: SeatSpec, orders: list[post.Message], purpose: str,
                    *, installed_version: str | None = None, human: bool = False, check_inbox: bool = False,
-                   check_watch: bool = False, minimal_opening: str | None = None,
+                   check_watch: bool = False, check_teardown: bool = False, minimal_opening: str | None = None,
                    program_observation: version_reading.Observation | None = None) -> Iterator[Seat]:
     """Own a fresh temporary seat through transport retirement and every teardown stage.
 
@@ -3946,7 +3959,8 @@ def temporary_seat(ship: Ship, tmux: Tmux, spec: SeatSpec, orders: list[post.Mes
             seat.folder.mkdir(parents=True, exist_ok=False)
             storage.callback(retire_storage)
             _teardown(cleanup, treated, seat, tmux, orders, purpose,
-                      lambda: tmux.kill_session_id(session_id) if session_id is not None else None)
+                      lambda: tmux.kill_session_id(session_id) if session_id is not None else None,
+                      down=seat._check_down if check_teardown else None)
             trusted_files.make(ship.runtime, seat.name)
             # Written before anything of it runs: an abandoned seat is named and qd down can take it.
             durable.replace_file(seat.trusted / TEMPORARY, json.dumps(

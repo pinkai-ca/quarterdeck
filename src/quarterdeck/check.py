@@ -250,7 +250,7 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
     context = {'minimal_opening': opening} if opening is not None else {}
     try:
         with temporary_seat(ship, tmux, spec, orders, "qd check", installed_version=version,
-                            check_inbox=True, program_observation=observation, **context) as seat:
+                            check_inbox=True, check_teardown=True, program_observation=observation, **context) as seat:
             options = {'requested_model': model} if model is not None else {}
             if minimal:
                 options['minimal'] = True
@@ -282,7 +282,7 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
         human_orders: list[post.Message] = []
         try:
             with temporary_seat(ship, tmux, human_spec, human_orders, "qd check human wake", human=True,
-                                check_inbox=True, program_observation=observation) as human_seat:
+                                check_inbox=True, check_teardown=True, program_observation=observation) as human_seat:
                 try:
                     checks += [c if isinstance(c, ProbeCheck) else ProbeCheck(c.name, c.passed, c.detail, 'wake')
                                for c in probe_wake(human_seat, human_orders)]
