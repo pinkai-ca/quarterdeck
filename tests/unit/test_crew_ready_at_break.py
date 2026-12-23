@@ -1250,21 +1250,55 @@ def test_a_transient_unreadable_launch_keeps_the_binding_and_a_later_pass_releas
     assert held(w)['state'] == 'cancelled' and requested_start.load(w.runtime, w.seat.name)['releases'] == []
 
 
-def test_a_hold_unreadable_at_the_decision_still_binds_and_is_released(crew, monkeypatch):
-    """The decision's own read of the hold failing does not lose the release: the binding stands on the proof (request,
-    handoff, digest) and is read against the hold at the release, which then ends it."""
+def test_a_hold_the_proof_cannot_read_binds_nothing(crew, monkeypatch):
+    """No wildcard: where the proof's own read of the hold fails, the answer is not proved (its publication), it is
+    refused as such, and nothing is bound or released; the hold stays as it is."""
     w = crew
-    binding = requested_start._hold_binding
+    proof = requested_start.proof
 
-    def unreadable_then(seat, order, handoff):
+    def unreadable(*args, **kwargs):
         with monkeypatch.context() as scoped:
             scoped.setattr(delivery_hold, 'load', lambda *a, **k: (_ for _ in ()).throw(ShipError('synthetic')))
-            found = binding(seat, order, handoff)
-        assert found is not None and found['launch'] is None
-        return found
-    monkeypatch.setattr(requested_start, '_hold_binding', unreadable_then)
+            return proof(*args, **kwargs)
+    monkeypatch.setattr(requested_start, 'proof', unreadable)
     refused_on_its_composer(w, monkeypatch)
-    assert held(w)['state'] == 'cancelled' and requested_start.load(w.runtime, w.seat.name)['releases'] == []
+    data = requested_start.load(w.runtime, w.seat.name)
+    assert data['decided']['outcome'] == 'refused' and data['told']['outcome'] == 'stale'
+    assert data.get('releases') in (None, []) and held(w)['state'] == 'holding'
+
+
+def test_the_binding_is_the_hold_the_proof_read_whole(crew, monkeypatch):
+    """The binding is the very hold record the proof read under the decision's admission, whole: its launch, boot,
+    arming time and deadline, with no second lookup."""
+    from quarterdeck import lifecycle
+    w = crew
+    with lifecycle.claim(w.runtime, w.seat.name):  # the release deferred, so the binding can be read as recorded
+        request, hand, _ = refused_on_its_composer(w, monkeypatch)
+    [entry] = requested_start.load(w.runtime, w.seat.name)['releases']
+    record = held(w)
+    assert entry == dict(request=request.id, handoff=hand.id, digest=record['digest'], launch=record['launch'],
+                         boot=record['boot'], at=record['at'], until=record['until'])
+    assert record['launch'] and all(record['launch'].values())
+
+
+def test_a_hold_re_armed_with_the_same_ids_is_never_released_even_after_an_unreadable_pass(crew, monkeypatch):
+    """A pass that cannot read the hold keeps the binding; if the hold is then re-armed (same request, handoff and
+    digest, a new arming time and deadline), the binding is proved over and dropped, and the new hold is not
+    released."""
+    w = crew
+    load = delivery_hold.load
+
+    def unreadable():
+        monkeypatch.setattr(delivery_hold, 'load', lambda *a, **k: (_ for _ in ()).throw(ShipError('synthetic')))
+    refused_on_its_composer(w, monkeypatch, between=unreadable)
+    monkeypatch.setattr(delivery_hold, 'load', load)
+    assert held(w)['state'] == 'holding' and len(requested_start.load(w.runtime, w.seat.name)['releases']) == 1
+    again = held(w)
+    again['at'] = (post.now() + timedelta(seconds=1)).isoformat()
+    again['until'] = (post.now() + delivery_hold.HOLD).isoformat()
+    delivery_hold.save(w.runtime, w.seat.name, again)
+    w.svc.requested_starts()
+    assert held(w) == again and requested_start.load(w.runtime, w.seat.name)['releases'] == []
 
 
 @pytest.mark.parametrize('case', ['refresh off', 'person'])

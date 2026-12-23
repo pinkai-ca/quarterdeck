@@ -98,14 +98,16 @@ def request(seat, store):
     return found
 
 
-def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=None):
+def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=None, held=None):
     """(report, handoff, why) for ORDER's one clean answer: why is None only when every part is proved.
 
     Its replies are exactly its one self-handoff (the open order the request asks for, which is not a second answer)
     and one report from the seat to ship; acknowledgments claim and do not count. The report's statement is clean
     (handoff_refresh._statement) and names that very handoff. The handoff's recorded publication (delivery_hold) is
     its digest and this posting turn (compaction._posting_turn), and both posts are in the last completed turn
-    (compaction.posted_in_last_turn). REPORT_ID and HANDOFF_ID, where given, must still be those very posts."""
+    (compaction.posted_in_last_turn). REPORT_ID and HANDOFF_ID, where given, must still be those very posts. HELD,
+    where given (a dict), receives under 'hold' the delivery hold record this proof read, only when every part is
+    proved: the very reading the publication was proved from, for the caller's decision."""
     from . import compaction, delivery_hold, handoff_refresh
     replies = [reply for reply in store.replies(order) if reply.kind != 'ack']
     handoffs = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('order', seat.name, seat.name)]
@@ -134,12 +136,15 @@ def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=Non
     if not compaction.posted_in_last_turn(state, handoff.at, report.at):
         return report, handoff, NOT_LAST
     try:
-        evidence = delivery_hold.publication(delivery_hold.load(seat.ship.runtime, seat.name), handoff.id)
+        data = delivery_hold.load(seat.ship.runtime, seat.name)
+        evidence = delivery_hold.publication(data, handoff.id)
     except ShipError:
-        evidence = None
+        data = evidence = None
     if (evidence is None or evidence.get('digest') != delivery_hold.digest(handoff)
             or evidence.get('turn') != compaction._posting_turn(seat, record, reading)):
         return report, handoff, NOT_POSTED
+    if held is not None:
+        held['hold'] = data
     return report, handoff, None
 
 
@@ -188,31 +193,24 @@ RELEASES_KEPT = 8  # pending releases kept; each lasts at most its hold's own de
 ACTIVE, OVER, UNKNOWN = 'active', 'over', 'unknown'  # a binding's hold, as read now
 
 
-def _hold_binding(seat, order, handoff):
-    """Under the decision's admission: what to release for exactly this refused, proved answer, or None.
-
-    The binding is the request, its published handoff and that handoff's digest, from the proof itself, with the
-    hold's own launch and deadline where its record names exactly them. A hold record that cannot be read now still
-    binds (its launch unknown), so a transient error never loses the release; one that is absent or names another
-    request, handoff or owner binds nothing. Every binding carries a bound: its hold's deadline, or two HOLDs from now
-    where that cannot be read."""
+def _hold_binding(order, handoff, held):
+    """What to release for exactly this refused, proved answer, or None: the delivery hold record the proof itself
+    read under this admission (HELD), when it is complete and exactly this answer's own (the refresh rule's, holding,
+    this request, handoff and digest), bound whole: its launch, boot, arming time and deadline. No second lookup, no
+    absent, null or partial launch and no guessed deadline: anything less binds nothing."""
     from . import delivery_hold
-    runtime, now = seat.ship.runtime, post.now()
-    entry = dict(request=order.id, handoff=handoff.id, digest=delivery_hold.digest(handoff), launch=None,
-                 until=(now + 2 * delivery_hold.HOLD).isoformat())
-    try:
-        held = delivery_hold.load(runtime, seat.name)
-    except ShipError:
-        return entry  # its record cannot be read now: bound by the proof alone, and read again at the release
-    if (not isinstance(held, dict) or held.get('owner') != 'refresh' or held.get('state') != 'holding'
-            or (held.get('request'), held.get('handoff'), held.get('digest'))
-            != (order.id, handoff.id, entry['digest'])):
-        return None  # no hold of this answer's own: nothing to release
-    if isinstance(held.get('launch'), dict):
-        entry['launch'] = held['launch']
-    if _moment(held.get('until')) is not None:
-        entry['until'] = held['until']
-    return entry
+    if not isinstance(held, dict) or held.get('owner') != 'refresh' or held.get('state') != 'holding':
+        return None
+    digest = delivery_hold.digest(handoff)
+    if (held.get('request'), held.get('handoff'), held.get('digest')) != (order.id, handoff.id, digest):
+        return None
+    launch = held.get('launch')
+    if (not isinstance(launch, dict) or not launch or not all(launch.values())
+            or not isinstance(held.get('boot'), str) or not held['boot']
+            or _moment(held.get('at')) is None or _moment(held.get('until')) is None):
+        return None
+    return dict(request=order.id, handoff=handoff.id, digest=digest, launch=launch, boot=held['boot'],
+                at=held['at'], until=held['until'])
 
 
 def _pending(data) -> list:
@@ -222,9 +220,11 @@ def _pending(data) -> list:
     if not isinstance(releases, list):
         return []
     return [entry for entry in releases
-            if isinstance(entry, dict) and isinstance(entry.get('launch'), (dict, type(None)))
-            and all(isinstance(entry.get(key), str) for key in ('request', 'handoff', 'digest', 'until'))
-            and _moment(entry['until']) is not None]
+            if isinstance(entry, dict) and isinstance(entry.get('launch'), dict) and entry['launch']
+            and all(entry['launch'].values())
+            and all(isinstance(entry.get(key), str) and entry[key]
+                    for key in ('request', 'handoff', 'digest', 'boot', 'at', 'until'))
+            and _moment(entry['at']) is not None and _moment(entry['until']) is not None]
 
 
 def _moment(text):
@@ -237,12 +237,13 @@ def _moment(text):
 
 
 def _state(seat, entry, now):
-    """ACTIVE only where the hold is positively this binding's, unclaimed and releasable now: its record readable and
-    exactly this request, handoff and digest, the refresh rule's, holding, before its deadline, on the boot and the
-    seat's launch read now (and the binding's launch, where it named one), with no use of the request but a refused
-    one and its handoff published with that digest. OVER only on proof: past the binding's own bound, no hold on
-    file, another request, handoff, digest or owner, an ended or taken hold, its deadline passed, or a boot or launch
-    read now that differs. UNKNOWN for anything that cannot be read now, or a live use: kept, never acted on."""
+    """ACTIVE only where the hold is positively the very one the proof read and bound, unclaimed and releasable now:
+    its record readable and identical in request, handoff, digest, launch, boot, arming time and deadline, the
+    refresh rule's, holding, before its deadline, on the boot and the seat's launch read now, with no use of the
+    request but a refused one and its handoff published with that digest. OVER only on proof: past the binding's own
+    bound, no hold on file, any of those fields different (replaced or re-armed, even with the same ids), another
+    owner, an ended or taken hold, its deadline passed, or a boot or launch read now that differs. UNKNOWN for
+    anything that cannot be read now, or a live use: kept, never acted on."""
     from . import delivery_hold, handoff_refresh
     runtime = seat.ship.runtime
     if now >= _moment(entry['until']) + delivery_hold.HOLD:
@@ -255,10 +256,11 @@ def _state(seat, entry, now):
         return OVER
     if not isinstance(held, dict):
         return UNKNOWN
-    if ((held.get('request'), held.get('handoff'), held.get('digest')) != (entry['request'], entry['handoff'],
-                                                                           entry['digest'])
+    if ((held.get('request'), held.get('handoff'), held.get('digest'), held.get('launch'), held.get('boot'),
+         held.get('at'), held.get('until')) != (entry['request'], entry['handoff'], entry['digest'], entry['launch'],
+                                                entry['boot'], entry['at'], entry['until'])
             or held.get('owner') != 'refresh'):
-        return OVER  # replaced: another request, handoff, digest or owner
+        return OVER  # replaced or re-armed: not the very hold the proof read, whatever its ids
     state = held.get('state')
     if state == 'taken' or state in delivery_hold.ENDED:
         return OVER  # taken over by a start, or ended
@@ -269,18 +271,18 @@ def _state(seat, entry, now):
         return UNKNOWN
     if now >= until:
         return OVER  # expired
-    if entry['launch'] is not None and held.get('launch') != entry['launch']:
-        return OVER  # rebound to another launch
     current, booted = delivery_hold.launch(runtime, seat.name), delivery_hold.boot()
     if current is None or not booted:
         return UNKNOWN
     if held.get('launch') != current or held.get('boot') != booted:
         return OVER  # the seat now runs another launch or boot: this hold no longer holds it
-    try:
-        uses = [use for use in handoff_refresh.records(runtime) if use.get('order') == entry['request']]
-    except OSError:
+    try:  # the request's own use record, read directly (the release's own check still reads them all)
+        use = json.loads((handoff_refresh.folder(runtime) / f"{entry['request']}.json").read_text())
+    except FileNotFoundError:
+        use = None
+    except (OSError, ValueError):
         return UNKNOWN
-    if any(use.get('phase') != 'refused' for use in uses):
+    if use is not None and (not isinstance(use, dict) or use.get('phase') != 'refused'):
         return UNKNOWN  # a live, failed or unreadable use: never released here, and never dropped on it
     try:
         published = post.Store(runtime).get(entry['handoff'])
@@ -393,7 +395,8 @@ def step(seat, store, *, now=None):
                   word=RECORD_UNREADABLE if reading is None else TURN_UNPROVED, **common)
             save(runtime, seat.name, data)
             return None
-        report, handoff, why = proof(seat, store, order, record, reading)
+        proved = {}  # the hold record the proof itself read, under this admission
+        report, handoff, why = proof(seat, store, order, record, reading, held=proved)
         if why is not None:
             if report is not None and report.body.strip() == _not_ready():
                 data['decided'] = dict(request=order.id, outcome='not-ready')
@@ -408,7 +411,7 @@ def step(seat, store, *, now=None):
         if (held := hold(seat, order, record, reading)) is not None:
             data['decided'] = dict(request=order.id, outcome='refused')
             _tell(data, handoff=handoff.id, outcome='refused', word=compaction.fixed_word(held), **common)
-            if (binding := _hold_binding(seat, order, handoff)) is not None:
+            if (binding := _hold_binding(order, handoff, proved.get('hold'))) is not None:
                 # Its own delivery hold, as it stands for exactly this proved answer, to be ended after this decision
                 # (release_refused); another request's pending release stays as it is.
                 others = [entry for entry in _pending(data) if entry['request'] != order.id]
