@@ -262,48 +262,95 @@ def observe(service, reading, rows):
     return replace(reading, history=history)
 
 
-def stable(partitions, pending):
-    """Return the proved physical keys, or None if a changed raw claim could be hidden by the merged listing."""
+def known_scope(scope, name):
+    return isinstance(scope, dict) and isinstance(scope.get(name), str) and bool(scope[name])
+
+
+def span_failure(seats, pending, span):
+    """First shared barrier for every claim with an initial observation."""
+    if pending['duplicate']:
+        return 'history-duplicate'
+    if pending['reset']:
+        return 'history-retry-discarded'
+    if pending.get('partial'):
+        return 'history-partial'
     readings = pending['readings']
-    span = [r for before, after, *_ in readings for r in (before, after)]
+    if len(readings) < 2:
+        return 'history-short-span'
+    first = span[0]
+    roster = Counter(seats)
+    if Counter(row[0] for row in first.inputs[1]) != roster:
+        return 'history-roster'
+    if Counter(name for leg in readings for name in leg[2]) != roster:
+        return 'history-coverage'
+    if seats - readings[0][2] != pending['retry']:
+        return 'history-retry-set'
+    scopes = pending['scopes']
+    if len(scopes) != len(readings):
+        return 'history-scope-count'
+    # Current readers can replay changes. They still need a digest on every leg.
+    if any(not known_scope(s, name) for s in scopes for name in seats):
+        return 'history-current-scope'
+    # Compare in observation order. A change and return between the endpoints also bars reuse.
+    for reading in span:
+        if reading.inputs[1:] != first.inputs[1:]:
+            return 'history-inputs'
+        if reading.sql[:2] != first.sql[:2]:
+            return 'history-sql-revision'
+        if reading.sql[3:] != first.sql[3:]:
+            return 'history-sql-identity'
+    return None
+
+
+def claim_failure(key, fact, pending, span):
+    """A logical record and its WAL share a single proof, including at a retained location."""
+    name, path, *_ = fact
+    scopes = pending['scopes']
+    for scope in scopes:
+        if not known_scope(scope, name):
+            return 'history-owner-scope-missing'
+        if scope[name] != scopes[0][name]:
+            return 'history-owner-scope-changed'
+    for reading in span:
+        current = reading.history.get(key)
+        if current is None:
+            return 'history-fact-missing'
+        if current != fact:
+            return 'history-fact-changed'
+    if any(index.get(k) != {name} for index in pending['owners'] for k in (key, key + '-wal')):
+        return 'history-owner-conflict'
+    if any(k in pending['inventory'] for k in (key, key + '-wal', path, path + '-wal')):
+        return 'history-inventory'
+    return None
+
+
+def stable(partitions, pending):
+    """Return physical marks (None for changed raw claims) and separate counts of withheld logical proofs."""
+    span = [r for before, after, *_ in pending['readings'] for r in (before, after)]
     first = span[0]
     if not any(r.raw for r in span):
-        return {}
+        return {}, {}
     if any(r.raw != first.raw for r in span) or any(raw != first.raw for raw in pending['raw']):
-        return None
-    if not first.history or pending['duplicate'] or pending['reset'] or pending.get('partial') or len(readings) < 2:
-        return {}
-    seats = partitions.seats
-    coverage = Counter(name for leg in readings for name in leg[2])
-    if (Counter(row[0] for row in first.inputs[1]) != Counter(seats)
-            or coverage != Counter(seats) or seats - readings[0][2] != pending['retry']):
-        return {}
-    scopes = pending['scopes']
+        # The merged listing can hide additions and removals. Include both sides once per raw record.
+        keys = {key for r in span for key, _, _ in r.raw}
+        keys.update(key for raw in pending['raw'] for key, _, _ in raw)
+        return None, {'history-raw-changed': len(keys)}
 
-    def known(scope, name):
-        return isinstance(scope, dict) and isinstance(scope.get(name), str) and bool(scope[name])
+    losses = Counter()
+    missing = {key for key, _, _ in first.raw if key not in first.history}
+    if missing:
+        losses['history-initial-missing'] = len(missing)
+    if not first.history:
+        return {}, losses
+    if reason := span_failure(partitions.seats, pending, span):
+        losses[reason] = len(first.history)
+        return {}, losses
 
-    # Each seat must have a scope on every leg. Current readers can replay changes:
-    # record_scopes compares their last whole read with the final child's digest.
-    if len(scopes) != len(readings) or any(not known(s, name) for s in scopes for name in seats):
-        return {}
-
-    def fixed(name):
-        return all(known(s, name) and s[name] == scopes[0][name] for s in scopes)
-
-    # The global gate already checks endpoints. A change and return at an intervening boundary
-    # must also bar borrowing the full job's observation for a historical seat.
-    if any(r.inputs[1:] != first.inputs[1:] or r.sql[:2] != first.sql[:2] or r.sql[3:] != first.sql[3:]
-           for r in span):
-        return {}
     accepted = {}
     for key, fact in first.history.items():
+        if reason := claim_failure(key, fact, pending, span):
+            losses[reason] += 1
+            continue
         name, path, *_ = fact
-        if not fixed(name) or any(r.history.get(key) != fact for r in span):
-            continue
-        if any(index.get(k) != {name} for index in pending['owners'] for k in (key, key + '-wal')):
-            continue
-        if any(k in pending['inventory'] for k in (key, key + '-wal', path, path + '-wal')):
-            continue
         accepted[path] = accepted[path + '-wal'] = frozenset({name})
-    return accepted
+    return accepted, losses

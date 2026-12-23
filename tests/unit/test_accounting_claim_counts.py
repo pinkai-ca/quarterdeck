@@ -33,8 +33,10 @@ def test_all_three_owner_classes_reach_refusal_and_next_decision(world):
     require_full(e)
     split = {'retired-record': 1, 'retired-wal': 1, 'mixed-record': 1, 'mixed-wal': 1,
              'outside-record': 1, 'outside-wal': 1}
-    assert logs == [('accounting-stitch-refused', dict(classes=['record-owner'],
-                                                      counts={'dirty-outside': 6}, claims=split))]
+    # One declared owner has no initial proof. Neither former owner has a scope in this child,
+    # so those comparisons stop before the changed record and the mixed inventory, respectively.
+    counts = {'dirty-outside': 6, 'history-initial-missing': 1, 'history-owner-scope-missing': 2}
+    assert logs == [('accounting-stitch-refused', dict(classes=['record-owner'], counts=counts, claims=split))]
     assert e.gate.decision['claim-counts'] == e.gate.decision['previous-job']['claim-counts'] == split
     assert all(type(value) is int for value in e.gate.decision['claim-counts'].values())
     assert e.gate.decision['changed-claims-without-route'] == 1
@@ -125,8 +127,8 @@ def test_corroboration_distinguishes_disagreement_from_missing_evidence(world, p
     expected[kind + '-record'] = 1
     if phase == 'stitch':
         expected[kind + '-wal'] = 1
-        assert logs == [('accounting-stitch-refused', dict(classes=['record-owner'],
-                                                          counts={'dirty-outside': 2}, claims=expected))]
+        counts = {'dirty-outside': 2, 'history-initial-missing': 1}
+        assert logs == [('accounting-stitch-refused', dict(classes=['record-owner'], counts=counts, claims=expected))]
     if phase != 'choose':
         assert e.gate.previous['claim-counts'] == expected
         assert e.gate.previous['changed-claims-without-route'] == 1

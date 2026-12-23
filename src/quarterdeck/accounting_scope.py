@@ -471,10 +471,11 @@ class Partitions:
             if completed_join(book, seat, child, joined, at):
                 yield parent
 
-    def refuse_records(self, counts):
+    def refuse_records(self, counts, losses):
+        """Only an existing refusal publishes history losses. They never enter the decision."""
         self.reject()
         self.refusal = ['record-owner']
-        self.refusal_counts = dict(sorted(counts.items()))
+        self.refusal_counts = dict(sorted({**counts, **losses}.items()))
         return False
 
     def stitch(self, now, backstop, *, book=None):
@@ -516,7 +517,7 @@ class Partitions:
                 return False
         # Retirement between jobs is covered by a settled retry. A return to the original, or a move
         # within the retry, cannot use that proof. Include owners from before scoped replacement too.
-        historical = accounting_history.stable(self, pending)
+        historical, losses = accounting_history.stable(self, pending)
         retained = self.retained_owners(last.retained, pending['owners'], historical)
         locations = [r.retained for before, after, *_ in readings for r in (before, after)]
         causes = Counter()
@@ -527,7 +528,7 @@ class Partitions:
         if any(before.retained != after.retained for before, after, *_ in readings[1:]):
             causes['retry-rebound'] = 1
         if causes:
-            return self.refuse_records(causes)
+            return self.refuse_records(causes, losses)
         self.retained = retained
         marks, observed = {}, set()
         for (before, after, seats, _, full), index in zip(readings, pending['owners']):
@@ -583,7 +584,7 @@ class Partitions:
                 mixed.update(before.mixed, after.mixed)
                 unknown.update(before.unknown, after.unknown)
             self.claim_counts = accounting_history.split(self, dirty - parents, retired, last.retained, mixed, unknown)
-            return self.refuse_records(causes)
+            return self.refuse_records(causes, losses)
         # The post, seat by seat: each seat is certified at the scope its own reading's child used, and the newest
         # child's scopes say which seats the post has moved since. The certificate's post stands only at the stamps
         # those digests were taken after; a later message keeps the post due (choose) until a job covers it.

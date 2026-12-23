@@ -194,7 +194,8 @@ def test_every_unroutable_key_counts_once_even_after_an_earlier_refusal(world, r
         e.inventory.reverse()
     full_then_retry(e, during_full=[lambda: change(unlisted), lambda: (home / 'sibling').touch()])
     # File and WAL are both unmarkable for a split owner and for a former owner.
-    check_counts(e, logged, {'dirty-parent': 1, 'dirty-unlisted': 1, 'dirty-split': 2, 'dirty-outside': 2},
+    check_counts(e, logged, {'dirty-parent': 1, 'dirty-unlisted': 1, 'dirty-split': 2, 'dirty-outside': 2,
+                             'history-initial-missing': 1},
                  {'retired-record': 0, 'retired-wal': 0, 'mixed-record': 0, 'mixed-wal': 0,
                   'outside-record': 1, 'outside-wal': 1})
     e.db.execute('DELETE FROM turns WHERE record=?', (str(retired),))
