@@ -128,6 +128,7 @@ def test_process_links_look_back_only_and_cannot_finish_an_opaque_call(tmp_path)
     path = write(tmp_path, versioned(VERSION, command, call, early, out, command))
     facts = rehearsal.record_structure(path)['turn_facts']
     before, _, reversed_time, output, after = facts['rows']
+    assert facts['first_failure'] == 'opaque-call'
     assert before['item_call'] == 'no-prior' and reversed_time['item_call'] == 'reversed-clock'
     assert output['call_link'] == after['item_call'] == after['item_output'] == after['process_session'] == 'prior'
     assert after['process_call'] == 'no-prior' and after['process'] == 'present'
@@ -163,15 +164,32 @@ def test_a_cut_or_gap_cannot_report_no_failures_or_absence(tmp_path, gap):
     assert observe(tmp_path)['completions'] == 0
 
 
+def test_the_tool_failure_is_the_readers_first_predicate(tmp_path, monkeypatch):
+    call = row('response_item', dict(type='function_call', name='write_stdin', call_id=PRIVATE,
+                                     arguments=json.dumps(dict(session_id=51))))
+    output = row('response_item', dict(type='function_call_output', call_id=PRIVATE,
+                                       output=json.dumps(dict(exit_code=0))))
+    assert observe(tmp_path, output)['first_failure'] == 'output-unjoined'
+    facts = observe(tmp_path, call, output, counted_message(count=-1))
+    assert facts['first_failure'] == 'session-unjoined'
+    assert facts['rows'][1]['call_link'] == 'prior'
+    assert observe(tmp_path, call, call)['first_failure'] == 'duplicate-call'
+    monkeypatch.setattr(codex._Reader, 'process_output', lambda self, *args: self.tool_gap('sentinel'))
+    assert observe(tmp_path, call, output)['first_failure'] == 'sentinel'
+
+
 class WithFacts(StandIn):
+    turn_evidence = staticmethod(rehearsal.turn_evidence)
+
     def exercise(self, origin, bundle, reading, **kwargs):
         exercise = super().exercise(origin, bundle, reading, **kwargs)
 
         def capture(copied, *args):
             exercise(copied, *args)
-            path = write(copied.folder.parent, versioned(VERSION, *[completed(ITEMS[3])] * rehearsal.FACT_LIMIT))
-            reading['record'] = rehearsal.record_structure(path)
-            self.record = path
+            rows = versioned(bundle.version, *[completed(ITEMS[3])] * rehearsal.FACT_LIMIT)
+            self.record = write(copied.folder.parent, rows)
+            reading.update(tool=dict(typed=True), plain=dict(typed=True, ended=True), tool_turns_matched=1,
+                           record=rehearsal.record_structure(self.record, expected_version=bundle.version))
         return capture
 
 
@@ -182,9 +200,13 @@ def test_both_versions_retain_the_bounded_rows_after_cleanup_without_an_extra_in
     assert result.held is None and result.bound is None and result.fence['unchanged']
     folder = Path(result.evidence)
     saved = json.loads((folder / 'result.json').read_bytes())
-    for side in ('candidate', 'baseline'):
+    extra = json.loads((folder / 'turn-facts.json').read_bytes())
+    for side, version in [('candidate', VERSION), ('baseline', '0.166.0')]:
         live = saved['versions'][side]['live']
-        assert live['record']['turn_facts']['completions'] == rehearsal.FACT_LIMIT
+        assert saved['versions'][side]['identity']['version'] == version
+        assert 'turn_facts' not in live['record']
+        assert extra[side]['complete'] and extra[side]['bound']
+        assert extra[side]['facts']['completions'] == rehearsal.FACT_LIMIT
         assert live['cases']['tool']['verdict'] == 'failed' and live['cases']['launch']['verdict'] == 'passed'
     assert max(p.stat().st_size for p in folder.iterdir()) <= rr.FILE_BYTES
     assert sum(p.stat().st_size for p in folder.iterdir()) <= rr.RUN_BYTES - rr.HELD_RESERVE
@@ -192,27 +214,89 @@ def test_both_versions_retain_the_bounded_rows_after_cleanup_without_an_extra_in
     assert 'one live attempt' in again.held and again.paid_turns == 0
 
 
-def test_optional_rows_cannot_push_a_whole_result_into_a_hold(tmp_path, monkeypatch):
-    facts = observe(tmp_path, counted_message())
-    evidence = rr.Evidence(tmp_path, 'codex', 'generated')
-    result = rr.Result('generated', 'codex', True, paid_turns=2)
-    record = dict(turn_facts=facts)
-    result.versions = dict(candidate=dict(identity={}, live=dict(record=record)))
-    monkeypatch.setattr(rr, 'FILE_BYTES', len(evidence.encoded(dict(candidate=facts))) + 10)
-    rr._report(evidence, result, None)
-    assert result.held is result.bound is None and result.paid_turns == 2
-    assert json.loads((evidence.folder / 'turn-facts.json').read_bytes()) == dict(candidate=facts)
-    assert json.loads((evidence.folder / 'result.json').read_bytes())['versions'] == result.versions
+@pytest.mark.parametrize('problem', ['wrong-version', 'wrong-bundle', 'cut', 'missing-turn', 'retained', 'held'])
+def test_unbound_or_incomplete_readings_are_never_complete(tmp_path, problem):
+    path = write(tmp_path, versioned(VERSION, counted_message()))
+    expected = 'other' if problem == 'wrong-version' else VERSION
+    facts = rehearsal.record_structure(path, limit=2 if problem == 'cut' else 100, expected_version=expected)['turn_facts']
+    result = rr.Result('generated', 'codex', True, fence=dict(unchanged=True))
+    live = dict(ran_matches=problem != 'wrong-bundle', ran=[PRIVATE], record={}, tool=dict(typed=True),
+                plain=dict(typed=True, ended=True), tool_turns_matched=0 if problem == 'missing-turn' else 1,
+                teardown=dict(exit=0, retained=problem == 'retained'))
+    identity = dict(program='codex', version=expected, manifest_digest=PRIVATE)
+    result.versions['candidate'] = dict(live=live, identity=identity)
+    if problem == 'held':
+        result.held = 'held'
+    extra = rehearsal.turn_evidence(result, dict(candidate=facts))
+    assert not extra['candidate']['complete'] and 'baseline' not in extra
+    assert PRIVATE not in json.dumps(extra)
 
 
-def test_no_space_for_optional_facts_preserves_the_run_reserve(tmp_path, monkeypatch):
+def report_fixture(tmp_path):
     evidence = rr.Evidence(tmp_path, 'codex', 'generated')
     result = rr.Result('generated', 'codex', True, paid_turns=2)
-    result.versions = dict(candidate=dict(identity={}, live=dict(record={})))
-    required = len(evidence.encoded(asdict(result))) + len(evidence.encoded(rr.report_text(result)))
-    monkeypatch.setattr(rr, 'RUN_BYTES', rr.HELD_RESERVE + required)
+    result.versions = dict(candidate=dict(identity={}, live=dict(record={'existing': 'x' * 3000})))
+    return evidence, result
+
+
+@pytest.mark.parametrize('problem', ['near-file', 'oversized', 'aggregate', 'storage', 'observer', 'required'])
+def test_standard_evidence_always_has_priority(tmp_path, monkeypatch, problem):
+    evidence, result = report_fixture(tmp_path)
+    original = asdict(result)
+    size = len(evidence.encoded(original))
+    delivered, writes = [], []
+    if problem in ('near-file', 'oversized'):
+        monkeypatch.setattr(rr, 'FILE_BYTES', size - int(problem == 'oversized'))
+    if problem == 'aggregate':
+        required = size + len(evidence.encoded(rr.report_text(result)))
+        monkeypatch.setattr(rr, 'RUN_BYTES', rr.HELD_RESERVE + required)
     result.versions['candidate']['live']['record']['turn_facts'] = observe(tmp_path, counted_message())
+    save = evidence.write
+
+    def write_result(name, *args, **kwargs):
+        writes.append(name)
+        if (problem, name) in (('storage', 'turn-facts.pending'), ('required', 'result.json')):
+            raise OSError(PRIVATE)
+        return save(name, *args, **kwargs)
+
+    def observe_result(*args):
+        if problem == 'observer':
+            raise RuntimeError(PRIVATE)
+        return rehearsal.turn_evidence(*args)
+
+    monkeypatch.setattr(evidence, 'write', write_result)
+    rr._report(evidence, result, delivered.append, turn_evidence=observe_result)
+    assert writes[:3] == ['result.json', 'report.txt', 'delivery.json']
+    assert result.delivered and delivered == [rr.report_text(result)] and result.paid_turns == 2
+    assert (evidence.folder / 'turn-facts.json').exists() == (problem == 'near-file')
+    assert evidence.written <= rr.RUN_BYTES
+    if problem == 'oversized':
+        assert result.held == result.bound == rr.OVERSIZED
+        assert result.versions == dict(candidate=dict(identity={}))
+    else:
+        assert result.held is result.bound is None
+        if problem != 'required':
+            assert json.loads((evidence.folder / 'result.json').read_bytes()) == original
+
+
+def test_record_observer_exception_leaves_the_original_reading_intact(tmp_path, monkeypatch):
+    path = write(tmp_path, versioned(VERSION, counted_message()))
+    original = rehearsal.record_structure(path)
+    original.pop('turn_facts')
+
+    def fail(*args):
+        raise RuntimeError(PRIVATE)
+    monkeypatch.setattr(rehearsal._TurnFacts, 'take', fail)
+    observed = rehearsal.record_structure(path)
+    assert observed.pop('turn_facts') == dict(coverage='unknown', failed=True)
+    assert observed == original
+
+
+def test_adapter_without_the_hook_keeps_its_entire_result(tmp_path):
+    evidence = rr.Evidence(tmp_path, 'other', 'generated')
+    result = rr.Result('generated', 'other', True)
+    result.versions = dict(candidate=dict(identity={}, live=dict(record=dict(turn_facts='existing'))))
+    original = asdict(result)
     rr._report(evidence, result, None)
-    assert result.held is result.bound is None and evidence.written == required
-    assert json.loads((evidence.folder / 'result.json').read_bytes()) == asdict(result)
+    assert json.loads((evidence.folder / 'result.json').read_bytes()) == original == asdict(result)
     assert not (evidence.folder / 'turn-facts.json').exists()

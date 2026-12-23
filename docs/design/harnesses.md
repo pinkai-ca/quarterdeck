@@ -1142,28 +1142,32 @@ input boundary, the counted finished messages, the reasoning summary's shape,
 the long-path status wrap and the opaque tool finish. Nothing is expected of
 any of them.
 
-The Codex record pass also keeps `turn_facts` under each version's live
-record in `result.json`. These rows explain the reader's completion checks
-without contributing to a verdict or to the six comparisons. They record
-the first failed predicate from the reader itself, even for a release whose
-count or summary form has no reader entry yet. The earlier session metadata
-supplies the version. A missing field differs from a null, a boolean from an
-integer, and an empty list from a list containing an empty string. Only
+The Codex record pass also observes completed items, calls and outputs.
+The reader's own checks supply the first failed predicate, including the
+dated row and native process joins. The earlier session metadata supplies
+the version. The facts distinguish missing fields, nulls, booleans,
+integers and signs, empty lists, empty strings and mixed lists. Only
 schema names, fixed labels, booleans and bounded counts enter these facts.
 Additional keys are counted without copying their names.
 
-Process links compare identities inside the disposable. A prior link needs
-an earlier row in the same turn with a readable timestamp no later than the
-current one. A command completion cannot retire an opaque call. A gap,
-unreadable row, unfinished tail or cut at the line, shape or 48 detail row
-limit leaves overall coverage and the first failure unknown. Counts of list
-members and extra keys saturate at 99. No extra input or record pass is needed.
+Separate structural links compare identities inside the disposable. A
+prior link needs an earlier row in the same turn segment with a readable
+timestamp no later than the current one. A command completion cannot retire
+an opaque call. A gap, unreadable row, unfinished tail or cut at the line,
+shape or 48 detail row limit leaves overall coverage and the first failure
+unknown. List lengths and extra key counts saturate at 99.
 
-If adding these facts alone would make the result too large, the original
-result takes priority. The rehearsal then saves the facts by version in
-`turn-facts.json` if they fit the remaining ordinary budget. A missing
-reading is unknown. An oversized original result still keeps only its held
-record. The same limits apply to both locations.
+After the standard evidence and any delivery receipt, the adapter's
+optional observations go to `turn-facts.json` within the same ordinary
+budget. Only that final file counts. Read each side with the same side's
+version and manifest digest in the adjacent `result.json`. Binding requires
+the matching recorded version and observed executable. Completeness also
+requires a whole scan, both live turns, unchanged fence, successful
+teardown and no hold. A missing file or side, failed capture, unbound
+version or incomplete observation cannot support a version entry. A
+reader rejection recorded in a complete observation explains the rejection.
+It grants no credit. No extra input, record pass or change to the six
+comparisons, verdicts or paid limit follows from the optional evidence.
 
 The disposables lie under the system's temporary folder in a private root that
 one rehearsal owns at a time, never under `~/dev`, `~/data` or the scratch

@@ -443,7 +443,7 @@ def _exercise(copied, tmux, env, bundle, reading, cases, tracked, patience, gate
             turn = matches[0] if len(matches) == 1 else None
             reading['tool_turns_matched'] = min(len(matches), 9)
         if record is not None:
-            reading['record'] = record_structure(record)
+            reading['record'] = record_structure(record, expected_version=bundle.version)
             reading['input_boundary'] = input_boundary(native, record, typed)
         have = dict(record=record is not None and launched is not None, state=state is not None, turn=turn is not None,
                     order=tool.get('order') is not None)
@@ -717,8 +717,10 @@ class _TurnFacts:
     def __init__(self):
         self.version = self.thread = self.turn = _ABSENT
         self.ordinal = None
+        self.before_version = False
         self.calls, self.outputs, self.sessions = {}, {}, {}
         self.rows = []
+        self.tools = None
         self.gap = self.cut = False
         self.first = 'none'
 
@@ -768,6 +770,8 @@ class _TurnFacts:
         if len(self.rows) >= FACT_LIMIT:
             self.cut = True
             return
+        if self.version is _ABSENT:
+            self.before_version = True
         at = codex.when(row.get('timestamp'))
         facts = dict(row=sub, envelope=kind if kind in KINDS else 'other',
                      timestamp=_type(row.get('timestamp', _ABSENT)), dated=at is not None)
@@ -798,6 +802,11 @@ class _TurnFacts:
                              process_output=self._join(self.outputs, item.get('process_id', _ABSENT), at),
                              process_session=self._join(self.sessions, item.get('process_id', _ABSENT), at))
             return
+        if self.tools is None:
+            self.tools = codex.ToolReport()
+        facts['failure'] = 'unknown' if self.gap else self.tools.report(sub, payload, at)
+        if self.first == 'none':
+            self.first = facts['failure']
         call = payload.get('call_id', _ABSENT)
         facts['call'] = _identity(call)
         facts['call_type'] = _type(call)
@@ -820,19 +829,23 @@ class _TurnFacts:
             ambiguous = facts['duplicate'] or (index is self.outputs and facts['call_link'] != 'prior')
             index[call] = None if ambiguous else at
 
-    def finish(self, cut):
+    def finish(self, cut, expected_version):
         whole = not (cut or self.cut or self.gap)
         completions = sum(row['row'] == 'item_completed' for row in self.rows)
         return dict(coverage='complete' if whole else 'unknown', cut=cut or self.cut, gap=self.gap,
+                    version_matches=not self.before_version and bool(expected_version) and self.version == expected_version,
                     completions=completions if whole else 'unknown',
                     first_failure=self.first if whole else 'unknown', rows=self.rows)
 
 
-def record_structure(path: Path, limit: int = RECORD_LINES) -> dict:
+def record_structure(path: Path, limit: int = RECORD_LINES, *, expected_version=None) -> dict:
     """The record read into structure: its lines' shapes, consecutive repeats counted, and the tool calls'
     joins worked out here, from the values, and kept only as counts and fixed labels."""
     shapes, calls, outputs, completions = [], set(), [], []
-    facts = _TurnFacts()
+    try:
+        facts = _TurnFacts()
+    except Exception:
+        facts = None
     count, truncated = 0, False
     with open(path, 'rb') as stream:
         for raw in stream:
@@ -841,17 +854,21 @@ def record_structure(path: Path, limit: int = RECORD_LINES) -> dict:
                 break
             count += 1
             whole = raw.endswith(b'\n')
-            if not whole:
+            if not whole and facts is not None:
                 facts.cut = True  # even parseable JSON may still be extended by the writer
             try:
                 row = json.loads(raw)
             except (ValueError, RecursionError):
-                facts.gap = True
+                if facts is not None:
+                    facts.gap = True
                 shapes.append(dict(kind='unreadable'))
                 continue
             shape = line_shape(row)
-            if whole:
-                facts.take(row, shape)
+            if whole and facts is not None:
+                try:
+                    facts.take(row, shape)
+                except Exception:
+                    facts = None  # optional observation cannot abort the existing structural pass
             payload = row.get('payload') if isinstance(row, dict) else None
             if isinstance(payload, dict):
                 if shape['sub'] in ('function_call', 'custom_tool_call') and isinstance(payload.get('call_id'), str):
@@ -866,8 +883,13 @@ def record_structure(path: Path, limit: int = RECORD_LINES) -> dict:
             else:
                 shapes.append(dict(shape=shape, repeat=1))
     linked = sum(1 for identity, _ in completions if isinstance(identity, str) and identity in calls)
-    return dict(lines=min(count, limit), truncated=truncated, shapes=shapes[:600],
-                turn_facts=facts.finish(truncated or len(shapes) > 600 or not count),
+    detail = dict(coverage='unknown', failed=True)
+    if facts is not None:
+        try:
+            detail = facts.finish(truncated or len(shapes) > 600 or not count, expected_version)
+        except Exception:
+            pass
+    return dict(lines=min(count, limit), truncated=truncated, shapes=shapes[:600], turn_facts=detail,
                 tools=dict(calls=min(len(calls), 99), outputs=min(len(outputs), 99),
                            outputs_joined=all(isinstance(call, str) and call in calls for call in outputs) if outputs else None,
                            completions=min(len(completions), 99), completions_linked=min(linked, 99)))
@@ -986,6 +1008,28 @@ def _live_whole(version: dict) -> bool:
     return (not live.get('held') and live.get('ran_matches') is True and live.get('record') is not None
             and plain.get('typed') is True and plain.get('ended') is True and tool.get('typed') is True
             and live.get('tool_turns_matched') == 1)
+
+
+def turn_evidence(result, extra):
+    """Side keys refer to the bound version and digest in the same folder's standard result."""
+    evidence = {}
+    for side in ('candidate', 'baseline'):
+        if side not in extra:
+            continue
+        facts = extra[side]
+        version = result.versions[side]
+        identity, live = version.get('identity', {}), version.get('live', {})
+        bound = (result.program == PROGRAM and identity.get('program') == PROGRAM
+                 and bool(identity.get('version')) and bool(identity.get('manifest_digest'))
+                 and facts.get('version_matches') is True and live.get('ran_matches') is True
+                 and live.get('ran') == [identity.get('manifest_digest')])
+        teardown = live.get('teardown') or {}
+        complete = (bound and facts.get('coverage') == 'complete' and not facts.get('failed')
+                    and result.live and not result.held and _live_whole(version)
+                    and result.fence.get('unchanged') is True and teardown.get('exit') == 0
+                    and not teardown.get('not_tested') and not rehearsal.live_cleanup_unresolved(live))
+        evidence[side] = dict(bound=bound, complete=complete, facts=facts)
+    return evidence
 
 
 def incomplete(versions: dict) -> dict:

@@ -779,7 +779,7 @@ class _Reader(JsonLinesReader):
             name = payload.get('name', '?')
             call = payload.get('call_id')
             if payload.get('status') not in (None, 'completed'):
-                self.tools_known = False  # a streamed/in-flight call is not an established question wait
+                self.tool_gap('call-status')  # a streamed/in-flight call is not an established question wait
             arguments = None
             if sub == 'function_call':
                 try:
@@ -787,24 +787,24 @@ class _Reader(JsonLinesReader):
                 except (TypeError, ValueError):
                     pass
                 if not isinstance(arguments, dict):
-                    self.tools_known = False
+                    self.tool_gap('call-arguments')
             elif not isinstance(payload.get('input'), str):
-                self.tools_known = False
+                self.tool_gap('call-input')
             if isinstance(name, str):
                 short = name.rsplit('.', 1)[-1]
                 if short in ('spawn_agent', 'exec'):
-                    self.tools_known = False  # opaque/delegated execution is not ended by a call's return
+                    self.tool_gap('opaque-call')  # opaque/delegated execution is not ended by a call's return
                 if short in ('exec_command', 'write_stdin') and isinstance(call, str):
                     self.process_inputs[call] = (short, arguments or {})
             if isinstance(call, str) and call in self.live_tools:
-                self.tools_known = False
+                self.tool_gap('duplicate-call')
             self.open_call(payload.get('call_id'), name, at)
         elif sub in OUTPUTS:
             call = payload.get('call_id')
             if not isinstance(call, str) or not call or not isinstance(payload.get('output'), (str, list)):
-                self.tools_known = False
+                self.tool_gap('output-shape')
             elif call not in self.live_tools:
-                self.tools_known = False  # an unjoined result cannot certify the full execution set
+                self.tool_gap('output-unjoined')  # an unjoined result cannot certify the full execution set
             if self.open is not None and self.open["response"]:
                 self.open["tokens"] += Tokens.unknown()
                 self.open["measurements"] += 1
@@ -818,6 +818,9 @@ class _Reader(JsonLinesReader):
                          'configuration_update', 'compaction_trigger', 'additional_tools'):
             self.tools_known = False  # a future execution item cannot disappear from exclusivity proof
 
+    def tool_gap(self, reason):
+        self.tools_known = False
+
     def process_output(self, call, output):
         info = self.process_inputs.pop(call, None)
         if info is None:
@@ -828,7 +831,7 @@ class _Reader(JsonLinesReader):
             original = arguments.get('session_id')
             original = str(original) if type(original) is int or isinstance(original, str) else None
             if original not in self.active_processes or session is not None and session != original:
-                self.tools_known = False
+                self.tool_gap('session-unjoined')
             if completed:
                 for origin in self.active_processes.pop(original, ()):
                     self.live_tools.pop(origin, None)
@@ -836,7 +839,7 @@ class _Reader(JsonLinesReader):
             self.active_processes.setdefault(session, set()).add(call)
             return True
         if not completed:
-            self.tools_known = False
+            self.tool_gap('process-unproved')
             return True
         return False
 
@@ -856,6 +859,30 @@ class _Reader(JsonLinesReader):
                 successful=successful,
             ), at if completed else None
         )
+
+
+class ToolReport(_Reader):
+    """An isolated reader for the rehearsal's call and output rows. No file, open turn or published state."""
+
+    def __init__(self):
+        from types import SimpleNamespace
+        super().__init__(None, SimpleNamespace(rows=(), skipped=(), last_row=None))
+
+    def tool_gap(self, reason):
+        self.failure = self.failure or reason
+        super().tool_gap(reason)
+
+    def report(self, sub, payload, at):
+        # Keep the native live-call and process joins across rows. Only the label is per row.
+        self.failure = None
+        self.tools_known = True
+        try:
+            self.item(sub, payload, at)
+        except (TypeError, ValueError, AttributeError, KeyError):
+            self.tool_gap('malformed-tool')
+        if not self.tools_known and self.failure is None:
+            return 'call-identity'  # the common reader's open_call rejected the binding
+        return self.failure or 'none'
 
 
 # Above the ordinary JSONL limit keep interpreter state, never the output rows.

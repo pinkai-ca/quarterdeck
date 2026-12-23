@@ -672,7 +672,7 @@ def rehearse(origin, program: str, candidate: str, baseline: str, *, live: bool 
                 result.held = str(error)
             except Exception:
                 result.held = 'the final rehearsal evidence could not be verified'
-        _report(evidence, result, deliver)
+        _report(evidence, result, deliver, turn_evidence=getattr(rehearsal, 'turn_evidence', None))
     return result
 
 
@@ -954,35 +954,34 @@ def _held_record(result: Result) -> None:
     result.observations, result.cleanup, result.swept = {}, {}, []
 
 
-def _report(evidence: Evidence, result: Result, deliver) -> None:
+def _report(evidence: Evidence, result: Result, deliver, *, turn_evidence=None) -> None:
     """Written on every path, then delivered where a recipient is named; neither may undo the other. A result too
     large for its bounds, by its file or by the run's total, becomes its held record before anything is written, so
     the saved result, the returned one, the report, its delivery and the command's outcome all say the same."""
-    overflow = {}
+    # Separate optional adapter detail before sizing the original result. It cannot displace any of it.
+    extra = {}
+    if turn_evidence is not None:
+        for side, version in result.versions.items():
+            record = (version.get('live') or {}).get('record')
+            if isinstance(record, dict) and 'turn_facts' in record:
+                extra[side] = record.pop('turn_facts')
     try:
         whole = evidence.fits(asdict(result), report_text(result))
-        if not whole and result.program == 'codex':
-            # Optional observations must never turn a result that used to fit into a hold.
-            for side, version in result.versions.items():
-                record = (version.get('live') or {}).get('record')
-                if isinstance(record, dict) and 'turn_facts' in record:
-                    overflow[side] = record.pop('turn_facts')
-            if overflow:
-                whole = evidence.fits(asdict(result), report_text(result))
     except Exception:
         whole = True  # an unreadable size is no bound: the writes below refuse or write as before
     if not whole:
         _held_record(result)
     text = report_text(result)
     reserved = result.bound is not None
+    saved = True
     try:
         evidence.write('result.json', asdict(result), reserved=reserved)
     except Exception:
-        pass
+        saved = False
     try:
         evidence.write('report.txt', text, reserved=reserved)
     except Exception:
-        pass
+        saved = False
     if deliver is not None:
         try:
             deliver(text)
@@ -992,12 +991,13 @@ def _report(evidence: Evidence, result: Result, deliver) -> None:
         try:
             evidence.write('delivery.json', dict(delivered=result.delivered), reserved=True)
         except Exception:
-            pass
-    if whole and overflow:
+            saved = False
+    if extra and saved and not reserved:
         try:
-            evidence.write('turn-facts.json', overflow)  # ordinary budget only, after the required files
-        except (Refused, OSError):
-            pass
+            pending = evidence.write('turn-facts.pending', turn_evidence(result, extra))
+            pending.rename(evidence.folder / 'turn-facts.json')
+        except Exception:
+            pass  # secondary observation and storage cannot change the required receipt or its delivery
 
 
 def report_text(result: Result) -> str:
