@@ -52,8 +52,9 @@ def queue_row(seat, monkeypatch):
 
 
 def per_check(seat, monkeypatch):
-    """Each call of handoff_refresh.check, in order, with its own OWN (None at the first check, the request at the act's
-    own recheck and at the explicit start's pre-stop check), the queue each record read inside that very call saw, and
+    """Each call of handoff_refresh.check, in order, with its own OWN (None at the service's preflight of a counted
+    request and at the act's first check, the request at the act's own recheck and at the explicit start's pre-stop
+    check), the queue each record read inside that very call saw, and
     the waiting-input treatment each later-input read inside it received. Wrapped after queue_row."""
     from quarterdeck.harness import after_turn
     calls, open_ = [], []
@@ -91,10 +92,42 @@ def per_check(seat, monkeypatch):
     return calls
 
 
+def carriage_seen(w, monkeypatch):
+    """Diagnostics only: each carriage the start's own launch previews, as it previewed it, with the handoff bound to
+    the seat at that moment. Recorded, returned unchanged, and read only in a failing assertion's message."""
+    seen, preview = [], w.seat.carriage_preview
+
+    def recorded(*args, **kwargs):
+        carriage = preview(*args, **kwargs)
+        seen.append((getattr(w.seat, 'bound_handoff', None), carriage))
+        return carriage
+    monkeypatch.setattr(w.seat, 'carriage_preview', recorded)
+    return seen
+
+
+def carried_why(w, seen, hand, first, request):
+    """Diagnostics only: which competing cause a missing carried handoff has, as facts that are true or false, with no
+    identifier or text: whether the start bound HAND or FIRST or nothing; whether the carriage typed HAND whole; whether
+    HAND is open, a carried message, or a member of an index row; and whether its REQUEST is still open."""
+    store = w.svc.store
+    bound, carriage = seen[-1] if seen else (None, None)
+    members = {m for row in getattr(carriage, 'rows', ()) for m in (row.id, *row.active)}
+    return dict(previews=len(seen), bound_hand=bound == hand.id, bound_first=bound == first.id, bound_none=bound is None,
+                typed_hand=carriage is not None and carriage.text == post.typed([hand], whole=True),
+                typed_first=carriage is not None and carriage.text == post.typed([first], whole=True),
+                typed_none=carriage is not None and carriage.text is None,
+                hand_open=store.is_open(hand), hand_carried=carriage is not None and hand in carriage.carried,
+                hand_indexed=hand.id in members, first_carried=carriage is not None and first in carriage.carried,
+                request_open=store.is_open(request))
+
+
 def lifted_with_the_queue(calls, order, kinds):
-    """KINDS names each check in order ('first', 'recheck', 'pre-stop'): the first with no OWN, the others with the
-    request; each read the queue row at its own record read and lifted waiting input at its own later-input read."""
-    assert [call['own'] for call in calls] == [None if kind == 'first' else order.id for kind in kinds], calls
+    """KINDS names each check in order ('preflight', 'first', 'recheck', 'pre-stop'): the service's own check of a
+    counted relaunch request before it runs the act (Service, handoff_refresh.check with no OWN) and the act's first
+    check with no OWN, the others with the request; each read the queue row at its own record read and lifted waiting
+    input at its own later-input read."""
+    assert [call['own'] for call in calls] == [
+        None if kind in ('preflight', 'first') else order.id for kind in kinds], calls
     for kind, call in zip(kinds, calls):
         assert call['reads'] and all(call['reads']), (kind, call)
         assert call['lifts'] and all(call['lifts']), (kind, call)
@@ -212,10 +245,12 @@ def test_the_ship_starts_the_newer_handoff_once_over_the_queue_row(crew, monkeyp
     [item] = filed(w)
     assert (item['order'], item['handoff'], item['report']) == (newer.id, hand.id, report.id)
     calls = per_check(w.seat, monkeypatch)
+    seen = carriage_seen(w, monkeypatch)
     w.svc.requests()
     assert w.calls == ['down', 'fresh']
     lifted_with_the_queue(calls, newer, ['first', 'recheck'])  # the automatic act, each check over the queue row
-    assert hand in w.carried[-1] and first not in w.carried[-1], 'the newer handoff is carried, once'
+    assert hand in w.carried[-1] and first not in w.carried[-1], (
+        'the newer handoff is carried, once', carried_why(w, seen, hand, first, newer))
     [use] = [use for use in handoff_refresh.records(w.runtime) if use['order'] == newer.id]
     assert (use['phase'], use['handoff']) == ('done', hand.id)
     for _ in range(2):
@@ -570,7 +605,10 @@ def test_qd_down_says_fresh_replaces_it_and_qd_fresh_goes_ahead_on_the_newer_han
     assert not r.live['killed'] and not r.launches
     calls = per_check(r.seat, monkeypatch)
     proof = rip.direct_fresh(r)()
-    lifted_with_the_queue(calls, newer, ['first', 'recheck', 'pre-stop'])  # the explicit act, and its last check
+    # qd fresh files a counted request: the service checks it before the act (preflight), then the act's own first
+    # check and recheck, and the explicit start's pre-stop check. qd down's projected verdict above ran before these
+    # were counted, and wrote nothing.
+    lifted_with_the_queue(calls, newer, ['preflight', 'first', 'recheck', 'pre-stop'])
     assert rip.went_ahead(second) in proof.splitlines()
     assert r.live['killed'] == ['%1'] and len(r.launches) == 1
     data = compaction.load(runtime, 'worker')
