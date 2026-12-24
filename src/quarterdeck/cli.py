@@ -421,6 +421,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the reason given, required for a refresh: compactions (two or more), plan-spent, or asked "
                         "(its operator asked for it); it is the caller's word, not checked")
     p.add_argument("--request-text", action="store_true", help="print the request's fixed words for this seat")
+    p.add_argument("--outcome", action="store_true",
+                   help="read what happened on ORDER, whichever request acted on it, from its records alone: "
+                        "started (exit 0), failed (4), refused (2) or not known yet (3); files and ends nothing")
     p = verb('fresh-ready', cmd_fresh_ready, 'attest a natural break with an open handoff, or cancel prepared readiness')
     p.add_argument('seat', nargs='?', help='default: this seat; outside-seat cancellation is supported')
     p.add_argument('--request', help='compaction request for automatic readiness. Omit for manual fresh')
@@ -1089,6 +1092,16 @@ def cmd_refresh(args: argparse.Namespace) -> str:
     from . import handoff_refresh
     ship = load_ship(args)
     seat = seat_of(ship, args.seat)
+    if getattr(args, 'outcome', False):
+        # Read-only: the request's one use record and the refresh requests still queued for it. Nothing is filed,
+        # claimed or ended, and no service is needed (handoff_refresh.order_outcome).
+        if args.why is not None or args.request_text or not args.order:
+            raise ShipError(f"{seat.name}: qd refresh SEAT ORDER --outcome reads one request's outcome and takes no "
+                            'other option; nothing was filed or ended')
+        found = handoff_refresh.order_outcome(ship.runtime, seat.name, args.order)
+        args.exit_code = found.exit
+        return (f'{seat.name}: request {args.order}: {found.state}: {found.words}. This reading filed and ended '
+                'nothing.')
     if args.request_text:
         if not seat.spec.refresh:
             raise ShipError(f'{seat.name}: its declaration does not set refresh = true, so it takes no refresh request; '
@@ -1110,15 +1123,29 @@ def cmd_refresh(args: argparse.Namespace) -> str:
         raise
     if answer.startswith(('pending: the service has not answered', 'qd stopped waiting for request')):
         found = re.search(r'request ([0-9A-Za-z._-]+)', answer)
+        head = (f'qd stopped waiting for the service to decide about {seat.name}'
+                + (f' (request {found.group(1)})' if found else ''))
+        lookup = handoff_refresh.OUTCOME_COMMAND.format(seat=seat.name, order=args.order)
+        # The last read: what the records of this order show now, whichever request acted on it. A start, a failure
+        # or a refusal with nothing left queued is its outcome; anything else stays unknown, with the lookup named.
+        try:
+            now = handoff_refresh.order_outcome(ship.runtime, seat.name, args.order)
+        except Exception:
+            now = None
+        if now is not None and now.state in ('started', 'failed', 'refused'):
+            args.exit_code = now.exit
+            return (f'{head}, but the records of request {args.order} now show its outcome: {now.words}. This request\'s '
+                    f'own answer was not read; {lookup} reads the outcome again and files nothing.')
         args.exit_code = 3
-        return (f'qd stopped waiting for the service to decide about {seat.name}'
-                + (f' (request {found.group(1)})' if found else '') + ', so the result is unknown. The service may '
-                'have started it fresh, may have refused it, or may still be at it. Read qd status before any other '
-                'step.')
-    # Only a proved start is 0: refused (nothing ended, or an older service that knows no refresh) 2, failed after it
-    # began 4, and anything else, an unknown result included, 3.
+        return (f'{head}, so the result is unknown. The service may have started it fresh, may have refused it, or '
+                'may still be at it.' + (f' Its records now: {now.words}.' if now is not None else '')
+                + f' Read its outcome with {lookup} before any other step; that reading files and ends nothing.')
+    # Only a proved start is 0, by this request or, said as such, by another for the same order (taken_line): refused
+    # (nothing ended, or an older service that knows no refresh) 2, failed after it began 4, and anything else, an
+    # unknown result included, 3.
     first = answer.splitlines()[0] if answer else ''
-    args.exit_code = (0 if first == handoff_refresh.started_line(seat.name, args.order) else
+    args.exit_code = (0 if first in (handoff_refresh.started_line(seat.name, args.order),
+                                     handoff_refresh.taken_line(seat.name, args.order)) else
                       2 if answer.startswith(('refused: ', 'unknown request')) else
                       4 if answer.startswith('failed: ') else 3)
     return answer

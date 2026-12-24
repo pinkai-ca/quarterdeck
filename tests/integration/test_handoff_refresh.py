@@ -281,9 +281,12 @@ def test_the_cli_time_out_words_promise_nothing(ship, tmux, monkeypatch, capsys)
                                                            '(request 120000-refresh-9); it applies when it can')
     assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == 3
     out = capsys.readouterr().out
+    # Its records, read once more at the caller's boundary, show nothing yet: unknown, with the read-only lookup named.
     assert out.strip() == ('qd stopped waiting for the service to decide about worker-1 (request 120000-refresh-9), so '
                            'the result is unknown. The service may have started it fresh, may have refused it, or may '
-                           'still be at it. Read qd status before any other step.')
+                           f'still be at it. Its records now: no fresh start on request {case.order.id} is on record, '
+                           'and no request for it is queued. Read its outcome with qd refresh worker-1 '
+                           f'{case.order.id} --outcome before any other step; that reading files and ends nothing.')
 
 
 @pytest.mark.parametrize('name', ['worker-1', 'desk'])
