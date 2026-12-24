@@ -1675,7 +1675,7 @@ _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 # kind and the order's hash).
 _REQUEST_NAME = re.compile(r'[0-9]{6}-refresh-[A-Za-z0-9]{1,32}(?:-[0-9]{1,6})?')
 # One outcome's queue walk: at most SCAN_BOUND directory entries in all (request_answers.SCAN, the queue listing's
-# own measured bound: retained answers, 1286 on 23 Dec 2026, count there but are never opened), and at most
+# own measured bound: retained answers, however many, count there but are never opened), and at most
 # QUEUE_BOUND refresh-named requests opened. Past either the rest is not known: the outcome is unknown, never none.
 SCAN_BOUND = 50000
 QUEUE_BOUND = 2048

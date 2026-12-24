@@ -1,8 +1,7 @@
 """A refresh request that is not applied says what happened on its order, whichever request acted on it.
 
-The case of 23 December: two requests for one order. The ship's own requested start took it first and started the seat
-fresh, and the systems seat's own qd refresh, filed earlier, was reached only 104 s after its filing, past the 90 s
-window, and answered as a bare refusal ('never applied later; nothing was ended'). Here the act reads the order's one
+The case: two requests for one order. The ship's own requested start took it first and started the seat fresh, and
+the systems seat's own qd refresh, filed earlier, was reached only after the 90 s window, and answered as a bare refusal ('never applied later; nothing was ended'). Here the act reads the order's one
 use record and the refresh requests for it still queued (handoff_refresh.order_outcome) before such a refusal, and
 inside the window beside an 'order already used' refusal, and says the order's outcome beside its own. The genuine
 refusal stays exactly as it was where nothing else is on record or queued. The read-only lookup resolves the order
@@ -48,6 +47,9 @@ def refused(order=ORDER, why='the service did not take up this refresh within 90
 
 
 LATE = refused()
+# Synthetic relative timing: a submission reached past its 90 s window, and within its asker's 125 s wait.
+LATE_BY = 100.0
+assert handoff_refresh.WAIT_SECONDS < LATE_BY < handoff_refresh.ASKER_SECONDS
 SCOPED_LATE = f'{SCOPED}the service did not take up this refresh within 90 s.'  # the same refusal, this submission's
 EARLIER = refused(why='an earlier request for it stood before this refresh, so the service did not take it')
 PASSED = refused(why='the service passed this refresh over at a pause between duties')
@@ -100,7 +102,7 @@ def queued(svc, name=OTHER, order=ORDER, seat=SEAT):
     return request_queue.enqueue(svc.runtime, 'refresh', dict(seat=seat, order=order, why='compactions'), name=name)
 
 
-def expired_act(svc, clock, *, age=104.0, ahead=None):
+def expired_act(svc, clock, *, age=LATE_BY, ahead=None):
     """The act on this request (named OWN in the queue), reached AGE seconds after its filing; AHEAD, where given, is
     what a pause that passed it over recorded for it."""
     svc.request_metadata = {'created_at': (BASE + timedelta(seconds=clock.now - age)).isoformat()}
@@ -117,14 +119,14 @@ def lookup(svc, given=ORDER, **kwargs):
 # --- the recorded case and the window -------------------------------------------------------------------------------
 
 def test_the_recorded_two_requests_one_start_and_no_false_refusal(lane):
-    """The other request took the order and started it; this one, filed earlier, is reached 104 s after its filing by
-    the full request step. Its answer is the order's start, proved by its record, and this request's own cause; no act
-    is reached for it, and the use record is left byte for byte."""
+    """The other request took the order and started it; this one, filed earlier, is reached LATE_BY after its filing by
+    the full request step, past its window. Its answer is the order's start, proved by its record, and this
+    submission's own refusal; no act is reached for it, and the use record is left byte for byte."""
     svc, clock = lane
     record = use(svc, 'done')
     before = record.read_bytes()
     path = file_request(svc, clock, 'refresh', OWN, order=ORDER, why='compactions')
-    clock.now += 104.0  # the other request's act held the service from 20:16:36 to 20:18:01
+    clock.now += LATE_BY  # the other request's act held the service past this submission's window
     svc.requests()
     said = outcome(path)
     first, outcome_line, refusal = said.split('\n')
@@ -515,9 +517,9 @@ def test_a_late_answer_for_one_order_never_answers_another_order_of_the_same_sea
     svc.store = Store(REQUEST, OWN_HANDOFF, REQUEST_B)
     if evidence != 'no record at all':
         path = file_request(svc, clock, 'refresh', OWN, order=ORDER, why='compactions')
-        clock.now += 104.0
+        clock.now += LATE_BY
         if evidence == 'the real late answer, naming order A':
-            svc.requests()  # the act's own refusal of it, past the window, as the service answers it
+            svc._requests([path])  # the act's own refusal of it, past the window, as the service answers it
             assert outcome(path) == LATE
         else:
             request_queue.settle(path, {
@@ -549,13 +551,14 @@ def test_retained_answers_cost_a_name_each_and_the_walk_has_a_bound(lane, monkey
     svc, _ = lane
     requests = svc.runtime / 'requests'
     requests.mkdir(parents=True, exist_ok=True)
-    for index in range(1286):  # the retained answers of 23 December
+    retained = 2100  # synthetic: more retained answers than an old cap of 2048 on every entry would have allowed
+    for index in range(retained):
         (requests / f'{index:06d}-refresh-{index}.done').write_text('synthetic answer\n')
     opened = []
     real = handoff_refresh._read_request
     monkeypatch.setattr(handoff_refresh, '_read_request', lambda path: opened.append(path) or real(path))
     assert lookup(svc).state == 'none' and opened == [], 'retained answers are never opened, and never make it unknown'
-    monkeypatch.setattr(handoff_refresh, 'SCAN_BOUND', 1000)
+    monkeypatch.setattr(handoff_refresh, 'SCAN_BOUND', retained - 100)
     found = lookup(svc)
     assert found.state == 'unreadable' and 'cannot be settled' in found.words, 'past the walk\'s bound: unknown'
 
@@ -563,24 +566,29 @@ def test_retained_answers_cost_a_name_each_and_the_walk_has_a_bound(lane, monkey
 # --- the whole output: two requests, still waiting, the later lookup; contradictory evidence --------------------------
 
 def test_the_whole_answer_and_the_later_lookup_never_speak_for_the_order_absolutely(lane):
-    """The recorded two requests, in three moments, each read whole: (1) the other request still queued when this one
+    """The two requests of the case, in three moments, each read whole: (1) the other request still queued when this one
     is refused past its window: unknown, the lookup named; (2) the lookup while it waits; (3) the lookup after the other
     request started it. The submission's refusal is said as its own throughout, the genuine refusal is accounted, and
     no line says the order was never applied, ended nothing or was not started."""
     svc, clock = lane
-    queued(svc)
+    other = queued(svc)
     path = file_request(svc, clock, 'refresh', OWN, order=ORDER, why='compactions')
-    clock.now += 104.0
-    svc.requests()  # this submission, past its window, while the other request still waits
+    clock.now += LATE_BY
+    # This submission alone, by the full step's own dispatch, past its window: the other request is never dispatched
+    # here, whatever the two files' times, and stays queued until it is settled below.
+    svc._requests([path])
+    assert [kind for kind, _ in svc.answered] == ['refresh'] and not path.exists() and other.exists()
     said = outcome(path)
     assert said.startswith(f'unknown: {SEAT}: this submission was not applied; ') and said.endswith(SCOPED_LATE)
     assert f'{LOOKUP} --request {OWN}' in said and f'waiting: {OTHER}' in said
     no_absolute(said)
     state, text, exit = reading(svc)
-    assert (state, exit) == ('unknown', 3) and SCOPED_LATE in text
+    assert (state, exit) == ('unknown', 3) and SCOPED_LATE in text and f'waiting: {OTHER}' in text
+    assert other.exists(), 'still queued: the lookup read it and changed nothing'
     no_absolute(text.replace('This reading filed and ended nothing.', ''))
     use(svc, 'done')  # the other request takes it and starts the seat fresh
-    request_queue.settle(svc.runtime / 'requests' / f'{OTHER}.json', TAKEN_LINE)
+    request_queue.settle(other, TAKEN_LINE)  # its own answer, settled explicitly
+    assert not other.exists()
     state, text, exit = reading(svc)
     assert exit == 0 and text.startswith(f'{SEAT}: request {ORDER}: started: ') and SCOPED_LATE in text
     no_absolute(text)
@@ -589,8 +597,8 @@ def test_the_whole_answer_and_the_later_lookup_never_speak_for_the_order_absolut
 def test_a_genuine_refusal_standing_alone_is_shown_whole_by_the_lookup(lane):
     svc, clock = lane
     path = file_request(svc, clock, 'refresh', OWN, order=ORDER, why='compactions')
-    clock.now += 104.0
-    svc.requests()
+    clock.now += LATE_BY
+    svc._requests([path])  # this submission alone
     assert outcome(path) == LATE, 'nothing else on record or queued: the refusal stands alone, whole'
     state, text, exit = reading(svc)
     assert (state, exit) == ('refused', 2) and LATE in text
