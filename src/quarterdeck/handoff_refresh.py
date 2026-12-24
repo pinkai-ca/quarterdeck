@@ -1668,159 +1668,341 @@ def taken_line(name, order_id) -> str:
 
 
 OUTCOME_COMMAND = 'qd refresh {seat} {order} --outcome'  # read-only: files nothing, ends nothing
+REQUEST_OPTION = ' --request {request}'  # the asking request's own queue name, where the caller knows it
 _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
-QUEUE_BOUND = 512  # queue entries read for one outcome; past it, the rest is not known
+# A refresh request's queue name, as every writer names one: servicectl.request (request_queue.request_name: its
+# time, kind and pid, with a counter where a name is taken) and the ship's own acts (auto_refresh._act_name: its time,
+# kind and the order's hash).
+_REQUEST_NAME = re.compile(r'[0-9]{6}-refresh-[A-Za-z0-9]{1,32}(?:-[0-9]{1,6})?')
+QUEUE_BOUND = 2048  # directory entries of the queue read for one outcome; past it, the rest is not known
+REQUEST_BYTES = 64 * 1024  # one queued request's read bound; a larger one may still be an act: not known
 OUTCOME_EXITS = {'started': 0, 'failed': 4, 'refused': 2}  # every other state: 3, the result not known
 
 
 @dataclass(frozen=True)
 class OrderOutcome:
     """What happened on one request (order) of one seat, read from the records alone: STATE, one of started, failed,
-    refused, under-way, unsettled, waiting, unreadable, mismatched or none; WORDS, one clause in fixed words with
-    canonical ids and times only, never a record's or a message's text; and the CLI's EXIT for it."""
+    refused, under-way, unsettled, waiting, unreadable, mismatched, ambiguous or none; WORDS, one clause in fixed
+    words with ids proved by the store and times only, never a record's or a message's text; ORDER, the order's
+    canonical id where the store proved it (the only id a command is ever printed with), else None."""
     state: str
     words: str
+    order: str | None = None
 
     @property
     def exit(self) -> int:
         return OUTCOME_EXITS.get(self.state, 3)
 
 
-def _order_ids(runtime, order_id) -> list[str]:
-    """ORDER_ID as given and, where the store resolves it, its canonical id: a use file is named by the id its act
-    was given. Only plain identifiers, so no name reaches outside the records' own folder."""
-    ids = [order_id] if isinstance(order_id, str) and _IDENTIFIER.fullmatch(order_id) else []
+def lookup_command(seat, outcome, request=None) -> str | None:
+    """The read-only lookup for OUTCOME's order, with the asking REQUEST's own queue name where it has the queue's own
+    form: None where the store did not prove the order's id, so no unproved id is ever printed as an argument."""
+    if outcome is None or outcome.order is None:
+        return None
+    command = OUTCOME_COMMAND.format(seat=seat, order=outcome.order)
+    if isinstance(request, str) and _REQUEST_NAME.fullmatch(request):
+        command += REQUEST_OPTION.format(request=request)
+    return command
+
+
+class _Unresolved(Exception):
+    def __init__(self, state, words):
+        super().__init__(words)
+        self.state, self.words = state, words
+
+
+def _order_ids(store, seat, order_id):
+    """(canonical id, every form of it) for ORDER_ID through the store, which refuses an ambiguous short id: both the
+    full and the short form, since a use file and a queued request are named by the id their caller gave. Raises
+    _Unresolved where the id is not a plain identifier, names no message or several, or names no order to SEAT."""
+    if not isinstance(order_id, str) or not _IDENTIFIER.fullmatch(order_id):
+        raise _Unresolved('unreadable', 'the request id given is not an identifier its records can be read by')
     try:
-        canonical = post.Store(runtime).get(order_id).id
-    except (ShipError, OSError, ValueError, TypeError, KeyError):
-        canonical = None
-    if isinstance(canonical, str) and _IDENTIFIER.fullmatch(canonical) and canonical not in ids:
-        ids.append(canonical)
-    return ids
+        message = store.get(order_id)
+    except ShipError as error:
+        if 'names' in str(error):
+            raise _Unresolved('ambiguous', 'the request id given names several messages; give its full id') from None
+        raise _Unresolved('none', 'no such request is in the store') from None
+    except (OSError, ValueError, TypeError, KeyError):
+        raise _Unresolved('unreadable', 'the store could not be read') from None
+    if (message.kind, message.to) != ('order', seat):
+        raise _Unresolved('mismatched', 'the request id given is not an order to this seat')
+    forms = tuple(dict.fromkeys(form for form in (message.id, message.short)
+                                if isinstance(form, str) and _IDENTIFIER.fullmatch(form)))
+    return message.id, forms
 
 
-def _order_use(runtime, ids):
-    """('missing', None), ('unreadable', None) or ('found', the use) for the first of IDS with a use file, read once
-    and bounded (4096 bytes, as records reads)."""
-    for identifier in ids:
-        target = folder(runtime) / f'{identifier}.json'
+def _order_use(runtime, forms):
+    """('missing', None), ('unreadable', None), ('conflicting', None) or ('found', the use): every form's use file,
+    each read once and bounded (4096 bytes, as records reads). Two files for one order that differ are conflicting."""
+    found = []
+    for identifier in forms:
         try:
-            data = json.loads(post_dir.read_bytes(target, limit=4096))
+            data = json.loads(post_dir.read_bytes(folder(runtime) / f'{identifier}.json', limit=4096))
         except FileNotFoundError:
             continue
         except (OSError, ValueError, ShipError):
             return 'unreadable', None
-        return ('found', data) if _shaped(data) else ('unreadable', None)
-    return 'missing', None
+        if not _shaped(data):
+            return 'unreadable', None
+        found.append(data)
+    if not found:
+        return 'missing', None
+    if any(data != found[0] for data in found[1:]):
+        return 'conflicting', None
+    return 'found', found[0]
 
 
-def _queued_for(runtime, seat, ids, exclude):
-    """(waiting, taken, unknown): the names of refresh requests still in the queue for SEAT on one of IDS, not yet
-    taken by the service or taken (claimed), and how many entries could not be read (any of them may be one), each
-    read bounded and none of their arguments shown. EXCLUDE: request names left out, the asking request's own."""
-    from . import request_queue
+def _read_request(path):
+    """One queued request's payload, read bounded and without following a link, or None where it can never be an act
+    (gone, or not a request the service could dispatch); raises OSError where it may be one that cannot be read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    try:
+        raw = os.read(fd, REQUEST_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > REQUEST_BYTES:
+        raise OSError('request beyond its read bound')
+    try:
+        from . import request_queue
+        return request_queue._payload(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, ShipError):
+        return None  # the service settles it as unreadable: it is never applied as an act
+
+
+def _queued_for(runtime, seat, forms, exclude):
+    """(waiting, taken, unknown): the queue names of refresh requests still queued for SEAT on any form of the order,
+    not taken yet or taken (claimed, no answer yet), and how many entries could not be settled (beyond their read
+    bound, unreadable for the system, or past QUEUE_BOUND directory entries). One bounded directory walk, no sorted
+    listing, and only entries named as every writer names a refresh request (_REQUEST_NAME) are read: no other is a
+    refresh. An entry the service could never dispatch is not counted; EXCLUDE, the asking request's own name, is
+    left out."""
     waiting, taken, unknown = [], [], 0
     try:
-        paths = sorted((runtime / 'requests').glob('*.json'))
+        entries = os.scandir(runtime / 'requests')
+    except FileNotFoundError:
+        return waiting, taken, unknown
     except OSError:
         return waiting, taken, 1
-    for index, path in enumerate(paths):
-        if index >= QUEUE_BOUND:
-            return waiting, taken, unknown + 1
-        if path.stem in exclude:
-            continue
-        try:
-            data = request_queue.load(path)
-            if data.get('kind') != 'refresh' or data.get('seat') != seat or data.get('order') not in ids:
+    with entries:
+        for index, entry in enumerate(entries):
+            if index >= QUEUE_BOUND:
+                return waiting, taken, unknown + 1
+            if (not entry.name.endswith('.json') or not _REQUEST_NAME.fullmatch(entry.name[:-5])
+                    or entry.name[:-5] in exclude):
                 continue
-            (taken if request_queue.claimed(path) is True else waiting).append(path.stem)
-        except FileNotFoundError:
-            continue  # answered and retired while it was read
-        except (OSError, ValueError, TypeError, AttributeError, ShipError):
-            unknown += 1
+            try:
+                data = _read_request(Path(entry.path))
+            except OSError:
+                unknown += 1
+                continue
+            if data is None or data.get('kind') != 'refresh' or data.get('seat') != seat or data.get('order') not in forms:
+                continue
+            (taken if os.path.lexists(Path(entry.path).with_suffix('.claimed')) else waiting).append(entry.name[:-5])
     return waiting, taken, unknown
 
 
-def order_outcome(runtime, seat, order_id, *, exclude=(), now=None) -> OrderOutcome:
+def _handoff_proved(store, seat, use, forms) -> bool:
+    """The use's handoff is the seat's own order to itself replying to exactly this order, read from the store; it
+    need not still be open (a start leaves it open for its successor to close)."""
+    try:
+        handoff = store.get(use['handoff'])
+    except (ShipError, OSError, ValueError, TypeError, KeyError):
+        return False
+    return (handoff.kind, handoff.sender, handoff.to) == ('order', seat, seat) and handoff.re in forms
+
+
+def order_outcome(runtime, seat, order_id, *, exclude=(), now=None, store=None) -> OrderOutcome:
     """The outcome of request ORDER_ID of SEAT, read-only, from its one use record (one file per request, written by
     whichever request's act took it) and the refresh requests for it still queued, EXCLUDE aside. Nothing is filed,
     claimed or changed, and no service is needed.
 
-    A use for exactly this seat and order decides: done is started, failed is failed, and a refused one is refused
-    unless another request for it is still queued, which may yet act on it (waiting); a start begun and not settled
-    is under way, and past UNSETTLED_AFTER unsettled. A use that cannot be read is unreadable, one for another seat
-    mismatched. With no use, a queued request for it is waiting, an unreadable queue entry leaves it unknown
-    (unreadable), and nothing at all is none."""
+    The order is resolved through the store, both ways (full and short), and an ambiguous id is declined. A use for
+    exactly this seat and order, whose handoff the store proves is the seat's own reply to it, decides: done is
+    started, failed is failed, and a refused one is refused unless another request for it is still queued, which may
+    yet act on it (waiting); a start begun and not settled is under way, and past UNSETTLED_AFTER unsettled. A use
+    that cannot be read is unreadable, two that differ or one for another seat or handoff mismatched. With no use, a
+    queued request for it is waiting, and an entry that may be one and cannot be settled leaves it unreadable; nothing
+    at all is none. The use is read before and after the queue: a change between (another request acting, a request
+    retired) is read again once, and a second change is unsettled, never guessed."""
     now = now or post.now()
-    ids = _order_ids(runtime, order_id)
-    if not ids:
-        return OrderOutcome('unreadable', f'request {order_id} is not an identifier its records can be read by')
-    shown = ids[-1]  # the canonical id where the store has it
-    found, use = _order_use(runtime, ids)
-    waiting, taken, unknown = _queued_for(runtime, seat, ids, set(exclude))
+    store = store or post.Store(runtime)
+    try:
+        canonical, forms = _order_ids(store, seat, order_id)
+    except _Unresolved as unresolved:
+        return OrderOutcome(unresolved.state, unresolved.words)
+    for _ in range(2):  # once, and once more where the use changed under the queue's reading
+        first = _order_use(runtime, forms)
+        waiting, taken, unknown = _queued_for(runtime, seat, forms, set(exclude))
+        last = _order_use(runtime, forms)
+        if first == last:
+            break
+    else:
+        return OrderOutcome('unsettled', f'the records of request {canonical} changed while they were read; read '
+                                         'them again', canonical)
+    return _decide(store, seat, canonical, forms, last, waiting, taken, unknown, now)
+
+
+def _decide(store, seat, shown, forms, read, waiting, taken, unknown, now) -> OrderOutcome:
+    found, use = read
     queued = ''
     if waiting or taken:
         parts = ([f'waiting: {", ".join(waiting)}'] if waiting else []) + ([f'taken: {", ".join(taken)}'] if taken else [])
         queued = f'; requests for it still in the queue ({"; ".join(parts)})'
     if found == 'unreadable':
-        return OrderOutcome('unreadable', f'the record of the fresh start on request {shown} cannot be read{queued}')
+        return OrderOutcome('unreadable', f'the record of the fresh start on request {shown} cannot be read{queued}', shown)
+    if found == 'conflicting':
+        return OrderOutcome('mismatched', f'request {shown} has two records of a fresh start that differ{queued}', shown)
     if found == 'found':
-        if use.get('seat') != seat or use.get('order') not in ids:
-            return OrderOutcome('mismatched', f'the record of the fresh start on request {shown} names another seat or '
-                                              f'request{queued}')
+        if use.get('seat') != seat or use.get('order') not in forms or not _handoff_proved(store, seat, use, forms):
+            return OrderOutcome('mismatched', f'the record of the fresh start on request {shown} names another seat, '
+                                              f'request or handoff{queued}', shown)
         phase, handoff = use['phase'], use['handoff']
         at = datetime.fromisoformat(use['at'])  # _shaped proved it reads
         by = (f", by the ship on {use['issuer']}'s request" if use.get('actor') == post.SHIP
               and isinstance(use.get('issuer'), str) and _IDENTIFIER.fullmatch(use['issuer']) else '')
         if phase == 'done':
             return OrderOutcome('started', f'{seat} was started fresh on request {shown}, on handoff {handoff}, '
-                                           f'the start begun {_at(at)}{by}')
+                                           f'the start begun {_at(at)}{by}', shown)
         if phase == 'failed':
             return OrderOutcome('failed', f'the fresh start of {seat} on request {shown}, on handoff {handoff}, begun '
-                                          f'{_at(at)}{by}, failed and is not tried again by itself')
+                                          f'{_at(at)}{by}, failed and is not tried again by itself', shown)
         if phase == 'refused':
             stale = '; its handoff was stale' if 'stale' in str(use.get('state', '')) else ''
             if waiting or taken or unknown:
                 return OrderOutcome('waiting', f'a request on request {shown} was refused before any stop{stale}, '
-                                               f'and another may still act on it{queued}')
+                                               f'and another may still act on it{queued}', shown)
             return OrderOutcome('refused', f'the fresh start of {seat} on request {shown} was refused before any '
-                                           f'stop{stale}; nothing was ended')
+                                           f'stop{stale}; nothing was ended', shown)
         try:
             old = now - at > UNSETTLED_AFTER
         except TypeError:  # a time with no zone beside an aware one: never taken for settled
             old = True
         if old:
             return OrderOutcome('unsettled', f'the fresh start of {seat} on request {shown}, begun {_at(at)}, is not '
-                                             'settled: check its state before it is started again')
+                                             'settled: check its state before it is started again', shown)
         return OrderOutcome('under-way', f'the fresh start of {seat} on request {shown}, on handoff {handoff}, began '
-                                         f'{_at(at)}{by} and is under way')
+                                         f'{_at(at)}{by} and is under way', shown)
     if waiting or taken:
-        return OrderOutcome('waiting', f'no fresh start on request {shown} is on record yet{queued}')
+        return OrderOutcome('waiting', f'no fresh start on request {shown} is on record yet{queued}', shown)
     if unknown:
         return OrderOutcome('unreadable', f'no fresh start on request {shown} is on record, and {unknown} queued '
-                                          'request(s) cannot be read, so another may still act on it')
-    return OrderOutcome('none', f'no fresh start on request {shown} is on record, and no request for it is queued')
+                                          'entry or entries cannot be settled, so another request may still act on it',
+                            shown)
+    return OrderOutcome('none', f'no fresh start on request {shown} is on record, and no request for it is queued',
+                        shown)
 
 
-def _reconciled(service, name, order_id, own, cause) -> str | None:
-    """This request was not applied (CAUSE). Where another request for the same order has acted or may still act on
-    it (order_outcome), the answer says the order's outcome beside this request's own, never a bare refusal that
-    promises no later start or that nothing ended: started (taken_line, exit 0), failed (exit 4) or not known yet
-    (unknown:, exit 3, naming the read-only lookup). None where nothing else is on record or queued, or another
-    request was refused too: then this request's own refusal is the whole truth. OWN, this request's queue name, is
-    left out of the queue reading."""
+REPLY_STATES = ('waiting', 'taken', 'applied', 'not-applied', 'refused', 'failed', 'unknown', 'settled', 'unbound',
+                'unreadable', 'mismatched', 'absent')
+
+
+@dataclass(frozen=True)
+class RequestReply:
+    """What became of one asking request, by its exact queue name: STATE, one of REPLY_STATES (taken is a claim
+    alone: taken up, never proved applied); WORDS in fixed words; TEXT, its retained answer in full, only where that
+    answer is bound to this seat and order by its own words, else None."""
+    state: str
+    words: str
+    text: str | None = None
+
+
+def request_reply(runtime, seat, outcome, request) -> RequestReply:
+    """The asking request's own state and retained answer, read-only and bounded, never guessed from absence.
+
+    While queued, its payload binds it (its seat and a form of the order): waiting, or taken (claimed, no answer yet:
+    taken up, not proved applied). Once answered, only its answer file remains, so the answer binds itself: its first
+    line is the act's own for this seat (started_line or taken_line for this order, or 'refused:', 'failed:' or
+    'unknown:' naming the seat), and every request it names is a form of this order; a restart's settlement is said
+    as such. Anything else is unbound and not shown; no file at all is absent, which proves nothing."""
+    from . import request_answers, request_queue
+    if not isinstance(request, str) or not _REQUEST_NAME.fullmatch(request):
+        return RequestReply('unreadable', 'the request name given is not in the queue\'s own form')
+    if outcome.order is None:
+        return RequestReply('unreadable', 'its order could not be proved, so no request is bound to it')
+    forms = (outcome.order, short_of_order(outcome.order))
+    path = runtime / 'requests' / f'{request}.json'
     try:
-        found = order_outcome(service.runtime, name, order_id, exclude={own} if own else ())
+        data = _read_request(path)
+    except OSError:
+        return RequestReply('unreadable', f'request {request} cannot be read')
+    if data is not None:
+        if data.get('kind') != 'refresh' or data.get('seat') != seat or data.get('order') not in forms:
+            return RequestReply('mismatched', f'request {request} is not a refresh of {seat} on request {outcome.order}')
+        if os.path.lexists(path.with_suffix('.claimed')):
+            return RequestReply('taken', f'request {request} was taken up by the service and has no answer yet; taken '
+                                         'up is not applied')
+        return RequestReply('waiting', f'request {request} waits in the queue, not taken up yet')
+    read = request_answers.read(path.with_suffix('.done'))
+    if read is None:
+        if os.path.lexists(path.with_suffix('.claimed')):
+            return RequestReply('taken', f'request {request} was taken up and has no answer yet; taken up is not applied')
+        return RequestReply('absent', f'no record of request {request} is retained; its absence proves nothing')
+    if read.problem:
+        return RequestReply('unreadable', f'the answer of request {request} cannot be read ({read.problem})')
+    text = read.text.rstrip('\n')
+    first = text.split('\n', 1)[0]
+    if text in (request_queue.RESTART_SETTLEMENT, request_queue.LEGACY_RESTART_SETTLEMENT):
+        return RequestReply('settled', f'request {request} was settled when the service that took it ended: its own '
+                                       'outcome is unknown', text)
+    named = set(re.findall(r'request (ord-[A-Za-z0-9-]+)', text))
+    if not named <= set(forms):
+        return RequestReply('mismatched', f'the answer of request {request} names another request')
+    states = ((started_line(seat, outcome.order), 'applied'), (taken_line(seat, outcome.order), 'not-applied'))
+    state = next((word for line, word in states if first == line), None)
+    if state is None:
+        state = next((word for prefix, word in (('refused', 'refused'), ('failed', 'failed'), ('unknown', 'unknown'))
+                      if first.startswith(f'{prefix}: {seat}: ')), None)
+    if state is None:
+        return RequestReply('unbound', f'the answer of request {request} does not name {seat} in the act\'s own words, '
+                                       'so it is not shown')
+    return RequestReply(state, f'request {request} was answered: {state}', text)
+
+
+def short_of_order(order_id) -> str:
+    return post.short_of(order_id)
+
+
+def _beside(service, name, order_id, own, cause, *, began=None, refusal=None) -> str | None:
+    """This request was not applied (CAUSE, or the service's own REFUSAL, kept whole). Where another request for the
+    same order has acted or may still act on it (order_outcome), the answer says the order's outcome beside this
+    request's own: started (taken_line, exit 0), failed (exit 4) or not known yet (unknown:, exit 3, naming the
+    read-only lookup). None where nothing else is on record or queued, or another request was refused too: then this
+    request's own refusal is the whole truth. BEGAN, for a refusal inside the window: only a use begun before this
+    act began is another request's; a use this act saved itself leaves its refusal as it is. OWN, this request's
+    queue name, is left out of the queue reading."""
+    try:
+        found = order_outcome(service.runtime, name, order_id, exclude={own} if own else (),
+                              store=getattr(service, 'store', None))
     except Exception:  # the lookup itself failed: the result is not known, never a refusal
         found = OrderOutcome('unreadable', f'the records of request {order_id} could not be read')
+    if began is not None:
+        if found.state not in ('started', 'failed', 'unreadable', 'mismatched'):
+            return None  # nothing begun before this act is on record: its own refusal stands
+        if found.state in ('started', 'failed') and not _begun_before(service.runtime, found, began):
+            return None
     if found.state in ('none', 'refused'):
         return None
-    lookup = OUTCOME_COMMAND.format(seat=name, order=order_id)
+    lookup = lookup_command(name, found, own)
+    said = f'the service refused it: {refusal}' if refusal is not None else cause
     if found.state == 'started':
-        return f'{taken_line(name, order_id)}\nThis request was not applied: {cause}. {found.words}.'
+        return f'{taken_line(name, order_id)}\nThis request was not applied: {said}. {found.words}.'
+    tail = f'; {lookup} reads its outcome' if lookup else ''
     if found.state == 'failed':
-        return f'failed: {name}: this request was not applied ({cause}); {found.words}; {lookup} reads it'
-    return f'unknown: {name}: this request was not applied ({cause}); {found.words}; {lookup} reads its outcome'
+        return f'failed: {name}: this request was not applied ({said}); {found.words}{tail}'
+    return f'unknown: {name}: this request was not applied ({said}); {found.words}{tail}'
+
+
+def _begun_before(runtime, found, began) -> bool:
+    """Whether the order's use, read again, began strictly before BEGAN: another request's, not this act's own."""
+    try:
+        state, use = _order_use(runtime, (found.order, short_of_order(found.order)))
+        return state == 'found' and datetime.fromisoformat(use['at']) < began
+    except (TypeError, ValueError, KeyError):
+        return False
 
 
 def _release_refused(service, name, order_id) -> None:
@@ -1860,25 +2042,26 @@ def act(service, data) -> str:
     if not isinstance(why, str) or why not in REASONS:
         return refused_early(f'refused: {name}: not started fresh on request {order_id}: no reason was given with it '
                              '(compactions, plan-spent or asked); nothing was ended')
+    began = post.now()  # a use begun before this moment is another request's, never this act's own
     created = (getattr(service, 'request_metadata', None) or {}).get('created_at')
     left = remaining(created)
     path = getattr(service, 'request_path', None)
     own = path.stem if path is not None else None
     # This request is not applied. Another request for the same order may have taken it already, or still may: its
-    # outcome is said beside this one's (_reconciled), and this refusal stands alone only where none has or can.
+    # outcome is said beside this one's (_beside), and this refusal stands alone only where none has or can.
     if left is None or left < 0:
-        return (_reconciled(service, name, order_id, own, f'the service did not take it up within {WAIT_SECONDS:.0f} s')
+        return (_beside(service, name, order_id, own, f'the service did not take it up within {WAIT_SECONDS:.0f} s')
                 or refused_early(f'refused: {name}: the service did not take up this refresh within '
                                  f'{WAIT_SECONDS:.0f} s; it is never applied later; nothing was ended'))
     # A pause between duties that saw this request and left it (service._requests) passed it over, for what stood
     # before it: request_queue.earlier_waiting's 'earlier' or 'unknown'.
     ahead = (service.__dict__.get('refresh_passed_over') or {}).pop(path.name, None) if path is not None else None
     if ahead == 'earlier':
-        return (_reconciled(service, name, order_id, own, 'an earlier request for it stood before it')
+        return (_beside(service, name, order_id, own, 'an earlier request for it stood before it')
                 or refused_early(f'refused: {name}: an earlier request for it stood before this refresh, so the '
                                  'service did not take it; it is never applied later; nothing was ended'))
     if ahead is not None:
-        return (_reconciled(service, name, order_id, own, 'the service passed it over at a pause between duties')
+        return (_beside(service, name, order_id, own, 'the service passed it over at a pause between duties')
                 or refused_early(f'refused: {name}: the service passed this refresh over at a pause between duties; '
                                  'it is never applied later; nothing was ended'))
     seat = service.seat(name)
@@ -1906,6 +2089,10 @@ def act(service, data) -> str:
                 result = _claimed(service, seat, store, desk, name, order_id, why, **asked)
                 if result.startswith('refused:'):
                     _release_refused(service, name, order_id)
+                    # Inside the window another request may have finished on this order first (its use: 'order
+                    # already used'). The act and its accounting stand as they are; the answer keeps this refusal
+                    # whole and says the order's outcome beside it.
+                    return _beside(service, name, order_id, own, None, began=began, refusal=result) or result
                 return result
         except lifecycle.Busy:
             return (f'refused: {name}: not started fresh on request {order_id}: another change of it is under way; '

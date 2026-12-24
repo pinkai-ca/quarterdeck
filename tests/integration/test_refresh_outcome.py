@@ -93,4 +93,36 @@ def test_each_answer_keeps_a_meaningful_exit(ship, tmux, monkeypatch, capsys, an
     monkeypatch.setattr(svcmod, 'alive', lambda runtime: True)
     monkeypatch.setattr(svcmod, 'request', lambda *a, **k: answer)
     assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == code
-    assert capsys.readouterr().out.strip() == answer
+    out = capsys.readouterr().out.strip()
+    if code == 3:  # a result not known: the answer as given, then the read-only lookup
+        assert out == (f'{answer}\nqd refresh worker-1 {case.order.id} --outcome reads its outcome from the records '
+                       'alone and files nothing.')
+    else:
+        assert out == answer
+
+
+@pytest.mark.parametrize('answer', ['result unknown: an answer for request 120000-refresh-9 exists but could not be '
+                                    'read (synthetic); it is kept unchanged',
+                                    'outcome unknown: the service that claimed this request ended and no recorded '
+                                    'answer was found.'])
+def test_an_unreadable_answer_or_a_restart_settlement_names_the_lookup(ship, tmux, monkeypatch, capsys, answer):
+    case = Case(ship, tmux, monkeypatch)
+    monkeypatch.setattr(svcmod, 'alive', lambda runtime: True)
+    monkeypatch.setattr(svcmod, 'request', lambda *a, **k: answer)
+    assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == 3
+    assert f'qd refresh worker-1 {case.order.id} --outcome' in capsys.readouterr().out
+
+
+def test_a_late_refusal_after_the_time_out_is_read_back_by_its_request(ship, tmux, monkeypatch, capsys):
+    """The caller stopped waiting; its request was then refused before any use was saved, so its answer file is the
+    only record. The lookup named at the time out reads exactly that answer, with exit 2."""
+    from quarterdeck import request_queue
+    case = Case(ship, tmux, monkeypatch)
+    path = request_queue.enqueue(case.ship.runtime, 'refresh', dict(seat='worker-1', order=case.order.id,
+                                                                    why='compactions'), name='120000-refresh-9')
+    late = ('refused: worker-1: the service did not take up this refresh within 90 s; it is never applied later; '
+            'nothing was ended')
+    request_queue.settle(path, late)
+    assert cli.main(['refresh', 'worker-1', case.order.id, '--outcome', '--request', '120000-refresh-9']) == 2
+    out = capsys.readouterr().out
+    assert late in out and 'request 120000-refresh-9 was answered: refused' in out and case.uses() == []
