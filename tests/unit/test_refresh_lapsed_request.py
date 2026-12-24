@@ -92,33 +92,60 @@ def per_check(seat, monkeypatch):
     return calls
 
 
-def carriage_seen(w, monkeypatch):
-    """Diagnostics only: each carriage the start's own launch previews, as it previewed it, with the handoff bound to
-    the seat at that moment. Recorded, returned unchanged, and read only in a failing assertion's message."""
-    seen, preview = [], w.seat.carriage_preview
+def carriage_seen(w, monkeypatch, hand, first, request):
+    """Diagnostics only, observational: on the seat whose launch previews its carriage, the facts at that preview, as
+    true or false. Immediately before the existing preview: the handoff bound to the seat, whether HAND and REQUEST are
+    open, and whether HAND is in the refused set (refusal.excluded, read only). Immediately after it returns: HAND's and
+    FIRST's exact membership, by id, in the very list it returned, what it typed whole, and whether an index row lists
+    HAND. A preview that raises keeps the facts taken before it, marked raised, and the error goes on unchanged. The
+    planned opening that first_message returns is noted apart, by HAND's short id, as the opening formats it. Nothing
+    is previewed a second time and nothing returned is changed."""
+    from quarterdeck import refusal
+    seen, preview, opening = [], w.seat.carriage_preview, w.seat.first_message
 
     def recorded(*args, **kwargs):
+        bound = getattr(w.seat, 'bound_handoff', None)
+        try:
+            refused = hand.id in refusal.excluded(w.runtime, w.seat.name)
+        except Exception:
+            refused = None
+        facts = dict(bound_hand=bound == hand.id, bound_first=bound == first.id, bound_none=bound is None,
+                     hand_open=w.svc.store.is_open(hand), request_open=w.svc.store.is_open(request),
+                     hand_refused=refused is True, refused_unreadable=refused is None, raised=True, returned=False)
+        seen.append(facts)
         carriage = preview(*args, **kwargs)
-        seen.append((getattr(w.seat, 'bound_handoff', None), carriage))
+        ids = [message.id for message in carriage.carried]
+        members = {m for row in carriage.rows for m in (row.id, *row.active)}
+        facts.update(raised=False, returned=True, hand_returned=hand.id in ids, first_returned=first.id in ids,
+                     typed_hand=carriage.text == post.typed([hand], whole=True),
+                     typed_first=carriage.text == post.typed([first], whole=True), typed_none=carriage.text is None,
+                     hand_indexed=hand.id in members)
         return carriage
+
+    def planned(*args, **kwargs):
+        start, text = len(seen), None
+        try:
+            text, carried = opening(*args, **kwargs)
+        finally:
+            for facts in seen[start:]:  # the previews this launch's own first_message made, raised or not
+                facts.update(via_opening=True, opening_names_hand=text is not None and hand.short in text)
+        return text, carried
     monkeypatch.setattr(w.seat, 'carriage_preview', recorded)
+    monkeypatch.setattr(w.seat, 'first_message', planned)
     return seen
 
 
 def carried_why(w, seen, hand, first, request):
-    """Diagnostics only: which competing cause a missing carried handoff has, as facts that are true or false, with no
-    identifier or text: whether the start bound HAND or FIRST or nothing; whether the carriage typed HAND whole; whether
-    HAND is open, a carried message, or a member of an index row; and whether its REQUEST is still open."""
-    store = w.svc.store
-    bound, carriage = seen[-1] if seen else (None, None)
-    members = {m for row in getattr(carriage, 'rows', ()) for m in (row.id, *row.active)}
-    return dict(previews=len(seen), bound_hand=bound == hand.id, bound_first=bound == first.id, bound_none=bound is None,
-                typed_hand=carriage is not None and carriage.text == post.typed([hand], whole=True),
-                typed_first=carriage is not None and carriage.text == post.typed([first], whole=True),
-                typed_none=carriage is not None and carriage.text is None,
-                hand_open=store.is_open(hand), hand_carried=carriage is not None and hand in carriage.carried,
-                hand_indexed=hand.id in members, first_carried=carriage is not None and first in carriage.carried,
-                request_open=store.is_open(request))
+    """Diagnostics only, read in a failing assertion's message: the facts taken at the last preview the launch's own
+    first_message made (carriage_seen), apart from the stand-in's saved observation (its last carried list, by id),
+    and whether this very use (REQUEST, HAND) was saved done. True or false facts and counts alone, with no
+    identifier or text."""
+    saved = [message.id for message in w.carried[-1]] if w.carried else []
+    uses = [use for use in handoff_refresh.records(w.runtime) if use['order'] == request.id]
+    launched = [facts for facts in seen if facts.get('via_opening')]
+    return dict(previews=len(seen), launch_previews=len(launched), at_preview=dict(launched[-1]) if launched else None,
+                observed_hand=hand.id in saved, observed_first=first.id in saved,
+                use_saved=bool(uses), use_done=any(use['handoff'] == hand.id and use['phase'] == 'done' for use in uses))
 
 
 def lifted_with_the_queue(calls, order, kinds):
@@ -245,7 +272,7 @@ def test_the_ship_starts_the_newer_handoff_once_over_the_queue_row(crew, monkeyp
     [item] = filed(w)
     assert (item['order'], item['handoff'], item['report']) == (newer.id, hand.id, report.id)
     calls = per_check(w.seat, monkeypatch)
-    seen = carriage_seen(w, monkeypatch)
+    seen = carriage_seen(w, monkeypatch, hand, first, newer)
     w.svc.requests()
     assert w.calls == ['down', 'fresh']
     lifted_with_the_queue(calls, newer, ['first', 'recheck'])  # the automatic act, each check over the queue row
