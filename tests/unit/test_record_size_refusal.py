@@ -423,22 +423,43 @@ def test_a_renewal_in_the_gap_holds_the_staged_start_and_the_next_pass_carries_i
     before = fresh_handoff.load(r.svc.runtime, 'worker')
     r.svc.fresh_handoffs()
     [renewed] = done
-    assert not r.launches and 'its proof changed before the start' in shown(r.svc)
-    assert f'its newest report now names {renewed.short}' in shown(r.svc)
+    assert not r.launches and f'is held: its newest report now names {renewed.short}' in shown(r.svc)
     assert fresh_handoff.load(r.svc.runtime, 'worker') == before, 'its claim is put back as it was'
+    assert told(r) == [], 'a proved renewal is no refusal'
     r.svc.fresh_handoffs()
     assert len(r.launches) == 1 and renewed.body in r.launches[-1][-1] and handoff.body not in r.launches[-1][-1]
 
 
-def test_a_closure_in_the_gap_holds_the_staged_start_and_substitutes_nothing(staged, monkeypatch):
+GAP_REFUSALS = {
+    'a closure': lambda r, handoff: (close(r, handoff), handoff.id,
+                                     f'the newest handoff report on {r.order.short} names no open handoff of its own '
+                                     'on it'),
+    'a later turn': lambda r, handoff: (later_turn(r), handoff.id,
+                                        f'handoff {handoff.short} no longer counts: the seat took input after it'),
+    'an invalid newest report': lambda r, handoff: (
+        r.svc.store.new('report', 'worker', post.SHIP, f'Handoff: {r.order.id}', re=r.order.id), r.order.id,
+        f'the newest handoff report on {r.order.short} names no open handoff of its own on it'),
+}
+
+
+@pytest.mark.parametrize('event', sorted(GAP_REFUSALS))
+def test_a_refusal_at_the_final_read_is_told_on_the_same_pass_and_never_again(staged, monkeypatch, event):
     r = staged
     handoff = reported(r)
-    in_the_gap(r, monkeypatch, lambda: close(r, handoff))
+    before = fresh_handoff.load(r.svc.runtime, 'worker')
+    done = in_the_gap(r, monkeypatch, lambda: GAP_REFUSALS[event](r, handoff))
     r.svc.fresh_handoffs()
-    assert not r.launches and 'its proof changed before the start' in shown(r.svc)
-    assert fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'waiting'
-    r.svc.fresh_handoffs()  # proved again: the newest report names no open handoff, a refusal like any other
-    assert not r.launches and fresh_handoff.NOT_OPEN in shown(r.svc) and len(told(r)) == 1
+    [(_, named, why)] = done
+    words = f'worker: its fresh start on handoff {named} is refused: {why}'
+    assert not r.launches and words in shown(r.svc), 'shown on the first pass'
+    [notice] = told(r)
+    assert notice.body.startswith(words), 'told on the first pass, outside the start'
+    after = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert after == {**before, 'refused': dict(handoff=named, why=why)}, 'the waiting claim, with its refusal kept'
+    r.svc.fresh_handoffs()
+    r.svc.fresh_handoffs()
+    assert not r.launches and len(told(r)) == 1, 'never told again'
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['refused'] == dict(handoff=named, why=why)
 
 
 def test_a_busy_admission_still_puts_the_claim_back(staged, monkeypatch):
@@ -484,3 +505,35 @@ def test_an_absent_record_pin_is_no_proof_and_no_other_record_stands_for_it(stag
     missing = f'the record handoff {handoff.short} was asked on was not pinned'
     assert handoff.body not in r.launches[-1][-1] and f'qd > no handoff carried: {missing}' in r.launches[-1][-1]
     assert any(f'No handoff was carried: {missing}' in body for body in notices(r))
+
+
+@pytest.mark.parametrize('join', [None, *sorted(JOINS)])
+def test_a_record_size_request_needs_its_record_pin_on_every_staged_route(staged, join):
+    r = staged
+    handoff = reported(r)
+    if join is not None:
+        fresh_handoff.request(r.seat, reason='synthetic join', expected_launch=r.seat.launched(), service=r.svc,
+                              **JOINS[join])
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    fresh_handoff.save(r.svc.runtime, 'worker', {**data, 'record': None})
+    r.svc.fresh_handoffs()
+    words = f'worker: its fresh start on handoff {handoff.id} is refused: {fresh_handoff.UNPINNED}'
+    assert not r.launches and words in shown(r.svc)
+    [notice] = told(r)
+    assert notice.body.startswith(words)
+
+
+def test_an_independent_staged_restart_with_no_record_pin_gets_no_new_hold(running):
+    r = running
+    usage(r.svc, 'first', 0.2)
+    result = fresh_handoff.request(r.seat, reason='synthetic restart', expected_launch=r.seat.launched(),
+                                   service=r.svc, restart=True, immediate=False)
+    assert result.disposition == 'staged'
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert not data.get('record_size')
+    fresh_handoff.save(r.svc.runtime, 'worker', {**data, 'record': None})
+    [order] = handoff_orders(r)
+    handoff = report_handoff(r, order)
+    r.source.end('Synthetic final reply')
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1 and handoff.body in r.launches[-1][-1] and shown(r.svc) is None

@@ -263,33 +263,35 @@ def _reported_handoff(store, order):
 
 
 def _proof_now(store, seat, data, order, *, pinned):
-    """(handoff, None) or (None, the words naming what is missing), read afresh under the start's own post admission,
+    """(handoff, NAMED, None) or (None, NAMED, the words naming what is missing), read afresh under the start's own post admission,
     so that no report or closure can land after it: the newest report on ORDER names the seat's own open handoff, its
     record is the one the handoff was asked on, and that handoff still counts in the record's last completed turn.
     PINNED: no record pinned when the handoff was asked is no proof, and no other record is found to stand for it.
-    Otherwise (the staged proof's own rule, _readiness) an unpinned record is not compared."""
+    Otherwise an unpinned record is not compared. NAMED is the handoff id the newest report names, as _readiness names
+    it, or None before any report."""
     with post.suspend_reading():  # never a snapshot taken earlier in the pass
         result = _reported_handoff(store, order)
     if result is None:
-        return None, f'no handoff was reported on {order.short}'
+        return None, None, f'no handoff was reported on {order.short}'
     report, handoff = result
     if handoff is None:
-        return None, f'the newest handoff report on {order.short} names no open handoff of its own on it'
+        return (None, REPORT.fullmatch(report.body.strip())[1],
+                f'the newest handoff report on {order.short} names no open handoff of its own on it')
     if data['record'] is None:
         if pinned:
-            return None, f'the record handoff {handoff.short} was asked on was not pinned'
+            return None, handoff.id, f'the record handoff {handoff.short} was asked on was not pinned'
     elif _current_record(seat) != data['record']:
-        return None, f'handoff {handoff.short} was posted in a record that is no longer its own'
+        return None, handoff.id, f'handoff {handoff.short} was posted in a record that is no longer its own'
     try:
         state = idle.reading(seat).state
     except (OSError, ValueError, ShipError):
         state = None
     if state is None:
-        return None, f'handoff {handoff.short} cannot be proved: its record cannot be read'
+        return None, handoff.id, f'handoff {handoff.short} cannot be proved: its record cannot be read'
     if not compaction.posted_in_last_turn(state, handoff.at, report.at):
         why = 'the seat took input after it' if _stale(state, handoff, report) else 'its posting turn is not proved'
-        return None, f'handoff {handoff.short} no longer counts: {why}'
-    return handoff, None
+        return None, handoff.id, f'handoff {handoff.short} no longer counts: {why}'
+    return handoff, handoff.id, None
 
 
 def _carried_handoff(store, seat, data):
@@ -300,7 +302,8 @@ def _carried_handoff(store, seat, data):
     raw = data.get('order') if data.get('record_size') else None
     if not isinstance(raw, str):
         return None, 'no record-size handoff was asked on this launch'
-    return _proof_now(store, seat, data, compaction.decode(raw), pinned=True)
+    proved, _, missing = _proof_now(store, seat, data, compaction.decode(raw), pinned=True)
+    return proved, missing
 
 
 def _notice(store, seat, data, text):
@@ -352,17 +355,28 @@ def _start(service, seat, store, data, *, previous, unable=False, pool=None, enc
 
     def decided():
         """Under the start's own post admission, before anything ends: the handoff to carry and the missing words.
-        A staged proof that no longer names the same handoff holds, its claim put back, and is never replaced here."""
+        A staged proof that no longer holds puts its claim back and is never replaced here: a proved renewal holds
+        for the next pass to prove; a closure, a stale or unproved handoff, an invalid newest report or a missing pin
+        is the first refusal, recorded on the waiting claim and told once on this pass (tick, _Refused)."""
         if handoff is None:  # no idle proof named one: only the record-size request's proved handoff, or none
             proved, missing = _carried_handoff(store, seat, data)
             return (proved.id if proved is not None else None), missing
-        proved, why = _proof_now(store, seat, data, compaction.decode(data['order']), pinned=False)
-        if proved is None or proved.id != handoff:
-            restore()
-            changed = why if proved is None else f'its newest report now names {proved.short}'
-            raise ShipError(f'{name}: its fresh start on handoff {handoff} is held: its proof changed before the '
-                            f'start ({changed}); the next pass proves it again')
-        return handoff, None
+        order = compaction.decode(data['order'])
+        proved, named, why = _proof_now(store, seat, data, order, pinned=bool(data.get('record_size')))
+        if proved is not None and proved.id == handoff:
+            return handoff, None
+        restore()
+        if proved is not None:  # a renewal, proved: the next pass proves and starts it
+            raise ShipError(f'{name}: its fresh start on handoff {handoff} is held: its newest report now names '
+                            f'{proved.short}; the next pass proves it again')
+        named = named or handoff
+        waiting = dict(previous) if previous is not None else {**data, 'phase': 'waiting'}
+        refused = waiting.get('refused') if isinstance(waiting.get('refused'), dict) else {}
+        if refused.get('handoff') != named:  # the first reason for this handoff is the one kept
+            waiting['refused'] = dict(handoff=named, why=why)
+            if previous is not None:
+                save(runtime, name, waiting)
+        raise _Refused(_refused_words(name, named, waiting['refused']['why']), waiting, order)
 
     def begin():
         with seat._transition():
@@ -463,6 +477,7 @@ class Readiness:
 STALE = 'its handoff is stale: the seat took input after posting it, so a renewed handoff on the same request is needed'
 UNPROVED = 'its handoff is not proved posted from its last completed turn'
 NOT_OPEN = 'its newest handoff report names no open handoff of its own posted on this request'
+UNPINNED = 'the record its handoff was asked on was not pinned'
 
 
 def _reporting_turn_running(state, report) -> bool:
@@ -500,6 +515,8 @@ def _readiness(service, seat, data, order, launched) -> Readiness:
         return Readiness(None, named, 'its window cannot be identified')
     if pending.active(seat):
         return Readiness(None, named, 'a delivery to it is not settled')
+    if data['record'] is None and data.get('record_size'):
+        return Readiness(None, named, UNPINNED)  # a record-size request's handoff needs its record pinned (_proof_now)
     if data['record'] is not None and _current_record(seat) != data['record']:
         return Readiness(None, named, 'its record is no longer the one its handoff was asked on')
     proved = idle.reading(seat)
