@@ -167,6 +167,10 @@ def watch_cause(error: BaseException) -> str:
     return type(error).__name__
 
 
+# What a held live change promises, and no more: no resumed effect of a launch flag has been measured.
+LIVE_DEFERRED = 'the next launch receives it, and a resumed conversation may keep its own'
+
+
 class Service:
     def __init__(self, ship: Ship, tmux: Tmux):
         self.ship, self.tmux = ship, tmux
@@ -3373,7 +3377,8 @@ class Service:
         if hold is not None and (missing := hold(control, value, version)) is not None:
             # Named at once, idle or working, before any wait or transport: the declaration stands, nothing is typed,
             # and nothing restarts the seat by itself.
-            return f"{name} held: {missing}; nothing typed and no restart: {later}{unchecked}"
+            return (f"{name} held: {missing}; the ship file keeps {name}={value}, nothing is typed later and nothing "
+                    f"restarts the seat: {LIVE_DEFERRED}{unchecked}")
         if self is not None:
             # A different consumed control owns the seat until its record settles or its deadline
             # expires. It must not be interleaved with a second transport.

@@ -13,7 +13,7 @@ import pytest
 from quarterdeck import cli, recovery, service as servicemod
 from quarterdeck.harness.claude import CONTROL_VERSIONS, ClaudeHarness
 from quarterdeck.harness.codex import CodexHarness
-from quarterdeck.service import Service
+from quarterdeck.service import LIVE_DEFERRED as DEFERRED, Service
 
 UNBOUND = ['2.1.357', '2.1.332', '2.1.316', None]
 SETTINGS = [('model', 'claude-sonnet-5-5'), ('effort', 'high')]
@@ -82,7 +82,8 @@ def test_the_service_holds_an_unbound_change_at_once_idle_or_working(tmp_path, q
                             begin_model_control=lambda *a: pytest.fail('a held change began a transport'))
     result = Service.control(owner, stand_in(tmp_path, version, working=working), name, value)
     assert result.startswith(f'{name} held: Claude Code {version or "(version unknown)"} has no bound live {name} control')
-    assert 'nothing typed and no restart' in result and 'it applies at the next start' in result
+    assert f'the ship file keeps {name}={value}, nothing is typed later and nothing restarts the seat: {DEFERRED}' in result
+    assert 'qd restart' not in result and 'applies it' not in result, 'no unmeasured resumed effect is promised'
     assert quiet == [] and not hasattr(owner, 'request_wait'), 'no door, no wait: named at once'
 
 
@@ -141,7 +142,9 @@ def test_qd_set_holds_an_unbound_change_by_name_and_asks_the_service_nothing(tmp
     seat = stand_in(tmp_path, version)
     result = cli.apply_control(seat.ship, seat, name, value)
     assert result.startswith(f'  {name} written; its live change is held: Claude Code')
-    assert f'no bound live {name} control' in result and 'nothing typed and no restart: qd restart worker applies it' in result
+    assert f'no bound live {name} control' in result
+    assert result.endswith(f'nothing is typed later and nothing restarts worker: {DEFERRED}')
+    assert 'qd restart' not in result, 'no unmeasured resumed effect is promised'
     assert asked == []
 
 
@@ -152,11 +155,49 @@ def test_qd_set_hands_a_bound_change_to_the_service_as_before(tmp_path, asked, v
     assert [kind for kind, _ in asked] == ['control']
 
 
-def test_a_persons_seat_still_receives_no_control_and_its_words_are_unchanged(tmp_path, asked):
-    seat = stand_in(tmp_path, '2.1.357', human=True)
+@pytest.mark.parametrize('version', UNBOUND, ids=lambda v: v or 'unknown')
+def test_a_persons_seat_on_an_unbound_version_is_told_only_what_is_known_and_nothing_is_held(tmp_path, asked, version):
+    seat = stand_in(tmp_path, version, human=True)
     result = cli.apply_control(seat.ship, seat, 'effort', 'high')
-    assert result.startswith("  effort written; the ship sends no controls into a human's session")
-    assert 'held' not in result and asked == []
+    assert result == (f"  effort written; the ship sends no controls into a human's session: {DEFERRED}, "
+                      "or type /effort high there")
+    assert 'held' not in result and 'qd restart' not in result and asked == []
+
+
+@pytest.mark.parametrize('version', sorted(CONTROL_VERSIONS))
+def test_a_persons_seat_on_a_bound_version_keeps_its_words(tmp_path, asked, version):
+    seat = stand_in(tmp_path, version, human=True)
+    assert cli.apply_control(seat.ship, seat, 'model', 'claude-sonnet-5-5') == (
+        "  model written; the ship sends no controls into a human's session: qd restart worker applies it, "
+        "or type /model claude-sonnet-5-5 there")
+    assert asked == []
+
+
+def test_a_persons_down_seat_keeps_its_words(tmp_path, asked):
+    seat = stand_in(tmp_path, '2.1.357', human=True, up=False)
+    assert cli.apply_control(seat.ship, seat, 'effort', 'high') == (
+        "  effort written; the ship sends no controls into a human's session: qd restart worker applies it")
+    assert asked == []
+
+
+def test_qd_set_reads_the_running_version_once(tmp_path, asked, monkeypatch):
+    seat = stand_in(tmp_path, '2.1.357')
+    reads = []
+    real = seat.harness.running_version
+    monkeypatch.setattr(seat.harness, 'running_version', lambda s: reads.append(s.name) or real(s))
+    cli.apply_control(seat.ship, seat, 'model', 'claude-sonnet-5-5')
+    assert reads == ['worker']
+
+
+def test_another_adapters_live_words_are_unchanged(tmp_path, asked):
+    seat = stand_in(tmp_path, '9.9.9')
+    seat.harness = CodexHarness()
+    seat.launched = lambda: SimpleNamespace(pane='%synthetic', pid=101, at='2026-12-23T00:00:00+00:00',
+                                            harness='codex', version='9.9.9')
+    assert cli.apply_control(seat.ship, seat, 'model', 'synthetic-model') == (
+        "  model written; worker's program has no measured live form of model=synthetic-model: "
+        "a fresh start of worker takes it, and a resumed conversation may keep its own")
+    assert asked == []
 
 
 def test_a_down_seat_keeps_its_words(tmp_path, asked):

@@ -1671,21 +1671,25 @@ def apply_control(ship: shipmod.Ship, seat: seatmod.Seat, key: str, value: str, 
     later = f"a fresh start of {seat.name} takes it, and a resumed conversation may keep its own"
     # Only the command the running version may carry is ever named or typed: none for a value the launch takes but
     # no live command does (an effort outside that version's live choices), nor for another or an unknown version.
-    command = seat.harness.session_command(control, value, seat.harness.running_version(seat)) if seat.is_up else None
-    if seat.session.human:
+    version = seat.harness.running_version(seat) if seat.is_up else None  # read once, for the command and the hold
+    command = seat.harness.session_command(control, value, version) if seat.is_up else None
+    hold = getattr(seat.harness, 'live_control_hold', None)  # declared by an adapter whose controls need it
+    missing = hold(control, value, version) if hold is not None and seat.is_up else None
+    if seat.session.human:  # the person decides first: nothing is filed, typed or held on their seat
         guidance = f", or type {command} there" if command else ""
-        return (f"  {key} written; the ship sends no controls into a human's session: "
-                f"{later if fresh_only else f'qd restart {seat.name} applies it'}{guidance}")
+        then = (service.LIVE_DEFERRED if missing is not None
+                else later if fresh_only else f'qd restart {seat.name} applies it')
+        return f"  {key} written; the ship sends no controls into a human's session: {then}{guidance}"
     if not seat.is_up:
         return (f"  {key} written; {seat.name} is down: {later}" if fresh_only else
                 f"  {key} written; {seat.name} is down, so qd up {seat.name} applies it")
     if fresh_only and command is None:
         return f"  {key} written; {seat.name}'s program has no measured live form of {key}={value}: {later}"
-    hold = getattr(seat.harness, 'live_control_hold', None)  # declared by an adapter whose controls need it
-    if hold is not None and (missing := hold(control, value, seat.harness.running_version(seat))) is not None:
-        # Held by name before the service is asked: nothing queued, typed or restarted.
-        return (f"  {key} written; its live change is held: {missing}; nothing typed and no restart: "
-                f"{later if fresh_only else f'qd restart {seat.name} applies it'}")
+    if missing is not None:
+        # Held by name before the service is asked: nothing queued, typed later or restarted; it promises only what is
+        # known of the next launch and of a resumed conversation.
+        return (f"  {key} written; its live change is held: {missing}; nothing is typed later and nothing restarts "
+                f"{seat.name}: {service.LIVE_DEFERRED}")
     word = {'on_operator_word': True} if operator_word else {}  # recorded with the act, for the service to prove
     return "  " + service.request(ship.runtime, "control", seat=seat.name, name=key, value=value, **actor_field(),
                                   **word)
