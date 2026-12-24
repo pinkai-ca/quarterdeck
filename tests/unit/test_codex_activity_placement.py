@@ -1,7 +1,7 @@
 """Codex activity above the composer: placed, absent, or unknown (generated from fixed-label controls, synthetic text).
 
-True only for one live row in its measured form and place with nothing else above; any other activity text, marker or
-count above the composer is unknown, never rest; a sole count rests only through the full measured rest validation."""
+One live row must be placed and unambiguous. Transcript prose does not count as a terminal row.
+A standalone count rests only through the full measured rest validation."""
 import pytest
 
 from quarterdeck.harness.codex import CodexHarness
@@ -114,17 +114,35 @@ def previous_input(*, control=False, phrase=VERSION_PROSE, answer=ANSWER, box=No
     return [s.ljust(WIDTH) for s in rows[:-1]] + [rows[-1]]
 
 
+def later_history():
+    """The same input and reply, now nineteen rows higher, with a further turn below."""
+    earlier = previous_input()
+    rows = earlier[19:73] + [' ' * WIDTH] * 19 + earlier[73:]
+    rows[54] = ('› ' + 'f' * 34 + ' · ' + 'g' * 31).ljust(WIDTH)
+    for index, cells in enumerate((150, 58, 203, 140, 91), 55):
+        rows[index] = ('  ' + 'h' * (cells - 2)).ljust(WIDTH)
+    rows[62] = '▸ Worked for 1m 13s • 9:42 AM'.ljust(WIDTH)
+    rows[64] = ('• ' + 'i' * 17 + ' · ' + 'j' * 6).ljust(WIDTH)
+    rows[66] = ('• ' + 'k' * 90).ljust(WIDTH)
+    rows[68] = ('  ' + 'l' * 170).ljust(WIDTH)
+    rows[70] = '  ' + 'm' * 171
+    rows[71] = ' '
+    rows[76] = FOOTER.ljust(43)
+    return rows
+
+
 def read_rows(rows):
     return NATIVE.screen_at_width('\n'.join(rows) + '\n', WIDTH)
 
 
-def test_unchanged_history_is_read_immediately_at_both_capture_times(monkeypatch):
+def test_history_is_read_immediately_at_each_capture_time(monkeypatch):
     from quarterdeck import door
     from .test_codex_plain_rest import seat_with
 
-    reader = door.Door(seat_with(previous_input()))
     monkeypatch.setattr(door, '_sleep', lambda delay: pytest.fail('unexpected redraw wait'))
-    for elapsed in (0, 228):
+    # First observation, unchanged observation, and a later capture after another turn.
+    for elapsed, history in [(0, previous_input), (228, previous_input), (12365, later_history)]:
+        reader = door.Door(seat_with(history()))
         monkeypatch.setattr(door, '_clock', lambda now=elapsed: now)
         screen = reader.activity_screen()
         assert screen.box == '' and screen.working is False
@@ -137,46 +155,93 @@ def test_single_reply_and_two_paragraph_control_read_empty_and_at_rest():
         rows = previous_input(control=control)
         assert len(rows) == 77 and all(codex._cells(line) == WIDTH for line in rows[:-1])
         assert tuple(codex._cells(rows[n].rstrip()) for n in (68, 70, 75)) == lengths
-        assert [i for i, line in enumerate(rows) if codex.COUNT_FRAGMENT.search(line)] == ([] if control else [65])
+        hits = [(i, m.start()) for i, line in enumerate(rows) for m in codex.COUNT_FRAGMENT.finditer(line)]
+        assert hits == ([] if control else [(65, 110)])
         read = read_rows(rows)
         assert read.box == '' and read.working is False and not read.unknown
         assert read.shows == {'model': 'demo-model-33', 'effort': 'high'}
 
 
+def test_the_same_input_with_another_turn_below_it():
+    from quarterdeck.harness import codex
+
+    rows = later_history()
+    assert len(rows) == 77
+    assert [(i, m.start()) for i, row in enumerate(rows) for m in codex.COUNT_FRAGMENT.finditer(row)] == [(46, 110)]
+    assert [codex._cells(row.rstrip()) for row in rows[62:71]] == [29, 0, 28, 0, 92, 0, 172, 0, 173]
+    read = read_rows(rows)
+    assert read.box == '' and read.working is False and read.unknown is None
+
+
 @pytest.mark.parametrize('answer', [ANSWER, '• Short.', ANSWER.replace('’', "'"), '• ' + 'z' * (WIDTH - 2)])
 def test_reply_length_and_punctuation_do_not_decide_activity(answer):
-    assert read_rows(previous_input(answer=answer)).working is False
-    assert read_rows(previous_input(answer=answer, phrase='2 background jobs reported')).working is None
+    assert read_rows(previous_input(answer=answer, phrase='2 background layers')).working is False
 
 
-@pytest.mark.parametrize('phrase', [
-    '0 background shading changes', '7.0 background shading changes', '7.432.0 background',
-    '7.432.0 background terminal running', '7.432.0 background terminals running',
-    '7.432.0 background shading and 2 background jobs', '7.432.0 background shading esc to interrupt',
+@pytest.mark.parametrize('prose', [
+    '› Compare 2 background colours', '  2 background colours are available', '• 0 background jobs',
+    '  2 background terminals were discussed', '• Print 1 background terminal running · /ps to view · /stop to close',
+    '• Examples include 1 background process and 2 background jobs.', '• ' + VERSION_PROSE,
 ])
-def test_a_count_or_ambiguous_fragment_in_the_same_position_still_holds(phrase):
-    read = read_rows(previous_input(phrase=phrase))
-    assert read.box == '' and read.working is None
+def test_prose_in_history_and_the_last_reply_on_either_composer(prose):
+    from .test_codex_background_177 import framed
+
+    for text in (framed(transcript=prose), framed(transcript=prose + '\n• Later reply.')):
+        read = NATIVE.screen(text)
+        assert read.box == '' and read.working is False
+    assert screen(prose, '', '').working is False
+    assert screen(prose, '', '• Later reply.', '', '').working is False
 
 
-@pytest.mark.parametrize('index, replacement', [
-    (62, '• Not an input'), (67, '  Extra line'), (68, '▸ Unrecognised timing'),
-    (70, '• Running (12s • different hint)'), (71, WORKING), (72, ONE),
-    (10, '• Quoted esc to interrupt'), (10, '  3 background tasks'),
-])
-def test_missing_history_or_competing_evidence_preserves_the_hold(index, replacement):
+@pytest.mark.parametrize('live', [WORKING, WORKING_COUNT, TASK, TASK_COUNT])
+def test_transcript_prose_does_not_mask_a_running_turn(live):
+    from .test_codex_background_177 import framed
+
     rows = previous_input()
-    rows[index] = replacement.ljust(WIDTH)
-    read = read_rows(rows)
-    assert read.box == '' and read.working is None
-
-
-def test_same_long_reply_during_a_turn_is_never_rest():
-    rows = previous_input()
-    rows[70:73] = [ANSWER.ljust(WIDTH), WORKING.ljust(WIDTH), ' ' * WIDTH]
-    assert read_rows(rows).working is None  # placed activity plus a separate fragment still conflict
-    rows[65] = '  Ordinary prose'.ljust(WIDTH)
+    rows[71] = live.ljust(WIDTH)
     assert read_rows(rows).working is True
+    assert NATIVE.screen(framed(live, transcript='• ' + VERSION_PROSE)).working is True
+    assert screen('• 2 background layers', '', live, '', '').working is True
+
+
+@pytest.mark.parametrize('row', ['  └ Found 2 background layers', '  2 background colours'])
+def test_live_detail_is_still_checked_for_fragments(row):
+    assert eighth(rows=(row,)).working is None
+
+
+@pytest.mark.parametrize('other', [ONE, ONE.replace('1', '0'), '  2 background terminals',
+                                   '• Quoted esc to interrupt', WORKING])
+def test_native_conflicts_and_unplaced_interrupts_still_hold(other):
+    from .test_codex_background_177 import framed
+
+    rows = previous_input()
+    rows[10] = other.ljust(WIDTH)
+    assert read_rows(rows).working is None
+    assert NATIVE.screen(other + '\n' + framed(transcript='• ' + VERSION_PROSE)).working is None
+
+
+@pytest.mark.parametrize('count', [ONE, ONE.replace('1 background terminal', '2 background terminals')])
+def test_prose_and_a_real_count_still_hold_readiness(count):
+    from .test_codex_background_177 import framed, second
+
+    prose = '• ' + VERSION_PROSE
+    plain = '\n'.join([prose, '', count, '', '', *SUFFIX[:-1], '  ? for shortcuts']) + '\n'
+    for version, text in [('0.166.0', plain), ('0.177.1', framed(count, transcript=prose))]:
+        read = NATIVE.screen(text)
+        assert read.box == '' and read.working is False
+        assert NATIVE.background(read, version) == (('terminal', int(count.split()[0])),)
+        state, hold, _ = second(version, text)
+        assert hold.dimension == 'tools-pending' and state.pending_tools is None
+        assert NATIVE.screen(ONE + '\n' + text).working is None
+
+
+@pytest.mark.parametrize('count', [ONE.replace('1', '0'), ONE.replace('terminal', 'terminals'),
+                                   ONE.replace('terminal', 'job'), ONE.replace('/ps', '/other')])
+def test_prose_does_not_clear_a_malformed_status_row(count):
+    from .test_codex_background_177 import framed
+
+    assert NATIVE.screen(framed(count, transcript='• ' + VERSION_PROSE)).working is None
+    assert screen('• ' + VERSION_PROSE, count, '', '').working is None
 
 
 def test_the_same_reading_preserves_the_draft_text():
@@ -184,10 +249,10 @@ def test_the_same_reading_preserves_the_draft_text():
     assert read.working is False and read.box.rstrip(' ') == 'Keep this draft'
 
 
-def test_version_prose_changes_no_independent_background_proof():
-    from .test_codex_plain_rest import held, seat_with
+def test_transcript_prose_changes_no_independent_idle_proof():
+    from .test_codex_plain_rest import held, seat_with, rows
 
-    rows = previous_input()
-    assert held(seat_with(rows))[0]
-    rows[72] = rows[74] = '─' * WIDTH
-    assert read_rows(rows).working is None
+    lines = rows()
+    lines[10] = '• 2 background colours'
+    assert read_rows(lines).working is False
+    assert held(seat_with(lines))[0]

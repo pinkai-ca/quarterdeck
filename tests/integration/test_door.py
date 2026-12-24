@@ -233,7 +233,7 @@ def test_codex_history_keeps_the_door_open_through_paste_and_submit(captain, mon
             return current
         rows = previous_input(box=current.box.strip() or None)
         if active:
-            rows[71] = WORKING
+            rows[10] = WORKING  # an unplaced interrupt marker still withholds before paste
         return read_rows(rows)
 
     monkeypatch.setattr(captain.harness, 'screen', with_history)
