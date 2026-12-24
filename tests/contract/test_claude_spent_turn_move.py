@@ -570,6 +570,9 @@ def test_no_allowance_off_a_pool_that_is_not_walled(walled, tmp_path, monkeypatc
 def test_closed_stopped_history_moves_keeping_its_conversation(walled, tmp_path, human):
     path, current = stopped_history(tmp_path)
     move = walled(path, human=human, at=current.at, pid=current.pid)
+    reading = idle.move_reading(move.seat)
+    assert reading.hold == idle.Hold('queue-unknown', f'queue unknown: {STOPPED_RESUME}')
+    assert reading.witness == idle.RECORD
     assert service.Service._wall_move_reading(move.svc, move.seat) == (None, service.CLOSED_HISTORY)
     move.svc.failover()
     assert move.moves == ['pool-oak'] and move.readies == ['pool-oak']
@@ -602,8 +605,15 @@ def test_two_launches_at_the_ended_launchs_time_hold(walled, tmp_path, joined):
 def test_a_delivery_in_flight_holds_the_last_boundary(walled, tmp_path, monkeypatch):
     path, current = stopped_history(tmp_path)
     move = walled(path, at=current.at, pid=current.pid)
-    monkeypatch.setattr(pending_delivery, 'active', lambda target: ['synthetic delivery in flight'])
+    checked = []
+
+    def active(target):
+        checked.append(target)
+        return ['synthetic delivery in flight']
+
+    monkeypatch.setattr(pending_delivery, 'active', active)
     move.svc.failover()
+    assert checked == [move.seat]
     assert move.readies == ['pool-oak'] and move.moves == []
 
 

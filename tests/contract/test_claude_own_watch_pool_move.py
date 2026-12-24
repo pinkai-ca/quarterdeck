@@ -692,10 +692,20 @@ def test_visible_extra_shell_vetoes_an_otherwise_registered_watch(tmp_path, case
 
 
 @pytest.mark.parametrize('entry', ENTRIES)
+def test_registered_watch_with_no_launch_version_holds_both_moves(tmp_path, case, monkeypatch, entry):
+    from quarterdeck import move_hold
+    made = inbox_case(case, forms.record(tmp_path, ARMED), bottom=SINGLE, version=None)
+    assert idle.reading(made.seat).hold is None
+    assert dispatch(made, monkeypatch, entry) == []
+    assert move_hold.reading(made.seat) == idle.WATCH_VERSION
+
+
+@pytest.mark.parametrize('entry', ENTRIES)
 @pytest.mark.parametrize('watch', [False, True])
 @pytest.mark.parametrize('earlier', ['turn', 'typed', 'unknown-input', 'queue'])
 def test_unmeasured_launch_preserves_earlier_holds(tmp_path, case, monkeypatch, entry, watch, earlier):
     from dataclasses import replace
+    from quarterdeck import move_hold
     rows = copy.deepcopy(ARMED)
     if not watch:
         rows[1]['message']['content'][0]['input']['command'] = 'sleep 600'
@@ -704,14 +714,26 @@ def test_unmeasured_launch_preserves_earlier_holds(tmp_path, case, monkeypatch, 
     native = claude.state(path)
     assert native.pending_tools == ('Bash',)
     assert bool(native.active_tools[0].inbox_watch_started) == watch
-    change = {'turn': dict(turn_open=True), 'typed': dict(queued=('synthetic',)),
-              'unknown-input': dict(input_hold=claude.MIXED_REMOTE_INPUT),
-              'queue': dict(queue_error='unknown queue operation')}[earlier]
-    state = replace(native, **change)
-    made.seat.harness.state = lambda record: state
-    expected = idle.check(state)
+    if earlier == 'unknown-input':
+        # Only the Claude reader's extended state carries input_hold. Keep the
+        # actual reader through dispatch, with the same task still present.
+        mixed = forms.plain_repeat()
+        mixed['records'].append(dict(mark_sent_by=forms.SESSION, response_id='msg_SyntheticNew'))
+        forms.record(tmp_path, [*rows, mixed])
+        state = claude.state(path)
+        assert bool(state.active_tools[0].inbox_watch_started) == watch
+        expected = idle.Hold('input-unknown', claude.MIXED_REMOTE_INPUT)
+        assert idle.check(state) == expected
+    else:
+        change = {'turn': dict(turn_open=True), 'typed': dict(queued=('synthetic',)),
+                  'queue': dict(queue_error='unknown queue operation')}[earlier]
+        state = replace(native, **change)
+        made.seat.harness.state = lambda record: state
+        expected = idle.check(state)
     assert idle.move_reading(made.seat).hold == expected
     assert dispatch(made, monkeypatch, entry) == []
+    if earlier == 'unknown-input':
+        assert move_hold.reading(made.seat) == claude.MIXED_REMOTE_INPUT
 
 
 @pytest.mark.parametrize('entry', ENTRIES)

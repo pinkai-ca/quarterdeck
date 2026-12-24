@@ -207,6 +207,8 @@ def held(case) -> idle.Hold:
 
 
 def test_only_the_registered_own_watch_left_running_lets_every_consumer_apply(case):
+    # The launch independently identifies the measured release used by Case.write.
+    case.launched.version = VERSION
     case.write([('call-hazel', WATCH, True, 'task-hazel')])
     raw = case.harness.state(case.record)
     assert raw.turn_open is False and raw.pending_tools == ('Bash',), 'the adapter alone still sees work running'
@@ -223,6 +225,17 @@ def test_only_the_registered_own_watch_left_running_lets_every_consumer_apply(ca
     assert held(case).dimension == 'tools-pending'
     assert WATCH_LABEL in held(case).reason
     assert case.consumers() == NONE
+
+
+def test_real_registration_cannot_supply_a_missing_launch_version_for_a_move(case):
+    case.write([('call-hazel', WATCH, True, 'task-hazel')])
+    case.watch()
+    assert case.launched.version is None
+    assert idle.reading(case.seat).hold is None
+    hold = idle.move_reading(case.seat).hold
+    assert isinstance(hold, idle.InboxHold)
+    assert (hold.dimension, hold.reason) == ('tools-pending', idle.WATCH_VERSION)
+    assert case.consumers() == dict(EVERY, move=False)
 
 
 def test_other_background_work_beside_the_watch_holds_and_is_named(case):

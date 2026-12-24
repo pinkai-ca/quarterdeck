@@ -580,6 +580,9 @@ def reading(seat, *, explicit=False, relaunch=False, observe=None, _inbox_move_r
             published_hold = hold
         elif (_inbox_move_requested and not person and hold and hold.dimension in ('tools-unknown', 'queue-unknown')
               and getattr(seat.launched(), 'version', None) == seat.harness.inbox_version
+              # A stopped watch from the previous launch is still a queue hold. Only the
+              # wall's independent closed-history proof can lift it, never the inbox route.
+              and not (hold.dimension == 'queue-unknown' and getattr(original, '_closed_history', None) is not None)
               and any(tool.inbox_watch_started is not None for tool in state.active_tools)):
             hold = published_hold = InboxHold(hold.dimension, 'inbox move exception requires a human seat')
         elif hold is not None and hold.dimension == 'tools-unknown':
