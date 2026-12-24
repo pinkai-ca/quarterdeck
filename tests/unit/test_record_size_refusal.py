@@ -1,7 +1,8 @@
 """The ship's record-size start on a seat's own handoff (fresh_handoff): a refusal after its report is named at once on
 the status line and told once to the systems seat; a handoff that counts is not held at its queue row; one made stale
-by a later turn stays held whatever its queue says, until a renewed handoff on the same request replaces it; every
-other staged route keeps its earlier rules; and the down guard sees the record-size handoff as its launch's own
+by a later turn stays held whatever its queue says, until a renewed handoff on the same request replaces it; a restart
+or a pool move that joins the request keeps that same proof; the start carries exactly the handoff the newest report
+names, whatever self-order came after it; and the down guard sees the record-size handoff as its launch's own
 (Seat.current_handoffs).
 
 Generated stand-ins only (test_cross_program_failover's running seat, a synthetic Codex record): no live seat,
@@ -178,22 +179,62 @@ def test_its_own_reporting_turn_still_running_is_preparation_and_a_later_turn_is
     assert notice.body.startswith(words)
 
 
-def test_a_staged_route_other_than_record_size_keeps_its_earlier_rules(running):
-    r = running
-    usage(r.svc, 'first', 0.2)
-    result = fresh_handoff.request(r.seat, reason='synthetic other route', expected_launch=r.seat.launched(),
-                                   service=r.svc)
-    assert result.disposition == 'staged'
-    assert not fresh_handoff.record_size(fresh_handoff.load(r.svc.runtime, 'worker'))
-    [order] = handoff_orders(r)
-    handoff = report_handoff(r, order)
-    r.source.end('Synthetic final reply')
+JOINS = {
+    'a restart': dict(restart=True, immediate=False),
+    'a pool move with its restart': dict(restart=True, pool='second', immediate=False, explicit=True),
+}
+
+
+@pytest.mark.parametrize('join', sorted(JOINS))
+def test_a_join_on_a_stale_report_holds_on_the_same_proof_and_never_takes_another_report(staged, join):
+    r = staged
+    handoff = reported(r)
+    later_turn(r)  # its report is stale before the join
+    r.svc.store.new('report', 'worker', post.SHIP, 'Synthetic words that are no handoff report', re=r.order.id)
+    result = fresh_handoff.request(r.seat, reason='synthetic join', expected_launch=r.seat.launched(), service=r.svc,
+                                   **JOINS[join])
+    assert result.disposition == 'already-staged'
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert data['restart'] and data.get('pool') == JOINS[join].get('pool') and not fresh_handoff.record_size(data)
+    r.svc.fresh_handoffs()  # a pool's precheck included: the refusal is named at once, under admission
+    words = stale_words(handoff)
+    assert words in shown(r.svc) and not r.launches
+    [notice] = told(r)
+    assert notice.body.startswith(words)
+    r.svc.fresh_handoffs()
+    assert not r.launches and len(told(r)) == 1, 'no other report or handoff is taken in its place'
+
+
+def test_a_restart_join_starts_on_a_renewal_and_carries_it(staged):
+    r = staged
+    handoff = reported(r)
     later_turn(r)
-    r.svc.store.new('report', 'worker', post.SHIP, 'Handoff: ord-synthetic-not-a-handoff', re=order.id)
-    r.svc.fresh_handoffs()  # as before: the oldest proved report, and no refusal shown or told
-    assert len(r.launches) == 1 and handoff.body in r.launches[-1][-1]
-    assert shown(r.svc) is None
-    assert s_current(r) == set(), 'and its handoff is not counted as the record-size one'
+    assert fresh_handoff.request(r.seat, reason='synthetic join', expected_launch=r.seat.launched(), service=r.svc,
+                                 **JOINS['a restart']).disposition == 'already-staged'
+    r.svc.fresh_handoffs()
+    assert not r.launches and len(told(r)) == 1
+    renewed = renew(r)
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1 and renewed.body in r.launches[-1][-1] and handoff.body not in r.launches[-1][-1]
+
+
+@pytest.mark.parametrize('kind', ['on the same request', 'of its own'])
+def test_an_unrelated_self_order_in_the_reporting_turn_does_not_displace_the_proved_handoff(staged, kind):
+    r = staged
+    s = r.seat
+    handoff = report_handoff(r, r.order)  # the reporting turn: its handoff and its report
+    if kind == 'on the same request':  # a newer self-order on the request, named by no report
+        newer = r.svc.store.new('order', 'worker', 'worker', 'Synthetic newer notes on the request', re=r.order.id)
+    else:  # a newer self-order of its own work, delivered in the same turn
+        newer = r.svc.store.new('order', 'worker', 'worker', 'Synthetic newer work of its own')
+        launched = s.launched()
+        r.svc.attempts.close(r.svc.attempts.open(newer, s.name, launched.pane, launched.pid, launched.at), 'delivered')
+    r.source.end('Synthetic final reply')
+    assert newer.at > handoff.at
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1 and shown(r.svc) is None and told(r) == []
+    assert handoff.body in r.launches[-1][-1], 'the handoff the report names is carried in full'
+    assert newer.body not in r.launches[-1][-1], 'the newer self-order is not carried in its place'
 
 
 def test_incoming_work_after_the_reporting_turn_is_refused_and_told_at_once(staged):

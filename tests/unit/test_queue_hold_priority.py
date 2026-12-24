@@ -2,7 +2,6 @@
 named only when it is the one hold left, so the acts that drop it drop nothing else. Generated states and the stand-in
 seats of test_restart_input_proof only; no live record, seat or program."""
 from dataclasses import replace
-from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -69,8 +68,9 @@ def test_a_counting_handoff_by_the_services_relaunch(tmp_path, monkeypatch, pend
 def test_a_counting_handoff_by_the_ships_own_fresh_handoff(tmp_path, monkeypatch, pending):
     r = stand_in(tmp_path, monkeypatch, refresh=True)
     state = unrecorded_alone(r)
-    report = SimpleNamespace(at=state.completed_turns[-1].ended - timedelta(seconds=1))
-    handoff = SimpleNamespace(id='synthetic-handoff')
+    # Posted and reported in its last completed turn, with no input after it: the one proof's counted handoff.
+    report = SimpleNamespace(at=state.completed_turns[-1].ended)
+    handoff = SimpleNamespace(id='synthetic-handoff', at=report.at)
     state = replace(state, pending_tools=('Bash',)) if pending else state
     monkeypatch.setattr(idle, 'reading', reading_of(state))
     monkeypatch.setattr(fresh_handoff, '_unavailable', lambda *a: False)

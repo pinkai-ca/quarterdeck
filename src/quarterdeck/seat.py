@@ -2394,6 +2394,11 @@ class Seat:
                 excluded = set(refused) | reply.excluded
             if reply is not None and reply.required:
                 handoff = reply.handoff
+            elif bound is not None and self._staged_handoff:
+                # A staged start carries the very handoff its proof named (fresh_handoff), never a newer self-order in
+                # its place; one that is not open to carry is refused below and nothing starts.
+                handoff = next((message for message in selection.roots
+                                if message.id == bound and message.id not in excluded), None)
             else:
                 handoff = self._newest_self_order(selection.roots, excluded,
                                                  prefer_marked=bound is None and not self._staged_handoff)
