@@ -631,6 +631,7 @@ class Seat:
     # a launch reaches its plan. Only what the adapter was handed, never read back from the saved argv.
     planned_launch: tuple[str | None, str | None] | None = None
     _staged_handoff = False
+    missing_handoff = None  # a staged start's words for the handoff it could not carry (fresh_handoff._start)
 
     def __init__(self, ship: Ship, spec: SeatSpec, tmux: Tmux, *, launching: bool = False):
         self.ship, self.spec, self.tmux = ship, spec, tmux
@@ -2394,9 +2395,10 @@ class Seat:
                 excluded = set(refused) | reply.excluded
             if reply is not None and reply.required:
                 handoff = reply.handoff
-            elif bound is not None and self._staged_handoff:
+            elif self._staged_handoff:
                 # A staged start carries the very handoff its proof named (fresh_handoff), never a newer self-order in
-                # its place; one that is not open to carry is refused below and nothing starts.
+                # its place; one that is not open to carry is refused below and nothing starts. With none proved it
+                # carries none, and its opening names the missing handoff.
                 handoff = next((message for message in selection.roots
                                 if message.id == bound and message.id not in excluded), None)
             else:
@@ -2411,6 +2413,8 @@ class Seat:
             header = '\n'.join([header, *(f'qd > {line}' for line in staged)])
         if handoff is None and reply is not None and reply.note:
             header = f'{header}\nqd > no handoff carried: {reply.note}'
+        elif handoff is None and self._staged_handoff and (missing := getattr(self, 'missing_handoff', None)):
+            header = f'{header}\nqd > no handoff carried: {missing}'
         from .post_notices import summary
         return carriagemod.Carriage(post.typed([handoff], whole=True) if handoff else None, carried, header, rows,
                                    summary(settled))

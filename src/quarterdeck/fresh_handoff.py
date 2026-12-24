@@ -262,6 +262,35 @@ def _reported_handoff(store, order):
     return report, None
 
 
+def _carried_handoff(store, seat, data):
+    """For a start that takes no idle proof (a spent seat's immediate move, the restart of a stopped launch): the
+    exact handoff the record-size request on this launch proves, while it still counts, as (handoff, None); else
+    (None, the words naming the missing handoff). Never another self-order, and no hold: the start goes on with its
+    open index alone."""
+    raw = data.get('order') if data.get('record_size') else None
+    if not isinstance(raw, str):
+        return None, 'no record-size handoff was asked on this launch'
+    order = compaction.decode(raw)
+    result = _reported_handoff(store, order)
+    if result is None:
+        return None, f'no handoff was reported on {order.short}'
+    report, handoff = result
+    if handoff is None:
+        return None, f'the newest handoff report on {order.short} names no open handoff of its own on it'
+    if data['record'] is not None and _current_record(seat) != data['record']:
+        return None, f'handoff {handoff.short} was posted in a record that is no longer its own'
+    try:
+        state = idle.reading(seat).state
+    except (OSError, ValueError, ShipError):
+        state = None
+    if state is None:
+        return None, f'handoff {handoff.short} cannot be proved: its record cannot be read'
+    if not compaction.posted_in_last_turn(state, handoff.at, report.at):
+        why = 'the seat took input after it' if _stale(state, handoff, report) else 'its posting turn is not proved'
+        return None, f'handoff {handoff.short} no longer counts: {why}'
+    return handoff, None
+
+
 def _notice(store, seat, data, text):
     for caller in dict.fromkeys([seat.name, *data['callers']]):
         store.new('report', post.SHIP, caller, text)
@@ -289,15 +318,23 @@ def _settle_superseded(store, seat, data):
 
 def _start(service, seat, store, data, *, previous, unable=False, pool=None, enclosed=False, handoff=None):
     """Start the new conversation, carrying HANDOFF (its id) in full where the proof named one: that very order, never
-    the newest self-order in its place, and not started where it cannot be carried (Seat.bound_handoff). ``previous``
+    the newest self-order in its place, and not started where it cannot be carried (Seat.bound_handoff). With none
+    named (an immediate move, a stopped launch's restart), it carries the record-size request's proved handoff while
+    it still counts, or none, and its notice and opening name the missing handoff (_carried_handoff). ``previous``
     is the handoff file as it was before this start claimed it (None: no file): a post busy for the whole wait ends
     nothing, so the claim goes back to exactly that and the busy is raised for the caller to wait a pass, with no
     failure saved and no notice sent."""
     runtime, name = seat.ship.runtime, seat.name
+    missing = None
+    if handoff is None:  # no idle proof named one: only the record-size request's proved handoff, or none
+        proved, missing = _carried_handoff(store, seat, data)
+        handoff = proved.id if proved is not None else None
     explanation = data['reason']
     if unable:
         explanation += ' and its old program could no longer run'
     note = f'{name} {resume_target.NEW_CONVERSATION} because {explanation}.'
+    if missing is not None:
+        note += f' No handoff was carried: {missing}; it starts with its open messages alone.'
     returning = data.get('return_from') is not None
 
     def begin():
@@ -316,11 +353,11 @@ def _start(service, seat, store, data, *, previous, unable=False, pool=None, enc
         if data.get('pool') is not None:
             _clear_move_alarm(runtime, name)
         try:
-            seat._staged_handoff, seat.bound_handoff = True, handoff
+            seat._staged_handoff, seat.bound_handoff, seat.missing_handoff = True, handoff, missing
             try:
                 proof = seat._fresh_on_pool(pool) if pool is not None else seat._fresh()
             finally:
-                seat._staged_handoff, seat.bound_handoff = False, None
+                seat._staged_handoff, seat.bound_handoff, seat.missing_handoff = False, None, None
             if returning:
                 launch = seat.launched()
                 if (launch is None or launch.pool != pool or compaction.key_for(launch) == data['launch']

@@ -318,3 +318,78 @@ def test_the_down_guard_holds_a_seat_over_its_record_size_handoff(staged):
     with ExitStack() as owned:
         with pytest.raises(ShipError, match='It holds a handoff from its current launch'):
             r.seat._down_guard_under_claim(owned, None, None)
+
+
+# -- a start with no idle proof: a spent seat's immediate move and the restart of a stopped launch ------------------
+
+ROUTES = ['an immediate move', 'a stopped restart', 'a stopped restart at the tick']
+
+
+def take(r, route, monkeypatch):
+    """Reach _start by ROUTE, as Service._fresh_unproved_move (an immediate move to its chosen pool) and the restart
+    callers (a launch that no longer runs) do: through request(), or through the tick once a joined restart's launch
+    has stopped."""
+    launched = r.seat.launched()
+    if route == 'an immediate move':
+        result = fresh_handoff.request(r.seat, reason='synthetic spent plan', expected_launch=launched, service=r.svc,
+                                       restart=True, pool='third', explicit=True)
+        assert result.disposition == 'started', result.proof
+        return
+    if route == 'a stopped restart at the tick':
+        fresh_handoff.request(r.seat, reason='synthetic restart', expected_launch=launched, service=r.svc,
+                              restart=True, immediate=False)  # joined while the launch still ran
+    monkeypatch.setattr(fresh_handoff, '_unavailable', lambda *a: True)  # the launch no longer runs
+    if route == 'a stopped restart':
+        result = fresh_handoff.request(r.seat, reason='synthetic restart', expected_launch=launched, service=r.svc,
+                                       restart=True, immediate=False)
+        assert result.disposition == 'started', result.proof
+    else:
+        r.svc.fresh_handoffs()
+    assert len(r.launches) == 1 and r.seat.launched().resume is None
+
+
+def notices(r):
+    return [m.body for m in r.svc.store.for_seat('worker') if m.sender == post.SHIP and 'new conversation' in m.body]
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_a_start_without_an_idle_proof_carries_the_proved_handoff(staged, monkeypatch, route):
+    r = staged
+    handoff = reported(r)
+    take(r, route, monkeypatch)
+    assert handoff.body in r.launches[-1][-1] and 'no handoff carried' not in r.launches[-1][-1]
+    assert all('No handoff was carried' not in body for body in notices(r))
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_a_stale_report_moves_with_the_index_alone_and_names_the_missing_handoff(staged, monkeypatch, route):
+    r = staged
+    handoff = reported(r)
+    later_turn(r)
+    take(r, route, monkeypatch)
+    missing = f'handoff {handoff.short} no longer counts: the seat took input after it'
+    assert handoff.body not in r.launches[-1][-1] and f'qd > no handoff carried: {missing}' in r.launches[-1][-1]
+    assert any(f'No handoff was carried: {missing}' in body for body in notices(r))
+    assert shown(r.svc) is None and told(r) == [], 'no new hold and no refusal on this route'
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_a_newer_self_order_in_the_reporting_turn_is_never_carried_in_its_place(staged, monkeypatch, route):
+    r = staged
+    handoff = report_handoff(r, r.order)
+    newer = r.svc.store.new('order', 'worker', 'worker', 'Synthetic newer notes on the request', re=r.order.id)
+    r.source.end('Synthetic final reply')
+    take(r, route, monkeypatch)
+    assert handoff.body in r.launches[-1][-1] and newer.body not in r.launches[-1][-1]
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_with_no_record_size_request_no_self_order_is_presented_as_the_handoff(running, monkeypatch, route):
+    r = running
+    usage(r.svc, 'first', 0.2)
+    r.svc.store.new('order', 'worker', 'worker', 'Synthetic note that is no handoff')  # the newest self-order
+    take(r, route, monkeypatch)
+    missing = 'no record-size handoff was asked on this launch'
+    assert 'Synthetic note that is no handoff' not in r.launches[-1][-1]
+    assert f'qd > no handoff carried: {missing}' in r.launches[-1][-1]
+    assert any(f'No handoff was carried: {missing}' in body for body in notices(r))
