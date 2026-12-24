@@ -1,6 +1,8 @@
-"""The ship's record-size start on a seat's own handoff (fresh_handoff): a refusal after its proved report is named at
-once on the status line and told once to the systems seat; a handoff that counts is not held at its queue row; and
-the down guard sees that handoff as its launch's own (Seat.current_handoffs).
+"""The ship's record-size start on a seat's own handoff (fresh_handoff): a refusal after its report is named at once on
+the status line and told once to the systems seat; a handoff that counts is not held at its queue row; one made stale
+by a later turn stays held whatever its queue says, until a renewed handoff on the same request replaces it; every
+other staged route keeps its earlier rules; and the down guard sees the record-size handoff as its launch's own
+(Seat.current_handoffs).
 
 Generated stand-ins only (test_cross_program_failover's running seat, a synthetic Codex record): no live seat,
 program, account or tmux server is touched, and no message text of any seat is used.
@@ -13,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import fresh_handoff, idle, post, provenance
+from quarterdeck import compaction, fresh_handoff, idle, post, provenance
 from quarterdeck.seat import Launched
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
@@ -37,6 +39,7 @@ def staged(running, monkeypatch):
     result = r.svc.request_fresh_handoff(r.seat, reason=REASON, expected_launch=r.seat.launched())
     assert result.disposition == 'staged'
     [r.order] = handoff_orders(r)
+    assert fresh_handoff.record_size(fresh_handoff.load(r.svc.runtime, 'worker'))
     r.queue = {'unresolved': False}
 
     real = idle.reading
@@ -88,17 +91,31 @@ def later_turn(r, *, ended=True):
         r.source.end('Synthetic later reply')
 
 
-def test_an_uncounted_handoff_is_refused_at_its_queue_row_shown_at_once_and_told_once(staged):
+def renew(r, *, names=None):
+    """A later turn in which the seat posts a new handoff on the same request and reports it to ship (or a report
+    that NAMES another order), then ends."""
+    r.source.begin('Synthetic renewal input', r.seat.spec.model, 'high')
+    handoff = r.svc.store.new('order', 'worker', 'worker', 'Synthetic renewed notes to carry in full', re=r.order.id)
+    r.svc.store.new('report', 'worker', post.SHIP, f'Handoff: {names or handoff.id}', re=r.order.id)
+    r.source.end('Synthetic renewal reply')
+    return handoff
+
+
+def stale_words(handoff):
+    return f'worker: its fresh start on handoff {handoff.id} is refused: {fresh_handoff.STALE}'
+
+
+def test_a_stale_handoff_stays_held_when_its_queue_clears_and_a_renewal_starts_once(staged):
     r = staged
     handoff = reported(r)
-    later_turn(r)  # input after its report: the handoff no longer counts, so its queue row stands
+    later_turn(r)  # input after its report: the handoff is stale
     r.queue['unresolved'] = True
     r.svc.fresh_handoffs()
-    words = f'worker: its fresh start on handoff {handoff.id} is refused: {QUEUE}'
-    assert words in shown(r.svc) and not r.launches
+    words = stale_words(handoff)
+    assert words in shown(r.svc) and not r.launches, 'the first refusal names the stale handoff, not its queue row'
     [notice] = told(r)
     assert notice.body.startswith(words) and handoff.body not in notice.body
-    assert fresh_handoff.load(r.svc.runtime, 'worker')['refused'] == dict(handoff=handoff.id, why=QUEUE)
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['refused'] == dict(handoff=handoff.id, why=fresh_handoff.STALE)
     r.svc.fresh_handoffs()
     assert len(told(r)) == 1, 'told once'
     again = Service(r.seat.ship, r.seat.tmux)  # a restarted service
@@ -108,9 +125,42 @@ def test_an_uncounted_handoff_is_refused_at_its_queue_row_shown_at_once_and_told
         assert len(told(r)) == 1, 'told once across a restart'
     finally:
         again.ledger.close()
-    r.queue['unresolved'] = False  # the row clears: the start goes ahead, and the line clears with it
+    r.queue['unresolved'] = False  # a clean queue cannot restore a stale handoff
     r.svc.fresh_handoffs()
-    assert len(r.launches) == 1 and shown(r.svc) is None and len(told(r)) == 1
+    r.svc.fresh_handoffs()
+    assert not r.launches and words in shown(r.svc) and len(told(r)) == 1
+    r.queue['unresolved'] = True  # the renewal counts, so its queue row does not hold it
+    renewed = renew(r)
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1 and r.seat.launched().resume is None
+    assert renewed.body in r.launches[-1][-1] and handoff.body not in r.launches[-1][-1], 'the renewal, not the stale'
+    assert shown(r.svc) is None and len(told(r)) == 1, 'the line clears, and the renewal was never refused'
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1, 'one renewal, one start'
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'done'
+
+
+def test_a_renewal_naming_no_open_handoff_of_its_own_is_refused_and_the_earlier_report_is_not_taken(staged):
+    r = staged
+    handoff = reported(r)  # a report that would count on its own
+    stranger = r.svc.store.new('order', 'worker', 'worker', 'Synthetic unrelated notes')  # not on this request
+    renew(r, names=stranger.id)
+    r.svc.fresh_handoffs()
+    words = f'worker: its fresh start on handoff {stranger.id} is refused: {fresh_handoff.NOT_OPEN}'
+    assert words in shown(r.svc) and not r.launches
+    [notice] = told(r)
+    assert notice.body.startswith(words) and handoff.id not in notice.body
+
+
+def test_an_unproved_posting_turn_is_held_and_named(staged, monkeypatch):
+    r = staged
+    handoff = reported(r)
+    monkeypatch.setattr(compaction, 'posted_in_last_turn', lambda *a: False)  # its last turn cannot be proved
+    r.svc.fresh_handoffs()
+    words = f'worker: its fresh start on handoff {handoff.id} is refused: {fresh_handoff.UNPROVED}'
+    assert words in shown(r.svc) and not r.launches
+    [notice] = told(r)
+    assert notice.body.startswith(words)
 
 
 def test_its_own_reporting_turn_still_running_is_preparation_and_a_later_turn_is_a_refusal(staged):
@@ -122,10 +172,28 @@ def test_its_own_reporting_turn_still_running_is_preparation_and_a_later_turn_is
     r.source.end('Synthetic final reply')
     later_turn(r, ended=False)  # a later turn, after the reporting turn's proved end, is still running
     r.svc.fresh_handoffs()
-    words = f'worker: its fresh start on handoff {handoff.id} is refused: {idle.REASONS["turn-open"]}'
+    words = stale_words(handoff)
     assert words in shown(r.svc) and not r.launches
     [notice] = told(r)
     assert notice.body.startswith(words)
+
+
+def test_a_staged_route_other_than_record_size_keeps_its_earlier_rules(running):
+    r = running
+    usage(r.svc, 'first', 0.2)
+    result = fresh_handoff.request(r.seat, reason='synthetic other route', expected_launch=r.seat.launched(),
+                                   service=r.svc)
+    assert result.disposition == 'staged'
+    assert not fresh_handoff.record_size(fresh_handoff.load(r.svc.runtime, 'worker'))
+    [order] = handoff_orders(r)
+    handoff = report_handoff(r, order)
+    r.source.end('Synthetic final reply')
+    later_turn(r)
+    r.svc.store.new('report', 'worker', post.SHIP, 'Handoff: ord-synthetic-not-a-handoff', re=order.id)
+    r.svc.fresh_handoffs()  # as before: the oldest proved report, and no refusal shown or told
+    assert len(r.launches) == 1 and handoff.body in r.launches[-1][-1]
+    assert shown(r.svc) is None
+    assert s_current(r) == set(), 'and its handoff is not counted as the record-size one'
 
 
 def test_incoming_work_after_the_reporting_turn_is_refused_and_told_at_once(staged):
@@ -182,6 +250,10 @@ def test_a_later_launch_supersedes_the_refused_handoff_and_clears_its_line(stage
     assert shown(r.svc) is None and len(told(r)) == 1 and len(r.launches) == 1
 
 
+def s_current(r):
+    return r.seat.current_handoffs(r.seat.launched())
+
+
 def test_the_launch_counts_its_record_size_handoff_and_only_its_own(staged):
     r = staged
     s = r.seat
@@ -192,6 +264,8 @@ def test_the_launch_counts_its_record_size_handoff_and_only_its_own(staged):
     found = s.current_handoffs(s.launched())
     assert handoff.id in found
     assert not_ship.id not in found and stranger.id not in found
+    renewed = renew(r)
+    assert {handoff.id, renewed.id} <= s_current(r), 'a renewal and the stale handoff it replaces alike'
     later = Launched('%1', 101, (post.now() + timedelta(seconds=1)).isoformat(), 'first', None, ['codex'],
                      'synthetic', 'codex', start='1', provider_route=provenance.provider_route(s.pool))
     assert handoff.id not in s.current_handoffs(later), 'a handoff from before this launch is not its own'

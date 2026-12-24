@@ -3791,9 +3791,10 @@ class Service:
 
     def request_fresh_handoff(self, seat: Seat, *, reason: str, caller: str | None = None,
                               expected_launch=None):
-        """Stage a crew handoff for this launch, returning its disposition and proof."""
+        """Stage the record-size handoff for this launch (record_growth), returning its disposition and proof."""
         from . import fresh_handoff
-        return fresh_handoff.request(seat, reason=reason, caller=caller, expected_launch=expected_launch, service=self)
+        return fresh_handoff.request(seat, reason=reason, caller=caller, expected_launch=expected_launch, service=self,
+                                     record_size=True)
 
     @resting_failover.reading_pass()
     def fresh_handoffs(self) -> None:
