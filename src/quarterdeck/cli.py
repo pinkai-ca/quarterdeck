@@ -1101,20 +1101,9 @@ def cmd_refresh(args: argparse.Namespace) -> str:
             raise ShipError(f"{seat.name}: qd refresh SEAT ORDER --outcome reads one request's outcome and takes no "
                             'other option but --request; nothing was filed or ended')
         found = handoff_refresh.order_outcome(ship.runtime, seat.name, args.order)
-        shown = found.order or 'as given'
-        lines = [f'{seat.name}: request {shown}: {found.state}: {found.words}.']
-        code = found.exit
-        if args.request is not None:
-            reply = handoff_refresh.request_reply(ship.runtime, seat.name, found, args.request)
-            lines.append(f'{reply.words}.' + (f'\n{reply.text}' if reply.text is not None else ''))
-            # A start or a failure on the order's records decides. Otherwise this request's own bound answer does:
-            # applied 0, failed 4, and refused 2 only where nothing else is on record or queued for the order.
-            if found.state not in ('started', 'failed'):
-                if reply.state in ('applied', 'failed'):
-                    code = 0 if reply.state == 'applied' else 4
-                elif reply.state == 'refused' and found.state in ('none', 'refused'):
-                    code = 2
-        args.exit_code = code
+        reply = (handoff_refresh.request_reply(ship.runtime, seat.name, found, args.request)
+                 if args.request is not None else None)
+        lines, args.exit_code = handoff_refresh.lookup_reading(seat.name, found, reply)
         return '\n'.join(lines) + '\nThis reading filed and ended nothing.'
     if args.request is not None:
         raise ShipError(f'{seat.name}: --request names a request to read with --outcome; nothing was filed or ended')

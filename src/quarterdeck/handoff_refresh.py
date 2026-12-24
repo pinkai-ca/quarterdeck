@@ -1937,10 +1937,12 @@ REPLY_STATES = ('waiting', 'taken', 'applied', 'not-applied', 'refused', 'failed
 class RequestReply:
     """What became of one asking request, by its exact queue name: STATE, one of REPLY_STATES (taken is a claim
     alone: taken up, never proved applied); WORDS in fixed words; TEXT, its retained answer in full, only where that
-    answer is bound to this seat and order by its own words, else None."""
+    answer is bound to this seat and order by its own words, else None; REASON, the service's refusal of this one
+    submission, scoped to it (submission_reason), where the answer holds one."""
     state: str
     words: str
     text: str | None = None
+    reason: str | None = None
 
 
 def request_reply(runtime, seat, outcome, request) -> RequestReply:
@@ -2006,22 +2008,79 @@ def request_reply(runtime, seat, outcome, request) -> RequestReply:
     if state is None:
         return RequestReply('unbound', f'the answer of request {request} does not name {seat} in the act\'s own words, '
                                        'so it is not shown')
-    return RequestReply(state, f'request {request} was answered: {state}', text)
+    reason = submission_reason(seat, kept_refusal(seat, text))
+    return RequestReply(state, f'request {request} was answered: {state}', text, reason)
 
 
-NOT_APPLIED = 'this request was not applied; the service\'s own refusal of it is the last line'
+# A retained answer that says the order's own result must agree with the order's records; one that disagrees leaves
+# the result unknown, whichever is right (lookup_reading).
+AGREES = {'applied': ('started',), 'not-applied': ('started',), 'failed': ('failed',)}
+
+
+def lookup_reading(seat, found, reply=None) -> tuple[list[str], int]:
+    """The read-only lookup's lines and exit, for qd refresh SEAT ORDER --outcome [--request REQUEST], from the order's
+    outcome FOUND and, where asked, the submission's own REPLY.
+
+    The order's records decide: started 0, failed 4, refused 2 (nothing else queued), anything else 3. A submission's
+    own bound refusal gives 2 only where the order has no record and nothing is queued for it; a retained answer that
+    says the order's result (applied, not applied because another request started it, failed) and disagrees with its
+    records gives 3, said so. A retained answer is shown whole only where it stands alone and agrees: a refusal with
+    no record and nothing queued for the order, or a start the records show. Otherwise the submission is described in
+    fixed words, with its refusal reason scoped to it, never in words that speak for the order."""
+    lines = [f'{seat}: request {found.order or "as given"}: {found.state}: {found.words}.']
+    code = found.exit
+    if reply is None:
+        return lines, code
+    if reply.state in AGREES and found.state not in AGREES[reply.state]:
+        lines.append(f'{reply.words}; its answer and the records of the order disagree ({reply.state} against '
+                     f'{found.state}), so the result is unknown.')
+        return lines, 3
+    alone = reply.state == 'refused' and found.state in ('none', 'refused')
+    if alone and found.state == 'none':
+        code = 2
+    if reply.text is not None and (alone or reply.state == 'applied' or reply.state == 'settled'):
+        lines.append(f'{reply.words}:\n{reply.text}')
+    else:
+        lines.append(f'{reply.words}.' + (f'\n{SUBMISSION_REFUSED}{reply.reason}.' if reply.reason else ''))
+    return lines, code
+
+
+NOT_APPLIED = 'this submission was not applied'
+SUBMISSION_REFUSED = "This submission's own refusal by the service: "
+# Words that speak for the order, never for a submission: kept out of every reconciled answer (submission_reason).
+ABSOLUTE = ('never applied later', 'nothing was ended', 'not started fresh')
+
+
+def submission_reason(name, refusal) -> str | None:
+    """The service's own reason for refusing one submission, scoped to that submission: REFUSAL ('refused: NAME:
+    ...') without its 'not started fresh on request ORDER: ' head and without its absolute tails ('it is never applied
+    later', 'nothing was ended'), which speak for the order and may be false where another request acts on it. None
+    where REFUSAL is not the act's own refusal for NAME, or where words that speak for the order would remain."""
+    head = f'refused: {name}: '
+    if not isinstance(refusal, str) or not refusal.startswith(head):
+        return None
+    reason = re.sub(r'^not started fresh on request [A-Za-z0-9._-]+: ', '', refusal[len(head):].strip())
+    for tail in ('; it is never applied later', '; nothing was ended'):
+        if tail in reason:
+            reason = reason[:reason.index(tail)]
+    reason = reason.strip().rstrip('.;')
+    if not reason or any(word in reason for word in ABSOLUTE):
+        return None
+    return reason
 
 
 def _beside(service, name, order_id, own, refusal, *, began=None) -> str | None:
-    """The answer for a request the service refused (REFUSAL, its own words, already released and accounted as
-    before), where another request for the same order has acted or may still act on it (order_outcome): the order's
-    outcome first, and REFUSAL kept whole as the last line, so that no absolute refusal stands while another act may
-    still land, and the refusal stays apart from the order's outcome (kept_refusal reads it back for its accounting).
-    Started: taken_line (exit 0). Failed: 'failed:' (exit 4). Under way, unsettled, waiting, unreadable, ambiguous or
-    mismatched: 'unknown:' (exit 3), naming the read-only lookup with this request's queue name (OWN, left out of the
-    queue reading). None where nothing else is on record or queued, another request was refused too, or no such order
-    to this seat is in the store: then REFUSAL is the whole answer. BEGAN, for a refusal inside the window: a done or
-    failed use counts as another request's only where it began before this act did."""
+    """The answer for a submission the service refused (REFUSAL, its own words, already released and accounted as
+    before), where another request for the same order has acted or may still act on it (order_outcome). The whole
+    answer then speaks of the order only by its outcome and of this submission only by its own refusal reason, scoped
+    to it (submission_reason): never 'never applied later', 'nothing was ended' or 'not started fresh' for an order
+    that started or still may. Started: taken_line (exit 0). Failed: 'failed:' (exit 4). Under way, unsettled,
+    waiting, unreadable, ambiguous or mismatched: 'unknown:' (exit 3), naming the read-only lookup with this
+    submission's queue name (OWN, left out of the queue reading). The last line keeps the reason, which kept_refusal
+    reads back for the refusal's accounting. None where nothing else is on record or queued, another request was
+    refused too, or no such order to this seat is in the store: then REFUSAL, standing alone, is the whole answer.
+    BEGAN, for a refusal inside the window: a done or failed use counts as another request's only where it began
+    before this act did."""
     try:
         found = order_outcome(service.runtime, name, order_id, exclude={own} if own else (),
                               store=getattr(service, 'store', None))
@@ -2034,28 +2093,32 @@ def _beside(service, name, order_id, own, refusal, *, began=None) -> str | None:
     if (began is not None and found.state in ('started', 'failed')
             and not _begun_before(service.runtime, found, began)):
         return None  # this act's own record, not another request's: its refusal is the whole answer
+    reason = submission_reason(name, refusal) or 'the service refused it'
     lookup = lookup_command(name, found, own)
     tail = f'; {lookup} reads its outcome' if lookup else ''
+    last = f'{SUBMISSION_REFUSED}{reason}.'
     if found.state == 'started':
-        return f'{taken_line(name, order_id)}\n{NOT_APPLIED[0].upper()}{NOT_APPLIED[1:]}. {found.words}.\n{refusal}'
+        return f'{taken_line(name, order_id)}\nThis submission was not applied. {found.words}.\n{last}'
     word = 'failed' if found.state == 'failed' else 'unknown'
-    return f'{word}: {name}: {NOT_APPLIED}; {found.words}{tail}\n{refusal}'
+    return f'{word}: {name}: {NOT_APPLIED}; {found.words}{tail}\n{last}'
 
 
 def kept_refusal(name, answer) -> str | None:
-    """The service's own refusal of a request, read back from its answer for the refusal's accounting: the answer
-    itself where it is one ('refused: NAME: '), or the last line of an answer _beside made (the order's outcome first),
-    where that line is one; else None."""
+    """The service's own refusal of a submission, read back from its answer for the refusal's accounting: the answer
+    itself where it is one ('refused: NAME: '), or, from an answer _beside made (the order's outcome first), the
+    refusal its last line scopes to the submission, in the act's own form ('refused: NAME: REASON'), which classifies
+    as the refusal alone does; else None."""
     if not isinstance(answer, str) or not isinstance(name, str):
         return None
-    head = f'refused: {name}: '
-    if answer.startswith(head):
+    if answer.startswith(f'refused: {name}: '):
         return answer
     lines = answer.split('\n')
     first = lines[0]
     made = (first.startswith(f'{name} was started fresh on request ') and first.endswith(' by another request.')
             or first.startswith((f'failed: {name}: {NOT_APPLIED}', f'unknown: {name}: {NOT_APPLIED}')))
-    return lines[-1] if made and len(lines) > 1 and lines[-1].startswith(head) else None
+    if not made or len(lines) < 2 or not lines[-1].startswith(SUBMISSION_REFUSED):
+        return None
+    return f'refused: {name}: {lines[-1][len(SUBMISSION_REFUSED):].rstrip(".")}'
 
 
 def _begun_before(runtime, found, began) -> bool:

@@ -30,7 +30,16 @@ OWN = '060700-refresh-41'
 OTHER = '060701-refresh-42'
 TAKEN_LINE = f'{SEAT} was started fresh on request {ORDER} by another request.'
 LOOKUP = f'qd refresh {SEAT} {ORDER} --outcome'
-NOT_APPLIED = "This request was not applied; the service's own refusal of it is the last line."
+NOT_APPLIED = 'This submission was not applied.'
+SCOPED = handoff_refresh.SUBMISSION_REFUSED  # "This submission's own refusal by the service: "
+ABSOLUTE = ('never applied later', 'nothing was ended', 'not started fresh')
+
+
+def no_absolute(text):
+    """Nothing in the whole of TEXT speaks for the order in absolute words: never applied later, nothing ended, or not
+    started (fresh), anywhere in it."""
+    found = [word for word in ABSOLUTE if word in text]
+    assert not found, (found, text)
 
 
 def refused(order=ORDER, why='the service did not take up this refresh within 90 s'):
@@ -39,6 +48,7 @@ def refused(order=ORDER, why='the service did not take up this refresh within 90
 
 
 LATE = refused()
+SCOPED_LATE = f'{SCOPED}the service did not take up this refresh within 90 s.'  # the same refusal, this submission's
 EARLIER = refused(why='an earlier request for it stood before this refresh, so the service did not take it')
 PASSED = refused(why='the service passed this refresh over at a pause between duties')
 
@@ -120,8 +130,13 @@ def test_the_recorded_two_requests_one_start_and_no_false_refusal(lane):
     first, outcome_line, refusal = said.split('\n')
     assert first == TAKEN_LINE and outcome_line.startswith(NOT_APPLIED)
     assert HANDOFF in outcome_line and "by the ship on synthetic-systems's request" in outcome_line
-    assert refusal == LATE, "the service's own refusal, kept whole and apart, as the last line"
-    assert 'nothing was ended' not in first + outcome_line and TAKEN not in said
+    assert refusal == SCOPED_LATE, "this submission's own refusal reason, scoped to it"
+    no_absolute(said)  # the whole answer: the order started
+    assert TAKEN not in said
+    assert handoff_refresh.kept_refusal(SEAT, said) == (f'refused: {SEAT}: the service did not take up this refresh '
+                                                        'within 90 s'), 'its accounting reads the refusal back'
+    from quarterdeck import refused_fresh
+    assert refused_fresh.classify(None, handoff_refresh.kept_refusal(SEAT, said)) == refused_fresh.classify(None, LATE)
     assert [kind for kind, _ in svc.answered] == ['refresh'], 'one answer, and no act reached for it'
     assert record.read_bytes() == before and [u['phase'] for u in handoff_refresh.records(svc.runtime)] == ['done']
 
@@ -198,12 +213,15 @@ def test_a_refusal_inside_the_window_is_kept_whole_beside_the_order_s_outcome(la
         assert said == ALREADY
         return
     lines = said.split('\n')
-    assert lines[-1] == ALREADY, 'the refusal kept whole, apart from the order outcome'
-    assert handoff_refresh.kept_refusal(SEAT, said) == ALREADY, 'so its accounting reads it as before'
+    assert lines[-1] == f'{SCOPED}order already used.', 'the refusal reason, scoped to this submission'
+    no_absolute(said)
+    assert handoff_refresh.kept_refusal(SEAT, said) == f'refused: {SEAT}: order already used'
+    from quarterdeck import refused_fresh
+    assert refused_fresh.classify(None, handoff_refresh.kept_refusal(SEAT, said)) == refused_fresh.classify(None, ALREADY)
     if expected == 'taken':
         assert lines[0] == TAKEN_LINE and lines[1].startswith(NOT_APPLIED)
     else:
-        assert lines[0].startswith(f"{expected}: {SEAT}: this request was not applied; the service's own refusal")
+        assert lines[0].startswith(f'{expected}: {SEAT}: this submission was not applied; ')
         assert f'{LOOKUP} --request {OWN}' in lines[0], 'never an absolute refusal while another act may still land'
 
 
@@ -288,20 +306,23 @@ def test_an_expired_request_says_its_order_s_outcome(lane, case, prefix, words):
         assert words in said, said
     if words is not None:
         first, *_, last = said.split('\n')
-        assert last == LATE, "the service's own refusal, kept whole as the last line"
-        assert 'nothing was ended' not in first and 'never applied later' not in first
+        assert last == SCOPED_LATE, "this submission's own refusal reason, scoped to it"
+        no_absolute(said)  # the whole answer, while the order started, failed or another act may still land
         if prefix.startswith(('unknown:', 'failed:')):
             assert f'{LOOKUP} --request {OWN}' in first
     assert 'synthetic-oddly-named' not in said, 'a queue name outside its form is never shown'
 
 
-@pytest.mark.parametrize('ahead, cause', [('earlier', EARLIER), ('unknown', PASSED)])
+@pytest.mark.parametrize('ahead, cause', [
+    ('earlier', f'{SCOPED}an earlier request for it stood before this refresh, so the service did not take it.'),
+    ('unknown', f'{SCOPED}the service passed this refresh over at a pause between duties.')])
 def test_a_passed_over_request_says_another_request_s_start(lane, ahead, cause):
     svc, clock = lane
     use(svc, 'done')
     said = expired_act(svc, clock, age=1.0, ahead=ahead)
     first, outcome_line, refusal = said.split('\n')
     assert first == TAKEN_LINE and outcome_line.startswith(NOT_APPLIED) and refusal == cause
+    no_absolute(said)
 
 
 # --- the lookup -----------------------------------------------------------------------------------------------------
@@ -469,17 +490,18 @@ ORDER_B = 'ord-20320405-0610-synthetic-systems-0d0e0x'
 REQUEST_B = message(ORDER_B, 'order', 'synthetic-systems', SEAT)
 
 
-def code(svc, order, request=OWN):
-    """The exit qd refresh SEAT ORDER --outcome --request REQUEST gives (cli.cmd_refresh), from the same two readings."""
+def reading(svc, order=ORDER, request=OWN):
+    """What qd refresh SEAT ORDER --outcome --request REQUEST prints and exits (cli.cmd_refresh uses exactly
+    handoff_refresh.lookup_reading on these two readings): (reply state, lines, exit)."""
     found = handoff_refresh.order_outcome(svc.runtime, SEAT, order, store=svc.store)
     answer = handoff_refresh.request_reply(svc.runtime, SEAT, found, request)
-    exit = found.exit
-    if found.state not in ('started', 'failed'):
-        if answer.state in ('applied', 'failed'):
-            exit = 0 if answer.state == 'applied' else 4
-        elif answer.state == 'refused' and found.state in ('none', 'refused'):
-            exit = 2
-    return answer.state, exit
+    lines, exit = handoff_refresh.lookup_reading(SEAT, found, answer)
+    return answer.state, '\n'.join(lines), exit
+
+
+def code(svc, order, request=OWN):
+    state, _, exit = reading(svc, order, request)
+    return state, exit
 
 
 @pytest.mark.parametrize('evidence, on_a, on_b', [
@@ -536,3 +558,62 @@ def test_retained_answers_cost_a_name_each_and_the_walk_has_a_bound(lane, monkey
     monkeypatch.setattr(handoff_refresh, 'SCAN_BOUND', 1000)
     found = lookup(svc)
     assert found.state == 'unreadable' and 'cannot be settled' in found.words, 'past the walk\'s bound: unknown'
+
+
+# --- the whole output: two requests, still waiting, the later lookup; contradictory evidence --------------------------
+
+def test_the_whole_answer_and_the_later_lookup_never_speak_for_the_order_absolutely(lane):
+    """The recorded two requests, in three moments, each read whole: (1) the other request still queued when this one
+    is refused past its window: unknown, the lookup named; (2) the lookup while it waits; (3) the lookup after the other
+    request started it. The submission's refusal is said as its own throughout, the genuine refusal is accounted, and
+    no line says the order was never applied, ended nothing or was not started."""
+    svc, clock = lane
+    queued(svc)
+    path = file_request(svc, clock, 'refresh', OWN, order=ORDER, why='compactions')
+    clock.now += 104.0
+    svc.requests()  # this submission, past its window, while the other request still waits
+    said = outcome(path)
+    assert said.startswith(f'unknown: {SEAT}: this submission was not applied; ') and said.endswith(SCOPED_LATE)
+    assert f'{LOOKUP} --request {OWN}' in said and f'waiting: {OTHER}' in said
+    no_absolute(said)
+    state, text, exit = reading(svc)
+    assert (state, exit) == ('unknown', 3) and SCOPED_LATE in text
+    no_absolute(text.replace('This reading filed and ended nothing.', ''))
+    use(svc, 'done')  # the other request takes it and starts the seat fresh
+    request_queue.settle(svc.runtime / 'requests' / f'{OTHER}.json', TAKEN_LINE)
+    state, text, exit = reading(svc)
+    assert exit == 0 and text.startswith(f'{SEAT}: request {ORDER}: started: ') and SCOPED_LATE in text
+    no_absolute(text)
+
+
+def test_a_genuine_refusal_standing_alone_is_shown_whole_by_the_lookup(lane):
+    svc, clock = lane
+    path = file_request(svc, clock, 'refresh', OWN, order=ORDER, why='compactions')
+    clock.now += 104.0
+    svc.requests()
+    assert outcome(path) == LATE, 'nothing else on record or queued: the refusal stands alone, whole'
+    state, text, exit = reading(svc)
+    assert (state, exit) == ('refused', 2) and LATE in text
+
+
+@pytest.mark.parametrize('answer, phase, expected', [
+    (f'{SEAT} started fresh on request {ORDER}.', None, ('applied', 3)),          # says started; no record
+    (TAKEN_LINE + '\nThis submission was not applied.', None, ('not-applied', 3)),  # says another started; no record
+    (f'failed: {SEAT}: the fresh start of {SEAT} on request {ORDER} failed', 'done', ('failed', 3)),
+    (f'{SEAT} started fresh on request {ORDER}.', 'failed', ('applied', 3)),
+    (f'{SEAT} started fresh on request {ORDER}.', 'done', ('applied', 0)),           # agrees: shown whole
+    (LATE, 'done', ('refused', 0)),                     # a submission refused while the order started: no contradiction
+])
+def test_contradictory_retained_evidence_stays_unknown(lane, answer, phase, expected):
+    svc, clock = lane
+    if phase is not None:
+        use(svc, phase)
+    path = file_request(svc, clock, 'refresh', OWN, order=ORDER, why='compactions')
+    request_queue.settle(path, answer)
+    state, text, exit = reading(svc)
+    assert (state, exit) == expected
+    if exit == 3:
+        assert 'disagree' in text and answer not in text, 'never shown as if it were the result'
+    if state == 'refused':
+        assert LATE not in text and SCOPED_LATE in text, 'the order started: the refusal is scoped, not shown whole'
+        no_absolute(text.replace('This reading filed and ended nothing.', ''))

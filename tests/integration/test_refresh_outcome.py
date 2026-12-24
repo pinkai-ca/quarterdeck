@@ -18,7 +18,7 @@ def queue(case):
     return sorted(path.name for path in folder.iterdir()) if folder.exists() else []
 
 
-def test_two_requests_on_one_order_start_it_once_and_the_late_one_says_so(ship, tmux, monkeypatch):
+def test_two_requests_on_one_order_start_it_once_and_the_late_one_says_so(ship, tmux, monkeypatch, capsys):
     case = Case(ship, tmux, monkeypatch)
     first = case.act()
     assert first.splitlines()[0] == handoff_refresh.started_line('worker-1', case.order.id), first
@@ -27,11 +27,24 @@ def test_two_requests_on_one_order_start_it_once_and_the_late_one_says_so(ship, 
     second = case.act(late=True)  # the other request, reached past its window after the first one's act
     head, outcome, refusal = second.split('\n')
     assert head == handoff_refresh.taken_line('worker-1', case.order.id)
-    assert outcome.startswith("This request was not applied; the service's own refusal of it is the last line.")
-    assert case.handoff.id in outcome and 'nothing was ended' not in head + outcome
-    assert refusal == (f'refused: worker-1: not started fresh on request {case.order.id}: the service did not take up '
-                       'this refresh within 90 s; it is never applied later; nothing was ended')
-    assert handoff_refresh.kept_refusal('worker-1', second) == refusal, 'its refusal is accounted as before'
+    assert outcome.startswith('This submission was not applied. ') and case.handoff.id in outcome
+    assert refusal == (f'{handoff_refresh.SUBMISSION_REFUSED}the service did not take up this refresh within 90 s.')
+    assert not [word for word in ('never applied later', 'nothing was ended', 'not started fresh') if word in second], (
+        'the whole answer: the order started')
+    assert handoff_refresh.kept_refusal('worker-1', second) == ('refused: worker-1: the service did not take up this '
+                                                                'refresh within 90 s'), 'its refusal is accounted'
+    # Retained under a request name, as the queue keeps an answer, the later lookup reads it whole and agrees.
+    from quarterdeck import request_queue
+    path = request_queue.enqueue(case.ship.runtime, 'refresh', dict(seat='worker-1', order=case.order.id,
+                                                                    why='compactions'), name='120000-refresh-11')
+    request_queue.settle(path, second)
+    monkeypatch.setattr(svcmod, 'alive', lambda runtime: (_ for _ in ()).throw(AssertionError('no service')))
+    capsys.readouterr()
+    code = cli.main(['refresh', 'worker-1', case.order.id, '--outcome', '--request', '120000-refresh-11'])
+    text = capsys.readouterr().out
+    assert code == 0 and 'started: ' in text and 'request 120000-refresh-11 was answered: not-applied' in text
+    assert not [word for word in ('never applied later', 'nothing was ended', 'not started fresh')
+                if word in text.replace('This reading filed and ended nothing.', '')], text
     assert case.now().launched().pid == started, 'one start: the late request ended nothing'
     assert [(use['order'], use['phase']) for use in case.uses()] == [(case.order.id, 'done')]
 
@@ -142,7 +155,8 @@ def test_a_reconciled_answer_keeps_the_refusal_accounting_of_a_person_s_seat(shi
                'within 90 s; it is never applied later; nothing was ended')
     data = dict(kind='refresh', seat='desk', order=case.order.id, why='asked')
     svcmod.Service.note_refused_fresh(case.service, data, {}, refusal)
-    reconciled = (f'unknown: desk: {handoff_refresh.NOT_APPLIED}; synthetic outcome\n{refusal}')
+    reconciled = (f'unknown: desk: {handoff_refresh.NOT_APPLIED}; synthetic outcome\n'
+                  f'{handoff_refresh.SUBMISSION_REFUSED}the service did not take up this refresh within 90 s.')
     svcmod.Service.note_refused_fresh(case.service, data, {}, reconciled)
     svcmod.Service.note_refused_fresh(case.service, data, {}, handoff_refresh.started_line('desk', case.order.id))
     assert len(recorded) == 2 and recorded[0] == recorded[1]
