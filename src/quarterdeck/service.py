@@ -3369,6 +3369,11 @@ class Service:
         if command is None:
             return (f"{name} written; {seat.harness.name} {version or '(version unknown)'} has no measured live form "
                     f"of {name}={value}: {later}{unchecked}")
+        hold = getattr(seat.harness, 'live_control_hold', None)  # declared by an adapter whose controls need it
+        if hold is not None and (missing := hold(control, value, version)) is not None:
+            # Named at once, idle or working, before any wait or transport: the declaration stands, nothing is typed,
+            # and nothing restarts the seat by itself.
+            return f"{name} held: {missing}; nothing typed and no restart: {later}{unchecked}"
         if self is not None:
             # A different consumed control owns the seat until its record settles or its deadline
             # expires. It must not be interleaved with a second transport.

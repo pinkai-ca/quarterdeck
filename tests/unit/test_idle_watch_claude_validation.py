@@ -53,6 +53,9 @@ class Case:
         self.record = tmp_path / 'record-hazel.jsonl'
         self.session = 'session-hazel'
         self.harness = ClaudeHarness()
+        # The control reads here as one consumer of the idle proof: its version binding (live_control_hold, which
+        # holds this launch's unknown version by name) is proved on its own in test_claude_live_control_hold.
+        monkeypatch.setattr(self.harness, 'live_control_hold', lambda *args: None)
         self.watches: list[subprocess.Popen] = []
         self.actions: list[str] = []
         self.launch(os.getpid(), self.base)

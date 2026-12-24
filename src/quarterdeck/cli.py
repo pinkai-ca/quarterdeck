@@ -1681,6 +1681,11 @@ def apply_control(ship: shipmod.Ship, seat: seatmod.Seat, key: str, value: str, 
                 f"  {key} written; {seat.name} is down, so qd up {seat.name} applies it")
     if fresh_only and command is None:
         return f"  {key} written; {seat.name}'s program has no measured live form of {key}={value}: {later}"
+    hold = getattr(seat.harness, 'live_control_hold', None)  # declared by an adapter whose controls need it
+    if hold is not None and (missing := hold(control, value, seat.harness.running_version(seat))) is not None:
+        # Held by name before the service is asked: nothing queued, typed or restarted.
+        return (f"  {key} written; its live change is held: {missing}; nothing typed and no restart: "
+                f"{later if fresh_only else f'qd restart {seat.name} applies it'}")
     word = {'on_operator_word': True} if operator_word else {}  # recorded with the act, for the service to prove
     return "  " + service.request(ship.runtime, "control", seat=seat.name, name=key, value=value, **actor_field(),
                                   **word)

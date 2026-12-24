@@ -6597,6 +6597,22 @@ class ClaudeHarness(Harness):
         return ControlContext(version, value, display['display'], screen_reader_off=True, focused=True,
                               composer_hidden=True, cursor_visible=False, yes_highlighted=True, scope=scope)
 
+    def live_control_hold(self, control: Control, value: str, version: str | None) -> str | None:
+        """Why a live change of CONTROL to VALUE on the running VERSION is held, naming the binding it lacks; None
+        where the live path may go on. qd set and the service ask it before a seat is waited for or a transport is
+        made, so a binding that cannot come is never waited on and its command never typed. Only this adapter declares
+        it (read with getattr, so no other adapter and no shared reader file changes).
+
+        A live model or effort change is bound only on the versions whose request, display, answer and confirmation
+        were measured on the launch and its record (CONTROL_VERSIONS: 2.1.331's request-bound forms, 2.1.317's own).
+        Every other version, an unknown one included, holds by name: no admitted release binds these gates
+        (claude_eligibility.HELD_GATES), and nothing is credited by version alone or by a value already current."""
+        if control.name not in ('model', 'effort') or version in CONTROL_VERSIONS:
+            return None
+        measured = ' and '.join(sorted(CONTROL_VERSIONS))
+        return (f"Claude Code {version or '(version unknown)'} has no bound live {control.name} control: its request, "
+                f"display, answer and confirmation are bound to the launch and record only on {measured}")
+
     def control_target(self, control: Control, value: str, version: str | None) -> str | None:
         if control.name == 'model' and version in CONTROL_VERSIONS:
             return self.model_identity(value, version=version)
