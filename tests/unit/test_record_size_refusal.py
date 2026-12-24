@@ -393,3 +393,94 @@ def test_with_no_record_size_request_no_self_order_is_presented_as_the_handoff(r
     assert 'Synthetic note that is no handoff' not in r.launches[-1][-1]
     assert f'qd > no handoff carried: {missing}' in r.launches[-1][-1]
     assert any(f'No handoff was carried: {missing}' in body for body in notices(r))
+
+
+# -- the proof read again under the start's own admission: the gap before it --------------------------------------
+
+
+def in_the_gap(r, monkeypatch, act):
+    """Run ACT once, just before the start takes its post admission: after the tick's proof, before anything ends."""
+    admit, done = r.seat._admit_transition, []
+
+    def admitted():
+        if not done:
+            done.append(act())
+        return admit()
+
+    monkeypatch.setattr(r.seat, '_admit_transition', admitted)
+    return done
+
+
+def close(r, handoff):
+    """The seat reports on its own handoff order: it is no longer open to carry."""
+    r.svc.store.new('report', 'worker', 'worker', 'Synthetic notes no longer needed', re=handoff.id)
+
+
+def test_a_renewal_in_the_gap_holds_the_staged_start_and_the_next_pass_carries_it(staged, monkeypatch):
+    r = staged
+    handoff = reported(r)
+    done = in_the_gap(r, monkeypatch, lambda: renew(r))
+    before = fresh_handoff.load(r.svc.runtime, 'worker')
+    r.svc.fresh_handoffs()
+    [renewed] = done
+    assert not r.launches and 'its proof changed before the start' in shown(r.svc)
+    assert f'its newest report now names {renewed.short}' in shown(r.svc)
+    assert fresh_handoff.load(r.svc.runtime, 'worker') == before, 'its claim is put back as it was'
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1 and renewed.body in r.launches[-1][-1] and handoff.body not in r.launches[-1][-1]
+
+
+def test_a_closure_in_the_gap_holds_the_staged_start_and_substitutes_nothing(staged, monkeypatch):
+    r = staged
+    handoff = reported(r)
+    in_the_gap(r, monkeypatch, lambda: close(r, handoff))
+    r.svc.fresh_handoffs()
+    assert not r.launches and 'its proof changed before the start' in shown(r.svc)
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'waiting'
+    r.svc.fresh_handoffs()  # proved again: the newest report names no open handoff, a refusal like any other
+    assert not r.launches and fresh_handoff.NOT_OPEN in shown(r.svc) and len(told(r)) == 1
+
+
+def test_a_busy_admission_still_puts_the_claim_back(staged, monkeypatch):
+    from quarterdeck.seat import TransitionBusy
+    r = staged
+    reported(r)
+    before = fresh_handoff.load(r.svc.runtime, 'worker')
+
+    def busy():
+        raise TransitionBusy('synthetic busy admission')
+
+    monkeypatch.setattr(r.seat, '_admit_transition', busy)
+    r.svc.fresh_handoffs()
+    assert not r.launches and fresh_handoff.load(r.svc.runtime, 'worker') == before
+
+
+@pytest.mark.parametrize('event', ['a renewal', 'a closure'])
+def test_a_stopped_restart_at_the_tick_decides_its_handoff_under_admission(staged, monkeypatch, event):
+    r = staged
+    handoff = reported(r)
+    fresh_handoff.request(r.seat, reason='synthetic restart', expected_launch=r.seat.launched(), service=r.svc,
+                          restart=True, immediate=False)
+    monkeypatch.setattr(fresh_handoff, '_unavailable', lambda *a: True)
+    done = in_the_gap(r, monkeypatch, (lambda: renew(r)) if event == 'a renewal' else (lambda: close(r, handoff)))
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1 and handoff.body not in r.launches[-1][-1]
+    if event == 'a renewal':
+        assert done[0].body in r.launches[-1][-1], 'the newest proof, read under admission'
+    else:
+        missing = f'the newest handoff report on {r.order.short} names no open handoff of its own on it'
+        assert f'qd > no handoff carried: {missing}' in r.launches[-1][-1]
+        assert any(f'No handoff was carried: {missing}' in body for body in notices(r))
+    assert shown(r.svc) is None, 'no new hold on this route'
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_an_absent_record_pin_is_no_proof_and_no_other_record_stands_for_it(staged, monkeypatch, route):
+    r = staged
+    handoff = reported(r)
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    fresh_handoff.save(r.svc.runtime, 'worker', {**data, 'record': None})  # no record was pinned when it was asked
+    take(r, route, monkeypatch)
+    missing = f'the record handoff {handoff.short} was asked on was not pinned'
+    assert handoff.body not in r.launches[-1][-1] and f'qd > no handoff carried: {missing}' in r.launches[-1][-1]
+    assert any(f'No handoff was carried: {missing}' in body for body in notices(r))

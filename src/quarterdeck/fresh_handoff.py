@@ -262,22 +262,23 @@ def _reported_handoff(store, order):
     return report, None
 
 
-def _carried_handoff(store, seat, data):
-    """For a start that takes no idle proof (a spent seat's immediate move, the restart of a stopped launch): the
-    exact handoff the record-size request on this launch proves, while it still counts, as (handoff, None); else
-    (None, the words naming the missing handoff). Never another self-order, and no hold: the start goes on with its
-    open index alone."""
-    raw = data.get('order') if data.get('record_size') else None
-    if not isinstance(raw, str):
-        return None, 'no record-size handoff was asked on this launch'
-    order = compaction.decode(raw)
-    result = _reported_handoff(store, order)
+def _proof_now(store, seat, data, order, *, pinned):
+    """(handoff, None) or (None, the words naming what is missing), read afresh under the start's own post admission,
+    so that no report or closure can land after it: the newest report on ORDER names the seat's own open handoff, its
+    record is the one the handoff was asked on, and that handoff still counts in the record's last completed turn.
+    PINNED: no record pinned when the handoff was asked is no proof, and no other record is found to stand for it.
+    Otherwise (the staged proof's own rule, _readiness) an unpinned record is not compared."""
+    with post.suspend_reading():  # never a snapshot taken earlier in the pass
+        result = _reported_handoff(store, order)
     if result is None:
         return None, f'no handoff was reported on {order.short}'
     report, handoff = result
     if handoff is None:
         return None, f'the newest handoff report on {order.short} names no open handoff of its own on it'
-    if data['record'] is not None and _current_record(seat) != data['record']:
+    if data['record'] is None:
+        if pinned:
+            return None, f'the record handoff {handoff.short} was asked on was not pinned'
+    elif _current_record(seat) != data['record']:
         return None, f'handoff {handoff.short} was posted in a record that is no longer its own'
     try:
         state = idle.reading(seat).state
@@ -289,6 +290,17 @@ def _carried_handoff(store, seat, data):
         why = 'the seat took input after it' if _stale(state, handoff, report) else 'its posting turn is not proved'
         return None, f'handoff {handoff.short} no longer counts: {why}'
     return handoff, None
+
+
+def _carried_handoff(store, seat, data):
+    """For a start that takes no idle proof (a spent seat's immediate move, the restart of a stopped launch): the
+    exact handoff the record-size request on this launch proves, while it still counts, as (handoff, None); else
+    (None, the words naming the missing handoff). Never another self-order, and no hold: the start goes on with its
+    open index alone. Asked only under the start's own post admission (_start)."""
+    raw = data.get('order') if data.get('record_size') else None
+    if not isinstance(raw, str):
+        return None, 'no record-size handoff was asked on this launch'
+    return _proof_now(store, seat, data, compaction.decode(raw), pinned=True)
 
 
 def _notice(store, seat, data, text):
@@ -320,40 +332,56 @@ def _start(service, seat, store, data, *, previous, unable=False, pool=None, enc
     """Start the new conversation, carrying HANDOFF (its id) in full where the proof named one: that very order, never
     the newest self-order in its place, and not started where it cannot be carried (Seat.bound_handoff). With none
     named (an immediate move, a stopped launch's restart), it carries the record-size request's proved handoff while
-    it still counts, or none, and its notice and opening name the missing handoff (_carried_handoff). ``previous``
+    it still counts, or none, and its notice and opening name the missing handoff (_carried_handoff). Both are decided
+    under the start's own post admission (decided), where a staged proof that changed holds. ``previous``
     is the handoff file as it was before this start claimed it (None: no file): a post busy for the whole wait ends
     nothing, so the claim goes back to exactly that and the busy is raised for the caller to wait a pass, with no
     failure saved and no notice sent."""
     runtime, name = seat.ship.runtime, seat.name
-    missing = None
-    if handoff is None:  # no idle proof named one: only the record-size request's proved handoff, or none
-        proved, missing = _carried_handoff(store, seat, data)
-        handoff = proved.id if proved is not None else None
     explanation = data['reason']
     if unable:
         explanation += ' and its old program could no longer run'
-    note = f'{name} {resume_target.NEW_CONVERSATION} because {explanation}.'
-    if missing is not None:
-        note += f' No handoff was carried: {missing}; it starts with its open messages alone.'
     returning = data.get('return_from') is not None
+    words = []  # the start's notice, once its handoff is decided under admission
+
+    def restore():
+        if previous is None:
+            path(runtime, name).unlink(missing_ok=True)
+        else:
+            save(runtime, name, previous)
+
+    def decided():
+        """Under the start's own post admission, before anything ends: the handoff to carry and the missing words.
+        A staged proof that no longer names the same handoff holds, its claim put back, and is never replaced here."""
+        if handoff is None:  # no idle proof named one: only the record-size request's proved handoff, or none
+            proved, missing = _carried_handoff(store, seat, data)
+            return (proved.id if proved is not None else None), missing
+        proved, why = _proof_now(store, seat, data, compaction.decode(data['order']), pinned=False)
+        if proved is None or proved.id != handoff:
+            restore()
+            changed = why if proved is None else f'its newest report now names {proved.short}'
+            raise ShipError(f'{name}: its fresh start on handoff {handoff} is held: its proof changed before the '
+                            f'start ({changed}); the next pass proves it again')
+        return handoff, None
 
     def begin():
         with seat._transition():
             try:
                 seat._admit_transition()  # before anything is cleared or ended
             except TransitionBusy:
-                if previous is None:
-                    path(runtime, name).unlink(missing_ok=True)
-                else:
-                    save(runtime, name, previous)
+                restore()
                 raise
-            return started()
+            return started(*decided())
 
-    def started():
+    def started(carried, missing):
+        note = f'{name} {resume_target.NEW_CONVERSATION} because {explanation}.'
+        if missing is not None:
+            note += f' No handoff was carried: {missing}; it starts with its open messages alone.'
+        words.append(note)
         if data.get('pool') is not None:
             _clear_move_alarm(runtime, name)
         try:
-            seat._staged_handoff, seat.bound_handoff, seat.missing_handoff = True, handoff, missing
+            seat._staged_handoff, seat.bound_handoff, seat.missing_handoff = True, carried, missing
             try:
                 proof = seat._fresh_on_pool(pool) if pool is not None else seat._fresh()
             finally:
@@ -390,7 +418,7 @@ def _start(service, seat, store, data, *, previous, unable=False, pool=None, enc
                                      explicit=explicit, pool_once=data.get('pool_once', False),
                                      selected_pool=pool if data.get('explicit_act', True) and not returning else None):
             proof = begin()
-    return f'{proof}\n{note}'
+    return f'{proof}\n{words[0]}'
 
 
 def _interrupted(service, seat, data):
