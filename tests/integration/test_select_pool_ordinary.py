@@ -5,7 +5,8 @@ import tomllib
 
 import pytest
 
-from quarterdeck import cli, drill, idle, ledger, post, quota, record_owner, request_queue, service, ship as shipmod, trusted_files
+from quarterdeck import (cli, drill, idle, ledger, post, quota, record_owner, request_queue, service,
+                         service_wait, ship as shipmod, trusted_files)
 from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.harness.synthetic_control import Rendezvous, events
@@ -212,11 +213,15 @@ def test_automatic_fallback_remains_eligible_to_return(ship, tmux, capsys):
     turn(seat, tmux, 'initial turn for automatic fallback')
     wait_for(lambda: at_rest(seat))
     record = seat.record()
+    # The service does not watch direct usage writes. Allow one quiet interval after each write
+    # plus 2 s for the move. The return including relaunch measured about 1.1 s.
     allowance(ship, 1.0)
-    paid = wait_for(lambda: (launch := decided(current)) and launch.pool == 'paid' and launch)
+    paid = wait_for(lambda: (launch := decided(current)) and launch.pool == 'paid' and launch,
+                    seconds=service_wait.PACE + 2.0)
     assert paid.pool_selected is None and current().record() == record
     allowance(ship, 0.0)
-    restored = wait_for(lambda: (launch := decided(current)) and launch.pool == 'fake' and launch)
+    restored = wait_for(lambda: (launch := decided(current)) and launch.pool == 'fake' and launch,
+                        seconds=service_wait.PACE + 2.0)
     assert restored.resume == paid.resume and current().record() == record
 
 
