@@ -1951,7 +1951,8 @@ def request_reply(runtime, seat, outcome, request) -> RequestReply:
     named = set(re.findall(r'request (ord-[A-Za-z0-9-]+)', text))
     if not named <= set(forms):
         return RequestReply('mismatched', f'the answer of request {request} names another request')
-    states = ((started_line(seat, outcome.order), 'applied'), (taken_line(seat, outcome.order), 'not-applied'))
+    states = [(line(seat, form), word) for form in forms
+              for line, word in ((started_line, 'applied'), (taken_line, 'not-applied'))]  # as the act was given it
     state = next((word for line, word in states if first == line), None)
     if state is None:
         state = next((word for prefix, word in (('refused', 'refused'), ('failed', 'failed'), ('unknown', 'unknown'))
@@ -1979,6 +1980,8 @@ def _beside(service, name, order_id, own, cause, *, began=None, refusal=None) ->
                               store=getattr(service, 'store', None))
     except Exception:  # the lookup itself failed: the result is not known, never a refusal
         found = OrderOutcome('unreadable', f'the records of request {order_id} could not be read')
+    if found.order is None and found.state in ('none', 'mismatched'):
+        return None  # no such order to this seat in the store: no request can act on it, so this refusal stands
     if began is not None:
         if found.state not in ('started', 'failed', 'unreadable', 'mismatched'):
             return None  # nothing begun before this act is on record: its own refusal stands

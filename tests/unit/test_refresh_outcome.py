@@ -408,3 +408,18 @@ def test_a_queued_request_for_another_order_or_a_name_outside_the_form_is_declin
     assert reply(svc).state == 'mismatched'
     assert reply(svc, '../outside').state == 'unreadable'
     assert reply(svc, 'synthetic-refresh').state == 'unreadable'
+
+
+@pytest.mark.parametrize('store', ['empty', 'to another seat'])
+def test_an_order_no_request_can_act_on_keeps_the_genuine_refusal(lane, store):
+    svc, clock = lane
+    queued(svc)  # even beside a request for it: the act refuses an order the store does not prove to this seat
+    svc.store = Store() if store == 'empty' else Store(message(ORDER, 'order', 'synthetic-systems', 'synthetic-other'))
+    assert expired_act(svc, clock) == LATE
+
+
+def test_an_answer_to_a_request_filed_by_the_short_id_binds_itself_too(lane):
+    svc, clock = lane
+    path = file_request(svc, clock, 'refresh', OWN, order=SHORT, why='compactions')
+    request_queue.settle(path, f'{SEAT} was started fresh on request {SHORT} by another request.\nsynthetic')
+    assert reply(svc).state == 'not-applied'
