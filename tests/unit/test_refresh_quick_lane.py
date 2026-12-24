@@ -14,12 +14,13 @@ from quarterdeck import handoff_refresh, post, request_queue, service, servicect
 BASE = datetime(2032, 4, 5, 6, 7, tzinfo=timezone.utc)
 SEAT = 'synthetic-seat'
 TAKEN = 'refused: synthetic: its act was reached within the window'
-LATE = (f'refused: {SEAT}: the service did not take up this refresh within 90 s; it is never applied later; '
+ASKED = 'not started fresh on request ord-synthetic: '  # each refusal names its order (handoff_refresh.act)
+LATE = (f'refused: {SEAT}: {ASKED}the service did not take up this refresh within 90 s; it is never applied later; '
         'nothing was ended')
-EARLIER = (f'refused: {SEAT}: an earlier request for it stood before this refresh, so the service did not take it; it '
-           'is never applied later; nothing was ended')
-PASSED = (f'refused: {SEAT}: the service passed this refresh over at a pause between duties; it is never applied '
-          'later; nothing was ended')
+EARLIER = (f'refused: {SEAT}: {ASKED}an earlier request for it stood before this refresh, so the service did not take '
+           'it; it is never applied later; nothing was ended')
+PASSED = (f'refused: {SEAT}: {ASKED}the service passed this refresh over at a pause between duties; it is never '
+          'applied later; nothing was ended')
 LONG, LONG_SECONDS, SHORT_SECONDS = 'deliveries', 41.0, 0.25  # 41 s: the longest single duty measured on 2 Dec
 # The pass's duties in their order (Service._tick_steps); 'requests', the full request step, runs for real.
 STEPS = ('server_recovery', 'relaunch_intents', 'reconcile', 'file_drops', 'groups', 'fleet_post', 'inboxes', 'views',

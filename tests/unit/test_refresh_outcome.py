@@ -19,7 +19,7 @@ import pytest
 from quarterdeck import handoff_refresh, post, request_queue
 from quarterdeck.ship import ShipError
 
-from .test_refresh_quick_lane import BASE, LATE, SEAT, TAKEN, file_request, outcome, world  # noqa: F401
+from .test_refresh_quick_lane import BASE, SEAT, TAKEN, file_request, outcome, world  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -30,6 +30,17 @@ OWN = '060700-refresh-41'
 OTHER = '060701-refresh-42'
 TAKEN_LINE = f'{SEAT} was started fresh on request {ORDER} by another request.'
 LOOKUP = f'qd refresh {SEAT} {ORDER} --outcome'
+NOT_APPLIED = "This request was not applied; the service's own refusal of it is the last line."
+
+
+def refused(order=ORDER, why='the service did not take up this refresh within 90 s'):
+    """The act's own refusal of an expired or passed-over request: it names its order."""
+    return f'refused: {SEAT}: not started fresh on request {order}: {why}; it is never applied later; nothing was ended'
+
+
+LATE = refused()
+EARLIER = refused(why='an earlier request for it stood before this refresh, so the service did not take it')
+PASSED = refused(why='the service passed this refresh over at a pause between duties')
 
 
 class Store:
@@ -106,11 +117,11 @@ def test_the_recorded_two_requests_one_start_and_no_false_refusal(lane):
     clock.now += 104.0  # the other request's act held the service from 20:16:36 to 20:18:01
     svc.requests()
     said = outcome(path)
-    first, rest = said.split('\n', 1)
-    assert first == TAKEN_LINE
-    assert rest.startswith('This request was not applied: the service did not take it up within 90 s. ')
-    assert HANDOFF in rest and "by the ship on synthetic-systems's request" in rest
-    assert 'never applied later' not in said and 'nothing was ended' not in said and TAKEN not in said
+    first, outcome_line, refusal = said.split('\n')
+    assert first == TAKEN_LINE and outcome_line.startswith(NOT_APPLIED)
+    assert HANDOFF in outcome_line and "by the ship on synthetic-systems's request" in outcome_line
+    assert refusal == LATE, "the service's own refusal, kept whole and apart, as the last line"
+    assert 'nothing was ended' not in first + outcome_line and TAKEN not in said
     assert [kind for kind, _ in svc.answered] == ['refresh'], 'one answer, and no act reached for it'
     assert record.read_bytes() == before and [u['phase'] for u in handoff_refresh.records(svc.runtime)] == ['done']
 
@@ -143,6 +154,10 @@ ALREADY = f'refused: {SEAT}: not started fresh on request {ORDER}: order already
     ('a use begun after this act began', 'kept'),
     ('no use at all', 'kept'),
     ('another refused before this act', 'kept'),
+    ('another request still queued', 'unknown'),
+    ('another start under way', 'unknown'),
+    ('another start unsettled', 'unknown'),
+    ('its record unreadable', 'unknown'),
 ])
 def test_a_refusal_inside_the_window_is_kept_whole_beside_the_order_s_outcome(lane, monkeypatch, case, expected):
     svc, clock = lane
@@ -152,6 +167,15 @@ def test_a_refusal_inside_the_window_is_kept_whole_beside_the_order_s_outcome(la
         use(svc, 'failed', at=BASE - timedelta(seconds=40))
     elif case == 'another refused before this act':
         use(svc, 'refused', at=BASE - timedelta(seconds=40), state='synthetic', unspent=True)
+    elif case == 'another request still queued':
+        queued(svc)
+    elif case == 'another start under way':
+        use(svc, 'starting', at=BASE - timedelta(seconds=40))
+    elif case == 'another start unsettled':
+        use(svc, 'starting', at=BASE - handoff_refresh.UNSETTLED_AFTER - timedelta(seconds=1))
+    elif case == 'its record unreadable':
+        handoff_refresh.folder(svc.runtime).mkdir(parents=True, exist_ok=True)
+        (handoff_refresh.folder(svc.runtime) / f'{ORDER}.json').write_text('not a use record\n')
 
     def claimed(service, seat, store, desk, name, order_id, why, **asked):
         if case == 'this act saved its own use and refused':
@@ -172,17 +196,21 @@ def test_a_refusal_inside_the_window_is_kept_whole_beside_the_order_s_outcome(la
     assert calls == ['release'], 'the refused act releases as before, whatever the answer says'
     if expected == 'kept':
         assert said == ALREADY
-    elif expected == 'taken':
-        first, rest = said.split('\n', 1)
-        assert first == TAKEN_LINE and rest.startswith(f'This request was not applied: the service refused it: {ALREADY}')
+        return
+    lines = said.split('\n')
+    assert lines[-1] == ALREADY, 'the refusal kept whole, apart from the order outcome'
+    assert handoff_refresh.kept_refusal(SEAT, said) == ALREADY, 'so its accounting reads it as before'
+    if expected == 'taken':
+        assert lines[0] == TAKEN_LINE and lines[1].startswith(NOT_APPLIED)
     else:
-        assert said.startswith(f'failed: {SEAT}: this request was not applied (the service refused it: {ALREADY})')
+        assert lines[0].startswith(f"{expected}: {SEAT}: this request was not applied; the service's own refusal")
+        assert f'{LOOKUP} --request {OWN}' in lines[0], 'never an absolute refusal while another act may still land'
 
 
 # --- an expired request beside each state of its order --------------------------------------------------------------
 
 @pytest.mark.parametrize('case, prefix, words', [
-    ('done', TAKEN_LINE, 'This request was not applied: the service did not take it up within 90 s.'),
+    ('done', TAKEN_LINE, NOT_APPLIED),
     ('done, under the short id', TAKEN_LINE, HANDOFF),
     ('failed', f'failed: {SEAT}: this request was not applied', 'failed and is not tried again by itself'),
     ('starting', f'unknown: {SEAT}: this request was not applied', 'is under way'),
@@ -258,19 +286,22 @@ def test_an_expired_request_says_its_order_s_outcome(lane, case, prefix, words):
         assert said == LATE, 'the genuine refusal: nothing else is on record or queued'
     else:
         assert words in said, said
-    if prefix.startswith(('unknown:', 'failed:')):
-        assert f'{LOOKUP} --request {OWN}' in said and 'nothing was ended' not in said and 'never applied later' not in said
+    if words is not None:
+        first, *_, last = said.split('\n')
+        assert last == LATE, "the service's own refusal, kept whole as the last line"
+        assert 'nothing was ended' not in first and 'never applied later' not in first
+        if prefix.startswith(('unknown:', 'failed:')):
+            assert f'{LOOKUP} --request {OWN}' in first
     assert 'synthetic-oddly-named' not in said, 'a queue name outside its form is never shown'
 
 
-@pytest.mark.parametrize('ahead, cause', [('earlier', 'an earlier request for it stood before it'),
-                                          ('unknown', 'the service passed it over at a pause between duties')])
+@pytest.mark.parametrize('ahead, cause', [('earlier', EARLIER), ('unknown', PASSED)])
 def test_a_passed_over_request_says_another_request_s_start(lane, ahead, cause):
     svc, clock = lane
     use(svc, 'done')
     said = expired_act(svc, clock, age=1.0, ahead=ahead)
-    first, rest = said.split('\n', 1)
-    assert first == TAKEN_LINE and rest.startswith(f'This request was not applied: {cause}. ')
+    first, outcome_line, refusal = said.split('\n')
+    assert first == TAKEN_LINE and outcome_line.startswith(NOT_APPLIED) and refusal == cause
 
 
 # --- the lookup -----------------------------------------------------------------------------------------------------
@@ -386,9 +417,16 @@ def test_a_late_pre_use_refusal_is_read_back_by_its_own_request_never_from_absen
 @pytest.mark.parametrize('answer, state, shown', [
     (f'{SEAT} started fresh on request {ORDER}.\nsynthetic proof', 'applied', True),
     (TAKEN_LINE + '\nThis request was not applied: synthetic.', 'not-applied', True),
-    (f'failed: {SEAT}: synthetic', 'failed', True),
-    (f'unknown: {SEAT}: synthetic', 'unknown', True),
+    (f'failed: {SEAT}: the fresh start of {SEAT} on request {ORDER} failed', 'failed', True),
+    (f'unknown: {SEAT}: the fresh start of {SEAT} on request {ORDER} is under way', 'unknown', True),
     (request_queue.RESTART_SETTLEMENT, 'settled', True),
+    # an answer from before refusals named their order: whatever its first line, its result is unknown
+    (f'refused: {SEAT}: the service did not take up this refresh within 90 s; it is never applied later; nothing was '
+     'ended', 'unbound', False),
+    (f'failed: {SEAT}: synthetic', 'unbound', False),
+    (refused('ord-20320405-0610-synthetic-systems-0d0e0x'), 'mismatched', False),
+    (f'refused: {SEAT}: not started fresh on request {ORDER}: synthetic; request '
+     'ord-20320405-0610-synthetic-systems-0d0e0x too; nothing was ended', 'mismatched', False),
     ('refused: synthetic-other-seat: synthetic; nothing was ended', 'unbound', False),
     (f'refused: {SEAT}: not started fresh on request ord-20320405-0700-synthetic-nobody-99999x: synthetic', 'mismatched',
      False),
@@ -423,3 +461,78 @@ def test_an_answer_to_a_request_filed_by_the_short_id_binds_itself_too(lane):
     path = file_request(svc, clock, 'refresh', OWN, order=SHORT, why='compactions')
     request_queue.settle(path, f'{SEAT} was started fresh on request {SHORT} by another request.\nsynthetic')
     assert reply(svc).state == 'not-applied'
+
+
+# --- two orders for one seat; an ambiguous short id; the walk's bounds -----------------------------------------------
+
+ORDER_B = 'ord-20320405-0610-synthetic-systems-0d0e0x'
+REQUEST_B = message(ORDER_B, 'order', 'synthetic-systems', SEAT)
+
+
+def code(svc, order, request=OWN):
+    """The exit qd refresh SEAT ORDER --outcome --request REQUEST gives (cli.cmd_refresh), from the same two readings."""
+    found = handoff_refresh.order_outcome(svc.runtime, SEAT, order, store=svc.store)
+    answer = handoff_refresh.request_reply(svc.runtime, SEAT, found, request)
+    exit = found.exit
+    if found.state not in ('started', 'failed'):
+        if answer.state in ('applied', 'failed'):
+            exit = 0 if answer.state == 'applied' else 4
+        elif answer.state == 'refused' and found.state in ('none', 'refused'):
+            exit = 2
+    return answer.state, exit
+
+
+@pytest.mark.parametrize('evidence, on_a, on_b', [
+    ('the real late answer, naming order A', ('refused', 2), ('mismatched', 3)),
+    ('an old answer naming no order', ('unbound', 3), ('unbound', 3)),
+    ('no record at all', ('absent', 3), ('absent', 3)),
+    ('an answer naming both orders', ('mismatched', 3), ('mismatched', 3)),
+])
+def test_a_late_answer_for_one_order_never_answers_another_order_of_the_same_seat(lane, evidence, on_a, on_b):
+    svc, clock = lane
+    svc.store = Store(REQUEST, OWN_HANDOFF, REQUEST_B)
+    if evidence != 'no record at all':
+        path = file_request(svc, clock, 'refresh', OWN, order=ORDER, why='compactions')
+        clock.now += 104.0
+        if evidence == 'the real late answer, naming order A':
+            svc.requests()  # the act's own refusal of it, past the window, as the service answers it
+            assert outcome(path) == LATE
+        else:
+            request_queue.settle(path, {
+                'an old answer naming no order': (f'refused: {SEAT}: the service did not take up this refresh within '
+                                                  '90 s; it is never applied later; nothing was ended'),
+                'an answer naming both orders': f'refused: {SEAT}: not started fresh on request {ORDER}: request '
+                                                f'{ORDER_B} too; nothing was ended'}[evidence])
+    assert code(svc, ORDER) == on_a
+    assert code(svc, ORDER_B) == on_b
+
+
+def test_a_full_id_lookup_never_takes_an_ambiguous_short_id_for_its_order(lane):
+    svc, clock = lane
+    twin = message('ord-20320405-0611-synthetic-systems-a1b2cx', 'order', 'synthetic-systems', SEAT)
+    svc.store = Store(REQUEST, OWN_HANDOFF, twin)  # SHORT now names both orders
+    found = lookup(svc)
+    assert (found.forms, found.doubtful) == ((ORDER,), SHORT)
+    use(svc, 'done', order=SHORT)
+    assert lookup(svc).state == 'ambiguous', 'a record under the doubtful short id is not this order\'s'
+    (handoff_refresh.folder(svc.runtime) / f'{SHORT}.json').unlink()
+    queued(svc, order=SHORT)
+    assert lookup(svc).state == 'unreadable', 'a request under the doubtful short id leaves it unknown, never none'
+    path = file_request(svc, clock, 'refresh', OWN, order=ORDER, why='compactions')
+    request_queue.settle(path, refused(SHORT))
+    assert reply(svc).state == 'ambiguous' and reply(svc).text is None
+
+
+def test_retained_answers_cost_a_name_each_and_the_walk_has_a_bound(lane, monkeypatch):
+    svc, _ = lane
+    requests = svc.runtime / 'requests'
+    requests.mkdir(parents=True, exist_ok=True)
+    for index in range(1286):  # the retained answers of 23 December
+        (requests / f'{index:06d}-refresh-{index}.done').write_text('synthetic answer\n')
+    opened = []
+    real = handoff_refresh._read_request
+    monkeypatch.setattr(handoff_refresh, '_read_request', lambda path: opened.append(path) or real(path))
+    assert lookup(svc).state == 'none' and opened == [], 'retained answers are never opened, and never make it unknown'
+    monkeypatch.setattr(handoff_refresh, 'SCAN_BOUND', 1000)
+    found = lookup(svc)
+    assert found.state == 'unreadable' and 'cannot be settled' in found.words, 'past the walk\'s bound: unknown'

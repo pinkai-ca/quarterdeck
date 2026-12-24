@@ -1674,7 +1674,11 @@ _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 # time, kind and pid, with a counter where a name is taken) and the ship's own acts (auto_refresh._act_name: its time,
 # kind and the order's hash).
 _REQUEST_NAME = re.compile(r'[0-9]{6}-refresh-[A-Za-z0-9]{1,32}(?:-[0-9]{1,6})?')
-QUEUE_BOUND = 2048  # directory entries of the queue read for one outcome; past it, the rest is not known
+# One outcome's queue walk: at most SCAN_BOUND directory entries in all (request_answers.SCAN, the queue listing's
+# own measured bound: retained answers, 1286 on 23 Dec 2026, count there but are never opened), and at most
+# QUEUE_BOUND refresh-named requests opened. Past either the rest is not known: the outcome is unknown, never none.
+SCAN_BOUND = 50000
+QUEUE_BOUND = 2048
 REQUEST_BYTES = 64 * 1024  # one queued request's read bound; a larger one may still be an act: not known
 OUTCOME_EXITS = {'started': 0, 'failed': 4, 'refused': 2}  # every other state: 3, the result not known
 
@@ -1688,6 +1692,8 @@ class OrderOutcome:
     state: str
     words: str
     order: str | None = None
+    forms: tuple = ()  # the order's ids that evidence may name: its full id, and its short id where that is unique
+    doubtful: str | None = None  # its short id where the store finds it names several messages: never evidence
 
     @property
     def exit(self) -> int:
@@ -1712,9 +1718,12 @@ class _Unresolved(Exception):
 
 
 def _order_ids(store, seat, order_id):
-    """(canonical id, every form of it) for ORDER_ID through the store, which refuses an ambiguous short id: both the
-    full and the short form, since a use file and a queued request are named by the id their caller gave. Raises
-    _Unresolved where the id is not a plain identifier, names no message or several, or names no order to SEAT."""
+    """(canonical id, forms, doubtful) for ORDER_ID through the store, which refuses an ambiguous short id. FORMS are
+    the ids evidence may name it by, since a use file and a queued request are named by the id their caller gave:
+    its full id, and its short id only where the store resolves that short id to this very message alone. DOUBTFUL is
+    its short id where that names several messages: evidence naming it is never taken for this order by string
+    equality. Raises _Unresolved where the id is not a plain identifier, names no message or several, or names no
+    order to SEAT."""
     if not isinstance(order_id, str) or not _IDENTIFIER.fullmatch(order_id):
         raise _Unresolved('unreadable', 'the request id given is not an identifier its records can be read by')
     try:
@@ -1727,9 +1736,19 @@ def _order_ids(store, seat, order_id):
         raise _Unresolved('unreadable', 'the store could not be read') from None
     if (message.kind, message.to) != ('order', seat):
         raise _Unresolved('mismatched', 'the request id given is not an order to this seat')
-    forms = tuple(dict.fromkeys(form for form in (message.id, message.short)
-                                if isinstance(form, str) and _IDENTIFIER.fullmatch(form)))
-    return message.id, forms
+    if not isinstance(message.id, str) or not _IDENTIFIER.fullmatch(message.id):
+        raise _Unresolved('unreadable', 'the request id the store gives is not an identifier its records can be read by')
+    short, doubtful = getattr(message, 'short', None), None
+    if isinstance(short, str) and _IDENTIFIER.fullmatch(short) and short != message.id:
+        try:
+            unique = store.get(short).id == message.id
+        except (ShipError, OSError, ValueError, TypeError, KeyError):
+            unique = False
+        if not unique:
+            short, doubtful = None, short
+    else:
+        short = None
+    return message.id, tuple(form for form in (message.id, short) if form), doubtful
 
 
 def _order_use(runtime, forms):
@@ -1773,13 +1792,13 @@ def _read_request(path):
         return None  # the service settles it as unreadable: it is never applied as an act
 
 
-def _queued_for(runtime, seat, forms, exclude):
+def _queued_for(runtime, seat, forms, exclude, *, doubtful=None):
     """(waiting, taken, unknown): the queue names of refresh requests still queued for SEAT on any form of the order,
     not taken yet or taken (claimed, no answer yet), and how many entries could not be settled (beyond their read
-    bound, unreadable for the system, or past QUEUE_BOUND directory entries). One bounded directory walk, no sorted
-    listing, and only entries named as every writer names a refresh request (_REQUEST_NAME) are read: no other is a
-    refresh. An entry the service could never dispatch is not counted; EXCLUDE, the asking request's own name, is
-    left out."""
+    bound, unreadable for the system, named by an ambiguous short id, or past SCAN_BOUND entries or QUEUE_BOUND
+    reads). One directory walk with no sorted listing; only entries named as every writer names a refresh request
+    (_REQUEST_NAME) are opened, so retained answers and other kinds cost a name each. An entry the service could
+    never dispatch is not counted; EXCLUDE, the asking request's own name, is left out."""
     waiting, taken, unknown = [], [], 0
     try:
         entries = os.scandir(runtime / 'requests')
@@ -1787,19 +1806,28 @@ def _queued_for(runtime, seat, forms, exclude):
         return waiting, taken, unknown
     except OSError:
         return waiting, taken, 1
+    opened = 0
     with entries:
         for index, entry in enumerate(entries):
-            if index >= QUEUE_BOUND:
+            if index >= SCAN_BOUND:
                 return waiting, taken, unknown + 1
             if (not entry.name.endswith('.json') or not _REQUEST_NAME.fullmatch(entry.name[:-5])
                     or entry.name[:-5] in exclude):
                 continue
+            opened += 1
+            if opened > QUEUE_BOUND:
+                return waiting, taken, unknown + 1
             try:
                 data = _read_request(Path(entry.path))
             except OSError:
                 unknown += 1
                 continue
-            if data is None or data.get('kind') != 'refresh' or data.get('seat') != seat or data.get('order') not in forms:
+            if data is None or data.get('kind') != 'refresh' or data.get('seat') != seat:
+                continue
+            if doubtful is not None and data.get('order') == doubtful:
+                unknown += 1  # named by an ambiguous short id: it may be a request for this order, or not
+                continue
+            if data.get('order') not in forms:
                 continue
             (taken if os.path.lexists(Path(entry.path).with_suffix('.claimed')) else waiting).append(entry.name[:-5])
     return waiting, taken, unknown
@@ -1831,19 +1859,24 @@ def order_outcome(runtime, seat, order_id, *, exclude=(), now=None, store=None) 
     now = now or post.now()
     store = store or post.Store(runtime)
     try:
-        canonical, forms = _order_ids(store, seat, order_id)
+        canonical, forms, doubtful = _order_ids(store, seat, order_id)
     except _Unresolved as unresolved:
         return OrderOutcome(unresolved.state, unresolved.words)
     for _ in range(2):  # once, and once more where the use changed under the queue's reading
         first = _order_use(runtime, forms)
-        waiting, taken, unknown = _queued_for(runtime, seat, forms, set(exclude))
+        waiting, taken, unknown = _queued_for(runtime, seat, forms, set(exclude), doubtful=doubtful)
         last = _order_use(runtime, forms)
         if first == last:
             break
     else:
         return OrderOutcome('unsettled', f'the records of request {canonical} changed while they were read; read '
-                                         'them again', canonical)
-    return _decide(store, seat, canonical, forms, last, waiting, taken, unknown, now)
+                                         'them again', canonical, forms, doubtful)
+    if doubtful is not None and os.path.lexists(folder(runtime) / f'{doubtful}.json'):
+        return OrderOutcome('ambiguous', f'a record of a fresh start is named by the short id {doubtful}, which names '
+                                         f'several messages, so it is not taken for request {canonical}', canonical,
+                            forms, doubtful)
+    found = _decide(store, seat, canonical, forms, last, waiting, taken, unknown, now)
+    return replace(found, forms=forms, doubtful=doubtful)
 
 
 def _decide(store, seat, shown, forms, read, waiting, taken, unknown, now) -> OrderOutcome:
@@ -1897,7 +1930,7 @@ def _decide(store, seat, shown, forms, read, waiting, taken, unknown, now) -> Or
 
 
 REPLY_STATES = ('waiting', 'taken', 'applied', 'not-applied', 'refused', 'failed', 'unknown', 'settled', 'unbound',
-                'unreadable', 'mismatched', 'absent')
+                'unreadable', 'mismatched', 'ambiguous', 'absent')
 
 
 @dataclass(frozen=True)
@@ -1914,22 +1947,28 @@ def request_reply(runtime, seat, outcome, request) -> RequestReply:
     """The asking request's own state and retained answer, read-only and bounded, never guessed from absence.
 
     While queued, its payload binds it (its seat and a form of the order): waiting, or taken (claimed, no answer yet:
-    taken up, not proved applied). Once answered, only its answer file remains, so the answer binds itself: its first
-    line is the act's own for this seat (started_line or taken_line for this order, or 'refused:', 'failed:' or
-    'unknown:' naming the seat), and every request it names is a form of this order; a restart's settlement is said
-    as such. Anything else is unbound and not shown; no file at all is absent, which proves nothing."""
+    taken up, not proved applied). Once answered, only its answer file remains, so the answer must bind itself
+    positively: its first line is the act's own for this seat (started_line or taken_line for this order, or
+    'refused:', 'failed:' or 'unknown:' naming the seat), it names at least one request, and every request it names is
+    a form of this order (OUTCOME.forms: never an ambiguous short id). An answer that names no request, as every
+    refusal did before each named its order, is unbound and its result unknown, whatever its first line says; one that
+    names another request is mismatched, and an ambiguous short id ambiguous. Only a bound answer is shown. A
+    restart's settlement is said as such, unknown. No file at all is absent, which proves nothing."""
     from . import request_answers, request_queue
     if not isinstance(request, str) or not _REQUEST_NAME.fullmatch(request):
         return RequestReply('unreadable', 'the request name given is not in the queue\'s own form')
     if outcome.order is None:
         return RequestReply('unreadable', 'its order could not be proved, so no request is bound to it')
-    forms = (outcome.order, short_of_order(outcome.order))
+    forms = outcome.forms or (outcome.order,)
     path = runtime / 'requests' / f'{request}.json'
     try:
         data = _read_request(path)
     except OSError:
         return RequestReply('unreadable', f'request {request} cannot be read')
     if data is not None:
+        if outcome.doubtful is not None and data.get('order') == outcome.doubtful:
+            return RequestReply('ambiguous', f'request {request} names its order by a short id that names several '
+                                             'messages')
         if data.get('kind') != 'refresh' or data.get('seat') != seat or data.get('order') not in forms:
             return RequestReply('mismatched', f'request {request} is not a refresh of {seat} on request {outcome.order}')
         if os.path.lexists(path.with_suffix('.claimed')):
@@ -1947,10 +1986,17 @@ def request_reply(runtime, seat, outcome, request) -> RequestReply:
     first = text.split('\n', 1)[0]
     if text in (request_queue.RESTART_SETTLEMENT, request_queue.LEGACY_RESTART_SETTLEMENT):
         return RequestReply('settled', f'request {request} was settled when the service that took it ended: its own '
-                                       'outcome is unknown', text)
+                                       'outcome is unknown, and the settlement names no order', text)
     named = set(re.findall(r'request (ord-[A-Za-z0-9-]+)', text))
+    if outcome.doubtful is not None and outcome.doubtful in named:
+        return RequestReply('ambiguous', f'the answer of request {request} names a short id that names several '
+                                         'messages, so it is not shown')
+    if not named:
+        return RequestReply('unbound', f'the answer of request {request} names no request, so it is not bound to '
+                                       f'request {outcome.order} and its result is unknown; it is not shown')
     if not named <= set(forms):
-        return RequestReply('mismatched', f'the answer of request {request} names another request')
+        return RequestReply('mismatched', f'the answer of request {request} names another request, so it is not '
+                                          'shown')
     states = [(line(seat, form), word) for form in forms
               for line, word in ((started_line, 'applied'), (taken_line, 'not-applied'))]  # as the act was given it
     state = next((word for line, word in states if first == line), None)
@@ -1963,18 +2009,19 @@ def request_reply(runtime, seat, outcome, request) -> RequestReply:
     return RequestReply(state, f'request {request} was answered: {state}', text)
 
 
-def short_of_order(order_id) -> str:
-    return post.short_of(order_id)
+NOT_APPLIED = 'this request was not applied; the service\'s own refusal of it is the last line'
 
 
-def _beside(service, name, order_id, own, cause, *, began=None, refusal=None) -> str | None:
-    """This request was not applied (CAUSE, or the service's own REFUSAL, kept whole). Where another request for the
-    same order has acted or may still act on it (order_outcome), the answer says the order's outcome beside this
-    request's own: started (taken_line, exit 0), failed (exit 4) or not known yet (unknown:, exit 3, naming the
-    read-only lookup). None where nothing else is on record or queued, or another request was refused too: then this
-    request's own refusal is the whole truth. BEGAN, for a refusal inside the window: only a use begun before this
-    act began is another request's; a use this act saved itself leaves its refusal as it is. OWN, this request's
-    queue name, is left out of the queue reading."""
+def _beside(service, name, order_id, own, refusal, *, began=None) -> str | None:
+    """The answer for a request the service refused (REFUSAL, its own words, already released and accounted as
+    before), where another request for the same order has acted or may still act on it (order_outcome): the order's
+    outcome first, and REFUSAL kept whole as the last line, so that no absolute refusal stands while another act may
+    still land, and the refusal stays apart from the order's outcome (kept_refusal reads it back for its accounting).
+    Started: taken_line (exit 0). Failed: 'failed:' (exit 4). Under way, unsettled, waiting, unreadable, ambiguous or
+    mismatched: 'unknown:' (exit 3), naming the read-only lookup with this request's queue name (OWN, left out of the
+    queue reading). None where nothing else is on record or queued, another request was refused too, or no such order
+    to this seat is in the store: then REFUSAL is the whole answer. BEGAN, for a refusal inside the window: a done or
+    failed use counts as another request's only where it began before this act did."""
     try:
         found = order_outcome(service.runtime, name, order_id, exclude={own} if own else (),
                               store=getattr(service, 'store', None))
@@ -1982,27 +2029,39 @@ def _beside(service, name, order_id, own, cause, *, began=None, refusal=None) ->
         found = OrderOutcome('unreadable', f'the records of request {order_id} could not be read')
     if found.order is None and found.state in ('none', 'mismatched'):
         return None  # no such order to this seat in the store: no request can act on it, so this refusal stands
-    if began is not None:
-        if found.state not in ('started', 'failed', 'unreadable', 'mismatched'):
-            return None  # nothing begun before this act is on record: its own refusal stands
-        if found.state in ('started', 'failed') and not _begun_before(service.runtime, found, began):
-            return None
     if found.state in ('none', 'refused'):
         return None
+    if (began is not None and found.state in ('started', 'failed')
+            and not _begun_before(service.runtime, found, began)):
+        return None  # this act's own record, not another request's: its refusal is the whole answer
     lookup = lookup_command(name, found, own)
-    said = f'the service refused it: {refusal}' if refusal is not None else cause
-    if found.state == 'started':
-        return f'{taken_line(name, order_id)}\nThis request was not applied: {said}. {found.words}.'
     tail = f'; {lookup} reads its outcome' if lookup else ''
-    if found.state == 'failed':
-        return f'failed: {name}: this request was not applied ({said}); {found.words}{tail}'
-    return f'unknown: {name}: this request was not applied ({said}); {found.words}{tail}'
+    if found.state == 'started':
+        return f'{taken_line(name, order_id)}\n{NOT_APPLIED[0].upper()}{NOT_APPLIED[1:]}. {found.words}.\n{refusal}'
+    word = 'failed' if found.state == 'failed' else 'unknown'
+    return f'{word}: {name}: {NOT_APPLIED}; {found.words}{tail}\n{refusal}'
+
+
+def kept_refusal(name, answer) -> str | None:
+    """The service's own refusal of a request, read back from its answer for the refusal's accounting: the answer
+    itself where it is one ('refused: NAME: '), or the last line of an answer _beside made (the order's outcome first),
+    where that line is one; else None."""
+    if not isinstance(answer, str) or not isinstance(name, str):
+        return None
+    head = f'refused: {name}: '
+    if answer.startswith(head):
+        return answer
+    lines = answer.split('\n')
+    first = lines[0]
+    made = (first.startswith(f'{name} was started fresh on request ') and first.endswith(' by another request.')
+            or first.startswith((f'failed: {name}: {NOT_APPLIED}', f'unknown: {name}: {NOT_APPLIED}')))
+    return lines[-1] if made and len(lines) > 1 and lines[-1].startswith(head) else None
 
 
 def _begun_before(runtime, found, began) -> bool:
     """Whether the order's use, read again, began strictly before BEGAN: another request's, not this act's own."""
     try:
-        state, use = _order_use(runtime, (found.order, short_of_order(found.order)))
+        state, use = _order_use(runtime, found.forms or (found.order,))
         return state == 'found' and datetime.fromisoformat(use['at']) < began
     except (TypeError, ValueError, KeyError):
         return False
@@ -2050,23 +2109,27 @@ def act(service, data) -> str:
     left = remaining(created)
     path = getattr(service, 'request_path', None)
     own = path.stem if path is not None else None
-    # This request is not applied. Another request for the same order may have taken it already, or still may: its
-    # outcome is said beside this one's (_beside), and this refusal stands alone only where none has or can.
+    # This request is not applied, and is refused as before: its hold released (refused_early) and its refusal
+    # accounted. Another request for the same order may have taken it already, or still may: the order's outcome
+    # is then said first (_beside), with this refusal kept whole as the answer's last line.
+    # Each refusal names its order, so that its answer, read back later, is bound to that order by its own words.
     if left is None or left < 0:
-        return (_beside(service, name, order_id, own, f'the service did not take it up within {WAIT_SECONDS:.0f} s')
-                or refused_early(f'refused: {name}: the service did not take up this refresh within '
-                                 f'{WAIT_SECONDS:.0f} s; it is never applied later; nothing was ended'))
+        words = refused_early(f'refused: {name}: not started fresh on request {order_id}: the service did not take '
+                              f'up this refresh within {WAIT_SECONDS:.0f} s; it is never applied later; nothing was '
+                              'ended')
+        return _beside(service, name, order_id, own, words) or words
     # A pause between duties that saw this request and left it (service._requests) passed it over, for what stood
     # before it: request_queue.earlier_waiting's 'earlier' or 'unknown'.
     ahead = (service.__dict__.get('refresh_passed_over') or {}).pop(path.name, None) if path is not None else None
     if ahead == 'earlier':
-        return (_beside(service, name, order_id, own, 'an earlier request for it stood before it')
-                or refused_early(f'refused: {name}: an earlier request for it stood before this refresh, so the '
-                                 'service did not take it; it is never applied later; nothing was ended'))
+        words = refused_early(f'refused: {name}: not started fresh on request {order_id}: an earlier request for it '
+                              'stood before this refresh, so the service did not take it; it is never applied later; '
+                              'nothing was ended')
+        return _beside(service, name, order_id, own, words) or words
     if ahead is not None:
-        return (_beside(service, name, order_id, own, 'the service passed it over at a pause between duties')
-                or refused_early(f'refused: {name}: the service passed this refresh over at a pause between duties; '
-                                 'it is never applied later; nothing was ended'))
+        words = refused_early(f'refused: {name}: not started fresh on request {order_id}: the service passed this '
+                              'refresh over at a pause between duties; it is never applied later; nothing was ended')
+        return _beside(service, name, order_id, own, words) or words
     seat = service.seat(name)
     store = service.store
     desks = [spec.name for spec in seat.ship.seats.values() if spec.role == 'desk']
@@ -2095,7 +2158,7 @@ def act(service, data) -> str:
                     # Inside the window another request may have finished on this order first (its use: 'order
                     # already used'). The act and its accounting stand as they are; the answer keeps this refusal
                     # whole and says the order's outcome beside it.
-                    return _beside(service, name, order_id, own, None, began=began, refusal=result) or result
+                    return _beside(service, name, order_id, own, result, began=began) or result
                 return result
         except lifecycle.Busy:
             return (f'refused: {name}: not started fresh on request {order_id}: another change of it is under way; '

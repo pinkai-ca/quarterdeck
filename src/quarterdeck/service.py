@@ -1708,7 +1708,12 @@ class Service:
             self.log('error', step='desk-watch-absence', seat=seat.name, error=type(error).__name__)
 
     def note_refused_fresh(self, data, meta, answer) -> None:
-        """A refused fresh start of a person's seat, kept with that launch and moment (refused_fresh). Best effort."""
+        """A refused fresh start of a person's seat, kept with that launch and moment (refused_fresh). Best effort. A
+        refresh the service refused keeps its refusal whole as the last line where its answer says its order's outcome
+        first (handoff_refresh.kept_refusal): that refusal is accounted, as it is alone."""
+        if isinstance(data, dict) and data.get('kind') == 'refresh' and isinstance(answer, str):
+            from .handoff_refresh import kept_refusal
+            answer = kept_refusal(data.get('seat'), answer) or answer
         if not isinstance(answer, str) or not answer.startswith('refused:') or not isinstance(data, dict):
             return
         kind = data.get('kind')
