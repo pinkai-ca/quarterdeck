@@ -174,7 +174,11 @@ def test_provider_key_round_trip_with_stand_in(case, tmp_path, tmux, monkeypatch
         else:
             assert away_launch.resume is None and away.record() != original_record
             opening = away_launch.argv[away_launch.argv.index('--first') + 1]
-            assert handoff.body in opening and work.id in opening
+            # An immediate walled move with no record-size request: no self-order is presented as the handoff. The
+            # move goes ahead with the open index alone, which lists the self-order and the work, and names what is
+            # missing.
+            assert handoff.body not in opening and handoff.id in opening and work.id in opening
+            assert 'qd > no handoff carried: no record-size handoff was asked on this launch' in opening
 
         if case == 'human':
             ship.sessions['crew'] = replace(ship.sessions['crew'], human=True)

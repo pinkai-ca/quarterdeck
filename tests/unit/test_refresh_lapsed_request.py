@@ -1025,3 +1025,30 @@ def test_qd_fresh_reads_only_the_journal_where_nothing_competes(tmp_path):
     data.update(reserved=spent, used=[spent])
     compaction.save(runtime, 'worker', data)
     assert requested_start.displace(seat, runtime) == ('none', None)
+
+
+def test_qd_fresh_takes_the_post_for_a_displacement_only_where_one_could_apply(seat, monkeypatch):
+    """qd fresh's displacement step (requested_start.displace) reads the journal first without the seat's post: with
+    nothing on file that a displacement could apply to, it takes no post, so a busy post meets the transition's own
+    busy words. With an unspent reservation on file it takes the post and reads everything again there."""
+    r = seat
+    real, busy, taken = requested_start.post.admission, [], []
+
+    def admission(runtime, name, *args, **kwargs):
+        if busy:
+            taken.append(name)
+            raise ShipError('synthetic busy post')
+        return real(runtime, name, *args, **kwargs)
+
+    monkeypatch.setattr(requested_start.post, 'admission', admission)
+    busy.append(True)
+    assert requested_start.displace(r.seat, r.ship.runtime) == ('none', None) and taken == [], 'no journal: no post'
+    busy.clear()
+    old = ship_request(r)
+    handed(r, post.Store(r.ship.runtime), old)
+    data = compaction.load(r.ship.runtime, 'worker')
+    assert data['reserved'] and data['reserved'] not in data['used']
+    busy.append(True)
+    with pytest.raises(ShipError, match='synthetic busy post'):
+        requested_start.displace(r.seat, r.ship.runtime)
+    assert taken == ['worker'], 'an unspent reservation: the post is taken, and its busy is its own error'

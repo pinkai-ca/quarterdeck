@@ -487,14 +487,8 @@ def displace_locked(seat, store, runtime):
     proof's own word, never taken for 'none'. Nothing is filed here; a commit whose save fails is decided and told
     once (commit, refuse), and nothing else is decided or told."""
     from . import compaction
-    try:
-        data = compaction.load(runtime, seat.name)
-    except ShipError:
-        return 'none', None  # the journal's own holds speak for it
-    if not data or not (data.get('displaced') or (not data.get('disabled') and data.get('reserved')
-                                                  and data['reserved'] not in data['used'])):
-        return 'none', None  # no displacement and no unspent reservation on file: an ordinary path reads nothing more
-    if not eligible(seat) or not seat.spec.fresh_after_compactions:
+    data = _displaceable(seat, runtime)
+    if data is None:
         return 'none', None
     order = request(seat, store)
     if order is None:
@@ -523,9 +517,31 @@ def proved_answer(seat, store, order, *, read_only=False):
     return (None, why) if why is not None else (handoff, None)
 
 
+def _displaceable(seat, runtime):
+    """The compaction journal on file where a displacement could apply to this seat, or None: an eligible crew seat
+    set for compactions whose journal holds a displacement or an unspent reservation. An unreadable journal is None:
+    its own holds speak for it."""
+    from . import compaction
+    try:
+        data = compaction.load(runtime, seat.name)
+    except ShipError:
+        return None
+    if not data or not (data.get('displaced') or (not data.get('disabled') and data.get('reserved')
+                                                  and data['reserved'] not in data['used'])):
+        return None  # no displacement and no unspent reservation on file: an ordinary path reads nothing more
+    if not eligible(seat) or not seat.spec.fresh_after_compactions:
+        return None
+    return data
+
+
 def displace(seat, runtime):
-    """displace_locked under the seat's own post in the ship's RUNTIME, for qd fresh before it selects. A busy post or
-    another failure is its own error, raised as it is: never 'none', and never another route."""
+    """displace_locked under the seat's own post in the ship's RUNTIME, for qd fresh before it selects. Only where a
+    displacement could apply (_displaceable, read first without the post) is the post taken: an ordinary seat, a hand
+    among them, meets a busy post at its own transition, in that transition's own words. Under the post everything is
+    read again. A busy post or another failure there is its own error, raised as it is: never 'none', and never
+    another route."""
+    if _displaceable(seat, runtime) is None:
+        return 'none', None
     with post.admission(runtime, seat.name):
         return displace_locked(seat, post.Store(runtime), runtime)
 

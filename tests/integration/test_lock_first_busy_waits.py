@@ -478,7 +478,8 @@ def test_a_staged_fresh_start_on_a_busy_post_goes_back_to_waiting_and_starts_on_
         waiting = fresh_handoff.load(ship.runtime, 'worker-1')
         assert waiting['phase'] == 'waiting'
         # Its handoff report and idle break (main's own readings) are taken as proved: what is measured is the busy.
-        monkeypatch.setattr(fresh_handoff, '_ready', lambda *args: (False, None))
+        # The tick reads the one proof (_readiness, which _ready also returns), so that is the reading taken as proved.
+        monkeypatch.setattr(fresh_handoff, '_readiness', lambda *args: fresh_handoff.Readiness((False, None)))
         holders, real_start = [], fresh_handoff._start
 
         def start(*args, **kwargs):  # the post is taken by another process after the claim, before the start

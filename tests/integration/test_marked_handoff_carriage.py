@@ -418,9 +418,10 @@ def test_a_staged_start_carries_the_newer_unmarked_handoff(ship, tmux, monkeypat
         service.attempts.close(service.attempts.open(order, seat.name, None, None, None), 'delivered')
         handoff = store.new('order', seat.name, seat.name, 'Synthetic staged handoff.', re=order.id)
         report = store.new('report', seat.name, post.SHIP, f'Handoff: {handoff.id}', re=order.id)
+        # The turn the order opened, whole: it starts at that input and ends after the report (the one proof reads it).
         state = SimpleNamespace(turn_open=False, queue_error=None, queued=(), last_input_at=order.at,
-                                completed_turns=(SimpleNamespace(ended=report.at, timed=True),))
-        monkeypatch.setattr(fresh_handoff.idle, 'reading', lambda seat: (state, None))
+                                completed_turns=(SimpleNamespace(started=order.at, ended=report.at, timed=True),))
+        monkeypatch.setattr(fresh_handoff.idle, 'reading', lambda seat: fresh_handoff.idle.Reading(state, None))
         fresh_handoff.tick(service, seat)
 
         assert fresh_handoff.load(ship.runtime, seat.name)['phase'] == 'done'

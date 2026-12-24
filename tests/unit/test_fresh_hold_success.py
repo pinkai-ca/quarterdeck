@@ -381,9 +381,10 @@ def test_a_staged_start_on_a_chosen_pool_ends_its_hold_done_whatever_its_opening
     """S2. The real caller of a start on a chosen pool: fresh_handoff.request with the pool chosen and an immediate
     start (a walled program's move), staged into _fresh_on_pool by fresh_handoff._start, with the compaction-owned hold
     of the ending launch holding. Staged, the carriage does not ask current_reply. The world's stop is its stand-in;
-    its launch computes the real carriage and records a distinct successor. The hold ends done, and the opening is the
-    staged carriage's own: the newest open self-order, marked or not, with the held reply in the index whichever it
-    opens with."""
+    its launch computes the real carriage and records a distinct successor. The hold ends done. No record-size request
+    proves a handoff on this launch, and the held reply is a publication from an open turn, never a reported answer:
+    so no self-order is opened as the handoff, marked or not. The move goes ahead with the open index
+    alone, every candidate and the held reply in it, and names the missing handoff."""
     w = held
     hand = handoff(w)
     older = self_order(w, monkeypatch, 'Synthetic older marked self-order', at=hand.at - timedelta(seconds=1),
@@ -400,13 +401,14 @@ def test_a_staged_start_on_a_chosen_pool_ends_its_hold_done_whatever_its_opening
     ended = state(w)
     assert (ended['state'], ended['request'], ended['handoff']) == ('done', w.request.id, hand.id)
     [carriage] = seen
-    chosen = newer or hand
-    opens_with(carriage, chosen, [m for m in (older, hand, newer) if m is not None])
+    assert carriage.text is None, 'no self-order is opened as the handoff'
+    assert 'qd > no handoff carried: no record-size handoff was asked on this launch' in carriage.header
     rows = indexed(carriage)
     assert rows[hand.id] == w.request.id, "the held reply is listed in its compaction request's row"
-    assert rows[chosen.id] == (w.request.id if chosen is hand else chosen.id), 'the opening is listed in the index too'
-    if chosen is not hand:
-        assert hand.body not in carriage.text, 'the held reply is indexed, not opened'
+    if newer is not None:
+        assert rows[newer.id] == newer.id, 'the newer self-order is listed in its own row, not opened'
+    if older is not None:
+        assert older.id in rows, 'the marked older self-order is listed in the index, not opened'
 
 
 @pytest.mark.parametrize('outcome', ['failed', 'no successor'])

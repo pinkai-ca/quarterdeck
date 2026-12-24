@@ -17,7 +17,7 @@ from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.harness.synthetic_record import CodexShape
 from quarterdeck.harness.types import Screen
-from quarterdeck.ship import Pool
+from quarterdeck.ship import Pool, ShipError
 
 from .test_cross_program_failover import running, usage  # noqa: F401
 from .resting_attempts import UNSETTLED, save_attempt, settle
@@ -79,7 +79,14 @@ def test_one_pool_up_uses_the_retained_provider_route_after_down(running, monkey
         assert 'started a new conversation' in proof
     assert seat.launched().resume is None and seat.launched().provider_route == provenance.provider_route(destination)
     assert seat.route_resume_hold() is None
-    assert note.body in r.launches[-1][-1]
+    if seat.session.human:
+        assert note.body in r.launches[-1][-1]  # qd fresh by hand: its own carriage, unchanged
+    else:
+        # The restart of a stopped launch with no record-size request: the open index alone, the self-order listed
+        # but not presented as the handoff, and the missing handoff named.
+        opening = r.launches[-1][-1]
+        assert note.body not in opening and note.id in opening
+        assert 'qd > no handoff carried: no record-size handoff was asked on this launch' in opening
 
 
 def test_delegated_up_publishes_hold_after_a_same_name_route_change(running, monkeypatch):
@@ -773,6 +780,8 @@ def test_staged_move_rechecks_after_an_unlocked_usage_read(running, monkeypatch,
     svc.ledger.record_usage('third', Usage((), old, 'synthetic usage unavailable'))
     usage(svc, 'first', 0.0)
     monkeypatch.setattr(ship_locks, 'WAIT', 0)  # an incorrectly held admission lock fails without a timing race
+    if during == 'post':
+        s.ship.seats['sentry'] = replace(s.spec, name='sentry', role='systems')  # told the refusal, once
     finished = Event()
 
     def change():
@@ -808,14 +817,28 @@ def test_staged_move_rechecks_after_an_unlocked_usage_read(running, monkeypatch,
 
         changed = []
         monkeypatch.setattr(ClaudeHarness, 'usage', read_usage)
-        fresh_handoff.tick(svc, s)
+        if during == 'post':
+            # Work undelivered at the recheck, after the reporting turn has ended, is a refusal even if brief
+            # it is named on this first pass, its claim kept, and told once.
+            with pytest.raises(ShipError, match='incoming work has not reached it yet'):
+                fresh_handoff.tick(svc, s)
+        else:
+            fresh_handoff.tick(svc, s)
 
     [result] = changed
     waiting = fresh_handoff.load(svc.runtime, s.name)
     assert waiting['phase'] == 'waiting' and s.pool.name == 'second'
     if during == 'post':
-        assert waiting == data and s.launched() == before and len(r.launches) == launches
+        refused = dict(handoff=handoff.id, why='incoming work has not reached it yet')
+        assert waiting == dict(data, refused=refused) and s.launched() == before and len(r.launches) == launches
         assert svc.store.get(result.id) == result
+        told = [m for m in svc.store.for_seat('sentry') if 'its fresh start on handoff' in m.body]
+        assert len(told) == 1 and 'incoming work has not reached it yet' in told[0].body
+        with pytest.raises(ShipError, match='incoming work has not reached it yet'):
+            fresh_handoff.tick(svc, s)  # a repeat before delivery: the same hold, never told again
+        assert fresh_handoff.load(svc.runtime, s.name) == dict(data, refused=refused)
+        assert [m for m in svc.store.for_seat('sentry') if 'its fresh start on handoff' in m.body] == told
+        assert s.launched() == before and len(r.launches) == launches
         svc.attempts.close(svc.attempts.open(result, s.name, before.pane, before.pid, before.at), 'delivered')
     elif during == 'handoff':
         assert waiting == data and s.launched() == before and len(r.launches) == launches

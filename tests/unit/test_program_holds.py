@@ -466,11 +466,14 @@ def test_record_growth_handoff_requires_a_proved_record_reader(running):
     assert r.seat.record() is None
     command(r.svc, args())
     r.svc.fresh_handoffs()
-    assert fresh_handoff.load(r.svc.runtime, 'worker') == waiting
+    # No record was pinned when the handoff was asked: the record-size start is refused at once, naming this handoff,
+    # and the first reason is kept once on the same waiting claim.
+    refused = dict(waiting, refused=dict(handoff=handoff.id, why=fresh_handoff.UNPINNED))
+    assert fresh_handoff.load(r.svc.runtime, 'worker') == refused
 
     r.live['pane'] = replace(r.live['pane'], dead=True)
     r.svc.fresh_handoffs()
-    assert fresh_handoff.load(r.svc.runtime, 'worker') == waiting
+    assert fresh_handoff.load(r.svc.runtime, 'worker') == refused, 'the first reason is kept, once'
     assert not r.launches and r.seat.launched() == launch
 
 
