@@ -205,3 +205,56 @@ def test_a_down_seat_keeps_its_words(tmp_path, asked):
     assert cli.apply_control(seat.ship, seat, 'model', 'claude-sonnet-5-5') == \
         '  model written; worker is down, so qd up worker applies it'
     assert asked == []
+
+
+# -- one up reading decides the whole outcome ---------------------------------------------------------------------
+
+
+def flickering(seat, *readings):
+    """SEAT whose is_up gives READINGS in turn, then the last one again; every reading is counted."""
+    taken = []
+
+    def is_up(_self):
+        value = readings[min(len(taken), len(readings) - 1)]
+        taken.append(value)
+        return value
+
+    fields = {key: value for key, value in vars(seat).items() if key != 'is_up'}
+    changing = type('Changing', (SimpleNamespace,), {'is_up': property(is_up)})(**fields)
+    return changing, taken
+
+
+@pytest.mark.parametrize('readings', [(True, False), (False, True), (True, True), (False, False)],
+                         ids=['up then down', 'down then up', 'up', 'down'])
+@pytest.mark.parametrize('version', UNBOUND, ids=lambda v: v or 'unknown')
+def test_a_missing_binding_never_files_whatever_the_pane_does_next(tmp_path, asked, version, readings):
+    seat, taken = flickering(stand_in(tmp_path, version), *readings)
+    result = cli.apply_control(seat.ship, seat, 'effort', 'high')
+    assert asked == [] and len(taken) == 1, 'one reading, and nothing filed'
+    if readings[0]:
+        assert result.startswith('  effort written; its live change is held:')
+    else:
+        assert result == '  effort written; worker is down, so qd up worker applies it'
+
+
+@pytest.mark.parametrize('readings', [(True, False), (False, True)], ids=['up then down', 'down then up'])
+def test_a_persons_seat_is_decided_on_its_first_reading(tmp_path, asked, readings):
+    seat, taken = flickering(stand_in(tmp_path, '2.1.357', human=True), *readings)
+    result = cli.apply_control(seat.ship, seat, 'model', 'claude-sonnet-5-5')
+    assert asked == [] and len(taken) == 1
+    if readings[0]:
+        assert result == (f"  model written; the ship sends no controls into a human's session: {DEFERRED}, "
+                          "or type /model claude-sonnet-5-5 there")
+    else:
+        assert result == "  model written; the ship sends no controls into a human's session: qd restart worker applies it"
+
+
+@pytest.mark.parametrize('readings', [(True, False), (False, True)], ids=['up then down', 'down then up'])
+def test_a_bound_version_files_only_when_its_one_reading_is_up(tmp_path, asked, readings):
+    seat, taken = flickering(stand_in(tmp_path, '2.1.331'), *readings)
+    result = cli.apply_control(seat.ship, seat, 'model', 'claude-sonnet-5-5')
+    assert len(taken) == 1
+    if readings[0]:
+        assert result == '  queued' and [kind for kind, _ in asked] == ['control'], 'the service checks it live again'
+    else:
+        assert result == '  model written; worker is down, so qd up worker applies it' and asked == []

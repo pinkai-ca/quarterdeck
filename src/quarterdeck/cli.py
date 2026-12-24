@@ -1671,16 +1671,19 @@ def apply_control(ship: shipmod.Ship, seat: seatmod.Seat, key: str, value: str, 
     later = f"a fresh start of {seat.name} takes it, and a resumed conversation may keep its own"
     # Only the command the running version may carry is ever named or typed: none for a value the launch takes but
     # no live command does (an effort outside that version's live choices), nor for another or an unknown version.
-    version = seat.harness.running_version(seat) if seat.is_up else None  # read once, for the command and the hold
-    command = seat.harness.session_command(control, value, version) if seat.is_up else None
+    # One reading of the pane decides the whole outcome: the version, the command, the hold and the branch all come
+    # from it, so a pane that changes meanwhile can never drop a hold and file the change on a later reading.
+    up = seat.is_up
+    version = seat.harness.running_version(seat) if up else None  # read once, for the command and the hold
+    command = seat.harness.session_command(control, value, version) if up else None
     hold = getattr(seat.harness, 'live_control_hold', None)  # declared by an adapter whose controls need it
-    missing = hold(control, value, version) if hold is not None and seat.is_up else None
+    missing = hold(control, value, version) if hold is not None and up else None
     if seat.session.human:  # the person decides first: nothing is filed, typed or held on their seat
         guidance = f", or type {command} there" if command else ""
         then = (service.LIVE_DEFERRED if missing is not None
                 else later if fresh_only else f'qd restart {seat.name} applies it')
         return f"  {key} written; the ship sends no controls into a human's session: {then}{guidance}"
-    if not seat.is_up:
+    if not up:
         return (f"  {key} written; {seat.name} is down: {later}" if fresh_only else
                 f"  {key} written; {seat.name} is down, so qd up {seat.name} applies it")
     if fresh_only and command is None:
