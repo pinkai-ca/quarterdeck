@@ -397,6 +397,7 @@ class Collector:
         self.close = close
         self.baseline = baseline
         self.candidate = candidate
+        self.unread_final = None
         self.operator = operator
         self.seat = self.door = self.launch = self.saved = self.prefix = None
         self.remote_prefix = self.remote_history = self.restart_binding = None
@@ -579,7 +580,10 @@ class Collector:
             _failed(self, name, predicate, read, fields=fields)
             return None
         getattr(self, 'failures', {}).pop(name, None)
-        return Capture(forms.Observation(name, artifact.version, artifact.sha256, forms.NATIVE, case.form,
+        grouped = forms.grouped_case(name, artifact.version)
+        return Capture(forms.Observation(name, artifact.version, artifact.sha256,
+                                         forms.EXCLUDED if grouped else forms.NATIVE,
+                                         forms.GROUPED_HOLD if grouped else case.form,
                                          hashlib.sha256(raw).hexdigest()), raw)
 
     def record_capture(self, name, **extra):
@@ -679,6 +683,27 @@ class Collector:
             if result.result != 'typed' or self.door.before_submit is None or self.wrapped_before is None:
                 raise Stop(WRAPPED_UNCONFIRMED)
             self.keep_submit_frame('folded')
+            return
+        if ticket.step == forms.Step.CANDIDATE_RESTART and getattr(self.candidate, 'version', None) == forms.GROUPED_VERSION:
+            def restart_enter(screen, pane):
+                if (not self.owned_pane(pane) or pane.in_mode or screen.working is not False or screen.queued
+                        or not self.door.matches(self.seat.harness.box(payload), screen)):
+                    return False
+                ticket.guard()
+                self.unread_clear()
+                found = self.record()
+                if not found or found[0] != self.unread_initial:
+                    return False
+                self.restart_submission = dict(reservation=ticket.reservation,
+                                               prefix=evidence.record_boundary(found[0][3]),
+                                               at=datetime.fromtimestamp(ticket.clock(), timezone.utc).isoformat())
+                return True
+
+            result = ticket.input(lambda: self.door.deliver(payload, verify=verify, before_enter=restart_enter),
+                                  outcome=self.submitted_now)
+            if (result.result not in ('delivered', 'pending') or self.input_outcome != qualification.INPUT_SUBMITTED
+                    or self.restart_submission is None):
+                raise Stop('exact submission unconfirmed')
             return
         result = ticket.input(lambda: self.door.deliver(payload, verify=verify), outcome=self.submitted_now)
         if ticket.step == forms.Step.CANDIDATE_QUEUE:
@@ -1335,12 +1360,22 @@ class Collector:
         resumed on the same version: bash-restart. Each wait is bounded and named on its own (self.waits): the
         composer before the input, the input's submission, the exact job's acknowledgement and its turn's close, which
         alone admit the restart, then a shorter checkpoint wait that stops nothing, since bash-restart judges the
-        checkpoint and holds for its absence."""
+        checkpoint and holds for its absence. The observed exclusion also needs the complete prefix before
+        stopping, so absence there holds before the restart."""
         # Before this stage types anything: its probes settled, and its restart's preview carries no opening.
         self.settle_probes()
         self.require_no_opening()
-        if self.stage_wait(ticket, 'composer', lambda: self.ready('restart composer')) is None:
+        initial = self.stage_wait(ticket, 'composer', lambda: self.ready('restart composer'))
+        if initial is None:
             raise Stop(RESTART_COMPOSER_UNPROVED)
+        grouped = getattr(self.candidate, 'version', None) == forms.GROUPED_VERSION
+        if grouped:
+            self.unread_since = datetime.fromtimestamp(ticket.clock(), timezone.utc)
+            self.unread_clear()
+            found = self.record()
+            if not found or not self.unread_empty(found):
+                raise Stop(qualification.GROUPED_UNPROVED)
+            self.unread_initial, self.restart_submission = found[0], None
         (self.seat.ship.workspace / '.qualification-restart').touch(exist_ok=False)
         began, self.input_outcome = time.monotonic(), None
         try:
@@ -1356,7 +1391,16 @@ class Collector:
         self.stage_wait(ticket, 'checkpoint', lambda: self.restart_reached('checkpoint'),
                         deadline=time.monotonic() + RESTART_CHECKPOINT_SECONDS)
         before = dict(self.launch)
+        if grouped:
+            closed = self.wait(ticket, lambda: self.ready('restart composer'))
+            self.require_no_opening()
+            self.unread_clear()
         found = self.record()
+        if grouped:
+            if (not closed or not found or not self.same_prefix(found[0], self.unread_initial)
+                    or not self.unread_empty(found) or not self.unread_turn(found, before)):
+                raise Stop(qualification.GROUPED_UNPROVED)
+            checkpoint = found[0]
         if found is not None and self.remote_prefix and self.same_prefix(found[0], self.remote_prefix):
             self.remote_prefix = found[0]
         else:
@@ -1376,8 +1420,91 @@ class Collector:
             self.restart_binding = (before, dict(self.launch), evidence.record_boundary(self.remote_prefix[3]))
         if self.wait(ticket, lambda: self.ready('candidate ready')) is None:
             raise Stop(CANDIDATE_COMPOSER_UNPROVED)
-        if proof := self.wait(ticket, lambda: self.record_capture('bash-restart', **self.restart_extra(before))):
+        if grouped:
+            if self.seat.planned_launch != (before['resume'], None):
+                raise Stop(qualification.UNRESERVED_OPENING)
+            extra = self.restart_extra(before) | dict(submission=self.restart_submission,
+                                                        restart_prefix=evidence.record_boundary(checkpoint[3]))
+            proof = self.wait(ticket, lambda: self.unread_capture(checkpoint, initial, closed, extra))
+            if proof is None:
+                raise Stop(qualification.GROUPED_UNPROVED)
             yield proof
+        elif proof := self.wait(ticket, lambda: self.record_capture('bash-restart', **self.restart_extra(before))):
+            yield proof
+
+    def unread_clear(self):
+        from .. import pending, post
+
+        self.require_launch()
+        attempts = post.Attempts(self.seat.ship.runtime)
+        with post.reading_pass(attempts=attempts, fresh=True):
+            deliveries = attempts.all()
+            if (not attempts.inventory_complete() or pending.active(self.seat)
+                    or any(d.seat == self.seat.name and d.when >= self.unread_since for d in deliveries)):
+                raise Stop(qualification.GROUPED_UNPROVED)
+
+    def probe_binding(self):
+        # A private reading of this candidate, never installed or written to the seat.
+        from . import claude_eligibility as eligibility
+
+        gates = set(eligibility.GATES) - set(forms.EXCLUSIONS) - set(forms.ADVISORY) - set(eligibility.HELD_GATES)
+        return eligibility.Binding(self.candidate.version, self.candidate.sha256, gates - {'bash-restart'})
+
+    def unread_empty(self, found):
+        from . import claude
+
+        state, _ = claude.read_bound(found[0][0], self.probe_binding())
+        return (state.queued == () and state.queue_error is None and state.turn_open is False
+                and not getattr(state, 'input_hold', None) and not getattr(state, 'unrecorded_hold', None)
+                and found == self.record())
+
+    def unread_turn(self, found, before):
+        session = found[0][2]
+        rows = evidence.decode_record(found[1]['record'])
+        job = evidence._restart_acknowledged(rows, before, session)
+        end = evidence._restart_close(rows, job[3], before, session) if job else None
+        data = found[1] | dict(before=before, submission=self.restart_submission)
+        return (end is not None and end + 2 < len(rows) and evidence.cost_checkpoint(rows[-1])
+                and evidence._restart_input(rows, data, job, end))
+
+    def unread_capture(self, checkpoint, initial, closed, extra):
+        from .. import idle
+        from . import claude
+
+        self.unread_clear()
+        found = self.record()
+        frame = self.ready('candidate ready')
+        if found is None or frame is None:
+            return None
+        snapshot, data = found
+        if (not self.same_prefix(snapshot, checkpoint) or self.door.submit_key is not None
+                or self.seat.planned_launch != (snapshot[2], None)):
+            raise Stop(qualification.GROUPED_UNPROVED)
+        rows = evidence.decode_record(data['record'])
+        stop = claude.unread_stop(list(enumerate(rows, 1)), snapshot[2], len(rows))
+        if stop is None:
+            return None
+        binding = self.probe_binding()
+        state, _ = claude.read_bound(snapshot[0], binding)
+        inputs = claude.inputs(snapshot[0], binding)
+        hold = idle.check(state)
+        enqueues = [k[0] for k in stop.kills] + [stop.aggregate]
+        if (state.queue_error != forms.GROUPED_HOLD or state.pending_tools is not None
+                or state.turn_open is not False or state.failure or state.ended_at_limit
+                or hold is None or hold.dimension != 'queue-unknown'
+                or inputs.grouped or forms.GROUPED_HOLD not in inputs.queue_holds
+                or not inputs.skip_counts['queue-operation', 'task notification queue unresolved']
+                or state.queued != tuple(rows[n - 1]['content'] for n in enqueues)
+                or getattr(state, 'input_hold', None) or getattr(state, 'unrecorded_hold', None)
+                or self.record() != found):
+            raise Stop(qualification.GROUPED_UNPROVED)
+        reading = dict(cause=state.queue_error, idle=hold.dimension, tools='unknown',
+                       delivery='none', input=self.input_outcome, queue=enqueues)
+        fields = data | extra | dict(frames=dict(initial=initial, closed=closed, resumed=frame), reading=reading)
+        proof = self.capture('bash-restart', fields)
+        if proof is not None:
+            self.unread_final = snapshot
+        return proof
 
     def restart_extra(self, before):
         """bash-restart's own evidence beyond the record: the launch before the restart, and, on a release that
@@ -1387,7 +1514,8 @@ class Collector:
         from .. import launch_teardown, trusted_files
 
         extra = dict(before=before)
-        if self.launch is not None and literal(self.launch.get('version'), GROUPED_RESTART_VERSIONS):
+        if self.launch is not None and (literal(self.launch.get('version'), GROUPED_RESTART_VERSIONS)
+                                        or self.launch.get('version') == forms.GROUPED_VERSION):
             try:
                 with open(self.seat.trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
                     raw = stream.read(launch_teardown.BOUND + 1)
@@ -1440,6 +1568,12 @@ class Collector:
         return reached is not None and order.index(reached) >= order.index(step)
 
     def closed(self, ticket):
+        if getattr(self, 'unread_final', None) is not None:
+            self.unread_clear()
+            found = self.record()
+            if (not found or found[0] != self.unread_final or self.door.submit_key is not None
+                    or self.ready('candidate ready') is None or self.record() != found):
+                raise Stop(qualification.GROUPED_UNPROVED)
         self.close()
         launch = self.launch
         # The real teardown is proved as before: the last launch's process ended and the private seat's home gone.

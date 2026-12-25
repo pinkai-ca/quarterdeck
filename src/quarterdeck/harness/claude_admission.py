@@ -13,7 +13,10 @@ import re
 import stat
 
 PROGRAM = 'claude'
-CONTRACT = 4  # 4: the four approved exclusions (EXCLUSIONS)
+CONTRACT = 4  # claim, reservation, result and original admission format
+GROUPED_ADMISSION = 5  # only a receipt with the observed exclusion, never a new claim or attempt
+GROUPED_VERSION = '2.1.358'
+GROUPED_HOLD = 'grouped restart unread'
 DIGEST = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}')
 METADATA_LIMIT = 32 * 1024
@@ -24,7 +27,7 @@ FIXTURE = 'sanctioned fixture'
 EXCLUDED = 'contract exclusion'
 ADVISED = 'advisory'
 # The four forms no step of an attempt can produce, excluded from admission by name, each with the visible hold the
-# ship shows instead where the form appears unmeasured. No other case is ever excluded.
+# ship shows instead where the form appears unmeasured. Only these four can stand without an observation.
 EXCLUSIONS = {
     'remote-wake': ("no driver can produce a person's remote input; an unmeasured remote input form is refused by "
                     "the reader and holds the seat"),
@@ -142,6 +145,10 @@ class Observation:
     evidence: str
 
 
+def grouped_case(name, version):
+    return name == 'bash-restart' and version == GROUPED_VERSION
+
+
 def exclusion_digest(name: str) -> str:
     """The evidence of an approved exclusion: its contract, its case and the hold the ship shows instead."""
     return hashlib.sha256(canonical({'contract': CONTRACT, 'case': name, 'hold': EXCLUSIONS[name]})).hexdigest()
@@ -176,6 +183,12 @@ def difference(case: Case, item: Observation, artifact: Artifact) -> str | None:
             return 'advisory record differs from the contract'
         return None
     if item.source == EXCLUDED:
+        if grouped_case(case.name, artifact.version):
+            # This digest is of the validated native capture, including the submission and
+            # the two launch identities. There is no fixed exclusion_digest for this case.
+            if item.form != GROUPED_HOLD or not valid_digest(item.evidence):
+                return 'exclusion record differs from the contract'
+            return None
         if case.name not in EXCLUSIONS:
             return 'exclusion is not approved for this case'
         if item.form != case.form or item.evidence != exclusion_digest(case.name):
@@ -209,7 +222,9 @@ class Admission:
                 raise ValueError('mismatched admission evidence')
 
     def encoded(self) -> bytes:
-        return canonical({'contract': CONTRACT, **asdict(self)})
+        grouped = any(grouped_case(item.name, item.version) and item.source == EXCLUDED
+                      for item in self.observations)
+        return canonical({'contract': GROUPED_ADMISSION if grouped else CONTRACT, **asdict(self)})
 
     @property
     def identity(self) -> str:
@@ -223,6 +238,8 @@ class Admission:
         to the launch. A bare version string does not identify an executable.
         """
         if launch_digest != self.candidate.sha256 or version not in (None, self.candidate.version):
+            return None
+        if grouped_case(case, self.candidate.version):
             return None
         spec = BY_NAME.get(case)
         return spec.form if spec is not None and spec.step not in BASELINE_STEPS else None

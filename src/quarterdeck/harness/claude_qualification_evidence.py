@@ -1684,6 +1684,85 @@ def _inventory_diagnostic(rows, position, session):
     return 'stop join tools-used inventory mismatch'
 
 
+def _restart_input(rows, data, found, end, j=PLAIN):
+    """Every input-bearing row between the last pre-Enter read and the checkpoint.
+    Only the one reserved root and its own Bash result may occur here."""
+    from .claude import _request_blob, data_flow_metadata
+    from .claude_background import request_shape_355, route_row
+
+    before, session, submission = data['before'], data['session'], data['submission']
+    raw = data['record'].encode()
+    if (submission.keys() != {'prefix', 'reservation', 'at'} or not forms.valid_digest(submission['reservation'])
+            or (start := _boundary(raw, submission['prefix'])) is None):
+        return False
+    index, call, block, acked, _, _ = found
+    if not start < index < acked < end:
+        return False
+    window = rows[start:end + 1]
+    chain = _chain(window, before, session, RESTART_INPUT, j=j)
+    if (not _ended(chain, j) or chain[-1] is not rows[end] or call not in chain or rows[acked] not in chain
+            or not _error_root(chain[0], before, session)
+            or not when(before['at']) <= when(submission['at']) <= when(chain[0]['timestamp'])
+            or not native_task_id(block.get('id'))):
+        return False
+    root = chain[0]
+    if (root.get('origin') != {'kind': 'human'} or root.get('promptSource') != 'typed'
+            or root.get('turnOrigin') != 'human' or not native_task_id(root.get('promptId'))
+            or root.get('turnPromptId') != root['promptId'] or not isinstance(root['message']['content'], str)
+            or rows[acked].get('promptId') != root['promptId']):
+        return False
+    messages = []
+    for row in window:
+        if row.get('type') in ('user', 'assistant', 'system'):
+            messages.append(row)
+        elif not (request_shape_355(row, session) or route_row(row, session) or _request_blob(row, session)
+                  or file_history_checkpoint(row) is not None or data_flow_metadata(row)):
+            return False
+    return (messages == chain and [r for r in chain if r['type'] == 'user'] == [root, rows[acked]]
+            and [r for r in chain if r['type'] == 'system'] == [rows[end]]
+            and [b for r in chain for b in blocks(r, 'tool_use')] == [block]
+            and _tool_pairs(chain, 'Bash') == [(call, block, rows[acked])]
+            and len(rows[acked]['message']['content']) == 1
+            and all(native_task_id(r.get('uuid')) and sum(t.get('uuid') == r['uuid'] for t in rows) == 1
+                    for r in chain))
+
+
+def _unread_bash_restart(rows, data, launch, found, end, j):
+    """A positive observation of the hold. Never run a stop join or use the aggregate as task evidence."""
+    from .. import launch_teardown
+    from .claude import unread_stop
+
+    before, session = data['before'], data['session']
+    if not j.need('restart reserved input', _restart_input(rows, data, found, end, j)):
+        return False
+    previous, boundary = when(before['at']), when(launch['at'])
+    ended = launch_teardown.ended_identity(data['ended'].encode(), previous, launch_teardown.STRENGTHENED)
+    if not j.need('grouped stop teardown format 2', ended == (before['pid'], before['start'])):
+        return False
+    frames = data['frames']
+    if not j.need('restart composers', frames.keys() == {'initial', 'closed', 'resumed'}
+                  and _ready(before, frames['initial']) and _ready(before, frames['closed'])
+                  and _ready(launch, frames['resumed'])):
+        return False
+    j.saw(rows[end:])
+    stop = unread_stop(list(enumerate(rows, 1)), session, len(rows))
+    split = _boundary(data['record'].encode(), data['restart_prefix'])
+    if not j.need('grouped restart unread', stop is not None and stop.close == end + 1
+                  and split == stop.kills[0][0] - 1 and previous < stop.ended < boundary <= stop.written
+                  and rows[end + 1]['lastPrompt'] == RESTART_INPUT):
+        return False
+    _, _, block, _, ack, task = found
+    call = block['id']
+    expected = shell_notice_text(SimpleNamespace(task=task, call=call), 'killed', ack)
+    if not j.need('restart probe killed notice', any(
+            (c, t) == (call, task) and rows[n - 1]['content'] == expected for n, c, t, _ in stop.kills)):
+        return False
+    # These are native collector readings, checked again against the exact ticket and launch by Attempt.
+    return j.need('restart reader hold', forms.canonical(data['reading']) == forms.canonical({
+        'cause': forms.GROUPED_HOLD, 'idle': 'queue-unknown', 'tools': 'unknown',
+        'delivery': 'none', 'input': 'submitted', 'queue': [k[0] for k in stop.kills] + [stop.aggregate]}))
+
+
 def _bash_restart(rows, data, launch, j=PLAIN):
     """A Bash acknowledged in the background at its start, its turn closed with the cost checkpoint while it runs,
     then the same-version stop join as the reader measures it (BashRelaunchQueue.advance_ordinary): the kill
@@ -1699,6 +1778,8 @@ def _bash_restart(rows, data, launch, j=PLAIN):
     end = _restart_close(rows, acked, before, session)
     if not j.need('turn close', end is not None):
         return False
+    if forms.grouped_case('bash-restart', launch['version']):
+        return _unread_bash_restart(rows, data, launch, found, end, j)
     if literal(launch.get('version'), GROUPED_RESTART_VERSIONS):
         return _grouped_bash_restart(rows, data, launch, block, end, j)
     killed_text = shell_notice_text(SimpleNamespace(task=task, call=block.get('id')), 'killed', ack)
@@ -1861,7 +1942,9 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
         expected.add('submission')
     if name == 'bash-restart':
         expected.add('before')
-        if literal(launch.get('version'), GROUPED_RESTART_VERSIONS):
+        if forms.grouped_case(name, artifact.version):
+            expected.update(('ended', 'submission', 'restart_prefix', 'frames', 'reading'))
+        elif literal(launch.get('version'), GROUPED_RESTART_VERSIONS):
             expected.add('ended')  # qd's teardown record of the launch before, for the grouped proof
     if name in ('candidate-ready', 'working-queue'):
         expected.add('frame')
@@ -1968,7 +2051,7 @@ def matches(case, artifact, raw, *, baseline=None):
         return (isinstance(data, dict) and forms.canonical(data) == raw
                 and (case.name != 'mixed-resume' or baseline is not None and data['prefix']['version'] == baseline.version)
                 and bool(_matches(case.name, artifact, data, baseline)))
-    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError, IndexError, OverflowError):
         return False
 
 
@@ -1985,5 +2068,5 @@ def explain(case, artifact, raw, *, baseline=None):
         return None, sorted(judge.read)
     except _Failed as failed:
         return failed.predicate, sorted(judge.read)
-    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError, IndexError, OverflowError):
         return 'evidence shape', sorted(judge.read)

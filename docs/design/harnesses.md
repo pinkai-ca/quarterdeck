@@ -401,7 +401,7 @@ The same-version restart stage bounds and names each of its waits: a ready
 composer before its input (`restart composer unproved`), the input's
 submission (`exact submission unconfirmed`), the probe's exact background job
 acknowledged at its start (`restart job acknowledgement unconfirmed`), and
-that turn's close in the same launch (`restart turn close unconfirmed`). Only
+that turn's close in the same launch (`restart turn close unconfirmed`). Except for the observed exclusion on 2.1.358,
 the acknowledged job and the closed turn admit the restart. A shorter
 checkpoint wait follows and stops nothing: bash-restart judges the cost
 checkpoint between the close and the kill as its own check, so its absence
@@ -1402,10 +1402,35 @@ judge bookkeeping, receipts and usage independently. The queue keeps the candida
 notices and the tools remain unknown. Activity cannot report idle on that evidence.
 
 Only a Systems caller's explicit crew fresh start on an existing counted handoff
-can proceed with this uncertainty. The reader must place every outstanding candidate
+can proceed with this uncertainty. That handoff must come from a completed turn
+on the current launch after the carrier. The reader must place every outstanding candidate
 and every doubtful task in this group. Every kill must have its own exact previous
 acknowledgement. Independent uncertainty, including held bookkeeping, blocks recovery.
 The service checks the joined launch and the handoff again at the stop, with two
 agreeing readings of the record and empty, resting composer and no pending delivery.
 All other checks still apply. Restart, automatic recovery and personal sessions
 receive no new permission.
+
+### Observing the restart exclusion
+
+The 2.1.358 release check retains the same reserved Bash input and restart stage.
+Before stopping, it needs the exact pre-submit prefix, a sent submit key, one
+corresponding typed prompt, the linked Bash job and its acknowledgement, the
+timed close, the checkpoint and a ready empty composer. The private seat must
+have no waiting input or pending delivery. The launch must resume the same
+record with the prefix intact, without an opening, after a format 2 teardown.
+
+Both readers must identify the grouped hold. The individual kill must match
+the probe. The only remaining queue candidates must be the recorded notices,
+in order. The idle check must refuse, tools must remain unknown, and no
+delivery may occur during the probe. Before cleanup the collector checks the
+empty composer, untouched submit key and unchanged record again. These checks
+cover the private probe interval. They make no claim about unrecorded provider
+activity.
+
+Only that observed exclusion writes an admission in format 5. It keeps the
+capture digest, labels the hold and leaves the restart gate unbound. Missing
+or contradictory evidence, a join or a prior witness fails the case. The four
+automatic exclusions, contract 4 receipts, reservation costs, claims and retry
+rules are unchanged. The exclusion grants no other gate or authority to move
+a seat.

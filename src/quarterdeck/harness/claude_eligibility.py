@@ -28,7 +28,7 @@ import threading
 from . import claude_admission as forms
 
 MEASURED = '2.1.331'  # claude_background.LINKED_VERSION: the forms the qualification's shapes were measured on
-POLICY = 2  # moves with any change to what a binding admits; part of the reader identity
+POLICY = 3  # moves with any change to what a binding admits; part of the reader identity
 # A gate bound on a release whose supported form differs from MEASURED's: its matcher keeps the release's own version,
 # never aliased to MEASURED nor added to a MEASURED-only set, so no MEASURED form is read on it. 2.1.351 restarts as a
 # group (claude_background.GROUPED_RESTART_VERSIONS, read on its literal release), and none of 2.1.331's one-exit,
@@ -122,6 +122,10 @@ def admitted_gates(admission: forms.Admission | None) -> frozenset | None:
     gates = set()
     for gate, cases in GATES.items():
         sources = {observed[name].source for name in cases}
+        if forms.grouped_case(gate, admission.candidate.version):
+            if sources != {forms.EXCLUDED}:
+                return None
+            continue
         if sources <= SOURCES:
             gates.add(gate)
         elif not (sources == {forms.EXCLUDED} and all(name in forms.EXCLUSIONS for name in cases)

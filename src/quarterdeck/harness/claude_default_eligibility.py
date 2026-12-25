@@ -64,15 +64,20 @@ class Decision:
 def decide(admission: forms.Admission | None) -> Decision:
     """One admission's eligibility. ``admission`` is an Admission or none: no runtime lookup."""
     admitted = eligibility.admitted_gates(admission)
+    # Only a complete admission with the observed hold can remove this gate from
+    # the required set. Neither an absent case nor another release can do so.
+    observed = frozenset()
     if admitted is None:
         reason = _refusal(admission)
         gates = tuple(_unbound(admission, name, reason) for name in eligibility.GATES)
         accounting = Gate(ACCOUNTING, HELD, ACCOUNTING_HOLD)
     else:
-        gates = tuple(_admitted(name, admitted) for name in eligibility.GATES)
-        accounting = (Gate(ACCOUNTING, BOUND, '') if _ORDINARY <= admitted
+        observed = {name for name in eligibility.GATES if forms.grouped_case(name, admission.candidate.version)}
+        gates = tuple(Gate(name, EXCLUDED, forms.GROUPED_HOLD) if name in observed else _admitted(name, admitted)
+                      for name in eligibility.GATES)
+        accounting = (Gate(ACCOUNTING, BOUND, '') if _ORDINARY - observed <= admitted
                       else Gate(ACCOUNTING, HELD, ACCOUNTING_HOLD))
-    blocking = tuple(gate.name for gate in gates if gate.name in _BLOCKING and gate.state != BOUND)
+    blocking = tuple(gate.name for gate in gates if gate.name in _BLOCKING - observed and gate.state != BOUND)
     if accounting.state != BOUND:
         blocking = blocking + (ACCOUNTING,)
     return Decision(gates, accounting, blocking, not blocking, blocking == ('reactive-compact',))
@@ -145,6 +150,9 @@ def _admitted(name: str, admitted: frozenset) -> Gate:
 
 def _unbound(admission, name: str, reason: str) -> Gate:
     cases = eligibility.GATES[name]
+    if (forms.grouped_case(name, getattr(getattr(admission, 'candidate', None), 'version', None))
+            and _intact(admission, cases, {forms.EXCLUDED})):
+        return Gate(name, EXCLUDED, forms.GROUPED_HOLD)
     if all(case in forms.EXCLUSIONS for case in cases) and _intact(admission, cases, {forms.EXCLUDED}):
         return Gate(name, EXCLUDED, forms.EXCLUSIONS[name])
     if all(case in forms.ADVISORY for case in cases) and _intact(admission, cases, {forms.ADVISED}):
@@ -191,6 +199,10 @@ def _case_fault(admission) -> str:
             return f'partial admission: {case.name}: {diff}'
     for _gate, cases in eligibility.GATES.items():
         sources = {observed[name].source for name in cases}
+        if forms.grouped_case(_gate, admission.candidate.version):
+            if sources != {forms.EXCLUDED}:
+                return f'partial admission: {_gate}: required grouped restart unread observation missing'
+            continue
         if sources <= eligibility.SOURCES:
             continue
         if sources == {forms.EXCLUDED} and all(name in forms.EXCLUSIONS for name in cases):

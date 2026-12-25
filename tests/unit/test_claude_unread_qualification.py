@@ -1,0 +1,179 @@
+"""The retained Bash restart observation, from synthetic records and frames only."""
+from dataclasses import replace
+from hashlib import sha256
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck.harness import claude_admission as forms
+from quarterdeck.harness import claude_background, claude_default_eligibility as defaults
+from quarterdeck.harness import claude_eligibility as eligibility
+from quarterdeck.harness import claude_qualification as qualification
+from quarterdeck.harness import claude_qualification_evidence as evidence
+from tests.unit import test_claude_grouped_restart as grouped
+from tests.unit import test_claude_qualification as synthetic
+from tests.unit import test_claude_release_binding as binding
+
+NAME = 'bash-restart'
+CASE = forms.BY_NAME[NAME]
+CANDIDATE = forms.Artifact('2.1.358', binding.CANDIDATE_DIGEST)
+RESERVATION = sha256(qualification.reservation_bytes(
+    CASE.step, qualification.COSTS[CASE.step], CANDIDATE, binding.BASELINE)).hexdigest()
+
+
+def frame(launch):
+    return dict(pane=launch['pane'], pid=launch['pid'], width=120, height=50, text=synthetic.READY)
+
+
+def fields():
+    session = synthetic.SESSION
+    before = synthetic.launch(SimpleNamespace(candidate=CANDIDATE), False)
+    after = before | dict(at=synthetic.moment(33), pid=102, start='3000', pane='%3')
+    root = synthetic.root(29, 'summary', evidence.RESTART_INPUT, 'old-end') | dict(
+        origin={'kind': 'human'}, promptSource='typed', turnOrigin='human',
+        promptId='restart-prompt', turnPromptId='restart-prompt')
+    call, ack, answer, end, cost = synthetic.restart_rows()
+    turn = [root, call, ack, answer, end]
+    for row in turn:
+        row['version'] = CANDIDATE.version
+    job = evidence._restart_acknowledged(turn, before, session)
+    assert job
+    _, _, block, _, acknowledgement, task = job
+    killed = claude_background.shell_notice_text(SimpleNamespace(task=task, call=block['id']), 'killed', acknowledgement)
+    prompt = dict(type='last-prompt', sessionId=session, lastPrompt=evidence.RESTART_INPUT, leafUuid=end['uuid'])
+    old = synthetic.old_rows()
+    checkpoint = [*old, *turn, prompt, cost]
+    rows = [*checkpoint, synthetic.queue_row(34, 'enqueue', content=killed), synthetic.queue_row(35, 'dequeue'),
+            synthetic.queue_row(36, 'enqueue', content=grouped.AGGREGATE), synthetic.queue_row(37, 'dequeue'),
+            grouped.carrier(1, parent=end['uuid'], sessionId=session, version=CANDIDATE.version,
+                            timestamp=synthetic.moment(38))]
+    return dict(launch=after, before=before, session=session, record=synthetic.jsonl(rows),
+                ended=json.dumps(dict(format=2, launch=before['at'], pid=before['pid'], start=before['start'])),
+                frames=dict(initial=frame(before), closed=frame(before), resumed=frame(after)),
+                submission=dict(reservation=RESERVATION, at=synthetic.moment(28),
+                                prefix=evidence.record_boundary(synthetic.jsonl(old).encode())),
+                restart_prefix=evidence.record_boundary(synthetic.jsonl(checkpoint).encode()),
+                reading=dict(cause='grouped restart unread', idle='queue-unknown', tools='unknown',
+                             delivery='none', input='submitted', queue=[len(checkpoint) + 1, len(checkpoint) + 3]))
+
+
+def observation(raw):
+    return forms.Observation(NAME, CANDIDATE.version, CANDIDATE.sha256, forms.EXCLUDED,
+                             forms.GROUPED_HOLD, sha256(raw).hexdigest())
+
+
+def attempt():
+    return qualification.Attempt(None, CANDIDATE, binding.BASELINE, None, None)
+
+
+def test_observed_exclusion_never_fills_an_absence():
+    state = attempt()
+    state.exclude()
+    assert NAME not in state.observed and any(NAME in reason for reason in state.missing())
+    assert NAME not in forms.EXCLUSIONS
+    with pytest.raises(ValueError):
+        forms.excluded(NAME, CANDIDATE)
+    assert qualification.read_witness(None, CASE, CANDIDATE, 'e' * 64) is None
+
+
+@pytest.mark.parametrize('change', ['none', 'ticket', 'before', 'unsubmitted', 'stage', 'join', 'witness'])
+def test_exact_capture_bound_to_reached_submission(change):
+    data = fields()
+    raw = forms.canonical(data)
+    assert evidence.matches(CASE, CANDIDATE, raw)
+    state = attempt()
+    state.candidate_launch = data['launch' if change == 'before' else 'before']
+    ticket = SimpleNamespace(step=forms.Step.CLOSE if change == 'stage' else CASE.step,
+                             reservation='a' * 64 if change == 'ticket' else RESERVATION,
+                             outcome=lambda: 'uncertain' if change == 'unsubmitted' else 'submitted')
+    item = observation(raw)
+    if change in ('join', 'witness'):
+        item = replace(item, source=forms.NATIVE if change == 'join' else forms.WITNESS, form=CASE.form)
+    state.observe(qualification.Capture(item, raw), ticket)
+    if change == 'none':
+        assert state.observed == {NAME: item} and state.candidate_launch == data['launch']
+    else:
+        assert NAME in state.errors and NAME not in state.observed
+
+
+@pytest.mark.parametrize('damage', ['idle', 'generic', 'tools', 'delivery', 'input', 'queue', 'launch', 'teardown',
+                                    'missing', 'box', 'prefix', 'kill', 'carrier', 'extra', 'prompt', 'lost', 'time'])
+def test_other_outcomes_cannot_supply_the_observation(damage):
+    data = fields()
+    rows = evidence.decode_record(data['record'])
+    if damage in ('idle', 'tools', 'delivery', 'input', 'queue'):
+        data['reading'][damage] = 'other'
+    elif damage == 'generic':
+        data['reading']['cause'] = 'task notification queue unresolved'
+    elif damage == 'launch':
+        data['launch']['resume'] = 'different'
+    elif damage == 'teardown':
+        data['ended'] = '{}'
+    elif damage == 'missing':
+        del data['reading']
+    elif damage == 'box':
+        data['frames']['closed']['text'] = synthetic.READY.replace('❯ ', '❯ draft')
+    elif damage == 'prefix':
+        data['restart_prefix'] = data['submission']['prefix']
+    elif damage == 'kill':
+        rows[-5]['content'] = rows[-5]['content'].replace('restart-tool', 'another')
+    elif damage == 'carrier':
+        rows[-1]['parentUuid'] = 'other'
+    elif damage == 'extra':
+        rows.append(synthetic.queue_row(39, 'enqueue', content='another prompt'))
+    elif damage == 'time':
+        data['submission']['at'] = synthetic.moment(31)
+    elif damage in ('prompt', 'lost'):
+        if damage == 'prompt':
+            rows[3]['message']['content'] = 'other'
+        else:
+            rows.insert(4, synthetic.queue_row(29.9, 'enqueue', content='another prompt'))
+        data['restart_prefix'] = evidence.record_boundary(synthetic.jsonl(rows[:-5]).encode())
+    data['record'] = synthetic.jsonl(rows)
+    assert not evidence.matches(CASE, CANDIDATE, forms.canonical(data))
+
+
+def test_receipt_names_the_hold_without_a_restart_gate(monkeypatch):
+    old = binding.admission()
+    assert json.loads(old.encoded())['contract'] == forms.CONTRACT == 4
+    assert NAME in eligibility.admitted_gates(old)
+    monkeypatch.setattr(binding, 'CANDIDATE', CANDIDATE.version)
+    legacy = binding.admission()
+    assert json.loads(legacy.encoded())['contract'] == 4
+    assert eligibility.admitted_gates(legacy) is None
+    observed = observation(forms.canonical(fields()))
+    current = replace(legacy, observations=tuple(
+        observed if item.name == NAME else item for item in legacy.observations))
+    assert json.loads(current.encoded())['contract'] == 5
+    assert current.form(NAME, version=CANDIDATE.version, launch_digest=CANDIDATE.sha256) is None
+    assert eligibility.admitted_gates(current) == eligibility.admitted_gates(old) - {NAME}
+    decision = defaults.decide(current)
+    assert decision.blocking == defaults.decide(old).blocking
+    assert 'bash-restart: grouped restart unread' in defaults.named_holds(decision)
+    with pytest.raises(ValueError):
+        replace(old, observations=tuple(replace(observed, version=old.candidate.version)
+                                        if item.name == NAME else item for item in old.observations))
+
+
+def test_collector_uses_both_readers_on_the_preserved_record(tmp_path):
+    from quarterdeck.harness.claude_qualification_seat import Collector
+
+    data = fields()
+    path = tmp_path / (data['session'] + '.jsonl')
+    raw = data['record'].encode()
+    path.write_bytes(raw)
+    snapshot = path, (1, 2), data['session'], raw
+    before = (*snapshot[:3], raw[:data['restart_prefix']['length']])
+    collector = Collector(None, None, binding.BASELINE, CANDIDATE)
+    collector.seat = SimpleNamespace(planned_launch=(data['session'], None))
+    collector.input_outcome = qualification.INPUT_SUBMITTED
+    collector.door = SimpleNamespace(submit_key=None)
+    collector.record = lambda: (snapshot, {key: data[key] for key in ('session', 'record', 'launch')})
+    collector.unread_clear = lambda: None
+    frames = data['frames']
+    collector.ready = lambda context: frames['resumed']
+    extra = {key: data[key] for key in ('before', 'submission', 'restart_prefix', 'ended')}
+    capture = collector.unread_capture(before, frames['initial'], frames['closed'], extra)
+    assert capture == qualification.Capture(observation(forms.canonical(data)), forms.canonical(data))
+    assert collector.unread_final == snapshot

@@ -86,7 +86,8 @@ BASELINE_RECORD_STOPS = ('baseline record file still missing', 'baseline record 
 # The private seat's subscription: the attempt's one choice, or none (choose_subscription, chosen_pool).
 NO_CHOICE = 'no subscription was chosen for this attempt'
 CHOICE_CHANGED = "the attempt's recorded subscription is not its choice"
-SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
+GROUPED_UNPROVED = 'bash-restart: grouped restart unread proof incomplete'
+SAFE_STOPS = (GROUPED_UNPROVED, *ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
               UNRESERVED_OPENING, 'exact submission unconfirmed', 'baseline submit transport unconfirmed',
               'working tool unconfirmed',
@@ -287,6 +288,7 @@ class Ticket:
     clock: Callable = field(repr=False, compare=False)
     input: Callable = field(repr=False, compare=False)
     guard: Callable = field(repr=False, compare=False)
+    outcome: Callable = field(default=lambda: None, repr=False, compare=False)
 
 
 def reservation_bytes(step, cost, candidate, baseline):
@@ -407,7 +409,7 @@ class Attempt:
                 sent = read if read in INPUT_STATES else INPUT_UNCERTAIN
 
         try:
-            yield Ticket(step, *cost, hashlib.sha256(raw).hexdigest(), self.clock, send_once, self.guard)
+            yield Ticket(step, *cost, hashlib.sha256(raw).hexdigest(), self.clock, send_once, self.guard, lambda: sent)
         finally:
             expired = True
             if sum(cost[:2]) == 1:
@@ -462,11 +464,13 @@ class Attempt:
                 self.observed.pop(item.name, None)  # a phone case seen twice is never passed
             self.reject(item.name, 'duplicate observation')
             return
-        if item.source == forms.NATIVE and step != case.step:
+        grouped = forms.grouped_case(case.name, self.candidate.version)
+        if (grouped or item.source == forms.NATIVE) and step != case.step:
             self.reject(item.name, 'native observation arrived in the wrong stage')
             return
-        if item.source != forms.NATIVE:
-            self.reject(item.name, 'prior evidence must be supplied before launch')
+        if item.source != (forms.EXCLUDED if grouped else forms.NATIVE):
+            self.reject(item.name, 'native evidence differs from the contract' if grouped
+                        else 'prior evidence must be supplied before launch')
             return
         artifact = self.baseline if case.step in forms.BASELINE_STEPS else self.candidate
         if reason := forms.difference(case, item, artifact):
@@ -478,6 +482,8 @@ class Attempt:
             self.reject(item.name, 'native evidence differs from the contract')
         elif not self.bound(case, capture.evidence, ticket):
             self.reject(item.name, 'native evidence is not bound to the accepted launch and reservation')
+        elif grouped:
+            self.observed[item.name] = item
         else:
             self.observed[item.name] = forms.Observation(case.name, artifact.version, artifact.sha256,
                                                         forms.NATIVE, case.form, item.evidence)
@@ -516,6 +522,9 @@ class Attempt:
                     and self.candidate_launch in (self.remote_history['launch'], data['launch']))
         if case.name == 'bash-restart':
             # The same-version restart's own launch replaces the candidate's for every later case.
+            if forms.grouped_case(case.name, self.candidate.version) and (
+                    data['submission']['reservation'] != ticket.reservation or ticket.outcome() != INPUT_SUBMITTED):
+                return False
             if data['before'] != self.candidate_launch:
                 return False
             self.candidate_launch = data['launch']
@@ -1214,7 +1223,8 @@ def witness_bytes(observation) -> bytes:
 
 def read_witness(runtime, case, artifact, trusted_digest):
     """Only a digest authorized by the declaration can stand for a prior native capture."""
-    if forms.WITNESS not in case.sources or not forms.valid_digest(trusted_digest):
+    if (forms.grouped_case(case.name, artifact.version) or forms.WITNESS not in case.sources
+            or not forms.valid_digest(trusted_digest)):
         return None
     try:
         with releases._directory(runtime) as root, releases._state_folder(root) as source:

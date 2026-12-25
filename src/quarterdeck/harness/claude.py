@@ -38,6 +38,7 @@ from .claude_record import file_history_checkpoint, input_rows, inspect_entries
 from .types import AUTHENTICATION, Inputs, State, TurnFailure, ControlAnswer, ControlContext, ControlInterruption
 from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejected_limit_info
 from .claude_background import deferred_tools_record, queued_task_notice
+from .claude_admission import GROUPED_HOLD as GROUPED_UNREAD, GROUPED_VERSION
 from .claude_background import (notification as background_notification, BackgroundBash, BRIDGE_EVENT_ID, LINKED_VERSION,
                                 BRIDGE_VERSIONS, DEQUEUE_VERSIONS, MANUAL_COMPACT_VERSIONS, TYPED_PROMPT_VERSIONS,
                                 UNMEASURED_WAKE,
@@ -2210,10 +2211,6 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
 ORDINARY_RECOGNIZED = 'recognized 2.1.355 bookkeeping, held'  # its measured form, with no reading proved neutral to it
 ORDINARY_UNPROVED = 'unproved 2.1.351 bookkeeping'  # a route or session-owner row its versioned rows do not prove
 
-
-
-GROUPED_UNREAD = 'grouped restart unread'
-GROUPED_VERSION = '2.1.358'
 
 
 @dataclass(frozen=True)
