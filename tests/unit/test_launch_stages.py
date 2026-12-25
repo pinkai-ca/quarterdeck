@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -55,13 +56,14 @@ def launched(pane, argv=('/generated/program',)):
 
 
 def wait_running(pane, path):
-    for _ in range(500):
+    deadline = time.monotonic() + 5.0  # a bound in time, not in passes of the scheduler
+    while time.monotonic() < deadline:
         try:
             if os.path.samefile(f'/proc/{pane.pid}/exe', path):
                 return
         except OSError:
             pass
-        os.sched_yield()
+        time.sleep(0.01)
     raise AssertionError('the generated pane did not start')
 
 

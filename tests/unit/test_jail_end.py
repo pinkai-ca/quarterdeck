@@ -31,10 +31,7 @@ def test_the_hold_never_waits_on_a_zombie(tmp_path):
     try:
         os.kill(process.pid, signal.SIGKILL)
         assert write_bound.tree(process.pid, pids[process.pid]) or True  # read while it still may run
-        for _ in range(200):
-            if jail_end._stat(process.pid)[2] == 'Z':
-                break
-            os.sched_yield()
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # the kernel's own exit event; left unreaped
         assert jail_end._stat(process.pid)[2] == 'Z', 'left unreaped: a zombie'
         assert write_bound.alive(pids) == {}, 'a zombie has ended'
         jail_end.hold(tmp_path, 'seat-fern', pids)
