@@ -1503,7 +1503,7 @@ judge bookkeeping, receipts and usage independently. The queue keeps the candida
 notices and the tools remain unknown. Activity cannot report idle on that evidence.
 It is not waiting input, so no counted lift of a queue clears it: a counted
 record-size handoff, the automatic compaction start and a displaced lapse all
-hold on it, alone or inside a composite queue error (`idle.grouped_unread`).
+hold on it, alone or inside a composite queue error (`idle.unlifted_queue_error`).
 
 Only a Systems caller's explicit crew fresh start on an existing counted handoff
 can proceed with this uncertainty. That handoff must come from a completed turn

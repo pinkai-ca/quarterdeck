@@ -1658,7 +1658,7 @@ def counted_idle(seat, proved, record_hold):
     queue hold (QUEUE_HOLDS); RECORD_HOLD is the record's own hold that proof observed, or None."""
     from . import idle
     hold, witness = proved.hold, proved.witness
-    if idle.grouped_unread(proved.state):
+    if idle.unlifted_queue_error(proved.state):
         # Not waiting input: no counted lift clears it, and its queue hold stands as the reading gave it.
         if hold.dimension != 'queue-unknown':
             hold = idle.Hold('queue-unknown', f'queue unknown: {proved.state.queue_error}')
@@ -1708,7 +1708,7 @@ def obstruction(seat, data, record, reading, *, own=None):
 
     if (state.queue_error or state.queued) and not counted():
         return 'queue unknown or queued; automatic fresh held'
-    if idle.grouped_unread(state):  # this reading's own: the counted turn lifts waiting input, never this
+    if idle.unlifted_queue_error(state):  # this reading's own: the counted turn lifts waiting input, never this
         return f'queue unknown: {state.queue_error}; automatic fresh held'
     if recovery.held(seat) or pending.active(seat):
         return 'recovery or delivery uncertainty; automatic fresh held'

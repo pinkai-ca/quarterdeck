@@ -1,5 +1,6 @@
-"""A grouped restart unread is not waiting input, so no counted lift of a queue clears it: compaction.counted_idle and
-Service.handoff_quiet(counted=True) hold on the marker, alone or inside a composite queue error, while an ordinary
+"""A grouped restart unread is not waiting input, so no counted lift of a queue clears it: its adapter declares the
+marker (harness.unlifted_queue_errors, read through idle.unlifted_queue_error), and compaction.counted_idle and
+Service.handoff_quiet(counted=True) hold on it, alone or inside a composite queue error, while an ordinary
 queue error or queued row is lifted exactly as before. The routes that use them (the staged record-size start, the
 automatic compaction start and the displaced lapse) are held in their own tests (test_record_size_refusal,
 test_counted_fresh_waiting, test_refresh_lapsed_request); the explicit counted Systems recovery is
@@ -11,7 +12,7 @@ from dataclasses import replace
 
 import pytest
 
-from quarterdeck import compaction, idle
+from quarterdeck import compaction, harness, idle
 from quarterdeck.harness.claude_admission import GROUPED_HOLD
 from quarterdeck.harness.types import State
 from quarterdeck.service import Service
@@ -25,8 +26,14 @@ MARKERS = [GROUPED_HOLD, f'{ORDINARY} + {GROUPED_HOLD}']
 
 @pytest.mark.parametrize('error', [*MARKERS, ORDINARY, None])
 def test_the_marker_is_read_alone_or_inside_a_composite(error):
-    assert idle.grouped_unread(State(queue_error=error)) is (error in MARKERS)
-    assert idle.grouped_unread(None) is False
+    assert idle.unlifted_queue_error(State(queue_error=error)) is (error in MARKERS)
+    assert idle.unlifted_queue_error(None) is False
+
+
+def test_the_marker_is_declared_by_its_adapter_alone():
+    assert harness.unlifted_queue_errors() == (GROUPED_HOLD,)
+    assert harness.get('claude').unlifted_queue_errors == (GROUPED_HOLD,)
+    assert all(not harness.get(name).unlifted_queue_errors for name in harness.NAMES if name != 'claude')
 
 
 @pytest.mark.parametrize('marker', MARKERS)

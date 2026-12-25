@@ -167,13 +167,13 @@ def hold(seat, order, record, reading, *, displaced=False):
     (compaction.lapse_commit), and so its counted turn, as a threshold's is. It then lifts the recorded queue alone, as
     the threshold's counted turn does (compaction.counted_idle): arm_uncertainty and the idle proof read the same state
     without that queue. The composer and the queue the screen shows still hold, and so does everything else; a
-    grouped restart unread (idle.grouped_unread) is not waiting input, and this reading keeps it whatever a later
+    grouped restart unread (idle.unlifted_queue_error) is not waiting input, and this reading keeps it whatever a later
     one says."""
     from dataclasses import replace
     from . import compaction, handoff_refresh, idle, pending, recovery, relaunch_intent
     from .door import Door
     state = reading.state
-    kept = state.queue_error if idle.grouped_unread(state) else None
+    kept = state.queue_error if idle.unlifted_queue_error(state) else None
     read = replace(state, queued=(), queue_error=kept) if displaced else state
     if (uncertain := compaction.arm_uncertainty(read, recovery.held(seat), Door(seat).screen())) is not None:
         return uncertain
