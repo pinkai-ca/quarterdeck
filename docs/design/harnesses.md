@@ -401,10 +401,11 @@ The same-version restart stage bounds and names each of its waits: a ready
 composer before its input (`restart composer unproved`), the input's
 submission (`exact submission unconfirmed`), the probe's exact background job
 acknowledged at its start (`restart job acknowledgement unconfirmed`), and
-that turn's close in the same launch (`restart turn close unconfirmed`). Except for the observed exclusion on 2.1.358,
-the acknowledged job and the closed turn admit the restart. A shorter
-checkpoint wait follows and stops nothing: bash-restart judges the cost
-checkpoint between the close and the kill as its own check, so its absence
+that turn's close in the same launch (`restart turn close unconfirmed`).
+The observed exclusion on 2.1.358 also requires the checkpoint before
+restart. On other releases the acknowledged job and closed turn admit the
+restart. A shorter checkpoint wait follows. The restart stage judges the
+cost checkpoint between the close and the kill separately, so its absence
 holds that case alone. Format 4 keeps each of these waits under
 `restart_waits`: its outcome, its polls and time, and the 1-based rows its
 last reading looked at, with their shapes. The queue stage keeps its own
@@ -1408,6 +1409,8 @@ and every doubtful task in this group. Every kill must have its own exact previo
 acknowledgement. Independent uncertainty, including held bookkeeping, blocks recovery.
 The service checks the joined launch and the handoff again at the stop, with two
 agreeing readings of the record and empty, resting composer and no pending delivery.
+The checks include eligible posts without a first attempt, queued receipts
+without proved consumption, unfinished attempts and active delivery journals.
 All other checks still apply. Restart, automatic recovery and personal sessions
 receive no new permission.
 
@@ -1428,6 +1431,15 @@ delivery may occur during the probe. The observation remains provisional.
 submission against the restart ticket. The collector records both launches
 and the checkpoint independently in `restart_binding`.
 
+The observation concerns the queue during this interval. A tool whose
+natural completion remains unproved before the probe can still be unknown
+after it. Neither its completion nor its membership in the group follows
+from this evidence. It still prevents recovery. A separate queue doubt,
+an extra input or a missing boundary prevents the observation itself.
+Inside the private turn the collector checks the versioned request
+envelope and the existing release-specific rule for exact tool copies.
+This leaves the ordinary bookkeeping and task readers' release sets intact.
+
 From the first ready check through teardown, the private transport must show
 one load of the reserved text, one paste and one submit under that ticket.
 The private post history must stay complete and unchanged through retirement,
@@ -1442,7 +1454,8 @@ pair, operator check, saved reservation, submission receipt and cleanup
 stage. A missing or changed proof holds the case. This covers only the
 private probe interval.
 
-Only that observed exclusion writes an admission in format 5. It keeps the
+Only that observed exclusion writes an admission in format 5. Only
+2.1.358 uses binding policy 3. Older bindings retain policy 2. The admission keeps the
 digest of the closing evidence, labels the hold and leaves the restart gate
 unbound. Missing or contradictory evidence, a join or a prior witness fails
 the case. The four automatic exclusions, contract 4 receipts, reservation

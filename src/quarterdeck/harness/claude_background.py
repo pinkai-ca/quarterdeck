@@ -20,6 +20,7 @@ from .json_record import when
 from .types import ActiveTool
 from ..seat_command import qd_command
 from .claude_eligibility import UNBOUND
+from .claude_admission import GROUPED_VERSION
 
 
 VERSION = '2.1.317'  # the first version measured for every form below
@@ -373,11 +374,17 @@ ORDINARY_RECOGNIZED_VERSIONS = frozenset({'2.1.355'})
 def request_shape_355(row, session) -> bool:
     """A 2.1.355 request row in its measured key set and value types, of this session: request_shape_351's shape with
     base where keep is positive, a native id. Its link to the prior request is judged in order (OrdinaryBookkeeping)."""
+    return (isinstance(row, dict) and literal(row.get('version'), ORDINARY_RECOGNIZED_VERSIONS)
+            and request_envelope_with_base(row, session))
+
+
+def request_envelope_with_base(row, session) -> bool:
+    """Structure only. Ordinary bookkeeping and the private probe each check their own release."""
     if not isinstance(row, dict):
         return False
     keep = row.get('keep')
     if (row.get('type') != 'api-request' or row.get('sessionId') != session
-            or not literal(row.get('version'), ORDINARY_RECOGNIZED_VERSIONS) or type(keep) is not int or keep < 0):
+            or type(keep) is not int or keep < 0):
         return False
     return (row.keys() == (REQUEST_KEYS_351 | {'base'} if keep else REQUEST_KEYS_351)
             and all(isinstance(row[key], str) for key in ('id', 'timestamp', 'querySource', 'shapeHash',
@@ -2745,7 +2752,7 @@ class BackgroundBash:
         return True
 
     def invalidate(self, task, reason):
-        if task.version == '2.1.358' and task.call in self.unread_kills:
+        if task.version == GROUPED_VERSION and task.call in self.unread_kills:
             # Only the aggregate enqueue and its carrier may add doubt to this kill.
             kill, later = self.unread_kills[task.call]
             if reason in ('unparsed-task-notification', 'held-task-notification') and len(later) < 2:
@@ -2841,7 +2848,7 @@ class BackgroundBash:
             # arrives here, so a main-file notification still cannot establish a start it owns.
             self.early.setdefault(call, []).append((identity, status, note, at, version, carrier))
             return
-        exact = (version == task.version == '2.1.358' and status == 'killed' and note is None
+        exact = (version == task.version == GROUPED_VERSION and status == 'killed' and note is None
                  and carrier == ('queue-operation', 'enqueue') and self.ordinal is not None
                  and task.phase == 'pending' and not task.invalid and task.task == identity
                  and at is not None and task.latest <= at and text == GroupedRestart._killed_text(task))

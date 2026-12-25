@@ -17,6 +17,7 @@ from quarterdeck.harness import claude_qualification_seat as private
 from tests.unit import test_claude_grouped_restart as grouped
 from tests.unit import test_claude_qualification as synthetic
 from tests.unit import test_claude_release_binding as binding
+from tests.unit import test_claude_unread_restart as restart
 
 NAME = 'bash-restart'
 CASE = forms.BY_NAME[NAME]
@@ -29,7 +30,7 @@ def frame(launch):
     return dict(pane=launch['pane'], pid=launch['pid'], width=120, height=50, text=synthetic.READY)
 
 
-def fields():
+def fields(*, independent=False):
     session = synthetic.SESSION
     before = synthetic.launch(SimpleNamespace(candidate=CANDIDATE), False)
     after = before | dict(at=synthetic.moment(33), pid=102, start='3000', pane='%3')
@@ -46,6 +47,9 @@ def fields():
     killed = claude_background.shell_notice_text(SimpleNamespace(task=task, call=block['id']), 'killed', acknowledgement)
     prompt = dict(type='last-prompt', sessionId=session, lastPrompt=evidence.RESTART_INPUT, leafUuid=end['uuid'])
     old = synthetic.old_rows()
+    if independent:
+        old += restart.finished_job(session, lambda n: synthetic.moment(12 + n))
+        root['parentUuid'] = old[-1]['uuid']
     checkpoint = [*old, *turn, prompt, cost]
     rows = [*checkpoint, synthetic.queue_row(34, 'enqueue', content=killed), synthetic.queue_row(35, 'dequeue'),
             synthetic.queue_row(36, 'enqueue', content=grouped.AGGREGATE), synthetic.queue_row(37, 'dequeue'),
@@ -160,10 +164,13 @@ def test_receipt_names_the_hold_without_a_restart_gate(monkeypatch):
                                         if item.name == NAME else item for item in old.observations))
 
 
-def test_collector_uses_both_readers_on_the_preserved_record(tmp_path):
+@pytest.mark.parametrize('independent', [False, True])
+def test_collector_uses_both_readers_on_the_preserved_record(tmp_path, independent):
+    from quarterdeck import idle
+    from quarterdeck.harness import claude
     from quarterdeck.harness.claude_qualification_seat import Collector
 
-    data = fields()
+    data = fields(independent=independent)
     path = tmp_path / (data['session'] + '.jsonl')
     raw = data['record'].encode()
     path.write_bytes(raw)
@@ -178,9 +185,83 @@ def test_collector_uses_both_readers_on_the_preserved_record(tmp_path):
     frames = data['frames']
     collector.ready = lambda context: frames['resumed']
     extra = {key: data[key] for key in ('before', 'submission', 'restart_prefix', 'ended')}
+    if independent:
+        # No waiting input before the private probe. The separate job's tool
+        # state is already unknown and the probe cannot grant it any credit.
+        prefix = raw[:data['submission']['prefix']['length']]
+        path.write_bytes(prefix)
+        initial = ((*snapshot[:3], prefix), dict(launch=data['before'], record=prefix.decode(), session=data['session']))
+        current = collector.record
+        collector.record = lambda: initial
+        assert collector.unread_empty(initial)
+        prior, _ = claude.read_bound(path, collector.probe_binding())
+        assert prior.pending_tools is None and len(prior.active_tools) == 1
+        assert idle.check(prior).dimension == 'tools-unknown'
+        collector.record = current
+        path.write_bytes(raw)
     capture = collector.unread_capture(before, frames['initial'], frames['closed'], extra)
     assert capture == qualification.Capture(observation(forms.canonical(data)), forms.canonical(data))
     assert collector.unread_final == snapshot
+    if independent:
+        state, _ = claude.read_bound(path, collector.probe_binding())
+        assert state.queue_error == forms.GROUPED_HOLD and idle.check(state).dimension == 'queue-unknown'
+        assert state.pending_tools is None and len(state.active_tools) == 2
+        assert not hasattr(state, '_unread_restart') and not collector.restart_end
+
+
+@pytest.mark.parametrize('change', ['exact', 'older', 'later', 'missing base', 'extra', 'early copy', 'copy'])
+def test_private_request_metadata_has_no_ordinary_reader_effect(change):
+    data = fields()
+    rows = evidence.decode_record(data['record'])
+    request = dict(type='api-request', sessionId=data['session'], version=CANDIDATE.version, id='synthetic',
+                   timestamp=synthetic.moment(29.5), querySource='repl_main_thread', shapeHash='a' * 64,
+                   params={}, keep=0, tail=[], cacheControl=[], requestDigest='b' * 64,
+                   account='', echoWireToolInputs=False, thread={})
+    assert not claude_background.request_shape_355(request, data['session'])
+    if change == 'older':
+        request['version'] = '2.1.355'
+        assert claude_background.request_shape_355(request, data['session'])
+    elif change == 'later':
+        request['version'] = '2.1.359'
+    elif change == 'missing base':
+        request['keep'] = 1
+    elif change == 'extra':
+        request['other'] = True
+    elif change in ('early copy', 'copy'):
+        request = dict(type='api-request-blob', sessionId=data['session'], hash='c' * 64, message=rows[4]['message'])
+    rows.insert(5 if change == 'copy' else 4, request)
+    data.update(record=synthetic.jsonl(rows), restart_prefix=evidence.record_boundary(synthetic.jsonl(rows[:-5]).encode()))
+    data['reading']['queue'] = [i + 1 for i in data['reading']['queue']]
+    # A later copy depends on the separately measured list. An earlier one
+    # can never be this call's copy, even when that release is on the list.
+    accepted = change == 'exact' or change == 'copy' and CANDIDATE.version in evidence.REQUEST_COPY_VERSIONS
+    assert evidence.matches(CASE, CANDIDATE, forms.canonical(data)) is accepted
+
+
+@pytest.mark.parametrize('release', ['2.1.351', '2.1.355', '2.1.357', '2.1.358', '2.1.359'])
+def test_only_the_observed_release_can_store_a_grouped_exclusion(tmp_path, monkeypatch, release):
+    monkeypatch.setattr(binding, 'CANDIDATE', release)
+    receipt = binding.admission()
+    assert json.loads(receipt.encoded())['contract'] == 4
+    observed = replace(observation(forms.canonical(fields())), version=release)
+    observations = tuple(observed if item.name == NAME else item for item in receipt.observations)
+    if release == CANDIDATE.version:
+        assert eligibility.admitted_gates(receipt) is None
+        receipt = replace(receipt, observations=observations)
+        assert NAME not in eligibility.admitted_gates(receipt)
+    else:
+        with pytest.raises(ValueError):
+            replace(receipt, observations=observations)
+        assert NAME in eligibility.admitted_gates(receipt)
+    bound = eligibility.Binding(release, receipt.candidate.sha256, eligibility.admitted_gates(receipt))
+    assert bound.key[0] == (3 if release == '2.1.358' else 2)
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    digest, identity = binding.published(runtime, receipt)
+    assert forms.resolve(runtime, digest, identity) == receipt
+    folder = forms.location(runtime, digest)
+    for name in ('started', 'result'):
+        assert json.loads((folder / (name + '.json')).read_bytes())['contract'] == 4
 
 
 @pytest.mark.parametrize('change', [

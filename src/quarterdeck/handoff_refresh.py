@@ -1142,10 +1142,12 @@ def _grouped_fresh(seat, acting, order_id, launched, record, state, screen):
     from .seat import process_alive
 
     meta = getattr(acting, 'metadata', None)
+    observe = getattr(seat.harness, 'unread_restart', None)
     if (not getattr(acting, 'explicit_fresh', False) or not refresh_attempts.counted(meta)
-            or not getattr(acting, 'request', None) or getattr(acting, 'approval', None)
-            or seat.session.human is not False or seat.spec.role == 'desk' or seat.harness.name != 'claude'
-            or launched.harness != 'claude' or launched.version != '2.1.358' or not launched.start
+            or getattr(getattr(acting, 'request', None), 'stem', None) != meta['attempt']
+            or getattr(acting, 'approval', None) or seat.ship.kind != 'crew' or seat.session.human is not False
+            or seat.spec.temporary or seat.name == 'desk' or seat.spec.role == 'desk'
+            or not callable(observe) or launched.harness != seat.harness.name or not launched.start
             or meta.get('attempt_seat') != seat.name or meta.get('counted_request') != order_id
             or meta.get('expected_handoff') != acting.handoff or meta.get('origin') != request_queue.launch_binding(seat)
             or not acting.counted_record or meta.get('counted_record') != acting.counted_record
@@ -1161,12 +1163,25 @@ def _grouped_fresh(seat, acting, order_id, launched, record, state, screen):
     if (pane is None or pane.dead or (pane.id, pane.pid) != (launched.pane, launched.pid)
             or not process_alive(launched.pid, launched.start)):
         return None
-    stop = seat.harness.unread_restart(record, state, launched)
+    stop = observe(record, state, launched)
     # The counted handoff must be of a later, completed turn on the current
     # launch. The old turn that the carrier names can never supply it.
-    if stop is not None and state.completed_turns[-1].started >= stop.written:
+    if (stop is not None and state.completed_turns and state.completed_turns[-1].started is not None
+            and state.completed_turns[-1].started >= stop.written):
         return stop
     return None
+
+
+def _grouped_delivery_clear(seat, store, attempts, inventory):
+    """An eligible post may have no attempt yet. A queued receipt may still lack consumption.
+    Keep the ordinary handoff and lifecycle checks, including the pending journal, in _check.
+    """
+    results = attempts.latest(seat.name, attempts=inventory)
+    if (any(result not in SETTLED for result in results.values())
+            or attempts.undelivered(store, seat.name, results=results)
+            or 'queued' in results.values() and seat._queued_unread(store, attempts)):
+        return False
+    return store.reply_inventory_complete() and attempts.inventory_complete()
 
 
 def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None):
@@ -1373,11 +1388,13 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         acting.grouped_reading = (before, launched, stop, screen)
     since = datetime.fromisoformat(launched.at)
     try:
-        with post.reading_pass(attempts=attempts, fresh=True):
+        with post.reading_pass(attempts=attempts, store=store if grouped else None, fresh=True):
             inventory = attempts.all()
             current = [one for one in inventory if one.seat == seat.name and one.when >= since]
             if (grouped or close is not NotImplemented) and not attempts.inventory_complete():
                 return None, 'its delivery attempts cannot all be read'
+            if grouped and not _grouped_delivery_clear(seat, store, attempts, inventory):
+                return None, 'a delivery to it remains pending or unproved'
     except (OSError, ValueError, TypeError, ShipError):
         return None, 'its delivery attempts cannot all be read'
     if any(result not in SETTLED for result in attempts.latest(seat.name, attempts=current).values()):

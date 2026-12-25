@@ -5,7 +5,7 @@ reader binding, and it does so only where every part is proved:
 
 - the admission is complete under its contract, every case at its own executable identity;
 - each gate's cases were observed natively or by a same-digest witness; a gate whose case is one of the four
-  contract exclusions stays unbound and keeps the hold the exclusion names, and so does a gate whose case is an
+  contract exclusions or the observed grouped restart stays unbound and keeps its hold, and so does a gate with an
   advisory phone case (forms.ADVISORY): never a pass, never a hold on the release;
 - the reading's launch ran the admitted executable (its launch evidence names the digest the pin verified) at the
   admitted native version;
@@ -28,7 +28,8 @@ import threading
 from . import claude_admission as forms
 
 MEASURED = '2.1.331'  # claude_background.LINKED_VERSION: the forms the qualification's shapes were measured on
-POLICY = 3  # moves with any change to what a binding admits; part of the reader identity
+POLICY = 2  # the original binding policy, including the literal 2.1.351 join
+GROUPED_POLICY = 3  # only the release whose observed restart exclusion changes what a binding admits
 # A gate bound on a release whose supported form differs from MEASURED's: its matcher keeps the release's own version,
 # never aliased to MEASURED nor added to a MEASURED-only set, so no MEASURED form is read on it. 2.1.351 restarts as a
 # group (claude_background.GROUPED_RESTART_VERSIONS, read on its literal release), and none of 2.1.331's one-exit,
@@ -98,7 +99,8 @@ class Binding:
     @property
     def key(self) -> tuple:
         """The binding's part of a reading's identity and of its caches."""
-        return (POLICY, self.version, self.sha256, tuple(sorted(self.gates))) if self.version is not None else ()
+        policy = GROUPED_POLICY if self.version == forms.GROUPED_VERSION else POLICY
+        return (policy, self.version, self.sha256, tuple(sorted(self.gates))) if self.version is not None else ()
 
 
 UNBOUND = Binding()

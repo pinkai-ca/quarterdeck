@@ -1608,10 +1608,12 @@ class Collector:
         return eligibility.Binding(self.candidate.version, self.candidate.sha256, gates - {'bash-restart'})
 
     def unread_empty(self, found):
+        """Only input and turn boundaries. Unknown earlier tools stay unknown."""
         from . import claude
 
         state, _ = claude.read_bound(found[0][0], self.probe_binding())
         return (state.queued == () and state.queue_error is None and state.turn_open is False
+                and not state.failure and not state.ended_at_limit and not getattr(state, 'error_hold', None)
                 and not getattr(state, 'input_hold', None) and not getattr(state, 'unrecorded_hold', None)
                 and found == self.record())
 
@@ -1649,7 +1651,8 @@ class Collector:
         if (state.queue_error != forms.GROUPED_HOLD or state.pending_tools is not None
                 or state.turn_open is not False or state.failure or state.ended_at_limit
                 or hold is None or hold.dimension != 'queue-unknown'
-                or inputs.grouped or forms.GROUPED_HOLD not in inputs.queue_holds
+                or inputs.grouped or inputs.grouped_unsettled or inputs.restart
+                or forms.GROUPED_HOLD not in inputs.queue_holds
                 or not inputs.skip_counts['queue-operation', 'task notification queue unresolved']
                 or state.queued != tuple(rows[n - 1]['content'] for n in enqueues)
                 or getattr(state, 'input_hold', None) or getattr(state, 'unrecorded_hold', None)

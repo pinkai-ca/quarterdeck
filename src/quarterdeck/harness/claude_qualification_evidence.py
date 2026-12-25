@@ -1688,7 +1688,7 @@ def _restart_input(rows, data, found, end, j=PLAIN):
     """Every input-bearing row between the last pre-Enter read and the checkpoint.
     Only the one reserved root and its own Bash result may occur here."""
     from .claude import _request_blob, data_flow_metadata
-    from .claude_background import request_shape_355, route_row
+    from .claude_background import request_envelope_with_base, route_row
 
     before, session, submission = data['before'], data['session'], data['submission']
     raw = data['record'].encode()
@@ -1715,13 +1715,19 @@ def _restart_input(rows, data, found, end, j=PLAIN):
     for row in window:
         if row.get('type') in ('user', 'assistant', 'system'):
             messages.append(row)
-        elif not (request_shape_355(row, session) or route_row(row, session) or _request_blob(row, session)
+        elif row.get('type') == 'api-request':
+            # Only account for the envelope inside this ticket's window. This does
+            # not recognize a new release for ordinary bookkeeping or request copies.
+            if row.get('version') != forms.GROUPED_VERSION or not request_envelope_with_base(row, session):
+                return False
+        elif not (route_row(row, session) or _request_blob(row, session)
                   or file_history_checkpoint(row) is not None or data_flow_metadata(row)):
             return False
     return (messages == chain and [r for r in chain if r['type'] == 'user'] == [root, rows[acked]]
             and [r for r in chain if r['type'] == 'system'] == [rows[end]]
             and [b for r in chain for b in blocks(r, 'tool_use')] == [block]
             and _tool_pairs(chain, 'Bash') == [(call, block, rows[acked])]
+            and _unique_result(rows, index, acked, before['version'])
             and len(rows[acked]['message']['content']) == 1
             and all(native_task_id(r.get('uuid')) and sum(t.get('uuid') == r['uuid'] for t in rows) == 1
                     for r in chain))

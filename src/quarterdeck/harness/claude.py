@@ -2212,7 +2212,6 @@ ORDINARY_RECOGNIZED = 'recognized 2.1.355 bookkeeping, held'  # its measured for
 ORDINARY_UNPROVED = 'unproved 2.1.351 bookkeeping'  # a route or session-owner row its versioned rows do not prove
 
 
-
 @dataclass(frozen=True)
 class UnreadStop:
     """Placement of one hold. No aggregate label identifies a task, and no task is settled."""
@@ -5971,7 +5970,7 @@ class ClaudeHarness(Harness):
     def unread_restart(self, record, state, launched):
         """Only the current launch may use this observation. It grants no reader gate."""
         stop, earliest = getattr(state, '_unread_restart', (None, None))
-        if (not isinstance(stop, UnreadStop) or launched.version != GROUPED_VERSION
+        if (not isinstance(stop, UnreadStop) or launched.harness != self.name or launched.version != GROUPED_VERSION
                 or state.queue_error != GROUPED_UNREAD or launched.resume != record.stem):
             return None
         binding = self.binding(record)
