@@ -3626,7 +3626,8 @@ class _WatchTurn:
     calls opens them as pending calls of its message, and a root tool result whose parent is its source and names a
     pending call links under every rule a row of the lineage keeps, answers that call, and continues the lineage. A
     new message before every call is answered, or any row the lineage cannot take, drops it; the end needs every call
-    answered."""
+    answered. The reader never hands it a 2.1.358 tool start that _Reader.call_start_accepted takes (a uuid-less row
+    the lineage's rows parent across); every other start reaches it and drops it."""
 
     prompt: str
     parent: str | None
@@ -4436,7 +4437,11 @@ class _Reader(JsonLinesReader):
                 entry, at, complete=entry is not self.unterminated,
                 metadata=entry.get('sessionId') == self.record.stem and data_flow_metadata(entry)
                 and kind != 'derived-from')
-        if watch_turn is not None and not duration:
+        # A tool start that call_started below takes, by its whole predicate as the reader stands now, is no link of
+        # the watch turn's lineage and does not break it: the lineage's rows parent across it. Any other is read as
+        # before, and drops the lineage.
+        if (watch_turn is not None and not duration
+                and not (kind == 'call-started' and self.call_start_accepted(entry, at))):
             watch_turn.advance(entry, at, self.record.stem)
             if kind in ('user', 'assistant'):
                 message = entry.get('message')
@@ -4637,19 +4642,25 @@ class _Reader(JsonLinesReader):
                 and row.get('isVirtual', False) is False and row.get('isMeta', False) is False
                 and isinstance(row.get('message'), dict) and row['message'].get('role') == row.get('type'))
 
-    def call_started(self, row, at) -> None:
-        """A versionless notice takes its release from the root input of this open turn alone."""
+    def call_start_accepted(self, row, at) -> bool:
+        """Whether call_started takes ROW, a call-started row, as it stands now: its whole predicate, with no effect.
+        A versionless notice takes its release from the root input of this open turn alone."""
         call, name = row.get('toolUseId'), row.get('name')
-        if (self.open is None or not self.open.get('call_root') or row is self.unterminated
-                or row.keys() != CALL_START_KEYS or row['sessionId'] != self.record.stem
-                or dated_row(at, row) is None or row['timestamp'][10:11] != 'T'
-                or not isinstance(call, str) or not TOOL_USE_ID.fullmatch(call)
-                or not isinstance(name, str) or not name.strip() or name == '?' or not isinstance(row['input'], dict)
-                or not all(isinstance(row[k], str) and CALL_UUID.fullmatch(row[k])
-                           for k in ('promptUuid', 'lastRowUuid'))
-                or call in self.started_calls or self.children.calls[call] or self.children.returns[call]):
+        return not (self.open is None or not self.open.get('call_root') or row is self.unterminated
+                    or row.keys() != CALL_START_KEYS or row['sessionId'] != self.record.stem
+                    or dated_row(at, row) is None or row['timestamp'][10:11] != 'T'
+                    or not isinstance(call, str) or not TOOL_USE_ID.fullmatch(call)
+                    or not isinstance(name, str) or not name.strip() or name == '?'
+                    or not isinstance(row['input'], dict)
+                    or not all(isinstance(row[k], str) and CALL_UUID.fullmatch(row[k])
+                               for k in ('promptUuid', 'lastRowUuid'))
+                    or call in self.started_calls or self.children.calls[call] or self.children.returns[call])
+
+    def call_started(self, row, at) -> None:
+        if not self.call_start_accepted(row, at):
             self.tools_known = False
             return
+        call, name = row['toolUseId'], row['name']
         self.started_calls.add(call)
         self.open.setdefault('call_starts', {})[call] = ActiveTool(name, at)
 
