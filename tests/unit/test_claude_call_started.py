@@ -92,26 +92,26 @@ def test_result_before_the_marked_call_stays_unknown_at_every_append(tmp_path, m
     assert turns[0].tools == (ToolCall('?', None), ToolCall('Write', 2)), probe.report(step)
 
 
-def left_whole_without_text(tmp_path, monkeypatch):
+def left_whole_without_text(folder, monkeypatch):
     """What [False-compatible] of the sibling above leaves in the cache at its path: the whole record read without its
     text, a reader kept on it after the turn's end. pytest removes a passed test's folder and gives the next test of the
-    same name its number, so the next sibling on that worker reads the same path, through a cache this module never
-    clears."""
+    same name its number, so a later sibling on that worker can read the same path, through a cache this module never
+    clears. FOLDER is the caller's own, so no other test of this module reads the same path."""
     modes(monkeypatch, 'compatible', False)
-    path = record(tmp_path, [PROMPT, START, RESULT, BLOCK, RESULT, END])
+    path = record(folder, [PROMPT, START, RESULT, BLOCK, RESULT, END])
     assert claude.state(path).pending_tools is None
     old = reader_of(path)
     assert old is not None
     monkeypatch.setattr(json_record, '_KEEP_ROWS', True)  # [True-compatible]
     path.unlink()
-    record(tmp_path, [PROMPT, START])
+    record(folder, [PROMPT, START])
     return path, old
 
 
 def test_a_whole_reading_kept_without_text_is_no_prefix_of_one_that_keeps_rows(tmp_path, monkeypatch):
     """The record left read whole without its text proves no prefix of the new one: the reading is cold, its lines its
     own, and the old reader, ahead of the new rows, is not carried into it."""
-    path, old = left_whole_without_text(tmp_path, monkeypatch)
+    path, old = left_whole_without_text(tmp_path / 'modes-in-turn', monkeypatch)
     probe = claude_first_read.watch(monkeypatch, path)
     probe.label('first')
     assert claude.state(path).pending_tools == ('Write',), probe.report()
@@ -153,8 +153,10 @@ def facts_only(text, tmp_path):
 @pytest.mark.parametrize('mode', ['projected', 'compatible'])
 @pytest.mark.parametrize('keep_rows', [False, True])
 def test_the_first_read_facts_show_a_cold_walk_in_every_mode(tmp_path, monkeypatch, mode, keep_rows):
+    """Each case reads a path of its own: the four share one numbered folder on a worker (left_whole_without_text),
+    and none clears the cache, so a shared path would show the case before it."""
     modes(monkeypatch, mode, keep_rows)
-    path = record(tmp_path / 'cached', [PROMPT, START])
+    path = record(tmp_path / f'cold-{mode}-{int(keep_rows)}', [PROMPT, START])
     probe = claude_first_read.watch(monkeypatch, path)
     probe.label('first')
     assert claude.state(path).pending_tools == ('Write',)
@@ -178,7 +180,7 @@ def test_the_first_read_facts_show_a_cold_walk_in_every_mode(tmp_path, monkeypat
 def test_the_first_read_facts_name_a_row_the_reader_could_not_take(tmp_path, monkeypatch):
     """A prompt whose taking raises, caught as a row not taken: the same closed turn with unknown tools, told apart
     by the row, its kind and the function that cleared the tools."""
-    path = record(tmp_path, [PROMPT, START])
+    path = record(tmp_path / 'untaken', [PROMPT, START])  # its own path: the next test's name shares its folder
     probe = claude_first_read.watch(monkeypatch, path)
 
     def unreadable_prompt(*_args):
@@ -195,9 +197,10 @@ def test_the_first_read_facts_name_a_row_the_reader_could_not_take(tmp_path, mon
 
 
 def test_the_first_read_facts_name_a_carried_reader_ahead_of_the_rows(tmp_path, monkeypatch):
-    """The failed signing run's shape, made as it was before the cache refused the entry kept without its text: the
-    old reader carried over rows it never took. Its facts tell it from a cold walk and from a row not taken."""
-    path, old = left_whole_without_text(tmp_path, monkeypatch)
+    """A first read that returns a closed turn with unknown tools, made by the route the cache took before it refused
+    the entry kept without its text: the old reader carried over rows it never took. Its facts tell it from a cold walk
+    and from a row not taken."""
+    path, old = left_whole_without_text(tmp_path / 'carried', monkeypatch)
     monkeypatch.setattr(json_record._snapshots[path], 'prefix_sha256', None)  # as the entry read before the guard
     probe = claude_first_read.watch(monkeypatch, path)
     probe.label('first')
