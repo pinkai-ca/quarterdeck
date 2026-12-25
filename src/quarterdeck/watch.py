@@ -121,6 +121,8 @@ def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activi
         return Activity('needs a human', 'native question tool; ask through qd post question' +
                         (f" · {queue_detail}" if queue_detail else ""))
     if state.turn_open is False:
+        if 'grouped restart unread' in queue_detail:
+            return Activity("unknown", queue_detail)
         return Activity("idle", queue_detail or (f"{len(state.queued)} queued" if state.queued else ""))
     where = f"in {state.open_tool} {_ago(state.open_tool_since, now)}".rstrip() if state.open_tool else ""
     quiet = (now - state.last_write).total_seconds() if state.last_write else 0

@@ -3252,7 +3252,8 @@ class Service:
                 why = approval_words.words('source-record') if approved else 'its joined record changed'
                 return f'refused: {seat.name}: {why}; no deferred fresh start'
             acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=counted,
-                                     counted_record=counted_record, metadata=metadata)
+                                     counted_record=counted_record, metadata=metadata,
+                                     explicit_fresh=resume is False and not approved and strict is None)
             if approved and isinstance(metadata.get('approval'), str) and metadata['approval']:
                 acting.approval = metadata['approval']
         if pane is not None and not pane.dead:
@@ -3275,6 +3276,13 @@ class Service:
                         # (handoff_refresh.first_check), which a crew seat's refused down also quotes.
                         return f'refused: {seat.name}: not started fresh on request {order.id}: {why}; nothing was ended'
                     return f'refused: {seat.name}: {why}; no deferred fresh start'
+                if getattr(acting, 'grouped_stop', None) is not None:
+                    # The counted check owns both this exception and its recheck at the stop. Nothing
+                    # here turns the published queue or tool state into an idle reading.
+                    if (hold is None or hold.dimension not in ('queue-pending', 'tools-unknown') or state is None
+                            or getattr(state, '_unread_restart', (None,))[0] != acting.grouped_stop):
+                        return f'refused: {seat.name}: grouped restart reading changed'
+                    hold = None
                 if hold is not None and hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown'):
                     hold = idle.check(state, explicit=True, ignore_waiting=True)
                 if (hold is not None and hold.dimension == 'tools-unknown' and acting.takeover is not None

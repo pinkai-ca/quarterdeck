@@ -2374,6 +2374,7 @@ class BackgroundBash:
         # place, time, version and whether it was a dated root row of this session; and for a task id the calls
         # that named it, and for either the distinct notice texts (at most 2) and the last contrary row.
         self.native = {}
+        self.unread_kills = {}  # only exact first invalidations, never task settlement
         self.native_rows = 0
         self.carrier_of = None  # the task queue's lookup: the provisional carrier turn a row was written in
         self.call_carriers = {}
@@ -2744,6 +2745,13 @@ class BackgroundBash:
         return True
 
     def invalidate(self, task, reason):
+        if task.version == '2.1.358' and task.call in self.unread_kills:
+            # Only the aggregate enqueue and its carrier may add doubt to this kill.
+            kill, later = self.unread_kills[task.call]
+            if reason in ('unparsed-task-notification', 'held-task-notification') and len(later) < 2:
+                self.unread_kills[task.call] = kill, (*later, (reason, self.ordinal))
+            else:
+                self.unread_kills.pop(task.call)
         task.phase, task.invalid = 'unknown', True
         if reason not in task.evidence_errors:
             task.evidence_errors += (reason,)
@@ -2833,7 +2841,13 @@ class BackgroundBash:
             # arrives here, so a main-file notification still cannot establish a start it owns.
             self.early.setdefault(call, []).append((identity, status, note, at, version, carrier))
             return
+        exact = (version == task.version == '2.1.358' and status == 'killed' and note is None
+                 and carrier == ('queue-operation', 'enqueue') and self.ordinal is not None
+                 and task.phase == 'pending' and not task.invalid and task.task == identity
+                 and at is not None and task.latest <= at and text == GroupedRestart._killed_text(task))
         self.notice(task, identity, status, note, at, version, carrier)
+        if exact and task.invalid:
+            self.unread_kills[call] = self.ordinal, ()
 
     NATIVE_HELD = frozenset({'held-task-notification'})  # the one invalidity a native terminal proof may look past
 

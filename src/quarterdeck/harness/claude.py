@@ -43,7 +43,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 UNMEASURED_WAKE,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
                                 ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue,
-                                GROUPED_UNPROVED, GroupedRestart, OrdinaryBookkeeping,
+                                GROUPED_UNPROVED, GroupedRestart, OrdinaryBookkeeping, aggregate_stopped_text, route_row,
                                 WatchCompletionQueue, bridge_link_event, bridge_pointer, bridge_status, row_version,
                                 literal,
                                 cost_checkpoint, dated_row, linked_notice_origin,
@@ -2202,11 +2202,130 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
         found.queue_holds = _queue_hold_details(task_queue, bash_relaunch, watch_completion,
                                               stopped=len(task_queue.stopped),
                                               also=('monitor-callback-owner-unproved',) if owner_failed else ())
+        if _unread_stops(task_queue, snapshot):
+            found.queue_holds += (GROUPED_UNREAD,)
     return found
 
 
 ORDINARY_RECOGNIZED = 'recognized 2.1.355 bookkeeping, held'  # its measured form, with no reading proved neutral to it
 ORDINARY_UNPROVED = 'unproved 2.1.351 bookkeeping'  # a route or session-owner row its versioned rows do not prove
+
+
+
+GROUPED_UNREAD = 'grouped restart unread'
+GROUPED_VERSION = '2.1.358'
+
+
+@dataclass(frozen=True)
+class UnreadStop:
+    """Placement of one hold. No aggregate label identifies a task, and no task is settled."""
+    close: int
+    carrier: int
+    aggregate: int
+    ended: datetime
+    written: datetime
+    kills: tuple  # (ordinal, call, task, time), from the individual enqueues alone
+
+
+def unread_stop(numbered, session, carrier):
+    """Read back from a held carrier over consecutive physical rows. Ordinals start at one.
+    The checkpoint, queue operations and carrier must all be present. The intervening metadata
+    stays with its ordinary readers. This observation confers no bookkeeping or join credit.
+    """
+    if not session or not 1 <= carrier <= len(numbered):
+        return None
+    line, row = numbered[carrier - 1]
+    if row.get('version') != GROUPED_VERSION or row.get('type') != 'user':
+        return None
+    try:
+        text = stopped_transcript_text(row, session)
+        written = dated_row(when(row.get('timestamp')), row)
+        if (not text or not aggregate_stopped_text(text) or written is None
+                or set(row['message']) != {'role', 'content'} or not native_task_id(row.get('uuid'))
+                or row.get('uuid') == row.get('parentUuid')):
+            return None
+        # Bound the work for a malformed record with repeated transcript rows.
+        for close in range(carrier - 1, max(0, carrier - 512), -1):
+            number, end = numbered[close - 1]
+            if number != line - (carrier - close):
+                return None
+            if end.get('type') == 'system':
+                break
+        else:
+            return None
+        ended = dated_row(when(end.get('timestamp')), end)
+        if (ended is None or ended >= written or end.get('subtype') != 'turn_duration'
+                or end.get('version') != GROUPED_VERSION or not linked_root(end, session)
+                or not native_task_id(end.get('uuid')) or row.get('parentUuid') != end['uuid']):
+            return None
+        prompt = numbered[close][1]
+        if prompt.get('sessionId') != session or not BashRelaunchQueue.last_prompt(prompt, end['uuid']):
+            return None
+        phase, last, kills, departures = 'cost', ended, [], 0
+        calls, tasks, metadata = set(), set(), set()
+        for ordinal in range(close + 2, carrier):
+            item = numbered[ordinal - 1][1]
+            if item.get('sessionId') != session:
+                return None
+            kind = item.get('type')
+            if route_row(item, session) and phase in ('cost', 'between', 'carrier'):
+                if phase in metadata:
+                    return None
+                metadata.add(phase)
+                continue
+            if phase == 'cost' and cost_checkpoint(item):
+                phase = 'kills'
+                continue
+            if phase == 'between' and kind in ('tools-used', 'derived-from') and kind not in metadata:
+                if kind == 'tools-used':
+                    tools = item.get('tools')
+                    if (item.keys() != {'type', 'sessionId', 'tools'} or not isinstance(tools, list)
+                            or 'Bash' not in tools or not all(isinstance(t, str) and t for t in tools)
+                            or len(set(tools)) != len(tools)):
+                        return None
+                elif not data_flow_metadata(item):
+                    return None
+                metadata.add(kind)
+                continue
+            at = dated_row(when(item.get('timestamp')), item)
+            if kind != 'queue-operation' or at is None or not last <= at <= written:
+                return None
+            last = at
+            if item.get('operation') == 'dequeue' and item.keys() == QUEUE_KEYS:
+                if phase in ('kills', 'departures') and departures < len(kills):
+                    departures += 1
+                    phase = 'between' if departures == len(kills) else 'departures'
+                elif phase == 'stop':
+                    phase = 'carrier'
+                else:
+                    return None
+            elif item.get('operation') == 'enqueue' and item.keys() == QUEUE_KEYS | {'content'}:
+                if phase == 'between' and item['content'] == text:
+                    phase, aggregate = 'stop', ordinal
+                    continue
+                fields = background_notification(item['content'])
+                if (phase != 'kills' or at <= ended or not fields or fields[2:] != ('killed', None)
+                        or not all(map(native_task_id, fields[:2])) or fields[0] in calls or fields[1] in tasks):
+                    return None
+                calls.add(fields[0])
+                tasks.add(fields[1])
+                kills.append((ordinal, *fields[:2], at))
+            else:
+                return None
+        if phase == 'carrier':
+            return UnreadStop(close, carrier, aggregate, ended, written, tuple(kills))
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def _unread_stops(queue, snapshot):
+    if not queue.raises or not snapshot.ends_newline or snapshot.skipped or len(snapshot.rows) != queue.ledger.count:
+        return ()
+    return tuple(stop for cause, slot, ordinal in queue.raises
+                 if cause == 'recorded-carrier-unmatched' and slot is not None
+                 and (cause, slot) in queue.holds and not queue.discharged(queue.holds[cause, slot])
+                 and (stop := unread_stop(snapshot.rows, queue.session, ordinal)) is not None
+                 and slot.index == stop.aggregate)
 
 
 def _grouped_causes(unsettled, completed, proved) -> tuple:
@@ -3583,6 +3702,7 @@ class _Reader(JsonLinesReader):
             reader, count, skipped = previous
             reader.take_numbered_rows(rows[count:], snapshot.skipped[skipped:])
             reader.task_queue.bind_snapshot(snapshot)
+            reader.unread_stops = _unread_stops(reader.task_queue, snapshot)
         tail_clear = reader.refresh_tail(snapshot, rows)
         if _held(record, snapshot) and snapshot.ends_newline:
             snapshot.readers[key] = reader, len(snapshot.rows), len(snapshot.skipped)
@@ -3590,7 +3710,7 @@ class _Reader(JsonLinesReader):
         state = replace(read, projection_usage=claude_record.projection_usage(snapshot))
         if (closed := getattr(read, '_closed_history', None)) is not None:
             object.__setattr__(state, '_closed_history', closed)  # private, as the marks below
-        for mark in ('_background_notices', '_background_blocker'):
+        for mark in ('_background_notices', '_background_blocker', '_unread_restart'):
             if (value := getattr(read, mark, None)) is not None:
                 object.__setattr__(state, mark, value)
         refused = reader.open.get('limit_refused') if reader.open is not None else None
@@ -3690,6 +3810,7 @@ class _Reader(JsonLinesReader):
         self.watch_input_id = None  # input identity is distinct from a person's prompt or a receipt
         self.refresh_watch_receipt = None  # exact callback root, its native task, and the completion enqueue
         super().__init__(record, snapshot)
+        self.unread_stops = _unread_stops(self.task_queue, snapshot)
 
     def refresh_tail(self, snapshot, rows) -> bool:
         previous, self.refresh_suffix = self.refresh_suffix, None
@@ -3836,6 +3957,15 @@ class _Reader(JsonLinesReader):
                                           launch_checked=True, also=proof_causes, restarts=restarts,
                                           grouped=grouped)
                        if stopped or other_queue else ())
+        unread = self.unread_stops if queue_holds else ()
+        if unread:
+            queue_holds += (GROUPED_UNREAD,)
+            if (len(unread) == 1 and not stopped and not live and not queue_error_before
+                    and self.task_queue.hold_details() == ['recorded-carrier-unmatched']
+                    and len(self.task_queue.raises) == 1):
+                state = replace(state, queue_error=GROUPED_UNREAD)
+            else:
+                state = replace(state, queue_error=f'{state.queue_error} + {GROUPED_UNREAD}')
         error_hold = self.open.get('error_hold') if self.open is not None else None
         if ((self.plan_limit_at is not None or self.provider_error is not None) and self.ends_newline
                 and state.queued == () and state.pending_tools == () and state.queue_error is None
@@ -3886,7 +4016,51 @@ class _Reader(JsonLinesReader):
                                                      restarts)
             mark = '_background_blocker' if isinstance(background, str) else '_background_notices'
             object.__setattr__(state, mark, background)  # private, as the marks above
+        if (unread and state.queue_error == GROUPED_UNREAD and not tools_other and not child_doubt
+                and not unrecorded and not held and not error_hold and not absorbed and not own_completion
+                and self._only_unread_stop(state, unread[0])):
+            earliest = min(self.background.tasks[k[1]].called_at for k in unread[0].kills)
+            object.__setattr__(state, '_unread_restart', (unread[0], earliest))
         return state
+
+    def _only_unread_stop(self, state, stop):
+        """Private evidence for a counted crew handoff. Keep the public tools and queue unknown."""
+        bg = self.background
+        if (not state.completed_turns or not state.completed_turns[-1].timed
+                or not any(turn.timed and turn.ended == stop.ended for turn in state.completed_turns)
+                or (stop.carrier != self.task_queue.ledger.count
+                    and (not state.completed_turns[-1].started or state.completed_turns[-1].started < stop.written))
+                or not self.tools_known or self.live_tools or self.pending or self.unproved_turns
+                or state.open_tool or state.turn_open is not False or state.failure
+                or state.pending_tools is not None or self.grouped.unknown or self.bash_relaunch.unknown
+                or bg.unknown_calls or bg.unbound or bg.early or bg.calls or self.task_queue.callback
+                or self.task_queue.pending or self.task_queue.provisional_owners or self.task_queue.stopped
+                or len(state.active_tools) != len(stop.kills)
+                or any(tool.name != 'Bash' for tool in state.active_tools)):
+            return False
+        # A textless dequeue leaves candidate history. Only the exact grouped enqueues,
+        # in order, may remain there. Matching their text alone cannot identify an input.
+        listed = [slot for slot in self.queue_slots if slot.phase in ('queued', 'pending')]
+        if (self.unaccounted or self.since_empty[0] != self.since_empty[1]
+                or any(slot.uncertain or slot.phase != 'pending' or slot.enqueue is None
+                       or not slot.enqueue.exact for slot in listed)
+                or tuple(slot.text for slot in listed) != state.queued
+                or [slot.enqueue.index for slot in listed] != [*(k[0] for k in stop.kills), stop.aggregate]):
+            return False
+        if {t.call for t in bg.tasks.values() if t.phase != 'ended'} != {k[1] for k in stop.kills}:
+            return False
+        for ordinal, call, identity, at in stop.kills:
+            task = bg.tasks[call]
+            kill, later = bg.unread_kills.get(call, (None, ()))
+            if (task.version != GROUPED_VERSION or task.kind != 'Bash' or task.task != identity
+                    or bg.task_calls.get(identity) != call or task.phase != 'unknown' or task.undated_evidence
+                    or task.called_at is None or task.acknowledged_at is None
+                    or not task.called_at <= task.acknowledged_at <= stop.ended
+                    or kill != ordinal or task.other_evidence_at is None or task.other_evidence_at > stop.written
+                    or any(item not in (('unparsed-task-notification', stop.aggregate),
+                                        ('held-task-notification', stop.carrier)) for item in later)):
+                return False
+        return True
 
     def _wall_basis(self, state):
         """The placement both wall-move proofs share: (placed, uuid lines) from the snapshot this queue walked, by
@@ -5796,6 +5970,25 @@ class ClaudeHarness(Harness):
         """Where the current reading holds its queue and names no BackgroundNotices: what else holds it, in fixed
         words (BACKGROUND_BLOCKERS); None otherwise."""
         return getattr(self.state(record), '_background_blocker', None)
+
+    def unread_restart(self, record, state, launched):
+        """Only the current launch may use this observation. It grants no reader gate."""
+        stop, earliest = getattr(state, '_unread_restart', (None, None))
+        if (not isinstance(stop, UnreadStop) or launched.version != GROUPED_VERSION
+                or state.queue_error != GROUPED_UNREAD or launched.resume != record.stem):
+            return None
+        binding = self.binding(record)
+        if not binding.admits('background-stop', GROUPED_VERSION) or 'bash-restart' in binding.gates:
+            return None
+        scope = claude_watch.joined_launches(record, binding, 'background-stop')
+        if not scope:
+            return None
+        launch, history = scope
+        if (len(history) < 2 or not history[-2][0] <= earliest <= stop.ended < history[-1][0] <= stop.written
+                or any(launch.get(key) != getattr(launched, key) for key in
+                       ('at', 'pane', 'pid', 'start', 'version', 'resume', 'harness'))):
+            return None
+        return stop
 
     def state_for_relaunch(self, record, launched_at):
         # This rare lifecycle read uses a fresh reader, never changes the cached record state.

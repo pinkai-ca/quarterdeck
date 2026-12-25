@@ -3606,6 +3606,15 @@ class Seat:
         write_bound.require_clear(self)
         _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), self, proving['order'],
                                        post.Store(runtime), own=proving['order'], acting=proving['acting'])
+        acting = proving['acting']
+        if why is None and getattr(acting, 'grouped_stop', None) is not None:
+            # Both readings under the final admission. Each includes the handoff, current
+            # launch, record, empty composer, delivery inventory and every other hold.
+            first = acting.grouped_reading
+            _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), self, proving['order'],
+                                           post.Store(runtime), own=proving['order'], acting=acting)
+            if why is None and acting.grouped_reading != first:
+                why = 'its grouped restart reading changed at the stop'
         if why is not None:
             if getattr(proving['acting'], 'approval', None):
                 raise end_proof.Held(why)  # keep the fixed reason through the final pre-stop refusal

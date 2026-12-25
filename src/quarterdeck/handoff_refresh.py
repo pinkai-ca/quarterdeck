@@ -1135,6 +1135,40 @@ def _can_take_over(seat, acting):
     return spec is not None and spec.role == 'systems'
 
 
+def _grouped_fresh(seat, acting, order_id, launched, record, state, screen):
+    """The existing counted Systems request alone. The caller and target binding are the
+    service's filing metadata. No authority is inferred from an empty screen or from a hold."""
+    from . import idle, refresh_attempts, request_queue
+    from .seat import process_alive
+
+    meta = getattr(acting, 'metadata', None)
+    if (not getattr(acting, 'explicit_fresh', False) or not refresh_attempts.counted(meta)
+            or not getattr(acting, 'request', None) or getattr(acting, 'approval', None)
+            or seat.session.human is not False or seat.spec.role == 'desk' or seat.harness.name != 'claude'
+            or launched.harness != 'claude' or launched.version != '2.1.358' or not launched.start
+            or meta.get('attempt_seat') != seat.name or meta.get('counted_request') != order_id
+            or meta.get('expected_handoff') != acting.handoff or meta.get('origin') != request_queue.launch_binding(seat)
+            or not acting.counted_record or meta.get('counted_record') != acting.counted_record
+            or meta.get('caller') == seat.name or not isinstance(meta.get('caller'), str)
+            or getattr(seat.ship.seats.get(meta['caller']), 'role', None) != 'systems'
+            or not idle.at_rest(screen) or seat.harness.background(screen, launched.version)
+            or state.turn_open is not False or state.queued is None
+            or state.pending_tools is not None or state.open_tool or state.failure or state.ended_at_limit
+            or getattr(state, 'input_hold', None) or getattr(state, 'error_hold', None)
+            or getattr(state, 'unrecorded_hold', None)):
+        return None
+    pane = seat.pane()
+    if (pane is None or pane.dead or (pane.id, pane.pid) != (launched.pane, launched.pid)
+            or not process_alive(launched.pid, launched.start)):
+        return None
+    stop = seat.harness.unread_restart(record, state, launched)
+    # The counted handoff must be of a later, completed turn on the current
+    # launch. The old turn that the carrier names can never supply it.
+    if stop is not None and state.completed_turns[-1].started >= stop.written:
+        return stop
+    return None
+
+
 def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None):
     """(handoff, why) for this request: why is None only when every check passes. ``own`` is this act's own saved
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
@@ -1328,12 +1362,21 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         return None, 'its screen cannot be read, or shows a turn'
     if explicit is not None and (screen.starting or screen.interruption):
         return None, 'its program is starting or stopped at a question'
+    grouped = 'grouped restart unread' in (getattr(state, 'queue_error', None) or '')
+    if grouped or getattr(acting, 'grouped_stop', None) is not None:
+        if not grouped:
+            return None, 'its grouped restart reading changed'
+        stop = _grouped_fresh(seat, acting, order_id, launched, record, state, screen)
+        if stop is None or getattr(acting, 'grouped_stop', stop) != stop:
+            return None, 'grouped restart unread and its explicit recovery is unproved'
+        acting.grouped_stop = stop
+        acting.grouped_reading = (before, launched, stop, screen)
     since = datetime.fromisoformat(launched.at)
     try:
         with post.reading_pass(attempts=attempts, fresh=True):
             inventory = attempts.all()
             current = [one for one in inventory if one.seat == seat.name and one.when >= since]
-            if close is not NotImplemented and not attempts.inventory_complete():
+            if (grouped or close is not NotImplemented) and not attempts.inventory_complete():
                 return None, 'its delivery attempts cannot all be read'
     except (OSError, ValueError, TypeError, ShipError):
         return None, 'its delivery attempts cannot all be read'
