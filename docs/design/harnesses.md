@@ -1287,8 +1287,17 @@ of the session can confirm an exact route or owner in the forms above if the pre
 version agrees or there is no preceding version. The observed rows are a root `user`,
 `assistant`, `attachment`, a `system` row with subtype `compact_boundary`, and
 `api-request-shape`. Transcript-only carriers, requests and turn ends cannot confirm
-these forms. An unresolved tail stays held. Appending a 2.1.358 row makes the receipt
-reader reconsider pending rows.
+earlier rows.
+
+At the end of a record, a root 2.1.358 turn duration can provisionally confirm
+the bookkeeping immediately after it. A `last-prompt` must point to that end.
+The longer form continues with `custom-title`, `agent-name`, `mode`, `permission-mode`,
+`session-owner` with `via`, `atis-latch` and two routes. The shorter form has
+two routes and an optional cost checkpoint. Every row must match its exact
+form and session. A queue operation or any extra row breaks that proof.
+The rows remain pending for the next witness. Unbound receipts reconsider
+ordinary bookkeeping on a deciding append while rows wait, including any
+append to a provisionally proved ending.
 
 The 2.1.358 request has the 2.1.351 keys when `keep` is zero. A positive integer
 `keep` adds exactly `base`, a native identifier equal to the immediately previous

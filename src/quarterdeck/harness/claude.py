@@ -32,7 +32,7 @@ from typing import Callable
 from . import claude_eligibility as eligibility, claude_record, claude_watch, json_record, record_file
 from .claude_eligibility import UNBOUND
 from .claude_limits import REFUSED_WINDOWS, WEEKLY_ALL
-from .json_record import JsonLinesReader, _held, input_reader, records_matching
+from .json_record import JsonLinesReader, _held, records_matching
 from .claude_record import entries as entries
 from .claude_record import file_history_checkpoint, input_rows, inspect_entries
 from .types import AUTHENTICATION, Inputs, State, TurnFailure, ControlAnswer, ControlContext, ControlInterruption
@@ -1737,6 +1737,8 @@ def compactions(record: Path, binding=UNBOUND):
 
         def take(self, row):
             kind = row.get('type')
+            if kind in DATA_FLOW_ROWS or kind == HISTORY_SUPPRESSION or row.get('isSidechain'):
+                self.ordinary.interrupt()
             if kind in DATA_FLOW_ROWS:
                 # An exact data-flow-records envelope is enough for the count. Its items are not read, so a new
                 # item form does not refuse the history. Every other data-flow kind, and a records row whose
@@ -1939,6 +1941,8 @@ class _ClaudeInputs(Inputs):
         self.restart = ()  # restart watch facts, when only they wait: proved again by inputs(), never by this walk
         self.grouped = ()  # 2.1.351 grouped stops the record completed: proved again by inputs(), never by this walk
         self.grouped_unsettled = False  # a grouped join open or failed: held, under its own cause
+        self.ordinary_pending = False  # a later versioned row can judge waiting owner and route rows
+        self.ordinary_provisional = False  # even an unversioned append can revoke a complete end
         self.opening = ((), (), ())  # restart-opening candidates, activity and measured-form candidates, proved by
         # restart_opening_verdicts alone
 
@@ -1964,9 +1968,6 @@ def _input_relevant(row) -> bool:
     """Which appended rows can change the recorded inputs."""
     return ((row.get('type') not in ('assistant', 'system', *INPUT_IGNORED) and not data_flow_metadata(row))
             or row.get('type') == 'derived-from'
-            # A 2.1.358 versioned row can resolve or refuse a waiting owner or route, even on an unbound read.
-            # Relevance decides re-reading alone, never a result.
-            or row.get('version') == ORDINARY_358
             or row.get('type') in ('session-owner', 'api-request')
             or row.get('type') == 'ai-title' and not ai_title(row)
             or (row.get('type') in ('assistant', 'attachment') and row.get('version') == LINKED_VERSION
@@ -1978,22 +1979,30 @@ def _input_relevant(row) -> bool:
                 and row.get('version') == LINKED_VERSION))
 
 
-@input_reader(_input_relevant, parse=claude_record.parse)
-def recorded_inputs(record: Path, snapshot) -> list[Input]:
-    return _recorded_inputs(record, snapshot)
+def recorded_inputs(record: Path) -> list[Input]:
+    return bound_recorded_inputs(record, UNBOUND)
 
 
-def _bound_relevant(binding):
-    """recorded_inputs' relevance on a bound reading: every row of the admitted version as well (a wider set only
-    reads again more often)."""
-    return lambda row: _input_relevant(row) or row.get('version') == binding.version
+def _receipt_relevance(binding, session, result):
+    """The same predicate travels with the result through a projected append and a retained-row cache hit."""
+    if result.ordinary_provisional:
+        return lambda row: True
+    pending = result.ordinary_pending
+    if not binding.key and not pending:
+        return _input_relevant
+
+    def relevant(row):
+        version = row.get('version')
+        return (_input_relevant(row)
+                or binding.version is not None and version in (binding.version, ORDINARY_358)
+                or pending and isinstance(version, str) and row.get('sessionId') == session
+                and row.get('isSidechain') is not True)
+
+    return relevant
 
 
 def bound_recorded_inputs(record: Path, binding) -> list[Input]:
-    """recorded_inputs on a bound reading, cached beside the unbound one under its binding (json_record.input_reader's
-    own rule, keyed here so that the shared module is unchanged)."""
-    if not binding.key:
-        return recorded_inputs(record)
+    """Cache each reading under its own binding, including the unbound one. Keep the shared input_reader rules."""
     with json_record._read_lock:
         snapshot = claude_record.parse(record)
         key = (_recorded_inputs, binding.key)
@@ -2004,7 +2013,8 @@ def bound_recorded_inputs(record: Path, binding) -> list[Input]:
         else:
             result = _recorded_inputs(record, snapshot, binding)
         if _held(record, snapshot) and snapshot.ends_newline:
-            snapshot.inputs[key] = result, len(snapshot.rows), len(snapshot.skipped), _bound_relevant(binding)
+            relevant = _receipt_relevance(binding, record.stem, result)
+            snapshot.inputs[key] = result, len(snapshot.rows), len(snapshot.skipped), relevant
         result = copy.deepcopy(result)
         last = snapshot.line_count
         if last and not snapshot.ends_newline and not any(line == last for line, _, _ in snapshot.skipped):
@@ -2030,6 +2040,8 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
     remote_line = None
     for line, row in input_rows(record, _Reader.kinds, _Reader.label, found, parse=lambda _: snapshot):
         complete = snapshot.ends_newline or line != snapshot.line_count
+        if not complete:
+            ordinary.interrupt()
         if (not complete
                 and (bash_relaunch.pending or bash_relaunch.after_link is not None or remote_input.pending
                      or grouped.pending
@@ -2059,11 +2071,13 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
             measured_opening.take(line, row, at)
         queue_empty = not any(phase in ('queued', 'pending') for _, phase in queued)
         if complete and grouped.take(row, at, queue_empty=queue_empty):
+            ordinary.interrupt()
             if 'version' in row:
                 task_queue.version = row_version(row)
             continue  # the grouped stop's own rows: no input, no ordinary queue operation, no other reader
         private_relaunch = bash_relaunch.take(row, at, queue_empty=queue_empty, line=line if complete else None)
         if private_relaunch:
+            ordinary.interrupt()
             grouped.interrupt(at)  # a row the grouped join did not read cannot lie inside it
         if complete and not private_relaunch and ordinary.take(line, row):
             continue  # bookkeeping that bears on no input, turn or receipt; held below unless proved
@@ -2173,6 +2187,10 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
     found.opening = (tuple(opening_input.candidates), tuple(opening_input.activity),
                      tuple(measured_opening.candidates))
     recognized = set(ordinary.recognized)
+    if ordinary.provisional and snapshot.skipped and snapshot.skipped[-1][0] > line:
+        ordinary.interrupt()
+    found.ordinary_pending = bool(ordinary.pending)
+    found.ordinary_provisional = ordinary.provisional
     for line in ordinary.held():
         # Held either way; a row recognized in a measured 2.1.355 form says so, apart from one out of every form.
         found.skip(line, 'bookkeeping', ORDINARY_RECOGNIZED if line in recognized else ORDINARY_UNPROVED)
@@ -4416,8 +4434,9 @@ class _Reader(JsonLinesReader):
             line=line if entry is not self.unterminated else None)
         if private_relaunch and not grouped:
             self.grouped.interrupt(at)  # a row the grouped join did not read cannot lie inside it
-        if (not private_relaunch and line is not None and entry is not self.unterminated
-                and self.ordinary.take(line, entry)):
+        if private_relaunch or entry is self.unterminated or line is None:
+            self.ordinary.interrupt()
+        elif self.ordinary.take(line, entry):
             return  # bookkeeping that bears on no input, turn or tool state; unproved, it holds the tools (state)
         if self.remote_control_startup.take(entry):
             return  # bridge status already joins this metadata to the root before its first turn

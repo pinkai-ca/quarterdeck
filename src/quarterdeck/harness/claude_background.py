@@ -453,8 +453,9 @@ class OrdinaryBookkeeping:
       (_AFTER_END): an unrelated earlier row proves nothing.
     - Judged on 2.1.351: a route row in its measured form and a session-owner in its measured 2.1.351 form, of this
       session, are proved; anything else (an older owner on a 2.1.351 turn, another session, another key set) is not.
-    - On 2.1.358 only the next ordinary context proves the exact versionless forms. A request must start or
-      continue its own measured chain and cannot prove a pending row. No trailing block is proved by an end.
+    - On 2.1.358 the next ordinary context proves the exact versionless forms. Until then only a complete
+      measured suffix of a turn end proves them. A request must start or continue its own measured chain
+      and cannot prove a pending row.
     - Judged on another release: a route row or a 2.1.351-shaped owner is unproved; an older owner reads as ever.
     - With no witness yet (an unresolved prefix): a route row or a 2.1.351-shaped owner is held; an older owner reads
       as ever.
@@ -472,14 +473,26 @@ class OrdinaryBookkeeping:
         self.recognized, self.unrecognized = [], []
         self.prior_request = None  # the digest of the session's immediately prior request id, None where unresolved
         self.prior_358 = None  # separate from the 2.1.355 recognition chain
+        self.tail_358 = None  # last line, end id digest and fixed kinds only
+
+    def interrupt(self):
+        """A row taken privately by another reader cannot be part of an ordinary end."""
+        self.tail_358 = None
+
+    @property
+    def provisional(self):
+        return self.tail_358 is not None and self.tail_358[2] in _END_FORMS_358
 
     def take(self, line, row) -> bool:
         """True where ROW is a route row (bookkeeping, out of the readers' flow); False for every other row, after
         judging a request row, or the waiting rows against a witness."""
         if not isinstance(row, dict) or row.get('isSidechain') is True:
+            self.interrupt()
             return False
         kind, version = row.get('type'), row.get('version')
         same = row.get('sessionId') == self.session
+        if self.tail_358 is not None or kind == 'system' and version == ORDINARY_358:
+            self.tail_358 = _end_358(self.tail_358, line, row, self.session)
         if kind == 'api-request':
             link = _request_358(row, self.session, self.prior_358)
             if version == ORDINARY_358 and link is None:
@@ -534,7 +547,7 @@ class OrdinaryBookkeeping:
             return
         recognized = literal(version, ORDINARY_RECOGNIZED_VERSIONS)
         for line, measured, route, _ in self.pending:
-            if self._verdict(measured, route, version) is False:
+            if self.witnessed == ORDINARY_358 or self._verdict(measured, route, version) is False:
                 self.unproved.append(line)
             if recognized:
                 (self.recognized if measured else self.unrecognized).append(line)
@@ -557,6 +570,8 @@ class OrdinaryBookkeeping:
 
     def held(self) -> list:
         """Every taken row not proved: unproved, or waiting with no context that proves it."""
+        if self.provisional:
+            return sorted(set(self.unproved))  # still pending: the next row can revoke the proof
         waiting = [line for line, measured, route, after_end in self.pending
                    if self.witnessed == ORDINARY_358
                    or self._verdict(measured, route, next(iter(ORDINARY_VERSIONS)) if after_end else None) is False]
@@ -3211,6 +3226,40 @@ METADATA_RUN = ('last-prompt', 'custom-title', 'agent-name', 'mode', 'permission
 RESTART_RUN_FIELDS = (('custom-title', ('customTitle',)), ('agent-name', ('agentName',)), ('mode', ('mode',)),
                       ('permission-mode', ('permissionMode',)), ('session-owner', ('accountUuid', 'organizationUuid')),
                       ('atis-latch', ('atis',)))
+
+
+_SHORT_END_358 = ('last-prompt', ROUTE_KIND, ROUTE_KIND)
+_END_FORMS_358 = ((*METADATA_RUN, ROUTE_KIND, ROUTE_KIND), _SHORT_END_358, (*_SHORT_END_358, 'cost-state'))
+
+
+def _end_358(tail, line, row, session):
+    """Only consecutive rows of the two measured endings. History feeds every row in order with line zero."""
+    if row.get('sessionId') != session:
+        return None
+    kind = row.get('type')
+    if (kind == 'system' and row.get('subtype') == 'turn_duration' and row.get('version') == ORDINARY_358
+            and row.get('isSidechain') is False and 'queueTranscriptOnly' not in row
+            and when(row.get('timestamp')) is not None):
+        leaf = _id_digest(row.get('uuid'))
+        return (line, leaf, ()) if leaf else None
+    if tail is None:
+        return None
+    previous, leaf, kinds = tail
+    following = (*kinds, kind)
+    if (line and line != previous + 1) or not any(form[:len(following)] == following for form in _END_FORMS_358):
+        return None
+    if kind == 'last-prompt':
+        valid = (_id_digest(row.get('leafUuid')) == leaf and BashRelaunchQueue.last_prompt(row, row['leafUuid']))
+    elif kind == ROUTE_KIND:
+        valid = route_row(row, session)
+    elif kind == 'cost-state':
+        valid = cost_checkpoint(row)
+    elif kind == 'session-owner':
+        valid = owner_row_351(row, session)
+    else:
+        _, fields = RESTART_RUN_FIELDS[len(kinds) - 1]
+        valid = row.keys() == {'type', 'sessionId', *fields} and all(isinstance(row[key], str) for key in fields)
+    return (line, leaf, following) if valid else None
 
 
 def restart_run_row(row, place, session):
