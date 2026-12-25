@@ -40,14 +40,17 @@ FIVE = ('root-turn', 'bash-timed', 'busy-watch', 'queue-settlement', 'own-watch'
 
 def test_each_read_is_bound_to_its_measured_releases_alone():
     """The request copies and the finished header were measured on 2.1.348 and again, the same, on 2.1.351, on 2.1.352,
-    on 2.1.353 and on 2.1.355; the one-key TaskStop search on 2.1.348 alone (2.1.351 stops without it), and the counted
-    search on 2.1.352, 2.1.353 and 2.1.355 alone, each measured on its own run. 2.1.354 was never measured."""
-    assert native.REQUEST_COPY_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355'})
+    on 2.1.353, on 2.1.355 and on 2.1.358; the one-key TaskStop search on 2.1.348 alone (2.1.351 stops without it), and
+    the counted search on 2.1.352, 2.1.353 and 2.1.355 alone, each measured on its own run. 2.1.354, 2.1.356 and
+    2.1.357 were never measured for these reads."""
+    assert native.REQUEST_COPY_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355', '2.1.358'})
     assert native.TASK_SEARCH_VERSIONS == frozenset({'2.1.348'})
     assert native.TASK_SEARCH_COUNTED_VERSIONS == frozenset({'2.1.352', '2.1.353', '2.1.355'})
     assert hook.TASK_SEARCH_COUNT_BOUND == 100
-    assert background.FINISHED_CALL_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355'})
-    assert CANDIDATE_VERSION not in ('2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355')  # unmeasured unless named
+    assert background.FINISHED_CALL_VERSIONS == frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355',
+                                                           '2.1.358'})
+    # unmeasured unless named
+    assert CANDIDATE_VERSION not in ('2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355', '2.1.358')
 
 
 # -- 1. request copies -------------------------------------------------------------------------------------------
@@ -195,6 +198,8 @@ def test_the_type_sensitive_equality():
                                             ('2.1.352-1', False), ('2.1.352.0', False), ('2.1.3520', False),
                                             ('2.1.353-1', False), ('2.1.353.0', False), ('2.1.3530', False),
                                             ('2.1.355-1', False), ('2.1.355.0', False), ('2.1.3550', False),
+                                            ('2.1.358', True), ('2.1.357', False), ('2.1.359', False),
+                                            ('2.1.358-1', False), ('2.1.358.0', False), ('2.1.3580', False),
                                             ('2.1.331', False)])
 def test_the_measured_releases_read_a_copy_and_their_neighbours_do_not(form, version, reads):
     """_unique_result on the real version sets: a measured release reads its one copy as the same block; an
@@ -728,8 +733,10 @@ def test_the_production_reader_reads_the_named_form_only_where_its_caller_names_
     assert background.linked_notice(text, '2.1.352') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
     assert background.linked_notice(text, '2.1.353') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
     assert background.linked_notice(text, '2.1.355') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
+    assert background.linked_notice(text, '2.1.358') == background.TaskNotice('finished', CHILD, AGENT, OUTPUT)
     for unmeasured in ('2.1.347', '2.1.349', '2.1.350', '2.1.354', '2.1.356', '2.1.352-1', '2.1.352.0', '2.1.3520',
-                       '2.1.353-1', '2.1.353.0', '2.1.3530', '2.1.355-1', '2.1.355.0', '2.1.3550'):
+                       '2.1.353-1', '2.1.353.0', '2.1.3530', '2.1.355-1', '2.1.355.0', '2.1.3550', '2.1.357',
+                       '2.1.359', '2.1.358-1', '2.1.358.0', '2.1.3580'):
         assert background.linked_notice(text, unmeasured) is None
     assert background.queued_task_notice(text) is None  # the production queue walk is unchanged
 

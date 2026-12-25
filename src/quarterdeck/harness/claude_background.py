@@ -219,7 +219,9 @@ class TaskNotice:
 # output-file each equal to its Agent call's own, in the order call, result, finished notice, turn end).
 # Claude Code 2.1.355 writes it too (measured 22 Dec 2026 on one disposable 2.1.355 run, names and equality only: read
 # by this parser's 2.1.351 branch and not as 2.1.355, the same three equalities, in the same order).
-FINISHED_CALL_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355'})
+# Claude Code 2.1.358 writes it too (measured 25 Dec 2026 on one disposable 2.1.358 structure census, names and
+# equality only: with only this set widened the child case passes, and holds at the finished notice without).
+FINISHED_CALL_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355', '2.1.358'})
 
 
 def linked_notice(text, version=None):
