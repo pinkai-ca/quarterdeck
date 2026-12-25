@@ -1,6 +1,7 @@
 """Synthetic Claude Code tool starts, in disk order. Only ordinary blocks account for calls."""
 from dataclasses import replace
 import json
+import uuid
 
 import pytest
 
@@ -15,8 +16,7 @@ VERSION = '2.1.358'
 CALL, OTHER = 'toolu_SyntheticWrite', 'toolu_SyntheticOther'
 PROMPT = row('user', 0, VERSION, message=dict(role='user', content='Synthetic turn'))
 START = dict(type='call-started', sessionId=SESSION, timestamp=stamp(1), toolUseId=CALL, name='Write',
-             input=dict(file_path='paper'), promptUuid='11111111-1111-4111-8111-111111111111',
-             lastRowUuid='22222222-2222-4222-8222-222222222222')
+             input=dict(file_path='paper'), promptUuid=str(uuid.UUID(int=1)), lastRowUuid=str(uuid.UUID(int=2)))
 BLOCK = tool(2, VERSION, CALL, 'Write', file_path='paper', content='Example')
 END = row('system', 5, VERSION, subtype='turn_duration')
 
