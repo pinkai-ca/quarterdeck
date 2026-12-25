@@ -93,6 +93,7 @@ def test_no_stale_or_provisional_proof_and_no_opaque_value_needed():
 @pytest.mark.parametrize('keep_rows', [False, True])
 @pytest.mark.parametrize('allowed', [True, False])
 def test_cached_and_fresh_watch_wait_for_the_same_decision(tmp_path, monkeypatch, mode, keep_rows, allowed):
+    tmp_path = tmp_path / f'{mode}-{keep_rows}-{allowed}'
     modes(monkeypatch, mode, keep_rows)
     bound = binding()
     rows = turn()
