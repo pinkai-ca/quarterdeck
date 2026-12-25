@@ -474,10 +474,12 @@ class OrdinaryBookkeeping:
         self.prior_request = None  # the digest of the session's immediately prior request id, None where unresolved
         self.prior_358 = None  # separate from the 2.1.355 recognition chain
         self.tail_358 = None  # last line, end id digest and fixed kinds only
+        self.routes_proved_358 = None  # this take's verdict on all routes in the batch, None until judged
 
     def interrupt(self):
         """A row taken privately by another reader cannot be part of an ordinary end."""
         self.tail_358 = None
+        self.routes_proved_358 = None
 
     @property
     def provisional(self):
@@ -486,6 +488,7 @@ class OrdinaryBookkeeping:
     def take(self, line, row) -> bool:
         """True where ROW is a route row (bookkeeping, out of the readers' flow); False for every other row, after
         judging a request row, or the waiting rows against a witness."""
+        self.routes_proved_358 = None
         if not isinstance(row, dict) or row.get('isSidechain') is True:
             self.interrupt()
             return False
@@ -540,13 +543,18 @@ class OrdinaryBookkeeping:
         version = row['version']
         if version == ORDINARY_358:
             proved = self.witnessed in (None, ORDINARY_358) and _ordinary_context_358(row)
-            for line, measured, _, _ in self.pending:
-                if not (proved and measured):
+            for line, measured, route, _ in self.pending:
+                accepted = proved and measured
+                if route:
+                    self.routes_proved_358 = accepted and self.routes_proved_358 is not False
+                if not accepted:
                     self.unproved.append(line)
             self.pending = []
             return
         recognized = literal(version, ORDINARY_RECOGNIZED_VERSIONS)
         for line, measured, route, _ in self.pending:
+            if route:
+                self.routes_proved_358 = False
             if self.witnessed == ORDINARY_358 or self._verdict(measured, route, version) is False:
                 self.unproved.append(line)
             if recognized:

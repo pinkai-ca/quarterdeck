@@ -3638,10 +3638,11 @@ class _WatchTurn:
     version: str = TYPED_PASTE_VERSION  # the callback's own version: every row of its lineage carries it
     answer_ended: bool = False
     awaiting_reminder_end: bool = False
+    awaiting_route: bool = False  # the retained parent cannot link or close until OrdinaryBookkeeping judges it
 
     def linked(self, row, at, session, *, parent=None):
         parent = self.parent if parent is None else parent
-        return (self.parent is not None and row.get('version') == self.version
+        return (self.parent is not None and not self.awaiting_route and row.get('version') == self.version
                 and linked_root(row, session) and row.get('session_id', session) == session
                 and row.get('parentUuid') == parent and native_task_id(row.get('uuid'))
                 and row['uuid'] != parent and dated_row(at, row) is not None
@@ -4437,17 +4438,6 @@ class _Reader(JsonLinesReader):
                 entry, at, complete=entry is not self.unterminated,
                 metadata=entry.get('sessionId') == self.record.stem and data_flow_metadata(entry)
                 and kind != 'derived-from')
-        # A tool start that call_started below takes, by its whole predicate as the reader stands now, is no link of
-        # the watch turn's lineage and does not break it: the lineage's rows parent across it. Any other is read as
-        # before, and drops the lineage.
-        if (watch_turn is not None and not duration
-                and not (kind == 'call-started' and self.call_start_accepted(entry, at))):
-            watch_turn.advance(entry, at, self.record.stem)
-            if kind in ('user', 'assistant'):
-                message = entry.get('message')
-                if (not isinstance(message, dict) or message.get('role') != kind
-                        or not self.content_known(message.get('content'), kind)):
-                    watch_turn.parent = None
         remote_disposition = self.remote_input.take(entry, at)
         if remote_disposition == 'unbound':
             self.tools_known = False
@@ -4462,9 +4452,30 @@ class _Reader(JsonLinesReader):
             line=line if entry is not self.unterminated else None)
         if private_relaunch and not grouped:
             self.grouped.interrupt(at)  # a row the grouped join did not read cannot lie inside it
+        route = False
         if private_relaunch or entry is self.unterminated or line is None:
             self.ordinary.interrupt()
-        elif self.ordinary.take(line, entry):
+        else:
+            route = self.ordinary.take(line, entry)
+        if watch_turn is not None and watch_turn.version == ORDINARY_358:
+            # Only the witness that judges the whole batch can let the lineage cross its routes.
+            # Judge before advancing through that same witness. A failed link is never restored.
+            if route:
+                watch_turn.awaiting_route = True
+                return
+            if watch_turn.awaiting_route and self.ordinary.routes_proved_358 is not None:
+                watch_turn.awaiting_route = False
+                if not self.ordinary.routes_proved_358:
+                    watch_turn.parent = None
+        if (watch_turn is not None and not duration
+                and not (kind == 'call-started' and self.call_start_accepted(entry, at))):
+            watch_turn.advance(entry, at, self.record.stem)
+            if kind in ('user', 'assistant'):
+                message = entry.get('message')
+                if (not isinstance(message, dict) or message.get('role') != kind
+                        or not self.content_known(message.get('content'), kind)):
+                    watch_turn.parent = None
+        if route:
             return  # bookkeeping that bears on no input, turn or tool state; unproved, it holds the tools (state)
         if self.remote_control_startup.take(entry):
             return  # bridge status already joins this metadata to the root before its first turn
