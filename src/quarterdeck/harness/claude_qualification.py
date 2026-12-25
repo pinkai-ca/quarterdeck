@@ -1825,6 +1825,16 @@ EVIDENCE_353_CASES = ('root-turn', 'queue-settlement', 'busy-watch', 'bash-timed
 EVIDENCE_353_REVIEW = EVIDENCE_352_REVIEW
 
 
+# And for Claude Code 2.1.358's first attempt (EVIDENCE_358_DIGEST, its public release's digest), in an entry of its
+# own: the same whole plan, held at evidence with exactly its own seven missing-observation lines, in contract order,
+# and no other line: no background-stop or search line. Its review line is in 2.1.352's words, with its own seven
+# cases, its own digest and the baseline its first attempt ran.
+EVIDENCE_358_DIGEST = 'b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5'
+EVIDENCE_358_CASES = ('root-turn', 'queue-settlement', 'busy-watch', 'bash-timed', 'child', 'own-watch',
+                      'bash-restart')
+EVIDENCE_358_REVIEW = EVIDENCE_352_REVIEW
+
+
 def _case_lines_352(details) -> bool:
     """The 2.1.352 hold's details exactly: the eight cases' missing-observation lines in contract order, as
     state.missing() wrote them, and nothing else."""
@@ -1836,13 +1846,20 @@ def _case_lines_353(details) -> bool:
     return list(details) == [case_line(name, 'missing observation') for name in EVIDENCE_353_CASES]
 
 
+def _case_lines_358(details) -> bool:
+    """The 2.1.358 hold's details exactly, as _case_lines_352 reads 2.1.352's: its own seven lines and nothing else."""
+    return list(details) == [case_line(name, 'missing observation') for name in EVIDENCE_358_CASES]
+
+
 def _held_lines(digest, details) -> bool:
-    """The held lines this release's entry reads: 2.1.352's and 2.1.353's own for their digests, the 2.1.351 shape
-    for every other."""
+    """The held lines this release's entry reads: 2.1.352's, 2.1.353's and 2.1.358's own for their digests, the
+    2.1.351 shape for every other."""
     if digest == EVIDENCE_352_DIGEST:
         return _case_lines_352(details)
     if digest == EVIDENCE_353_DIGEST:
         return _case_lines_353(details)
+    if digest == EVIDENCE_358_DIGEST:
+        return _case_lines_358(details)
     return _case_lines(details)
 
 
@@ -1936,7 +1953,7 @@ def _evidence_attempt(runtime, digest):
         raise RetryRefused(FIRST_NOT_RETRIABLE)
     if witnesses:
         raise RetryRefused(EVIDENCE_REMAINS)  # exactly this shape, its scratch outlived it: held; no other shape moves
-    if digest not in (EVIDENCE_DIGEST, EVIDENCE_352_DIGEST, EVIDENCE_353_DIGEST):
+    if digest not in (EVIDENCE_DIGEST, EVIDENCE_352_DIGEST, EVIDENCE_353_DIGEST, EVIDENCE_358_DIGEST):
         raise RetryRefused(EVIDENCE_OTHER_DIGEST)
     return (dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
                  result=hashlib.sha256(raws['result.json']).hexdigest()), started, inventoried, marks)
@@ -2146,8 +2163,9 @@ def _evidence_remains(runtime, digest, claim, marks) -> None:
 
 def evidence_preflight(runtime, digest=None) -> str:
     """The first officer's read-only preflight of the one evidence retry, rerunnable at any time: the exact shape and
-    the affirmative no-remains check, as the retry itself runs them, and the values its review line binds (2.1.352's
-    and 2.1.353's with their baseline). It writes nothing and claims nothing; a refusal is returned as its reason."""
+    the affirmative no-remains check, as the retry itself runs them, and the values its review line binds (2.1.352's,
+    2.1.353's and 2.1.358's with their baseline). It writes nothing and claims nothing; a refusal is returned as its
+    reason."""
     digest = digest or EVIDENCE_DIGEST
     try:
         first, claim, files, marks = _evidence_attempt(runtime, digest)
@@ -2156,15 +2174,16 @@ def evidence_preflight(runtime, digest=None) -> str:
             raise RetryRefused(EVIDENCE_CHANGED)
     except RetryRefused as refused:
         return f'held: {refused}'
-    baseline = (f" baseline {claim['baseline']['sha256']}" if digest in (EVIDENCE_352_DIGEST, EVIDENCE_353_DIGEST)
-                else '')
+    baseline = (f" baseline {claim['baseline']['sha256']}"
+                if digest in (EVIDENCE_352_DIGEST, EVIDENCE_353_DIGEST, EVIDENCE_358_DIGEST) else '')
     return (f"no remains of the first attempt found; digest {digest}{baseline} started {first['started']} "
             f"result {first['result']} files {files}")
 
 
 def evidence_approval(digest, first, files, claim):
-    """The evidence retry's review line, as a function of its mend: 2.1.352's and 2.1.353's each name their baseline,
-    from the first attempt's own claim, and their eight cases; every other release's is the 2.1.351 line."""
+    """The evidence retry's review line, as a function of its mend: 2.1.352's, 2.1.353's and 2.1.358's each name their
+    baseline, from the first attempt's own claim, and their own cases (eight, eight and seven); every other release's
+    is the 2.1.351 line."""
     if digest == EVIDENCE_352_DIGEST:
         return lambda mend: EVIDENCE_352_REVIEW.format(
             cases=' '.join(EVIDENCE_352_CASES), digest=digest, baseline=claim['baseline']['sha256'],
@@ -2172,6 +2191,10 @@ def evidence_approval(digest, first, files, claim):
     if digest == EVIDENCE_353_DIGEST:
         return lambda mend: EVIDENCE_353_REVIEW.format(
             cases=' '.join(EVIDENCE_353_CASES), digest=digest, baseline=claim['baseline']['sha256'],
+            started=first['started'], result=first['result'], files=files, mend=mend, contract=forms.CONTRACT)
+    if digest == EVIDENCE_358_DIGEST:
+        return lambda mend: EVIDENCE_358_REVIEW.format(
+            cases=' '.join(EVIDENCE_358_CASES), digest=digest, baseline=claim['baseline']['sha256'],
             started=first['started'], result=first['result'], files=files, mend=mend, contract=forms.CONTRACT)
     return lambda mend: EVIDENCE_REVIEW.format(digest=digest, started=first['started'], result=first['result'],
                                               files=files, mend=mend, contract=forms.CONTRACT)
