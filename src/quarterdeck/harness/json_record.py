@@ -393,6 +393,11 @@ class _Rows:
 def _parse_text(record: Path, data: bytes, stamp, certified, cached) -> _Snapshot:
     """keep_rows: the cache keeps each record's text and every line, and a changed record reuses its text prefix."""
     raw = _decoded(data)
+    if cached is not None and cached.prefix_sha256 is not None:
+        # An entry kept without its text, as the generic reader keeps one, proves its prefix by its digest alone, never
+        # by text: its empty text would read as a whole matching prefix, and number the new lines and feed its readers
+        # after rows this reading never holds. As _parse_bytes takes no entry of this kind, this takes none of that one.
+        cached = None
     if cached is not None and raw == cached.raw:
         refresh_stamp(cached, stamp, certified)
         _store(record, cached, True)
