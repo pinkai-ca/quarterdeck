@@ -2037,7 +2037,7 @@ def test_only_a_record_case_is_accepted_past_max_capture(name):
         raw = b'x' * size
         item = forms.Observation(name, artifact.version, artifact.sha256, forms.NATIVE, case.form,
                                  sha256(raw).hexdigest())
-        attempt = SimpleNamespace(observed={}, errors={}, holds={}, hold_branches={}, advisories={}, **ARTIFACTS)
+        attempt = SimpleNamespace(observed={}, errors={}, holds={}, hold_branches={}, advisories={}, restart_pending=None, **ARTIFACTS)
         attempt.reject = lambda name, reason, attempt=attempt: qualification.Attempt.reject(attempt, name, reason)
         qualification.Attempt.observe(attempt, qualification.Capture(item, raw), SimpleNamespace(step=case.step))
         reason = ('native evidence differs from the contract' if reaches
