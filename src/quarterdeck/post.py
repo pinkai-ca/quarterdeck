@@ -464,6 +464,25 @@ def admission_owner(runtime: Path, seat: str) -> AdmissionOwner | None:
 
 
 @contextmanager
+def _as_owner(runtime: Path, seat: str, descriptor: int):
+    owner = AdmissionOwner(runtime, seat, descriptor)
+    token = _ADMISSION_OWNERS.set(_ADMISSION_OWNERS.get() + (owner,))
+    try:
+        yield owner
+    finally:
+        owner.active = False
+        _ADMISSION_OWNERS.reset(token)
+
+
+@contextmanager
+def reserve_notice(runtime: Path, desk: str):
+    """Try the desk in name order without waiting. Activate its owner only around the notice, nested
+    inside the seat's longer ownership, so releasing the desk restores the seat's token."""
+    with _held(runtime, desk, 0) as descriptor:
+        yield _as_owner(runtime, desk, descriptor)
+
+
+@contextmanager
 def own_admission(runtime: Path, seat: str, *, wait: float | None = None):
     """Take this seat's post admission for a whole transition, as its owner (AdmissionOwner)."""
     owning = _OWNING.set((Path(runtime), seat))  # only this acquisition may take an armed final_reserve
@@ -473,13 +492,8 @@ def own_admission(runtime: Path, seat: str, *, wait: float | None = None):
             owning = None
             if (limit := _LIMIT.get()) is not None:
                 limit['lifted'] = True  # the act owns its post for its transition: its own waits stand from here
-            owner = AdmissionOwner(runtime, seat, descriptor)
-            token = _ADMISSION_OWNERS.set(_ADMISSION_OWNERS.get() + (owner,))
-            try:
+            with _as_owner(runtime, seat, descriptor) as owner:
                 yield owner
-            finally:
-                owner.active = False
-                _ADMISSION_OWNERS.reset(token)
     finally:
         if owning is not None:
             _OWNING.reset(owning)

@@ -107,8 +107,20 @@ def direct_busy(error: TransitionBusy) -> str:
 class BusyHeld(TransitionBusy):
     """An automatic act a busy post held, whose words are the whole hold (``{act} held: BUSY_HELD``)."""
 
+    reason = BUSY_HELD
+
     def __init__(self, act: str, due: str):
-        super().__init__(f'{act} held: ' + BUSY_HELD.format(due=due))
+        super().__init__(f'{act} held: ' + self.reason.format(due=due))
+
+
+class DeskBusy(BusyHeld):
+    """The required before notice cannot be admitted on this pass. No use has begun."""
+
+    reason = "the desk's post is busy"
+
+    def __init__(self, start, until):
+        super().__init__('fresh start', 'fresh start')
+        self.start, self.until = start, until
 
 
 class _Releasable:
@@ -3057,7 +3069,7 @@ class Seat:
         through the stop, the record links, the retirement, the carriage and the new launch decision, until the new
         launch is recorded (_launch_recorded) or the transition ends. Busy for its whole bounded wait: nothing is
         ended (TransitionBusy). Only inside a transition (_transition)."""
-        from . import program_rollout, ship_locks
+        from . import program_rollout
         program_rollout.require_launch(self)
         scope = getattr(self, '_admission_scope', None)
         if scope is None:
@@ -3065,8 +3077,16 @@ class Seat:
         if post.admission_owner(self.ship.runtime, self.name) is not None:
             return  # this transition already owns it
         scope.enter_context(program_rollout.launch_scope(self))
+        self._own_transition_post()
+
+    def _own_transition_post(self, *, wait: float | None = None) -> None:
+        """Inside the transition, after rollout admission. Compaction takes this before its first gate
+        and still checks launch eligibility with _admit_transition after the notice."""
+        from . import ship_locks
+        scope = self._admission_scope
         try:
-            self._admission_held = scope.enter_context(_Releasable(post.own_admission(self.ship.runtime, self.name)))
+            admission = post.own_admission(self.ship.runtime, self.name, wait=wait)
+            self._admission_held = scope.enter_context(_Releasable(admission))
         except ship_locks.Busy:
             raise TransitionBusy(BUSY_WORDS.format(seat=self.name)) from None
 

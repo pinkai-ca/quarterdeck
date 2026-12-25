@@ -1,6 +1,6 @@
 """Explicit compaction handoffs. Optional runtime intent; immutable posts stay authoritative.
 
-Lock order is lifecycle, sorted recipient admission, attempts. Admission never spans native startup.
+Lock order is lifecycle, rollout, sorted recipient admission, attempts. Admission never spans native startup.
 Only a recorded, unchanged turn plus the seat's own attestation may claim an automatic fresh. The attestation
 binds the turn and the seat; neither it nor arming asks anything of the tool state. That is read once, at the gate
 before the automatic fresh start, from the one shared idle proof (idle.reading) that relaunch, failover and select
@@ -1842,6 +1842,25 @@ def _automatic_claim(seat):
         yield
 
 
+def _desk_busy(seat, data):
+    """Identify this arm and its original delivery deadline, even after the service has settled expiry."""
+    from . import delivery_hold
+    from .seat import DeskBusy
+    request, handoff = decode(data['request']).id, data['reserved']
+    start = (data['generation'], request, handoff, (data.get('attestation') or {}).get('revision'))
+    until = None
+    try:
+        hold = delivery_hold.load(seat.ship.runtime, seat.name)
+        if (hold and hold['owner'] == 'compaction' and hold['request'] == request
+                and hold['state'] in ('holding', 'expired') and hold['boot'] == delivery_hold.boot()
+                and (proof := delivery_hold.publication(hold, handoff)) is not None
+                and proof['launch'] == delivery_hold.launch(seat.ship.runtime, seat.name)):
+            until = delivery_hold._moment(hold['until'])
+    except ShipError:
+        pass  # a deadline we cannot read supplies no new bound
+    return DeskBusy(start, until)
+
+
 @resting_failover.reading_pass()
 def tick(seat, *, store=None):
     from . import ship_locks
@@ -1968,15 +1987,35 @@ def tick(seat, *, store=None):
                 drop_use(seat, use)  # only while it is still exactly ours
 
         try:
-            with _automatic_claim(seat), seat._transition():
+            from . import program_rollout
+            with _automatic_claim(seat), ExitStack() as rollout, seat._transition():
                 if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
                     return
-                # First every check, under the seat's ordinary post; then the one use record and the before line, sent
-                # to the desk while the seat's post is not held. Nothing is claimed yet, and a refusal spends nothing.
+                # Rollout precedes both posts. Its refusal still belongs after the first gate and required notice,
+                # at the launch check. A failed reservation can never reach the second gate.
+                rollout_error = None
+                try:
+                    rollout.enter_context(program_rollout.launch_scope(seat))
+                except (OSError, ShipError) as error:
+                    rollout_error = error
+                desk = _desk(seat)
                 with ExitStack() as checks:
+                    # Take the two locks in name order. Never wait with either held. Only an actual notice
+                    # needs the desk, so gate one still decides before a failed reservation can matter.
+                    notice = notice_error = None
+
+                    def reserve():
+                        try:
+                            return checks.enter_context(post.reserve_notice(runtime, desk)), None
+                        except Exception as error:
+                            return None, error
+
+                    earlier = desk is not None and desk < seat.name
+                    if earlier:
+                        notice, notice_error = reserve()
                     try:
-                        checks.enter_context(post.admission(runtime, seat.name))
-                    except ship_locks.Busy:  # its acquisition alone, before any effect: nothing noticed, claimed or ended
+                        seat._own_transition_post(wait=0 if earlier and notice_error is None else None)
+                    except TransitionBusy:  # before any effect: nothing noticed, claimed or ended
                         raise BusyHeld('fresh start', 'fresh start') from None
                     data = load(runtime, seat.name)
                     reason, _ = gate(data)
@@ -1987,26 +2026,33 @@ def tick(seat, *, store=None):
                         refused(data, reason)
                         return
                     clearance = (data.get('attestation') or {}).get('form') == 'clearance'
-                    if clearance and _desk(seat) is None:
+                    if clearance and desk is None:
                         refused(data, NO_DESK)  # as the counted act: exactly one desk takes the notice, or no start
                         return
+                    if desk is not None and not earlier:
+                        notice, notice_error = reserve()
+                    if isinstance(notice_error, ship_locks.Busy):
+                        raise _desk_busy(seat, data)
                     seen = (data.get('request'), data.get('reserved'), data.get('ready'))
                     use, reason = begin_use(seat, data, post.now())
                     if reason:
                         refused(data, reason)
                         return
-                desk = _desk(seat)
-                try:
-                    if desk is not None:
-                        post.Store(runtime).new('report', post.SHIP, desk, use['notices'][0])
-                except Exception:  # the before notice is required: without it nothing is ended
-                    not_started(NOTICE_FAILED)
-                    with post.admission(runtime, seat.name):
+                    try:
+                        if notice_error is not None:
+                            raise notice_error
+                        if desk is not None:
+                            with notice:
+                                post.Store(runtime).new('report', post.SHIP, desk, use['notices'][0])
+                    except Exception:  # the before notice is required: without it nothing is ended
+                        not_started(NOTICE_FAILED)
                         refused(load(runtime, seat.name), NOTICE_FAILED)
-                    return
-                try:  # the post, as owner, before the gate: held through the stop until the new launch is recorded
-                    seat._admit_transition()  # within a service pass, its short wait
-                except TransitionBusy:  # nothing claimed or ended: the next pass checks everything again
+                        return
+                try:
+                    seat._admit_transition()  # require_launch at its original point, already the post's owner
+                    if rollout_error is not None:
+                        raise rollout_error
+                except TransitionBusy:
                     not_started('its post was busy', busy=True)
                     raise BusyHeld('fresh start', 'fresh start') from None
                 with post.admission(runtime, seat.name):  # the owner's: admitted at once

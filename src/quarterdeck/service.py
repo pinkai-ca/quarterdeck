@@ -45,7 +45,7 @@ from . import ledger
 from .ledger import Ledger
 from .provenance import UNKNOWN
 from .post import Attempts, Store
-from .seat import BUSY_HELD, SEAT_HOLDS, BusyHeld, Seat, SelectionChanging, SelectionError, TransitionBusy, UnresolvedSeat, launch_pool_refusal, seats
+from .seat import BUSY_HELD, SEAT_HOLDS, BusyHeld, DeskBusy, Seat, SelectionChanging, SelectionError, TransitionBusy, UnresolvedSeat, launch_pool_refusal, seats
 from .servicectl import (  # noqa: F401  (the process control, reachable as service.* too)
     acquire_lock, alive, heartbeat_path, locked, read_heartbeat, remove_heartbeat, request, request_counted, stale,
     start, stop, write_heartbeat,
@@ -1270,7 +1270,7 @@ class Service:
         else:
             Service.seat_hold(self, step, seat, None)
 
-    def seat_hold(self, step: str, seat, error: Exception | str | None) -> None:
+    def seat_hold(self, step: str, seat, error: Exception | str | None, *, count_only=False) -> None:
         """Record (or, with None, clear) one seat's hold in one step: logged once, published for the line."""
         holds = self.__dict__.setdefault('seat_holds', {})
         key = (seat.name, step)
@@ -1281,8 +1281,9 @@ class Service:
             text = error if isinstance(error, str) else f'{type(error).__name__}: {str(error)[:200]}'
             if holds.get(key) != text:
                 holds[key] = text
-                event = 'skipped' if isinstance(error, ship_locks.Busy) else 'error'
-                self.log(event, step=step, seat=seat.name, error=text, held='this seat alone')
+                if not count_only:
+                    event = 'skipped' if isinstance(error, ship_locks.Busy) else 'error'
+                    self.log(event, step=step, seat=seat.name, error=text, held='this seat alone')
         Service._publish_seat_holds(self)
 
     def _publish_seat_holds(self) -> None:
@@ -3701,6 +3702,8 @@ class Service:
     @resting_failover.reading_pass()
     def compactions(self) -> None:
         from . import break_alert, compaction, compaction_alert
+        previous = getattr(self, '_desk_deferrals', {})
+        self._desk_deferrals = {}  # only consecutive busy passes of the very same start count
         selected = {spec.name for spec in self.ship.seats.values()
                     if spec.fresh_after_compactions or compaction.path(self.runtime, spec.name).exists()
                     or compaction_alert.path(self.runtime, spec.name).exists()}
@@ -3710,9 +3713,25 @@ class Service:
             if seat.name not in selected:
                 continue
             held = None  # a busy post's hold, in its own words, whole: nothing was ended; any other outcome clears it
+            count_only = False
             try:
                 try:  # the pass's short wait for its post; once owned, its fresh start waits for no post
                     compaction.tick(seat, store=self.store)
+                except DeskBusy as busy:
+                    start, count, until, was_expired = previous.get(seat.name, (None, 0, None, False))
+                    if start != busy.start:
+                        count, until = 0, None
+                    # Keep the original window if expiry has already taken the hold out of force.
+                    count += 1
+                    until = until or busy.until
+                    expired = until is not None and post.now() >= until
+                    self._desk_deferrals[seat.name] = busy.start, count, until, expired
+                    held = str(busy)  # stable before expiry, so the service need not rewrite it every pass
+                    if until is None or expired:
+                        held += f" ({count} {'pass' if count == 1 else 'passes'})"
+                        count_only = count > 1 and (until is None or was_expired)
+                    if expired:
+                        held += f', delivery hold expired at {until.isoformat()}'
                 except BusyHeld as busy:
                     held = str(busy)
                 compaction_alert.step(self, seat)
@@ -3722,7 +3741,7 @@ class Service:
             except (OSError, ShipError) as error:
                 self.log('error', step='compactions', seat=seat.name, error=repr(error))
             finally:
-                Service.seat_hold(self, 'compactions', seat, held)
+                Service.seat_hold(self, 'compactions', seat, held, count_only=count_only)
 
     @resting_failover.reading_pass()
     def requested_starts(self) -> None:
