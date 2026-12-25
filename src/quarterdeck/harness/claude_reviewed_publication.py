@@ -110,13 +110,16 @@ def _invocation(ship, digest, attempt, review) -> tuple[datetime, datetime]:
 def _approved_on(ship, digest, attempt):
     """The approval line the review of ATTEMPT must be, as a function of its mend, and whether that mend must be the
     claim's own: read as the retry read it, the first attempt's files for attempt 2, for attempt 3 the reviewed
-    retry's, and for the restart shape's third both attempts' files and the retry's inventory, with its mend. A retry
-    of a first attempt held at a spent subscription names the subscription its own claim recorded (retry_approval)."""
+    retry's, for the restart shape's third both attempts' files and the retry's inventory, with its mend, and for the
+    evidence-restart shape's third both attempts' files and both inventories, the first's read with the third
+    attempt's own folder beside it, and the stage, with its mend. A retry of a first attempt held at a spent
+    subscription names the subscription its own claim recorded (retry_approval)."""
     if attempt == 2:
         first, _, shape = qualification._retriable_first(ship.runtime, digest)
         return qualification.retry_approval(ship, digest, first, shape), False
     first, _, second, shape, files = qualification.third_chain(ship.runtime, digest)
-    return qualification.third_approval(digest, first, second, shape, files), shape == 'restart'
+    return (qualification.third_approval(digest, first, second, shape, files),
+            shape in ('restart', 'evidence-restart'))
 
 
 def verify_locked(ship, digest, admission_digest, *, attempt, review) -> tuple[str, str]:
@@ -135,7 +138,7 @@ def verify_locked(ship, digest, admission_digest, *, attempt, review) -> tuple[s
     approved = re.fullmatch(form, body)
     if approved is None:
         raise Refused('the review is not exactly one approval of exactly this attempt')
-    if own_mend:  # the restart shape's third: the same approval, its mend the one its claim recorded
+    if own_mend:  # either measured third: the same approval, its mend the one its claim recorded
         try:
             claimed = qualification._saved_metadata(forms.location(ship.runtime, digest, attempt) / 'started.json')
             same = claimed['retry']['mend'] == approved[1]

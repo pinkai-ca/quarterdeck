@@ -462,7 +462,49 @@ and for 2.1.358, in the same words with its own digest and its seven cases:
     claude release retry approved after evidence, missing observation of root-turn queue-settlement busy-watch bash-timed child own-watch bash-restart, no remains of the first attempt found: digest DIGEST baseline BASELINE attempt 2 started STARTED result RESULT files INVENTORY mend COMMIT contract N
 
 Under the attempt lock everything is decided again, the no-remains check
-included, and once more at the claim. None has a third attempt.
+included, and once more at the claim. None has a third attempt but the one
+measured shape that follows.
+
+One third attempt follows such a retry, the same way and with `--attempt 3`,
+when the retry held at one measured later stop: the candidate's same-version
+restart, by the grouped unread stop, before its last input. The first attempt
+must be one of the evidence holds above, read exactly as its retry reads it.
+The retry must be attempt 2 of the first attempt's own entry, linked to its
+exact `started.json` and `result.json`, with no wall, and both of its files must
+be their own canonical bytes. It reserved every stage from the baseline's start
+to that restart in order, each by its exact ticket (`00.json` to `08.json`). The
+receipts of its five earlier inputs say `submitted` and the restart's says
+`not submitted`, each by its exact bytes; an uncertain or absent receipt
+refuses. Its result is `held` at `candidate same-version restart`, with no
+admission and a valid usage. Its first line is `bash-restart: grouped restart
+unread proof incomplete`, followed only by case lines, distinct and in contract
+order, with `bash-restart`'s missing observation among them. Its folder holds
+exactly the claim, the result, those numbered files, the socket, the shapes
+reading, the private home (every stage `private`) and the subscription, and at
+most the hold notices: no witness root and no folder. Any other later stop
+has no third attempt. The code checks independently that nothing of either
+earlier attempt is left, each by its own socket, folder and window
+(`evidence_third_preflight` runs the same checks and prints the values the line
+binds, without claiming anything). Only the declared first officer takes it.
+The review is never the retry's own message, and its whole body is exactly this
+one line:
+
+    claude release third attempt approved after evidence and a restart hold, no remains of either attempt found: digest DIGEST first FSTARTED FRESULT files FINVENTORY second STARTED RESULT files INVENTORY stage candidate same-version restart mend COMMIT contract N
+
+FSTARTED and FRESULT are the SHA-256 of the first attempt's files, and
+FINVENTORY its folder's inventory by the recipe above, with `retry-2/` and
+`retry-3/` left out as folders. STARTED, RESULT and INVENTORY are the retry's,
+the inventory of its whole folder. COMMIT is the new mend: the running
+installed code must contain it, and it must descend strictly from the commit the
+retry's claim records as running. Under the attempt lock everything is decided
+again: both attempts' files, inventories and identities, the no-remains check
+of each, the pending release, the baseline pin, the review and the mend, and the
+first attempt's entry. At the claim itself the review's age, the entry and both
+no-remains checks are checked once more. The claim, budget, folder and
+settlement are those of every third attempt, and no fourth attempt is offered.
+A publication of its evidence reads the same chain, with the third attempt's
+folder in place. It requires the same approval line, with both inventories
+recomputed and the mend the claim recorded.
 
 Each invocation of either attempt is recorded in
 `runtime/program-releases/claude/retry-callers.jsonl`, with its caller, its
