@@ -16,6 +16,7 @@ on one in another form it names qd refresh SEAT --request-text and its issuing s
 
 from dataclasses import replace
 from datetime import timedelta
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -277,8 +278,13 @@ def test_the_ship_starts_the_newer_handoff_once_over_the_queue_row(crew, monkeyp
     w.svc.requests()
     assert w.calls == ['down', 'fresh']
     lifted_with_the_queue(calls, newer, ['first', 'recheck'])  # the automatic act, each check over the queue row
-    assert hand in w.carried[-1] and first not in w.carried[-1], (
-        'the newer handoff is carried, once', carried_why(w, seen, hand, first, newer))
+    # Once means typed whole, and one start. The newer handoff is the one bound and typed whole; the spent one is not
+    # typed. It stays open and listed in the index until the fresh seat reports on it, since only its addressee's
+    # report closes an order, and the journal keeps it spent (above).
+    why = carried_why(w, seen, hand, first, newer)
+    at = why['at_preview'] or {}
+    assert hand in w.carried[-1] and at.get('bound_hand') and at.get('typed_hand') and not at.get('typed_first'), (
+        'the newer handoff is the one typed whole', json.dumps(why, sort_keys=True))
     [use] = [use for use in handoff_refresh.records(w.runtime) if use['order'] == newer.id]
     assert (use['phase'], use['handoff']) == ('done', hand.id)
     for _ in range(2):

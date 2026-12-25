@@ -192,15 +192,32 @@ def test_provider_key_round_trip_with_stand_in(case, tmp_path, tmux, monkeypatch
             [ask] = [m for m in svc.store.for_seat(spec.name) if m.subject == fresh_handoff.SUBJECT]
             assert current.launched() == away_launch and current.pool.name == 'key'
             assert not any('moved back to pool' in report for report in reports)
-            handoff = svc.store.new('order', spec.name, spec.name, 'Carry these new notes from the synthetic key.',
-                                    re=ask.id)
-            svc.store.new('report', spec.name, post.SHIP, f'Handoff: {handoff.id}', re=ask.id)
 
-            for message in svc.attempts.undelivered(svc.store, spec.name):
-                if message.id != handoff.id:
-                    result = svc.deliver(wait_for(idle_seat), [message])
-                    assert 'delivered' in result, result
-            wait_for(idle_seat)
+            def deliver_waiting():
+                for message in svc.attempts.undelivered(svc.store, spec.name):
+                    if message.sender != spec.name:  # the seat's own handoffs are carried, not delivered
+                        result = svc.deliver(wait_for(idle_seat), [message])
+                        assert 'delivered' in result, result
+                wait_for(idle_seat)
+
+            # A handoff and its report filed from outside any turn of the seat: the counted-turn proof cannot count
+            # them, so the return is refused by name and the seat stays where it is.
+            unproved = svc.store.new('order', spec.name, spec.name, 'Carry these new notes from the synthetic key.',
+                                     re=ask.id)
+            svc.store.new('report', spec.name, post.SHIP, f'Handoff: {unproved.id}', re=ask.id)
+            deliver_waiting()
+            svc.fresh_handoffs()
+            held = svc.__dict__.get('seat_holds', {}).get((spec.name, 'fresh_handoffs')) or ''
+            assert f'its fresh start on handoff {unproved.id} is refused' in held, held
+            assert fresh_handoff.STALE in held or fresh_handoff.UNPROVED in held, held
+            assert Seat(ship, spec, tmux).pool.name == 'key'
+            # The seat posts its handoff and its report from a turn of its own, as the orders count a handoff.
+            renew = ('Renew the handoff for the return.\n'
+                     f'$ h=$(qd post order --to {spec.name} --re {ask.id} "Carry these renewed notes from the synthetic'
+                     ' key." | grep -o "ord-[0-9a-f]*" | head -n 1);'
+                     f' qd post report --to ship --re {ask.id} "Handoff: $h"')
+            svc.store.new('order', 'issuer', spec.name, renew)
+            deliver_waiting()
             svc.fresh_handoffs()
             current = Seat(ship, spec, tmux)
             reports = [m.body for m in svc.store.for_seat('worker') if m.kind == 'report']
