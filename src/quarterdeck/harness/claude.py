@@ -35,7 +35,8 @@ from .claude_limits import REFUSED_WINDOWS, WEEKLY_ALL
 from .json_record import JsonLinesReader, _held, records_matching
 from .claude_record import entries as entries
 from .claude_record import file_history_checkpoint, input_rows, inspect_entries
-from .types import AUTHENTICATION, Inputs, State, TurnFailure, ControlAnswer, ControlContext, ControlInterruption
+from .types import (AUTHENTICATION, ActiveTool, Inputs, State, TurnFailure, ControlAnswer, ControlContext,
+                    ControlInterruption)
 from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejected_limit_info
 from .claude_background import deferred_tools_record, queued_task_notice
 from .claude_admission import GROUPED_HOLD as GROUPED_UNREAD, GROUPED_VERSION
@@ -85,6 +86,8 @@ PASTED_OPENING_TAG = re.compile(r'<pasted_content(?=>| id="[^"\n]+">)')
 DATA_FLOW_ROWS = ('data-flow-records', 'data-flow-incomplete', 'derived-from')
 RESPONSE_ID = re.compile(r'msg_(?:staging_|local_)?[A-Za-z0-9]{1,64}')
 TOOL_USE_ID = re.compile(r'toolu_[A-Za-z0-9]{1,64}')
+CALL_START_KEYS = {'type', 'sessionId', 'timestamp', 'toolUseId', 'name', 'input', 'promptUuid', 'lastRowUuid'}
+CALL_UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
 REMOTE_CONTROL_EVENTS = ('RemoteControlLinked', 'RemoteControlInput')
 # The program's memory write names its memory by an id of a measured length: 55 or 49 here, 42 as an update event.
 MEMORY_WRITE_ID = re.compile(r'[-0-9_a-z]{55}|[-0-9_a-z]{49}')
@@ -3802,6 +3805,7 @@ class _Reader(JsonLinesReader):
         # The row each relaunch exit and watch completion opened and failed at, by ordinal (BackgroundNotices).
         self.bash_relaunch.position = self.watch_completion.position = lambda: self.task_queue.ledger.count
         self.children = Children(record, binding)
+        self.started_calls = set()  # keep the ids after a join, even after the ordinary result
         self.metadata_session = None
         self.remote_control_startup = _RemoteControlStartup(record.stem, binding)
         self.remote_input = _RemoteTypedInput(record.stem, binding)
@@ -3898,14 +3902,23 @@ class _Reader(JsonLinesReader):
         unsettled_stops = len(notices) - len(settled)
         stopped = unsettled_stops != 0
         bash_unknown = self.bash_relaunch.unresolved(boundary, settled_calls, restarts) or bool(grouped)
+        root = super().state()
+        if self.open is not None and (starts := self.open.get('call_starts')):
+            # Active until the block arrives. Only the block can open a result, a watch or an accounting entry.
+            first = next(iter(starts.values()))
+            root = replace(root, pending_tools=None if root.pending_tools is None else
+                           root.pending_tools + tuple(tool.name for tool in starts.values()),
+                           active_tools=root.active_tools + tuple(starts.values()),
+                           open_tool=root.open_tool or first.name,
+                           open_tool_since=root.open_tool_since if root.open_tool else first.started)
         # The native view ('ended-native') is applied last, to the tool projection alone: every reading below, turn
         # closure, watch completion, the queue and its holds, reads the view as before. Both views come from one
         # reading of the children: their paths, leaves, launch, errors and extra work.
         if any(self.background.native_ended(task) for task in self.background.tasks.values()):
-            base, native = self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
+            base, native = self.children.project(root, self.background, INPUT_IGNORED, ai_title,
                                                  launched_at=launched_at, settled_watches=settled_calls, pair=True)
         else:
-            base, native = self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
+            base, native = self.children.project(root, self.background, INPUT_IGNORED, ai_title,
                                                  launched_at=launched_at, settled_watches=settled_calls), None
         child_doubt = self.children.added_doubt  # this projection's own, before any other projection runs
         state = replace(base, walls=tuple(self.walls), input_id=self.watch_input_id)
@@ -4396,6 +4409,16 @@ class _Reader(JsonLinesReader):
             return
         kind = entry.get("type")
         at = when(entry.get('timestamp'))
+        # A conflicting row in the turn revokes the opener's evidence, even if a later row switches back.
+        # A new prompt bounds the old turn in user() and supplies its own evidence.
+        if (self.open is not None and self.open.get('call_root')
+                and (entry.get('version', ORDINARY_358) != ORDINARY_358
+                     or entry.get('sessionId', self.record.stem) != self.record.stem
+                     or entry.get('session_id', self.record.stem) != self.record.stem)
+                and (kind != 'user' or prompt_text(entry, self.binding) is None)):
+            del self.open['call_root']
+            if 'call_starts' in self.open:
+                self.tools_known = False
         if self.queued_compaction is not None and entry is not self.unterminated:
             self.observe_queued_compaction(entry, at)
         self.scheduled_text = None
@@ -4566,6 +4589,8 @@ class _Reader(JsonLinesReader):
                 if watch_turn is None and not task_callback:
                     self.complete_queue(entry)
                 self.settle_hold(entry, opened_departures)  # any completed turn, a notice's included
+        elif kind == 'call-started':
+            self.call_started(entry, at)
         elif (kind == HISTORY_SUPPRESSION and self.queue_version == LINKED_VERSION
               and entry.get('sessionId') == self.record.stem and _history_suppression(entry)):
             self.refresh_history_note = True
@@ -4606,8 +4631,32 @@ class _Reader(JsonLinesReader):
                 and row.get('isMeta', False) is meta and row.get('isVirtual', False) is False
                 and native_task_id(row.get('uuid')) and dated_row(at, row) is not None)
 
+    def call_root(self, row) -> bool:
+        return (row is not self.unterminated and row.get('version') == ORDINARY_358
+                and linked_root(row, self.record.stem) and row.get('session_id', self.record.stem) == self.record.stem
+                and row.get('isVirtual', False) is False and row.get('isMeta', False) is False
+                and isinstance(row.get('message'), dict) and row['message'].get('role') == row.get('type'))
+
+    def call_started(self, row, at) -> None:
+        """A versionless notice takes its release from the root input of this open turn alone."""
+        call, name = row.get('toolUseId'), row.get('name')
+        if (self.open is None or not self.open.get('call_root') or row is self.unterminated
+                or row.keys() != CALL_START_KEYS or row['sessionId'] != self.record.stem
+                or dated_row(at, row) is None or row['timestamp'][10:11] != 'T'
+                or not isinstance(call, str) or not TOOL_USE_ID.fullmatch(call)
+                or not isinstance(name, str) or not name.strip() or name == '?' or not isinstance(row['input'], dict)
+                or not all(isinstance(row[k], str) and CALL_UUID.fullmatch(row[k])
+                           for k in ('promptUuid', 'lastRowUuid'))
+                or call in self.started_calls or self.children.calls[call] or self.children.returns[call]):
+            self.tools_known = False
+            return
+        self.started_calls.add(call)
+        self.open.setdefault('call_starts', {})[call] = ActiveTool(name, at)
+
     def refresh_input(self, row, at) -> None:
         message = row.get('message', {})
+        if row.get('type') == 'user' and self.call_root(row):
+            self.open['call_root'] = True
         if (row.get('type') == 'user' and self.refresh_root(row, at) and message.get('role') == 'user'
                 and self.content_known(message.get('content'), 'user')):
             self.open['refresh_input'] = at
@@ -5063,6 +5112,8 @@ class _Reader(JsonLinesReader):
             return
         for block in entry.get("message", {}).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_result":
+                if block.get('tool_use_id') in self.started_calls and not self.call_root(entry):
+                    self.tools_known = False
                 self.background.result(block.get('tool_use_id'), entry, block, when(entry.get('timestamp')),
                                        linked=linked_root(entry, self.record.stem))
                 self.children.result(block.get('tool_use_id'), entry, block, when(entry.get('timestamp')))
@@ -5187,16 +5238,23 @@ class _Reader(JsonLinesReader):
                 name = block.get('name', '?')
                 arguments = block.get('input')
                 linked = linked_root(entry, self.record.stem)
-                child = self.children.call(block.get('id'), name, arguments, when(entry.get('timestamp')),
+                call = block.get('id')
+                if call in self.started_calls:
+                    # Children.observe already counted every block in this row. Input may change at permission time.
+                    start = self.open.get('call_starts', {}).pop(call, None)
+                    if (start is None or self.children.calls[call] != 1 or not self.call_root(entry)
+                            or name != start.name):
+                        self.tools_known = False
+                child = self.children.call(call, name, arguments, when(entry.get('timestamp')),
                                            entry.get('version'), linked=linked)
-                if (block.get('id') in self.live_tools or name in ('Task', 'Agent') and not child
+                if (call in self.live_tools or name in ('Task', 'Agent') and not child
                         or arguments is not None and not isinstance(arguments, dict)
                         or name != 'Bash' and not child and isinstance(arguments, dict) and arguments.get('run_in_background')):
                     self.tools_known = False  # delegation remains opaque; measured Bash has its own lifetime
-                self.background.call(block.get('id'), name, arguments, when(entry.get('timestamp')),
+                self.background.call(call, name, arguments, when(entry.get('timestamp')),
                                      entry.get('version'), linked=linked, row_uuid=entry.get('uuid'),
                                      dated=dated_row(when(entry.get('timestamp')), entry) is not None)
-                self.open_call(block.get('id'), name, when(entry.get('timestamp')))
+                self.open_call(call, name, when(entry.get('timestamp')))
             elif block.get("type") == "text" and block.get("text"):
                 self.open["reply"] = (self.open["reply"] + "\n\n" + block["text"]).strip()
         if terminal_at is not None:
@@ -5315,6 +5373,8 @@ class _Reader(JsonLinesReader):
         self.notice_unanswered = False
         self.refresh_closed = None
         turn = self.close_turn()
+        if turn.get('call_starts'):
+            self.tools_known = False  # no later turn can supply the missing block
         self.record_turn(self.turn(turn, at, native_end=native_end),
                          at if completed and (not (turn.keys() & {'watch_turn', 'task_callback'}) or native_end) else None)
 
