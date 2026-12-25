@@ -1,4 +1,5 @@
 """The retained Bash restart observation, from synthetic records and frames only."""
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -11,6 +12,7 @@ from quarterdeck.harness import claude_background, claude_default_eligibility as
 from quarterdeck.harness import claude_eligibility as eligibility
 from quarterdeck.harness import claude_qualification as qualification
 from quarterdeck.harness import claude_qualification_evidence as evidence
+from quarterdeck.harness import claude_qualification_seat as private
 from tests.unit import test_claude_grouped_restart as grouped
 from tests.unit import test_claude_qualification as synthetic
 from tests.unit import test_claude_release_binding as binding
@@ -92,7 +94,8 @@ def test_exact_capture_bound_to_reached_submission(change):
         item = replace(item, source=forms.NATIVE if change == 'join' else forms.WITNESS, form=CASE.form)
     state.observe(qualification.Capture(item, raw), ticket)
     if change == 'none':
-        assert state.observed == {NAME: item} and state.candidate_launch == data['launch']
+        assert state.candidate_launch == data['launch'] and state.restart_pending[0] == item
+        assert NAME not in state.observed and any(NAME in reason for reason in state.missing())
     else:
         assert NAME in state.errors and NAME not in state.observed
 
@@ -177,3 +180,109 @@ def test_collector_uses_both_readers_on_the_preserved_record(tmp_path):
     capture = collector.unread_capture(before, frames['initial'], frames['closed'], extra)
     assert capture == qualification.Capture(observation(forms.canonical(data)), forms.canonical(data))
     assert collector.unread_final == snapshot
+
+
+@pytest.mark.parametrize('change', [
+    'none', 'early', 'duplicate', 'before', 'prefix', 'operator', 'ticket', 'receipt', 'uncertain', 'close',
+    'retirement', 'server', 'delivery', 'submit', 'append', 'missing', 'exit', 'launch', 'payload', 'capture',
+])
+def test_restart_remains_provisional_through_cleanup(tmp_path, monkeypatch, change):
+    data = fields()
+    raw = forms.canonical(data)
+    item = observation(raw)
+    state = attempt()
+    state.folder = SimpleNamespace(path=tmp_path)
+    state.candidate_launch = data['before']
+    state.reserve = lambda step, cost: nullcontext(SimpleNamespace(
+        step=step, reservation=RESERVATION, outcome=lambda: qualification.INPUT_SUBMITTED))
+    close = forms.Step.CLOSE
+    index = list(forms.Step).index(CASE.step)
+    receipt = dict(contract=forms.CONTRACT, stage=CASE.step, reservation=RESERVATION,
+                   input='uncertain' if change == 'uncertain' else qualification.INPUT_SUBMITTED)
+    for kind, name, body in (
+        ('ticket', f'{index:02d}.json', qualification.reservation_bytes(
+            CASE.step, qualification.COSTS[CASE.step], CANDIDATE, binding.BASELINE)),
+        ('receipt', qualification.input_receipt_name(index), forms.canonical(receipt)),
+        ('close', f'{list(forms.Step).index(close):02d}.json',
+         qualification.reservation_bytes(close, qualification.ZERO, CANDIDATE, binding.BASELINE)),
+    ):
+        if change != kind:
+            (tmp_path / name).write_bytes(body)
+            (tmp_path / name).chmod(0o400)
+
+    # Only generated observations and a disposable file. Exercise the collector's
+    # real final read, post-retirement checks, operator capture and closing receipt.
+    path = tmp_path / 'synthetic.jsonl'
+    path.write_bytes(data['record'].encode())
+    info = path.stat()
+    probe = private._RestartProbe(data['before']['pane'], RESERVATION, ['loaded', 'pasted', 'submitted'],
+                                  enter=True, payload=sha256(evidence.RESTART_INPUT.encode()).hexdigest(),
+                                  capture=item.evidence)
+    server = SimpleNamespace(probe=probe, _closed=False)
+    operator = ['/synthetic/link', '/synthetic/program', CANDIDATE.version]
+    collector = private.Collector(None, None, binding.BASELINE, CANDIDATE, operator=lambda: operator)
+    collector.launch = data['launch']
+    collector.operator_before = operator
+    collector.seat = SimpleNamespace(planned_launch=(data['session'], None), tmux=server, home=tmp_path / 'gone')
+    collector.door = SimpleNamespace(submit_key=None, tmux=server)
+    collector.probe = probe
+    collector.unread_final = path, (info.st_dev, info.st_ino), data['session'], path.read_bytes()
+    collector.record = lambda: (collector.unread_final, data)
+    collector.ready = lambda context: data['frames']['resumed']
+    collector.require_launch = lambda: None
+    collector.unread_inventory = ()
+    collector.delivery_inventory = lambda: ()
+    monkeypatch.setattr(private, 'process_alive', lambda pid, start: False)
+
+    def retire():
+        if change == 'delivery':
+            collector.delivery_inventory = lambda: ('abandoned',)
+        if change == 'submit':
+            probe.events.append('submitted')
+        if change == 'append':
+            with path.open('ab') as stream:
+                stream.write(b'{}\n')
+        path.unlink()
+        if change != 'retirement':
+            collector.unread_retired()
+        server._closed = change != 'server'
+
+    def restart(ticket):
+        collector.restart_binding = (data['launch' if change == 'before' else 'before'], data['launch'],
+                                     data['submission']['prefix'] if change == 'prefix' else data['restart_prefix'])
+        yield qualification.Capture(item, raw)
+        if change == 'duplicate':
+            yield qualification.Capture(item, raw)
+
+    collector.close = retire
+    collector.restart = restart
+
+    def complete():
+        state.collect(collector, CASE.step)
+        assert NAME not in state.observed and state.restart_pending[0] == item
+        if change == 'early':
+            collector.restart_end = b'early'
+        if change == 'payload':
+            probe.payload = 'a' * 64
+        if change == 'capture':
+            probe.capture = 'b' * 64
+        state.collect(collector, close)
+        assert NAME not in state.observed
+        if change == 'operator':
+            del state.observed['operator-program']
+        if change == 'missing':
+            collector.restart_end = state.restart_end = None
+        if change == 'exit':
+            collector.restart_end = b'changed'
+        if change == 'launch':
+            collector.restart_binding = None
+        state.finish_restart(collector)
+
+    if change == 'none':
+        complete()
+        assert state.observed[NAME] == replace(item, evidence=sha256(collector.restart_end).hexdigest())
+        assert state.candidate_launch == data['launch'] and state.restart_pending is None
+    else:
+        with pytest.raises(qualification.Stop, match=qualification.GROUPED_UNPROVED):
+            complete()
+        assert NAME not in state.observed

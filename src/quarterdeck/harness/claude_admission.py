@@ -184,8 +184,8 @@ def difference(case: Case, item: Observation, artifact: Artifact) -> str | None:
         return None
     if item.source == EXCLUDED:
         if grouped_case(case.name, artifact.version):
-            # This digest is of the validated native capture, including the submission and
-            # the two launch identities. There is no fixed exclusion_digest for this case.
+            # The closing receipt hashes the verified capture, launch pair, reserved
+            # submission and teardown. There is no fixed exclusion_digest for this case.
             if item.form != GROUPED_HOLD or not valid_digest(item.evidence):
                 return 'exclusion record differs from the contract'
             return None

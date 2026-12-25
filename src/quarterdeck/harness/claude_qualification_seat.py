@@ -2,7 +2,7 @@
 
 import codecs
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -37,7 +37,7 @@ from .claude_qualification import _publish, capture_bound, private_seat
 from . import claude_qualification as qualification
 from .claude_qualification_hook import FOREGROUND, TASK_SEARCH_COUNTED_MARK, TASK_SEARCH_MARK
 from .claude_children import child_paths
-from .record_file import MiB, PastBound, open_record, read_bytes
+from .record_file import MiB, PastBound, open_record, read_bytes, read_from
 
 TAKE_SECONDS = 25
 # The restart stage's checkpoint wait, after its close: shorter than the others, so that the probe's job (RESTART, 90 s)
@@ -273,6 +273,59 @@ def save_home(parent: Path, scratch: Path, home: dict) -> None:
             {'contract': forms.CONTRACT, 'home': {stage: home[stage] for stage in HOME_STAGES}}))
 
 
+@dataclass
+class _RestartProbe:
+    pane: str
+    reservation: str
+    events: list[str] = field(default_factory=list)
+    authorized: bool = False
+    enter: bool = False
+    failed: bool = False
+    buffer: str | None = None
+    payload: str | None = None
+    capture: str | None = None
+
+
+class _ProbeTmux(Tmux):
+    """One private server across both Doors and teardown. Observe the actual transport
+    calls. Only the reserved paste and its one Enter may write during this interval.
+    """
+    probe = None
+
+    def _run(self, *args, stdin=None, start=False):
+        probe = self.probe
+        if probe is None or not args:
+            return super()._run(*args, stdin=stdin, start=start)
+        writes = ('load-buffer', 'paste-buffer', 'send-keys', 'send-prefix', 'send')
+        if (args[0] not in writes and not any(a in writes for a in args[1:])
+                and not (args[0] == 'if-shell' and any(a.startswith(('send-keys ', 'paste-buffer ')) for a in args))):
+            return super()._run(*args, stdin=stdin, start=start)
+        # A refused or interrupted write also invalidates the observation, even
+        # if its caller catches the failure. Keep no input text in this evidence.
+        if probe.failed:
+            raise Stop(qualification.GROUPED_UNPROVED)
+        probe.failed = True
+        if not probe.authorized:
+            raise Stop(qualification.GROUPED_UNPROVED)
+        if (not probe.events and len(args) == 4 and args[:2] == ('load-buffer', '-b') and args[3] == '-'
+                and stdin == evidence.RESTART_INPUT):
+            probe.buffer = args[2]
+            probe.payload = hashlib.sha256(stdin.encode()).hexdigest()
+            event = 'loaded'
+        elif (probe.events == ['loaded'] and stdin is None
+              and args == ('paste-buffer', '-d', '-b', probe.buffer, '-t', probe.pane, '-p')):
+            event = 'pasted'
+        elif (probe.events == ['loaded', 'pasted'] and probe.enter and stdin is None
+              and args == ('send-keys', '-t', probe.pane, 'Enter')):
+            event = 'submitted'
+        else:
+            raise Stop(qualification.GROUPED_UNPROVED)
+        result = super()._run(*args, stdin=stdin, start=start)
+        probe.events.append(event)
+        probe.failed = False
+        return result
+
+
 def _collect_privately(origin, candidate, executable, parent, scratch, roots, home, cleanup, finish):
     """The collector's own lifetime inside the attempt's private roots: its server and seat end at its close step or
     its exit, before the remote cleanup is proved; the private ship goes with them, the private roots stay."""
@@ -288,7 +341,8 @@ def _collect_privately(origin, candidate, executable, parent, scratch, roots, ho
     finish.callback(cleanup.close)
     finish.callback(save_shapes)
     try:
-        tmux = Tmux.private(origin.runtime, use_environment=False, environment=private_environment(scratch, roots))
+        server = _ProbeTmux if candidate.version == forms.GROUPED_VERSION else Tmux
+        tmux = server.private(origin.runtime, use_environment=False, environment=private_environment(scratch, roots))
     except TmuxError as error:
         if isinstance(error, PrivateTmuxPathTooLong):
             raise Stop(PRIVATE_PATH_TOO_LONG) from None
@@ -308,6 +362,14 @@ def _collect_privately(origin, candidate, executable, parent, scratch, roots, ho
         pool_fence.release_nested(scratch / 'ship')
 
     cleanup.callback(close_server)
+
+    # Run after the temporary seat (including retirement of its transport), while
+    # the private post inventory still exists. close_server always runs afterwards.
+    def retired():
+        if getattr(collector, 'unread_final', None) is not None:
+            collector.unread_retired()
+
+    cleanup.callback(retired)
     with releases._directory(parent, 0o700) as attempt:
         _publish(attempt, 'socket.json', forms.canonical({'contract': forms.CONTRACT, 'socket': tmux.socket}))
     host = cleanup.enter_context(private_seat(origin, candidate, executable, tmux=tmux, folder=scratch / 'ship',
@@ -397,7 +459,7 @@ class Collector:
         self.close = close
         self.baseline = baseline
         self.candidate = candidate
-        self.unread_final = None
+        self.unread_final = self.restart_end = self.probe = None
         self.operator = operator
         self.seat = self.door = self.launch = self.saved = self.prefix = None
         self.remote_prefix = self.remote_history = self.restart_binding = None
@@ -694,13 +756,25 @@ class Collector:
                 found = self.record()
                 if not found or found[0] != self.unread_initial:
                     return False
+                if self.probe.events != ['loaded', 'pasted'] or self.probe.enter:
+                    return False
+                self.probe.enter = True
                 self.restart_submission = dict(reservation=ticket.reservation,
                                                prefix=evidence.record_boundary(found[0][3]),
                                                at=datetime.fromtimestamp(ticket.clock(), timezone.utc).isoformat())
                 return True
 
-            result = ticket.input(lambda: self.door.deliver(payload, verify=verify, before_enter=restart_enter),
-                                  outcome=self.submitted_now)
+            def submit():
+                if self.probe.reservation != ticket.reservation or self.probe.events:
+                    raise Stop(qualification.GROUPED_UNPROVED)
+                self.probe.authorized = True
+                try:
+                    return self.door.deliver(payload, verify=verify, before_enter=restart_enter)
+                finally:
+                    self.probe.authorized = False
+
+            result = ticket.input(submit, outcome=self.submitted_now)
+            self.require_submitted()
             if (result.result not in ('delivered', 'pending') or self.input_outcome != qualification.INPUT_SUBMITTED
                     or self.restart_submission is None):
                 raise Stop('exact submission unconfirmed')
@@ -1365,12 +1439,17 @@ class Collector:
         # Before this stage types anything: its probes settled, and its restart's preview carries no opening.
         self.settle_probes()
         self.require_no_opening()
+        grouped = getattr(self.candidate, 'version', None) == forms.GROUPED_VERSION
+        if grouped:
+            tmux = self.seat.tmux
+            if not isinstance(tmux, _ProbeTmux) or tmux.probe is not None or self.door.tmux is not tmux:
+                raise Stop(qualification.GROUPED_UNPROVED)
+            self.probe = tmux.probe = _RestartProbe(self.launch['pane'], ticket.reservation)
+            self.unread_inventory = self.delivery_inventory()
         initial = self.stage_wait(ticket, 'composer', lambda: self.ready('restart composer'))
         if initial is None:
             raise Stop(RESTART_COMPOSER_UNPROVED)
-        grouped = getattr(self.candidate, 'version', None) == forms.GROUPED_VERSION
         if grouped:
-            self.unread_since = datetime.fromtimestamp(ticket.clock(), timezone.utc)
             self.unread_clear()
             found = self.record()
             if not found or not self.unread_empty(found):
@@ -1416,7 +1495,9 @@ class Collector:
         self.started(self.seat, self.candidate, resumed=True)
         # started has verified the saved launch, executable, pane and process. Keep that identity
         # independently of whether the later stop sequence can prove bash-restart.
-        if self.remote_history is not None:
+        if grouped:
+            self.restart_binding = (before, dict(self.launch), evidence.record_boundary(checkpoint[3]))
+        elif self.remote_history is not None:
             self.restart_binding = (before, dict(self.launch), evidence.record_boundary(self.remote_prefix[3]))
         if self.wait(ticket, lambda: self.ready('candidate ready')) is None:
             raise Stop(CANDIDATE_COMPOSER_UNPROVED)
@@ -1428,20 +1509,50 @@ class Collector:
             proof = self.wait(ticket, lambda: self.unread_capture(checkpoint, initial, closed, extra))
             if proof is None:
                 raise Stop(qualification.GROUPED_UNPROVED)
+            self.probe.capture = proof.observation.evidence
             yield proof
         elif proof := self.wait(ticket, lambda: self.record_capture('bash-restart', **self.restart_extra(before))):
             yield proof
 
-    def unread_clear(self):
+    def delivery_inventory(self):
+        """Complete private history, including terminal journals. An intervening
+        delivery that was settled or abandoned during shutdown still changes it."""
         from .. import pending, post
 
-        self.require_launch()
-        attempts = post.Attempts(self.seat.ship.runtime)
-        with post.reading_pass(attempts=attempts, fresh=True):
-            deliveries = attempts.all()
-            if (not attempts.inventory_complete() or pending.active(self.seat)
-                    or any(d.seat == self.seat.name and d.when >= self.unread_since for d in deliveries)):
+        runtime, name = self.seat.ship.runtime, self.seat.name
+        store, attempts = post.Store(runtime), post.Attempts(runtime)
+        with post.reading_pass(store=store, attempts=attempts, fresh=True):
+            messages = tuple(m.id for m in store.all() if m.to == name)
+            deliveries = tuple(d for d in attempts.all() if d.seat == name)
+            journals = pending.active(self.seat, include_terminal=True)
+            # The only earlier posts to this fresh private seat were our own watch
+            # probes. No journaled delivery is part of those probes. Even a terminal
+            # journal after teardown would be evidence of intervening transport.
+            if (not attempts.inventory_complete() or not store.inventory_complete()
+                    or self.probes != self.settled or set(messages) != set(self.settled)
+                    or any(d.message not in messages or d.result not in ('watch', 'replied') for d in deliveries)
+                    or journals or attempts.undelivered(store, name)):
                 raise Stop(qualification.GROUPED_UNPROVED)
+            return messages, deliveries
+
+    def unread_clear(self):
+        self.require_launch()
+        if (self.seat.tmux.probe is not self.probe or self.door.tmux is not self.seat.tmux
+                or self.probe.failed or self.delivery_inventory() != self.unread_inventory):
+            raise Stop(qualification.GROUPED_UNPROVED)
+
+    def require_submitted(self):
+        if (self.probe.failed or self.probe.authorized or not self.probe.enter
+                or self.seat.tmux.probe is not self.probe
+                or self.probe.events != ['loaded', 'pasted', 'submitted']):
+            raise Stop(qualification.GROUPED_UNPROVED)
+
+    def unread_retired(self):
+        self.require_submitted()
+        if (process_alive(self.launch['pid'], self.launch['start']) or self.seat.home.exists()
+                or self.delivery_inventory() != self.unread_inventory):
+            raise Stop(qualification.GROUPED_UNPROVED)
+        self.probe.events.append('retired')
 
     def probe_binding(self):
         # A private reading of this candidate, never installed or written to the seat.
@@ -1567,21 +1678,55 @@ class Collector:
         order = evidence.RESTART_WAITS
         return reached is not None and order.index(reached) >= order.index(step)
 
-    def closed(self, ticket):
-        if getattr(self, 'unread_final', None) is not None:
-            self.unread_clear()
+    def close_unread(self):
+        """Hold the joined descriptor across teardown. Even an append between
+        the last screen and retirement is visible after the home is removed."""
+        self.require_submitted()
+        self.unread_clear()
+        path, identity, session, raw = self.unread_final
+        fd, info = open_record(path)
+        try:
             found = self.record()
             if (not found or found[0] != self.unread_final or self.door.submit_key is not None
+                    or self.seat.planned_launch != (session, None) or identity != (info.st_dev, info.st_ino)
                     or self.ready('candidate ready') is None or self.record() != found):
                 raise Stop(qualification.GROUPED_UNPROVED)
-        self.close()
+            self.close()
+            final = os.fstat(fd)
+            if (not self.seat.tmux._closed or self.seat.tmux.probe is not self.probe
+                    or self.probe.failed or self.probe.authorized or self.door.submit_key is not None
+                    or self.probe.events != ['loaded', 'pasted', 'submitted', 'retired']
+                    or final.st_mtime_ns != info.st_mtime_ns or final.st_size != len(raw)
+                    or read_from(fd, final, path, RECORD_BYTES) != raw):
+                raise Stop(qualification.GROUPED_UNPROVED)
+            self.probe.events.append('closed')
+            return evidence.record_boundary(raw)
+        finally:
+            os.close(fd)
+
+    def closed(self, ticket):
+        grouped = getattr(getattr(self, 'candidate', None), 'version', None) == forms.GROUPED_VERSION
+        if grouped:
+            if self.unread_final is None or ticket.step != forms.Step.CLOSE:
+                raise Stop(qualification.GROUPED_UNPROVED)
+            record = self.close_unread()
+        else:
+            self.close()
         launch = self.launch
         # The real teardown is proved as before: the last launch's process ended and the private seat's home gone.
         # With no phone link, remote-cleanup is advisory (forms.ADVISORY); an unproved teardown stops the attempt.
         if launch is None or process_alive(launch['pid'], launch['start']) or self.seat.home.exists():
             raise Stop('private cleanup unconfirmed')
         self.check_operator()
-        yield self.capture('operator-program', {'operator': [self.operator_before, self.operator_after]})
+        proof = self.capture('operator-program', {'operator': [self.operator_before, self.operator_after]})
+        if grouped:
+            if proof is None or not self.restart_binding or self.restart_binding[1] != launch:
+                raise Stop(qualification.GROUPED_UNPROVED)
+            self.restart_end = forms.canonical(dict(
+                binding=self.restart_binding, capture=self.probe.capture, record=record,
+                pane=self.probe.pane, reservation=self.probe.reservation,
+                payload=self.probe.payload, events=self.probe.events, operator=proof.observation.evidence))
+        yield proof
 
     def check_operator(self):
         self.operator_after = self.operator()

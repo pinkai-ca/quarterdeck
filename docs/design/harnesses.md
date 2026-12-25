@@ -1423,14 +1423,25 @@ record with the prefix intact, without an opening, after a format 2 teardown.
 Both readers must identify the grouped hold. The individual kill must match
 the probe. The only remaining queue candidates must be the recorded notices,
 in order. The idle check must refuse, tools must remain unknown, and no
-delivery may occur during the probe. Before cleanup the collector checks the
-empty composer, untouched submit key and unchanged record again. These checks
-cover the private probe interval. They make no claim about unrecorded provider
-activity.
+delivery may occur during the probe. The observation remains provisional.
+`Attempt.bound` advances the candidate launch for cleanup and checks the
+submission against the restart ticket. The collector records both launches
+and the checkpoint independently in `restart_binding`.
+
+From the first ready check through teardown, the private transport must show
+one load of the reserved text, one paste and one submit under that ticket.
+The private post history must stay complete and unchanged through retirement,
+including any terminal delivery entries. The collector checks the composer and
+the resumed launch again and keeps the record open through server shutdown to
+detect late writes. After the private context exits, the attempt checks the
+closing evidence against the capture, launch pair, operator check, saved
+reservation, submission receipt and cleanup stage. A missing or changed proof
+holds the case. This covers only the private probe interval.
 
 Only that observed exclusion writes an admission in format 5. It keeps the
-capture digest, labels the hold and leaves the restart gate unbound. Missing
-or contradictory evidence, a join or a prior witness fails the case. The four
+digest of the closing evidence, labels the hold and leaves the restart gate
+unbound. Missing or contradictory evidence, a join or a prior witness fails
+the case. The four
 automatic exclusions, contract 4 receipts, reservation costs, claims and retry
 rules are unchanged. The exclusion grants no other gate or authority to move
 a seat.

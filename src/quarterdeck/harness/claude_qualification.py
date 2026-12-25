@@ -375,6 +375,8 @@ class Attempt:
         self.advisories = {}  # a phone case's own hold or rejection: kept as its advisory word, never a hold
         self.baseline_launch = self.candidate_launch = None
         self.remote_history = self.restart_binding = None
+        # The grouped hold is provisional until the private context has closed.
+        self.restart_pending = self.restart_end = None
         self.private = None
         self.spent = ZERO
 
@@ -458,7 +460,8 @@ class Attempt:
         case = forms.BY_NAME.get(item.name)
         if case is None:
             raise Stop('undeclared observation case')
-        if (item.name in self.observed or item.name in self.errors or item.name in self.holds
+        if (item.name == 'bash-restart' and self.restart_pending is not None
+                or item.name in self.observed or item.name in self.errors or item.name in self.holds
                 or item.name in self.advisories):
             if item.name in forms.ADVISORY:
                 self.observed.pop(item.name, None)  # a phone case seen twice is never passed
@@ -483,7 +486,15 @@ class Attempt:
         elif not self.bound(case, capture.evidence, ticket):
             self.reject(item.name, 'native evidence is not bound to the accepted launch and reservation')
         elif grouped:
-            self.observed[item.name] = item
+            from .claude_qualification_evidence import RESTART_INPUT, record_boundary
+
+            data = json.loads(capture.evidence)
+            pair = data['before'], data['launch'], data['restart_prefix']
+            self.restart_pending = item, dict(
+                binding=pair, capture=item.evidence, record=record_boundary(data['record'].encode()),
+                pane=data['before']['pane'], reservation=ticket.reservation,
+                payload=hashlib.sha256(RESTART_INPUT.encode()).hexdigest(),
+                events=['loaded', 'pasted', 'submitted', 'retired', 'closed'])
         else:
             self.observed[item.name] = forms.Observation(case.name, artifact.version, artifact.sha256,
                                                         forms.NATIVE, case.form, item.evidence)
@@ -516,7 +527,10 @@ class Attempt:
             return True
         if case.name == 'remote-cleanup':
             if 'history' not in data:
-                return self.remote_history is None and self.restart_binding is None and data['launch'] == self.candidate_launch
+                # A grouped restart always has a binding, even without a remote history.
+                return (self.remote_history is None and data['launch'] == self.candidate_launch
+                        and (self.restart_binding is None or self.restart_pending is not None
+                             and self.restart_binding == self.restart_pending[1]['binding']))
             return (self.remote_history is not None and data['history'] == self.remote_history
                     and self.restart_binding == (self.remote_history['launch'], data['launch'], data['restart_prefix'])
                     and self.candidate_launch in (self.remote_history['launch'], data['launch']))
@@ -550,6 +564,8 @@ class Attempt:
         }.get(stage, ())
         if any(name not in self.observed for name in required):
             raise Stop('baseline evidence unproved')
+        if self.restart_pending is not None and getattr(transport, 'restart_end', None) is not None:
+            raise Stop(GROUPED_UNPROVED)  # the collector cannot have closed before the CLOSE ticket
         cost = COSTS.get(stage, ZERO)
         with self.reserve(stage, cost) as ticket:
             for item in transport.measure(ticket):
@@ -562,6 +578,47 @@ class Attempt:
             if stage == Step.CANDIDATE_RESTART:
                 # The launch comes from the restart stage, never from the later cleanup capture.
                 self.restart_binding = getattr(transport, 'restart_binding', None)
+                if self.restart_pending is not None and (
+                        self.restart_binding != self.restart_pending[1]['binding']
+                        or getattr(transport, 'restart_end', None) is not None):
+                    raise Stop(GROUPED_UNPROVED)
+            elif stage == Step.CLOSE and self.restart_pending is not None:
+                self.restart_end = getattr(transport, 'restart_end', None)
+
+    def finish_restart(self, transport):
+        """Only after CLOSE and a successful private context exit. Compare the collector's
+        independent teardown receipt to the exact capture and this attempt's saved authority.
+        Nothing here can manufacture a missing observation or a missing submit receipt.
+        """
+        if self.restart_pending is None:
+            return
+        item, expected = self.restart_pending
+        operator = self.observed.get('operator-program')
+        if (operator is None or self.errors or not isinstance(self.restart_end, bytes)
+                or self.restart_end != getattr(transport, 'restart_end', None)
+                or self.restart_binding != expected['binding'] or self.candidate_launch != expected['binding'][1]
+                or getattr(transport, 'restart_binding', None) != self.restart_binding):
+            raise Stop(GROUPED_UNPROVED)
+        restart = Step.CANDIDATE_RESTART
+        index = list(Step).index(restart)
+        reserved = reservation_bytes(restart, COSTS[restart], self.candidate, self.baseline)
+        digest = hashlib.sha256(reserved).hexdigest()
+        receipt = dict(contract=forms.CONTRACT, stage=restart, reservation=digest, input=INPUT_SUBMITTED)
+        final = forms.canonical(expected | dict(operator=operator.evidence))
+        try:
+            def saved(name):
+                return forms.canonical(_saved_metadata(self.folder.path / name))
+
+            if (self.restart_end != final or digest != expected['reservation']
+                    or saved(f'{index:02d}.json') != reserved
+                    or saved(input_receipt_name(index)) != forms.canonical(receipt)
+                    or saved(f'{list(Step).index(Step.CLOSE):02d}.json') != reservation_bytes(
+                        Step.CLOSE, ZERO, self.candidate, self.baseline)):
+                raise Stop(GROUPED_UNPROVED)
+        except (OSError, TypeError, ValueError, RecursionError, releases.Held):
+            raise Stop(GROUPED_UNPROVED) from None
+        self.observed[item.name] = replace(item, evidence=hashlib.sha256(final).hexdigest())
+        self.restart_pending = None
 
     def exclude(self):
         """The approved exclusions (forms.EXCLUSIONS), only where nothing observed the case: a native or witnessed
@@ -681,6 +738,7 @@ def _collect(state, runtime, candidate, baseline, prior, transport, executable):
                 state.collect(private, step)
                 if errors := state.rejects():
                     return Result('held', stage, (*errors, *state.remote_holds()))
+        state.finish_restart(private)
     except Stop as error:
         reason = str(error)
         reasons = (reason if reason in SAFE_STOPS else 'witness held',)
