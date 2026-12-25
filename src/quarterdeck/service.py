@@ -3179,7 +3179,8 @@ class Service:
         """Why this is not yet a quiet moment for the relaunch, or None. ``unrecorded``: a fresh start on the seat's
         own handoff, which the orders start whatever waits, so queued input whose text is not recorded does not hold
         it (all other queued input still does). ``counted``: that handoff is proved to count (reported in its last
-        completed turn, with no input after it), so no row of its queue holds it; every other row still does."""
+        completed turn, with no input after it), so no row of its queue holds it; every other row still does, and so
+        does a grouped restart unread (idle.grouped_unread), which is not a row of waiting input."""
         if state is None:
             return (hold.dimension, hold.reason) if hold is not None else ('record', 'turn state unknown')
         if state.turn_open is not False:
@@ -3190,7 +3191,7 @@ class Service:
                 or state.last_input_at > ending.ended):
             return ('turn-end', 'no proved turn end after the latest input')
         only_unrecorded = bool(state.queued) and getattr(state, 'unrecorded_queued', 0) == len(state.queued)
-        if state.queue_error and not counted:  # what it lists is candidate history, never proved membership
+        if state.queue_error and (not counted or idle.grouped_unread(state)):  # candidate history, never membership
             return ('queue-unknown', "the seat's queue cannot be read")
         if state.queued and not counted and not (unrecorded and only_unrecorded):
             return ('queued', 'an input is queued in the seat')

@@ -1501,6 +1501,9 @@ an unknown intervening row or a sequence longer than 512 rows gives no such
 classification. The aggregate labels identify no tasks. The ordinary readers still
 judge bookkeeping, receipts and usage independently. The queue keeps the candidate
 notices and the tools remain unknown. Activity cannot report idle on that evidence.
+It is not waiting input, so no counted lift of a queue clears it: a counted
+record-size handoff, the automatic compaction start and a displaced lapse all
+hold on it, alone or inside a composite queue error (`idle.grouped_unread`).
 
 Only a Systems caller's explicit crew fresh start on an existing counted handoff
 can proceed with this uncertainty. That handoff must come from a completed turn

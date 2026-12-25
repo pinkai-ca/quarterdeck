@@ -1658,6 +1658,11 @@ def counted_idle(seat, proved, record_hold):
     queue hold (QUEUE_HOLDS); RECORD_HOLD is the record's own hold that proof observed, or None."""
     from . import idle
     hold, witness = proved.hold, proved.witness
+    if idle.grouped_unread(proved.state):
+        # Not waiting input: no counted lift clears it, and its queue hold stands as the reading gave it.
+        if hold.dimension != 'queue-unknown':
+            hold = idle.Hold('queue-unknown', f'queue unknown: {proved.state.queue_error}')
+        return hold, witness
     # Only the screen can turn tools-unknown into the sole remaining unrecorded queue hold.
     if hold.dimension == 'queue-unrecorded' and record_hold is not None and record_hold.dimension == 'tools-unknown':
         witness = idle.RECORD_AND_SCREEN

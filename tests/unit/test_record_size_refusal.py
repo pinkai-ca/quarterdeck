@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import compaction, fresh_handoff, idle, post, provenance
+from quarterdeck.harness.claude_admission import GROUPED_HOLD
 from quarterdeck.seat import Launched
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
@@ -41,7 +42,7 @@ def staged(running, monkeypatch):
     assert result.disposition == 'staged'
     [r.order] = handoff_orders(r)
     assert fresh_handoff.record_size(fresh_handoff.load(r.svc.runtime, 'worker'))
-    r.queue = {'unresolved': False}
+    r.queue = {'unresolved': False, 'error': idle.OWN_WATCH_NOTICE}
 
     real = idle.reading
 
@@ -51,7 +52,7 @@ def staged(running, monkeypatch):
         got = real(seat, **kwargs)
         if not r.queue['unresolved'] or got.state is None:
             return got
-        state = replace(got.state, queue_error=idle.OWN_WATCH_NOTICE, queued=())
+        state = replace(got.state, queue_error=r.queue['error'], queued=())
         return idle.Reading(state, idle.check(state))
 
     monkeypatch.setattr(fresh_handoff, 'idle', SimpleNamespace(reading=reading))
@@ -84,6 +85,18 @@ def test_a_counted_handoff_starts_whatever_its_queue_row_says_and_only_once(stag
     r.svc.fresh_handoffs()
     assert len(r.launches) == 1, 'one handoff, one start'
     assert fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'done'
+
+
+@pytest.mark.parametrize('marker', [GROUPED_HOLD, f'{idle.OWN_WATCH_NOTICE} + {GROUPED_HOLD}'])
+def test_a_counted_handoff_holds_on_a_grouped_restart_unread_and_starts_once_on_its_ordinary_row(staged, marker):
+    r = staged
+    handoff = reported(r)
+    r.queue.update(unresolved=True, error=marker)  # not waiting input: the counted handoff does not lift it
+    r.svc.fresh_handoffs()
+    assert not r.launches and GROUPED_HOLD in (shown(r.svc) or ''), shown(r.svc)
+    r.queue['error'] = idle.OWN_WATCH_NOTICE  # the same counted handoff over its ordinary queue row, as before
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1 and handoff.body in r.launches[-1][-1]
 
 
 def later_turn(r, *, ended=True):

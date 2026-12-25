@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import compaction, end_proof, idle, pending, post, recovery, request_queue
+from quarterdeck.harness.claude_admission import GROUPED_HOLD
 from quarterdeck.harness.types import Screen
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
@@ -72,7 +73,9 @@ def waiting(w, monkeypatch, kind):
             'Synthetic', 'Draft' if kind == 'draft' else '', working=False, queued=int(kind == 'screen queue')))
         return
     changes = {'unknown': dict(queued=None), 'pending': dict(queued=('Synthetic',)),
-               'error': dict(queue_error='Synthetic queue uncertainty')}[kind]
+               'error': dict(queue_error='Synthetic queue uncertainty'),
+               'grouped': dict(queue_error=GROUPED_HOLD),
+               'composite': dict(queue_error=f'Synthetic queue uncertainty + {GROUPED_HOLD}')}[kind]
     state, read = harness.state, harness.compactions
     monkeypatch.setattr(harness, 'state', lambda path: replace(state(path), **changes))
 
@@ -112,6 +115,25 @@ def test_waiting_at_arm_and_at_the_last_gate(held, monkeypatch, kind, proof):
         assert w.calls == ['down', 'fresh'] and reply in w.carried[-1]
     else:
         assert w.calls == []
+
+
+@pytest.mark.parametrize('kind', ['grouped', 'composite'])
+def test_a_grouped_restart_unread_holds_the_counted_last_gate(held, monkeypatch, kind):
+    """The counted turn arms over its queue as before, but the gate's counted lift (compaction.counted_idle) keeps a
+    grouped restart unread: it is not waiting input."""
+    w = held
+    if w.program == 'codex':
+        replace(w.seat.launched(), version='0.177.1').write(w.seat.trusted / 'launch.json')
+    reply = handoff(w, proof=True)
+    act = compaction.prepare_ready(w.seat, w.request.id, reply.id)
+    with monkeypatch.context() as patch:
+        waiting(w, patch, kind)
+        compaction.arm(w.seat, **act)
+    finish(w)
+    waiting(w, monkeypatch, kind)
+    compaction.tick(w.seat)
+    assert w.calls == []
+    assert GROUPED_HOLD in (compaction.load(w.seat.ship.runtime, w.seat.name).get('reason') or '')
 
 
 @pytest.mark.parametrize('guard', ['tools', 'unknown tools', 'input hold', 'recovery', 'delivery', 'queued post',

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import compaction, delivery_hold, end_proof, handoff_refresh, post, request_queue, requested_start
+from quarterdeck.harness.claude_admission import GROUPED_HOLD
 from quarterdeck.ship import ShipError
 
 from . import test_restart_input_proof as rip
@@ -32,20 +33,20 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 QUEUE = dict(queue_error='Synthetic queue row')
 
 
-def queue_row(seat, monkeypatch):
-    """An unresolved queue row in the program's record, read by all three of its readers: the state, the compaction
-    reading and the one reading (read) the counted act's checks take."""
+def queue_row(seat, monkeypatch, changes=QUEUE):
+    """An unresolved queue row in the program's record (CHANGES), read by all three of its readers: the state, the
+    compaction reading and the one reading (read) the counted act's checks take."""
     harness = seat.harness
     state, compactions, read = harness.state, harness.compactions, harness.read
-    monkeypatch.setattr(harness, 'state', lambda path: replace(state(path), **QUEUE))
+    monkeypatch.setattr(harness, 'state', lambda path: replace(state(path), **changes))
 
     def observe(path):
         found = compactions(path)
-        return replace(found, state=replace(found.state, **QUEUE))
+        return replace(found, state=replace(found.state, **changes))
 
     def whole(path):
         found, turns = read(path)
-        return replace(found, **QUEUE), turns
+        return replace(found, **changes), turns
 
     monkeypatch.setattr(harness, 'compactions', observe)
     monkeypatch.setattr(harness, 'read', whole)
@@ -288,6 +289,20 @@ def test_the_ship_starts_the_newer_handoff_once_over_the_queue_row(crew, monkeyp
     w.svc.compactions()  # the proved fresh successor's first observation
     data = compaction.load(w.runtime, w.seat.name)
     assert data['lapsed'] == [kept] and data.get('displaced') is None and data['request'] is None
+
+
+@pytest.mark.parametrize('marker', [GROUPED_HOLD, f"{QUEUE['queue_error']} + {GROUPED_HOLD}"])
+def test_a_grouped_restart_unread_holds_the_displaced_act(crew, monkeypatch, marker):
+    """The displaced answer lifts its queue row as the threshold's counted turn does, but never a grouped restart
+    unread, which is not waiting input: nothing is filed and nothing starts."""
+    w = crew
+    lapsed(w, monkeypatch, queued=False)
+    queue_row(w.seat, monkeypatch, dict(queue_error=marker))
+    w.svc.requested_starts()
+    assert filed(w) == []
+    assert (requested_start.load(w.runtime, w.seat.name).get('decided') or {}).get('outcome') != 'filed'
+    w.svc.requests()
+    assert w.calls == []
 
 
 def test_genuine_later_work_still_refuses_the_displaced_act(crew, monkeypatch):

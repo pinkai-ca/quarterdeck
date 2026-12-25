@@ -109,6 +109,15 @@ def execution(seat, state: State) -> State:
                    active_tools=state.active_tools[:index] + state.active_tools[index + 1:])
 
 
+def grouped_unread(state) -> bool:
+    """Whether STATE's queue error carries Claude's grouped restart unread marker, alone or in a composite. It is not
+    waiting input: only the explicit counted Systems recovery passes it (handoff_refresh._grouped_fresh), and no
+    counted lift of a queue clears it (compaction.counted_idle, Service.handoff_quiet)."""
+    from .harness.claude_admission import GROUPED_HOLD
+    error = getattr(state, 'queue_error', None)
+    return isinstance(error, str) and GROUPED_HOLD in error
+
+
 def check(state: State | None, seat=None, *, explicit=False, ignore_waiting=False) -> Hold | None:
     """Unknown is never empty. Only native, timed active-input completion supplies proof."""
     if state is None:
