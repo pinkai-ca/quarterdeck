@@ -166,7 +166,8 @@ def later_handoff():
 
 
 @pytest.mark.parametrize('change', [
-    'none', 'automatic', 'approval', 'self', 'other role', 'office', 'human', 'desk', 'temporary',
+    'none', 'automatic', 'approval', 'self', 'other role', 'office', 'office session', 'office role',
+    'human', 'desk', 'temporary',
     'other attempt', 'other launch', 'other record', 'old turn', 'wrong pane', 'dead process',
     'unknown box', 'draft', 'screen queue', 'working', 'metadata', 'finished job', 'other input',
 ])
@@ -199,11 +200,13 @@ def test_counted_systems_fresh_needs_a_later_turn_and_only_one_doubt(tmp_path, m
         assert turns[-1].timed and turns[-1].started > classify(rows()).written
         assert harness.unread_restart(record, harness.state_for_relaunch(record, grouped.LAUNCH_AT), launch)
     pane = SimpleNamespace(id=launch.pane, pid=launch.pid + (change == 'wrong pane'), dead=False)
-    spec = SimpleNamespace(role='desk' if change == 'desk' else 'worker', temporary=change == 'temporary')
+    role = {'desk': 'desk', 'office role': 'office'}.get(change, 'worker')
+    spec = SimpleNamespace(role=role, temporary=change == 'temporary')
     ship = SimpleNamespace(kind='office' if change == 'office' else 'crew',
                            seats={'helper': SimpleNamespace(role='worker' if change == 'other role' else 'systems')})
+    session = SimpleNamespace(name='office' if change == 'office session' else 'crew', human=change == 'human')
     seat = SimpleNamespace(name='quill', harness=harness, launched=lambda: launch, pane=lambda: pane, ship=ship,
-                           spec=spec, session=SimpleNamespace(human=change == 'human'))
+                           spec=spec, session=session)
     monkeypatch.setattr(seats, 'process_alive', lambda pid, start: change != 'dead process'
                         and (pid, start) == (launch.pid, launch.start))
     meta = dict(attempt='trial', attempt_seat=seat.name, counted_request='ask', expected_handoff='note',

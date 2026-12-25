@@ -1146,7 +1146,8 @@ def _grouped_fresh(seat, acting, order_id, launched, record, state, screen):
     if (not getattr(acting, 'explicit_fresh', False) or not refresh_attempts.counted(meta)
             or getattr(getattr(acting, 'request', None), 'stem', None) != meta['attempt']
             or getattr(acting, 'approval', None) or seat.ship.kind != 'crew' or seat.session.human is not False
-            or seat.spec.temporary or seat.name == 'desk' or seat.spec.role == 'desk'
+            or seat.session.name == 'office' or seat.spec.temporary or seat.name == 'desk'
+            or seat.spec.role in ('desk', 'office')
             or not callable(observe) or launched.harness != seat.harness.name or not launched.start
             or meta.get('attempt_seat') != seat.name or meta.get('counted_request') != order_id
             or meta.get('expected_handoff') != acting.handoff or meta.get('origin') != request_queue.launch_binding(seat)

@@ -1411,7 +1411,8 @@ The service checks the joined launch and the handoff again at the stop, with two
 agreeing readings of the record and empty, resting composer and no pending delivery.
 The checks include eligible posts without a first attempt, queued receipts
 without proved consumption, unfinished attempts and active delivery journals.
-All other checks still apply. Restart, automatic recovery and personal sessions
+All other checks still apply. The desk, office roles and office sessions are
+excluded even on a crew ship. Restart, automatic recovery and personal sessions
 receive no new permission.
 
 ### Observing the restart exclusion
