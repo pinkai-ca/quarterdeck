@@ -46,7 +46,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue,
                                 GROUPED_UNPROVED, GroupedRestart, OrdinaryBookkeeping, aggregate_stopped_text, route_row,
                                 WatchCompletionQueue, bridge_link_event, bridge_pointer, bridge_status, row_version,
-                                literal,
+                                literal, ORDINARY_358,
                                 cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
                                 shell_notice_text, stopped_transcript_text, valid_request_hash, BRIDGE_KEYS)
@@ -1683,7 +1683,7 @@ def compactions(record: Path, binding=UNBOUND):
             self.binding = binding
             self.bridge = None  # the leading Remote Control status row's id, where the conversation began with one
             self.bridge_session = None
-            # 2.1.351's versionless bookkeeping (route rows, its session-owner form), proved by the versioned rows
+            # Versionless bookkeeping (route rows, the measured session-owner form), proved by the versioned rows
             # around it; one followed by a row of another release refuses the history.
             self.ordinary = OrdinaryBookkeeping(Path(record).stem)
             self.model = self.model_row = self.model_version = None
@@ -1772,7 +1772,7 @@ def compactions(record: Path, binding=UNBOUND):
                     raise ValueError('mixed native conversation')
                 return  # bookkeeping: no turn, no compaction
             if self.ordinary.unproved:
-                raise ValueError('unknown native history')  # 2.1.351 bookkeeping followed by another release
+                raise ValueError('unknown native history')  # unproved ordinary bookkeeping
             if kind not in (*_Reader.kinds, *INPUT_IGNORED):
                 raise ValueError('unknown native history')
             key = row.get('uuid')
@@ -1964,8 +1964,9 @@ def _input_relevant(row) -> bool:
     """Which appended rows can change the recorded inputs."""
     return ((row.get('type') not in ('assistant', 'system', *INPUT_IGNORED) and not data_flow_metadata(row))
             or row.get('type') == 'derived-from'
-            # Judged by 2.1.351's bookkeeping (OrdinaryBookkeeping), whatever their id, version or keys: an appended
-            # session-owner or request row always reads again. Relevance decides re-reading alone, never a result.
+            # A 2.1.358 versioned row can resolve or refuse a waiting owner or route, even on an unbound read.
+            # Relevance decides re-reading alone, never a result.
+            or row.get('version') == ORDINARY_358
             or row.get('type') in ('session-owner', 'api-request')
             or row.get('type') == 'ai-title' and not ai_title(row)
             or (row.get('type') in ('assistant', 'attachment') and row.get('version') == LINKED_VERSION
@@ -2019,7 +2020,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
     task_queue.ledger.launches = claude_record.launch_times(record, snapshot)
     bash_relaunch = BashRelaunchQueue(background)
     grouped = GroupedRestart(background)  # a 2.1.351 restart's grouped stop: its own literal release alone
-    ordinary = OrdinaryBookkeeping(record.stem)  # 2.1.351's versionless bookkeeping, proved by its versioned rows
+    ordinary = OrdinaryBookkeeping(record.stem)
     watch_completion = WatchCompletionQueue(background)
     startup = _RemoteControlStartup(record.stem, binding)
     remote_input = _RemoteTypedInput(record.stem, binding)
@@ -3778,7 +3779,7 @@ class _Reader(JsonLinesReader):
         self.refresh_history_note = False  # tool evidence may read a measured history note as inert for this gate
         self.bash_relaunch = BashRelaunchQueue(self.background)
         self.grouped = GroupedRestart(self.background)  # a 2.1.351 restart's grouped stop, proved at every state()
-        self.ordinary = OrdinaryBookkeeping(record.stem)  # 2.1.351's versionless bookkeeping: unproved, tools unknown
+        self.ordinary = OrdinaryBookkeeping(record.stem)  # unproved bookkeeping holds the tools unknown
         self.watch_completion = WatchCompletionQueue(self.background)
         # The row each relaunch exit and watch completion opened and failed at, by ordinal (BackgroundNotices).
         self.bash_relaunch.position = self.watch_completion.position = lambda: self.task_queue.ledger.count
@@ -3833,8 +3834,8 @@ class _Reader(JsonLinesReader):
 
     def state(self, *, launched_at=None, read_history_note=False):
         """The state, where an event held for a restart opening's proof reads as unknown tools unless its launch
-        window proves it the opening's own (restart_opening_verdicts), read fresh at each reading; and where 2.1.351's
-        versionless bookkeeping stands unproved (OrdinaryBookkeeping), the tools read as unknown too."""
+        window proves it the opening's own (restart_opening_verdicts), read fresh at each reading. Where ordinary
+        bookkeeping stands unproved (OrdinaryBookkeeping), the tools read as unknown too."""
         held = self.tools_known and bool(self.opening_events)
         if held:
             found = SimpleNamespace(opening=(tuple(self.opening.candidates), tuple(self.opening.activity), ()))
