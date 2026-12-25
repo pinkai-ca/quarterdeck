@@ -43,6 +43,9 @@ TAKE_SECONDS = 25
 # The restart stage's checkpoint wait, after its close: shorter than the others, so that the probe's job (RESTART, 90 s)
 # still runs at the stop however long the acknowledgement and close waits took (25 + 25 + 15 s).
 RESTART_CHECKPOINT_SECONDS = 15
+# The grouped restart's two checks of the unread state (2.1.358 only), each a named wait in restart_waits that keeps
+# its first failed condition and its final one in fixed words (shapes.UNREAD_WORDS).
+UNREAD_BEFORE_INPUT, UNREAD_BEFORE_RESTART = 'unread before input', 'unread before restart'
 # The queue stage's waits, in order. Each starts unreached; a wait the stage reaches is proved, expired or stopped.
 QUEUE_WAITS = ('working tool', 'first enqueue', 'working queue', 'root turn', 'busy watch', 're-arm', 'callback')
 UNREACHED = dict(outcome='unreached', polls=0, elapsed_ms=0, read=(), rows={})
@@ -1457,14 +1460,12 @@ class Collector:
                 raise Stop(qualification.GROUPED_UNPROVED)
             self.probe = tmux.probe = _RestartProbe(self.launch['pane'], ticket.reservation)
             self.unread_inventory = self.delivery_inventory()
+        composer = time.monotonic()  # the composer wait's own deadline also bounds the check before input
         initial = self.stage_wait(ticket, 'composer', lambda: self.ready('restart composer'))
         if initial is None:
             raise Stop(RESTART_COMPOSER_UNPROVED)
         if grouped:
-            self.unread_clear()
-            found = self.record()
-            if not found or not self.unread_empty(found):
-                raise Stop(qualification.GROUPED_UNPROVED)
+            found = self.unread_settled(ticket, UNREAD_BEFORE_INPUT, composer + TAKE_SECONDS)
             self.unread_initial, self.restart_submission = found[0], None
         (self.seat.ship.workspace / '.qualification-restart').touch(exist_ok=False)
         began, self.input_outcome = time.monotonic(), None
@@ -1482,15 +1483,13 @@ class Collector:
                         deadline=time.monotonic() + RESTART_CHECKPOINT_SECONDS)
         before = dict(self.launch)
         if grouped:
+            ready = time.monotonic()  # the readiness wait's own deadline also bounds the check before the restart
             closed = self.wait(ticket, lambda: self.ready('restart composer'))
-            self.require_no_opening()
-            self.unread_clear()
-        found = self.record()
-        if grouped:
-            if (not closed or not found or not self.same_prefix(found[0], self.unread_initial)
-                    or not self.unread_empty(found) or not self.unread_turn(found, before)):
-                raise Stop(qualification.GROUPED_UNPROVED)
+            found = self.unread_settled(ticket, UNREAD_BEFORE_RESTART, ready + TAKE_SECONDS, closed=closed,
+                                        initial=self.unread_initial, before=before)
             checkpoint = found[0]
+        else:
+            found = self.record()
         if found is not None and self.remote_prefix and self.same_prefix(found[0], self.remote_prefix):
             self.remote_prefix = found[0]
         else:
@@ -1547,11 +1546,106 @@ class Collector:
             return messages, deliveries
 
     def unread_clear(self):
-        self.require_launch()
-        if (self.seat.tmux is not self.host.baseline.tmux or self.seat.tmux.probe is not self.probe
-                or self.door.tmux is not self.seat.tmux
-                or self.probe.failed or self.delivery_inventory() != self.unread_inventory):
+        if self.unread_cleared() is not None:
             raise Stop(qualification.GROUPED_UNPROVED)
+
+    def unread_cleared(self, *, launch=True):
+        """unread_clear's first failed condition in a fixed word, or None. A changed launch stops at once, as ever;
+        without LAUNCH the caller has just checked it itself."""
+        if launch:
+            self.require_launch()
+        if (self.seat.tmux is not self.host.baseline.tmux or self.seat.tmux.probe is not self.probe
+                or self.door.tmux is not self.seat.tmux or self.probe.failed):
+            return 'transport'
+        try:
+            inventory = self.delivery_inventory()
+        except Stop:
+            return 'inventory'
+        return None if inventory == self.unread_inventory else 'inventory'
+
+    def unread_settled(self, ticket, name, deadline, *, closed=True, initial=None, before=None):
+        """One grouped check of the unread state, before the input or (with INITIAL and BEFORE) before the restart, as
+        the named wait NAME in restart_waits with its first failed condition and its final one, fixed words
+        (shapes.UNREAD_WORDS). Every observation checks the opening (before the restart), the launch, the transport,
+        the inventory, the record, its prefix and every predicate, then reads the record again; a re-observation also
+        proves the readiness again, which the wait before the first proved. That second read alone may differ, and
+        only as a strict append to the same file: then the check observes again, under DEADLINE, the deadline of the
+        wait before it, never reset, and each observation must extend the last read. A re-observation neither begins
+        nor settles at or after DEADLINE, whatever the shared wait does after its last sleep. Anything else stops at
+        once: a hold, a drift, an unreadable record or state, any changed identity or doubt, each naming its own
+        word, so that no earlier 'growing' stands for it. Returns the settled reading; nothing is typed."""
+        words, last = dict(first=None, final=None), []
+
+        def note(word):  # the first failed condition stays; the latest word is the final one
+            if word != 'settled' and words['first'] is None:
+                words['first'] = word
+            words['final'] = word
+
+        def stop(word):
+            note(word)
+            raise Stop(qualification.GROUPED_UNPROVED)
+
+        def extends(old, new):
+            (path, inode, session, raw), data = old
+            (new_path, new_inode, new_session, new_raw), new_data = new
+            return ((path, inode, session) == (new_path, new_inode, new_session) and new_raw.startswith(raw)
+                    and data['launch'] == new_data['launch'] and data['session'] == new_data['session'])
+
+        def step(word, call):  # any failure of this step, a stop or an error, names its own word and is raised
+            try:
+                return call()
+            except BaseException:
+                note(word)
+                raise
+
+        def late():  # a re-observation neither begins nor settles at or after the deadline
+            return bool(last) and time.monotonic() >= deadline
+
+        def observe():
+            if late():
+                return None
+            if before is not None:  # before the restart its preview is checked first, as ever
+                step('opening', self.require_no_opening)
+            if not closed:
+                stop('readiness')
+            # The wait before this check proved the readiness; each re-observation proves it again.
+            if last and step('readiness', lambda: self.ready('restart composer')) is None:
+                stop('readiness')
+            step('launch', self.require_launch)
+            if (cleared := step('inventory', lambda: self.unread_cleared(launch=False))) is not None:
+                stop(cleared)
+            if (found := step('record', self.record)) is None:
+                stop('record')
+            if last and not extends(last[0], found):
+                stop('drift')
+            if initial is not None and not self.same_prefix(found[0], initial):
+                stop('prefix')
+            if (word := step('unreadable', lambda: self.unread_state(found))) is not None:
+                stop(word)
+            if before is not None and not step('unreadable', lambda: self.unread_turn(found, before)):
+                stop('turn')
+            if (again := step('record', self.record)) == found:
+                if late():
+                    return None
+                note('settled')
+                return found
+            if again is None:
+                stop('record')
+            if not extends(found, again):
+                stop('drift')
+            note('growing')  # a strict append to the same file since this observation: observe again
+            last[:] = [again]
+            return None
+
+        found = None
+        try:
+            found = self.stage_wait(ticket, name, observe, deadline=deadline)
+        finally:
+            if name in self.waits:
+                self.waits[name].update(words)
+        if found is None:
+            raise Stop(qualification.GROUPED_UNPROVED)
+        return found
 
     def require_submitted(self, *, exited=False):
         if (self.probe.failed or self.probe.authorized or not self.probe.enter
@@ -1609,13 +1703,22 @@ class Collector:
 
     def unread_empty(self, found):
         """Only input and turn boundaries. Unknown earlier tools stay unknown."""
+        return self.unread_state(found) is None and found == self.record()
+
+    def unread_state(self, found):
+        """unread_empty's first failed predicate on FOUND in a fixed word, or None: the same predicates, in order."""
         from . import claude
 
         state, _ = claude.read_bound(found[0][0], self.probe_binding())
-        return (state.queued == () and state.queue_error is None and state.turn_open is False
-                and not state.failure and not state.ended_at_limit and not getattr(state, 'error_hold', None)
-                and not getattr(state, 'input_hold', None) and not getattr(state, 'unrecorded_hold', None)
-                and found == self.record())
+        for word, failed in (
+                ('queued', state.queued != ()), ('queue_error', state.queue_error is not None),
+                ('turn_open', state.turn_open is not False), ('failure', bool(state.failure)),
+                ('limit', bool(state.ended_at_limit)), ('error_hold', bool(getattr(state, 'error_hold', None))),
+                ('input_hold', bool(getattr(state, 'input_hold', None))),
+                ('unrecorded_hold', bool(getattr(state, 'unrecorded_hold', None)))):
+            if failed:
+                return word
+        return None
 
     def unread_turn(self, found, before):
         session = found[0][2]

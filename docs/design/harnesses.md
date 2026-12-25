@@ -1450,6 +1450,18 @@ timed close, the checkpoint and a ready empty composer. The private seat must
 have no waiting input or pending delivery. The launch must resume the same
 record with the prefix intact, without an opening, after a format 2 teardown.
 
+The unread state is checked twice: before the input and before the restart.
+Each check is a named wait in `restart_waits` (`unread before input` and
+`unread before restart`) that keeps its first failed condition and its final
+one in fixed words, `settled` where it passed. A check may observe again only
+when the record's second read is a strict append to the same file, keeping
+every byte read before. It then checks the identities, the inventory, the
+readiness and every predicate again. It does so only within the deadline of
+the wait before it, never reset, and neither begins nor settles a
+re-observation at or after that deadline. A hold, a drift, an unreadable record
+or state, or any changed identity stops at once, under its own word. Nothing is
+typed again.
+
 Both readers must identify the grouped hold. The individual kill must match
 the probe. The only remaining queue candidates must be the recorded notices,
 in order. The idle check must refuse, tools must remain unknown, and no

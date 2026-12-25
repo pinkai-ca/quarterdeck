@@ -393,7 +393,13 @@ def wait(item, *, aliases):
                      for index, row in sorted(item['rows'].items())],
             **({'progress': {name: int(count) for name, count in item['progress'].items()}
                              if isinstance(item['progress'], dict) else WATCH_WORDS[item['progress']]}
-               if 'progress' in item else {})}
+               if 'progress' in item else {}),
+            **({key: unread_word(item[key]) for key in ('first', 'final')} if 'final' in item else {})}
+
+
+def unread_word(word):
+    """An unread check's condition as the trace keeps it: a fixed word, None where there was none, never a value."""
+    return None if word is None else word if word in UNREAD_WORDS else 'other'
 
 
 DECISION_BYTES = 64 * 1024  # the hook's decision file as read: its own bound of lines is DECISION_LIMIT
@@ -446,6 +452,12 @@ def child_reading(seen):
 
 # The fixed words a watch wait may keep in place of counts (claude_qualification_seat.watch_reading).
 WATCH_WORDS = {'record unavailable': 'record unavailable', 'record unreadable': 'record unreadable'}
+# The grouped restart's unread checks (claude_qualification_seat.unread_settled): each condition, first or final, is
+# one of these fixed words; 'settled' only as the final word of a check that passed. Anything else renders 'other'.
+UNREAD_WORDS = frozenset({
+    'readiness', 'opening', 'launch', 'transport', 'inventory', 'record', 'drift', 'prefix', 'queued', 'queue_error',
+    'turn_open', 'failure', 'limit', 'error_hold', 'input_hold', 'unrecorded_hold', 'turn', 'unreadable', 'growing',
+    'settled'})
 
 
 def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False, ready=False,
