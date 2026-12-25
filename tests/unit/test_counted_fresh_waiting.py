@@ -86,6 +86,22 @@ def waiting(w, monkeypatch, kind):
     monkeypatch.setattr(harness, 'compactions', observe)
 
 
+def split(w, monkeypatch, original, later):
+    """The gate's original reading (the compaction reading its observation takes) with ORIGINAL's queue, and every
+    later reading of the program's state (the shared idle proof) with LATER's: the two need not agree."""
+    harness = w.seat.harness
+    first = dict(error=dict(queue_error='Synthetic queue uncertainty'), grouped=dict(queue_error=GROUPED_HOLD),
+                 composite=dict(queue_error=f'Synthetic queue uncertainty + {GROUPED_HOLD}'))
+    state, read = harness.state, harness.compactions
+    monkeypatch.setattr(harness, 'state', lambda path: replace(state(path), **first[later]))
+
+    def observe(path):
+        found = read(path)
+        return replace(found, state=replace(found.state, **first[original]))
+
+    monkeypatch.setattr(harness, 'compactions', observe)
+
+
 def finish(w):
     w.source[0].result()
     w.source[0].finish()
@@ -117,20 +133,23 @@ def test_waiting_at_arm_and_at_the_last_gate(held, monkeypatch, kind, proof):
         assert w.calls == []
 
 
-@pytest.mark.parametrize('kind', ['grouped', 'composite'])
-def test_a_grouped_restart_unread_holds_the_counted_last_gate(held, monkeypatch, kind):
-    """The counted turn arms over its queue as before, but the gate's counted lift (compaction.counted_idle) keeps a
-    grouped restart unread: it is not waiting input."""
+@pytest.mark.parametrize('original,later', [('grouped', 'grouped'), ('composite', 'composite'),
+                                            ('grouped', 'error'), ('composite', 'error'),
+                                            ('error', 'grouped'), ('error', 'composite')])
+def test_a_grouped_restart_unread_holds_the_counted_last_gate(held, monkeypatch, original, later):
+    """The counted turn arms over its queue as before, but the gate keeps a grouped restart unread, which is not
+    waiting input, wherever it is read: in the gate's original reading (compaction.obstruction) whatever the idle
+    proof later reads, and in that later proof (compaction.counted_idle) whatever the original read."""
     w = held
     if w.program == 'codex':
         replace(w.seat.launched(), version='0.177.1').write(w.seat.trusted / 'launch.json')
     reply = handoff(w, proof=True)
     act = compaction.prepare_ready(w.seat, w.request.id, reply.id)
     with monkeypatch.context() as patch:
-        waiting(w, patch, kind)
+        split(w, patch, original, later)
         compaction.arm(w.seat, **act)
     finish(w)
-    waiting(w, monkeypatch, kind)
+    split(w, monkeypatch, original, later)
     compaction.tick(w.seat)
     assert w.calls == []
     assert GROUPED_HOLD in (compaction.load(w.seat.ship.runtime, w.seat.name).get('reason') or '')

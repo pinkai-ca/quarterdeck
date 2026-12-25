@@ -1708,6 +1708,8 @@ def obstruction(seat, data, record, reading, *, own=None):
 
     if (state.queue_error or state.queued) and not counted():
         return 'queue unknown or queued; automatic fresh held'
+    if idle.grouped_unread(state):  # this reading's own: the counted turn lifts waiting input, never this
+        return f'queue unknown: {state.queue_error}; automatic fresh held'
     if recovery.held(seat) or pending.active(seat):
         return 'recovery or delivery uncertainty; automatic fresh held'
     if lifecycle_pending(seat.ship.runtime, seat.name):

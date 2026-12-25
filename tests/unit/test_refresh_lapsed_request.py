@@ -291,13 +291,39 @@ def test_the_ship_starts_the_newer_handoff_once_over_the_queue_row(crew, monkeyp
     assert data['lapsed'] == [kept] and data.get('displaced') is None and data['request'] is None
 
 
-@pytest.mark.parametrize('marker', [GROUPED_HOLD, f"{QUEUE['queue_error']} + {GROUPED_HOLD}"])
-def test_a_grouped_restart_unread_holds_the_displaced_act(crew, monkeypatch, marker):
+def split_row(seat, monkeypatch, original, later):
+    """The decision's original reading (the compaction reading) with ORIGINAL as its queue error, and every later
+    reading (the state the idle proof takes and the one reading the act's checks take) with LATER."""
+    harness = seat.harness
+    state, compactions, read = harness.state, harness.compactions, harness.read
+    monkeypatch.setattr(harness, 'state', lambda path: replace(state(path), queue_error=later))
+
+    def observe(path):
+        found = compactions(path)
+        return replace(found, state=replace(found.state, queue_error=original))
+
+    def whole(path):
+        found, turns = read(path)
+        return replace(found, queue_error=later), turns
+
+    monkeypatch.setattr(harness, 'compactions', observe)
+    monkeypatch.setattr(harness, 'read', whole)
+
+
+ROW, COMPOSITE = QUEUE['queue_error'], f"{QUEUE['queue_error']} + {GROUPED_HOLD}"
+
+
+@pytest.mark.parametrize('original,later', [(GROUPED_HOLD, GROUPED_HOLD), (COMPOSITE, COMPOSITE),
+                                            (GROUPED_HOLD, ROW), (COMPOSITE, ROW),
+                                            (ROW, GROUPED_HOLD), (ROW, COMPOSITE)])
+def test_a_grouped_restart_unread_holds_the_displaced_act(crew, monkeypatch, original, later):
     """The displaced answer lifts its queue row as the threshold's counted turn does, but never a grouped restart
-    unread, which is not waiting input: nothing is filed and nothing starts."""
+    unread, which is not waiting input, wherever it is read: in the decision's original reading (requested_start.hold,
+    before arm_uncertainty) whatever a later one says, and in the later idle proof (compaction.counted_idle) whatever
+    the original said. Nothing is filed and nothing starts."""
     w = crew
     lapsed(w, monkeypatch, queued=False)
-    queue_row(w.seat, monkeypatch, dict(queue_error=marker))
+    split_row(w.seat, monkeypatch, original, later)
     w.svc.requested_starts()
     assert filed(w) == []
     assert (requested_start.load(w.runtime, w.seat.name).get('decided') or {}).get('outcome') != 'filed'
