@@ -1568,7 +1568,8 @@ class Collector:
         the named wait NAME in restart_waits with its first failed condition and its final one, fixed words
         (shapes.UNREAD_WORDS). Every observation checks the opening (before the restart), the launch, the transport,
         the inventory, the record, its prefix and every predicate, then reads the record again; a re-observation also
-        proves the readiness again, which the wait before the first proved. That second read alone may differ, and
+        proves the readiness again, which the wait before the first proved, and before the input the opening again,
+        which the stage checked before its composer wait. That second read alone may differ, and
         only as a strict append to the same file: then the check observes again, under DEADLINE, the deadline of the
         wait before it, never reset, and each observation must extend the last read. A re-observation neither begins
         nor settles at or after DEADLINE, whatever the shared wait does after its last sleep. Anything else stops at
@@ -1604,7 +1605,9 @@ class Collector:
         def observe():
             if late():
                 return None
-            if before is not None:  # before the restart its preview is checked first, as ever
+            # The restart's preview: before the restart on every observation, first, as ever; before the input on each
+            # re-observation, since the stage checked it once before its composer wait.
+            if before is not None or last:
                 step('opening', self.require_no_opening)
             if not closed:
                 stop('readiness')

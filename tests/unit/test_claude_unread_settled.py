@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from quarterdeck.harness import claude
 from quarterdeck.harness import claude_admission as forms
 from quarterdeck.harness import claude_qualification as qualification
 from quarterdeck.harness import claude_qualification_seat as private
@@ -33,19 +34,38 @@ def reading(raw, *, inode=INODE, launch=LAUNCH):
 A, AB, ABC = reading(b'a\n'), reading(b'a\nb\n'), reading(b'a\nb\nc\n')
 
 
-def collector(monkeypatch, readings, *, clock=None, **stand_ins):
-    """A collector whose every check passes but those STAND_INS replace, reading READINGS in turn."""
+def clean(**changes):
+    """A reader state for unread_state's own predicates: clean, but for CHANGES. Fixed words only, no row content."""
+    return SimpleNamespace(**(dict(queued=(), queue_error=None, turn_open=False, failure=None, ended_at_limit=False)
+                              | changes))
+
+
+def in_turn(items):
+    """Each item in turn, the last repeated; a callable item is called for its value."""
+    queue = list(items)
+
+    def take(*_args):
+        found = queue.pop(0) if len(queue) > 1 else queue[0]
+        return found() if callable(found) else found
+    return take
+
+
+def collector(monkeypatch, readings, *, clock=None, states=(clean(),), **stand_ins):
+    """A collector whose every check passes but those STAND_INS replace, reading READINGS in turn. Its unread_state
+    is the real one, over STATES in turn from a stand-in read_bound under a stand-in binding."""
     clock = clock or Clock()
     monkeypatch.setattr(private, 'time', clock)
-    queue = list(readings)
+    reader = in_turn(readings)
+    state = in_turn(states)
+    monkeypatch.setattr(claude, 'read_bound', lambda path, binding: (state(), []))
     calls = SimpleNamespace(record=0, ready=0, opening=0)
     item = object.__new__(private.Collector)
     item.waits = {}
+    item.probe_binding = lambda: None
 
     def record():
         calls.record += 1
-        found = queue.pop(0) if len(queue) > 1 else queue[0]
-        return found() if callable(found) else found
+        return reader()
 
     def ready(context):
         calls.ready += 1
@@ -57,7 +77,6 @@ def collector(monkeypatch, readings, *, clock=None, **stand_ins):
     item.record, item.ready, item.require_no_opening = record, ready, opening
     item.require_launch = lambda: None
     item.unread_cleared = lambda *, launch=True: None
-    item.unread_state = lambda found: None
     item.unread_turn = lambda found, before: True
     for name, value in stand_ins.items():
         setattr(item, name, value)
@@ -90,8 +109,9 @@ def test_post_compaction_appends_that_settle_within_the_deadline_pass(monkeypatc
     item, calls, _ = collector(monkeypatch, [A, AB, AB, ABC, ABC, ABC])
     assert check(item, site) == ABC
     assert kept(item) == ('proved', 3, 'growing', 'settled')
-    # Each re-observation proves the readiness again, and before the restart the preview every time.
-    assert calls.ready == 2 and calls.opening == (3 if site == 'restart' else 0)
+    # Each re-observation proves the readiness and the preview again; before the restart the first one checks the
+    # preview too, before the input the stage did before its composer wait.
+    assert calls.ready == 2 and calls.opening == (3 if site == 'restart' else 2)
 
 
 @pytest.mark.parametrize('site', SITES)
@@ -154,16 +174,24 @@ def stopped(word):
     return raise_stop
 
 
+# Each of unread_state's eight predicates, failed by a stand-in reader state: fixed words, no row content.
+PREDICATES = {
+    'queued': dict(queued=('synthetic queued item',)),
+    'queue_error': dict(queue_error='synthetic queue error'),
+    'turn_open': dict(turn_open=True),
+    'failure': dict(failure='synthetic failure'),
+    'limit': dict(ended_at_limit=True),
+    'error_hold': dict(error_hold='synthetic error hold'),
+    'input_hold': dict(input_hold='synthetic input hold'),
+    'unrecorded_hold': dict(unrecorded_hold='synthetic unrecorded hold'),
+}
 IMMEDIATE = {
     'readiness': dict(closed=None),
     'launch': dict(require_launch=stopped('qualification launch changed')),
     'transport': dict(unread_cleared=lambda *, launch=True: 'transport'),
     'inventory': dict(unread_cleared=lambda *, launch=True: 'inventory'),
     'record': dict(record=lambda: None),
-    'queued': dict(unread_state=lambda found: 'queued'),
-    'queue_error': dict(unread_state=lambda found: 'queue_error'),
-    'turn_open': dict(unread_state=lambda found: 'turn_open'),
-    'unrecorded_hold': dict(unread_state=lambda found: 'unrecorded_hold'),
+    **{word: dict(states=(clean(**change),)) for word, change in PREDICATES.items()},
 }
 
 
@@ -198,22 +226,52 @@ def test_a_lost_readiness_on_re_observation_stops_and_names_it(monkeypatch, site
     assert kept(item) == ('stopped', 2, 'growing', 'readiness')
 
 
-@pytest.mark.parametrize('site', SITES)
-@pytest.mark.parametrize('where', ['state', 'turn'])
-def test_an_unreadable_state_or_turn_after_growth_names_itself_not_the_growth(monkeypatch, site, where):
-    if where == 'turn' and site == 'input':
-        pytest.skip('the turn is read before the restart alone')
-    readings = iter([None, ValueError('generated')])
+def unreadable(*_args):
+    raise ValueError('generated')
 
-    def unreadable(*_args):
-        value = next(readings)
-        if isinstance(value, Exception):
-            raise value
-        return True if where == 'turn' else None
-    item, _, _ = collector(monkeypatch, [A, AB, AB], **{f'unread_{where}': unreadable})
+
+@pytest.mark.parametrize('site, where', [('input', 'state'), ('restart', 'state'), ('restart', 'turn')])
+def test_an_unreadable_state_or_turn_after_growth_names_itself_not_the_growth(monkeypatch, site, where):
+    # The turn is read before the restart alone. The state is the real unread_state over a read that fails.
+    stand_ins = (dict(states=(clean(), unreadable)) if where == 'state'
+                 else dict(unread_turn=in_turn([True, lambda: unreadable()])))
+    item, _, _ = collector(monkeypatch, [A, AB, AB], **stand_ins)
     with pytest.raises(ValueError):
         check(item, site)
     assert kept(item) == ('stopped', 2, 'growing', 'unreadable')
+
+
+@pytest.mark.parametrize('site', SITES)
+def test_a_preview_lost_after_growth_stops_before_the_input_under_its_own_detail(monkeypatch, site):
+    # The preview holds where the stage or this check's first observation checked it, then an opening appears.
+    proved = dict(input=0, restart=1)[site]
+    previews = []
+
+    def preview():
+        previews.append(None)
+        if len(previews) > proved:
+            raise qualification.Stop(qualification.UNRESERVED_OPENING)
+    item, calls, _ = collector(monkeypatch, [A, AB, AB], require_no_opening=preview)
+    with pytest.raises(qualification.Stop, match=qualification.UNRESERVED_OPENING):
+        check(item, site)
+    assert kept(item) == ('stopped', 2, 'growing', 'opening') and calls.record == 2
+
+
+@pytest.mark.parametrize('word', PREDICATES)
+def test_unread_state_maps_each_reader_predicate_to_its_word(monkeypatch, word):
+    item, _, _ = collector(monkeypatch, [A], states=(clean(**PREDICATES[word]),))
+    assert item.unread_state(A) == word
+    assert item.unread_empty(A) is False
+
+
+def test_unread_state_names_the_first_predicate_in_order_and_none_for_a_clean_state(monkeypatch):
+    every = {key: value for change in PREDICATES.values() for key, value in change.items()}
+    item, _, _ = collector(monkeypatch, [A], states=(clean(**every),))
+    assert item.unread_state(A) == 'queued'
+    unknown, _, _ = collector(monkeypatch, [A], states=(clean(turn_open=None),))
+    assert unknown.unread_state(A) == 'turn_open'  # an unknown turn is not a closed one
+    settled, _, _ = collector(monkeypatch, [A], states=(clean(),))
+    assert settled.unread_state(A) is None and settled.unread_empty(A) is True
 
 
 def test_both_sites_of_the_restart_stage_use_the_check_under_their_own_deadlines(tmp_path, monkeypatch):

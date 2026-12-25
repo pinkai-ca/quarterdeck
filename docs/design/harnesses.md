@@ -1456,7 +1456,7 @@ Each check is a named wait in `restart_waits` (`unread before input` and
 one in fixed words, `settled` where it passed. A check may observe again only
 when the record's second read is a strict append to the same file, keeping
 every byte read before. It then checks the identities, the inventory, the
-readiness and every predicate again. It does so only within the deadline of
+readiness, the restart's preview and every predicate again. It does so only within the deadline of
 the wait before it, never reset, and neither begins nor settles a
 re-observation at or after that deadline. A hold, a drift, an unreadable record
 or state, or any changed identity stops at once, under its own word. Nothing is
