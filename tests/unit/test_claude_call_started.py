@@ -58,6 +58,27 @@ def test_cached_append_agrees_with_full_walk_even_when_a_duplicate_follows(tmp_p
             assert not reader.pending and not reader.live_tools
 
 
+@pytest.mark.parametrize('mode', ['projected', 'compatible'])
+@pytest.mark.parametrize('keep_rows', [False, True])
+def test_result_before_the_marked_call_stays_unknown_at_every_append(tmp_path, monkeypatch, mode, keep_rows):
+    modes(monkeypatch, mode, keep_rows)
+    rows = [PROMPT, START]
+    path = record(tmp_path / 'cached', rows)
+    assert claude.state(path).pending_tools == ('Write',)
+    reader = reader_of(path)
+    assert reader is not None and CALL not in reader.live_tools
+    for entry in (RESULT, BLOCK, RESULT, END):
+        rows.append(entry)
+        write(path, [entry], 'a')
+        state, turns = claude.read(path)
+        assert reader_of(path) is reader and not reader.tools_known
+        fresh, full = claude.read(record(tmp_path / str(len(rows)), rows))
+        assert state.pending_tools is None and fresh.pending_tools is None
+        assert replace(fresh, last_write=state.last_write) == state and full == turns
+    assert state.turn_open is False and not state.active_tools
+    assert turns[0].tools == (ToolCall('?', None), ToolCall('Write', 2))
+
+
 def test_a_start_alone_never_supplies_a_watch(tmp_path):
     notice = dict(START, name='Bash', input=dict(command='qd inbox --wait', run_in_background=True))
     path = record(tmp_path, [PROMPT, notice])
