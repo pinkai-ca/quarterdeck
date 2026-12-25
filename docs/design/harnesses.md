@@ -1432,16 +1432,19 @@ From the first ready check through teardown, the private transport must show
 one load of the reserved text, one paste and one submit under that ticket.
 The private post history must stay complete and unchanged through retirement,
 including any terminal delivery entries. The collector checks the composer and
-the resumed launch again and keeps the record open through server shutdown to
-detect late writes. After the private context exits, the attempt checks the
-closing evidence against the capture, launch pair, operator check, saved
-reservation, submission receipt and cleanup stage. A missing or changed proof
-holds the case. This covers only the private probe interval.
+the resumed launch again. When the private session ends, after the seat goes
+down and before its home is removed, the collector requires a format 2 end
+record for the resumed launch and reopens the joined path. It must still name
+the same file with the same session and contents. The descriptor stays open
+through server shutdown to detect later writes. After the private context
+exits, the attempt checks the closing evidence against the capture, launch
+pair, operator check, saved reservation, submission receipt and cleanup
+stage. A missing or changed proof holds the case. This covers only the
+private probe interval.
 
 Only that observed exclusion writes an admission in format 5. It keeps the
 digest of the closing evidence, labels the hold and leaves the restart gate
 unbound. Missing or contradictory evidence, a join or a prior witness fails
-the case. The four
-automatic exclusions, contract 4 receipts, reservation costs, claims and retry
-rules are unchanged. The exclusion grants no other gate or authority to move
-a seat.
+the case. The four automatic exclusions, contract 4 receipts, reservation
+costs, claims and retry rules are unchanged. The exclusion grants no other
+gate or authority to move a seat.

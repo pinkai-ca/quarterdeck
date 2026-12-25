@@ -284,6 +284,7 @@ class _RestartProbe:
     buffer: str | None = None
     payload: str | None = None
     capture: str | None = None
+    ended: dict | None = None
 
 
 class _ProbeTmux(Tmux):
@@ -291,6 +292,15 @@ class _ProbeTmux(Tmux):
     calls. Only the reserved paste and its one Enter may write during this interval.
     """
     probe = None
+    after_down = None
+
+    def kill_session_id(self, identity):
+        # temporary_seat calls end_session after down and before remove_home.
+        # Observe that point only during this collector's explicit CLOSE. Even
+        # when the last window already went away, the callback still runs.
+        super().kill_session_id(identity)
+        if self.after_down is not None:
+            self.after_down()
 
     def _run(self, *args, stdin=None, start=False):
         probe = self.probe
@@ -1442,7 +1452,8 @@ class Collector:
         grouped = getattr(self.candidate, 'version', None) == forms.GROUPED_VERSION
         if grouped:
             tmux = self.seat.tmux
-            if not isinstance(tmux, _ProbeTmux) or tmux.probe is not None or self.door.tmux is not tmux:
+            if (not isinstance(tmux, _ProbeTmux) or tmux is not self.host.baseline.tmux
+                    or tmux.probe is not None or self.door.tmux is not tmux):
                 raise Stop(qualification.GROUPED_UNPROVED)
             self.probe = tmux.probe = _RestartProbe(self.launch['pane'], ticket.reservation)
             self.unread_inventory = self.delivery_inventory()
@@ -1537,19 +1548,54 @@ class Collector:
 
     def unread_clear(self):
         self.require_launch()
-        if (self.seat.tmux.probe is not self.probe or self.door.tmux is not self.seat.tmux
+        if (self.seat.tmux is not self.host.baseline.tmux or self.seat.tmux.probe is not self.probe
+                or self.door.tmux is not self.seat.tmux
                 or self.probe.failed or self.delivery_inventory() != self.unread_inventory):
             raise Stop(qualification.GROUPED_UNPROVED)
 
-    def require_submitted(self):
+    def require_submitted(self, *, exited=False):
         if (self.probe.failed or self.probe.authorized or not self.probe.enter
-                or self.seat.tmux.probe is not self.probe
-                or self.probe.events != ['loaded', 'pasted', 'submitted']):
+                or self.seat.tmux is not self.host.baseline.tmux or self.seat.tmux.probe is not self.probe
+                or self.door.tmux is not self.seat.tmux
+                or self.probe.events != ['loaded', 'pasted', 'submitted'] + (['exited'] if exited else [])):
             raise Stop(qualification.GROUPED_UNPROVED)
 
-    def unread_retired(self):
+    def unread_exited(self, descriptor, opened):
+        # The launch has been retired. Never ask Seat.record to discover a new
+        # join here. Reopen the exact joined name while the home still exists.
+        from .. import launch_teardown, trusted_files
+
         self.require_submitted()
-        if (process_alive(self.launch['pid'], self.launch['start']) or self.seat.home.exists()
+        launch = self.launch
+        path = self.unread_final[0]
+        try:
+            raw, _ = read_bytes(self.seat.trusted / trusted_files.ENDED_LAUNCH, launch_teardown.BOUND)
+            end_record = json.loads(raw, object_pairs_hook=evidence._unique)
+            ended = launch_teardown.ended_identity(raw, datetime.fromisoformat(launch['at']),
+                                                   launch_teardown.STRENGTHENED)
+            if (ended != (launch['pid'], launch['start']) or process_alive(*ended)
+                    or self.seat.launched() is not None or not path.is_relative_to(self.seat.home)
+                    or self.delivery_inventory() != self.unread_inventory
+                    or joined_record(self.seat, path) != self.unread_final):
+                raise Stop(qualification.GROUPED_UNPROVED)
+            held = os.fstat(descriptor)
+            if (held.st_nlink != 1 or held.st_ctime_ns != opened.st_ctime_ns
+                    or held.st_mtime_ns != opened.st_mtime_ns or held.st_size != opened.st_size):
+                raise Stop(qualification.GROUPED_UNPROVED)
+        except (OSError, ValueError, ShipError):
+            raise Stop(qualification.GROUPED_UNPROVED) from None
+        self.probe.ended = end_record
+        self.probe.events.append('exited')
+
+    def unread_retired(self):
+        self.require_submitted(exited=True)
+        try:
+            self.seat.home.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise Stop(qualification.GROUPED_UNPROVED)
+        if (process_alive(self.launch['pid'], self.launch['start'])
                 or self.delivery_inventory() != self.unread_inventory):
             raise Stop(qualification.GROUPED_UNPROVED)
         self.probe.events.append('retired')
@@ -1691,11 +1737,18 @@ class Collector:
                     or self.seat.planned_launch != (session, None) or identity != (info.st_dev, info.st_ino)
                     or self.ready('candidate ready') is None or self.record() != found):
                 raise Stop(qualification.GROUPED_UNPROVED)
-            self.close()
+            tmux = self.seat.tmux
+            if tmux.after_down is not None:
+                raise Stop(qualification.GROUPED_UNPROVED)
+            tmux.after_down = lambda: self.unread_exited(fd, info)
+            try:
+                self.close()
+            finally:
+                tmux.after_down = None
             final = os.fstat(fd)
-            if (not self.seat.tmux._closed or self.seat.tmux.probe is not self.probe
+            if (not tmux._closed or self.seat.tmux is not tmux or tmux.probe is not self.probe
                     or self.probe.failed or self.probe.authorized or self.door.submit_key is not None
-                    or self.probe.events != ['loaded', 'pasted', 'submitted', 'retired']
+                    or self.probe.events != ['loaded', 'pasted', 'submitted', 'exited', 'retired']
                     or final.st_mtime_ns != info.st_mtime_ns or final.st_size != len(raw)
                     or read_from(fd, final, path, RECORD_BYTES) != raw):
                 raise Stop(qualification.GROUPED_UNPROVED)
@@ -1723,7 +1776,7 @@ class Collector:
             if proof is None or not self.restart_binding or self.restart_binding[1] != launch:
                 raise Stop(qualification.GROUPED_UNPROVED)
             self.restart_end = forms.canonical(dict(
-                binding=self.restart_binding, capture=self.probe.capture, record=record,
+                binding=self.restart_binding, capture=self.probe.capture, record=record, ended=self.probe.ended,
                 pane=self.probe.pane, reservation=self.probe.reservation,
                 payload=self.probe.payload, events=self.probe.events, operator=proof.observation.evidence))
         yield proof

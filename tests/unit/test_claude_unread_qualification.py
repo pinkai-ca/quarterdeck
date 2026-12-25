@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from quarterdeck import trusted_files
 from quarterdeck.harness import claude_admission as forms
 from quarterdeck.harness import claude_background, claude_default_eligibility as defaults
 from quarterdeck.harness import claude_eligibility as eligibility
@@ -185,6 +186,8 @@ def test_collector_uses_both_readers_on_the_preserved_record(tmp_path):
 @pytest.mark.parametrize('change', [
     'none', 'early', 'duplicate', 'before', 'prefix', 'operator', 'ticket', 'receipt', 'uncertain', 'close',
     'retirement', 'server', 'delivery', 'submit', 'append', 'missing', 'exit', 'launch', 'payload', 'capture',
+    'replacement', 'gone', 'wrong_session', 'still_live', 'no_exit', 'wrong_exit', 'unread_exit', 'no_hook',
+    'after_exit', 'settled_late', 'transport', 'retained_launch', 'old_format',
 ])
 def test_restart_remains_provisional_through_cleanup(tmp_path, monkeypatch, change):
     data = fields()
@@ -212,18 +215,31 @@ def test_restart_remains_provisional_through_cleanup(tmp_path, monkeypatch, chan
 
     # Only generated observations and a disposable file. Exercise the collector's
     # real final read, post-retirement checks, operator capture and closing receipt.
-    path = tmp_path / 'synthetic.jsonl'
+    home = tmp_path / 'home'
+    home.mkdir()
+    path = home / 'synthetic.jsonl'
     path.write_bytes(data['record'].encode())
     info = path.stat()
-    probe = private._RestartProbe(data['before']['pane'], RESERVATION, ['loaded', 'pasted', 'submitted'],
-                                  enter=True, payload=sha256(evidence.RESTART_INPUT.encode()).hexdigest(),
-                                  capture=item.evidence)
-    server = SimpleNamespace(probe=probe, _closed=False)
+    probe = private._RestartProbe(data['before']['pane'], RESERVATION, capture=item.evidence)
+    server = private._ProbeTmux(socket=str(tmp_path / 'synthetic.sock'))
+    server.probe = probe
+    monkeypatch.setattr(private.Tmux, 'kill_session_id', lambda self, identity: None)
+    monkeypatch.setattr(private.Tmux, '_run', lambda *args, **kwargs: '')
+    probe.authorized = True
+    server._run('load-buffer', '-b', 'synthetic', '-', stdin=evidence.RESTART_INPUT)
+    server._run('paste-buffer', '-d', '-b', 'synthetic', '-t', probe.pane, '-p')
+    probe.enter = True
+    server._run('send-keys', '-t', probe.pane, 'Enter')
+    probe.authorized = False
+    host = SimpleNamespace(baseline=SimpleNamespace(tmux=server))
     operator = ['/synthetic/link', '/synthetic/program', CANDIDATE.version]
-    collector = private.Collector(None, None, binding.BASELINE, CANDIDATE, operator=lambda: operator)
+    collector = private.Collector(host, None, binding.BASELINE, CANDIDATE, operator=lambda: operator)
     collector.launch = data['launch']
     collector.operator_before = operator
-    collector.seat = SimpleNamespace(planned_launch=(data['session'], None), tmux=server, home=tmp_path / 'gone')
+    harness = SimpleNamespace(session_id=lambda path: 'other' if change == 'wrong_session' else data['session'])
+    collector.seat = SimpleNamespace(planned_launch=(data['session'], None), tmux=server, home=home,
+                                     harness=harness, trusted=tmp_path,
+                                     launched=lambda: data['launch'] if change == 'retained_launch' else None)
     collector.door = SimpleNamespace(submit_key=None, tmux=server)
     collector.probe = probe
     collector.unread_final = path, (info.st_dev, info.st_ino), data['session'], path.read_bytes()
@@ -232,7 +248,7 @@ def test_restart_remains_provisional_through_cleanup(tmp_path, monkeypatch, chan
     collector.require_launch = lambda: None
     collector.unread_inventory = ()
     collector.delivery_inventory = lambda: ()
-    monkeypatch.setattr(private, 'process_alive', lambda pid, start: False)
+    monkeypatch.setattr(private, 'process_alive', lambda pid, start: change == 'still_live')
 
     def retire():
         if change == 'delivery':
@@ -242,7 +258,30 @@ def test_restart_remains_provisional_through_cleanup(tmp_path, monkeypatch, chan
         if change == 'append':
             with path.open('ab') as stream:
                 stream.write(b'{}\n')
-        path.unlink()
+        if change == 'replacement':
+            # Same name, session and bytes. The held descriptor is still readable.
+            other = tmp_path / 'other.jsonl'
+            other.write_bytes(path.read_bytes())
+            other.replace(path)
+        if change == 'gone':
+            path.unlink()
+        if change == 'transport':
+            host.baseline.tmux = object()
+        launch = data['before' if change == 'wrong_exit' else 'launch']
+        exit_record = dict(format=1 if change == 'old_format' else 2, launch=launch['at'],
+                           pid=launch['pid'], start=launch['start'])
+        if change != 'no_exit':
+            (tmp_path / trusted_files.ENDED_LAUNCH).write_bytes(
+                b'{' if change == 'unread_exit' else forms.canonical(exit_record))
+        if change != 'no_hook':
+            server.kill_session_id('synthetic')
+        if change == 'after_exit':
+            with path.open('ab') as stream:
+                stream.write(b'{}\n')
+        if change == 'settled_late':
+            collector.delivery_inventory = lambda: ('settled',)
+        path.unlink(missing_ok=True)
+        home.rmdir()
         if change != 'retirement':
             collector.unread_retired()
         server._closed = change != 'server'

@@ -494,7 +494,9 @@ class Attempt:
                 binding=pair, capture=item.evidence, record=record_boundary(data['record'].encode()),
                 pane=data['before']['pane'], reservation=ticket.reservation,
                 payload=hashlib.sha256(RESTART_INPUT.encode()).hexdigest(),
-                events=['loaded', 'pasted', 'submitted', 'retired', 'closed'])
+                ended=dict(format=2, launch=data['launch']['at'], pid=data['launch']['pid'],
+                           start=data['launch']['start']),
+                events=['loaded', 'pasted', 'submitted', 'exited', 'retired', 'closed'])
         else:
             self.observed[item.name] = forms.Observation(case.name, artifact.version, artifact.sha256,
                                                         forms.NATIVE, case.form, item.evidence)
