@@ -1941,6 +1941,7 @@ class _ClaudeInputs(Inputs):
         self.remote_events: dict[int, bool] = {}  # line -> whether the event reports undated person input
         self.queue_holds: tuple[str, ...] = ()
         self.monitor = None  # (launch hold, open callback, evidence, expiry spans, finished child spans, causes)
+        self.paired = ()  # watch and human input absorbed together, launch checked by inputs()
         self.restart = ()  # restart watch facts, when only they wait: proved again by inputs(), never by this walk
         self.grouped = ()  # 2.1.351 grouped stops the record completed: proved again by inputs(), never by this walk
         self.grouped_unsettled = False  # a grouped join open or failed: held, under its own cause
@@ -2203,6 +2204,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
     monitor_only = not other and not owner_failed and task_queue.monitor_only()
     # Never credited by the record or this cached walk: inputs() proves each completed join at every reading, beside
     # and independently of every other hold, and names the grouped causes there once.
+    found.paired = task_queue.paired_spans()
     found.grouped = tuple(grouped.completed)
     found.grouped_unsettled = bool(grouped.pending or grouped.failures)
     if bash_relaunch.restarted:
@@ -2363,12 +2365,13 @@ def inputs(record: Path, binding=UNBOUND) -> list[Input]:
         if found.remote_events.get(line) is None:
             found.unskip(line, 'data-flow-records', 'unknown native data-flow metadata')
             found.remote_events[line] = False  # a restart opening's own input: no input of a person
+    pair_held = paired_launch_held(record, binding, found.paired)
     if found.monitor is not None:
         named, active, spans, expired, children, causes = found.monitor
         scope = monitor_launch_scope(record) if spans or expired else None
         # As the state's own expiry check: 2.1.358's settled finished child spans under their bound scope alone.
         child_scope = child_launch_scope(record, binding) if children else None
-        expired_held = launch_window_held(expired, scope) or launch_window_held(children, child_scope)
+        expired_held = launch_window_held(expired, scope) or launch_window_held(children, child_scope) or pair_held
         held = launch_window_held(spans, scope)
         if expired_held:  # a discharged hold whose enqueue and end are not in one launch
             found.skip(0, 'queue-operation', 'task notification queue unresolved')
@@ -2380,6 +2383,8 @@ def inputs(record: Path, binding=UNBOUND) -> list[Input]:
             also = {*causes, *((UNPROVED_MONITOR_LAUNCH,) if held else ()),
                     *(('consumption-launch-unproved',) if expired_held else ())}
             found.queue_holds = _hold_lines((('task queue', sorted(also)),))
+    elif pair_held:  # the record already holds another cause
+        found.queue_holds = (*found.queue_holds, 'task queue: consumption-launch-unproved')
     if found.grouped or found.grouped_unsettled:  # independent of every check above: proved again at each reading
         proved = grouped_restarts_proved(record, found.grouped, binding) if found.grouped else frozenset()
         causes = _grouped_causes(found.grouped_unsettled, found.grouped, proved)
@@ -2429,6 +2434,17 @@ def monitor_launch_scope(record: Path):
     """The joined launch and history, only where two reads agree."""
     scope = claude_watch.joined_launches(record)
     return scope if scope is not None and claude_watch.joined_launches(record) == scope else None
+
+
+def paired_launch_held(record: Path, binding, pairs):
+    """Only these watch pairs use their own release's watch gate. The launch must still agree on rereading.
+    Other consumers of an identical interval keep every independent launch check."""
+    if not pairs:
+        return False
+    scope = claude_watch.joined_launches(record, binding, 'watch')
+    return (scope is None or any(scope[0].get('version') != version or not launch_window_owns(span, scope)
+                                 for version, span in pairs)
+            or claude_watch.joined_launches(record, binding, 'watch') != scope)
 
 
 def child_launch_scope(record: Path, binding):
@@ -3613,7 +3629,7 @@ def own_watch_completion(state, task_queue, background) -> datetime | None:
     pending = task_queue.pending
     if (pending is None or task_queue.causes or task_queue.callback is not None
             or pending.dequeued_at is not None or pending.absorption is not None or pending.completion is not None
-            or pending.early is not None or pending.unmeasured or pending.companion is not None
+            or pending.early is not None or pending.unmeasured or pending.companion is not None or pending.pair is not None
             or pending.notice.kind != 'bash' or pending.version != LINKED_VERSION):
         return None
     task = background.tasks.get(pending.notice.call)
@@ -3961,7 +3977,10 @@ class _Reader(JsonLinesReader):
         # read under their own bound scope, every other span under the unbound one, a span in both under both.
         others, children = self.task_queue.expiry_parts()
         child_scope = child_launch_scope(self.record, self.binding) if children else None
-        expiry_held = launch_window_held(others, expiry_scope) or launch_window_held(children, child_scope)
+        pairs = self.task_queue.paired_spans()
+        pair_held = paired_launch_held(self.record, self.binding, pairs)
+        expiry_held = (launch_window_held(others, expiry_scope) or launch_window_held(children, child_scope)
+                       or pair_held)
         proof_causes = ((UNPROVED_MONITOR_LAUNCH,) if monitor_held else ()) + (
             ('monitor-callback-owner-unproved',) if owner_failed else ()) + (
             ('consumption-launch-unproved',) if expiry_held else ())
@@ -4002,6 +4021,12 @@ class _Reader(JsonLinesReader):
         if self.open is None and self.orphan_auth:
             state = replace(state, failure=self.orphan_auth)
         absorbed = None if self.unterminated is not None else self.watch_completion.absorbed_watch()
+        if (self.unterminated is None and pairs and not pair_held and len(pairs) == len(self.task_queue.paired)):
+            pair = self.task_queue.paired[-1]
+            if absorbed is None or absorbed.enqueued_at < pair.notice.at:
+                task = pair.task
+                absorbed = AbsorbedWatch(task.task, task.watch.output, task.called_at, task.acknowledged_at,
+                                         pair.notice.at, task.watch.cwd)
         held = MIXED_REMOTE_INPUT if self.mixed_remote else None
         queue_holds = (_queue_hold_details(self.task_queue, self.bash_relaunch, self.watch_completion,
                                           stopped=unsettled_stops, boundary=boundary, settled_calls=settled_calls,

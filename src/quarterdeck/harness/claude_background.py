@@ -834,6 +834,7 @@ class PendingNotice:
     stray: bool = False
     boundary: int | None = None  # the ordinal of the last compaction boundary before the enqueue
     end: tuple[str, datetime] | None = None  # the duration that closed the proved chain, with nothing since
+    pair: 'PairedWatch | None' = None
 
 
 @dataclass(frozen=True)
@@ -996,6 +997,7 @@ class QueueSlot:
     transcript_end: datetime | None = None  # latest evidence in the transcript-only transport
     legacy: str = 'queued'  # its position in the old reader's FIFO reading (_legacy_operation): turns only, never proof
     legacy_moved_at: datetime | None = None
+    paired_version: str | None = None  # a human command joined to the notice immediately before it
 
     @property
     def first(self):
@@ -1043,7 +1045,7 @@ class QueueLedger:
         self.contest = None  # an open QueueContest, until the next prompt row or queue operation
         self.launches = None  # this record's launches from the ship's own journal (claude_watch.record_launch_times)
         self.legacy_queue = []  # the old reader's FIFO of the same slots (_legacy_operation)
-        self.transcript_prefix = deque(maxlen=5)  # the native rows immediately before a transcript-only carrier
+        self.transcript_prefix = deque(maxlen=5)  # transcript-only carrier prefix and paired watch opening
 
     def proved(self, slot):
         """The linked, dated completion required for turn and ownership readings."""
@@ -1198,6 +1200,8 @@ class QueueLedger:
                 continue
             moved = slot.moved_at if slot.moved_at is not None else slot.legacy_moved_at  # the dequeue it opened on
             if duration:
+                if slot.paired_version and (row.get('version') != slot.paired_version or not native_task_id(uuid)):
+                    slot.invalid = True
                 if (dated and type(row.get('durationMs')) is int and row['durationMs'] > 0 and moved is not None
                         and at >= max(slot.opened_at, moved)):
                     slot.last = at
@@ -1301,6 +1305,9 @@ class QueueLedger:
         for slot in self.by_text.get(attachment['prompt'], ()):
             if slot.position != 'removed' or slot.removal != removal:
                 continue
+            if slot.paired_version:
+                slot.invalid = True  # a second carrier of the same human command
+                continue
             if (through is None and result is not None and absorbed_input_attachment(row, slot.text, removal,
                                                                                      self.session)):
                 # Measured on 2.1.331: an ordinary input absorbed with a notice in one batch. Its own consumption is
@@ -1338,6 +1345,11 @@ class QueueLedger:
                 and row.keys() in (ABSORBED_ATTACHMENT_KEYS, ABSORBED_ATTACHMENT_KEYS | {'slug'})
                 and ('slug' not in row or isinstance(slug, str) and bool(slug))
                 and row['uuid'] != row['parentUuid'] and absorbed_attachment(row, slot.text, slot.removal))
+
+    def follow_pair(self, slot, watch, row, at):
+        # The input attachment follows the notice on the same branch. Both need the very same duration.
+        self._open(slot, row['uuid'], at)
+        slot.through, slot.paired_version = watch, row['version']
 
     def _open(self, slot, uuid, at):
         slot.opened += 1
@@ -1499,6 +1511,110 @@ ABSORPTION_CONTEXT = frozenset({
 })
 
 
+@dataclass
+class PairedWatch:
+    """A watch absorbed beside a human command, notice first on both removals and attachments.
+
+    Both walks see the same complete rows. Only the watch removal and attachment are private. The ordinary
+    reader still accounts the foreground call and takes the human command exactly as it would on its own.
+    """
+    task: 'Task'
+    notice: QueueSlot
+    companion: QueueSlot
+    line: int
+    step: int = 0
+    result: str | None = None
+
+    @classmethod
+    def start(cls, queue, pending):
+        ledger, bg, turn = queue.ledger, queue.background, queue.turn
+        slot, other, version = pending.slot, ledger.current, pending.version
+        if (pending.notice.kind != 'bash' or pending.read or pending.dequeued_at is not None
+                or version not in (LINKED_VERSION, '2.1.358') or not queue._linked(version)
+                or not queue._linked(version, 'queue') or not queue._linked(version, 'root-turn')
+                or turn is None or turn.version != version or queue.callback is not None
+                or slot is None or other is None or ledger.queue != [slot, other]
+                or not slot.exact or not other.exact or slot.index + 1 != other.index
+                or slot.turn != turn.prompt or other.turn != turn.prompt or ledger.prompts[turn.prompt] != 1
+                or ledger.unique(slot.text) is not slot or ledger.unique(other.text) is not other
+                or not other.text.strip() or '<task-notification>' in other.text
+                or queued_task_notice(other.text) or queued_monitor_event(other.text) or other.at < slot.at):
+            return None
+        task = bg.tasks.get(pending.notice.call)
+        if (task is None or task.watch is None or not task.watch.exact_acknowledgement
+                or task.version != version or task.watch.prompt != turn.prompt or task.carrier is not None
+                or task.call in queue.earlier_calls or bg.task_calls.get(task.task) != task.call
+                or not bg.owns_completion(task, pending, task.watch, (version,))
+                or ledger.line is None or len(ledger.transcript_prefix) < 5):
+            return None
+        # The acknowledged watch, then the one open foreground Bash, then the two enqueues.
+        prefix = ledger.transcript_prefix
+        (_, arm), (_, ack), (_, row), _, _ = prefix
+        foreground = foreground_bash(row, when(row.get('timestamp')))
+        if (any(line != ledger.line - 4 + i for i, (line, _) in enumerate(prefix))
+                or any(item.get('version') != version or not BashAbsorption.root(item, queue.session, bg.binding)
+                       or dated_row(when(item.get('timestamp')), item) is None for item in (arm, ack, row))
+                or BashAbsorption.assistant_block(arm) is None or tool_calls(arm, queue.session) != {task.call}
+                or when(arm['timestamp']) != task.called_at
+                or when(ack['timestamp']) != task.acknowledged_at
+                or not TaskNoticeAbsorption.turn_result(ack, task.acknowledged_at, queue.session, bg.binding)
+                or root_tool_result(ack).get('tool_use_id') != task.call or ack['parentUuid'] != arm.get('uuid')
+                or foreground is None or foreground.row == ack['uuid'] or row.get('parentUuid') != ack['uuid']
+                or queue.open_calls != {foreground.row: {foreground.call}} or bg.calls.keys() != {foreground.call}
+                or foreground.call in bg.unknown_calls or foreground.call in bg.tasks
+                or not turn.started <= task.called_at < task.acknowledged_at <= foreground.started < slot.at):
+            return None
+        return cls(task, slot, other, ledger.line)
+
+    def advance(self, queue, pending, row, at):
+        ledger, bg = queue.ledger, queue.background
+        watch, other = self.notice, self.companion
+        self.step += 1
+        step = self.step
+        if (ledger.count != other.index + step or ledger.line != self.line + step or dated_row(at, row) is None
+                or not bg.owns_completion(self.task, pending, self.task.watch, (self.task.version,))):
+            return None
+        if step == 1:
+            if (watch.position == 'removed' and watch.removed_index == ledger.count and at > other.at
+                    and absorbed_removal(row, at, pending, queue.session) == watch.removal):
+                return 'private'
+        elif step == 2:
+            if (other.position == 'removed' and other.removed_index == ledger.count and at == watch.moved_at
+                    and absorbed_input_removal(row, at, pending, queue.session) == other.removal
+                    and not set(watch.removal).intersection(other.removal)):
+                return 'ordinary'
+        elif row.get('version') == self.task.version and BashAbsorption.root(row, queue.session, bg.binding):
+            if step == 3:
+                outcome = row.get('toolUseResult')
+                if (TaskNoticeAbsorption.turn_result(row, at, queue.session, bg.binding)
+                        and queue._result_of_the_one_open_call(row) and row.get('promptId') == watch.turn
+                        and root_tool_result(row).get('is_error') is False and other.at < at < watch.moved_at
+                        and not (isinstance(outcome, dict) and 'backgroundTaskId' in outcome)):
+                    self.result = row['uuid']
+                    return 'ordinary'
+            elif step == 4:
+                # QueueLedger already joined the recorded notice to its remove and the exact foreground result.
+                if (watch.recorded_attachment is not None and watch.recorded_attachment == row.get('uuid')
+                        and row.get('parentUuid') == self.result and watch.opened == 1 and not watch.invalid):
+                    return 'private'
+            elif (step == 5 and row.get('parentUuid') == watch.recorded_attachment
+                  and absorbed_input_attachment(row, other.text, other.removal, queue.session, bg.binding)
+                  and watch.at <= at <= other.at and row['uuid'] != self.result and other.opened == 0):
+                ledger.follow_pair(other, watch, row, at)
+                return 'settled'
+        return None
+
+    def span(self, queue):
+        """A later duplicate enqueue, reused removal id or lost owner invalidates the proof in either walk."""
+        task, ledger = self.task, queue.ledger
+        span = ledger.consumption_span(self.companion)
+        if (span is not None and task.phase == 'ended' and task.terminal == 'completed' and not task.invalid
+                and not task.undated_evidence and task.call not in queue.background.unknown_calls
+                and ledger.prompts[self.notice.turn] == 1 and self.notice.last == self.companion.last
+                and ledger.row_links.get(self.notice.opener) and ledger.row_links.get(self.companion.opener)):
+            return ConsumptionSpan(task.called_at, span.last)
+
+
 class TaskNoticeQueue:
     """Read private task notifications without guessing a human queue slot."""
 
@@ -1510,6 +1626,7 @@ class TaskNoticeQueue:
         self.pending = None
         self.holds = {}  # (cause, slot) -> Hold: each hold with the native enqueue it belongs to, where known
         self.ledger = QueueLedger(self.session, background.binding)
+        self.paired = []  # notice-first watch pairs, subject to a linked end and a fresh launch check
         self.owned_dequeues = []
         self._snapshot = None
         self.carrier_slot = None  # the slot of a held carrier that just opened its own consuming turn
@@ -1645,7 +1762,7 @@ class TaskNoticeQueue:
     # consumed while these stay held, in each walk by its own evidence.
     ATTRIBUTION = frozenset({'monitor-callback-owner-unproved', 'dequeued-bash-owner-unproved',
                              'failed-bash-acknowledgement-unproved', 'early-watch-binding-unproved',
-                             FINISHED_CHILD_OWNER})
+                             'paired-watch-unproved', FINISHED_CHILD_OWNER})
 
     def hold(self, cause, pending=None, *, text=None):
         """Hold the queue for this cause, against the native enqueue it belongs to where that is identifiable: the
@@ -1679,7 +1796,11 @@ class TaskNoticeQueue:
         settlement resting on a provisional carrier turn holds as its own ownership cause until the record proves
         that turn's consumption."""
         return ({hold.cause for hold in self.holds.values() if not self.discharged(hold)}
-                | {cause for (cause, _), carrier in self.provisional_owners.items() if not self.ledger.proved(carrier)})
+                | {cause for (cause, _), carrier in self.provisional_owners.items() if not self.ledger.proved(carrier)}
+                | {'paired-watch-unproved' for pair in self.paired if pair.span(self) is None})
+
+    def paired_spans(self):
+        return tuple((pair.task.version, span) for pair in self.paired if (span := pair.span(self)) is not None)
 
     @property
     def unknown(self):
@@ -1879,7 +2000,8 @@ class TaskNoticeQueue:
                  and row.get('turnOrigin') == 'human')
         if typed:
             uuid = row.get('uuid')
-            self.turn = RootTurn(prompt, at, uuid if native_task_id(uuid) else None)
+            version = row_version(row) if dated_row(at, row) is not None else None
+            self.turn = RootTurn(prompt, at, uuid if native_task_id(uuid) else None, version=version)
 
     def take(self, entry, at, *, complete=True, queue_empty=False):
         """Return (private carrier, bound notice). A candidate alone cannot settle anything. A standalone Monitor
@@ -1887,6 +2009,26 @@ class TaskNoticeQueue:
         kind = entry.get('type')
         pending = self.pending
         fresh = pending is None
+        if pending is not None and pending.pair is not None:
+            pair = pending.pair
+            disposition = pair.advance(self, pending, entry, at) if complete else None
+            if disposition == 'settled':
+                self.background.end(pair.task, 'completed', pending.at)
+                self.paired.append(pair)
+                self.pending = None
+            elif disposition == 'private':
+                return True, None
+            elif disposition is None:
+                self._unknown('paired-watch-unproved')
+                pending = None  # the unexpected row still belongs to its usual reader
+            if disposition is not None:
+                self._read_through(entry, at, complete)
+                self._note_tip(entry, at)
+                return False, None
+        if (complete and queue_empty and pending is not None and self.ledger.current is not None
+                and (pair := PairedWatch.start(self, pending)) is not None):
+            pending.pair = pair
+            return False, None
         if pending is not None and pending.contested:
             if self.ledger.contest is not None and self.ledger.contest.holds(pending.slot):
                 if complete and kind == 'user' and self._result_of_the_one_open_call(entry):
@@ -4171,6 +4313,7 @@ class RootTurn:
     started: datetime
     row: str | None = None
     context: str | None = None
+    version: str | None = None  # dated typed root of a paired watch
 
 
 @dataclass(frozen=True)
