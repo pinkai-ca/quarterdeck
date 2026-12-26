@@ -1764,7 +1764,7 @@ class Service:
                             delivery_wait.note(self, seat.name, message, 'seat down')
                     # This visit, into the pass's record in memory; the log is flushed after the walk (delivery_wait).
                     delivery_wait.visit(self, seat.name, aside, results, complete)
-                    self.needs_human(seat)
+                    self.needs_human(seat, waiting=waiting)
 
     def desk_recovery_alarm(self, seat: Seat) -> None:
         """An uncertain recovery of the desk, told once to the systems and captain seats (desk_hearing.alarm), and each
@@ -1915,8 +1915,9 @@ class Service:
         screen = Door(seat).screen()
         return screen is None or screen.text != last  # law: events-not-clocks
 
-    def needs_human(self, seat: Seat, *, release_hold=None) -> None:
-        """Observe the standing alarm; the shared owner routes it once per reading."""
+    def needs_human(self, seat: Seat, *, release_hold=None, waiting=None) -> None:
+        """Observe the standing alarm; the shared owner routes it once per reading. Given the messages the crew seat's
+        delivery pass found WAITING, its door's reading is observed for the closed-door bound as well (door_wait)."""
         from . import alarms, program_rollout, turn_failure, unconfirmed_alert
         release_hold = release_hold or program_rollout.fresh_start_hold(seat)
         reason, renewing = release_hold or turn_failure.error_hold(seat), False
@@ -1941,6 +1942,8 @@ class Service:
                 reason = next(iter(detached), None)
         if not seat.session.human:
             signed_out.observe(self, seat, signed)  # the failover pass moves it to another subscription it names
+        if waiting is not None:
+            Service.door_wait(self, seat, reading, waiting, busy=bool(getattr(door, 'capture_busy', False)))
         # A door obstruction masks the detached observation; it does not clear
         # that standing reading or change the door alarm's ownership.
         if seat.session.human and release_hold is None:
@@ -1982,6 +1985,21 @@ class Service:
             key = list(provider_wait) if provider_wait is not None else None
             alarms.notify(self, seat.name, seat.session.human, key, f'{seat.name}: {PROVIDER_WAIT_ALARM}',
                           channel='provider-wait', ship=seat.ship, delay=STALL_SECONDS)
+
+    def door_wait(self, seat: Seat, reading, waiting, *, busy: bool) -> None:
+        """A crew door closed past its bound for a reason that clears by time, with messages waiting, told to the
+        systems seats (door_wait). One seat's failure is logged by its kind and never stops the pass or the door's
+        own alarm; its journal keeps what stands."""
+        from . import alarms, door_wait
+        try:
+            complete = self.store.inventory_complete() and self.attempts.inventory_complete()
+            door_wait.step(self, seat, reading, waiting, complete=complete, busy=busy)
+        except ship_locks.Busy:
+            service_wait.defer(self)  # a recipient's post is busy: the journal is unchanged and the next pass files it
+        except alarms.JournalError:
+            self.log('held', step='door-wait', seat=seat.name, reason='alarm journal unreadable; reports held')
+        except Exception as error:
+            self.log('error', step='door-wait', seat=seat.name, error=type(error).__name__)
 
     def screen_acted(self, seat, act) -> None:
         """A systems seat's act on a crew seat's screen (acts) has ended pressed or typed: that seat's held delivery is

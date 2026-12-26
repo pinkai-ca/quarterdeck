@@ -231,6 +231,7 @@ The modules that the framework table does not list, the module of each part amon
 | `pane_obstruction.py` | one small marker that names why the door held a paste, such as a pane too short |
 | `pending_lifecycle.py` | journal retirement by the journal's writer, and the last exact join of a retiring launch |
 | `overdue_mail.py` | a message an hour old for a person's seat: one notice to the systems seats and the desk, counted from its posted time, standing until a proved catch-up, and its status words |
+| `door_wait.py` | a crew seat's door closed past fifteen minutes for reasons that clear by time while messages wait: one report to the systems seats, its clock unchanged by a change of reason, cleared only by an open door or a proved empty wait |
 | `person_quiet.py` | a human seat's quiet time, from the seat's record, and one wake per readiness |
 | `stalled_turn.py` | a person's seat whose open turn has had no new step for `[ship] stalled_turn` with its inbox watch off: the service's kept fact of turn progress, the status line's words and the one alarm report, which starts nothing |
 | `post.py` | Post: orders, reports, questions, answers and acknowledgments as immutable files; the store, the inbox, the attempts and the watch. The delivery duty can share candidate history while a complete same-pass inventory remains covered. |

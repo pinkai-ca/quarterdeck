@@ -23,6 +23,7 @@ OVERDUE_FILE = 'overdue-mail-alert.json'  # service-owned from its first version
 # The one wake about a crew seat's break (break_alert): service-owned from their first version, never files that moved.
 BREAK_FILE = 'break-alert.json'
 REQUESTED_FILE = 'requested-start-alert.json'
+DOOR_WAIT_FILE = 'door-wait-alert.json'  # a crew door closed past its bound (door_wait): service-owned from its first version
 
 
 class JournalError(ShipError):
@@ -57,6 +58,8 @@ def path(runtime, name, channel):
         return compaction.path(runtime, name).with_name(BREAK_FILE)  # beside the rest, as overdue-mail
     if channel == 'requested':
         return compaction.path(runtime, name).with_name(REQUESTED_FILE)
+    if channel == 'door-wait':
+        return compaction.path(runtime, name).with_name(DOOR_WAIT_FILE)
     return compaction.path(runtime, name).with_name(FILES[channel])
 
 
