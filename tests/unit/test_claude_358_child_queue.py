@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from quarterdeck import idle
+from quarterdeck import idle, trusted_files
 from quarterdeck.harness import claude, claude_admission as forms, claude_background as background
 from quarterdeck.harness import claude_eligibility as eligibility
 from quarterdeck.harness import claude_qualification_evidence as evidence
@@ -201,11 +201,50 @@ def write(path, rows, mode='w'):
         stream.writelines(json.dumps(entry) + '\n' for entry in rows)
 
 
-def recorded(folder, root, child):
+def journal(path, version=VERSION):
+    """The seat's trusted launch evidence, honest to the record's release: one launch, of VERSION, joined to this
+    record before its first row (launch.json, the record pointer and the launch journal), as the service writes it."""
+    folder = path.parents[5] / 'trusted' / 'quill'
+    folder.mkdir(parents=True, exist_ok=True)
+    launched = (AT - timedelta(seconds=30)).isoformat()
+    (folder / trusted_files.LAUNCH).write_text(json.dumps(dict(
+        pane='%7', pid=4243, at=launched, pool='pool-elm', resume=SESSION,
+        argv=['/synthetic/claude', '--resume', SESSION], version=version, harness='claude')))
+    (folder / trusted_files.RECORD).write_text(f'{path}\n')
+    (folder / trusted_files.LAUNCHES).write_text(json.dumps(dict(record=str(path), at=launched, pool='pool-elm',
+                                                                 harness='claude')) + '\n')
+
+
+def recorded(folder, root, child, *, launched=True):
     path = record_path(folder)
     write(path, root)
     write(path.with_suffix('') / 'subagents' / f'agent-{CHILD}.jsonl', child)
+    if launched:
+        journal(path)
     return path
+
+
+# The launch scope. Every settlement resting on its own slot also needs its whole consumption inside one launch of the
+# seat's journal (claude.py's expiry check). At this change's tip the reader reads that journal unbound
+# (monitor_launch_scope), which refuses an honest 2.1.358 launch: so each settled notice reads queue_error, its one hold
+# consumption-launch-unproved, and tools unknown. That is the cause the next change in this stack removes, the launch
+# scope of finished-child consumption spans; at its tip LAUNCH_SCOPE is true and the same cases settle whole.
+LAUNCH_SCOPE = False
+LAUNCH_HOLD = 'task queue: consumption-launch-unproved'
+
+
+def assert_settled(state, *, watch=False):
+    """The settled reading: the queue's own walk empty and every unread predicate but the launch's clear."""
+    assert state.queued == state.consumed == ()
+    assert [tool.name for tool in state.active_tools] == (['Bash'] if watch else [])
+    if LAUNCH_SCOPE:
+        assert predicates(state) == CLEAR and first_failed(state) is None and holds(state) == []
+        assert state.pending_tools == (('Bash',) if watch else ())
+        assert idle.check(state) is None if not watch else idle.check(state).dimension == 'tools-pending'
+    else:
+        assert predicates(state) == {**CLEAR, 'queue_error': UNRESOLVED} and first_failed(state) == 'queue_error'
+        assert holds(state) == [LAUNCH_HOLD]
+        assert state.pending_tools is None and idle.check(state).dimension == 'queue-unknown'
 
 
 def place(root, kind, **match):
@@ -276,13 +315,10 @@ def test_the_notice_settles_once_in_both_orders(tmp_path, order, watch, compact)
     path = recorded(tmp_path, root, child)
     state, turns = claude.read_bound(path, BINDING)
     found = claude.inputs(path, BINDING)
-    assert predicates(state) == CLEAR and first_failed(state) is None
-    assert state.queued == state.consumed == () and holds(state) == list(found.queue_holds) == []
-    assert not {key: count for key, count in found.skip_counts.items() if count}
-    # The child ends once; only the armed watch stays pending.
-    assert state.pending_tools == (('Bash',) if watch else ())
-    assert [tool.name for tool in state.active_tools] == (['Bash'] if watch else [])
-    assert idle.check(state) is None if not watch else idle.check(state).dimension == 'tools-pending'
+    # The child ends once; only the armed watch stays active.
+    assert_settled(state, watch=watch)
+    if LAUNCH_SCOPE:
+        assert list(found.queue_holds) == [] and not {key: count for key, count in found.skip_counts.items() if count}
     # Every turn accounted once, the callback's own included, each with its own steps' usage alone.
     expected = ([3] if watch else []) + [WRITTEN['u-call'] + WRITTEN['u-answer'], WRITTEN['u-cb-answer']]
     assert [turn.tokens.written for turn in turns] == expected
@@ -333,6 +369,7 @@ def test_every_prefix_reads_alike_cold_and_appended(tmp_path, order, watch):
     grown = record_path(tmp_path / 'grown')
     write(grown.with_suffix('') / 'subagents' / f'agent-{CHILD}.jsonl', child)
     write(grown, [])
+    journal(grown)
     enqueue, carried = place(root, 'enqueue'), place(root, 'user', uuid='u-carrier')
     end = place(root, 'turn_duration', uuid='u-cb-dur')
     for number, entry in enumerate(root, 1):
@@ -346,7 +383,7 @@ def test_every_prefix_reads_alike_cold_and_appended(tmp_path, order, watch):
             assert state.queued == () and holds(state) == [f'task queue: {CONSUMPTION}']
             assert state.turn_open is True
         elif number >= end:
-            assert predicates(state) == CLEAR and holds(state) == []
+            assert_settled(state, watch=watch)
 
 
 @pytest.mark.parametrize('order', ORDERS)
@@ -361,7 +398,7 @@ def test_a_partially_written_carrier_waits_and_then_settles(tmp_path, order):
     with path.open('a') as stream:
         stream.write('\n' + ''.join(json.dumps(entry) + '\n' for entry in root[carried:]))
     state, _ = claude.read_bound(path, BINDING)
-    assert predicates(state) == CLEAR and state.pending_tools == ()
+    assert_settled(state)
 
 
 def variant(order, change):
@@ -448,7 +485,7 @@ HELD = [
     ('wrong-role', ('intervening',), None), ('repeated-notice', ORDERS, None),
     ('boundary-before-enqueue', ('direct',), True), ('other-session', ORDERS, None),
     ('carrier-version', ORDERS, None), ('malformed-claim', ORDERS, True),
-    ('malformed-carrier-version', ORDERS, None), ('crossed-source', ORDERS, True), ('calling-role', ORDERS, None),
+    ('malformed-carrier-version', ORDERS, None), ('crossed-source', ('direct',), True), ('calling-role', ORDERS, None),
     ('early-result', ORDERS, True), ('off-chain-tip', ('intervening',), None),
     ('wrong-version-tip', ('intervening',), None), ('unrelated-duration', ('direct',), True),
     ('row-after-end', ('direct',), True), ('call-row-extra', ORDERS, True),
@@ -462,7 +499,42 @@ def test_an_own_row_on_the_chain_before_the_answer_still_settles(tmp_path, order
     root.insert(index['u-result'] + 1, attachment(2.5, 'u-on', 'u-result'))
     root[index['u-answer'] + 1]['parentUuid'] = 'u-on'
     state, _ = claude.read_bound(recorded(tmp_path, root, child), BINDING)
-    assert predicates(state) == CLEAR and holds(state) == [] and state.active_tools == ()
+    assert_settled(state)
+
+
+def test_a_crossed_result_source_in_the_intervening_order_holds_at_its_still_open_call(tmp_path):
+    """The Agent result names another row as its source than its parent, the calling row. So the queue's call
+    tracking (_note_calls) never closes that call, and the launching turn still has a call open when its last answer
+    comes. _prior_answer refuses an answer while any call of the turn is open, so the answer is an intervening turn
+    and the notice is held there, before any carrier or Agent join is read. That is the right hold: a turn whose call
+    never returned has not finished, whatever answer follows it."""
+    root, child = variant('intervening', 'crossed-source')
+    answer_at = place(root, 'assistant', uuid='u-answer')
+    path = recorded(tmp_path / 'before-answer', root[:answer_at - 1], child)
+    before = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING).task_queue
+    assert before.open_calls == {'u-call': {CALL}} and before.pending is not None and before.pending.child
+    path = recorded(tmp_path, root, child)
+    reader = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING)
+    slot = reader.task_queue.ledger.unique(notice())
+    assert reader.task_queue.raises[0] == ('intervening-turn', slot, answer_at)
+    state, _ = claude.read_bound(path, BINDING)
+    assert predicates(state) == {**CLEAR, 'queue_error': UNRESOLVED} and state.queued == ()
+    assert holds(state) == ['task queue: intervening-turn, recorded-carrier-unmatched']
+    assert not any(OWNER in line for line in holds(state))
+
+
+@pytest.mark.parametrize('order', ORDERS)
+def test_without_the_seats_launch_journal_the_settled_notice_holds_on_the_launch_proof(tmp_path, order):
+    """The launch rule, shown: the queue's own walk settles (no cause of its own), but with no trusted launch
+    journal its consumption lies in no launch, so the reading holds as consumption-launch-unproved, at this tip and
+    after the launch scope alike."""
+    root, child = build(order)
+    path = recorded(tmp_path, root, child, launched=False)
+    tasks = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING).task_queue
+    assert tasks.causes == set() and tasks.holds == {} and tasks.pending is None
+    state, _ = claude.read_bound(path, BINDING)
+    assert predicates(state) == {**CLEAR, 'queue_error': UNRESOLVED} and state.queued == ()
+    assert holds(state) == [LAUNCH_HOLD] and state.pending_tools is None and state.active_tools == ()
 
 
 @pytest.mark.parametrize('order, change, owner', [(order, change, owner) for change, orders, owner in HELD
@@ -506,7 +578,7 @@ def test_later_evidence_takes_a_settled_join_away_in_both_readings(tmp_path, ord
     root, child = build(order)
     path = recorded(tmp_path, root, child)
     settled, _ = claude.read_bound(path, BINDING)
-    assert predicates(settled) == CLEAR
+    assert_settled(settled)
     write(path, later(change), 'a')
     state, turns = claude.read_bound(path, BINDING)
     assert state.queue_error is not None and any(OWNER in line for line in holds(state))
@@ -560,16 +632,29 @@ def test_an_independent_queue_error_after_the_settled_notice_stays_its_own(tmp_p
     assert state.queued == () and state.active_tools == ()
 
 
+@pytest.mark.parametrize('order', ORDERS)
+def test_without_the_child_gate_the_notice_stays_held(tmp_path, order):
+    root, child = build(order)
+    state, _ = claude.read_bound(recorded(tmp_path, root, child), eligibility.Binding(VERSION, '0' * 64,
+                                                                                     GATES - {'child'}))
+    assert first_failed(state) in ('queued', 'queue_error')
+
+
 @pytest.mark.parametrize('binding', [
-    eligibility.Binding(VERSION, '0' * 64, GATES - {'child'}),
     eligibility.Binding(VERSION, '0' * 64, GATES - {'watch'}),
     eligibility.Binding('2.1.355', '0' * 64, GATES),
-], ids=['no-child-gate', 'no-watch-gate', 'other-release'])
+], ids=['no-watch-gate', 'other-release'])
 @pytest.mark.parametrize('order', ORDERS)
-def test_without_both_gates_on_its_release_nothing_settles(tmp_path, order, binding):
+def test_characterisation_only_the_unchanged_base_without_the_watch_gate(tmp_path, order, binding):
+    """A characterisation of the unchanged base reader, not approved behaviour. Without the watch gate on its
+    release (a binding that lacks it, or one for another release), the private walk never reads 2.1.358 queue rows,
+    nothing of this change engages, and the ordinary reader takes the notice by its text: every unread predicate is
+    clear and nothing is queued, while the Agent is still read as active and the tools do not read rest. No 2.1.358
+    admission yields such a binding; whether the base should hold here is a separate question."""
     root, child = build(order)
     state, _ = claude.read_bound(recorded(tmp_path, root, child), binding)
-    assert first_failed(state) in ('queued', 'queue_error')
+    assert predicates(state) == CLEAR and first_failed(state) is None and state.queued == ()
+    assert 'Agent' in [tool.name for tool in state.active_tools] and state.pending_tools != ()
 
 
 @pytest.mark.parametrize('order', ORDERS)
@@ -577,8 +662,8 @@ def test_real_input_after_the_settled_notice_stays_its_own(tmp_path, order):
     root, child = build(order)
     root.append(queue('enqueue', 40, content=FOLLOW_UP))
     state, _ = claude.read_bound(recorded(tmp_path, root, child), BINDING)
-    assert state.queued == (FOLLOW_UP,) and first_failed(state) == 'queued'
-    assert state.active_tools == () and state.pending_tools == ()
+    assert state.queued == (FOLLOW_UP,) and first_failed(state) == 'queued' and state.active_tools == ()
+    assert (state.pending_tools, holds(state)) == (((), []) if LAUNCH_SCOPE else (None, [LAUNCH_HOLD]))
 
 
 @pytest.mark.parametrize('order', ORDERS)
@@ -609,4 +694,4 @@ def test_the_independent_child_judgment_and_the_reader_now_agree(tmp_path, order
     judge.rows(root)
     assert evidence._child(chain, data, {'version': VERSION, 'at': stamp(-1)}, root, judge) is True
     state, _ = claude.read_bound(recorded(tmp_path, root, child), BINDING)
-    assert state.active_tools == () and state.queued == () and predicates(state) == CLEAR
+    assert_settled(state)
