@@ -3,6 +3,8 @@
 import re
 
 _MISSING = 'no reason recorded'
+_UNKNOWN_CAUSE = 'unrecognized cause'
+_UNKNOWN_ERROR = 'unrecognized queue error'
 _GENERIC = 'task notification queue unresolved'
 _GROUPED = 'grouped restart unread'
 _MONITOR = 'monitor callback: launch unproved'
@@ -10,6 +12,8 @@ _ERRORS = {
     _GENERIC, _GROUPED, _MONITOR, 'the stopped notice of a task the previous process left running',
     'popAll identity unresolved', 'unknown queue operation', 'input or turn completion unproved',
 }
+
+_RECEIPT_ERRORS = _ERRORS | {'queued input text not recorded', 'malformed input row'}
 
 # Only the fixed words emitted by the readers. Unknown extensions do not become display text.
 _TASK = {
@@ -35,33 +39,33 @@ _RELAUNCH = re.compile(
     r'(?:, (?:launch-boundary-unproved|evidence-at-or-after-boundary))?'
     r'(?:, undated-evidence)?(?:, task-evidence-unproved)?)\))?')
 
-
-def _known(family, cause):
-    if family == 'task queue':
-        return cause in _TASK
-    if family == 'stopped notice':
-        return re.fullmatch(r'carrier-unsettled \([1-9][0-9]*\)', cause)
-    if family == 'Bash relaunch':
-        return _RELAUNCH.fullmatch(cause)
-    if family == 'watch completion':
-        return _COMPLETION.fullmatch(cause)
-    return family == 'grouped restart' and cause == 'grouped-restart-unproved'
+_FAMILIES = {
+    'task queue': _TASK.__contains__,
+    'stopped notice': re.compile(r'carrier-unsettled \([1-9][0-9]*\)').fullmatch,
+    'Bash relaunch': _RELAUNCH.fullmatch,
+    'watch completion': _COMPLETION.fullmatch,
+    'grouped restart': lambda cause: cause == 'grouped-restart-unproved',
+}
 
 
 def holds(lines):
-    """Preserve reader order and secondary causes, including relaunch evidence within parentheses."""
+    """Keep each recorded position, including unfamiliar causes and families."""
+    if not isinstance(lines, (tuple, list)):
+        return () if lines is None else (_UNKNOWN_CAUSE,)
     result = []
-    for line in lines if isinstance(lines, (tuple, list)) else ():
+    for line in lines:
         if not isinstance(line, str):
+            result.append(_UNKNOWN_CAUSE)
             continue
         if line == _GROUPED:
             result.append(line)
             continue
         family, _, text = line.partition(': ')
         parts = re.split(r', (?![^()]*\))', text) if family == 'Bash relaunch' else text.split(', ')
-        known = [part for part in parts if _known(family, part)]
-        if known:
-            result.append(f'{family}: {", ".join(known)}')
+        known = _FAMILIES.get(family)
+        labels = [part if known and known(part) else _UNKNOWN_CAUSE for part in parts]
+        prefix = f'{family}: ' if known else ''
+        result.append(prefix + ', '.join(labels))
     return tuple(result)
 
 
@@ -69,13 +73,30 @@ def reason(error, details, *, full=False):
     """A specific queue error takes precedence. For a generic one use the first recorded detail."""
     if not error:
         return None
-    head, _, suffix = error.partition(' + ') if isinstance(error, str) else ('', '', '')
-    label = head if head in _ERRORS else ''
-    if suffix == _GROUPED:
-        label = f'{label} + {_GROUPED}' if label else _GROUPED
+    heads = error.split(' + ') if isinstance(error, str) else [None]
+    label = ' + '.join(head if head in _ERRORS else _UNKNOWN_ERROR for head in heads)
     if full and details:
-        return ' · '.join(filter(None, (label, *details)))
-    if label and label != _GENERIC:
+        return ' · '.join((label, *details))
+    if label != _GENERIC:
         return label
     first = details[0].partition(' (')[0].partition(', ')[0] if details else _MISSING
-    return f'{label} · {first}' if label else first
+    return f'{label} · {first}'
+
+
+def receipt(skips):
+    """Sanitize the queue parts of the display copy, including both views of a skipped input."""
+    def show(item):
+        if item.get('kind') != 'queue-operation':
+            return item
+        word = item.get('reason')
+        if isinstance(word, str) and word in _RECEIPT_ERRORS:
+            return item
+        return dict(item, reason=_UNKNOWN_ERROR)
+
+    shown = dict(skips)
+    if 'queue_holds' in skips:
+        shown['queue_holds'] = list(holds(skips['queue_holds']))
+    for key in ('counts', 'examples'):
+        if key in skips:
+            shown[key] = [show(item) for item in skips[key]]
+    return shown

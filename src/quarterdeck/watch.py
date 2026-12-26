@@ -706,8 +706,8 @@ def seat_reading(seat: Seat | UnresolvedSeat) -> dict:
         holds = queue_display.holds(getattr(state, 'queue_holds', ()))
         fields = dict(queue_holds=holds) if hasattr(state, 'queue_holds') else {}
         state = replace(state, queue_error=queue_display.reason(state.queue_error, holds, full=True), **fields)
-    if skips and 'queue_holds' in skips:
-        skips = dict(skips, queue_holds=list(queue_display.holds(skips['queue_holds'])))
+    if skips:
+        skips = queue_display.receipt(skips)
     return {"seat": r, "record": record, "state": state, "record_error": error, "tools": tools, "own_watch": own_watch,
             "requests": request_queue.pending(seat.ship.runtime, seat.name),
             "receipt_skips": skips, "receipt_error": receipt_error,

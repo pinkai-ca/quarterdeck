@@ -25,7 +25,9 @@ The status table and named watch say `Messages go through the inbox watch` for t
 | refused/failed | Ended turn with a reader-recognized failure kind/code; never relabel it idle. |
 | unknown | The reader could not establish activity, including an unreadable saved record pointer. |
 
-An unknown queue in private status or watch keeps its reader's specific reason. For a generic task notification error, the activity row and crew alert give the first recognized hold in reader order. For example, `task queue: early-watch-binding-unproved` says which binding the reader could not prove. With no recognized cause they say `no reason recorded`. The detailed watch and crew diagnostics retain additional recognized causes. A person's activity row uses the reading already in hand, with no extra queue check. These display labels give no evidence of rest or delivery.
+Private status and watch keep a specific queue error first. For a generic task notification error the activity row and crew alert show the first hold in reader order. A new cause appears as `unrecognized cause` in its original position, even ahead of a known cause. An unfamiliar family name is withheld. An unfamiliar error head appears as `unrecognized queue error`. Only a generic error without a recorded cause says `no reason recorded`.
+
+The detailed watch, receipt holds and crew diagnostics keep the remaining causes in order. Both text and structured output use these fixed labels. A person's activity row uses the reading already in hand, with no extra queue check. These display labels give no evidence of rest or delivery.
 
 The door is open only with a known empty box and no obstruction, including a working program that can queue. Obstruction names what clears it: a known dismissible notice, time for startup/limits/nonqueueing work, or a person for a draft/login/unknown dialog. A recognized blank/startup frame reads `starting, waiting for the input box` without a key; missing UI on an unfamiliar nonblank screen still needs a person. Startup never overrides recorded activity.
 
