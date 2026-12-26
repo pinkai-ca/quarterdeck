@@ -25,6 +25,8 @@ The status table and named watch say `Messages go through the inbox watch` for t
 | refused/failed | Ended turn with a reader-recognized failure kind/code; never relabel it idle. |
 | unknown | The reader could not establish activity, including an unreadable saved record pointer. |
 
+An unknown queue in private status or watch keeps its reader's specific reason. For a generic task notification error, the activity row and crew alert give the first recognized hold in reader order. For example, `task queue: early-watch-binding-unproved` says which binding the reader could not prove. With no recognized cause they say `no reason recorded`. The detailed watch and crew diagnostics retain additional recognized causes. A person's activity row uses the reading already in hand, with no extra queue check. These display labels give no evidence of rest or delivery.
+
 The door is open only with a known empty box and no obstruction, including a working program that can queue. Obstruction names what clears it: a known dismissible notice, time for startup/limits/nonqueueing work, or a person for a draft/login/unknown dialog. A recognized blank/startup frame reads `starting, waiting for the input box` without a key; missing UI on an unfamiliar nonblank screen still needs a person. Startup never overrides recorded activity.
 
 The measured provider-wait menu on Codex 0.166.0 reads `working, waiting on the provider`. Delivery waits for the composer to return. The door and framework controls leave every menu choice alone. The alarm names the wait once it has stood on the same launch for the ordinary ten-minute stall bound. The first observation is saved with the alarm and survives a service restart. A different launch or a different screen ends that observation.

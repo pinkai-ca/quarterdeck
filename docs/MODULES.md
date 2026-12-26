@@ -135,6 +135,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `opencode_record.py` | the OpenCode database read session by session: the latest root session is the seat's, and a task's child sessions are accounted on their own |
 | `operational_models.py` | model names and footer compatibility measured per program release, for status and model-mismatch comparisons only; no record reader imports it |
 | `pi_responses.ts` | Pi's packaged launch hook that caps OpenAI Responses requests for the selected endpoint pool |
+| `queue_display.py` | fixed reasons for unknown queues in private status and watch, with the first recorded cause in the summary and additional causes in the details |
 | `queue_witness.py` | where each program keeps the input that waits in it, for the hand's input proof (`end_proof.py`): record and screen, screen only, Codex 0.166.0's and 0.177.1's preview on its executable proved by its bytes, each release by its own digest, or unknown, which holds; imported by no record reader |
 | `resume_target.py` | launch-only conversation identity from an already joined record, including bounded identity reads of oversized records |
 | `session_markers.py` | what each program sets on every command it runs, measured names only: the markers of the program, its home variables and its process marker, for `post_sender.py`; in no reader's stamp set |

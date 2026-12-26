@@ -26,7 +26,7 @@ from . import press_outcome, delivery_hold, handoff_refresh, keyfile, override_s
 from . import post_retirement, accounting_health, acts, check_outcome, credential, idle, ledger, move_hold, server_recovery, pending as pending_delivery, post, post_dir, program_use, providers, quota, record_owner, recovery, request_queue, servicectl as service
 from .door import PROVIDER_WAIT_ALARM, Door, Reading
 from .harness.capabilities import provider_wait_reader, selection_label
-from .harness import admission_keys, operational_models, reading_scope, scratch as scratchmod
+from .harness import admission_keys, operational_models, queue_display, reading_scope, scratch as scratchmod
 from .harness.base import record_fingerprint
 from . import disposable_lease, pool_plan, resting_failover
 from .provenance import owning_launch_evidence
@@ -104,12 +104,13 @@ def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activi
         state = seat.harness.state(join.record)
     except OSError as error:
         return Activity("unknown", f"record unreadable: {error}")
-    queue_detail = f"queue unknown: {state.queue_error}" if state.queue_error else ""
+    reason = queue_display.reason(state.queue_error, queue_display.holds(getattr(state, 'queue_holds', ())))
+    queue_detail = f"queue unknown: {reason}" if reason else ""
     if state.failure is not None and state.turn_open is False:  # law: record-first -- an error is never plain idle
         from .harness.types import AUTHENTICATION
         if state.failure.kind == AUTHENTICATION:
             from .auth_failure import detail
-            return Activity(AUTHENTICATION, detail(seat, state.failure))
+            return Activity(AUTHENTICATION, " · ".join(filter(None, (detail(seat, state.failure), queue_detail))))
         from .turn_failure import REFUSAL, TURN_REFUSAL, describe
         queued = f"{len(state.queued)} queued" if state.queued else ""
         shown = {REFUSAL: "refused", TURN_REFUSAL: REFUSED_TURN}.get(state.failure.kind, "failed")
@@ -121,7 +122,7 @@ def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activi
         return Activity('needs a human', 'native question tool; ask through qd post question' +
                         (f" · {queue_detail}" if queue_detail else ""))
     if state.turn_open is False:
-        if 'grouped restart unread' in queue_detail:
+        if isinstance(state.queue_error, str) and 'grouped restart unread' in state.queue_error:
             return Activity("unknown", queue_detail)
         return Activity("idle", queue_detail or (f"{len(state.queued)} queued" if state.queued else ""))
     where = f"in {state.open_tool} {_ago(state.open_tool_since, now)}".rstrip() if state.open_tool else ""
@@ -700,9 +701,13 @@ def seat_reading(seat: Seat | UnresolvedSeat) -> dict:
             receipt_error = str(failure)
     screen = Door(seat).screen()
     tools, own_watch = tool_reading(seat, state, screen)
-    if queue_holds := getattr(state, 'queue_holds', ()):
-        detail = ' · '.join(queue_holds)
-        state = replace(state, queue_error=f'{state.queue_error} · {detail}')
+    # Only the display copy is decorated. The tool proof above sees the original reader state.
+    if getattr(state, 'queue_error', None) or getattr(state, 'queue_holds', ()):
+        holds = queue_display.holds(getattr(state, 'queue_holds', ()))
+        fields = dict(queue_holds=holds) if hasattr(state, 'queue_holds') else {}
+        state = replace(state, queue_error=queue_display.reason(state.queue_error, holds, full=True), **fields)
+    if skips and 'queue_holds' in skips:
+        skips = dict(skips, queue_holds=list(queue_display.holds(skips['queue_holds'])))
     return {"seat": r, "record": record, "state": state, "record_error": error, "tools": tools, "own_watch": own_watch,
             "requests": request_queue.pending(seat.ship.runtime, seat.name),
             "receipt_skips": skips, "receipt_error": receipt_error,
@@ -1561,13 +1566,14 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
                 except OSError:
                     pass  # ordinary unreadable-record reporting remains independent
                 else:
-                    if state.queue_error:
-                        ops.append(('queue_unknown', f"{name}: queue unknown: {state.queue_error}", 'append'))
+                    holds = queue_display.holds(getattr(state, 'queue_holds', ()))
+                    if reason := queue_display.reason(state.queue_error, holds):
+                        ops.append(('queue_unknown', f"{name}: queue unknown: {reason}", 'append'))
                     if held := getattr(state, 'error_hold', None):
                         # An unmeasured provider error form holds the seat by name: a human decides it.
                         ops.append(('needs_human', name, 'once'))
                         ops.append(('seat_holds', f"{name}: {held}", 'append'))  # law: nothing-waits-silently
-                    if holds := getattr(state, 'queue_holds', ()):
+                    if holds:
                         ops.append(('queue_diagnostics', dict(seat=name, holds=holds), 'append'))
                     if unrecorded := getattr(state, 'unrecorded_hold', None):
                         ops.append(('seat_holds', f"{name}: {unrecorded}", 'append'))  # law: nothing-waits-silently
