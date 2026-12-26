@@ -52,7 +52,11 @@ REFUSED_CODES = ('event-unreadable', 'not-pre-tool-use', 'arguments-not-object',
                  'restart-closed', 'restart-mode', 'restart-claimed', 'bash-command',
                  'task-stop-closed', 'task-stop-mode', 'task-stop-claimed',
                  'child-closed', 'child-prompt', 'child-mode', 'child-claimed', 'tool-not-admitted',
-                 'task-search-closed', 'task-search-mode', 'task-search-claimed')
+                 'task-search-closed', 'task-search-mode', 'task-search-claimed', 'hook-error')
+# Any failure the hook did not foresee, anywhere in reading, deciding or noting: the call is refused (exit 2), and the
+# refusal noted under this code where the log can still be written. Claude Code blocks a pre-tool call on exit 2 alone;
+# any other failure would let the call through.
+HOOK_ERROR = 'hook-error'
 
 
 def _gate(marker, mode, claimed, code):
@@ -219,18 +223,35 @@ def statusline(workspace, command):
 def main():
     if len(sys.argv) > 4 and sys.argv[1] == STATUSLINE and sys.argv[3] == '--':
         return statusline(Path(sys.argv[2]), sys.argv[4:])
+    try:
+        return pre_tool()
+    except BaseException:  # noqa: BLE001  whatever fails, the guard's own noting included: the call stays refused
+        return 2
+
+
+def pre_tool():
+    """The pre-tool decision: 0 only for a call decide() admits and every step after it completed; 2 otherwise."""
     workspace = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     name, verdict, code = None, False, 'event-unreadable'
     try:
         raw = sys.stdin.buffer.read(64 * 1024 + 1)
         if len(sys.argv) <= 3 and len(raw) <= 64 * 1024:
-            event = json.loads(raw)
+            event = json.loads(raw)  # RecursionError, should a nesting ever pass the interpreter's depth: unreadable
             name = event.get('tool_name')
             verdict, code = decide(workspace, event, *sys.argv[2:])
-    except (OSError, ValueError, AttributeError, IndexError, TypeError):
+    except (OSError, ValueError, AttributeError, IndexError, TypeError, RecursionError):
         verdict = False
+    except BaseException:  # noqa: BLE001
+        verdict, code = False, HOOK_ERROR
     if workspace is not None:
-        note(workspace, name, verdict, code)
+        try:
+            note(workspace, name, verdict, code)  # its own foreseen trouble changes no decision, as before
+        except BaseException:  # noqa: BLE001
+            verdict = False
+            try:
+                note(workspace, name, False, HOOK_ERROR)
+            except BaseException:  # noqa: BLE001
+                pass
     return 0 if verdict else 2  # 2: the native pre-tool hook result that blocks the call
 
 
