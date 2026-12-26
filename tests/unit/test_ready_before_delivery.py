@@ -67,6 +67,12 @@ OPEN_TURN = 'its turn is open or its record cannot be read'
 SCREEN_HOLDS = 'its screen cannot be read, or shows a turn'
 
 
+def act_refusal(request, reason):
+    """The counted act's whole refusal for this crew seat, as its first check words it (handoff_refresh.first_check),
+    built here from the fixture's seat name and the request, never read back from the code under test."""
+    return f'refused: worker: not started fresh on request {request.id}: {reason}; nothing was ended'
+
+
 def lifecycle_component(w, request, hand):
     """The lifecycle hold alone, as the counted threshold route consults it near its end (handoff_refresh._check):
     with that route's own published set, the threshold request and its handoff. It proves this component only: _check
@@ -77,7 +83,8 @@ def lifecycle_component(w, request, hand):
 def counted_decision(w):
     """The counted manual fresh start's own read-only decision, as qd fresh's verdict reaches it (Seat._fresh_verdict):
     the selection (explicit_handoff), then the act's first check (handoff_refresh.first_check) with an acting that
-    names the selected handoff, a direct caller. ((request, handoff, owner) or None, the first refusal or None).
+    names the selected handoff, a direct caller. ((request, handoff, owner) or None, the act's whole first refusal,
+    as first_check returns it, or None).
     Nothing is claimed, saved or spent."""
     from types import SimpleNamespace as Acting
     store = post.Store(w.runtime)
@@ -99,11 +106,13 @@ def housekeeping(w, request, hand):
     data = journal(w)
     report = post.Message.from_json(data['attestation']['report'])
     assert data['attestation']['report'] in data['intents'] and w.store.get(report.id) == report
-    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), OPEN_TURN), 'the first decision: its turn'
+    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), act_refusal(request, OPEN_TURN)), \
+        'the first decision: its turn'
     assert lifecycle_component(w, request, hand) == UNFINISHED, 'the component alone, before housekeeping'
     w.svc.compactions()
     assert journal(w)['intents'] == [] and w.store.get(report.id) == report and not w.calls
-    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), OPEN_TURN), 'still its turn after it'
+    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), act_refusal(request, OPEN_TURN)), \
+        'still its turn after it'
     assert handoff_refresh.records(w.runtime) == [], 'the checks spend no use'
     return lifecycle_component(w, request, hand)
 
@@ -192,7 +201,7 @@ def test_the_first_proved_rest_starts_before_the_next_delivery_on_its_own_handof
     assert to_ship(w) == [] and handoff_refresh.records(w.runtime) == [], 'no wake, no use, nothing spent'
     assert data['reserved'] == hand.id and hand.id not in data['used']
     # The timed closure, the screen still holding: the counted route's first decision is its screen, before any hold.
-    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), SCREEN_HOLDS)
+    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), act_refusal(request, SCREEN_HOLDS))
     assert handoff_refresh.records(w.runtime) == [] and not w.calls
     assert compaction.valid_binding(w.seat, journal(w), compaction.current(w.seat)[1],
                                     journal(w)['attestation']['binding']), 'the held post never staled it'
@@ -670,7 +679,7 @@ def test_a_subjectless_threshold_request_starts_by_its_own_route_once_without_a_
     unmeasured(w, monkeypatch)
     # The timed closure beside the unmeasured sign, before the pass: the counted route reads its own screen, which
     # does not show rest, and refuses on that before any hold; the automatic route's record proof is its own.
-    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), SCREEN_HOLDS)
+    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), act_refusal(request, SCREEN_HOLDS))
     assert handoff_refresh.records(w.runtime) == [] and not w.calls
     w.svc.compactions()
     assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
