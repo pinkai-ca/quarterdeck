@@ -127,7 +127,12 @@ def test_a_refusal_leaves_other_or_running_delivery_holds_unchanged(ship, tmux, 
                                                 handoff=case.handoff.id, phase='starting', at=post.now().isoformat(),
                                                 launch=compaction.key_for(case.seat.launched())))
     case.state = replace(case.state, turn_open=True)
-    assert queue_refresh(case, order.id).startswith('refused:')
+    said = queue_refresh(case, order.id)
+    if other == 'starting':  # another act's start still under way: never an absolute refusal while it may land
+        assert said.startswith('unknown:'), said
+        assert said.rstrip('\n').split('\n')[-1].startswith(handoff_refresh.SUBMISSION_REFUSED), said
+    else:
+        assert said.startswith('refused:'), said
     assert delivery_hold.load(ship.runtime, case.name) == data
     assert watch.facts(ship, tmux).delivery_holds == [delivery_hold.LINE.format(seat=case.name)]
 

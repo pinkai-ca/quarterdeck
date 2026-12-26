@@ -111,7 +111,16 @@ def test_a_counting_handoff_starts_the_seat_fresh_once_with_that_handoff(ship, t
         assert any('starts fresh now' in body and case.handoff.id in body and 'may be lost' in body for body in desk)
         assert any('started fresh (its fresh start began at ' in body and '; its handoff is not yet confirmed' in body for body in desk)
     assert all('synthetic handoff' not in body for body in desk), 'no handoff content in a notice'
-    assert 'refused' in case.act() and len(case.uses()) == 1, 'one use: the same request never starts it again'
+    again = case.act()  # another submission on the same order, already started: its outcome is that start
+    lines = again.split('\n')
+    assert lines[0] == handoff_refresh.taken_line(name, case.order.id), again
+    assert lines[-1].startswith(handoff_refresh.SUBMISSION_REFUSED) and 'already used' in lines[-1], again
+    assert len(case.uses()) == 1, 'one use: the same request never starts it again'
+    monkeypatch.setattr(cli.service, 'alive', lambda runtime: True)
+    monkeypatch.setattr(cli.service, 'request', lambda *args, **kwargs: again)
+    args = cli.argparse.Namespace(ship=str(ship.folder), seat=name, order=case.order.id, why='compactions',
+                                  request_text=False)
+    assert cli.cmd_refresh(args) == again and args.exit_code == 0, 'the order started; this submission did nothing'
 
 
 @pytest.mark.parametrize('lifted', ['queue unknown', 'queued input', 'tools unknown', 'own watch running', 'box text'])

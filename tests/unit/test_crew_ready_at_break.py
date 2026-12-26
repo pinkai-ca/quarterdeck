@@ -1554,6 +1554,9 @@ def test_the_act_refuses_what_it_was_not_filed_for(crew):
     w.source[0].begin('Synthetic later work')  # a later turn before the commit
     w.source[0].finish()
     assert handoff_refresh._requested_problem(w.seat, w.store, request.id, bound) is not None
+    # The act as the service dispatches it: its own queued request and a fresh filing time, so that it reaches the
+    # requested route's own refusal (never the take-up window's) and its own filing is not taken for another's.
+    w.svc.request_path, w.svc.request_metadata = path, {'created_at': post.now().isoformat()}
     assert handoff_refresh.act(w.svc, dict(seat=w.seat.name, order=request.id, why='requested', asker='systems',
                                            issuer='systems', report=report.id)).startswith('refused:')
 
