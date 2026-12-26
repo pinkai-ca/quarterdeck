@@ -275,7 +275,15 @@ def test_provider_key_round_trip_with_stand_in(case, tmp_path, tmux, monkeypatch
         else:
             assert current.launched().resume is None
             opening = current.launched().argv[current.launched().argv.index('--first') + 1]
-            assert handoff.body in opening and work.id in opening
+            # The return carries exactly the handoff its newest proved report names, the renewal; the first note, a
+            # self-order on no request, is carried as an index line only, as at the move above.
+            assert renewed, 'the renewal was posted from the seat\'s turn'
+            renewal = renewed[-1]
+            assert (renewal.body != handoff.body and renewal.body not in handoff.body
+                    and handoff.body not in renewal.body), 'the two bodies tell typed from indexed apart'
+            assert renewal.body in opening, 'the proved renewal is typed whole'
+            assert handoff.id in opening and handoff.body not in opening, 'the first note is indexed, not typed'
+            assert work.id in opening
             assert sum('started a new conversation because the synthetic conversation has a different route.'
                        in report for report in reports) == 2
         assert watch.service_holds(ship.runtime) == []
