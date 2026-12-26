@@ -507,20 +507,35 @@ def test_a_crossed_result_source_in_the_intervening_order_holds_at_its_still_ope
     tracking (_note_calls) never closes that call, and the launching turn still has a call open when its last answer
     comes. _prior_answer refuses an answer while any call of the turn is open, so the answer is an intervening turn
     and the notice is held there, before any carrier or Agent join is read. That is the right hold: a turn whose call
-    never returned has not finished, whatever answer follows it."""
+    never returned has not finished, whatever answer follows it.
+
+    Its carrier then comes with no notice pending, so it is held as unmatched. The ledger still follows that carrier
+    on its own release (finished_call_carrier) and, at the callback's duration, proves the slot's whole consumption,
+    which discharges both holds (a discharged hold's evidence is that consumption span). Their spans are not a
+    settled finished child's: they keep the unbound launch scope, which refuses an honest 2.1.358 launch, so the one
+    line left is consumption-launch-unproved. The notice is never settled and the queue stays unresolved."""
     root, child = variant('intervening', 'crossed-source')
     answer_at = place(root, 'assistant', uuid='u-answer')
+    carried = place(root, 'user', uuid='u-carrier')
     path = recorded(tmp_path / 'before-answer', root[:answer_at - 1], child)
     before = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING).task_queue
     assert before.open_calls == {'u-call': {CALL}} and before.pending is not None and before.pending.child
+    path = recorded(tmp_path / 'before-end', root[:place(root, 'turn_duration', uuid='u-cb-dur') - 1], child)
+    open_ = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING).task_queue
+    unproved = open_.ledger.unique(notice())
+    assert not open_.ledger.proved(unproved) and {hold.cause for hold in open_.holds.values()} == {
+        'intervening-turn', 'recorded-carrier-unmatched'} and not any(map(open_.discharged, open_.holds.values()))
     path = recorded(tmp_path, root, child)
     reader = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING)
-    slot = reader.task_queue.ledger.unique(notice())
-    assert reader.task_queue.raises[0] == ('intervening-turn', slot, answer_at)
+    tasks = reader.task_queue
+    slot = tasks.ledger.unique(notice())
+    assert tasks.raises == [('intervening-turn', slot, answer_at), ('recorded-carrier-unmatched', slot, carried)]
+    assert set(tasks.holds) == {('intervening-turn', slot), ('recorded-carrier-unmatched', slot)}
+    assert tasks.ledger.proved(slot) and all(map(tasks.discharged, tasks.holds.values())) and tasks.causes == set()
+    assert tasks.provisional_owners == {} and tasks.expiry_spans() == [tasks.ledger.consumption_span(slot)]
     state, _ = claude.read_bound(path, BINDING)
     assert predicates(state) == {**CLEAR, 'queue_error': UNRESOLVED} and state.queued == ()
-    assert holds(state) == ['task queue: intervening-turn, recorded-carrier-unmatched']
-    assert not any(OWNER in line for line in holds(state))
+    assert holds(state) == [LAUNCH_HOLD]
 
 
 @pytest.mark.parametrize('order', ORDERS)
