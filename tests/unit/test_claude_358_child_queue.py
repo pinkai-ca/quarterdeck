@@ -316,7 +316,7 @@ def test_the_ledger_and_the_child_prove_each_join_from_the_rows(tmp_path, order,
     assert dict(tasks.child_notices) == {CHILD: 1}
     assert dict(tasks.agent_calls) == {CALL: 1} and dict(tasks.agent_results) == {CALL: 1}
     assert tasks.agent_call_rows[CALL] == (datetime.fromisoformat(at(root, 'u-call')['timestamp']),
-                                           place(root, 'assistant', uuid='u-call'))
+                                           place(root, 'assistant', uuid='u-call'), 'u-call')
     assert dict(tasks.agent_claims) == {CHILD: 1} and dict(tasks.agent_outputs) == {OUTPUT: 1}
     assert [launch[:2] for launch in tasks.agent_launches[CHILD]] == [(CALL, OUTPUT)]
     agent = reader.children.agents[CALL]
@@ -406,6 +406,12 @@ def variant(order, change):
         root[index['u-carrier']]['sessionId'] = 'other-session'
     elif change == 'carrier-version':
         root[index['u-carrier']]['version'] = '2.1.355'
+    elif change == 'malformed-carrier-version':
+        root[index['u-carrier']]['version'] = ['2.1.358']
+    elif change == 'crossed-source':  # the result's source names another row than its parent, the calling row
+        root[index['u-result']]['sourceToolAssistantUUID'] = 'u-prompt'
+    elif change == 'calling-role':
+        root[index['u-call']]['message']['role'] = 'user'
     return root, child
 
 
@@ -418,6 +424,7 @@ HELD = [
     ('wrong-role', ('intervening',), None), ('repeated-notice', ORDERS, None),
     ('boundary-before-enqueue', ('direct',), True), ('other-session', ORDERS, None),
     ('carrier-version', ORDERS, None), ('malformed-claim', ORDERS, True),
+    ('malformed-carrier-version', ORDERS, None), ('crossed-source', ORDERS, True), ('calling-role', ORDERS, None),
 ]
 
 

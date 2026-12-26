@@ -1320,7 +1320,8 @@ form only on a reading that binds 2.1.358 for both the child and the watch gates
 (`finished_call_carrier`). It settles only on the measured order with no other row
 between, the ledger's exact head, the one textless dequeue and the one carrier that opened
 the slot. It also needs a one-to-one Agent join from the root rows: one linked async
-launch of that child from the very call named, called and answered once, the child
+launch of that child from the very call named, its result parented to and sourced from
+that call's own assistant row, called and answered once, the child
 claimed once, the output its own, before the enqueue, after any boundary, and the only
 such notice of the child. Once settled, it holds as `finished-child-consumption-unproved`
 until the ledger proves its whole turn. Any other shape, or later evidence that takes the

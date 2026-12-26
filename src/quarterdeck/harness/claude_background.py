@@ -262,7 +262,7 @@ def queued_finished_call(text, version, binding):
     """The finished Agent notice that names its call, as the private queue carries it on a release measured so
     (FINISHED_QUEUE_VERSIONS), where BINDING admits that very release for both the child and the watch gates; else
     None. No other release, form or binding reads it here."""
-    if (version not in FINISHED_QUEUE_VERSIONS or not binding.admits('child', version)
+    if (not isinstance(version, str) or version not in FINISHED_QUEUE_VERSIONS or not binding.admits('child', version)
             or not binding.admits('watch', version)):
         return None
     notice = linked_notice(text, version)
@@ -2253,15 +2253,16 @@ class TaskNoticeQueue:
         if not isinstance(message, dict):
             return False
         content, counted = message.get('content'), False
+        kind, uuid = entry.get('type'), entry.get('uuid')
         own = (linked_root(entry, self.session) and entry.get('version') == self.background.binding.version
-               and dated_row(at, entry) is not None and native_task_id(entry.get('uuid')))
-        if entry.get('type') == 'assistant':
+               and dated_row(at, entry) is not None and native_task_id(uuid) and message.get('role') == kind)
+        if kind == 'assistant':
             for block in content if isinstance(content, list) else ():
                 if (isinstance(block, dict) and block.get('type') == 'tool_use' and block.get('name') == 'Agent'
                         and native_task_id(call := block.get('id'))):
                     self.agent_calls[call] += 1
                     first = own and self.agent_calls[call] == 1
-                    self.agent_call_rows[call] = (at, self.ledger.count) if first else None
+                    self.agent_call_rows[call] = (at, self.ledger.count, uuid) if first else None
                     counted = True
             return counted
         mirror = entry.get('toolUseResult')
@@ -2275,8 +2276,9 @@ class TaskNoticeQueue:
         if not native_task_id(call) or call not in self.agent_calls:
             return counted
         self.agent_results[call] += 1
-        output = mirror.get('outputFile')
-        if (own and native_task_id(child) and isinstance(output, str) and output
+        output, called = mirror.get('outputFile'), self.agent_call_rows.get(call)
+        if (own and native_task_id(child) and isinstance(output, str) and output and called is not None
+                and entry.get('parentUuid') == entry.get('sourceToolAssistantUUID') == called[2]
                 and mirror.get('isAsync') is True and mirror.get('status') == 'async_launched'
                 and result.get('is_error', False) is False):
             self.agent_outputs[output] += 1
