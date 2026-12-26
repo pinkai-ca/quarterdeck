@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import timedelta
 import json
+import shlex
 import sys
 
 import pytest
@@ -212,11 +213,21 @@ def test_provider_key_round_trip_with_stand_in(case, tmp_path, tmux, monkeypatch
             assert f'its fresh start on handoff {unproved.id} is refused' in held, held
             assert fresh_handoff.STALE in held or fresh_handoff.UNPROVED in held, held
             assert Seat(ship, spec, tmux).pool.name == 'key'
-            # The seat posts its handoff and its report from a turn of its own, as the orders count a handoff.
-            renew = ('Renew the handoff for the return.\n'
-                     f'$ h=$(qd post order --to {spec.name} --re {ask.id} "Carry these renewed notes from the synthetic'
-                     ' key." | grep -o "ord-[0-9a-f]*" | head -n 1);'
-                     f' qd post report --to ship --re {ask.id} "Handoff: $h"')
+            # The seat posts its handoff and its report from a turn of its own, as the orders count a handoff: the
+            # stand-in's one tool call writes them during its timed turn. They are built as qd post order --handoff
+            # --to SELF --re ASK and qd post report --re ASK --to ship build them (cli.cmd_post): Store.prepare with
+            # the same kind, sender, recipient, re, subject, due and speed keywords, and the handoff marked with
+            # post.HANDOFF_SPEED. This ship lives only in memory, with no ship file, so qd itself cannot load it and
+            # the drop door cannot file a marked handoff for it (post._eligible_handoff reads the ship file); the
+            # two messages are published by the store's own admitted write instead, the path every filed drop takes.
+            script = ('import dataclasses, pathlib; from quarterdeck import post; '
+                      f's = post.Store(pathlib.Path({str(ship.runtime)!r})); '
+                      f'h = dataclasses.replace(s.prepare("order", {spec.name!r}, {spec.name!r}, '
+                      f'"Carry these renewed notes from the synthetic key.", re={ask.id!r}, subject=None, due=None, '
+                      'speed=None), speed=post.HANDOFF_SPEED); s.write(h); '
+                      f'r = s.prepare("report", {spec.name!r}, post.SHIP, "Handoff: " + h.id, re={ask.id!r}, '
+                      'subject=None, due=None, speed=None); s.write(r)')
+            renew = f'Renew the handoff for the return.\n$ {shlex.quote(sys.executable)} -c {shlex.quote(script)}'
             svc.store.new('order', 'issuer', spec.name, renew)
             deliver_waiting()
             svc.fresh_handoffs()
