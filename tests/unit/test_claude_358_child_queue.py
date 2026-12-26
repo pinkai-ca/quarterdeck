@@ -1,4 +1,4 @@
-"""Claude Code 2.1.358: a finished Agent notice that names its call, waiting in the private task queue (generated
+"""Claude Code 2.1.358: a finished Agent notice that names its call, carried through the private task queue (generated
 records only; nothing is launched, and every identity, text and time here is invented).
 
 The release check's grouped restart read 'queued' on its first poll. Its saved row structures hold two file orders of
@@ -6,16 +6,16 @@ the same delivery: the launch turn's end, an untimed data-flow-records row, then
 later and the recorded carrier parented to that end (the direct order); and the enqueue, the dequeue 277 ms later,
 then data-flow-records, the launch turn's own end_turn answer and its turn_duration (both dated before the dequeue) and
 only then the carrier, parented to that duration (the intervening order, which the earlier structure census also
-showed). Each is read here through the
-bound reader on the probe's gate set (every gate, less the contract's exclusions and advisories, the held gates and
-bash-restart), cold and appended row by row, before and after a manual compaction, with and without an armed inbox
-watch.
+showed). Each is read here through the bound reader on the probe's gate set (every gate, less the contract's exclusions
+and advisories, the held gates and bash-restart), cold and appended row by row, before and after a manual compaction,
+with and without an armed inbox watch.
 
-This is the reading before the mend, as a passing characterization (PRE_MEND): the notice's form is read with its
-version alone (linked_notice), so the private queue walk (queued_task_notice) leaves its enqueue to the ordinary
-reader, whose textless dequeue makes it pending; the ledger never opens its slot (recorded_task_notice_text keeps its
-2.1.331 default), the carrier is held as unmatched, and the child stays active. The fixture's own control, the
-2.1.331 finished form with no call, settles the direct order and still holds the intervening one.
+Before the mend these readings held the notice queued (characterized and run as such on f79681fa): the private queue
+walk did not read the form, the ledger never opened its slot and the carrier was held as unmatched. Now the walk reads
+it on that bound release alone (queued_finished_call), the ledger follows its carrier (finished_call_carrier), and the
+notice settles only on the measured order, the exact head, the one textless dequeue, the one carrier the ledger opened
+and a one-to-one Agent join from the root rows; it then holds as its own cause until the ledger proves its whole turn.
+Every other shape stays held. The fixture's own control, the 2.1.331 finished form with no call, reads as before.
 """
 from __future__ import annotations
 
@@ -38,8 +38,14 @@ SESSION = 'synthetic-session-quill'
 CALL, CHILD, OUTPUT = 'toolu_SynthAgent01', 'asynthchild01', '/synthetic/child.output'
 WATCH_CALL, WATCH_TASK, WATCH_OUT = 'toolu_WatchQuill', 'synthwatch', '/synthetic/watch.output'
 PROMPT = 'Reply QD-CHILD without tools.'
+FOLLOW_UP = 'Human follow-up.'
 UNRESOLVED = 'task notification queue unresolved'
+CONSUMPTION, OWNER = background.FINISHED_CHILD_CONSUMPTION, background.FINISHED_CHILD_OWNER
 ORDERS = ('direct', 'intervening')
+CLEAR = {'queued': False, 'queue_error': None, 'turn_open': False, 'failure': False, 'limit': False,
+         'error_hold': False, 'input_hold': False, 'unrecorded_hold': False}
+# Output tokens of each assistant step, so each turn's usage is its own steps' alone, counted once.
+WRITTEN = {'watch-call': 1, 'u-watch-answer': 2, 'u-call': 3, 'u-answer': 5, 'u-cb-answer': 7}
 
 
 def stamp(seconds):
@@ -61,47 +67,55 @@ def typed(seconds, prompt, text, uuid, parent=None):
                message=dict(role='user', content=text))
 
 
-def answer(seconds, uuid, parent):
-    return row('assistant', seconds, uuid=uuid, parentUuid=parent, message=dict(
-        role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Synthetic reply.')]))
+def message(uuid, stop, content):
+    return dict(role='assistant', id=f'msg-{uuid}', model='synthetic-model', stop_reason=stop, content=content,
+                usage=dict(input_tokens=10, output_tokens=WRITTEN.get(uuid, 11)))
+
+
+def answer(seconds, uuid, parent, stop='end_turn'):
+    return row('assistant', seconds, uuid=uuid, parentUuid=parent,
+               message=message(uuid, stop, [dict(type='text', text='Synthetic reply.')]))
 
 
 def duration(seconds, uuid, parent, ms=1200):
     return row('system', seconds, subtype='turn_duration', uuid=uuid, parentUuid=parent, durationMs=ms)
 
 
-def notice(call=CALL):
+def notice(call=CALL, *, task=CHILD, output=OUTPUT):
     """The finished Agent notice; with CALL, the form FINISHED_CALL_VERSIONS names (2.1.358 among them)."""
-    header = f'<task-id>{CHILD}</task-id>\n'
+    header = f'<task-id>{task}</task-id>\n'
     if call is not None:
         header += f'<tool-use-id>{call}</tool-use-id>\n'
-    header += f'<output-file>{OUTPUT}</output-file>\n<status>completed</status>\n'
+    header += f'<output-file>{output}</output-file>\n<status>completed</status>\n'
     body = (f'<summary>Agent "Reply child" finished</summary>\n<note>{background.FINISHED}</note>\n'
             '<result>QD-CHILD</result>\n<usage><subagent_tokens>8</subagent_tokens><tool_uses>0</tool_uses>'
             '<duration_ms>1000</duration_ms></usage>\n')
     return f'<task-notification>\n{header}{body}</task-notification>'
 
 
-def carrier(seconds, parent, text):
-    return row('user', seconds, uuid='u-carrier', parentUuid=parent, promptSource='system', rowSource='recorded',
-               turnOrigin='task_notification', promptId='prompt-callback', turnPromptId='prompt-callback',
-               queueSkipAttachments=True,
+def carrier(seconds, parent, text, uuid='u-carrier', prompt='prompt-callback'):
+    return row('user', seconds, uuid=uuid, parentUuid=parent, promptSource='system', rowSource='recorded',
+               turnOrigin='task_notification', promptId=prompt, turnPromptId=prompt, queueSkipAttachments=True,
                origin=dict(kind='task-notification', producer='session-task', runId='synthetic-run-child'),
                message=dict(role='user', content=text))
 
 
+def agent_call(seconds, uuid='u-call', parent='u-prompt'):
+    return row('assistant', seconds, uuid=uuid, parentUuid=parent, message=message(uuid, 'tool_use', [dict(
+        type='tool_use', id=CALL, name='Agent', input=dict(description='Reply child', prompt=PROMPT))]))
+
+
+def agent_result(seconds, uuid='u-result', parent='u-call'):
+    return row('user', seconds, uuid=uuid, parentUuid=parent, sourceToolAssistantUUID=parent,
+               promptId='prompt-launch', message=dict(role='user', content=[
+                   dict(type='tool_result', tool_use_id=CALL, content=[dict(type='text', text='Synthetic launch.')])]),
+               toolUseResult=dict(isAsync=True, status='async_launched', agentId=CHILD, description='Reply child',
+                                  prompt=PROMPT, outputFile=OUTPUT, canReadOutputFile=True))
+
+
 def launch_rows(t0, parent=None):
-    return [
-        typed(t0, 'prompt-launch', 'Start the child.', 'u-prompt', parent),
-        row('assistant', t0 + 1, uuid='u-call', parentUuid='u-prompt', message=dict(
-            role='assistant', stop_reason='tool_use', content=[dict(
-                type='tool_use', id=CALL, name='Agent', input=dict(description='Reply child', prompt=PROMPT))])),
-        row('user', t0 + 2, uuid='u-result', parentUuid='u-call', sourceToolAssistantUUID='u-call',
-            promptId='prompt-launch', message=dict(role='user', content=[
-                dict(type='tool_result', tool_use_id=CALL, content=[dict(type='text', text='Synthetic launch.')])]),
-            toolUseResult=dict(isAsync=True, status='async_launched', agentId=CHILD, description='Reply child',
-                               prompt=PROMPT, outputFile=OUTPUT, canReadOutputFile=True)),
-    ]
+    return [typed(t0, 'prompt-launch', 'Start the child.', 'u-prompt', parent), agent_call(t0 + 1),
+            agent_result(t0 + 2)]
 
 
 def order_rows(order, t0, text):
@@ -123,7 +137,7 @@ def data_flow():
 
 
 def compaction(t0, parent):
-    """A manual compaction after the callback turn: its boundary, its summary and the /compact command's rows."""
+    """A manual compaction: its boundary, its summary and the /compact command's rows."""
     return [
         row('system', t0, subtype='compact_boundary', content='Conversation compacted', level='info',
             parentUuid=None, logicalParentUuid=parent, uuid='u-boundary',
@@ -144,10 +158,9 @@ def watch_rows():
               + background.BASH_ACK_GUIDANCE)
     return [
         typed(0, 'prompt-first', 'Arm the inbox watch.', 'u-watch-prompt'),
-        row('assistant', 1, uuid='watch-call', parentUuid='u-watch-prompt', message=dict(
-            role='assistant', stop_reason='tool_use', content=[dict(
-                type='tool_use', id=WATCH_CALL, name='Bash',
-                input=dict(command='qd inbox --wait', description='Wait for the inbox', run_in_background=True))])),
+        row('assistant', 1, uuid='watch-call', parentUuid='u-watch-prompt', message=message('watch-call', 'tool_use', [
+            dict(type='tool_use', id=WATCH_CALL, name='Bash',
+                 input=dict(command='qd inbox --wait', description='Wait for the inbox', run_in_background=True))])),
         row('user', 2, uuid='u-watch-result', parentUuid='watch-call', sourceToolAssistantUUID='watch-call',
             promptId='prompt-first', message=dict(role='user', content=[
                 dict(type='tool_result', tool_use_id=WATCH_CALL, content=handle, is_error=False)]),
@@ -204,6 +217,10 @@ def place(root, kind, **match):
     return found[0]
 
 
+def at(root, uuid):
+    return next(entry for entry in root if entry.get('uuid') == uuid)
+
+
 def predicates(state):
     """unread_state's predicates, every one of them, in its own order (claude_qualification_seat.unread_state)."""
     return {'queued': state.queued != (), 'queue_error': state.queue_error, 'turn_open': state.turn_open,
@@ -220,122 +237,281 @@ def first_failed(state):
     return next((word for word, value in failed.items() if value), None)
 
 
-# The reading before the mend, as measured on these records. The mend's order turns it into regression expectations.
-PRE_MEND = dict(
-    predicates={'queued': True, 'queue_error': UNRESOLVED, 'turn_open': False, 'failure': False, 'limit': False,
-                'error_hold': False, 'input_hold': False, 'unrecorded_hold': False},
-    first_failed='queued',
-    holds=['task queue: recorded-carrier-unmatched'],
-    skips={('queue-operation', UNRESOLVED): 1},
-    idle='queue-unknown', idle_explicit='queue-pending',
-)
+def holds(state):
+    return list(getattr(state, 'queue_holds', ()))
 
 
-def test_the_finished_form_with_its_call_is_read_only_with_its_version():
+def summary(state, turns):
+    """Everything a cold and an appended reading must agree on."""
+    return (predicates(state), state.queued, state.consumed, holds(state), state.pending_tools,
+            [tool.name for tool in state.active_tools], turns)
+
+
+def test_the_queued_form_is_read_only_on_its_bound_release():
     text = notice()
-    read = background.linked_notice(text, VERSION)
+    read = background.queued_finished_call(text, VERSION, BINDING)
     assert (read.kind, read.task, read.call, read.output) == ('finished', CHILD, CALL, OUTPUT)
-    assert VERSION in background.FINISHED_CALL_VERSIONS
-    assert background.linked_notice(text) is None
-    assert background.queued_task_notice(text) is None  # the private queue walk names no version
-    assert background.queued_task_notice(notice(None)) is not None  # the fixture's control, the 2.1.331 form
+    assert background.FINISHED_QUEUE_VERSIONS == frozenset({VERSION})
+    assert background.queued_task_notice(text) is None  # the unbound walk is unchanged
+    for version, binding in (('2.1.355', eligibility.Binding('2.1.355', '0' * 64, GATES)),
+                             (VERSION, eligibility.Binding(VERSION, '0' * 64, GATES - {'child'})),
+                             (VERSION, eligibility.Binding(VERSION, '0' * 64, GATES - {'watch'})),
+                             (VERSION, eligibility.Binding('2.1.355', '0' * 64, GATES)),
+                             (VERSION, eligibility.UNBOUND), ('2.1.331', BINDING)):
+        assert background.queued_finished_call(text, version, binding) is None
+    assert background.queued_finished_call(notice(None), VERSION, BINDING) is None  # no call: the 2.1.331 form
     row_ = carrier(5, 'u-dur', text)
-    assert background.recorded_task_notice_text(row_) is None  # the ledger's and carrier_turn's 2.1.331 default
-    assert background.recorded_task_notice_text(row_, versions=(VERSION,)) == text
-    found = background.linked_user_notice_shape(row_, version=VERSION)
-    assert (found.kind, found.task, found.call, found.output) == ('finished', CHILD, CALL, OUTPUT)
+    assert background.recorded_task_notice_text(row_) is None  # every other reader's 2.1.331 default stays
+    assert background.finished_call_carrier(row_, BINDING) == text
+    assert background.finished_call_carrier(row_, eligibility.Binding(VERSION, '0' * 64, GATES - {'child'})) is None
+    assert background.finished_call_carrier(dict(row_, version='2.1.355'), BINDING) is None
+    assert background.finished_call_carrier(dict(row_, rowSource='harness'), BINDING) is None
 
 
 @pytest.mark.parametrize('compact', [False, True], ids=['before-compaction', 'after-compaction'])
 @pytest.mark.parametrize('watch', [False, True], ids=['no-watch', 'watch'])
 @pytest.mark.parametrize('order', ORDERS)
-def test_before_the_mend_the_notice_waits_as_a_pending_ordinary_slot(tmp_path, order, watch, compact):
+def test_the_notice_settles_once_in_both_orders(tmp_path, order, watch, compact):
     root, child = build(order, watch=watch, compact=compact)
     path = recorded(tmp_path, root, child)
     state, turns = claude.read_bound(path, BINDING)
     found = claude.inputs(path, BINDING)
-    assert predicates(state) == PRE_MEND['predicates']
-    assert first_failed(state) == PRE_MEND['first_failed']
-    assert state.queued == (notice(),) and state.consumed == ()
-    assert list(state.queue_holds) == list(found.queue_holds) == PRE_MEND['holds']
-    assert {key: count for key, count in found.skip_counts.items() if count} == PRE_MEND['skips']
-    assert idle.check(state).dimension == PRE_MEND['idle']
-    assert idle.check(state, explicit=True).dimension == PRE_MEND['idle_explicit']
-    # Accounting: the callback turn is not counted; the child stays active, beside the armed watch where there is one.
-    assert state.pending_tools is None
-    assert [tool.name for tool in state.active_tools] == (['Bash'] if watch else []) + ['Agent']
-    assert len(turns) == sum(turn.timed for turn in turns) == (2 if watch else 1)
+    assert predicates(state) == CLEAR and first_failed(state) is None
+    assert state.queued == state.consumed == () and holds(state) == list(found.queue_holds) == []
+    assert not {key: count for key, count in found.skip_counts.items() if count}
+    # The child ends once; only the armed watch stays pending.
+    assert state.pending_tools == (('Bash',) if watch else ())
+    assert [tool.name for tool in state.active_tools] == (['Bash'] if watch else [])
+    assert idle.check(state) is None if not watch else idle.check(state).dimension == 'tools-pending'
+    # Every turn accounted once, the callback's own included, each with its own steps' usage alone.
+    expected = ([3] if watch else []) + [WRITTEN['u-call'] + WRITTEN['u-answer'], WRITTEN['u-cb-answer']]
+    assert [turn.tokens.written for turn in turns] == expected
+    assert all(turn.timed and turn.index >= 0 and turn.tokens.unmeasured == 0 for turn in turns)
+    assert turns[-1].started.isoformat() == at(root, 'u-carrier')['timestamp']
+    assert turns[-1].ended.isoformat() == at(root, 'u-cb-dur')['timestamp']
     assert [entry.kind for entry in found] == ['accepted'] * (2 if watch else 1)
-    assert state.last_input_at.isoformat() == stamp(10 if watch else 0)
 
 
 @pytest.mark.parametrize('compact', [False, True], ids=['before-compaction', 'after-compaction'])
 @pytest.mark.parametrize('watch', [False, True], ids=['no-watch', 'watch'])
 @pytest.mark.parametrize('order', ORDERS)
-def test_before_the_mend_the_slot_is_dequeued_at_the_head_and_never_opened(tmp_path, order, watch, compact):
+def test_the_ledger_and_the_child_prove_each_join_from_the_rows(tmp_path, order, watch, compact):
     root, child = build(order, watch=watch, compact=compact)
     path = recorded(tmp_path, root, child)
     reader = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING)  # the bound walk, with its ledgers
     enqueue, dequeue = place(root, 'enqueue'), place(root, 'dequeue')
-    carried = place(root, 'user', uuid='u-carrier')
     ledger, tasks = reader.task_queue.ledger, reader.task_queue
-    assert ledger.count == len(root)
-    slots = [slot for group in ledger.by_text.values() for slot in group]
-    assert len(slots) == 1 and ledger.unique(notice()) is slots[0]
-    slot = slots[0]
-    # The exact head, taken by the one textless dequeue, and never opened: its carrier is not read at 2.1.358.
-    assert (slot.index, slot.exact, slot.position, slot.legacy, slot.moved_index) == (
-        enqueue, True, 'dequeued', 'dequeued', dequeue)
-    assert (slot.opened, slot.opener, slot.chain, slot.last, slot.crossed, slot.invalid) == (
-        0, None, set(), None, False, False)
-    assert slot.turn == (None if order == 'direct' else 'prompt-launch')
-    assert not ledger.following and ledger.dequeued_slot(slot, dequeue)
-    assert not ledger.dequeued_carrier(slot, 'u-carrier', None, dequeue)
-    # The ordinary reader keeps the enqueue at its head, made pending by the textless dequeue, and opens no hold.
-    assert [(item.text == notice(), item.phase, item.uncertain, item.known) for item in reader.queue_slots] == [
-        (True, 'pending', False, False)]
-    assert reader.queued == [notice()] and reader.hold is None and reader.queue_version == VERSION
-    # The private queue: no pending notice, the carrier held as unmatched against the enqueue, raised at the carrier.
-    assert tasks.pending is None and tasks.carrier_slot is None
-    assert tasks.provisional == [] and tasks.owned_dequeues == []
-    assert [(cause, held.index) for cause, held in tasks.holds] == [('recorded-carrier-unmatched', enqueue)]
-    assert [(cause, held.index, ordinal) for cause, held, ordinal in tasks.raises] == [
-        ('recorded-carrier-unmatched', enqueue, carried)]
-    # The child ledger: the Agent is linked to its child and output, and its finish is never taken.
+    slot = ledger.unique(notice())
+    assert slot is not None and [s for group in ledger.by_text.values() for s in group] == [slot]
+    assert (slot.index, slot.exact, slot.position, slot.moved_index) == (enqueue, True, 'dequeued', dequeue)
+    assert (slot.opened, slot.opener, slot.chain) == (1, 'u-carrier', {'u-carrier', 'u-cb-answer'})
+    assert slot.last.isoformat() == at(root, 'u-cb-dur')['timestamp']
+    assert not slot.crossed and not slot.invalid and ledger.proved(slot)
+    # The ordinary reader never saw it: no queued slot, no hold.
+    assert reader.queue_slots == [] and reader.queued == [] and reader.hold is None
+    # Settled once, resting on its own slot, which the ledger proves; nothing held or raised.
+    assert tasks.pending is None and tasks.holds == {} and tasks.raises == []
+    assert tasks.provisional_owners == {(CONSUMPTION, slot): slot} and tasks.causes == set()
+    assert [settled.notice.task for settled in tasks.child_settled] == [CHILD]
+    assert dict(tasks.child_notices) == {CHILD: 1}
+    assert dict(tasks.agent_calls) == {CALL: 1} and dict(tasks.agent_results) == {CALL: 1}
+    assert tasks.agent_call_rows[CALL] == (datetime.fromisoformat(at(root, 'u-call')['timestamp']),
+                                           place(root, 'assistant', uuid='u-call'))
+    assert dict(tasks.agent_claims) == {CHILD: 1} and dict(tasks.agent_outputs) == {OUTPUT: 1}
+    assert [launch[:2] for launch in tasks.agent_launches[CHILD]] == [(CALL, OUTPUT)]
     agent = reader.children.agents[CALL]
-    assert (agent.child, agent.output, agent.invalid, agent.finished_at) == (CHILD, OUTPUT, False, None)
-    assert agent.compacted is compact
+    assert (agent.child, agent.output, agent.invalid) == (CHILD, OUTPUT, False)
+    assert agent.finished_at == slot.at and agent.compacted is compact
 
 
+@pytest.mark.parametrize('watch', [False, True], ids=['no-watch', 'watch'])
 @pytest.mark.parametrize('order', ORDERS)
-def test_before_the_mend_appended_reads_agree_with_the_cold_one_through_the_compaction(tmp_path, order):
-    root, child = build(order)
-    cold = recorded(tmp_path / 'cold', root, child)
+def test_every_prefix_reads_alike_cold_and_appended(tmp_path, order, watch):
+    root, child = build(order, watch=watch)
     grown = record_path(tmp_path / 'grown')
     write(grown.with_suffix('') / 'subagents' / f'agent-{CHILD}.jsonl', child)
     write(grown, [])
     enqueue, carried = place(root, 'enqueue'), place(root, 'user', uuid='u-carrier')
-    launch_end = place(root, 'turn_duration', uuid='u-dur')
+    end = place(root, 'turn_duration', uuid='u-cb-dur')
     for number, entry in enumerate(root, 1):
         write(grown, [entry], 'a')
-        state, _ = claude.read_bound(grown, BINDING)
-        holds = list(claude.inputs(grown, BINDING).queue_holds)
-        if number < enqueue:
-            assert state.queued == () and state.queue_error is None and holds == []
-        elif number < carried:  # queued from the enqueue on, with no hold and no error until the carrier
-            assert state.queued == (notice(),) and state.queue_error is None and holds == []
-            assert state.pending_tools == ('Agent',)
-            assert first_failed(state) == 'queued'
-        else:
-            assert predicates(state) == PRE_MEND['predicates'] and holds == PRE_MEND['holds']
-            assert state.pending_tools is None
-        assert state.turn_open is (number < launch_end)
-    state, turns = claude.read_bound(grown, BINDING)
-    fresh, fresh_turns = claude.read_bound(cold, BINDING)
-    assert predicates(state) == predicates(fresh) and state.queued == fresh.queued
-    assert list(state.queue_holds) == list(fresh.queue_holds)
-    assert [tool.name for tool in state.active_tools] == [tool.name for tool in fresh.active_tools]
-    assert turns == fresh_turns
+        state, turns = claude.read_bound(grown, BINDING)
+        cold = recorded(tmp_path / f'cold-{number}', root[:number], child)
+        assert summary(state, turns) == summary(*claude.read_bound(cold, BINDING)), number
+        if enqueue <= number < carried:  # private, pending until its carrier: never an ordinary queued item
+            assert state.queued == () and state.queue_error == UNRESOLVED
+        elif carried <= number < end:  # settled, held as its own cause while its turn runs
+            assert state.queued == () and holds(state) == [f'task queue: {CONSUMPTION}']
+            assert state.turn_open is True
+        elif number >= end:
+            assert predicates(state) == CLEAR and holds(state) == []
+
+
+@pytest.mark.parametrize('order', ORDERS)
+def test_a_partially_written_carrier_waits_and_then_settles(tmp_path, order):
+    root, child = build(order, compact=False)
+    carried = place(root, 'user', uuid='u-carrier')
+    path = recorded(tmp_path, root[:carried - 1], child)
+    with path.open('a') as stream:
+        stream.write(json.dumps(root[carried - 1]))
+    state, _ = claude.read_bound(path, BINDING)
+    assert state.queue_error == UNRESOLVED and state.queued == ()
+    with path.open('a') as stream:
+        stream.write('\n' + ''.join(json.dumps(entry) + '\n' for entry in root[carried:]))
+    state, _ = claude.read_bound(path, BINDING)
+    assert predicates(state) == CLEAR and state.pending_tools == ()
+
+
+def variant(order, change):
+    """The settled record with one measured equality broken, or one row added, removed or moved."""
+    text = {'other-child': notice(task='asynthchild02'), 'other-output': notice(output='/synthetic/other.output'),
+            'other-call': notice('toolu_SynthAgent02')}.get(change)
+    root, child = build(order, compact=False, text=text)
+    index = {entry.get('uuid'): number for number, entry in enumerate(root)}
+    dequeue = next(number for number, entry in enumerate(root) if entry.get('operation') == 'dequeue')
+    enqueue = next(number for number, entry in enumerate(root) if entry.get('operation') == 'enqueue')
+    if change == 'stale-parent':
+        root[index['u-carrier']]['parentUuid'] = 'u-answer'
+    elif change == 'duplicate-result':
+        root.insert(index['u-result'] + 1, agent_result(2.5, uuid='u-result-2'))
+    elif change == 'duplicate-call':
+        root.insert(index['u-result'] + 1, agent_call(2.5, uuid='u-call-2', parent='u-result'))
+    elif change == 'competing-input':  # a real input queued behind the notice, before the dequeue
+        follow = queue('enqueue', 0, content=FOLLOW_UP)
+        moment = datetime.fromisoformat(root[enqueue]['timestamp']) + timedelta(milliseconds=1)
+        follow['timestamp'] = moment.isoformat()
+        root.insert(enqueue + 1, follow)
+    elif change == 'malformed-claim':
+        root[index['u-result']]['toolUseResult']['agentId'] = 123
+    elif change == 'no-dequeue':
+        del root[dequeue]
+    elif change == 'extra-row':
+        root.insert(index['u-carrier'], row('attachment', 3.281 if order == 'intervening' else 5.0045,
+                                            uuid='u-extra', parentUuid='u-dur',
+                                            attachment=dict(type='total_tokens_reminder')))
+    elif change == 'extra-answer':
+        root.insert(index['u-carrier'], answer(5.0045 if order == 'direct' else 3.281, 'u-extra', 'u-dur'))
+    elif change == 'late-duration':
+        root[index['u-dur']]['timestamp'] = stamp(3.28)
+    elif change == 'wrong-role':
+        root[index['u-answer']]['message']['stop_reason'] = 'tool_use'
+    elif change == 'repeated-notice':
+        text = notice()
+        root += [queue('enqueue', 9, content=text), queue('dequeue', 9.004),
+                 carrier(9.005, 'u-cb-dur', text, uuid='u-carrier-2', prompt='prompt-callback-2'),
+                 answer(10, 'u-again-answer', 'u-carrier-2'), duration(10.1, 'u-again-dur', 'u-again-answer')]
+    elif change == 'boundary-before-enqueue':
+        root[enqueue:enqueue] = compaction(4.5, 'u-dur')[:2]
+    elif change == 'other-session':
+        root[index['u-carrier']]['sessionId'] = 'other-session'
+    elif change == 'carrier-version':
+        root[index['u-carrier']]['version'] = '2.1.355'
+    return root, child
+
+
+# Each change, the orders it applies to, and whether the notice's own attribution cause must be among the holds.
+HELD = [
+    ('stale-parent', ORDERS, True), ('other-child', ORDERS, True), ('other-output', ORDERS, True),
+    ('other-call', ORDERS, True), ('duplicate-result', ORDERS, None), ('duplicate-call', ORDERS, None),
+    ('competing-input', ORDERS, None), ('no-dequeue', ORDERS, None), ('extra-row', ORDERS, None),
+    ('extra-answer', ('direct',), None), ('late-duration', ('intervening',), True),
+    ('wrong-role', ('intervening',), None), ('repeated-notice', ORDERS, None),
+    ('boundary-before-enqueue', ('direct',), True), ('other-session', ORDERS, None),
+    ('carrier-version', ORDERS, None), ('malformed-claim', ORDERS, True),
+]
+
+
+@pytest.mark.parametrize('order, change, owner', [(order, change, owner) for change, orders, owner in HELD
+                                                  for order in orders])
+def test_any_other_shape_stays_held(tmp_path, order, change, owner):
+    root, child = variant(order, change)
+    path = recorded(tmp_path, root, child)
+    state, turns = claude.read_bound(path, BINDING)
+    assert first_failed(state) in ('queued', 'queue_error')
+    assert state.queue_error is not None or state.queued != ()
+    if owner:
+        assert any(OWNER in line for line in holds(state))
+    half = len(root) // 2  # appended: read once at the half, then the rest
+    grown = recorded(tmp_path / 'grown', root[:half], child)
+    claude.read_bound(grown, BINDING)
+    write(grown, root[half:], 'a')
+    assert summary(state, turns) == summary(*claude.read_bound(grown, BINDING))
+
+
+def later(change):
+    """Evidence written after the settled notice's turn and compaction that takes its one-to-one join away."""
+    if change == 'result':
+        return [agent_result(30, uuid='u-late')]
+    if change == 'claim':
+        return [row('user', 30, uuid='u-late', parentUuid='u-stdout', message=dict(role='user', content=[
+            dict(type='tool_result', tool_use_id='toolu_SynthOther', content='Synthetic.')]),
+            toolUseResult=dict(agentId=CHILD))]
+    if change == 'call':
+        return [typed(29, 'prompt-late', 'Again.', 'u-late-prompt'),
+                agent_call(30, uuid='u-late', parent='u-late-prompt')]
+    return [queue('enqueue', 30, content=notice())]  # a second notice of the settled child
+
+
+@pytest.mark.parametrize('change', ['result', 'claim', 'call', 'notice'])
+@pytest.mark.parametrize('order', ORDERS)
+def test_later_evidence_takes_a_settled_join_away_in_both_readings(tmp_path, order, change):
+    root, child = build(order)
+    path = recorded(tmp_path, root, child)
+    settled, _ = claude.read_bound(path, BINDING)
+    assert predicates(settled) == CLEAR
+    write(path, later(change), 'a')
+    state, turns = claude.read_bound(path, BINDING)
+    assert state.queue_error is not None and any(OWNER in line for line in holds(state))
+    cold = recorded(tmp_path / 'cold', root + later(change), child)
+    assert summary(state, turns) == summary(*claude.read_bound(cold, BINDING))
+
+
+@pytest.mark.parametrize('order', ORDERS)
+def test_malformed_identities_neither_credit_nor_break_the_reading(tmp_path, order):
+    root, child = build(order)
+    root[3:3] = [row('user', 2.6, uuid='u-odd-result', parentUuid='u-result', message='not a message'),
+                 row('user', 2.7, uuid='u-odd-claim', parentUuid='u-result', message=dict(role='user', content=[
+                     dict(type='tool_result', tool_use_id=None, content='Synthetic.')]),
+                     toolUseResult=dict(agentId=['not', 'an', 'id'])),
+                 row('assistant', 2.8, uuid='u-odd-call', parentUuid='u-result', message=message(
+                     'u-odd-call', 'tool_use', [dict(type='tool_use', id={'not': 'an id'}, name='Agent', input={})]))]
+    path = recorded(tmp_path, root, child)
+    reader = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING)
+    tasks = reader.task_queue
+    assert dict(tasks.agent_calls) == {CALL: 1} and dict(tasks.agent_claims) == {CHILD: 1}
+    assert dict(tasks.agent_results) == {CALL: 1} and dict(tasks.agent_outputs) == {OUTPUT: 1}
+    state, turns = claude.read_bound(path, BINDING)
+    assert summary(state, turns) == summary(*claude.read_bound(recorded(tmp_path / 'cold', root, child), BINDING))
+
+
+@pytest.mark.parametrize('order', ORDERS)
+def test_an_independent_queue_error_after_the_settled_notice_stays_its_own(tmp_path, order):
+    root, child = build(order)
+    root.append(queue('popAll', 30, content='A draft never queued.'))
+    state, _ = claude.read_bound(recorded(tmp_path, root, child), BINDING)
+    assert state.queue_error is not None and not any(OWNER in line for line in holds(state))
+    assert state.queued == () and state.active_tools == ()
+
+
+@pytest.mark.parametrize('binding', [
+    eligibility.Binding(VERSION, '0' * 64, GATES - {'child'}),
+    eligibility.Binding(VERSION, '0' * 64, GATES - {'watch'}),
+    eligibility.Binding('2.1.355', '0' * 64, GATES),
+], ids=['no-child-gate', 'no-watch-gate', 'other-release'])
+@pytest.mark.parametrize('order', ORDERS)
+def test_without_both_gates_on_its_release_nothing_settles(tmp_path, order, binding):
+    root, child = build(order)
+    state, _ = claude.read_bound(recorded(tmp_path, root, child), binding)
+    assert first_failed(state) in ('queued', 'queue_error')
+
+
+@pytest.mark.parametrize('order', ORDERS)
+def test_real_input_after_the_settled_notice_stays_its_own(tmp_path, order):
+    root, child = build(order)
+    root.append(queue('enqueue', 40, content=FOLLOW_UP))
+    state, _ = claude.read_bound(recorded(tmp_path, root, child), BINDING)
+    assert state.queued == (FOLLOW_UP,) and first_failed(state) == 'queued'
+    assert state.active_tools == () and state.pending_tools == ()
 
 
 @pytest.mark.parametrize('order', ORDERS)
@@ -345,19 +521,19 @@ def test_the_fixtures_own_control_settles_the_direct_order_and_holds_the_interve
     root, child = build(order, text=notice(None))
     state, turns = claude.read_bound(recorded(tmp_path, root, child), BINDING)
     if order == 'direct':
-        assert predicates(state) == {**PRE_MEND['predicates'], 'queued': False, 'queue_error': None}
+        assert predicates(state) == CLEAR
         # A settled reading is a plain State: it carries no queue_holds at all.
         assert state.pending_tools == () and state.active_tools == () and getattr(state, 'queue_holds', ()) == ()
         assert len(turns) == 2
     else:
-        assert predicates(state) == {**PRE_MEND['predicates'], 'queued': False}
+        assert predicates(state) == {**CLEAR, 'queue_error': UNRESOLVED}
         assert first_failed(state) == 'queue_error'
-        assert list(state.queue_holds) == ['task queue: intervening-turn, recorded-carrier-unmatched']
+        assert holds(state) == ['task queue: intervening-turn, recorded-carrier-unmatched']
         assert state.pending_tools is None and len(turns) == 1
 
 
 @pytest.mark.parametrize('order', ORDERS)
-def test_the_independent_child_judgment_finds_the_notice_the_reader_holds(tmp_path, order):
+def test_the_independent_child_judgment_and_the_reader_now_agree(tmp_path, order):
     root, child = build(order)
     chain = [entry for entry in root if 'timestamp' in entry and entry.get('type') != 'queue-operation']
     data = {'child': {'name': f'agent-{CHILD}.jsonl', 'record': ''.join(json.dumps(entry) + '\n' for entry in child)},
@@ -366,4 +542,4 @@ def test_the_independent_child_judgment_finds_the_notice_the_reader_holds(tmp_pa
     judge.rows(root)
     assert evidence._child(chain, data, {'version': VERSION, 'at': stamp(-1)}, root, judge) is True
     state, _ = claude.read_bound(recorded(tmp_path, root, child), BINDING)
-    assert [tool.name for tool in state.active_tools] == ['Agent'] and state.queued == (notice(),)
+    assert state.active_tools == () and state.queued == () and predicates(state) == CLEAR

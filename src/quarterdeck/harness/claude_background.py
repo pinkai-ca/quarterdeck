@@ -223,6 +223,14 @@ class TaskNotice:
 # Claude Code 2.1.358 writes it too (measured 25 Dec 2026 on one disposable 2.1.358 structure census, names and
 # equality only: with only this set widened the child case passes, and holds at the finished notice without).
 FINISHED_CALL_VERSIONS = frozenset({'2.1.348', '2.1.351', '2.1.352', '2.1.353', '2.1.355', '2.1.358'})
+# Claude Code 2.1.358 carries that finished notice through the private task queue (measured 25 Dec 2026 on the two
+# retained structure samples of its release check and one structure census, structure and equality only): one
+# enqueue, a textless dequeue at the exact head, then one recorded notice row, either at once, parented to the finished
+# turn's own duration, or after that turn's last answer and its duration, both written after the dequeue and dated
+# between the enqueue and it. Read so only where a reading binds this release for both the child and the watch gates.
+FINISHED_QUEUE_VERSIONS = frozenset({'2.1.358'})
+FINISHED_CHILD_CONSUMPTION = 'finished-child-consumption-unproved'  # settled, until the ledger proves its whole turn
+FINISHED_CHILD_OWNER = 'finished-child-owner-unproved'  # its carrier or its Agent join not proved: never discharged
 
 
 def linked_notice(text, version=None):
@@ -248,6 +256,23 @@ def linked_notice(text, version=None):
                 and native_task_id(call)):
             return TaskNotice('finished', fields['task-id'], call, fields['output-file'])
     return None
+
+
+def queued_finished_call(text, version, binding):
+    """The finished Agent notice that names its call, as the private queue carries it on a release measured so
+    (FINISHED_QUEUE_VERSIONS), where BINDING admits that very release for both the child and the watch gates; else
+    None. No other release, form or binding reads it here."""
+    if (version not in FINISHED_QUEUE_VERSIONS or not binding.admits('child', version)
+            or not binding.admits('watch', version)):
+        return None
+    notice = linked_notice(text, version)
+    return notice if notice is not None and notice.kind == 'finished' and notice.call is not None else None
+
+
+def finished_call_carrier(row, binding):
+    """The text of a recorded notice row that carries queued_finished_call's form on its own admitted release."""
+    text = _recorded_task_notice_text_shape(row)
+    return text if text is not None and queued_finished_call(text, row.get('version'), binding) else None
 
 
 def queued_task_notice(text):
@@ -800,6 +825,14 @@ class PendingNotice:
     contested: bool = False  # its dequeue was taken while another item was queued: it may not be this notice's
     through: str | None = None  # the open call's result read while its dequeue was contested
     continuation: str | None = None  # the queued prompt that dequeue opened, continuing the turn on the same chain
+    # 2.1.358's queued finished child notice (queued_finished_call) alone: the open turn's chain tip at the enqueue,
+    # that turn's last answer and duration read after the dequeue, and whether any other row came between.
+    child: bool = False
+    tip: str | None = None
+    prior: tuple[str, datetime] | None = None
+    prior_end: tuple[str, datetime] | None = None
+    stray: bool = False
+    boundary: int | None = None  # the ordinal of the last compaction boundary before the enqueue
 
 
 @dataclass(frozen=True)
@@ -1197,6 +1230,7 @@ class QueueLedger:
                 if 'queueTranscriptOnly' not in row and dated:
                     text = recorded_task_notice_text(row)
                     text = text if text is not None else recorded_task_notice_text(row, task_only=True)
+                    text = text if text is not None else finished_call_carrier(row, self.binding)
                     for slot in self.by_text.get(text, ()) if text is not None else ():
                         if (slot.position == 'dequeued' and at > slot.moved_at
                                 or slot.legacy == 'dequeued' and at > slot.legacy_moved_at):
@@ -1492,6 +1526,23 @@ class TaskNoticeQueue:
         self.assistant_parent = None
         self.callback = None
         self.monitor_spans = []  # each ended Monitor callback's MonitorSpan, proved again on every reading
+        # 2.1.358's queued finished child notice, on a reading that binds that release for the child and watch gates
+        # alone (queued_finished_call): the open turn's chain tip, the last boundary, and its Agent join from the root
+        # rows, by count: each Agent call id's blocks and its one own row, each call's results, each child claimed,
+        # each async output, each linked async launch by child, each such notice by child, and each settlement.
+        binding = background.binding
+        self.child_bound = (binding.version in FINISHED_QUEUE_VERSIONS and binding.admits('child', binding.version)
+                            and binding.admits('watch', binding.version))
+        self.tip = None
+        self.boundary = None
+        self.agent_calls = defaultdict(int)
+        self.agent_call_rows = {}
+        self.agent_results = defaultdict(int)
+        self.agent_claims = defaultdict(int)
+        self.agent_outputs = defaultdict(int)
+        self.agent_launches = defaultdict(list)
+        self.child_notices = defaultdict(int)
+        self.child_settled = []
 
     def _unknown(self, cause, pending=None):
         pending = pending or self.pending
@@ -1591,7 +1642,8 @@ class TaskNoticeQueue:
     # dequeued notice or a failed callback belongs to, and which watch an early notice binds. The enqueue may be
     # consumed while these stay held, in each walk by its own evidence.
     ATTRIBUTION = frozenset({'monitor-callback-owner-unproved', 'dequeued-bash-owner-unproved',
-                             'failed-bash-acknowledgement-unproved', 'early-watch-binding-unproved'})
+                             'failed-bash-acknowledgement-unproved', 'early-watch-binding-unproved',
+                             FINISHED_CHILD_OWNER})
 
     def hold(self, cause, pending=None, *, text=None):
         """Hold the queue for this cause, against the native enqueue it belongs to where that is identifiable: the
@@ -1714,6 +1766,7 @@ class TaskNoticeQueue:
         slot = self.ledger.unique(content)
         text = recorded_task_notice_text(row)
         text = text if text is not None else recorded_task_notice_text(row, task_only=True)
+        text = text if text is not None else finished_call_carrier(row, self.background.binding)
         if (slot is None or text is None or text != content or 'dequeued' not in (slot.position, slot.legacy)
                 or slot.opened != 1 or slot.chain != {row.get('uuid')} or not linked_root(row, self.session)
                 or dated_row(at, row) is None):
@@ -1900,6 +1953,7 @@ class TaskNoticeQueue:
         if complete:
             self.track_turn(entry, at)
             self._note_calls(entry)
+            self._note_tip(entry, at)
         if self.unmeasured_monitor(entry):
             self.hold(UNMEASURED_MONITOR)
             if kind == 'user':
@@ -1926,6 +1980,9 @@ class TaskNoticeQueue:
                     and entry['message']['content'] == pending.text and 'queueTranscriptOnly' not in entry):
                 if not complete:
                     return True, None
+                if pending.child and not self._child_carrier(entry, at, pending):
+                    self._unknown(FINISHED_CHILD_OWNER, pending)
+                    return self.carrier_turn(entry, at)  # held; it opens only the turn the ledger can follow
                 if (self._linked(pending.version) and notice.kind in ('bash', 'failed-bash')
                         and not self.ledger.dequeued_slot(pending.slot, pending.dequeued_index)):
                     cause = 'dequeued-bash-owner-unproved' if notice.kind == 'bash' else 'recorded-carrier-unmatched'
@@ -1965,6 +2022,10 @@ class TaskNoticeQueue:
                         origin = task.watch
                         watch = (origin is not None and origin.exact_acknowledgement
                                  and native_task_id(origin.prompt) and origin.prompt != entry['promptId'])
+                if pending.child:
+                    # Settled here, and held as its own cause until the ledger proves this slot's whole turn.
+                    self.rests_on_own_slot(FINISHED_CHILD_CONSUMPTION, pending)
+                    self.child_settled.append(pending)
                 return True, TakenTaskNotice(notice, pending.at, watch)
             stopped = (stopped_resume_notice(entry, self.session, self.background.binding)
                        if pending is None else None)
@@ -2003,7 +2064,12 @@ class TaskNoticeQueue:
                         pending.early = early
                         self._read_through(entry, at, complete)
                         return False, None
+                if kind == 'assistant' and complete and pending.child and self._prior_answer(entry, at, pending):
+                    pending.prior = entry['uuid'], at
+                    return False, None  # the finished turn's own answer: its reader takes it
                 self._unknown('intervening-turn')
+        if pending is not None and pending is self.pending and pending.child and kind != 'queue-operation':
+            self._follow_child(entry, at, pending, complete)
         dequeue = self.background.binding.versions('watch', DEQUEUE_VERSIONS)
         if kind != 'queue-operation' or self.version not in dequeue:
             return False, None
@@ -2027,12 +2093,20 @@ class TaskNoticeQueue:
             self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end, slot=self.ledger.current,
                                          version=self.version)
             return True, None
-        if operation == 'enqueue' and (notice := queued_task_notice(text)) is not None:
+        child = queued_finished_call(text, self.version, self.background.binding) if operation == 'enqueue' else None
+        if child is not None:
+            self.child_notices[child.task] += 1
+            for settled in self.child_settled:
+                if settled.notice.task == child.task:
+                    self.hold(FINISHED_CHILD_OWNER, settled)  # a second notice of a settled child: never discharged
+        if operation == 'enqueue' and (notice := queued_task_notice(text) or child) is not None:
             if notice.kind != 'failed-bash' or self.previous_end is not None:
                 if own and dated_row(at, entry) is not None and set(entry) == keys | {'content'} and pending is None:
                     self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end,
                                                  assistant_parent=self.assistant_parent, slot=self.ledger.current,
-                                                 version=self.version)
+                                                 version=self.version, child=child is not None,
+                                                 tip=self.tip if child is not None else None,
+                                                 boundary=self.boundary if child is not None else None)
                 else:
                     self._unknown('enqueue-unproved')
                 return True, None
@@ -2152,6 +2226,125 @@ class TaskNoticeQueue:
         result = root_tool_result(entry)
         return (len(open_calls) == 1 and result is not None
                 and (entry.get('sourceToolAssistantUUID'), result.get('tool_use_id')) == open_calls[0])
+
+    def _note_tip(self, entry, at):
+        """On a reading bound for 2.1.358's queued finished child notice alone: the open root turn's latest own row,
+        dated and natively identified, or None (a turn's end clears it); the last boundary; and the Agent rows."""
+        if not self.child_bound:
+            return
+        kind = entry.get('type')
+        if kind == 'system' and entry.get('subtype') in ('turn_duration', 'compact_boundary'):
+            self.tip = None
+            if entry['subtype'] == 'compact_boundary':
+                self.boundary = self.ledger.count
+        elif kind in ('user', 'assistant', 'attachment'):
+            uuid = entry.get('uuid')
+            self.tip = (uuid if linked_root(entry, self.session) and native_task_id(uuid)
+                        and dated_row(at, entry) is not None else None)
+        if kind in ('user', 'assistant') and self._note_agent(entry, at):
+            for settled in self.child_settled:
+                if not self._child_join(settled):
+                    self.hold(FINISHED_CHILD_OWNER, settled)  # later evidence takes the join away: never discharged
+
+    def _note_agent(self, entry, at):
+        """Count every Agent call block, every result of one, every child claimed and every async output, and keep
+        each Agent call's own row and each linked async launch, for _child_join alone. Whether anything was counted."""
+        message = entry.get('message')
+        if not isinstance(message, dict):
+            return False
+        content, counted = message.get('content'), False
+        own = (linked_root(entry, self.session) and entry.get('version') == self.background.binding.version
+               and dated_row(at, entry) is not None and native_task_id(entry.get('uuid')))
+        if entry.get('type') == 'assistant':
+            for block in content if isinstance(content, list) else ():
+                if (isinstance(block, dict) and block.get('type') == 'tool_use' and block.get('name') == 'Agent'
+                        and native_task_id(call := block.get('id'))):
+                    self.agent_calls[call] += 1
+                    first = own and self.agent_calls[call] == 1
+                    self.agent_call_rows[call] = (at, self.ledger.count) if first else None
+                    counted = True
+            return counted
+        mirror = entry.get('toolUseResult')
+        mirror = mirror if isinstance(mirror, dict) else {}
+        child = mirror.get('agentId')
+        if native_task_id(child):
+            self.agent_claims[child] += 1
+            counted = True
+        result = root_tool_result(entry)
+        call = result.get('tool_use_id') if result is not None else None
+        if not native_task_id(call) or call not in self.agent_calls:
+            return counted
+        self.agent_results[call] += 1
+        output = mirror.get('outputFile')
+        if (own and native_task_id(child) and isinstance(output, str) and output
+                and mirror.get('isAsync') is True and mirror.get('status') == 'async_launched'
+                and result.get('is_error', False) is False):
+            self.agent_outputs[output] += 1
+            self.agent_launches[child].append((call, output, at, self.ledger.count))
+        return True
+
+    def _child_join(self, pending):
+        """The queued finished child notice's one-to-one Agent join, proved again whenever an Agent row is counted:
+        one linked async launch of its child, from the very call it names, that call's own row linked, dated, on this
+        release and after any boundary before the enqueue, called once and answered once, the child claimed once,
+        the output no other launch's, before the enqueue, and this the only such notice of its child."""
+        notice = pending.notice
+        launches = self.agent_launches.get(notice.task, ())
+        if len(launches) != 1 or self.child_notices[notice.task] != 1:
+            return False
+        call, output, at, ordinal = launches[0]
+        called = self.agent_call_rows.get(call)
+        return (call == notice.call and output == notice.output and called is not None
+                and pending.version == self.background.binding.version
+                and self.agent_calls[call] == 1 and self.agent_results[call] == 1
+                and self.agent_claims[notice.task] == 1 and self.agent_outputs[output] == 1
+                and called[0] <= at <= pending.at and called[1] < ordinal
+                and (pending.boundary is None or called[1] > pending.boundary))
+
+    def _prior_answer(self, entry, at, pending):
+        """2.1.358's intervening order: the finished turn's own last answer, written after the dequeue though dated
+        between the enqueue and it, on that turn's own chain tip at the enqueue, with no call of the turn still open,
+        and read once."""
+        message = entry.get('message')
+        if not isinstance(message, dict):
+            return False
+        content = message.get('content')
+        return (pending.dequeued_at is not None and pending.prior is None and pending.previous_end is None
+                and pending.tip is not None and not pending.stray and not pending.contested and not self.open_calls
+                and linked_root(entry, self.session) and entry.get('version') == pending.version
+                and native_task_id(entry.get('uuid')) and entry.get('parentUuid') == pending.tip
+                and dated_row(at, entry) is not None and pending.at < at < pending.dequeued_at
+                and message.get('role') == 'assistant' and message.get('stop_reason') == 'end_turn'
+                and isinstance(content, list) and bool(content)
+                and all(isinstance(block, dict) and block.get('type') == 'text' for block in content))
+
+    def _follow_child(self, entry, at, pending, complete):
+        """Every other row this queue reads between a queued finished child notice and its carrier: only that
+        turn's own duration, on its prior answer and dated before the dequeue, keeps the measured order."""
+        if (complete and entry.get('type') == 'system' and entry.get('subtype') == 'turn_duration'
+                and pending.prior is not None and pending.prior_end is None and not pending.stray
+                and entry.get('parentUuid') == pending.prior[0] and self.previous_end is not None
+                and self.previous_end[0] == entry.get('uuid') and pending.prior[1] <= at < pending.dequeued_at):
+            pending.prior_end = self.previous_end
+        else:
+            pending.stray = True
+
+    def _child_carrier(self, entry, at, pending):
+        """The measured carrier of a queued finished child notice: in the direct order on the duration that ended
+        the turn before the enqueue, in the intervening order on that turn's own duration read after the dequeue;
+        nothing else between them; and the ledger's exact head, taken by the one textless dequeue, opened by this
+        carrier alone."""
+        uuid, parent = entry.get('uuid'), entry.get('parentUuid')
+        if pending.stray or pending.contested or pending.slot is None:
+            return False
+        if pending.prior is None:
+            joined = (pending.previous_end is not None and parent == pending.previous_end[0]
+                      and pending.previous_end[1] <= pending.at)
+        else:
+            joined = pending.prior_end is not None and parent == pending.prior_end[0]
+        return (joined and native_task_id(entry.get('promptId')) and native_task_id(uuid) and uuid != parent
+                and self.ledger.dequeued_carrier(pending.slot, uuid, at, pending.dequeued_index)
+                and self._child_join(pending))
 
     def _read_through(self, entry, at, complete):
         """A turn's own row read while a notice is absorbed keeps the version and turn the queue tracks."""
