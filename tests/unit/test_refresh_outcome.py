@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import handoff_refresh, post, request_queue
+from quarterdeck import handoff_refresh, post, request_answers, request_queue
 from quarterdeck.ship import ShipError
 
 from .test_refresh_quick_lane import BASE, SEAT, TAKEN, file_request, outcome, world  # noqa: F401
@@ -436,7 +436,7 @@ def test_a_use_in_a_phase_the_reader_does_not_know_is_never_taken_up_started_or_
 # --- the asking request's own answer --------------------------------------------------------------------------------
 
 def reply(svc, request=OWN):
-    return handoff_refresh.request_reply(svc.runtime, SEAT, lookup(svc), request)
+    return handoff_refresh.request_reply(svc.runtime, SEAT, lookup(svc), request, read_answer=request_answers.read)
 
 
 def test_a_late_pre_use_refusal_is_read_back_by_its_own_request_never_from_absence(lane):
@@ -514,7 +514,7 @@ def reading(svc, order=ORDER, request=OWN):
     """What qd refresh SEAT ORDER --outcome --request REQUEST prints and exits (cli.cmd_refresh uses exactly
     handoff_refresh.lookup_reading on these two readings): (reply state, lines, exit)."""
     found = handoff_refresh.order_outcome(svc.runtime, SEAT, order, store=svc.store)
-    answer = handoff_refresh.request_reply(svc.runtime, SEAT, found, request)
+    answer = handoff_refresh.request_reply(svc.runtime, SEAT, found, request, read_answer=request_answers.read)
     lines, exit = handoff_refresh.lookup_reading(SEAT, found, answer)
     return answer.state, '\n'.join(lines), exit
 

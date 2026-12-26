@@ -1091,7 +1091,7 @@ def cmd_release_review(args: argparse.Namespace) -> str:
 
 def cmd_refresh(args: argparse.Namespace) -> str:
     """The refresh rule's one act. It is never direct: with the service down nothing is ended."""
-    from . import handoff_refresh
+    from . import handoff_refresh, request_answers
     ship = load_ship(args)
     seat = seat_of(ship, args.seat)
     if getattr(args, 'outcome', False):
@@ -1101,11 +1101,13 @@ def cmd_refresh(args: argparse.Namespace) -> str:
             raise ShipError(f"{seat.name}: qd refresh SEAT ORDER --outcome reads one request's outcome and takes no "
                             'other option but --request; nothing was filed or ended')
         found = handoff_refresh.order_outcome(ship.runtime, seat.name, args.order)
-        reply = (handoff_refresh.request_reply(ship.runtime, seat.name, found, args.request)
-                 if args.request is not None else None)
+        request = getattr(args, 'request', None)
+        reply = (handoff_refresh.request_reply(ship.runtime, seat.name, found, request,
+                                               read_answer=request_answers.read)
+                 if request is not None else None)
         lines, args.exit_code = handoff_refresh.lookup_reading(seat.name, found, reply)
         return '\n'.join(lines) + '\nThis reading filed and ended nothing.'
-    if args.request is not None:
+    if getattr(args, 'request', None) is not None:
         raise ShipError(f'{seat.name}: --request names a request to read with --outcome; nothing was filed or ended')
     if args.request_text:
         if not seat.spec.refresh:

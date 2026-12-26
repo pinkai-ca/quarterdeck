@@ -1674,8 +1674,7 @@ _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 # time, kind and pid, with a counter where a name is taken) and the ship's own acts (auto_refresh._act_name: its time,
 # kind and the order's hash).
 _REQUEST_NAME = re.compile(r'[0-9]{6}-refresh-[A-Za-z0-9]{1,32}(?:-[0-9]{1,6})?')
-# One outcome's queue walk: at most SCAN_BOUND directory entries in all (request_answers.SCAN, the queue listing's
-# own measured bound: retained answers, however many, count there but are never opened), and at most
+# One outcome's queue walk: at most SCAN_BOUND directory entries in all (the queue listing's own measured bound: retained answers, however many, count there but are never opened), and at most
 # QUEUE_BOUND refresh-named requests opened. Past either the rest is not known: the outcome is unknown, never none.
 SCAN_BOUND = 50000
 QUEUE_BOUND = 2048
@@ -1949,7 +1948,7 @@ class RequestReply:
     reason: str | None = None
 
 
-def request_reply(runtime, seat, outcome, request) -> RequestReply:
+def request_reply(runtime, seat, outcome, request, *, read_answer) -> RequestReply:
     """The asking request's own state and retained answer, read-only and bounded, never guessed from absence.
 
     While queued, its payload binds it (its seat and a form of the order): waiting, or taken (claimed, no answer yet:
@@ -1959,8 +1958,10 @@ def request_reply(runtime, seat, outcome, request) -> RequestReply:
     a form of this order (OUTCOME.forms: never an ambiguous short id). An answer that names no request, as every
     refusal did before each named its order, is unbound and its result unknown, whatever its first line says; one that
     names another request is mismatched, and an ambiguous short id ambiguous. Only a bound answer is shown. A
-    restart's settlement is said as such, unknown. No file at all is absent, which proves nothing."""
-    from . import request_answers, request_queue
+    restart's settlement is said as such, unknown. No file at all is absent, which proves nothing. READ_ANSWER is the
+    caller's single-file answer reader (cli.cmd_refresh passes the request answers' own read), called once, after the
+    queue is read, so that a request answered between the two reads is never said to be absent."""
+    from . import request_queue
     if not isinstance(request, str) or not _REQUEST_NAME.fullmatch(request):
         return RequestReply('unreadable', 'the request name given is not in the queue\'s own form')
     if outcome.order is None:
@@ -1981,7 +1982,7 @@ def request_reply(runtime, seat, outcome, request) -> RequestReply:
             return RequestReply('taken', f'request {request} was taken up by the service and has no answer yet; taken '
                                          'up is not applied')
         return RequestReply('waiting', f'request {request} waits in the queue, not taken up yet')
-    read = request_answers.read(path.with_suffix('.done'))
+    read = read_answer(path.with_suffix('.done'))
     if read is None:
         if os.path.lexists(path.with_suffix('.claimed')):
             return RequestReply('taken', f'request {request} was taken up and has no answer yet; taken up is not applied')
@@ -2083,8 +2084,8 @@ def _beside(service, name, order_id, own, refusal, *, began=None) -> str | None:
     submission's queue name (OWN, left out of the queue reading). The last line keeps the reason, which kept_refusal
     reads back for the refusal's accounting. None where nothing else is on record or queued, another request was
     refused too, or no such order to this seat is in the store: then REFUSAL, standing alone, is the whole answer.
-    BEGAN, for a refusal inside the window: a done or failed use counts as another request's only where it began
-    before this act did."""
+    BEGAN, for a refusal inside the window: a use, done, failed, under way or unsettled, counts as another request's
+    only where it began before this act did; this act's own record never does."""
     try:
         found = order_outcome(service.runtime, name, order_id, exclude={own} if own else (),
                               store=getattr(service, 'store', None))
@@ -2094,9 +2095,11 @@ def _beside(service, name, order_id, own, refusal, *, began=None) -> str | None:
         return None  # no such order to this seat in the store: no request can act on it, so this refusal stands
     if found.state in ('none', 'refused'):
         return None
-    if (began is not None and found.state in ('started', 'failed')
+    if (began is not None and found.state in ('started', 'failed', 'under-way', 'unsettled')
             and not _begun_before(service.runtime, found, began)):
-        return None  # this act's own record, not another request's: its refusal is the whole answer
+        # This act's own record, not another request's: its refusal is the whole answer. That includes its own use
+        # still reading 'starting' where its refusal could not be saved over it.
+        return None
     reason = submission_reason(name, refusal) or 'the service refused it'
     lookup = lookup_command(name, found, own)
     tail = f'; {lookup} reads its outcome' if lookup else ''
