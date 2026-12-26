@@ -1,5 +1,6 @@
 """Generated interactive work, with one clock for the scheduler, the screen and the record."""
 from datetime import datetime
+import hashlib
 import json
 import os
 from types import SimpleNamespace
@@ -285,8 +286,32 @@ def test_type_yields_during_box_draw_and_record_wait_without_restarting_deadline
     assert line not in owner.log_path.read_text()
 
 
+def _request_id(path):
+    return hashlib.sha256(os.fsencode(path.name)).hexdigest()[:32]
+
+
+def _timing_rows(owner, path, kind, mixed_log):
+    expected = _request_id(path)
+    if mixed_log:
+        # Backdate only the extra hold. The request itself still uses the real admission clock.
+        acquired = post.time.monotonic() - post.SLOW_HOLD_SECONDS - 1
+        post._log_long_hold(owner.runtime, 'other', 'other', acquired)
+        other = path.with_name('other.json')
+        request_queue.act_timing(other, kind, 'published')
+        servicectl.append_log(owner.runtime, 'other-event', request=expected)
+
+    rows = [json.loads(line) for line in owner.log_path.read_text().splitlines()]
+    if mixed_log:
+        assert any(row['event'] == 'post-admission-held' and row['seat'] == 'other'
+                   and row['held_s'] > post.SLOW_HOLD_SECONDS for row in rows)
+        assert any(row['event'] == 'request-timing' and row['request'] == _request_id(other) for row in rows)
+        assert any(row['event'] == 'other-event' and row['request'] == expected for row in rows)
+    return [row for row in rows if row.get('event') == 'request-timing' and row.get('request') == expected]
+
+
+@pytest.mark.parametrize('mixed_log', [False, True])
 @pytest.mark.parametrize('timeout', [True, False])
-def test_client_and_service_times_across_retry_and_late_answer(owner, monkeypatch, timeout):
+def test_client_and_service_times_across_retry_and_late_answer(owner, monkeypatch, timeout, mixed_log):
     monkeypatch.setattr(servicectl, 'alive', lambda _: True)
     monkeypatch.setattr(servicectl, 'stale', lambda _: None)
     monkeypatch.setattr(servicectl, '_printed', [])
@@ -294,7 +319,7 @@ def test_client_and_service_times_across_retry_and_late_answer(owner, monkeypatc
     calls = []
 
     def answer(data):
-        calls.append(data['line'])
+        calls.append((owner.request_path, data['line']))
         if len(calls) == 1:
             raise service.TransitionBusy()
         return data['line']
@@ -313,8 +338,8 @@ def test_client_and_service_times_across_retry_and_late_answer(owner, monkeypatc
         owner.requests()
     else:
         assert reply == text
-    assert calls == [text, text]
-    rows = [json.loads(line) for line in owner.log_path.read_text().splitlines()]
+    assert calls == [(owner.request_path, text)] * 2
+    rows = _timing_rows(owner, owner.request_path, 'type', mixed_log)
     stages = ['timeout', 'answered'] if timeout else ['answered', 'observed']
     assert [row['phase'] for row in rows] == ['published', 'dispatched', *stages]
     assert all(set(row) == {'at', 'event', 'request', 'kind', 'phase'} and row['kind'] == 'type'
@@ -323,7 +348,8 @@ def test_client_and_service_times_across_retry_and_late_answer(owner, monkeypatc
     assert text not in str(rows) and 'target' not in str(rows)
 
 
-def test_publication_time_precedes_dispatch_even_when_reader_runs_inside_publish(owner, monkeypatch):
+@pytest.mark.parametrize('mixed_log', [False, True])
+def test_publication_time_precedes_dispatch_even_when_reader_runs_inside_publish(owner, monkeypatch, mixed_log):
     class Wall(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -343,7 +369,8 @@ def test_publication_time_precedes_dispatch_even_when_reader_runs_inside_publish
     monkeypatch.setattr(request_queue.durable, 'replace_file', publish)
     path = enqueue(owner, choice='Skip')
     assert path.with_suffix('.done').read_text().strip() == 'done'
-    rows = [json.loads(line) for line in owner.log_path.read_text().splitlines()]
+    rows = _timing_rows(owner, path, 'press', mixed_log)
+    assert len(rows) == 3  # A repeated phase must not disappear in the dictionary.
     times = {row['phase']: datetime.fromisoformat(row['at']).timestamp() for row in rows}
     assert times == {'published': 1000, 'dispatched': 1001, 'answered': 1001}
 
