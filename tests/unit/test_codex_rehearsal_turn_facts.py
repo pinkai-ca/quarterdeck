@@ -357,7 +357,7 @@ def test_both_versions_retain_the_bounded_rows_after_cleanup_without_an_extra_in
         assert live['cases']['tool']['verdict'] == 'failed' and live['cases']['launch']['verdict'] == 'passed'
     assert max(p.stat().st_size for p in folder.iterdir()) <= rr.FILE_BYTES
     assert sum(p.stat().st_size for p in folder.iterdir()) <= rr.RUN_BYTES - rr.HELD_RESERVE
-    again = run(ship, tmp_path, adapter=adapter, live=True, invoke=invoke)
+    again = run(ship, tmp_path, adapter=WithFacts(), live=True, invoke=invoke)
     assert 'one live attempt' in again.held and again.paid_turns == 0
 
 
