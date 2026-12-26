@@ -62,6 +62,28 @@ def manual_words(w):
     return handoff_refresh.compaction_hold(w.runtime, w.seat.name)
 
 
+UNFINISHED = 'its compaction record holds unfinished work'
+
+
+def route_words(w, request, hand):
+    """What the counted manual fresh start on the threshold route is told (handoff_refresh._check): the lifecycle hold
+    with that route's own published set, the threshold request and its handoff alone, as _check passes it."""
+    return handoff_refresh.lifecycle_hold(w.seat, published=(request.to_json(), hand.to_json()))
+
+
+def housekeeping(w, request, hand):
+    """Right after the arm the readiness report is in the store, but its intent is still in the journal: the route's
+    true hold is unfinished publication. The next pass, still inside the open turn, clears the intents (recover), and
+    the route is then told the readiness's own state."""
+    data = journal(w)
+    report = post.Message.from_json(data['attestation']['report'])
+    assert data['attestation']['report'] in data['intents'] and w.store.get(report.id) == report
+    assert route_words(w, request, hand) == UNFINISHED, 'the true unfinished-publication hold, before housekeeping'
+    w.svc.compactions()
+    assert journal(w)['intents'] == [] and w.store.get(report.id) == report and not w.calls
+    return route_words(w, request, hand)
+
+
 def explicit_waiting(w, monkeypatch, *, read=unreadable):
     """The sequence up to the wait: the threshold request, the handoff, the clean report and the ready report in the
     seat's own open turn, then the explicit arm through the service's own answer while the working sign cannot be read
@@ -127,10 +149,10 @@ def test_the_first_proved_rest_starts_before_the_next_delivery_on_its_own_handof
     assert data['ready'] is None and intent['waiting']['word'] == UNREAD and 'refused' not in intent
     assert intent['waiting']['until'] == hold(w)['until'] == intent['wait_until'], 'the hold\'s own deadline'
     assert 'break' not in data or data['break'] is None, 'nothing is refused, so nobody is told it was'
-    assert hand.id in manual_words(w) and f'waits for its screen to read at rest ({UNREAD})' in manual_words(w)
-    assert 'is ready' not in manual_words(w)
 
-    w.svc.compactions()  # a pass still inside the turn: the clearance route skips a standing attestation
+    words = housekeeping(w, request, hand)  # a pass still inside the turn: the clearance route skips the attestation
+    assert hand.id in words and f'waits for its screen to read at rest ({UNREAD})' in words
+    assert 'the ship starts it on the first pass that reads it so' in words and 'is ready' not in words
     assert journal(w)['attestation']['waiting']['word'] == UNREAD and journal(w).get('clearance') is None
 
     w.clock.offset += timedelta(seconds=3)
@@ -334,8 +356,9 @@ def test_a_start_that_fails_after_the_wait_is_spent_and_never_retried(crew, monk
 
 @pytest.mark.parametrize('route', ['explicit', 'clearance'])
 def test_without_its_hold_an_unread_screen_refuses_as_before(crew, monkeypatch, route):
-    """No hold in force for its request and handoff: no wait. The explicit arm is refused and told once; the clearance
-    is withdrawn and told once; neither starts later."""
+    """No hold in force for its request and handoff: no wait. The explicit arm is refused on its unread screen and told
+    once. Cancelling the hold also removes the clearance's proof of posting, so the clearance is refused on that, before
+    any screen check, withdrawn and told once. Neither starts later."""
     w = crew
     request = threshold(w)
     if route == 'explicit':
@@ -359,7 +382,11 @@ def test_without_its_hold_an_unread_screen_refuses_as_before(crew, monkeypatch, 
     if route == 'clearance':
         assert data['attestation'] is None and data['reserved'] == hand.id
     [told] = to_ship(w)
-    assert (UNREAD if route == 'explicit' else SCREEN_UNREAD) in told.body
+    if route == 'explicit':
+        assert UNREAD in told.body
+    else:
+        assert 'its handoff and clearance are not proved posted from this turn' in told.body
+        assert SCREEN_UNREAD not in told.body, 'the posting refusal comes before the screen check'
     screen(w, monkeypatch)
     for _ in range(2):
         w.svc.compactions()
@@ -378,7 +405,9 @@ def test_a_cancelled_wait_releases_its_readiness_and_never_starts(crew, monkeypa
     screen(w, monkeypatch)
     for _ in range(3):
         w.svc.compactions()
-    assert not w.calls and handoff_refresh.records(w.runtime) == [] and to_ship(w) == []
+    assert not w.calls and handoff_refresh.records(w.runtime) == [] and not journal(w).get('break')
+    [alert] = to_ship(w)  # the ordinary manual alert of a threshold seat with nothing armed, once; no refusal wake
+    assert 'choose the idle break' in alert.body and 'refused' not in alert.body
     assert not isinstance((journal(w).get('attestation') or {}).get('waiting'), dict)
     assert manual_words(w) is None or hand.id not in manual_words(w)
 
@@ -604,8 +633,9 @@ def test_a_subjectless_threshold_request_starts_by_its_own_route_once_without_a_
     reports = [reply for reply in w.store.replies(request) if reply.kind == 'report']
     assert clean in reports and len(reports) == 2, 'the clean report beside the ready report'
     assert not said.startswith('refused:') and 'waits for its screen' in said
-    words = manual_words(w)
-    assert 'waits for its screen to read at rest' in words and 'is ready' not in words and hand.id in words
+    words = housekeeping(w, request, hand)
+    assert f'waits for its screen to read at rest ({UNREAD})' in words and hand.id in words
+    assert 'the ship starts it on the first pass that reads it so' in words and 'is ready' not in words
     _, why = handoff_refresh.check(w.svc, w.seat, request.id, w.store)
     assert 'with the subject' in why, 'the canonical identity check stands for the ordinary refresh'
     assert handoff_refresh.records(w.runtime) == [] and not w.calls, 'a refusal is no start'

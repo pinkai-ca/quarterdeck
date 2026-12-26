@@ -104,6 +104,7 @@ GROUPS = {
         'tests/unit/test_undeclared_launch_pool.py',
         'tests/unit/test_withheld_hold_clears.py',
         'tests/unit/test_withheld_retry_frame.py',
+        'tests/unit/test_ready_before_delivery.py',
     ),
 }
 FILES = tuple(path for group in GROUPS.values() for path in group)
