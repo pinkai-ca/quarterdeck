@@ -1,6 +1,7 @@
 """Explicit compaction handoffs. Optional runtime intent; immutable posts stay authoritative.
 
-Lock order is lifecycle, rollout, sorted recipient admission, attempts. Admission never spans native startup.
+Lock order is lifecycle, rollout, the seat's own admission, attempts. Admission never spans native startup. The desk's
+admission for an automatic start's before notice is only ever tried, never waited for, and only around that notice.
 Only a recorded, unchanged turn plus the seat's own attestation may claim an automatic fresh. The attestation
 binds the turn and the seat; neither it nor arming asks anything of the tool state. That is read once, at the gate
 before the automatic fresh start, from the one shared idle proof (idle.reading) that relaunch, failover and select
@@ -2408,38 +2409,35 @@ def tick(seat, *, store=None):
                 except (OSError, ShipError) as error:
                     rollout_error = error
                 desk = _desk(seat)
+                # The seat's own post first, with its ordinary wait: no other post is held, so it waits for nothing
+                # but its own. The desk's post is never held across a gate, a record reading or any wait: only a
+                # try that never waits, once a start is decided, around begin_use and the before notice (below).
+                try:
+                    seat._own_transition_post(wait=None)
+                except TransitionBusy:  # before any effect: nothing noticed, claimed or ended
+                    raise BusyHeld('fresh start', 'fresh start') from None
+                data = load(runtime, seat.name)
+                reason, _ = gate(data)
+                if reason and wait_again(seat, data, reason):
+                    save(runtime, seat.name, data)  # before any use or notice: nothing spent, nothing told
+                    return
+                if reason:
+                    refused(data, reason)
+                    return
+                clearance = (data.get('attestation') or {}).get('form') == 'clearance'
+                if clearance and desk is None:
+                    refused(data, NO_DESK)  # as the counted act: exactly one desk takes the notice, or no start
+                    return
                 with ExitStack() as checks:
-                    # Take the two locks in name order. Never wait with either held. Only an actual notice
-                    # needs the desk, so gate one still decides before a failed reservation can matter.
+                    # A try that never waits cannot deadlock, whatever the names' order: it comes after the gate.
+                    # Busy, the start defers with nothing spent or told (DeskBusy); any other failure is the
+                    # notice's own, and nothing is ended without the notice.
                     notice = notice_error = None
-
-                    def reserve():
+                    if desk is not None:
                         try:
-                            return checks.enter_context(post.reserve_notice(runtime, desk)), None
+                            notice = checks.enter_context(post.reserve_notice(runtime, desk))
                         except Exception as error:
-                            return None, error
-
-                    earlier = desk is not None and desk < seat.name
-                    if earlier:
-                        notice, notice_error = reserve()
-                    try:
-                        seat._own_transition_post(wait=0 if earlier and notice_error is None else None)
-                    except TransitionBusy:  # before any effect: nothing noticed, claimed or ended
-                        raise BusyHeld('fresh start', 'fresh start') from None
-                    data = load(runtime, seat.name)
-                    reason, _ = gate(data)
-                    if reason and wait_again(seat, data, reason):
-                        save(runtime, seat.name, data)  # before any use or notice: nothing spent, nothing told
-                        return
-                    if reason:
-                        refused(data, reason)
-                        return
-                    clearance = (data.get('attestation') or {}).get('form') == 'clearance'
-                    if clearance and desk is None:
-                        refused(data, NO_DESK)  # as the counted act: exactly one desk takes the notice, or no start
-                        return
-                    if desk is not None and not earlier:
-                        notice, notice_error = reserve()
+                            notice_error = error
                     if isinstance(notice_error, ship_locks.Busy):
                         raise _desk_busy(seat, data)
                     seen = (data.get('request'), data.get('reserved'), data.get('ready'))
@@ -2454,6 +2452,7 @@ def tick(seat, *, store=None):
                             with notice:
                                 post.Store(runtime).new('report', post.SHIP, desk, use['notices'][0])
                     except Exception:  # the before notice is required: without it nothing is ended
+                        checks.close()  # the desk's post is released before the refusal is written
                         not_started(NOTICE_FAILED)
                         refused(load(runtime, seat.name), NOTICE_FAILED)
                         return

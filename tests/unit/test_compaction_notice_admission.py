@@ -6,6 +6,7 @@ import fcntl
 import itertools
 import os
 import threading
+import time
 
 import pytest
 
@@ -155,12 +156,14 @@ def test_publication_winning_before_ownership_still_disarms(world, desk, monkeyp
 ])
 def test_sorted_acquisition_and_refusal_order(world, desk, fault, expected, monkeypatch):
     """An earlier lock failure cannot decide a later check out of turn. Inspect the real admission stack
-    even on the paths whose exceptions are caught by the notice and the tick."""
+    even on the paths whose exceptions are caught by the notice and the tick. The seat's own post comes first
+    with its ordinary wait, whichever side of the desk its name sorts; the desk's is only tried, without waiting,
+    once the first gate has decided, and is never held while a gate runs."""
     w = world
     seat, runtime = w.seat, w.svc.runtime
     due(w)
     prior = post._ADMISSION_OWNERS.get()
-    events, locks, notices, restored = [], [], [], []
+    events, locks, notices, restored, desk_held = [], [], [], [], []
     busy = fault in ('busy', 'both busy')
     scope, held = program_rollout.launch_scope, post._held
     gate, begin, write = compaction.obstruction, compaction.begin_use, post.Store._write
@@ -185,15 +188,20 @@ def test_sorted_acquisition_and_refusal_order(world, desk, fault, expected, monk
             if name == desk and fault in ('reserve', 'use'):
                 raise OSError('could not open desk admission')
         with held(path, name, wait) as descriptor:
+            if name == desk:
+                desk_held.append(True)
             try:
                 yield descriptor
             finally:
+                if name == desk:
+                    desk_held.pop()
                 if observing and name == desk and notices:
                     restored.append(post._ADMISSION_OWNERS.get())
 
     def check(*args, **kwargs):
         second = kwargs.get('own') is not None
         events.append('second' if second else 'first')
+        assert not desk_held, "a gate runs with the desk's post held"
         if fault == 'gate':
             return 'first refused'
         if second and fault == 'recheck':
@@ -249,7 +257,7 @@ def test_sorted_acquisition_and_refusal_order(world, desk, fault, expected, monk
         assert not w.calls and data['transition'] is None
         if busy:
             assert events == ['rollout'] and data['ready'] and not w.svc.store.for_seat(desk)
-            assert [name for name, _ in locks] == ([desk] if desk < seat.name else []) + [seat.name]
+            assert [name for name, _ in locks] == [seat.name]  # nothing of the desk is tried before its own post
         elif fault == 'desk busy':
             assert events == ['rollout', 'first'] and data['ready'] and not w.svc.store.for_seat(desk)
         else:
@@ -265,10 +273,11 @@ def test_sorted_acquisition_and_refusal_order(world, desk, fault, expected, monk
         [active] = notices
         assert [o.seat for o in active] == [seat.name, desk]
         assert not any(o.active for o in active)
-        assert [name for name, _ in locks] == sorted([desk, seat.name])
+        assert [name for name, _ in locks] == [seat.name, desk]  # own first, the desk after the first gate
         assert restored == [prior + (active[0],)]
-    reserved_first = desk < seat.name and fault not in ('both busy', 'gate', 'use', 'desk busy', 'reserve')
-    assert dict(locks)[seat.name] == (0 if reserved_first else 3 * post.PASS_WAIT / 4)
+    if fault in ('gate', 'both busy', 'busy'):
+        assert desk not in dict(locks)  # a refused first gate or a busy own post never touches the desk
+    assert dict(locks)[seat.name] == 3 * post.PASS_WAIT / 4  # its ordinary wait: no other post is held
     if desk in dict(locks):
         assert dict(locks)[desk] == 0
     released(w, desk, prior)
@@ -394,3 +403,87 @@ def test_a_failed_notice_is_terminal_for_clearance_and_releases_both_posts(crew,
     assert use['phase'] == 'refused' and use['unspent']
     assert len(desk_lines(w)) == 1 and 'starts fresh now' not in desk_lines(w)[0]
     released(w, 'desk', prior)
+
+
+def test_a_seat_either_side_of_the_desk_holds_its_post_only_around_the_notice(world, desk, monkeypatch):
+    """The desk's post is taken after the first gate, around the use and the before notice alone, and released before
+    the launch check, the second gate, the stop and the start; whichever side of the desk the seat's name sorts."""
+    w = world
+    seat = w.seat
+    due(w)
+    timeline = []
+    held, gate, begin, write, admit = (post._held, compaction.obstruction, compaction.begin_use, post.Store._write,
+                                       seat._admit_transition)
+
+    @contextmanager
+    def take(path, name, wait):
+        with held(path, name, wait) as descriptor:
+            if name == desk:
+                timeline.append(('take', wait))
+            try:
+                yield descriptor
+            finally:
+                if name == desk:
+                    timeline.append('free')
+
+    def check(*args, **kwargs):
+        timeline.append('second gate' if kwargs.get('own') else 'first gate')
+        return gate(*args, **kwargs)
+
+    def use(*args):
+        timeline.append('use')
+        return begin(*args)
+
+    def publish(store, message):
+        if message.to == desk and 'starts fresh now' in message.body:
+            timeline.append('notice')
+        return write(store, message)
+
+    def launch_check():
+        timeline.append('launch check')
+        return admit()
+
+    monkeypatch.setattr(post, '_held', take)
+    monkeypatch.setattr(compaction, 'obstruction', check)
+    monkeypatch.setattr(compaction, 'begin_use', use)
+    monkeypatch.setattr(post.Store, '_write', publish)
+    monkeypatch.setattr(seat, '_admit_transition', launch_check)
+    compaction.tick(seat)
+    assert w.calls == ['down', 'fresh']
+    start = timeline.index(('take', 0))  # tried without waiting
+    end = timeline.index('free', start)
+    assert timeline[start + 1:end] == ['use', 'notice']
+    assert timeline.index('first gate') < start and end < timeline.index('launch check')
+    assert timeline.index('launch check') < timeline.index('second gate')
+
+
+def test_a_slow_first_gate_keeps_the_desk_post_free_for_its_messages(world, desk, monkeypatch):
+    """The afternoon's shape, scaled: a first gate that reads the seat's record for ten times a post's whole wait.
+    A message for the desk sent during it is admitted within that wait, whichever side of the desk the seat sorts:
+    the desk's post is not held across the gate."""
+    w = world
+    seat = w.seat
+    due(w)
+    monkeypatch.setattr(ship_locks, 'WAIT', 0.05)  # a post's whole wait, as 30 s is to a 40 s gate
+    gate, delivered, failed = compaction.obstruction, [], []
+
+    def slow(*args, **kwargs):
+        if not kwargs.get('own') and not delivered and not failed:
+            def direct():
+                try:
+                    delivered.append(w.svc.store.new('order', 'issuer', desk, 'Synthetic note for the desk'))
+                except ship_locks.Busy as error:
+                    failed.append(error)
+
+            writer = threading.Thread(target=direct)
+            writer.start()
+            time.sleep(10 * ship_locks.WAIT)  # the gate still reading
+            writer.join(BOUND)
+            assert not writer.is_alive()
+        return gate(*args, **kwargs)
+
+    monkeypatch.setattr(compaction, 'obstruction', slow)
+    compaction.tick(seat)
+    assert not failed, "the desk's post was held across the first gate"
+    assert delivered and delivered[0] in w.svc.store.for_seat(desk)
+    assert w.calls == ['down', 'fresh']
