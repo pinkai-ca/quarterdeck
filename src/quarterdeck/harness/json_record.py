@@ -20,7 +20,7 @@ from threading import RLock
 from contextvars import ContextVar
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
-from . import reading_scope, record_file
+from . import cache_rewrite, reading_scope, record_file
 from ..record_location import resolve
 
 if TYPE_CHECKING:
@@ -565,6 +565,7 @@ class JsonLinesReader(RecordReader):
 
     def __init__(self, record: Path, snapshot=None):
         self.record = record
+        self.cache_history = cache_rewrite.History()
         self.turns = []
         self.open = None
         self.completed_turns = []
@@ -579,26 +580,40 @@ class JsonLinesReader(RecordReader):
         if snapshot is not None:
             rows, skipped = snapshot.rows, snapshot.skipped
         else:
-            rows, skipped = _object_lines(record, self.unknown_tools, parse=self.parse_snapshot), ()
+            skipped = []
+            rows = _object_lines(record, lambda *gap: skipped.append(gap), parse=self.parse_snapshot)
         if rows and not any(self.identifies(row) for _, row in rows):
             raise RecordError(f"no {self.label} entries in this record: another program's file")
         self.take_numbered_rows(rows, skipped)
 
     def take_numbered_rows(self, rows, skipped):
         """Feed one record segment with its decoded rows and skipped physical lines in record order."""
-        for diagnostic in skipped:
-            self.unknown_tools(*diagnostic)
-        self.take_rows(row for _, row in rows)
+        if not skipped:
+            self.take_rows(row for _, row in rows)
+            return
+        # An unreadable line breaks call adjacency at its physical position.
+        gaps = iter(skipped)
+        gap = next(gaps, None)
+        for line, row in rows:
+            while gap is not None and gap[0] < line:
+                self.unknown_tools(*gap)
+                gap = next(gaps, None)
+            self.take_rows((row,))
+        while gap is not None:
+            self.unknown_tools(*gap)
+            gap = next(gaps, None)
 
     def take_rows(self, rows):
         for entry in rows:
             try:
                 self.take(entry)
             except (TypeError, ValueError, AttributeError, KeyError):
+                self.cache_history.clear()
                 self.tools_known = False
                 continue  # an unknown row does not hide the readable rows beside it
 
     def unknown_tools(self, *diagnostic) -> None:
+        self.cache_history.clear()
         self.tools_known = False
 
     def open_call(self, call, name, at) -> None:

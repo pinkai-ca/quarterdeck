@@ -255,6 +255,24 @@ CREATE TABLE IF NOT EXISTS turns (
     unmeasured INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (record, turn)
 );
+-- A sparse breakdown. Older writers still use positional inserts into turns.
+CREATE TABLE IF NOT EXISTS turn_idle_rewrites (
+    record TEXT NOT NULL, turn INTEGER NOT NULL, tokens INTEGER NOT NULL CHECK(tokens > 0),
+    PRIMARY KEY (record, turn)
+);
+CREATE TRIGGER IF NOT EXISTS rewrite_after_delete AFTER DELETE ON turns
+BEGIN
+    DELETE FROM turn_idle_rewrites WHERE record=OLD.record AND turn=OLD.turn;
+END;
+CREATE TRIGGER IF NOT EXISTS rewrite_after_insert AFTER INSERT ON turns
+BEGIN
+    DELETE FROM turn_idle_rewrites WHERE record=NEW.record AND turn=NEW.turn;
+END;
+CREATE TRIGGER IF NOT EXISTS rewrite_after_update
+AFTER UPDATE OF record, turn, started, seat, cache_written, read_cached ON turns
+BEGIN
+    DELETE FROM turn_idle_rewrites WHERE record=OLD.record AND turn=OLD.turn;
+END;
 CREATE TABLE IF NOT EXISTS turn_cpu_samples (
     record TEXT NOT NULL, turn INTEGER NOT NULL, seat TEXT NOT NULL, started TEXT, cpu_seconds REAL NOT NULL,
     PRIMARY KEY (record, turn)
@@ -995,6 +1013,7 @@ class Ledger:
         stored.row_factory = sqlite3.Row  # only stored source rows use names; public query tuples stay unchanged
         known = {row["turn"]: dict(row) for row in stored.execute(
             f"SELECT {', '.join(TURN_COLUMNS)} FROM turns WHERE record = ?", (str(record),))}
+        rewrites = dict(self.db.execute("SELECT turn, tokens FROM turn_idle_rewrites WHERE record=?", (str(record),)))
         if isinstance(machine, Machine):
             # The service meter covers the interval since the last ingest. It cannot split CPU among coalesced turns.
             # Unattributed usage outside every turn (a negative index) is no turn of the program: it takes no CPU.
@@ -1042,11 +1061,19 @@ class Ledger:
             previous_tools = [dict(row) for row in stored.execute(
                 f"SELECT {', '.join(TOOL_COLUMNS)} FROM tool_calls WHERE record = ? AND turn = ? ORDER BY rowid",
                 (str(record), turn.index))]
+            rewrite = turn.idle_rewrite
+            if type(rewrite) is not int or not 0 <= rewrite <= turn.tokens.cache_written:
+                rewrite = 0
             if previous == row and previous_tools == tool_rows and evidence == (recorded, basis, 1) and detail == (unpriced, steps):
+                if rewrite != rewrites.get(turn.index, 0):
+                    self._store_rewrite(record, turn.index, rewrite)
+                    changed += 1
                 continue
             changed += 1
             self.db.execute(f"INSERT OR REPLACE INTO turns ({', '.join(TURN_COLUMNS)}) "
                             f"VALUES ({', '.join(':' + name for name in TURN_COLUMNS)})", row)
+            if rewrite:
+                self._store_rewrite(record, turn.index, rewrite)
             if used.cpu_measured is True and row['cpu_seconds'] is not None:
                 # Only new turn measurements write proof. A same-identity refresh keeps it, including on rollback.
                 self.db.execute("""INSERT INTO turn_cpu_samples (record, turn, seat, started, cpu_seconds)
@@ -1062,6 +1089,13 @@ class Ledger:
         if commit and self.db.in_transaction:
             self.db.commit()
         return changed
+
+    def _store_rewrite(self, record, index, tokens):
+        if tokens:
+            self.db.execute("INSERT OR REPLACE INTO turn_idle_rewrites (record, turn, tokens) VALUES (?, ?, ?)",
+                            (str(record), index, tokens))
+        else:
+            self.db.execute("DELETE FROM turn_idle_rewrites WHERE record=? AND turn=?", (str(record), index))
 
     def rollup(self, by: str) -> list[Row]:
         """Turns summed by ``seat``, ``order`` (order_id) or ``pool``, each sum with the count of turns it could not measure."""

@@ -121,6 +121,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `failures.py` | a recorded error's bounded first words |
 | `held_reading.py` | until when a record's unknown turn state holds only for a time, as its reader says, so that the accounting pass reads the record again once it has passed; the service's alone, in no reader's stamp set |
 | `home.py` | building a seat's home: a pool's credential brought into it, a key pool's environment, and the ship's settings layered over a program's own |
+| `cache_rewrite.py` | Cache rewrite estimates for adjacent measured calls |
 | `json_record.py` | JSON-lines records |
 | `model_adoption.py` | each harness's evidence for writing a running model as a launch identifier in `qd set --adopt` |
 | `remote_test.py` | remote control is the operator's own seats' alone: which seats are test seats (temporary, disposable or held in another ship's runtime), each launched with its link withheld and refused at its command line if the link still reaches it; the one agreed test, a typed approval post from the origin's desk or captain claimed once by one daily live invocation for one seat of its own throwaway, closed on every exit before its teardown, with the teardown recorded apart |

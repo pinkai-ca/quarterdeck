@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .. import durable, endpoint
 from ..pricing import Price, amount
+from . import cache_rewrite
 from .endpoint import EndpointHarness
 from .costs import CostStep, costed, model_name
 from .json_record import JsonLinesReader, input_reader, input_rows
@@ -152,12 +153,16 @@ class _Reader(JsonLinesReader):
 
     def take(self, entry: dict) -> None:
         kind, at = entry.get("type"), when(entry.get("timestamp"))
+        linked = (getattr(self, 'native_chain', False) and isinstance(entry.get('id'), str) and entry['id']
+                  and entry.get('parentId') == self.native_parent)
+        if not linked or kind != 'message' or not isinstance(entry.get('message'), dict):
+            self.cache_history.clear()
         if kind == "model_change":
             self.model = entry.get("modelId") or self.model
         elif kind == "thinking_level_change":
             self.effort = entry.get("thinkingLevel") or self.effort
         elif kind == "message" and isinstance(entry.get("message"), dict):
-            self.message(entry["message"], at)
+            self.message(entry["message"], at, cache_rewrite.timestamp(entry.get("timestamp")) if linked else None)
         elif kind != 'session' and not (kind == 'compaction' and _compaction_row(entry)):
             self.tools_known = False
         self.native_entry(entry)
@@ -217,9 +222,12 @@ class _Reader(JsonLinesReader):
                        capped=getattr(self, 'native_capped', None)
                        if state.turn_open is False and state.pending_tools == () and not state.queued else None)
 
-    def message(self, message: dict, at: datetime | None) -> None:
+    def message(self, message: dict, at: datetime | None, cache_at=None) -> None:
         role = message.get("role")
+        if role in ('branchSummary', 'compactionSummary'):
+            self.cache_history.clear()
         if not self.message_known(message):
+            self.cache_history.clear()
             self.tools_known = False
         if role == "user":
             text = _text(message.get("content"))
@@ -230,6 +238,7 @@ class _Reader(JsonLinesReader):
                 self.start_turn({"started": at, "input": text, "tokens": Tokens(), "tools": [], "reply": "", "costs": [],
                                  "inputs": [], "activity": False})
             self.open["inputs"].append(Input(text, at))
+            self.open['request_at'] = cache_at
         elif role == "assistant":
             if self.open is None:
                 self.start_turn({"started": at, "input": "", "tokens": Tokens(), "tools": [], "reply": "", "costs": [],
@@ -239,6 +248,13 @@ class _Reader(JsonLinesReader):
             tokens = _tokens(message)
             self.open["tokens"] = self.open["tokens"] + tokens
             usage = message.get("usage")
+            # A response clock alone cannot prove that a long generation began after expiry.
+            request = self.open.pop('request_at', None)
+            call = (cache_rewrite.Call.measured(request or cache_at, cache_at, usage, 'cacheRead', 'cacheWrite')
+                    if tokens.complete and not message.get('errorMessage') else None)
+            rewrite = self.cache_history.advance(call)
+            if request is not None:
+                self.open['idle_rewrite'] = self.open.get('idle_rewrite', 0) + rewrite
             costs = usage.get("cost") if isinstance(usage, dict) else None
             cost = costs.get("total") if isinstance(costs, dict) else None
             self.open["costs"].append(CostStep(step_model, tokens, amount(cost)))
@@ -308,6 +324,7 @@ class _Reader(JsonLinesReader):
         self.record_turn(costed(Turn(len(self.turns), turn["started"] or at, at or turn["started"], turn["input"], turn["reply"],
                                     self.model, turn["tokens"], tuple(turn["tools"]), cost_steps=tuple(turn["costs"]),
                                     failure=turn.get("failure"), inputs=tuple(turn["inputs"]),
+                                    idle_rewrite=turn.get('idle_rewrite', 0),
                                     end_reason=turn.get("end_reason"))), at)
 
     def cut(self) -> None:
@@ -325,7 +342,7 @@ class _Reader(JsonLinesReader):
         at = turn["last_step"] or turn["started"]
         self.record_turn(costed(Turn(len(self.turns), turn["started"] or at, at, turn["input"], turn["reply"], self.model,
                                     turn["tokens"], tuple(turn["tools"]), cost_steps=tuple(turn["costs"]),
-                                    inputs=tuple(turn["inputs"]), timed=False)), None)
+                                    inputs=tuple(turn["inputs"]), timed=False, idle_rewrite=turn.get('idle_rewrite', 0))), None)
 
 
 state = _Reader.read_state

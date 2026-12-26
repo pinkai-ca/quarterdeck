@@ -18,6 +18,7 @@ from .costs import CostStep, costed, model_name
 from .base import Input, RecordError, State, Tokens, ToolCall, Turn
 from .sqlite_snapshot import cached
 from .json_record import RecordReader, ended_at_limit
+from . import cache_rewrite
 from .types import CappedGeneration
 
 DATA_PREFIX = "data-"
@@ -213,7 +214,9 @@ def _active_session(rows: _Rows) -> str | None:
 class _Session:
     """Turn boundaries and box state for one session only."""
 
-    def __init__(self, users, answers, launch_ended: bool = False):
+    def __init__(self, users, answers, launch_ended: bool = False, *, ordered=True):
+        self.ordered = ordered
+        self.cache_history = cache_rewrite.History()
         self.turns: list[Turn] = []
         self.open = False
         self.queued: list[str] = []
@@ -244,11 +247,22 @@ class _Session:
         self.last_input, self.last_input_at = text, at
         model = _text(_object(data.get("model")).get("modelID"))
         tokens, tools, reply = Tokens(), [], ""
+        idle_rewrite = 0
+        if not steps or any(part.get('type') == 'compaction' for part in own):
+            self.cache_history.clear()
         running = None
         costs = []
         for step, step_parts in steps:
             measured = _tokens(step)
             tokens = tokens + measured
+            clock = _object(step.get('time'))
+            cache = _object(step.get('tokens')).get('cache')
+            call = None
+            if (self.ordered and measured.complete and not step.get('summary') and step.get('agent') != 'compaction'
+                    and not step.get('error') and not any(p.get('type') == 'compaction' for p in step_parts)):
+                call = cache_rewrite.Call.measured(_ms(clock.get('created')), _ms(clock.get('completed')),
+                                                    cache, 'read', 'write')
+            idle_rewrite += self.cache_history.advance(call)
             step_model = model_name(step.get("modelID"))
             model = step_model or model
             costs.append(CostStep(step_model, measured, amount(step.get("cost"))))
@@ -298,7 +312,7 @@ class _Session:
                                for _, parts in steps for p in parts)  # model output; no proof of its absence is recorded
                 failure = TurnFailure(words(detail), ended, (self.inputs[-1],), True if activity else None, 'program error')
             self.turns.append(costed(Turn(index, at, ended, text, reply, model, tokens, tuple(tools), timed=timed,
-                                          cost_steps=tuple(costs), failure=failure,
+                                          cost_steps=tuple(costs), failure=failure, idle_rewrite=idle_rewrite,
                                           end_reason=_text(last.get("finish")) if completed else None)))
             if completed:
                 self.completed_turns.append(self.turns[-1])
@@ -317,15 +331,22 @@ class _Reader(RecordReader):
         for _, mid, sid, _, _, data in rows.parts:
             parts.setdefault((sid, mid), []).append(data)
         users, answers = {}, {}
+        latest_user, ambiguous = {}, set()
         index = 0
         for mid, sid, _, _, data in rows.messages:
             if data.get("role") == "user":
+                latest_user[sid] = mid
                 users.setdefault(sid, []).append((index, mid, data, parts.get((sid, mid), [])))
                 index += 1  # stable even while an earlier parent turn has not ended yet
             elif data.get("role") == "assistant" and isinstance(data.get("parentID"), str):
+                if data["parentID"] != latest_user.get(sid):
+                    ambiguous.add(sid)  # grouping by parent would change the recorded call order
                 answers.setdefault(sid, {}).setdefault(data["parentID"], []).append((data, parts.get((sid, mid), [])))
+            else:
+                ambiguous.add(sid)
         self.launch_ended = isinstance(record, Path) and later_launch(record)
-        sessions = {sid: _Session(messages, answers.get(sid, {}), self.launch_ended) for sid, messages in users.items()}
+        sessions = {sid: _Session(messages, answers.get(sid, {}), self.launch_ended, ordered=sid not in ambiguous)
+                    for sid, messages in users.items()}
         self.active = sessions.get(self.session, _Session([], {}))
         self.turns = sorted((turn for session in sessions.values() for turn in session.turns), key=lambda t: t.index)
         # A task's activity belongs to its root for the stall clock, not for turn closure.

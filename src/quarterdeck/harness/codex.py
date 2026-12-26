@@ -34,7 +34,7 @@ from pathlib import Path
 
 from .json_record import JsonLinesReader, input_reader, input_rows, records_matching
 from .types import BoxScroll, Inputs, PasteClearRule, _cells
-from . import codex_usage
+from . import cache_rewrite, codex_usage
 
 from .. import durable
 from ..ship import Pool, SeatSpec, literal
@@ -653,6 +653,8 @@ class _Reader(JsonLinesReader):
 
     def take(self, entry: dict) -> None:
         kind = entry.get('type')
+        if kind in ('compacted', 'session_meta'):
+            self.cache_history.clear()
         if kind == 'compacted':
             if not _compacted_row(entry):
                 self.tools_known = False
@@ -666,9 +668,13 @@ class _Reader(JsonLinesReader):
             return
         payload = entry.get("payload")
         if not isinstance(payload, dict):
+            self.cache_history.clear()
             self.tools_known = False
             return
         kind, sub, at = entry.get("type"), payload.get("type"), when(entry.get("timestamp"))
+        if (sub in ('context_compacted', 'compaction', 'compaction_summary', 'context_compaction', 'compaction_trigger')
+                or sub == 'token_count' and self.open is None):
+            self.cache_history.clear()
         if kind == "session_meta":
             self.record_version = payload.get('cli_version')
             self.synthetic_record = (payload.get("originator") == "qd-fakeharness"
@@ -677,11 +683,12 @@ class _Reader(JsonLinesReader):
             self.model = payload.get("model") or self.model
             self.effort = payload.get("effort") or self.effort
         elif kind == "event_msg":
-            self.event(sub, payload, at, whole=entry is not self.unfinished)
+            self.event(sub, payload, at, whole=entry is not self.unfinished,
+                       clock=cache_rewrite.timestamp(entry.get('timestamp')))
         elif kind == "response_item":
             self.item(sub, payload, at)
 
-    def event(self, sub: str | None, payload: dict, at: datetime | None, *, whole: bool) -> None:
+    def event(self, sub: str | None, payload: dict, at: datetime | None, *, whole: bool, clock=None) -> None:
         if sub == 'item_completed':
             if not _completed_item(payload, self.record_version, dated=at is not None):
                 self.tools_known = False
@@ -690,12 +697,22 @@ class _Reader(JsonLinesReader):
             self.unbound_inputs = []
             if self.open is not None:
                 self.end(at, completed=False)
-            self.start_turn({"started": at, "id": _root_turn_id(payload), "input": "", "tokens": Tokens(), "measurements": 0, "response": False,
+            self.start_turn({"started": at, "request_at": clock, "id": _root_turn_id(payload), "input": "", "tokens": Tokens(), "measurements": 0, "response": False,
                              "tools": [], "reply": "", "inputs": [], "model_output": False})
         elif sub == "token_count" and self.open is not None:
             info = payload.get("info")
             last = info.get("last_token_usage") if isinstance(info, dict) else None
-            self.open["tokens"] = self.open["tokens"] + usage_tokens(last, legacy_synthetic=self.synthetic_record)
+            measured = usage_tokens(last, legacy_synthetic=self.synthetic_record)
+            self.open["tokens"] = self.open["tokens"] + measured
+            # Only task start bounds the first request. Later measurements can establish
+            # the preceding context but their end alone cannot prove a gap before generation.
+            started = self.open.pop('request_at', None)
+            call = (cache_rewrite.Call.measured(started or clock, clock, last,
+                                                'cached_input_tokens', 'cache_write_input_tokens')
+                    if whole and measured.complete and self.open["response"] else None)
+            rewrite = self.cache_history.advance(call)
+            if started is not None:
+                self.open['idle_rewrite'] = rewrite
             if isinstance(last, dict):
                 counts = [last.get(k) for k in ('output_tokens', 'reasoning_output_tokens')]
                 if any(type(n) is int and n > 0 for n in counts):
@@ -806,6 +823,8 @@ class _Reader(JsonLinesReader):
             elif call not in self.live_tools:
                 self.tool_gap('output-unjoined')  # an unjoined result cannot certify the full execution set
             if self.open is not None and self.open["response"]:
+                self.cache_history.clear()
+                self.open.pop('request_at', None)
                 self.open["tokens"] += Tokens.unknown()
                 self.open["measurements"] += 1
                 self.open["response"] = False
@@ -845,6 +864,8 @@ class _Reader(JsonLinesReader):
 
     def end(self, at: datetime | None, *, completed: bool = True, successful: bool | None = None) -> None:
         turn = self.close_turn()
+        if turn["response"] or not turn["measurements"]:
+            self.cache_history.clear()
         self.record_turn(
             Turn(
                 index=len(self.turns),
@@ -856,6 +877,7 @@ class _Reader(JsonLinesReader):
                 tokens=turn["tokens"] + (Tokens.unknown() if turn["response"] or not turn["measurements"] else Tokens()),
                 tools=tuple(turn["tools"]),
                 failure=turn.get('failure'),
+                idle_rewrite=turn.get('idle_rewrite', 0),
                 successful=successful,
             ), at if completed else None
         )
