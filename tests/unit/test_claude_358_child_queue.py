@@ -2,10 +2,11 @@
 records only; nothing is launched, and every identity, text and time here is invented).
 
 The release check's grouped restart read 'queued' on its first poll. Its saved row structures hold two file orders of
-the same delivery: the launch turn's end, then the enqueue, the textless dequeue 4 ms later and the recorded carrier
-parented to that end (the direct order); and the enqueue, the dequeue 277 ms later, then data-flow-records, the launch
-turn's own end_turn answer and its turn_duration (both dated before the dequeue) and only then the carrier, parented to
-that duration (the intervening order, which the earlier structure census also showed). Each is read here through the
+the same delivery: the launch turn's end, an untimed data-flow-records row, then the enqueue, the textless dequeue 4 ms
+later and the recorded carrier parented to that end (the direct order); and the enqueue, the dequeue 277 ms later,
+then data-flow-records, the launch turn's own end_turn answer and its turn_duration (both dated before the dequeue) and
+only then the carrier, parented to that duration (the intervening order, which the earlier structure census also
+showed). Each is read here through the
 bound reader on the probe's gate set (every gate, less the contract's exclusions and advisories, the held gates and
 bash-restart), cold and appended row by row, before and after a manual compaction, with and without an armed inbox
 watch.
@@ -105,15 +106,20 @@ def launch_rows(t0, parent=None):
 
 def order_rows(order, t0, text):
     callback = [answer(t0 + 8, 'u-cb-answer', 'u-carrier'), duration(t0 + 8.1, 'u-cb-dur', 'u-cb-answer')]
-    if order == 'direct':  # end, its duration, enqueue, dequeue 4 ms later, the carrier on that duration
+    if order == 'direct':
+        # end, its duration, untimed data-flow-records, enqueue, dequeue 4 ms later, the carrier on that duration
         return [answer(t0 + 3, 'u-answer', 'u-result'), duration(t0 + 3.1, 'u-dur', 'u-answer', 3100),
-                queue('enqueue', t0 + 5, content=text), queue('dequeue', t0 + 5.004),
+                data_flow(), queue('enqueue', t0 + 5, content=text), queue('dequeue', t0 + 5.004),
                 carrier(t0 + 5.005, 'u-dur', text), *callback]
     # enqueue, dequeue 277 ms later, data-flow-records, the end and its duration dated before the dequeue, the carrier
-    return [queue('enqueue', t0 + 3, content=text), queue('dequeue', t0 + 3.277),
-            dict(type='data-flow-records', v=1, sessionId=SESSION, records=[]),
+    return [queue('enqueue', t0 + 3, content=text), queue('dequeue', t0 + 3.277), data_flow(),
             answer(t0 + 3.1, 'u-answer', 'u-result'), duration(t0 + 3.2, 'u-dur', 'u-answer', 3200),
             carrier(t0 + 3.282, 'u-dur', text), *callback]
+
+
+def data_flow():
+    """The untimed data-flow-records row both orders carry: its type, its v, its session and an empty records array."""
+    return dict(type='data-flow-records', v=1, sessionId=SESSION, records=[])
 
 
 def compaction(t0, parent):
