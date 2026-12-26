@@ -29,7 +29,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
-from . import cache_rewrite
 from . import claude_eligibility as eligibility, claude_record, claude_watch, json_record, record_file
 from .claude_eligibility import UNBOUND
 from .claude_limits import REFUSED_WINDOWS, WEEKLY_ALL
@@ -2635,8 +2634,55 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
     return sorted(found)
 
 
+DEFAULT_CACHE_SECONDS = 3600  # only when the lifetime split is absent
+
+
+@dataclass(frozen=True)
+class _ClaudeTurn(Turn):
+    # A dataclass field survives replace() during completion checks and launch pricing.
+    _claude_idle_rewrite: int | None = field(default=None, repr=False)
+
+
+def _cache_time(value):
+    """Elapsed time needs an explicit offset on both clocks."""
+    if isinstance(value, str):
+        try:
+            at = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if at.tzinfo is not None:
+            return at
+    return None
+
+
+@dataclass(frozen=True)
+class _CacheCall:
+    ended: datetime
+    read: int
+    write: int
+    lifetime: int
+
+    @classmethod
+    def measured(cls, started, ended, usage):
+        if started is None or ended is None or ended < started or not isinstance(usage, dict):
+            return None
+        read, write = usage.get('cache_read_input_tokens'), usage.get('cache_creation_input_tokens')
+        if not _count(read) or not _count(write):
+            return None
+        if 'cache_creation' not in usage:
+            return cls(ended, read, write, DEFAULT_CACHE_SECONDS)
+        split = usage['cache_creation']
+        if not isinstance(split, dict) or len(split) != 2:
+            return None
+        short, long = split.get('ephemeral_5m_input_tokens'), split.get('ephemeral_1h_input_tokens')
+        if not _count(short) or not _count(long) or short + long != write or not write:
+            return None
+        # A mixed write cannot be presumed expired while either bucket might remain.
+        return cls(ended, read, write, 3600 if long else 300)
+
+
 class _CacheCalls:
-    """Link the main request to one billed message, repeated once per output block."""
+    """Track the preceding main request and its last streamed block in this conversation."""
 
     def __init__(self, session):
         self.session = session
@@ -2645,75 +2691,74 @@ class _CacheCalls:
         self.reset()
 
     def reset(self):
+        self.previous = None
         self.request = self.started = self.response = None
 
-    def observe(self, row, history):
+    def observe(self, row):
         kind = row.get('type')
         if (kind in ('derived-from', 'compact_boundary') or row.get('isCompactSummary')
                 or row.get('subtype') in ('compact_boundary', 'microcompact_boundary', 'clear')
                 or row.get('sessionId', self.session) != self.session
                 or row.get('session_id', self.session) != self.session):
-            history.clear()
             self.reset()
             return
         if kind != 'api-request':
             return
         if row.get('querySource') != 'repl_main_thread':
             if not row.get('querySource'):
-                history.clear()
                 self.reset()
             return
-        # Two requests without an intervening response cannot establish adjacency.
         if self.request is not None and self.response is None:
-            history.clear()
-        self.reset()
+            self.reset()  # a request without a response breaks adjacency
         key = row.get('id')
         if (row.get('sessionId') != self.session or not native_task_id(key)
                 or key in self.requests or row.get('isSidechain')):
-            history.clear()
+            self.reset()
             return
         self.requests.add(key)
-        self.request = key
-        self.started = cache_rewrite.timestamp(row.get('timestamp'))
+        self.request, self.response = key, None
+        self.started = _cache_time(row.get('timestamp'))
 
-    def block(self, row, message, turn, history, seen):
+    def reject(self, turn, key):
+        amounts = turn.get('idle_writes', {})
+        if self.response is not None:
+            amounts.pop(self.response[0], None)
+        amounts.pop(key, None)
+        self.reset()
+
+    def block(self, row, message, turn, seen):
         key, wire = message.get('id'), row.get('requestId')
-        amounts = turn.setdefault('idle_writes', {})
-        at = cache_rewrite.timestamp(row.get('timestamp'))
-        call = cache_rewrite.Call.measured(self.started, at, message.get('usage'),
-                                          'cache_read_input_tokens', 'cache_creation_input_tokens')
+        call = _CacheCall.measured(self.started, _cache_time(row.get('timestamp')), message.get('usage'))
         if (call is None or self.request is None or row.get('requestRef') != self.request
                 or row.get('sessionId') != self.session or row.get('isSidechain') is not False
                 or not native_task_id(key) or not native_task_id(wire)
                 or message.get('role') != 'assistant' or row.get('error') is not None):
-            if self.response is not None:
-                amounts.pop(self.response[0], None)
-            amounts.pop(key, None)
-            history.clear()
-            self.reset()
+            self.reject(turn, key)
             return
+        prior = self.previous
         if self.response is not None:
-            # A later block extends the preceding call's end. Different cache evidence invalidates the call.
-            previous = history.previous
-            if (self.response != (key, wire) or previous is None or at < previous.ended
-                    or replace(previous, ended=at) != call):
-                amounts.pop(self.response[0], None)
-                amounts.pop(key, None)
-                history.clear()
-                self.reset()
+            # Repeated blocks extend the preceding end without counting the message twice.
+            if (self.response != (key, wire) or prior is None or call.ended < prior.ended
+                    or replace(prior, ended=call.ended) != call):
+                self.reject(turn, key)
             else:
-                history.previous = call
+                self.previous = call
             return
         if key in seen or wire in self.responses:
-            amounts.pop(key, None)
-            history.clear()
-            self.reset()
+            self.reject(turn, key)
             return
         self.responses.add(wire)
         self.response = key, wire
-        amount = history.advance(call)
-        if amount:
-            amounts[key] = amount
+        if prior is not None:
+            gap = self.started - prior.ended
+            if gap <= timedelta(0):
+                self.reset()
+                return
+            rewrite = 0
+            if gap > timedelta(seconds=prior.lifetime):
+                rewrite = min(call.write, max(0, prior.read + prior.write - call.read))
+            turn.setdefault('idle_writes', {})[key] = rewrite
+        self.previous = call
 
 
 def usage_tokens(usage: dict) -> Tokens:
@@ -4857,10 +4902,9 @@ class _Reader(JsonLinesReader):
 
     def take(self, entry: dict, *, line=None) -> None:
         if entry is self.unterminated:
-            self.cache_history.clear()
             self.cache_calls.reset()
         else:
-            self.cache_calls.observe(entry, self.cache_history)
+            self.cache_calls.observe(entry)
         # These errors prove an end only at the tail. Keep the open turn in the walk
         # so a subsequent row can still belong to it, including on cached appends.
         self.plan_limit_at = None
@@ -5801,7 +5845,6 @@ class _Reader(JsonLinesReader):
                 for block in message.get('content') or []:
                     if block.get('type') == 'tool_use':
                         self.background.unread_call(block.get('id'), block.get('name'))  # never handed to the walk
-            self.cache_history.clear()
             self.cache_calls.reset()
             # Its usage is kept, as a turn's own steps are, but outside every turn: unattributed, never discarded.
             # A step a turn already counted is never counted again here. Its time is its own row's, or none.
@@ -5838,11 +5881,9 @@ class _Reader(JsonLinesReader):
         if key not in self.open["usage"] or measured.complete:
             self.open["usage"][key] = measured
         if measured.complete:
-            self.cache_calls.block(entry, message, self.open, self.cache_history, self.turn_steps)
+            self.cache_calls.block(entry, message, self.open, self.turn_steps)
         else:
-            self.open.get('idle_writes', {}).pop(key, None)
-            self.cache_history.clear()
-            self.cache_calls.reset()
+            self.cache_calls.reject(self.open, key)
         self.turn_steps.add(key)
         if key in self.unassigned:
             # First seen outside every turn, now proved this turn's step: the turn counts it, and the outside entry
@@ -6014,7 +6055,8 @@ class _Reader(JsonLinesReader):
 
     def turn(self, turn, at, *, native_end=False, end_reason=None, failure=None):
         tokens = sum(turn["usage"].values(), Tokens()) if turn["usage"] else Tokens.unknown()
-        return Turn(
+        amounts = turn.get("idle_writes")
+        return _ClaudeTurn(
             index=len(self.turns),
             started=turn["started"] or at,
             ended=at or turn["started"],
@@ -6022,7 +6064,7 @@ class _Reader(JsonLinesReader):
             reply=turn["reply"],
             model=turn["model"],
             tokens=tokens,
-            idle_rewrite=sum(turn.get("idle_writes", {}).values()),
+            _claude_idle_rewrite=sum(amounts.values()) if amounts else None,
             tools=tuple(turn["tools"]),
             subagent_turns=self.subagent_turns - turn["subagents"],
             failure=failure or turn.get('auth_failure'),

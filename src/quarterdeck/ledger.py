@@ -257,7 +257,7 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 -- A sparse breakdown. Older writers still use positional inserts into turns.
 CREATE TABLE IF NOT EXISTS turn_idle_rewrites (
-    record TEXT NOT NULL, turn INTEGER NOT NULL, tokens INTEGER NOT NULL CHECK(tokens > 0),
+    record TEXT NOT NULL, turn INTEGER NOT NULL, tokens INTEGER NOT NULL CHECK(tokens >= 0),
     PRIMARY KEY (record, turn)
 );
 CREATE TRIGGER IF NOT EXISTS rewrite_after_delete AFTER DELETE ON turns
@@ -269,7 +269,7 @@ BEGIN
     DELETE FROM turn_idle_rewrites WHERE record=NEW.record AND turn=NEW.turn;
 END;
 CREATE TRIGGER IF NOT EXISTS rewrite_after_update
-AFTER UPDATE OF record, turn, started, seat, cache_written, read_cached ON turns
+AFTER UPDATE OF record, turn, started, ended, seat, pool, model, cache_written, read_cached ON turns
 BEGIN
     DELETE FROM turn_idle_rewrites WHERE record=OLD.record AND turn=OLD.turn;
 END;
@@ -1061,18 +1061,19 @@ class Ledger:
             previous_tools = [dict(row) for row in stored.execute(
                 f"SELECT {', '.join(TOOL_COLUMNS)} FROM tool_calls WHERE record = ? AND turn = ? ORDER BY rowid",
                 (str(record), turn.index))]
-            rewrite = turn.idle_rewrite
-            if type(rewrite) is not int or not 0 <= rewrite <= turn.tokens.cache_written:
-                rewrite = 0
+            # Only an adapter that measures idle rewrites supplies this subset. Absence and an observed zero differ.
+            rewrite = getattr(turn, '_claude_idle_rewrite', None)
+            if type(rewrite) is not int or not 0 <= rewrite <= turn.tokens.cache_written or turn.index < 0:
+                rewrite = None
             if previous == row and previous_tools == tool_rows and evidence == (recorded, basis, 1) and detail == (unpriced, steps):
-                if rewrite != rewrites.get(turn.index, 0):
+                if rewrite != rewrites.get(turn.index):
                     self._store_rewrite(record, turn.index, rewrite)
                     changed += 1
                 continue
             changed += 1
             self.db.execute(f"INSERT OR REPLACE INTO turns ({', '.join(TURN_COLUMNS)}) "
                             f"VALUES ({', '.join(':' + name for name in TURN_COLUMNS)})", row)
-            if rewrite:
+            if rewrite is not None:
                 self._store_rewrite(record, turn.index, rewrite)
             if used.cpu_measured is True and row['cpu_seconds'] is not None:
                 # Only new turn measurements write proof. A same-identity refresh keeps it, including on rollback.
@@ -1091,7 +1092,7 @@ class Ledger:
         return changed
 
     def _store_rewrite(self, record, index, tokens):
-        if tokens:
+        if tokens is not None:
             self.db.execute("INSERT OR REPLACE INTO turn_idle_rewrites (record, turn, tokens) VALUES (?, ?, ?)",
                             (str(record), index, tokens))
         else:

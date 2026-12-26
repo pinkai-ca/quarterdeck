@@ -46,13 +46,13 @@ Each tick samples seat process trees for CPU seconds, peak memory, process count
 
 ### Cache writes after an idle interval
 
-For the dashboard's seat comparison, each reader can report a portion of a turn's cache writes as an estimated rewrite after idle. Only adjacent calls within one continuing conversation qualify. The gap must be strictly longer than the **previous** write's lifetime. Claude reports five-minute and one-hour counts. A mixed write waits the full hour. When the split is absent the default is one hour. A partial, malformed or inconsistent split supplies no evidence. Compaction, a new conversation, missing read or write counters and uncertain call order break the comparison.
+For the dashboard's seat comparison, the Claude reader can report a portion of a turn's cache writes as an estimated rewrite after idle. Only adjacent calls within one continuing conversation qualify. The gap must be strictly longer than the **previous** write's lifetime. Claude reports five-minute and one-hour counts. A mixed write waits the full hour. When the split is absent the default is one hour. A partial, malformed or inconsistent split supplies no evidence. Compaction, a new conversation, missing read or write counters and uncertain call order break the comparison.
 
 For each eligible call take the smaller of its write and the positive difference between the previous read plus write and the current read. This estimates lost cached context from counters alone. It cannot identify which text the model read. All uncached input and the remaining writes stay in seat fresh input.
 
-Claude pairs main requests with responses and counts repeated blocks once. OpenCode uses the step's creation and completion clocks. For Codex and pi, the task or input clock bounds the first request and later measurements can supply preceding context. Response time alone cannot establish an idle gap. Programs without explicit cache measurements supply no deduction.
+Claude pairs main requests with responses and counts repeated blocks once. It measures the gap from the last response block to the next request. A turn's estimate sums only proved pairs. A measured pair within the lifetime or with no shortfall contributes zero. A turn with no comparable pair has no estimate. A private Claude turn field carries the estimate through completion checks and pricing.
 
-The sparse `turn_idle_rewrites` table stores positive turn estimates alongside the full ledger measurements. Replacing a turn discards its old estimate. The estimate changes neither token and price totals nor attribution by seat, pool or order. Order figures retain all writes. The reader stamps include the estimator so accounting refreshes previously read records.
+The sparse `turn_idle_rewrites` table stores estimates including observed zeros. A missing row means unavailable. Replacing a turn discards its old estimate. The dashboard requires launch evidence of Claude for that turn, irrespective of the model name. Other programs have no estimate. Order figures retain all writes. Token totals, prices and attribution by seat, pool and order stay unchanged. Only Claude and the test adapter that includes its reader require refreshed readings.
 
 ### Accounting passes and recovery
 

@@ -7,7 +7,8 @@ import json
 import pytest
 
 from quarterdeck import ledger
-from quarterdeck.harness import cache_rewrite, claude, codex, opencode_record, pi
+from quarterdeck.harness import claude, key_prices
+from quarterdeck.harness.types import Turn
 from quarterdeck.post import Store
 from tests.contract.test_claude_2331_background import AT, SESSION, compact, duration, prompt, row
 
@@ -16,37 +17,28 @@ def split(short, long):
     return dict(ephemeral_5m_input_tokens=short, ephemeral_1h_input_tokens=long)
 
 
-def call(second, read, write, **extra):
-    at = AT + timedelta(seconds=second)
-    usage = dict(read=read, write=write, **extra)
-    return cache_rewrite.Call.measured(at, at, usage, 'read', 'write')
-
-
 @pytest.mark.parametrize('gap,prior,expected', [
     (299, split(50, 0), 0), (300, split(50, 0), 0), (300.001, split(50, 0), 80),
     (3600, split(0, 50), 0), (3601, split(0, 50), 80), (3500, split(20, 30), 0),
-    (3601, split(20, 30), 80), (5000, split(20, 20), 0), (5000, None, 0),
-    (5000, {'ephemeral_5m_input_tokens': 50}, 0), (5000, split(False, 50), 0),
+    (3601, split(20, 30), 80), (5000, split(20, 20), None), (5000, None, None),
+    (5000, {'ephemeral_5m_input_tokens': 50}, None), (5000, split(False, 50), None),
 ])
-def test_only_previous_lifetime_and_only_shortfall(gap, prior, expected):
-    history = cache_rewrite.History()
-    assert history.advance(call(0, 100, 50, cache_creation=prior)) == 0
-    assert history.advance(call(gap, 70, 100, cache_creation=split(0, 100))) == expected
+def test_only_previous_lifetime_and_only_shortfall(tmp_path, gap, prior, expected):
+    path = tmp_path / (SESSION + '.jsonl')
+    first = exchange(1, 1, 100, 50)
+    first[2]['message']['usage']['cache_creation'] = prior
+    write_rows(path, first + exchange(2, 2 + gap, 70, 100))
+    assert claude.turns(path)[-1]._claude_idle_rewrite == expected
 
 
-def test_default_and_missing_evidence():
-    assert cache_rewrite.DEFAULT_CACHE_SECONDS == 3600
-    assert cache_rewrite.timestamp('2032-01-01T12:00:00') is None
-    assert cache_rewrite.Call.measured(AT, AT, {}, 'read', 'write') is None
-    assert cache_rewrite.Call.measured(AT, AT, {'write': 3}, 'read', 'write') is None
-    history = cache_rewrite.History()
-    for second, expected in [(0, 0), (3600, 0), (7201, 10)]:
-        assert history.advance(call(second, 100, 10)) == expected
-    for bad in [call(7200, 0, 90), call(7201, 0, 90), call(8000, False, 90), None]:
-        history.clear()
-        history.advance(call(7201, 100, 10))
-        assert history.advance(bad) == 0
-        assert history.advance(call(20000, 0, 70)) == 0
+@pytest.mark.parametrize('gap,expected', [(3600, 0), (3600.001, 10)])
+def test_default_only_for_absent_split(tmp_path, gap, expected):
+    assert claude.DEFAULT_CACHE_SECONDS == 3600
+    path = tmp_path / (SESSION + '.jsonl')
+    first = exchange(1, 1, 100, 10)
+    del first[2]['message']['usage']['cache_creation']
+    write_rows(path, first + exchange(2, 2 + gap, 100, 10))
+    assert claude.turns(path)[-1]._claude_idle_rewrite == expected
 
 
 def exchange(n, at, read, write):
@@ -73,24 +65,39 @@ def test_wake_full_and_incremental_count_each_message_once(tmp_path, read, write
     wake = exchange(2, 8000, read, write)
     wake.insert(2, dict(wake[2], timestamp=(AT + timedelta(seconds=8000.5)).isoformat()))
     write_rows(path, first)
-    assert [t.idle_rewrite for t in claude.turns(path)] == [0]
+    assert [t._claude_idle_rewrite for t in claude.turns(path)] == [None]
     write_rows(path, wake, 'a')
     appended = claude.turns(path)
     other = tmp_path / 'fresh'
     other.mkdir()
     write_rows(other / path.name, first + wake)
     assert appended == claude.turns(other / path.name)
-    assert [t.idle_rewrite for t in appended] == [0, expected]
+    assert [t._claude_idle_rewrite for t in appended] == [None, expected]
     assert appended[-1].tokens.cache_written == write
     assert appended[-1].tokens.read_uncached == 3
 
 
-@pytest.mark.parametrize('reason', ['compact', 'fresh', 'missing', 'overlap', 'duplicate', 'broken', 'foreign'])
+@pytest.mark.parametrize('reason', ['compact', 'fresh', 'missing', 'overlap', 'duplicate', 'broken', 'foreign',
+                                    'summary', 'derived', 'missing-write', 'offset', 'bad-id', 'wire', 'boolean'])
 def test_unproved_pair_keeps_all_writes(tmp_path, reason):
     path = tmp_path / (SESSION + '.jsonl')
     first, wake = exchange(1, 1, 170, 30), exchange(2, 8000, 0, 200)
     if reason == 'compact':
         first.append(compact(4))
+    elif reason == 'summary':
+        first.append(dict(prompt(4), isCompactSummary=True))
+    elif reason == 'derived':
+        first.append(row('derived-from', 4))
+    elif reason == 'bad-id':
+        wake[2]['message']['id'] = 'invalid id'
+    elif reason == 'wire':
+        wake[2]['requestId'] = first[2]['requestId']
+    elif reason == 'missing-write':
+        del first[2]['message']['usage']['cache_creation_input_tokens']
+    elif reason == 'boolean':
+        first[2]['message']['usage']['cache_read_input_tokens'] = False
+    elif reason == 'offset':
+        wake[1]['timestamp'] = '2032-04-05T11:00:00'
     elif reason == 'fresh':
         first = []
     elif reason == 'missing':
@@ -105,7 +112,7 @@ def test_unproved_pair_keeps_all_writes(tmp_path, reason):
         wake[1]['sessionId'] = 'different'
     write_rows(path, first + wake)
     turn = claude.turns(path)[-1]
-    assert turn.idle_rewrite == 0 and turn.tokens.cache_written == 200
+    assert turn._claude_idle_rewrite is None and turn.tokens.cache_written == 200
 
 
 def test_two_calls_in_one_turn_only_the_wake_is_expired(tmp_path):
@@ -114,7 +121,7 @@ def test_two_calls_in_one_turn_only_the_wake_is_expired(tmp_path):
     follow = exchange(3, 8010, 0, 50)
     write_rows(path, first + wake[:-1] + follow[1:])
     turn = claude.turns(path)[-1]
-    assert (turn.idle_rewrite, turn.tokens.cache_written) == (200, 250)
+    assert (turn._claude_idle_rewrite, turn.tokens.cache_written) == (200, 250)
 
 
 def test_breakdown_is_sparse_and_does_not_reprice_or_move_usage(tmp_path):
@@ -122,7 +129,7 @@ def test_breakdown_is_sparse_and_does_not_reprice_or_move_usage(tmp_path):
     write_rows(path, exchange(1, 1, 170, 30) + exchange(2, 8000, 0, 220))
     turns = claude.turns(path)
     store = Store(tmp_path)
-    before = [replace(t, idle_rewrite=0) for t in turns]
+    before = [replace(t, _claude_idle_rewrite=None) for t in turns]
     with ledger.Ledger(tmp_path / 'ledger.sqlite') as book:
         def ingest(rows):
             return book.ingest('worker', 'pool', path, rows, store)
@@ -137,62 +144,56 @@ def test_breakdown_is_sparse_and_does_not_reprice_or_move_usage(tmp_path):
         billed = totals()
         assert ingest(turns) == 1 and estimates() == [(turns[-1].index, 200)]
         assert ingest(turns) == 0 and totals() == billed
+        zero = [replace(turns[-1], _claude_idle_rewrite=0)]
+        assert ingest(zero) == 1 and estimates() == [(turns[-1].index, 0)]
+        assert ingest(zero) == 0 and totals() == billed
         assert ingest(before) == 1 and estimates() == []
         assert ingest(turns) == 1 and totals() == billed
         book.db.execute('INSERT OR REPLACE INTO turns SELECT * FROM turns WHERE turn=?', (turns[-1].index,))
         assert estimates() == []
 
 
-def stamp(seconds):
-    return (AT + timedelta(seconds=seconds)).isoformat()
+def test_repeated_block_extends_the_gap_clock_and_inconsistent_blocks_revoke(tmp_path):
+    first = exchange(1, 1, 50, 50)
+    first.insert(2, dict(first[2], timestamp=(AT + timedelta(seconds=1.5)).isoformat()))
+    path = tmp_path / (SESSION + '.jsonl')
+    wake = exchange(2, 3602, 0, 100)
+    write_rows(path, first + wake)
+    assert claude.turns(path)[-1]._claude_idle_rewrite == 0
+    later = exchange(3, 8000, 0, 110)
+    conflict = exchange(3, 8000.5, 0, 120)[2]
+    later.insert(-1, conflict)
+    write_rows(path, later, 'a')
+    last = claude.turns(path)[-1]
+    assert last._claude_idle_rewrite is None and last.tokens.cache_written == 120
 
 
-@pytest.mark.parametrize('missing', [False, True])
-def test_pi_linked_calls_require_explicit_cache_counters(tmp_path, missing):
-    rows = [dict(type='session', id='session', timestamp=stamp(0))]
-    parent = None
-    for n, at in enumerate([1, 5000]):
-        usage = dict(input=2, output=5)
-        if not missing:
-            usage.update(cacheRead=10, cacheWrite=40)
-        rows.extend([dict(type='message', id=f'u{n}', parentId=parent, timestamp=stamp(at),
-                          message=dict(role='user', content='input')),
-                     dict(type='message', id=f'a{n}', parentId=f'u{n}', timestamp=stamp(at + 1),
-                          message=dict(role='assistant', model='model', usage=usage, stopReason='stop',
-                                       content=[dict(type='text', text='answer')]))])
-        parent = f'a{n}'
-    path = tmp_path / 'record.jsonl'
-    write_rows(path, rows)
-    assert [t.idle_rewrite for t in pi.turns(path)] == [0, 0 if missing else 40]
+def test_pricing_and_unproved_completion_preserve_estimates_through_ingest(tmp_path, monkeypatch):
+    path = tmp_path / (SESSION + '.jsonl')
+    write_rows(path, exchange(1, 1, 100, 20) + exchange(2, 5000, 20, 130) + exchange(3, 5010, 0, 15))
+    adapter = claude.ClaudeHarness()
+    seen = []
 
+    def unproved(reader):
+        if len(reader.turns) < 2:
+            return False, False
+        reader.unproved_turns = {1}
+        seen.append(reader.turns[1])
+        return True, False
 
-@pytest.mark.parametrize('write', [None, 40])
-def test_codex_usage_follows_a_response(tmp_path, write):
-    rows = []
-    for at in [1, 5000]:
-        counts = dict(input_tokens=80, cached_input_tokens=10, output_tokens=4)
-        if write is not None:
-            counts['cache_write_input_tokens'] = write
-        for offset, (kind, payload) in enumerate([
-            ('event_msg', dict(type='task_started', turn_id=f'turn-{at}')),
-            ('response_item', dict(type='message', role='assistant', content=[dict(type='output_text', text='done')])),
-            ('event_msg', dict(type='token_count', info=dict(last_token_usage=counts))),
-            ('event_msg', dict(type='task_complete', last_agent_message='done')),
-        ]):
-            rows.append(dict(type=kind, payload=payload, timestamp=stamp(at + offset)))
-    path = tmp_path / 'record.jsonl'
-    write_rows(path, rows)
-    assert [t.idle_rewrite for t in codex.turns(path)] == [0, write or 0]
-
-
-@pytest.mark.parametrize('summary', [False, True])
-def test_opencode_resets_at_compaction(summary):
-    users, answers = [], {}
-    for n, at in enumerate([1000, 5000000]):
-        users.append((n, str(n), dict(time=dict(created=at)), [dict(type='text', text='prompt')]))
-        step = dict(time=dict(created=at + 1, completed=at + 2), modelID='model', finish='stop',
-                    summary=summary and n == 0,
-                    tokens=dict(input=1, output=2, total=53, cache=dict(read=10, write=40)))
-        answers[str(n)] = [(step, [])]
-    assert [t.idle_rewrite for t in opencode_record._Session(users, answers).turns] == [0, 0 if summary else 40]
-    assert [t.idle_rewrite for t in opencode_record._Session(users, answers, ordered=False).turns] == [0, 0]
+    monkeypatch.setattr(claude._Reader, 'monitor_proof', unproved)
+    _, turns = adapter.read(path)
+    assert turns[1] is not seen[-1] and turns[1].successful is None
+    rates = {'key_rates': {'*': key_prices.LISTED['claude-opus-5-5']}, 'basis': 'synthetic'}
+    priced = [key_prices.priced(adapter.price_turn(t, rates), rates) for t in turns]
+    assert [t._claude_idle_rewrite for t in priced] == [None, 100, 0]
+    assert all(t.cost > 0 and t is not old for old, t in zip(turns, priced))
+    ordinary = Turn(3, AT, AT, 'input', 'reply', 'model', priced[-1].tokens)
+    assert not hasattr(ordinary, '_claude_idle_rewrite')
+    with ledger.Ledger(tmp_path / 'ledger.sqlite') as book:
+        store = Store(tmp_path)
+        book.ingest('worker', 'pool', path, [*priced, ordinary], store)
+        assert book.db.execute('SELECT turn,tokens FROM turn_idle_rewrites ORDER BY turn').fetchall() == [(1, 100), (2, 0)]
+        assert book.db.execute('SELECT cache_written,cost FROM turns WHERE turn=1').fetchone() == (130, priced[1].cost)
+        book.ingest('worker', 'pool', path, [replace(ordinary, index=1)], store)
+        assert book.db.execute('SELECT turn,tokens FROM turn_idle_rewrites').fetchall() == [(2, 0)]
