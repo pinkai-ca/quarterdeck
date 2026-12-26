@@ -346,7 +346,8 @@ def test_the_fixtures_own_control_settles_the_direct_order_and_holds_the_interve
     state, turns = claude.read_bound(recorded(tmp_path, root, child), BINDING)
     if order == 'direct':
         assert predicates(state) == {**PRE_MEND['predicates'], 'queued': False, 'queue_error': None}
-        assert state.pending_tools == () and state.active_tools == () and list(state.queue_holds) == []
+        # A settled reading is a plain State: it carries no queue_holds at all.
+        assert state.pending_tools == () and state.active_tools == () and getattr(state, 'queue_holds', ()) == ()
         assert len(turns) == 2
     else:
         assert predicates(state) == {**PRE_MEND['predicates'], 'queued': False}
