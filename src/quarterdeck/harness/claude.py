@@ -38,7 +38,7 @@ from .claude_record import file_history_checkpoint, input_rows, inspect_entries
 from .types import (AUTHENTICATION, ActiveTool, Inputs, State, TurnFailure, ControlAnswer, ControlContext,
                     ControlInterruption)
 from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejected_limit_info
-from .claude_background import deferred_tools_record, queued_task_notice
+from .claude_background import FINISHED_QUEUE_VERSIONS, deferred_tools_record, queued_task_notice
 from .claude_admission import GROUPED_HOLD as GROUPED_UNREAD, GROUPED_VERSION
 from .claude_background import (notification as background_notification, BackgroundBash, BRIDGE_EVENT_ID, LINKED_VERSION,
                                 BRIDGE_VERSIONS, DEQUEUE_VERSIONS, MANUAL_COMPACT_VERSIONS, TYPED_PROMPT_VERSIONS,
@@ -1940,7 +1940,7 @@ class _ClaudeInputs(Inputs):
         super().__init__()
         self.remote_events: dict[int, bool] = {}  # line -> whether the event reports undated person input
         self.queue_holds: tuple[str, ...] = ()
-        self.monitor = None  # (launch hold, open callback, evidence and expiry spans, causes) when only Monitor waits
+        self.monitor = None  # (launch hold, open callback, evidence, expiry spans, finished child spans, causes)
         self.restart = ()  # restart watch facts, when only they wait: proved again by inputs(), never by this walk
         self.grouped = ()  # 2.1.351 grouped stops the record completed: proved again by inputs(), never by this walk
         self.grouped_unsettled = False  # a grouped join open or failed: held, under its own cause
@@ -2217,7 +2217,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
     if monitor_only:
         # Settled by the launch evidence beside the record, which this cached reading does not hold: see inputs().
         found.monitor = (UNPROVED_MONITOR_LAUNCH in task_queue.causes, task_queue.callback is not None,
-                         tuple(task_queue.monitor_evidence()), tuple(task_queue.expiry_spans()),
+                         tuple(task_queue.monitor_evidence()), *map(tuple, task_queue.expiry_parts()),
                          tuple(task_queue.hold_details()))
     elif (task_queue.pending is not None or task_queue.callback is not None or task_queue.unknown or other
           or owner_failed):
@@ -2364,9 +2364,12 @@ def inputs(record: Path, binding=UNBOUND) -> list[Input]:
             found.unskip(line, 'data-flow-records', 'unknown native data-flow metadata')
             found.remote_events[line] = False  # a restart opening's own input: no input of a person
     if found.monitor is not None:
-        named, active, spans, expired, causes = found.monitor
+        named, active, spans, expired, children, causes = found.monitor
         scope = monitor_launch_scope(record) if spans or expired else None
-        expired_held, held = launch_window_held(expired, scope), launch_window_held(spans, scope)
+        # As the state's own expiry check: 2.1.358's settled finished child spans under their bound scope alone.
+        child_scope = child_launch_scope(record, binding) if children else None
+        expired_held = launch_window_held(expired, scope) or launch_window_held(children, child_scope)
+        held = launch_window_held(spans, scope)
         if expired_held:  # a discharged hold whose enqueue and end are not in one launch
             found.skip(0, 'queue-operation', 'task notification queue unresolved')
         elif named or held:
@@ -2426,6 +2429,20 @@ def monitor_launch_scope(record: Path):
     """The joined launch and history, only where two reads agree."""
     scope = claude_watch.joined_launches(record)
     return scope if scope is not None and claude_watch.joined_launches(record) == scope else None
+
+
+def child_launch_scope(record: Path, binding):
+    """The joined launch and history for 2.1.358's settled finished child notices alone: read under the very binding
+    that admits that release for both the child and the watch gates (claude_background.queued_finished_call), so that
+    the release's own launch counts, and only that release's: the joined launch must be of the binding's very version,
+    and two reads must agree. None for any other binding or launch."""
+    version = binding.version
+    if (version not in FINISHED_QUEUE_VERSIONS or not binding.admits('child', version)
+            or not binding.admits('watch', version)):
+        return None
+    scope = claude_watch.joined_launches(record, binding, 'child')
+    return (scope if scope is not None and scope[0].get('version') == version
+            and claude_watch.joined_launches(record, binding, 'child') == scope else None)
 
 
 # The program's own notices, as measured in Claude Code 2.1.317 records. A background task's end is
@@ -3940,7 +3957,11 @@ class _Reader(JsonLinesReader):
         monitor_held, owner_failed = self.monitor_proof()
         expiry = self.task_queue.expiry_spans()
         expiry_scope = monitor_launch_scope(self.record) if expiry else None
-        expiry_held = launch_window_held(expiry, expiry_scope)  # a discharged hold outside one launch
+        # A discharged hold or a settlement's turn outside one launch; 2.1.358's settled finished child notices are
+        # read under their own bound scope, every other span under the unbound one, a span in both under both.
+        others, children = self.task_queue.expiry_parts()
+        child_scope = child_launch_scope(self.record, self.binding) if children else None
+        expiry_held = launch_window_held(others, expiry_scope) or launch_window_held(children, child_scope)
         proof_causes = ((UNPROVED_MONITOR_LAUNCH,) if monitor_held else ()) + (
             ('monitor-callback-owner-unproved',) if owner_failed else ()) + (
             ('consumption-launch-unproved',) if expiry_held else ())

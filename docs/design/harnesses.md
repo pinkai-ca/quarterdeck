@@ -1327,7 +1327,10 @@ that call's own assistant row, its id in exactly one call block and one result b
 anywhere in the record, the child
 claimed once, the output its own, before the enqueue, after any boundary, and the only
 such notice of the child. Once settled, it holds as `finished-child-consumption-unproved`
-until the ledger proves its whole turn. Any other shape, or later evidence that takes the
+until the ledger proves its whole turn. That whole consumption must also lie inside one
+launch of the seat's journal, read under the same binding, twice, and only where both reads
+agree (`claude.child_launch_scope`), so that an honest 2.1.358 launch counts. Every other
+span keeps the unbound launch scope, even where it coincides. Any other shape, or later evidence that takes the
 join away, holds as `finished-child-owner-unproved`, which is never discharged. Every
 other release, binding and form reads as before.
 

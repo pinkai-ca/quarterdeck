@@ -201,18 +201,19 @@ def write(path, rows, mode='w'):
         stream.writelines(json.dumps(entry) + '\n' for entry in rows)
 
 
-def journal(path, version=VERSION):
-    """The seat's trusted launch evidence, honest to the record's release: one launch, of VERSION, joined to this
-    record before its first row (launch.json, the record pointer and the launch journal), as the service writes it."""
+def journal(path, version=VERSION, launches=(-30,)):
+    """The seat's trusted launch evidence, honest to the record's release: its launches (seconds from AT) joined to
+    this record, the newest in launch.json, with the record pointer and the launch journal, as the service writes them.
+    By default one launch of VERSION before the record's first row."""
     folder = path.parents[5] / 'trusted' / 'quill'
     folder.mkdir(parents=True, exist_ok=True)
-    launched = (AT - timedelta(seconds=30)).isoformat()
+    moments = [(AT + timedelta(seconds=second)).isoformat() for second in launches]
     (folder / trusted_files.LAUNCH).write_text(json.dumps(dict(
-        pane='%7', pid=4243, at=launched, pool='pool-elm', resume=SESSION,
+        pane='%7', pid=4243, at=moments[-1], pool='pool-elm', resume=SESSION,
         argv=['/synthetic/claude', '--resume', SESSION], version=version, harness='claude')))
     (folder / trusted_files.RECORD).write_text(f'{path}\n')
-    (folder / trusted_files.LAUNCHES).write_text(json.dumps(dict(record=str(path), at=launched, pool='pool-elm',
-                                                                 harness='claude')) + '\n')
+    (folder / trusted_files.LAUNCHES).write_text(''.join(json.dumps(dict(
+        record=str(path), at=moment, pool='pool-elm', harness='claude')) + '\n' for moment in moments))
 
 
 def recorded(folder, root, child, *, launched=True):
@@ -224,27 +225,29 @@ def recorded(folder, root, child, *, launched=True):
     return path
 
 
-# The launch scope. Every settlement resting on its own slot also needs its whole consumption inside one launch of the
-# seat's journal (claude.py's expiry check). At this change's tip the reader reads that journal unbound
-# (monitor_launch_scope), which refuses an honest 2.1.358 launch: so each settled notice reads queue_error, its one hold
-# consumption-launch-unproved, and tools unknown. That is the cause the next change in this stack removes, the launch
-# scope of finished-child consumption spans; at its tip LAUNCH_SCOPE is true and the same cases settle whole.
-LAUNCH_SCOPE = False
+# Every settlement resting on its own slot also needs its whole consumption inside one launch of the seat's journal
+# (claude.py's expiry check). 2.1.358's settled finished child notices read that journal under their own bound scope
+# (claude.child_launch_scope), so an honest 2.1.358 launch counts; any failure of it holds as this one line.
 LAUNCH_HOLD = 'task queue: consumption-launch-unproved'
 
 
 def assert_settled(state, *, watch=False):
-    """The settled reading: the queue's own walk empty and every unread predicate but the launch's clear."""
+    """The settled reading: nothing queued or held, every unread predicate clear, the child ended."""
     assert state.queued == state.consumed == ()
     assert [tool.name for tool in state.active_tools] == (['Bash'] if watch else [])
-    if LAUNCH_SCOPE:
-        assert predicates(state) == CLEAR and first_failed(state) is None and holds(state) == []
-        assert state.pending_tools == (('Bash',) if watch else ())
-        assert idle.check(state) is None if not watch else idle.check(state).dimension == 'tools-pending'
-    else:
-        assert predicates(state) == {**CLEAR, 'queue_error': UNRESOLVED} and first_failed(state) == 'queue_error'
-        assert holds(state) == [LAUNCH_HOLD]
-        assert state.pending_tools is None and idle.check(state).dimension == 'queue-unknown'
+    assert predicates(state) == CLEAR and first_failed(state) is None and holds(state) == []
+    assert state.pending_tools == (('Bash',) if watch else ())
+    assert idle.check(state) is None if not watch else idle.check(state).dimension == 'tools-pending'
+
+
+def assert_launch_held(path):
+    """Settled in the queue's own walk, held only by the launch proof, in the state and the receipts alike."""
+    state, _ = claude.read_bound(path, BINDING)
+    assert predicates(state) == {**CLEAR, 'queue_error': UNRESOLVED} and state.queued == ()
+    assert holds(state) == [LAUNCH_HOLD] and state.pending_tools is None and state.active_tools == ()
+    found = claude.inputs(path, BINDING)
+    assert list(found.queue_holds) == [LAUNCH_HOLD]
+    assert found.skip_counts['queue-operation', UNRESOLVED] == 1
 
 
 def place(root, kind, **match):
@@ -317,8 +320,7 @@ def test_the_notice_settles_once_in_both_orders(tmp_path, order, watch, compact)
     found = claude.inputs(path, BINDING)
     # The child ends once; only the armed watch stays active.
     assert_settled(state, watch=watch)
-    if LAUNCH_SCOPE:
-        assert list(found.queue_holds) == [] and not {key: count for key, count in found.skip_counts.items() if count}
+    assert list(found.queue_holds) == [] and not {key: count for key, count in found.skip_counts.items() if count}
     # Every turn accounted once, the callback's own included, each with its own steps' usage alone.
     expected = ([3] if watch else []) + [WRITTEN['u-call'] + WRITTEN['u-answer'], WRITTEN['u-cb-answer']]
     assert [turn.tokens.written for turn in turns] == expected
@@ -541,15 +543,62 @@ def test_a_crossed_result_source_in_the_intervening_order_holds_at_its_still_ope
 @pytest.mark.parametrize('order', ORDERS)
 def test_without_the_seats_launch_journal_the_settled_notice_holds_on_the_launch_proof(tmp_path, order):
     """The launch rule, shown: the queue's own walk settles (no cause of its own), but with no trusted launch
-    journal its consumption lies in no launch, so the reading holds as consumption-launch-unproved, at this tip and
-    after the launch scope alike."""
+    journal its consumption lies in no launch, so the reading holds as consumption-launch-unproved."""
     root, child = build(order)
     path = recorded(tmp_path, root, child, launched=False)
     tasks = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING).task_queue
     assert tasks.causes == set() and tasks.holds == {} and tasks.pending is None
-    state, _ = claude.read_bound(path, BINDING)
-    assert predicates(state) == {**CLEAR, 'queue_error': UNRESOLVED} and state.queued == ()
-    assert holds(state) == [LAUNCH_HOLD] and state.pending_tools is None and state.active_tools == ()
+    assert_launch_held(path)
+
+
+@pytest.mark.parametrize('case', ['wrong-release', 'measured-release', 'early', 'crossed'])
+@pytest.mark.parametrize('order', ORDERS)
+def test_a_child_span_outside_one_bound_launch_holds_on_the_launch_proof(tmp_path, order, case):
+    """Only a 2.1.358 launch joined before the enqueue, with no later launch before the callback's end, owns the
+    consumption: a journal of another release (2.1.355, or 2.1.331, which the bound read's version set admits but the
+    child scope's exact version refuses), a launch after the enqueue, or a second launch inside the span each holds."""
+    root, child = build(order)
+    path = recorded(tmp_path, root, child, launched=False)
+    enqueued = datetime.fromisoformat(next(r for r in root if r.get('operation') == 'enqueue')['timestamp'])
+    inside = (enqueued - AT).total_seconds() + 0.002  # after the enqueue, before the callback's end
+    journal(path, **{'wrong-release': dict(version='2.1.355'), 'measured-release': dict(version='2.1.331'),
+                     'early': dict(launches=(inside,)), 'crossed': dict(launches=(-30, inside))}[case])
+    assert_launch_held(path)
+
+
+@pytest.mark.parametrize('order', ORDERS)
+def test_a_coincident_other_span_keeps_the_unbound_scope(tmp_path, order):
+    """Mixed spans: another settlement resting on the very same slot is read under the unbound scope as ever, so on
+    2.1.358 it holds even where the child's own span is proved under its bound scope."""
+    root, child = build(order)
+    path = recorded(tmp_path, root, child)
+    reader = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING)
+    assert_settled(reader.state())
+    slot = reader.task_queue.ledger.unique(notice())
+    others, children = reader.task_queue.expiry_parts()
+    assert others == [] and len(children) == 1
+    reader.task_queue.provisional_owners['removed-carrier-unproved', slot] = slot
+    others, children = reader.task_queue.expiry_parts()
+    assert others == children and len(others) == 1
+    assert LAUNCH_HOLD in list(getattr(reader.state(), 'queue_holds', ()))
+
+
+def test_the_child_scope_needs_two_agreeing_reads_under_the_exact_double_binding(tmp_path, monkeypatch):
+    from quarterdeck.harness import claude_watch
+    root, child = build('direct')
+    path = recorded(tmp_path, root, child)
+    scope = claude.child_launch_scope(path, BINDING)
+    assert scope is not None and claude.monitor_launch_scope(path) is None  # the unbound scope refuses 2.1.358
+    for binding in (eligibility.Binding(VERSION, '0' * 64, GATES - {'child'}),
+                    eligibility.Binding(VERSION, '0' * 64, GATES - {'watch'}),
+                    eligibility.Binding('2.1.355', '0' * 64, GATES), eligibility.UNBOUND):
+        assert claude.child_launch_scope(path, binding) is None
+    reads = iter([scope, (scope[0], [])])
+    monkeypatch.setattr(claude_watch, 'joined_launches', lambda *args, **kwargs: next(reads))
+    assert claude.child_launch_scope(path, BINDING) is None
+    older = (dict(scope[0], version='2.1.331'), scope[1])  # two agreeing reads of a launch of another release
+    monkeypatch.setattr(claude_watch, 'joined_launches', lambda *args, **kwargs: older)
+    assert claude.child_launch_scope(path, BINDING) is None
 
 
 @pytest.mark.parametrize('order, change, owner', [(order, change, owner) for change, orders, owner in HELD
@@ -678,7 +727,7 @@ def test_real_input_after_the_settled_notice_stays_its_own(tmp_path, order):
     root.append(queue('enqueue', 40, content=FOLLOW_UP))
     state, _ = claude.read_bound(recorded(tmp_path, root, child), BINDING)
     assert state.queued == (FOLLOW_UP,) and first_failed(state) == 'queued' and state.active_tools == ()
-    assert (state.pending_tools, holds(state)) == (((), []) if LAUNCH_SCOPE else (None, [LAUNCH_HOLD]))
+    assert state.pending_tools == () and holds(state) == []
 
 
 @pytest.mark.parametrize('order', ORDERS)

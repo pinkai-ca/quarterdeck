@@ -1692,6 +1692,17 @@ class TaskNoticeQueue:
                      if (span := self.ledger.consumption_span(carrier)) is not None)
         return sorted(spans, key=lambda span: (span.first, span.last))
 
+    def expiry_parts(self):
+        """expiry_spans split for the launch check: every discharged hold's span and every other settlement's carrier
+        span, read under the unbound launch scope as ever; and the consumption spans of 2.1.358's settled finished child
+        notices (FINISHED_CHILD_CONSUMPTION), read under their bound scope. A span in both stays in both."""
+        others = {span for hold in self.holds.values() if (span := self.hold_span(hold)) is not None}
+        children = set()
+        for (cause, _), carrier in self.provisional_owners.items():
+            if (span := self.ledger.consumption_span(carrier)) is not None:
+                (children if cause == FINISHED_CHILD_CONSUMPTION else others).add(span)
+        return tuple(sorted(spans, key=lambda span: (span.first, span.last)) for spans in (others, children))
+
     def consumed_transcripts(self, scope):
         """The individual transcript-only queue items whose transport still fits a joined launch."""
         return {slot for cause, slot in self.holds if cause == 'recorded-carrier-unmatched'
