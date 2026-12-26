@@ -1910,6 +1910,10 @@ def _decide(store, seat, shown, forms, read, waiting, taken, unknown, now) -> Or
                                                f'and another may still act on it{queued}', shown)
             return OrderOutcome('refused', f'the fresh start of {seat} on request {shown} was refused before any '
                                            f'stop{stale}; nothing was ended', shown)
+        if phase != 'starting':
+            # A phase this reader does not know (PHASES may grow): never taken for a take-up, a start or a refusal.
+            return OrderOutcome('unreadable', f'the record of the fresh start on request {shown} is in a phase this '
+                                              f'reader does not know{queued}', shown)
         try:
             old = now - at > UNSETTLED_AFTER
         except TypeError:  # a time with no zone beside an aware one: never taken for settled

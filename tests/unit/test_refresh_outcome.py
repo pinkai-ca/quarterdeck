@@ -415,6 +415,24 @@ def test_the_lookup_states_and_exits(lane):
     assert lookup(svc, exclude={OTHER}).state == 'refused'
 
 
+@pytest.mark.parametrize('known', [False, True], ids=['outside the record form', 'a phase added to the form later'])
+def test_a_use_in_a_phase_the_reader_does_not_know_is_never_taken_up_started_or_refused(lane, monkeypatch, known):
+    """A use record in a phase other than starting, done, failed or refused (a deferred state, say): whether the record
+    form rejects it or a later form admits it, the lookup gives no take-up, start or refusal, exit 3, and an expired
+    request beside it answers unknown with the lookup, never taken_line or a bare refusal."""
+    svc, clock = lane
+    if known:
+        monkeypatch.setattr(handoff_refresh, 'PHASES', (*handoff_refresh.PHASES, 'deferred'))
+    use(svc, 'deferred')
+    found = lookup(svc)
+    assert (found.state, found.exit) == ('unreadable', 3), found
+    assert not any(word in found.words for word in ('started fresh', 'under way', 'refused', 'failed')), found.words
+    answer = expired_act(svc, clock)
+    assert answer.startswith('unknown:'), answer
+    assert handoff_refresh.taken_line(SEAT, ORDER) not in answer and LOOKUP in answer
+    no_absolute(answer)
+
+
 # --- the asking request's own answer --------------------------------------------------------------------------------
 
 def reply(svc, request=OWN):
