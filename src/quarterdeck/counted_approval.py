@@ -116,6 +116,8 @@ def binding(seat) -> dict:
             raise Refused('threshold-not-reserved')
         if intent.get('refused'):
             raise Refused('attestation-refused')
+        if isinstance(intent.get('waiting'), dict):
+            raise Refused('attestation-waiting')  # the ship starts it itself (compaction.rearm_waiting)
         raise Refused('no-attestation' if not intent else 'not-ready')
     if intent.get('binding') != ready:
         raise Refused('binding-not-ready')

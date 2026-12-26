@@ -45,8 +45,10 @@ def journal(case, state):
     return compaction.path(case.ship.runtime, 'worker-1').read_bytes()
 
 
-HOLDING = {'ready': 'a compaction fresh start of it is ready',
-           'automatic attestation': 'a compaction fresh start of it is ready',
+HOLDING = {'ready': 'a compaction fresh start of it is armed; the ship starts it on the first pass on which its checks '
+                    'hold nothing',
+           'automatic attestation': 'a compaction readiness of it is attested and not yet armed; its own arming '
+                                    'request decides it',
            'a claimed transition': 'a compaction fresh start of it is claimed or unresolved',
            'unpublished intents': 'its compaction record holds unfinished work',
            'an unresolved error': 'its compaction record holds unfinished work',

@@ -1707,7 +1707,9 @@ def compaction_hold(runtime, name, *, published=(), takeover=None) -> str | None
     a claimed or unresolved fresh transition, saved intents not yet published or an unresolved error, and a journal
     that cannot be read. An open compaction request, a reserved handoff, a manual attestation, a disabled or finished
     journal start nothing, so they do not hold. Only the counted explicit act can prove a manual takeover of
-    the same readiness. Even that act cannot take over a transition, an unfinished intent or an error."""
+    the same readiness. Even that act cannot take over a transition, an unfinished intent or an error. A readiness
+    that holds says what it is and what follows (compaction.readiness_hold): armed, waiting for its screen until its
+    hold's deadline, refused, or attested and not yet armed."""
     from . import compaction
     try:
         data = compaction.load(runtime, name)
@@ -1723,7 +1725,7 @@ def compaction_hold(runtime, name, *, published=(), takeover=None) -> str | None
         return 'its compaction record holds unfinished work'
     if data.get('ready') is not None or data.get('attestation') is not None:
         if takeover is None or not takeover(data):
-            return 'a compaction fresh start of it is ready'
+            return compaction.readiness_hold(data)  # its state and what follows, never a bare 'ready'
     return None
 
 

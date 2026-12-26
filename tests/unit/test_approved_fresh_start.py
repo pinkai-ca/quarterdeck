@@ -1573,6 +1573,7 @@ def test_earlier_delivery_and_intermediate_reply_index_do_not_receipt_the_reques
     ('reading-unknown', 'reading is unknown', 'verify the session record'),
     ('transition', 'already claimed', 'settle'),
     ('not-ready', 'not armed', 'qd fresh-ready'),
+    ('attestation-waiting', 'waits for its screen', 'after that pass'),
     ('no-attestation', 'not attested', 'qd fresh-ready'),
     ('attestation-refused', 'statement was refused', 'new handoff'),
     ('no-revision', 'no revision', 'new handoff'),

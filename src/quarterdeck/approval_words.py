@@ -70,6 +70,8 @@ REASONS = {
     'reading-unknown': 'The compaction reading is unknown. ' + RECORD,
     'transition': 'A fresh start is already claimed. ' + SETTLE,
     'not-ready': 'The handoff is not armed. Systems must run qd fresh-ready at its break and finish that turn.',
+    'attestation-waiting': ('The readiness waits for its screen to read at rest. The ship starts it on the first pass '
+                            'that reads it so, before any held delivery; check again after that pass.'),
     'no-attestation': 'Systems has not attested its break. Run qd fresh-ready from Systems at its break.',
     'attestation-refused': 'The readiness statement was refused. ' + RENEW,
     'no-revision': 'The readiness statement has no revision. ' + RENEW,

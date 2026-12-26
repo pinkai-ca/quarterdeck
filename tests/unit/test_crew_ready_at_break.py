@@ -987,6 +987,8 @@ def test_an_explicit_arm_refusal_keeps_its_word_and_is_told_once(crew, monkeypat
     w.source[0].call()
     hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
     act = compaction.prepare_ready(w.seat, request.id, hand.id)
+    # Without its delivery hold there is no wait (tests/unit/test_ready_before_delivery.py has the wait itself).
+    delivery_hold.cancel(w.runtime, w.seat.name)
     monkeypatch.setattr(w.seat.harness, 'screen',
                         lambda _: Screen('synthetic', '', working=None))  # its working sign cannot be read
     with pytest.raises(ShipError,

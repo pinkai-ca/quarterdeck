@@ -705,6 +705,208 @@ ARM_UNCERTAINTIES = ('task notification queue unresolved', 'input queued', 'reco
                      'screen interrupted', 'program starting')
 
 
+# The arm words that say only that the screen could not be read, never what it shows. A readiness refused on one of
+# them, within its own delivery hold, waits (_waits) for a later pass whose screen reads at rest (rearm_waiting).
+TRANSIENT = ('composer unreadable', 'working state unknown', 'screen unknown')
+BUSY = 'screen shows work'  # legible, but not at rest: a waiting readiness is not armed on it, and waits on
+SETTLING = (*TRANSIENT, BUSY)
+WAITING = ('readiness waits for its screen to read at rest ({word}); the ship arms it on the first pass that reads it '
+           'so and starts it there when every check holds, before any held delivery, until {until}')
+UNSETTLED = 'screen not proved at rest ({word}); automatic fresh held'
+
+
+def settling(screen, *, rested=False) -> str | None:
+    """Which SETTLING word a screen gives, or None where it reads legible and at rest (or not at all on that account:
+    an interruption, a start, a box or a queue is another hold, decided by its own words). RESTED says the record
+    itself proves rest (record_rest): an unmeasured working sign then says nothing against it and gives no word; the
+    sign stays unknown, and a screen that shows work, or cannot be read at all, still gives its word."""
+    if screen is None:
+        return TRANSIENT[0]
+    if screen.working is None and not rested:
+        return TRANSIENT[1]
+    if screen.unknown:
+        return TRANSIENT[2]
+    if screen.interruption or screen.starting:
+        return None
+    return BUSY if screen.working is True else None
+
+
+def record_rest(reading) -> bool:
+    """The record's own positive proof of rest, with no reading of the screen: a complete reading whose turn is closed
+    by its timed completion of the last input, with nothing queued and no queue doubt, no call open or unknown, and no
+    input or error hold (idle.check, on the record alone). Only this lets a working sign the screen does not measure
+    stand beside rest; where the record cannot prove it, the unknown stays unknown."""
+    from . import idle
+    state = getattr(reading, 'state', None)
+    return bool(getattr(reading, 'complete', False)) and state is not None and idle.check(state) is None
+
+
+def wait_hold(seat, data):
+    """The delivery hold a readiness may wait within, as read now (delivery_hold.in_force), or None: holding, not taken,
+    owned by this journal for exactly its threshold request and its reserved handoff. While it stands the seat's
+    ordinary deliveries wait too; an unreadable hold, or any other, holds no wait."""
+    from . import delivery_hold
+    request = _request(seat.name, data)
+    if request is None or not data.get('reserved'):
+        return None
+    try:
+        hold = delivery_hold.in_force(seat.ship.runtime, post.Store(seat.ship.runtime), seat.name)
+    except (ShipError, OSError):
+        return None
+    if (not isinstance(hold, dict) or hold.get('owner') != 'compaction' or hold.get('state') != 'holding'
+            or (hold.get('request'), hold.get('handoff')) != (request.id, data['reserved'])
+            or _moment(hold.get('until')) is None):
+        return None
+    return hold
+
+
+def _moment(text):
+    """An aware moment from its ISO text, or None."""
+    from datetime import datetime
+    try:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _deadline(intent):
+    """The one deadline of a readiness's wait: its hold's, as read at its first wait, never moved after (wait_until)."""
+    return _moment(intent.get('wait_until')) if isinstance(intent, dict) else None
+
+
+def _waits(seat, data, intent, word) -> bool:
+    """Keep INTENT unarmed and waiting on WORD in place of a refusal: only a crew seat's, only on a SETTLING word, only
+    within its own hold (wait_hold), and only before the deadline its first wait read from that hold, which a changed
+    or later hold never moves. No wake is recorded and nothing is refused; the reason says what waits and until when.
+    True where it waits; otherwise nothing changes here."""
+    if seat.session.human or word not in SETTLING:
+        return False
+    hold = wait_hold(seat, data)
+    if hold is None:
+        return False
+    intent.setdefault('wait_until', hold['until'])
+    deadline = _deadline(intent)
+    if deadline is None or post.now() >= deadline:
+        return False
+    intent.pop('refused', None)
+    intent['waiting'] = dict(word=word, until=intent['wait_until'])
+    data['reason'] = WAITING.format(word=word, until=intent['wait_until'])
+    return True
+
+
+def _at_rest(reading, screen) -> bool:
+    """The record's turn ended and the screen legible and idle, or, where the record itself proves rest (record_rest),
+    a screen that shows no work and only leaves its working sign unmeasured: the only readings a waiting readiness is
+    armed on, so that the gate can take it on the same pass."""
+    return (reading.state is not None and reading.state.turn_open is False
+            and settling(screen, rested=record_rest(reading)) is None)
+
+
+def rearm_waiting(seat, data, record, reading) -> None:
+    """A readiness kept waiting (_waits), decided again on this pass under the seat's post, before the tick's gate.
+    Its binding was checked just before (the tick releases a stale one) and is checked again here. On one screen
+    reading: an arm word other than a SETTLING one refuses it once, as its first arm would have; a screen that still
+    cannot be read, or reads legible but not at rest, keeps it waiting within its hold and deadline, with no notice;
+    one at rest after its turn's end arms it, so that the gate takes it on this same pass. Its hold gone or its
+    deadline passed refuses it once in its last word. A refusal keeps the explicit attestation's word on it and
+    withdraws a clearance (withdraw_clearance). Nothing here starts, stops or types into the seat."""
+    from .door import Door
+    intent = data.get('attestation')
+    if (seat.session.human or not isinstance(intent, dict) or not isinstance(intent.get('waiting'), dict)
+            or data.get('ready') or data.get('transition')):
+        return
+    if not valid_binding(seat, data, reading, intent['binding']):
+        return  # stale: the tick's own release decides it, never a wait
+    word = intent['waiting'].get('word')
+    uncertain = word if word in TRANSIENT else GATE_WORD
+    deadline = _deadline(intent)
+    if wait_hold(seat, data) is not None and deadline is not None and post.now() < deadline:
+        screen = Door(seat).screen()
+        found = _arm_word(seat, data, record, reading, screen)
+        if found is None and _at_rest(reading, screen):
+            _arm_commit(seat, data, intent, intent['binding'])
+            return  # armed on this pass's own reading: the gate below takes it now
+        if found is None:
+            found = settling(screen, rested=record_rest(reading)) or BUSY  # not at rest, or its turn not ended: waits
+        if _waits(seat, data, intent, found):
+            return
+        if found not in SETTLING or found in TRANSIENT:
+            uncertain = found  # another arm word, or its hold or deadline ended on this very reading
+    _refuse_waiting(seat, data, intent, uncertain)
+
+
+def _refuse_waiting(seat, data, intent, word) -> None:
+    """End a wait as its first arm would have ended: refused once, in WORD (break_alert tells its requester)."""
+    intent.pop('waiting', None)
+    if intent.get('form') == 'clearance':
+        withdraw_clearance(seat, data, word)
+        data['reason'] = f'readiness refused: {word}'
+        return
+    request = _request(seat.name, data)
+    intent['refused'] = data['reason'] = f'readiness refused: {word}'
+    if request is not None:
+        _break(data, request=request.id, handoff=data.get('reserved'), report=decode(intent['report']).id,
+               outcome='refused', word=word, issuer=post.SHIP)
+
+
+def wait_again(seat, data, reason) -> bool:
+    """A clearance arm whose first gate found only its screen not at rest (UNSETTLED, before any use is saved or notice
+    sent) waits again within its hold and deadline (_waits), unarmed, instead of being withdrawn; True where it does.
+    Any other reason, the explicit route (whose arm stands and is gated again on the next pass), or a wait whose hold or
+    deadline is gone keeps the existing decision."""
+    intent = data.get('attestation')
+    if not isinstance(intent, dict) or intent.get('form') != 'clearance' or not isinstance(reason, str):
+        return False
+    word = next((word for word in SETTLING if reason == UNSETTLED.format(word=word)), None)
+    if word is None or not _waits(seat, data, intent, word):
+        return False
+    data['ready'] = None
+    for key in ('manual', 'manual_revision', 'witness'):
+        data.pop(key, None)
+    return True
+
+
+def readiness_hold(data) -> str:
+    """What a standing readiness or attestation means for another start of the seat, in fixed words: armed, waiting
+    for its screen (and until when), refused, or attested and not yet armed; never a bare 'ready'. Nothing read from
+    the journal is quoted unless it is one of the fixed words or the reserved handoff's id."""
+    handoff = data.get('reserved')
+    on = (f' on handoff {handoff}' if isinstance(handoff, str) and re.fullmatch(r'ord-[A-Za-z0-9-]{1,80}', handoff)
+          else '')
+    if data.get('ready') is not None:
+        held = ''
+        if isinstance(data.get('manual'), str) and data['manual'].startswith(GATE_UNKNOWN):
+            # The gate's standing hold, in its fixed words: an armed start is never 'ready' while its gate holds it.
+            held = (' and held at its gate, because neither its record nor its screen proves its tools at rest '
+                    '(execution unknown); a manual fresh start decides that unknown by its own checks')
+        elif data.get('reason') in FIXED_WORDS or data.get('reason') in {UNSETTLED.format(word=word)
+                                                                          for word in SETTLING}:
+            held = f' and held at its gate ({data["reason"]})'
+        return (f'a compaction fresh start of it{on} is armed{held}; the ship starts it on the first pass on which '
+                'its checks hold nothing')
+    intent = data.get('attestation') if isinstance(data.get('attestation'), dict) else {}
+    waiting = intent.get('waiting')
+    if isinstance(waiting, dict):
+        word = waiting.get('word')
+        read = f' ({word})' if word in SETTLING else ''
+        deadline = _deadline(intent)
+        if deadline is not None and post.now() >= deadline:
+            return (f'a compaction readiness of it{on} waited for its screen to read at rest{read} until '
+                    f'{deadline.isoformat()} and was not armed, so nothing starts it by itself; the seat renews it '
+                    'with qd fresh-ready on a current handoff')
+        until = f', until {deadline.isoformat()}' if deadline is not None else ''
+        return (f'a compaction fresh start of it{on} waits for its screen to read at rest{read}; the ship starts it '
+                f'on the first pass that reads it so, before any held delivery{until}')
+    refused = intent.get('refused')
+    if isinstance(refused, str):
+        word = refused.removeprefix('readiness refused: ')
+        word = word if word in ARM_UNCERTAINTIES else GATE_WORD
+        return (f'its compaction readiness{on} was refused ({word}), so nothing starts it by itself; the seat renews '
+                'it with qd fresh-ready on a current handoff')
+    return f'a compaction readiness of it{on} is attested and not yet armed; its own arming request decides it'
+
+
 def _posting_turn(seat, record, reading):
     info = record.stat()
     return dict(record=str(record), file=[info.st_dev, info.st_ino], conversation=reading.conversation,
@@ -733,13 +935,14 @@ def _counted_turn(seat, data, record, reading):
         return False
 
 
-def arm_uncertainty(state, recovery_held, screen, *, ignore_waiting=False):
-    """The first reason readiness cannot arm, in fixed words (ARM_UNCERTAINTIES), or None."""
+def arm_uncertainty(state, recovery_held, screen, *, ignore_waiting=False, rested=False):
+    """The first reason readiness cannot arm, in fixed words (ARM_UNCERTAINTIES), or None. RESTED (record_rest): the
+    record proves rest itself, so a working sign the screen leaves unmeasured is not a reason; every other is."""
     if not ignore_waiting and state.queue_error:
         return ARM_UNCERTAINTIES[0]
     for reason, found in zip(ARM_UNCERTAINTIES[1:], (
             lambda: not ignore_waiting and state.queued, lambda: recovery_held, lambda: screen is None,
-            lambda: screen.working is None, lambda: not ignore_waiting and screen.box != '',
+            lambda: screen.working is None and not rested, lambda: not ignore_waiting and screen.box != '',
             lambda: not ignore_waiting and screen.queued, lambda: screen.unknown, lambda: screen.interruption,
             lambda: screen.starting)):
         if found():
@@ -765,6 +968,9 @@ def arm(seat, revision, report, binding):
                 or post.Store(runtime).get(report_ref).to_json() != intent['report']):
             raise ShipError('readiness control is stale or does not name the exact seat attestation')
         uncertain = _arm_locked(seat, data, record, reading, intent, bound)
+        if uncertain is not None and _waits(seat, data, intent, uncertain):
+            save(runtime, seat.name, data)
+            return data['reason']  # never 'refused:': the ship arms and starts it on a later pass (rearm_waiting)
         if uncertain is not None:
             if not seat.session.human:
                 _break(data, request=decode(data['request']).id, handoff=data.get('reserved'),
@@ -780,18 +986,31 @@ def _arm_locked(seat, data, record, reading, intent, bound):
     """The one arming decision, for the explicit attestation and the clearance alike, under the seat's post: the
     waiting-input lift only where _counted_turn proves this turn, then arm_uncertainty. The word that refused it, kept
     against this exact attestation (which stays unarmed), or None once armed."""
-    from . import recovery
     from .door import Door
-    state, screen = reading.state, Door(seat).screen()
+    uncertain = _arm_word(seat, data, record, reading, Door(seat).screen())
+    if uncertain is not None:
+        # Kept against this exact attestation, which stays unarmed, in place of the provisional reason.
+        intent.pop('waiting', None)
+        intent['refused'] = data['reason'] = f'readiness refused: {uncertain}'
+        return uncertain
+    _arm_commit(seat, data, intent, bound)
+    return None
+
+
+def _arm_word(seat, data, record, reading, screen):
+    """_arm_locked's decision alone, on SCREEN, changing nothing: the word that refuses the arm, or None."""
+    from . import recovery
+    state = reading.state
     # The tool state is not asked here: the gate reads it once, after the turn has ended.
     waiting = state.queue_error or state.queued or screen is not None and (screen.box != '' or screen.queued)
     ignore = bool(waiting) and _counted_turn(seat, data, record, reading)
-    uncertain = arm_uncertainty(state, recovery.held(seat), screen, ignore_waiting=ignore)
-    if uncertain is not None:
-        # Kept against this exact attestation, which stays unarmed, in place of the provisional reason.
-        intent['refused'] = data['reason'] = f'readiness refused: {uncertain}'
-        return uncertain
+    return arm_uncertainty(state, recovery.held(seat), screen, ignore_waiting=ignore, rested=record_rest(reading))
+
+
+def _arm_commit(seat, data, intent, bound):
+    """_arm_locked's arm, once its word is None: the attestation armed on BOUND."""
     intent.pop('refused', None)
+    intent.pop('waiting', None)
     told = data.get('break') if isinstance(data.get('break'), dict) else {}
     if told.get('outcome') == 'refused' and told.get('report') == decode(intent['report']).id:
         data.pop('break', None)  # the same attestation armed after all: its refusal no longer stands to be told
@@ -801,7 +1020,6 @@ def _arm_locked(seat, data, record, reading, intent, bound):
         data.pop('manual_revision', None)
     data['ready'] = bound
     data['reason'] = 'manual-only readiness' if seat.session.human else 'ready; waiting for exact turn completion'
-    return None
 
 
 def _break(data, *, request, handoff, report, outcome, word, issuer):
@@ -1002,6 +1220,8 @@ def clearance_arm(seat, data, record, reading, store) -> None:
     intent = dict(revision=secrets.token_hex(16), binding=bound, report=report.to_json(), form='clearance')
     data['attestation'] = intent
     uncertain = _arm_locked(seat, data, record, reading, intent, bound)
+    if uncertain is not None and _waits(seat, data, intent, uncertain):
+        return  # the screen could not be read at its turn's end: it waits within its hold (rearm_waiting)
     if uncertain is not None:
         # Nothing stands armed or attested on its words: the reservation and the clearance stay for the requester's
         # own explicit fresh start, as before this route; the refusal stays in the reason and the one wake.
@@ -1126,8 +1346,15 @@ def obstruction(seat, data, record, reading, *, own=None):
     data.pop('manual_revision', None)
     data['witness'] = witness
     screen = Door(seat).screen()
-    if (screen is None or screen.working is not False or screen.unknown or screen.interruption or screen.starting
+    # An unmeasured working sign stands beside rest only where the record proves it alone (record_rest); a sign that
+    # shows work, an unread screen and every composer, queue, interruption and start keep their holds.
+    rested = witness == idle.RECORD and record_rest(reading)
+    if (screen is None or (screen.working is not False and not (screen.working is None and rested))
+            or screen.unknown or screen.interruption or screen.starting
             or (screen.box != '' or screen.queued) and not counted()):
+        word = settling(screen, rested=rested)
+        if word is not None and (screen is None or (screen.box == '' and not screen.queued) or counted()):
+            return UNSETTLED.format(word=word)  # only not at rest: a clearance waits again (wait_again)
         return 'composer/queue not proved empty and idle'
     return None
 
@@ -1163,7 +1390,7 @@ def manual_ready_refusal(seat, data, store, selected, screen, *, read_only=False
     if data['transition'] is not None:
         return 'transition'
     if not ready:
-        return 'not-ready'
+        return 'attestation-waiting' if isinstance((intent or {}).get('waiting'), dict) else 'not-ready'
     if not intent:
         return 'no-attestation'
     if intent.get('refused'):
@@ -1669,6 +1896,7 @@ def tick(seat, *, store=None):
             if data.pop('reask', False):
                 retire_request(seat, data)  # new incoming work released a clearance arm (admitting)
             if at_threshold and not automatic and not seat.session.human:
+                rearm_waiting(seat, data, record, reading)  # armed here, the gate below takes it on this pass
                 refused_then_stale(seat, data, reading, store or post.Store(runtime))
                 clearance_arm(seat, data, record, reading, store or post.Store(runtime))
             manual = manual_reading(seat, data) if at_threshold and not automatic else None
@@ -1744,6 +1972,9 @@ def tick(seat, *, store=None):
                         raise BusyHeld('fresh start', 'fresh start') from None
                     data = load(runtime, seat.name)
                     reason, _ = gate(data)
+                    if reason and wait_again(seat, data, reason):
+                        save(runtime, seat.name, data)  # before any use or notice: nothing spent, nothing told
+                        return
                     if reason:
                         refused(data, reason)
                         return
