@@ -2942,7 +2942,11 @@ class Seat:
                 if why == handoff_refresh.COUNTED_UNSETTLED:
                     return end_proof.words(self, 'fresh', why, look=False)
                 require_clear(self)
-                end_proof.require(self, 'fresh')
+                try:
+                    end_proof.require(self, 'fresh')
+                except end_proof.Held as error:  # as qd fresh itself words it (_ordinary_fresh_proof)
+                    from . import fresh_handoff
+                    return fresh_handoff.counted_route(self, str(error))
                 return None
             order, handoff, _ = candidate
             if len([spec for spec in self.ship.seats.values() if spec.role == 'desk']) > 1:
@@ -3308,9 +3312,13 @@ class Seat:
             raise FreshPreflight(str(error)) from error
 
     def _ordinary_fresh_proof(self, proving):
-        from . import end_proof, handoff_refresh
+        from . import end_proof, fresh_handoff, handoff_refresh
         proving['compaction_note'] = handoff_refresh.ordinary_fresh_notice(self)
-        proving['blind'] = end_proof.require(self, 'fresh').blind
+        try:
+            proving['blind'] = end_proof.require(self, 'fresh').blind
+        except end_proof.Held as error:
+            # Its own refusal, whole; where a counted record-size handoff stands, the route that does start it too.
+            raise end_proof.Held(fresh_handoff.counted_route(self, str(error))) from error
 
     def _end_down(self, launched, pane, program, tree, relaunch: bool) -> str:
         """The rest of down, while the sweep leaves this seat's sandbox to it."""

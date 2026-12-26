@@ -306,6 +306,31 @@ def _carried_handoff(store, seat, data):
     return proved, missing
 
 
+COUNTED_ROUTE = ('Its counted record-size handoff {handoff} stands, and a manual fresh start keeps its own proof of '
+                 'waiting input: the ship starts it fresh on that handoff by itself at its next proved rest; a '
+                 'systems seat that will not wait stops it with qd down {name} --override REASON and starts it with '
+                 'qd up {name} --fresh, which voids that handoff for a counted start and carries it among its open '
+                 'orders.')
+
+
+def counted_route(seat, words: str) -> str:
+    """WORDS, a manual fresh start's refusal, as they stand, followed where the seat's record-size handoff counts now
+    (_proof_now: the newest report on the waiting record-size request names the seat's own open handoff, in its pinned
+    record, counted in its last completed turn) by that handoff and the route that does start it. Read only. Anything
+    missing, doubtful or unreadable adds nothing: the refusal stays exactly as it was."""
+    try:
+        store = post.Store(seat.ship.runtime)
+        data = load(seat.ship.runtime, seat.name)
+        if data is None or data['phase'] != 'waiting' or not record_size(data):
+            return words
+        handoff, _, missing = _proof_now(store, seat, data, compaction.decode(data['order']), pinned=True)
+    except Exception:  # noqa: BLE001 - an unreadable proof names nothing; the refusal itself stands
+        return words
+    if handoff is None or missing is not None:
+        return words
+    return f'{words} ' + COUNTED_ROUTE.format(handoff=handoff.id, name=seat.name)
+
+
 def _notice(store, seat, data, text):
     for caller in dict.fromkeys([seat.name, *data['callers']]):
         store.new('report', post.SHIP, caller, text)

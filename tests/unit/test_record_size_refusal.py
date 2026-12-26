@@ -2,8 +2,9 @@
 the status line and told once to the systems seat; a handoff that counts is not held at its queue row; one made stale
 by a later turn stays held whatever its queue says, until a renewed handoff on the same request replaces it; a restart
 or a pool move that joins the request keeps that same proof; the start carries exactly the handoff the newest report
-names, whatever self-order came after it; and the down guard sees the record-size handoff as its launch's own
-(Seat.current_handoffs).
+names, whatever self-order came after it; the down guard sees the record-size handoff as its launch's own
+(Seat.current_handoffs); and a manual qd fresh keeps its own proof of waiting input, whose refusal beside a counted
+record-size handoff names that handoff and the routes that start it (fresh_handoff.counted_route).
 
 Generated stand-ins only (test_cross_program_failover's running seat, a synthetic Codex record): no live seat,
 program, account or tmux server is touched, and no message text of any seat is used.
@@ -16,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import compaction, fresh_handoff, idle, post, provenance
+from quarterdeck import compaction, end_proof, fresh_handoff, handoff_refresh, idle, post, provenance
 from quarterdeck.harness.claude_admission import GROUPED_HOLD
 from quarterdeck.seat import Launched
 from quarterdeck.service import Service
@@ -550,3 +551,78 @@ def test_an_independent_staged_restart_with_no_record_pin_gets_no_new_hold(runni
     r.source.end('Synthetic final reply')
     r.svc.fresh_handoffs()
     assert len(r.launches) == 1 and handoff.body in r.launches[-1][-1] and shown(r.svc) is None
+
+
+# -- a manual qd fresh beside a counted record-size handoff: its own proof, and the route that does start it --------
+
+QUEUE_WORDS = f'What waits in its program cannot be settled ({idle.OWN_WATCH_NOTICE}), so input may be waiting'
+
+
+def refusing(r, monkeypatch):
+    """The ordinary manual proof of waiting input refusing on the unresolved queue row, in the words end_proof gives
+    it (end_proof.read: a record whose queue error cannot be settled); every other part of qd fresh is its own."""
+    words = end_proof.words(r.seat, 'fresh', QUEUE_WORDS)
+
+    def require(seat, verb):
+        assert verb == 'fresh'
+        raise end_proof.Held(words)
+
+    monkeypatch.setattr(end_proof, 'require', require)
+    monkeypatch.setattr(handoff_refresh, 'ordinary_fresh_notice', lambda seat: None)
+    return words
+
+
+def manual(r):
+    """What a manual qd fresh says at its ordinary proof, and what qd down's verdict says it would refuse with."""
+    with pytest.raises(end_proof.Held) as held:
+        r.seat._ordinary_fresh_proof({})
+    return str(held.value), r.seat._fresh_verdict()
+
+
+def test_a_manual_refusal_names_the_counted_handoff_and_the_routes_that_start_it(staged, monkeypatch):
+    r = staged
+    handoff = reported(r)
+    r.queue['unresolved'] = True
+    words = refusing(r, monkeypatch)
+    route = fresh_handoff.COUNTED_ROUTE.format(handoff=handoff.id, name='worker')
+    refusal, verdict = manual(r)
+    assert refusal == verdict == f'{words} {route}', 'its own cause kept whole, then the handoff and its route'
+    assert refusal.startswith(words) and QUEUE_WORDS in refusal, 'the refusal cause is unchanged'
+    assert refusal != words and handoff.id in refusal, 'never a bare queue refusal beside a counted handoff'
+    routes = ('next proved rest', 'qd down worker --override REASON', 'qd up worker --fresh')
+    assert all(part in route for part in routes), 'both routes are named'
+    assert not r.launches and fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'waiting', 'nothing started'
+    assert f'qd fresh worker refuses now: {verdict}' in r.seat._down_refusal(None), 'qd down says the same'
+    r.svc.fresh_handoffs()  # the route it names: the ship's own start, over the same queue row
+    assert len(r.launches) == 1 and handoff.body in r.launches[-1][-1]
+
+
+@pytest.mark.parametrize('case', ['no report yet', 'its reporting turn still running', 'stale after a later turn',
+                                  'an unreadable proof', 'an unproved posting turn'])
+def test_without_a_counted_record_size_handoff_the_manual_refusal_is_unchanged(staged, monkeypatch, case):
+    r = staged
+    if case == 'its reporting turn still running':
+        report_handoff(r, r.order)
+    elif case != 'no report yet':
+        reported(r)
+    if case == 'stale after a later turn':
+        later_turn(r)
+    elif case == 'an unreadable proof':
+        def unreadable(*a, **k):
+            raise OSError('generated unreadable record')
+        monkeypatch.setattr(fresh_handoff, '_proof_now', unreadable)
+    elif case == 'an unproved posting turn':
+        monkeypatch.setattr(compaction, 'posted_in_last_turn', lambda *a: False)
+    r.queue['unresolved'] = True
+    words = refusing(r, monkeypatch)
+    refusal, verdict = manual(r)
+    assert refusal == words and verdict == words, 'missing or doubtful evidence names no handoff and no route'
+    assert not r.launches
+
+
+def test_a_seat_with_no_record_size_request_keeps_its_refusal_unchanged(running, monkeypatch):
+    r = running
+    r.svc.store.new('order', 'worker', 'worker', 'Synthetic note that is no handoff')
+    words = refusing(r, monkeypatch)
+    refusal, verdict = manual(r)
+    assert refusal == words and verdict == words and not r.launches
