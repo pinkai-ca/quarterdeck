@@ -583,6 +583,23 @@ def test_a_coincident_other_span_keeps_the_unbound_scope(tmp_path, order):
     assert LAUNCH_HOLD in list(getattr(reader.state(), 'queue_holds', ()))
 
 
+@pytest.mark.parametrize('order', ORDERS)
+def test_every_span_expiry_spans_gives_beside_a_settled_child_keeps_the_unbound_scope(tmp_path, order, monkeypatch):
+    """expiry_spans stays the authority for the unbound launch check: a further span it gives (here one the test adds,
+    as the restart contract tests add theirs) is read under the unbound scope beside a settled child notice whose own
+    span is proved under its bound scope, and holds there, in the state and the receipts alike."""
+    root, child = build(order)
+    path = recorded(tmp_path, root, child)
+    original = background.TaskNoticeQueue.expiry_spans
+    extra = background.ConsumptionSpan(AT + timedelta(seconds=1), AT + timedelta(seconds=2))
+    monkeypatch.setattr(background.TaskNoticeQueue, 'expiry_spans', lambda self: [extra, *original(self)])
+    reader = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING)
+    slot = reader.task_queue.ledger.unique(notice())
+    others, children = reader.task_queue.expiry_parts()
+    assert others == [extra] and children == [reader.task_queue.ledger.consumption_span(slot)]
+    assert_launch_held(path)
+
+
 def test_the_child_scope_needs_two_agreeing_reads_under_the_exact_double_binding(tmp_path, monkeypatch):
     from quarterdeck.harness import claude_watch
     root, child = build('direct')

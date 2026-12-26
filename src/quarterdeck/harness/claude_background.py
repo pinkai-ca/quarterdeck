@@ -1693,15 +1693,17 @@ class TaskNoticeQueue:
         return sorted(spans, key=lambda span: (span.first, span.last))
 
     def expiry_parts(self):
-        """expiry_spans split for the launch check: every discharged hold's span and every other settlement's carrier
-        span, read under the unbound launch scope as ever; and the consumption spans of 2.1.358's settled finished child
-        notices (FINISHED_CHILD_CONSUMPTION), read under their bound scope. A span in both stays in both."""
-        others = {span for hold in self.holds.values() if (span := self.hold_span(hold)) is not None}
+        """expiry_spans split for the launch check. expiry_spans stays authoritative: every span it gives is read under
+        the unbound launch scope as ever, but for one that only a settled 2.1.358 finished child's consumption
+        (FINISHED_CHILD_CONSUMPTION) owns; those are read under their bound scope instead. A span that any discharged
+        hold or other settlement also owns stays in both."""
         children = set()
+        shared = {span for hold in self.holds.values() if (span := self.hold_span(hold)) is not None}
         for (cause, _), carrier in self.provisional_owners.items():
             if (span := self.ledger.consumption_span(carrier)) is not None:
-                (children if cause == FINISHED_CHILD_CONSUMPTION else others).add(span)
-        return tuple(sorted(spans, key=lambda span: (span.first, span.last)) for spans in (others, children))
+                (children if cause == FINISHED_CHILD_CONSUMPTION else shared).add(span)
+        others = [span for span in self.expiry_spans() if span not in children or span in shared]
+        return others, sorted(children, key=lambda span: (span.first, span.last))
 
     def consumed_transcripts(self, scope):
         """The individual transcript-only queue items whose transport still fits a joined launch."""
