@@ -3283,19 +3283,37 @@ def wait_batch(runtime: Path, seat: str, interval: float = 1.0, stop_after: floa
         told.clear()
         deadline = None if stop_after is None else datetime.now().timestamp() + stop_after
         while True:
-            with ExitStack() as admitted:
-                try:
-                    admitted.enter_context(admission(runtime, seat))
-                except ship_locks.Busy:
-                    # Its own post held by another act for longer than one wait: still registered, so still armed.
-                    # It waits that out and looks again, rather than ending and leaving its retirement unconfirmed.
-                    busy(WATCH_STILL_ARMED)
-                    waiting = None
-                else:
-                    told.clear()
-                    waiting = _watch_look(runtime, seat, store, attempts, look, validate, bind, registration)
-            if waiting is not None:
-                return waiting
+            entered = False
+            try:
+                with admission(runtime, seat):
+                    entered = True
+                    if validate is not None:
+                        validate()
+                    # Read under the admission, as before; the attempts are read in full only when they may have
+                    # changed.
+                    # One reading pass per check: imports and forwarded are listed once, after the store is loaded,
+                    # not walked three times for every message the seat ever received. It ends before anything opens.
+                    replied = []
+                    with reading_pass(store=store, attempts=attempts, fresh=True):
+                        waiting = attempts.undelivered(store, seat, results=look.latest(), replied=replied)
+                    waiting = attempts.after_replies(store, seat, waiting, replied)
+                    if waiting:
+                        if bind is not None:  # the seat's own waiter binds its live generation first (retain_offered)
+                            try:
+                                bind(registration)
+                            except Exception:
+                                pass  # a binding is evidence only: the delivery goes on without it
+                        opened = [attempts.open(message, seat, None, None, None,
+                                                watch_generation=registration['generation']) for message in waiting]
+                        return waiting, opened
+            except ship_locks.Busy:
+                if entered:
+                    raise  # a lock inside the look: its own path, as before
+                # Its own post held by another act for longer than one wait: still registered, so still armed.
+                # It waits that out and looks again, rather than ending and leaving its retirement unconfirmed.
+                busy(WATCH_STILL_ARMED)
+            else:
+                told.clear()
             if deadline is not None and datetime.now().timestamp() > deadline:
                 return None
             time.sleep(interval)
@@ -3343,29 +3361,6 @@ def _retire_watch(runtime: Path, seat: str, registration: dict, interval: float)
     except BaseException:
         watch_retirement_warning(watch_file(runtime, seat), registration['generation'])
         raise
-
-
-def _watch_look(runtime, seat, store, attempts, look, validate, bind, registration):
-    """One look under the seat's admission, which the caller holds: (messages, opened attempts), or None."""
-    if validate is not None:
-        validate()
-    # Read under the admission, as before; the attempts are read in full only when they may have changed.
-    # One reading pass per check: imports and forwarded are listed once, after the store is loaded,
-    # not walked three times for every message the seat ever received. It ends before anything opens.
-    replied = []
-    with reading_pass(store=store, attempts=attempts, fresh=True):
-        waiting = attempts.undelivered(store, seat, results=look.latest(), replied=replied)
-    waiting = attempts.after_replies(store, seat, waiting, replied)
-    if waiting:
-        if bind is not None:  # the seat's own waiter binds its live generation first (retain_offered)
-            try:
-                bind(registration)
-            except Exception:
-                pass  # a binding is evidence only: the delivery goes on without it
-        opened = [attempts.open(message, seat, None, None, None,
-                                watch_generation=registration['generation']) for message in waiting]
-        return waiting, opened
-    return None
 
 
 def wait(runtime: Path, seat: str, interval: float = 1.0, stop_after: float | None = None) -> tuple[str, list[Attempt]] | None:
