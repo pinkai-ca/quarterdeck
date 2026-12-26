@@ -430,6 +430,8 @@ def variant(order, change):
         root[index['u-carrier'] + 1]['parentUuid'] = 'u-dur-2'
     elif change == 'row-after-end':
         root.insert(index['u-dur'] + 1, attachment(3.2, 'u-after', 'u-dur'))
+    elif change == 'call-row-extra':  # the call's own row holds a further, non-block element
+        root[index['u-call']]['message']['content'].append('not a block')
     return root, child
 
 
@@ -449,7 +451,7 @@ HELD = [
     ('malformed-carrier-version', ORDERS, None), ('crossed-source', ORDERS, True), ('calling-role', ORDERS, None),
     ('early-result', ORDERS, True), ('off-chain-tip', ('intervening',), None),
     ('wrong-version-tip', ('intervening',), None), ('unrelated-duration', ('direct',), True),
-    ('row-after-end', ('direct',), True),
+    ('row-after-end', ('direct',), True), ('call-row-extra', ORDERS, True),
 ]
 
 
@@ -520,7 +522,10 @@ def test_malformed_identities_neither_credit_nor_break_the_reading(tmp_path, ord
                      dict(type='tool_result', tool_use_id=None, content='Synthetic.')]),
                      toolUseResult=dict(agentId=['not', 'an', 'id'])),
                  row('assistant', 2.8, uuid='u-odd-call', parentUuid='u-result', message=message(
-                     'u-odd-call', 'tool_use', [dict(type='tool_use', id={'not': 'an id'}, name='Agent', input={})]))]
+                     'u-odd-call', 'tool_use', [dict(type='tool_use', id={'not': 'an id'}, name='Agent', input={})])),
+                 *(row('user', 2.9, uuid=f'u-odd-{n}', parentUuid='u-result', message=dict(role='user', content=[
+                     dict(type='tool_result', tool_use_id=odd, content='Synthetic.')]))
+                   for n, odd in enumerate((['not', 'an', 'id'], {'not': 'an id'})))]
     path = recorded(tmp_path, root, child)
     reader = claude._Reader(path, claude._Reader.parse_snapshot(path), BINDING)
     tasks = reader.task_queue
@@ -528,6 +533,22 @@ def test_malformed_identities_neither_credit_nor_break_the_reading(tmp_path, ord
     assert dict(tasks.agent_results) == {CALL: 1} and dict(tasks.agent_outputs) == {OUTPUT: 1}
     state, turns = claude.read_bound(path, BINDING)
     assert summary(state, turns) == summary(*claude.read_bound(recorded(tmp_path / 'cold', root, child), BINDING))
+
+
+@pytest.mark.parametrize('odd', [['not', 'an', 'id'], {'not': 'an id'}, None, 7, ''], ids=repr)
+def test_a_malformed_result_identifier_names_no_call(tmp_path, odd):
+    """_note_agent itself, on a bound queue: a single result block whose id is not a native identifier is counted
+    under no call and looked up under none, whether or not any Agent call exists, and its claim still counts."""
+    queue_ = background.TaskNoticeQueue(background.BackgroundBash(record_path(tmp_path), BINDING))
+    when_ = datetime.fromisoformat(stamp(1))
+    result = row('user', 1, uuid='u-odd', parentUuid='u-call', sourceToolAssistantUUID='u-call', message=dict(
+        role='user', content=[dict(type='tool_result', tool_use_id=odd, content='Synthetic.')]),
+        toolUseResult=dict(isAsync=True, status='async_launched', agentId=CHILD, outputFile=OUTPUT))
+    assert queue_._note_agent(result, when_) == [('child', CHILD)]
+    queue_._note_agent(agent_call(0.5), datetime.fromisoformat(stamp(0.5)))
+    assert queue_._note_agent(result, when_) == [('child', CHILD)]
+    assert dict(queue_.agent_results) == {} and dict(queue_.agent_outputs) == {} and not queue_.agent_launches
+    assert dict(queue_.agent_claims) == {CHILD: 2}
 
 
 @pytest.mark.parametrize('order', ORDERS)

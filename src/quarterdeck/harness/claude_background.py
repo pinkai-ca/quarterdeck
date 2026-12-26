@@ -2278,7 +2278,7 @@ class TaskNoticeQueue:
                     self.agent_calls[call] += 1
                     touched.append(('call', call))
                     if block.get('name') == 'Agent':
-                        first = own and self.agent_calls[call] == 1 and len(blocks) == 1
+                        first = own and self.agent_calls[call] == 1 and len(content) == 1  # the row holds it alone
                         self.agent_call_rows[call] = (at, self.ledger.count, uuid) if first else None
                     elif call in self.agent_call_rows:
                         self.agent_call_rows[call] = None  # one id, two tools: never this Agent's
@@ -2295,7 +2295,8 @@ class TaskNoticeQueue:
             touched.append(('child', child))
         result = root_tool_result(entry)
         call = result.get('tool_use_id') if result is not None else None
-        output, called = mirror.get('outputFile'), self.agent_call_rows.get(call)
+        output = mirror.get('outputFile')
+        called = self.agent_call_rows.get(call) if native_task_id(call) else None  # a malformed id names no call
         if (own and native_task_id(child) and isinstance(output, str) and output and called is not None
                 and entry.get('parentUuid') == entry.get('sourceToolAssistantUUID') == called[2]
                 and mirror.get('isAsync') is True and mirror.get('status') == 'async_launched'
