@@ -474,6 +474,16 @@ def unrelated_record_holds(harness: str | None) -> tuple[str, ...]:
     return ()
 
 
+def unlifted_queue_errors(harness: str | None) -> tuple[str, ...]:
+    """The queue-error markers a program's adapter establishes that are not waiting input, so that no counted lift of
+    a queue clears them (idle.unlifted_queue_error). Delivery holds only: no record reader reads this, so it stands
+    outside every reader set, and the marker itself is the reader's own constant, never a copy."""
+    if harness == 'claude':
+        from .claude_admission import GROUPED_HOLD  # 2.1.358's grouped restart: only the explicit counted recovery
+        return (GROUPED_HOLD,)
+    return ()
+
+
 def unrelated_input_skips(harness: str | None) -> frozenset[tuple[str, str]]:
     """The input reader's skips that name only those same notices: the rows they cover are the program's own
     notices, never a person's typing, so a fixed line is never among them."""

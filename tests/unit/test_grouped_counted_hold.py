@@ -1,10 +1,10 @@
 """A grouped restart unread is not waiting input, so no counted lift of a queue clears it: its adapter declares the
-marker (harness.unlifted_queue_errors, read through idle.unlifted_queue_error), and compaction.counted_idle and
-Service.handoff_quiet(counted=True) hold on it, alone or inside a composite queue error, while an ordinary
-queue error or queued row is lifted exactly as before. The routes that use them (the staged record-size start, the
-automatic compaction start and the displaced lapse) are held in their own tests (test_record_size_refusal,
-test_counted_fresh_waiting, test_refresh_lapsed_request); the explicit counted Systems recovery is
-test_claude_unread_restart's.
+marker (harness.capabilities.unlifted_queue_errors, outside every reader set, read through idle.unlifted_queue_error),
+and compaction.counted_idle and Service.handoff_quiet(counted=True) hold on it, alone or inside a composite queue
+error, while an ordinary queue error or queued row is lifted exactly as before. The routes that use them (the staged
+record-size start, the automatic compaction start and the displaced lapse) are held in their own tests
+(test_record_size_refusal, test_counted_fresh_waiting, test_refresh_lapsed_request); the explicit counted Systems
+recovery is test_claude_unread_restart's.
 
 Generated stand-ins only: no live seat, program, account or tmux server is touched."""
 
@@ -13,6 +13,7 @@ from dataclasses import replace
 import pytest
 
 from quarterdeck import compaction, harness, idle
+from quarterdeck.harness import capabilities, reader_stamp
 from quarterdeck.harness.claude_admission import GROUPED_HOLD
 from quarterdeck.harness.types import State
 from quarterdeck.service import Service
@@ -31,9 +32,20 @@ def test_the_marker_is_read_alone_or_inside_a_composite(error):
 
 
 def test_the_marker_is_declared_by_its_adapter_alone():
-    assert harness.unlifted_queue_errors() == (GROUPED_HOLD,)
-    assert harness.get('claude').unlifted_queue_errors == (GROUPED_HOLD,)
-    assert all(not harness.get(name).unlifted_queue_errors for name in harness.NAMES if name != 'claude')
+    assert capabilities.unlifted_queue_errors('claude') == (GROUPED_HOLD,)
+    assert capabilities.unlifted_queue_errors('claude')[0] is GROUPED_HOLD  # the reader's own constant, not a copy
+    assert all(capabilities.unlifted_queue_errors(name) == () for name in harness.NAMES if name != 'claude')
+    assert capabilities.unlifted_queue_errors(None) == ()
+
+
+def test_the_declaration_is_delivery_machinery_outside_every_reader_and_the_attribution_engine():
+    """No record reader or attribution reads it, so declaring it re-reads nothing at a sync: the module that holds it
+    is in no reader set and not in the attribution engine, and no adapter class carries it."""
+    declared = 'harness/capabilities.py'
+    assert all(declared not in modules for modules in reader_stamp.MODULES.values())
+    assert declared not in reader_stamp.ATTRIBUTION
+    assert not any(hasattr(harness.get(name), 'unlifted_queue_errors') for name in harness.NAMES)
+    assert not hasattr(harness, 'unlifted_queue_errors')
 
 
 @pytest.mark.parametrize('marker', MARKERS)

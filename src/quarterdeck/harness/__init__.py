@@ -50,19 +50,6 @@ def inherited_markers() -> tuple[str, ...]:
     return tuple(found)
 
 
-def unlifted_queue_errors() -> tuple[str, ...]:
-    """Every adapter's queue-error markers that are not waiting input (Harness.unlifted_queue_errors): a counted lift
-    of a queue clears none of them, whichever program's seat reads it."""
-    found: list[str] = []
-    for name in NAMES:
-        try:
-            markers = _adapter_class(name).unlifted_queue_errors
-        except ShipError:
-            continue
-        found += [marker for marker in markers if marker not in found]
-    return tuple(found)
-
-
 def provider_of(name: str) -> str | None:
     """The adapter, not a generic mapping, declares its native company."""
     return _adapter_class(name).native_provider

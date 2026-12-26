@@ -6673,7 +6673,6 @@ class ClaudeHarness(Harness):
 
     reads_queue_error = True
     """Claude Code, proven on 2.1.317."""
-    unlifted_queue_errors = (GROUPED_UNREAD,)  # 2.1.358's grouped restart: only the explicit counted recovery passes it
 
     efforts = EffortCapability()  # CLI vocabulary is not measured
     defaults = DefaultMetadata(model_default=True, model=SuggestedValue("claude-opus-5-5", "named"),

@@ -110,13 +110,14 @@ def execution(seat, state: State) -> State:
 
 
 def unlifted_queue_error(state) -> bool:
-    """Whether STATE's queue error carries a marker that an adapter declares is not waiting input
-    (harness.unlifted_queue_errors), alone or inside a composite. Only the explicit counted Systems recovery passes it
-    (handoff_refresh._grouped_fresh); no counted lift of a queue clears it, at the original reading or a later one
-    (compaction.counted_idle and obstruction, requested_start.hold, Service.handoff_quiet)."""
-    from .harness import unlifted_queue_errors
+    """Whether STATE's queue error carries a marker that any program's adapter declares is not waiting input
+    (harness.capabilities.unlifted_queue_errors), alone or inside a composite. Only the explicit counted Systems
+    recovery passes it (handoff_refresh._grouped_fresh); no counted lift of a queue clears it, at the original reading
+    or a later one (compaction.counted_idle and obstruction, requested_start.hold, Service.handoff_quiet)."""
+    from .harness import NAMES
+    from .harness.capabilities import unlifted_queue_errors
     error = getattr(state, 'queue_error', None)
-    return isinstance(error, str) and any(marker in error for marker in unlifted_queue_errors())
+    return isinstance(error, str) and any(marker in error for name in NAMES for marker in unlifted_queue_errors(name))
 
 
 def check(state: State | None, seat=None, *, explicit=False, ignore_waiting=False) -> Hold | None:
