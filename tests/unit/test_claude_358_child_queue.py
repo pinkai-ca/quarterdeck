@@ -312,9 +312,11 @@ def test_the_ledger_and_the_child_prove_each_join_from_the_rows(tmp_path, order,
     # Settled once, resting on its own slot, which the ledger proves; nothing held or raised.
     assert tasks.pending is None and tasks.holds == {} and tasks.raises == []
     assert tasks.provisional_owners == {(CONSUMPTION, slot): slot} and tasks.causes == set()
-    assert [settled.notice.task for settled in tasks.child_settled] == [CHILD]
+    assert set(tasks.child_settled) == {('call', CALL), ('child', CHILD), ('output', OUTPUT)}
+    assert all([item.notice.task for item in items] == [CHILD] for items in tasks.child_settled.values())
     assert dict(tasks.child_notices) == {CHILD: 1}
-    assert dict(tasks.agent_calls) == {CALL: 1} and dict(tasks.agent_results) == {CALL: 1}
+    assert tasks.agent_calls[CALL] == 1 and tasks.agent_results[CALL] == 1
+    assert tasks.end is None if compact else tasks.end[0] == 'u-cb-dur'
     assert tasks.agent_call_rows[CALL] == (datetime.fromisoformat(at(root, 'u-call')['timestamp']),
                                            place(root, 'assistant', uuid='u-call'), 'u-call')
     assert dict(tasks.agent_claims) == {CHILD: 1} and dict(tasks.agent_outputs) == {OUTPUT: 1}
@@ -412,7 +414,27 @@ def variant(order, change):
         root[index['u-result']]['sourceToolAssistantUUID'] = 'u-prompt'
     elif change == 'calling-role':
         root[index['u-call']]['message']['role'] = 'user'
+    elif change == 'early-result':  # a result of the same call written before the call itself
+        root.insert(0, row('user', -1, uuid='u-early', parentUuid=None, message=dict(role='user', content=[
+            dict(type='tool_result', tool_use_id=CALL, content='Synthetic.')])))
+    elif change == 'off-chain-tip':  # the answer parented on a row that is not on the turn's chain
+        root.insert(enqueue, attachment(2.9, 'u-off', 'u-elsewhere'))
+        root[index['u-answer'] + 1]['parentUuid'] = 'u-off'
+    elif change == 'wrong-version-tip':
+        off = attachment(2.9, 'u-off', 'u-result')
+        off['version'] = '2.1.355'
+        root.insert(enqueue, off)
+        root[index['u-answer'] + 1]['parentUuid'] = 'u-off'
+    elif change == 'unrelated-duration':  # a duration that closes no proved chain, then the carrier on it
+        root.insert(index['u-dur'] + 1, duration(3.2, 'u-dur-2', 'u-elsewhere'))
+        root[index['u-carrier'] + 1]['parentUuid'] = 'u-dur-2'
+    elif change == 'row-after-end':
+        root.insert(index['u-dur'] + 1, attachment(3.2, 'u-after', 'u-dur'))
     return root, child
+
+
+def attachment(seconds, uuid, parent):
+    return row('attachment', seconds, uuid=uuid, parentUuid=parent, attachment=dict(type='total_tokens_reminder'))
 
 
 # Each change, the orders it applies to, and whether the notice's own attribution cause must be among the holds.
@@ -425,7 +447,20 @@ HELD = [
     ('boundary-before-enqueue', ('direct',), True), ('other-session', ORDERS, None),
     ('carrier-version', ORDERS, None), ('malformed-claim', ORDERS, True),
     ('malformed-carrier-version', ORDERS, None), ('crossed-source', ORDERS, True), ('calling-role', ORDERS, None),
+    ('early-result', ORDERS, True), ('off-chain-tip', ('intervening',), None),
+    ('wrong-version-tip', ('intervening',), None), ('unrelated-duration', ('direct',), True),
+    ('row-after-end', ('direct',), True),
 ]
+
+
+@pytest.mark.parametrize('order', ORDERS)
+def test_an_own_row_on_the_chain_before_the_answer_still_settles(tmp_path, order):
+    root, child = build(order)
+    index = {entry.get('uuid'): number for number, entry in enumerate(root)}
+    root.insert(index['u-result'] + 1, attachment(2.5, 'u-on', 'u-result'))
+    root[index['u-answer'] + 1]['parentUuid'] = 'u-on'
+    state, _ = claude.read_bound(recorded(tmp_path, root, child), BINDING)
+    assert predicates(state) == CLEAR and holds(state) == [] and state.active_tools == ()
 
 
 @pytest.mark.parametrize('order, change, owner', [(order, change, owner) for change, orders, owner in HELD
@@ -456,10 +491,14 @@ def later(change):
     if change == 'call':
         return [typed(29, 'prompt-late', 'Again.', 'u-late-prompt'),
                 agent_call(30, uuid='u-late', parent='u-late-prompt')]
+    if change == 'result-block':  # one row answering the same call twice
+        return [row('user', 30, uuid='u-late', parentUuid='u-stdout', message=dict(role='user', content=[
+            dict(type='tool_result', tool_use_id=CALL, content='Synthetic.'),
+            dict(type='tool_result', tool_use_id=CALL, content='Synthetic.')]))]
     return [queue('enqueue', 30, content=notice())]  # a second notice of the settled child
 
 
-@pytest.mark.parametrize('change', ['result', 'claim', 'call', 'notice'])
+@pytest.mark.parametrize('change', ['result', 'claim', 'call', 'notice', 'result-block'])
 @pytest.mark.parametrize('order', ORDERS)
 def test_later_evidence_takes_a_settled_join_away_in_both_readings(tmp_path, order, change):
     root, child = build(order)

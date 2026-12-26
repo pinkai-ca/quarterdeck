@@ -833,6 +833,7 @@ class PendingNotice:
     prior_end: tuple[str, datetime] | None = None
     stray: bool = False
     boundary: int | None = None  # the ordinal of the last compaction boundary before the enqueue
+    end: tuple[str, datetime] | None = None  # the duration that closed the proved chain, with nothing since
 
 
 @dataclass(frozen=True)
@@ -1533,7 +1534,8 @@ class TaskNoticeQueue:
         binding = background.binding
         self.child_bound = (binding.version in FINISHED_QUEUE_VERSIONS and binding.admits('child', binding.version)
                             and binding.admits('watch', binding.version))
-        self.tip = None
+        self.tip = None  # the proved chain's latest row: a root prompt, then each own row parented on the last
+        self.end = None  # the duration that closed that chain, until any later root row
         self.boundary = None
         self.agent_calls = defaultdict(int)
         self.agent_call_rows = {}
@@ -1542,7 +1544,7 @@ class TaskNoticeQueue:
         self.agent_outputs = defaultdict(int)
         self.agent_launches = defaultdict(list)
         self.child_notices = defaultdict(int)
-        self.child_settled = []
+        self.child_settled = defaultdict(list)  # ('call'|'child'|'output', its value) -> each settlement it names
 
     def _unknown(self, cause, pending=None):
         pending = pending or self.pending
@@ -2025,7 +2027,8 @@ class TaskNoticeQueue:
                 if pending.child:
                     # Settled here, and held as its own cause until the ledger proves this slot's whole turn.
                     self.rests_on_own_slot(FINISHED_CHILD_CONSUMPTION, pending)
-                    self.child_settled.append(pending)
+                    for key in (('call', notice.call), ('child', notice.task), ('output', notice.output)):
+                        self.child_settled[key].append(pending)
                 return True, TakenTaskNotice(notice, pending.at, watch)
             stopped = (stopped_resume_notice(entry, self.session, self.background.binding)
                        if pending is None else None)
@@ -2096,9 +2099,8 @@ class TaskNoticeQueue:
         child = queued_finished_call(text, self.version, self.background.binding) if operation == 'enqueue' else None
         if child is not None:
             self.child_notices[child.task] += 1
-            for settled in self.child_settled:
-                if settled.notice.task == child.task:
-                    self.hold(FINISHED_CHILD_OWNER, settled)  # a second notice of a settled child: never discharged
+            for settled in self.child_settled.get(('child', child.task), ()):
+                self.hold(FINISHED_CHILD_OWNER, settled)  # a second notice of a settled child: never discharged
         if operation == 'enqueue' and (notice := queued_task_notice(text) or child) is not None:
             if notice.kind != 'failed-bash' or self.previous_end is not None:
                 if own and dated_row(at, entry) is not None and set(entry) == keys | {'content'} and pending is None:
@@ -2106,7 +2108,8 @@ class TaskNoticeQueue:
                                                  assistant_parent=self.assistant_parent, slot=self.ledger.current,
                                                  version=self.version, child=child is not None,
                                                  tip=self.tip if child is not None else None,
-                                                 boundary=self.boundary if child is not None else None)
+                                                 boundary=self.boundary if child is not None else None,
+                                                 end=self.end if child is not None else None)
                 else:
                     self._unknown('enqueue-unproved')
                 return True, None
@@ -2228,54 +2231,70 @@ class TaskNoticeQueue:
                 and (entry.get('sourceToolAssistantUUID'), result.get('tool_use_id')) == open_calls[0])
 
     def _note_tip(self, entry, at):
-        """On a reading bound for 2.1.358's queued finished child notice alone: the open root turn's latest own row,
-        dated and natively identified, or None (a turn's end clears it); the last boundary; and the Agent rows."""
+        """On a reading bound for 2.1.358's queued finished child notice alone: the proved chain of the open root turn
+        (a root prompt, then each own row parented on the chain's last row; any other row breaks it), the duration
+        that closed that chain (until any later root row), the last boundary, and the Agent rows. Own: linked root,
+        this release, natively identified and dated."""
         if not self.child_bound:
             return
-        kind = entry.get('type')
-        if kind == 'system' and entry.get('subtype') in ('turn_duration', 'compact_boundary'):
-            self.tip = None
-            if entry['subtype'] == 'compact_boundary':
-                self.boundary = self.ledger.count
+        kind, uuid, parent = entry.get('type'), entry.get('uuid'), entry.get('parentUuid')
+        own = (linked_root(entry, self.session) and entry.get('version') == self.background.binding.version
+               and native_task_id(uuid) and dated_row(at, entry) is not None)
+        if kind == 'system' and entry.get('subtype') == 'turn_duration':
+            closes = (own and self.tip is not None and parent == self.tip
+                      and type(entry.get('durationMs')) is int and entry['durationMs'] > 0)
+            self.tip, self.end = None, (uuid, at) if closes else None
+        elif kind == 'system' and entry.get('subtype') == 'compact_boundary':
+            self.tip, self.end, self.boundary = None, None, self.ledger.count
         elif kind in ('user', 'assistant', 'attachment'):
-            uuid = entry.get('uuid')
-            self.tip = (uuid if linked_root(entry, self.session) and native_task_id(uuid)
-                        and dated_row(at, entry) is not None else None)
-        if kind in ('user', 'assistant') and self._note_agent(entry, at):
-            for settled in self.child_settled:
+            message = entry.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            opens = (kind == 'user' and not entry.get('isMeta') and isinstance(content, (str, list))
+                     and not any(isinstance(block, dict) and block.get('type') == 'tool_result'
+                                 for block in (content if isinstance(content, list) else ())))
+            self.tip = uuid if own and (opens or self.tip is not None and parent == self.tip) else None
+            self.end = None
+        if kind in ('user', 'assistant'):
+            touched = self._note_agent(entry, at)
+            for settled in {id(item): item for key in touched for item in self.child_settled.get(key, ())}.values():
                 if not self._child_join(settled):
                     self.hold(FINISHED_CHILD_OWNER, settled)  # later evidence takes the join away: never discharged
 
     def _note_agent(self, entry, at):
-        """Count every Agent call block, every result of one, every child claimed and every async output, and keep
-        each Agent call's own row and each linked async launch, for _child_join alone. Whether anything was counted."""
+        """Count every tool call block and every tool result block by its id, in any row and any order, every child
+        claimed and every async output; keep each Agent call's own row and each linked async launch, for _child_join
+        alone. The keys counted, as _child_join's settlements are indexed."""
         message = entry.get('message')
         if not isinstance(message, dict):
-            return False
-        content, counted = message.get('content'), False
+            return ()
+        content, touched = message.get('content'), []
+        blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
         kind, uuid = entry.get('type'), entry.get('uuid')
         own = (linked_root(entry, self.session) and entry.get('version') == self.background.binding.version
                and dated_row(at, entry) is not None and native_task_id(uuid) and message.get('role') == kind)
         if kind == 'assistant':
-            for block in content if isinstance(content, list) else ():
-                if (isinstance(block, dict) and block.get('type') == 'tool_use' and block.get('name') == 'Agent'
-                        and native_task_id(call := block.get('id'))):
+            for block in blocks:
+                if block.get('type') == 'tool_use' and native_task_id(call := block.get('id')):
                     self.agent_calls[call] += 1
-                    first = own and self.agent_calls[call] == 1
-                    self.agent_call_rows[call] = (at, self.ledger.count, uuid) if first else None
-                    counted = True
-            return counted
+                    touched.append(('call', call))
+                    if block.get('name') == 'Agent':
+                        first = own and self.agent_calls[call] == 1 and len(blocks) == 1
+                        self.agent_call_rows[call] = (at, self.ledger.count, uuid) if first else None
+                    elif call in self.agent_call_rows:
+                        self.agent_call_rows[call] = None  # one id, two tools: never this Agent's
+            return touched
+        for block in blocks:
+            if block.get('type') == 'tool_result' and native_task_id(answered := block.get('tool_use_id')):
+                self.agent_results[answered] += 1
+                touched.append(('call', answered))
         mirror = entry.get('toolUseResult')
         mirror = mirror if isinstance(mirror, dict) else {}
         child = mirror.get('agentId')
         if native_task_id(child):
             self.agent_claims[child] += 1
-            counted = True
+            touched.append(('child', child))
         result = root_tool_result(entry)
         call = result.get('tool_use_id') if result is not None else None
-        if not native_task_id(call) or call not in self.agent_calls:
-            return counted
-        self.agent_results[call] += 1
         output, called = mirror.get('outputFile'), self.agent_call_rows.get(call)
         if (own and native_task_id(child) and isinstance(output, str) and output and called is not None
                 and entry.get('parentUuid') == entry.get('sourceToolAssistantUUID') == called[2]
@@ -2283,13 +2302,15 @@ class TaskNoticeQueue:
                 and result.get('is_error', False) is False):
             self.agent_outputs[output] += 1
             self.agent_launches[child].append((call, output, at, self.ledger.count))
-        return True
+            touched.append(('output', output))
+        return touched
 
     def _child_join(self, pending):
         """The queued finished child notice's one-to-one Agent join, proved again whenever an Agent row is counted:
         one linked async launch of its child, from the very call it names, that call's own row linked, dated, on this
-        release and after any boundary before the enqueue, called once and answered once, the child claimed once,
-        the output no other launch's, before the enqueue, and this the only such notice of its child."""
+        release and after any boundary before the enqueue, its id in exactly one tool call block and one tool result
+        block anywhere in the record, the child claimed once, the output no other launch's, before the enqueue, and
+        this the only such notice of its child."""
         notice = pending.notice
         launches = self.agent_launches.get(notice.task, ())
         if len(launches) != 1 or self.child_notices[notice.task] != 1:
@@ -2312,7 +2333,8 @@ class TaskNoticeQueue:
             return False
         content = message.get('content')
         return (pending.dequeued_at is not None and pending.prior is None and pending.previous_end is None
-                and pending.tip is not None and not pending.stray and not pending.contested and not self.open_calls
+                and pending.end is None and pending.tip is not None and not pending.stray and not pending.contested
+                and not self.open_calls
                 and linked_root(entry, self.session) and entry.get('version') == pending.version
                 and native_task_id(entry.get('uuid')) and entry.get('parentUuid') == pending.tip
                 and dated_row(at, entry) is not None and pending.at < at < pending.dequeued_at
@@ -2326,7 +2348,8 @@ class TaskNoticeQueue:
         if (complete and entry.get('type') == 'system' and entry.get('subtype') == 'turn_duration'
                 and pending.prior is not None and pending.prior_end is None and not pending.stray
                 and entry.get('parentUuid') == pending.prior[0] and self.previous_end is not None
-                and self.previous_end[0] == entry.get('uuid') and pending.prior[1] <= at < pending.dequeued_at):
+                and self.previous_end[0] == entry.get('uuid') and self.end == self.previous_end
+                and pending.prior[1] <= at < pending.dequeued_at):
             pending.prior_end = self.previous_end
         else:
             pending.stray = True
@@ -2340,8 +2363,8 @@ class TaskNoticeQueue:
         if pending.stray or pending.contested or pending.slot is None:
             return False
         if pending.prior is None:
-            joined = (pending.previous_end is not None and parent == pending.previous_end[0]
-                      and pending.previous_end[1] <= pending.at)
+            joined = (pending.end is not None and pending.previous_end == pending.end and parent == pending.end[0]
+                      and pending.end[1] <= pending.at)
         else:
             joined = pending.prior_end is not None and parent == pending.prior_end[0]
         return (joined and native_task_id(entry.get('promptId')) and native_task_id(uuid) and uuid != parent

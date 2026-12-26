@@ -1312,16 +1312,19 @@ Claude Code 2.1.358 carries a finished Agent notice that names its call through 
 private task queue, as two retained structure samples of its release check and one
 structure census showed. The notice is enqueued and taken by a textless dequeue. Then
 one recorded notice row carries it. In the direct order, that row is parented to the
-duration that ended the launching turn before the enqueue. In the intervening order, that
-turn's own last answer and its duration are written after the dequeue but dated between
-the enqueue and it, and the carrier is parented to that duration. The queue reads this
+duration that closed the turn's proved chain before the enqueue, with no root row since.
+The chain is a root prompt, then each own row parented on the chain's last row. In the
+intervening order, that turn's own last answer, parented on the chain's last row at the
+enqueue, and its duration are written after the dequeue but dated between the enqueue and
+it, and the carrier is parented to that duration. The queue reads this
 form only on a reading that binds 2.1.358 for both the child and the watch gates
 (`claude_background.queued_finished_call`), and the ledger then follows its carrier
 (`finished_call_carrier`). It settles only on the measured order with no other row
 between, the ledger's exact head, the one textless dequeue and the one carrier that opened
 the slot. It also needs a one-to-one Agent join from the root rows: one linked async
 launch of that child from the very call named, its result parented to and sourced from
-that call's own assistant row, called and answered once, the child
+that call's own assistant row, its id in exactly one call block and one result block
+anywhere in the record, the child
 claimed once, the output its own, before the enqueue, after any boundary, and the only
 such notice of the child. Once settled, it holds as `finished-child-consumption-unproved`
 until the ledger proves its whole turn. Any other shape, or later evidence that takes the
