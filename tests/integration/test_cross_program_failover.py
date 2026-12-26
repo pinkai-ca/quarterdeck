@@ -188,6 +188,7 @@ def test_provider_key_round_trip_with_stand_in(case, tmp_path, tmux, monkeypatch
         assert probes == [('subscription', 'key'), ('key', 'subscription')]
         current = Seat(ship, spec, tmux)
         reports = [m.body for m in svc.store.for_seat('worker') if m.kind == 'report']
+        facts = {}  # the fresh case's renewal, read at the return's decision: shown only if the return failed
         if case == 'fresh':
             [ask] = [m for m in svc.store.for_seat(spec.name) if m.subject == fresh_handoff.SUBJECT]
             assert current.launched() == away_launch and current.pool.name == 'key'
@@ -221,6 +222,29 @@ def test_provider_key_round_trip_with_stand_in(case, tmp_path, tmux, monkeypatch
             svc.fresh_handoffs()
             current = Seat(ship, spec, tmux)
             reports = [m.body for m in svc.store.for_seat('worker') if m.kind == 'report']
+            # What tells the competing causes apart, all generated: did the seat post the renewal and its report
+            # from its turn, does the newest report name it, and what held the return on that pass.
+            renewed = [m for m in svc.store.replies(ask) if (m.kind, m.sender, m.to) == ('order', spec.name, spec.name)
+                       and m.id != unproved.id]
+            handed = [m for m in svc.store.replies(ask) if (m.kind, m.sender, m.to) == ('report', spec.name, post.SHIP)]
+            named = fresh_handoff.REPORT.fullmatch(handed[-1].body.strip()) if handed else None
+            staged = fresh_handoff.load(ship.runtime, spec.name) or {}
+            from quarterdeck import compaction, idle
+            state = idle.reading(current).state
+            counted = (None if state is None or not renewed or not handed
+                       else compaction.posted_in_last_turn(state, renewed[-1].at, handed[-1].at))
+            facts = dict(
+                hold_after_renewal=svc.__dict__.get('seat_holds', {}).get((spec.name, 'fresh_handoffs')),
+                renewed_handoffs=len(renewed), handoff_reports=len(handed),
+                newest_report_names=('the renewal' if renewed and named and named[1] in (renewed[-1].id,
+                                                                                        renewed[-1].short)
+                                     else 'the unproved handoff' if named and named[1] in (unproved.id, unproved.short)
+                                     else 'nothing readable' if named is None else 'another order'),
+                renewal_open=bool(renewed) and svc.store.is_open(renewed[-1]), counted_in_last_turn=counted,
+                staged_phase=staged.get('phase'), staged_pool=staged.get('pool'),
+                kept_refusal=(staged.get('refused') or {}).get('why'),
+                undelivered=len(svc.attempts.undelivered(svc.store, spec.name)),
+                pool_after=current.pool.name, relaunched=current.launched().at != away_launch.at)
         if case == 'human':
             assert current.launched() == away_launch and current.pool.name == 'key'
             assert not any('moved back to pool' in report for report in reports)
@@ -231,7 +255,7 @@ def test_provider_key_round_trip_with_stand_in(case, tmp_path, tmux, monkeypatch
             assert watch.service_holds(ship.runtime) == []
             return
 
-        assert current.pool.name == 'subscription' and current.launched().at != away_launch.at
+        assert current.pool.name == 'subscription' and current.launched().at != away_launch.at, json.dumps(facts)
         assert sum('moved back to pool subscription from its key key: the subscription has room' in report
                    for report in reports) == 1
         assert sum('moved to pool key from subscription at its wall' in report for report in reports) == 1
