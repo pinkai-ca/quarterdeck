@@ -679,7 +679,7 @@ class Children:
         agent.finished_at = at if notice.kind == 'finished' else None
 
     def project(self, state, background, ignored, title_valid, *, launched_at=None, settled_watches=(), native=False,
-                pair=False):
+                pair=False, absorbed_calls=()):
         """A fresh view: never mutate the root reader's cached tasks or buffered notices.
 
         ``pair``: both tool views from this one reading of the children, (as before, 'ended-native'), so the two
@@ -693,8 +693,11 @@ class Children:
         flags = (False, True) if pair else (native,)
 
         def views(source, finish=lambda found: found):
-            found = tuple(finish(source.state(state, launched_at=launched_at, settled_watches=settled_watches,
-                                              native=flag)) for flag in flags)
+            # A proved later-turn absorption changes only the final native tool projection.
+            projected = set(settled_watches).union(absorbed_calls) if absorbed_calls else settled_watches
+            found = tuple(finish(source.state(state, launched_at=launched_at, native=flag,
+                                              settled_watches=projected if flag else settled_watches))
+                          for flag in flags)
             return found if pair else found[0]
         try:
             paths = child_paths(self.record)

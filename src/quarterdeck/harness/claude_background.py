@@ -997,6 +997,7 @@ class QueueSlot:
     transcript_end: datetime | None = None  # latest evidence in the transcript-only transport
     legacy: str = 'queued'  # its position in the old reader's FIFO reading (_legacy_operation): turns only, never proof
     legacy_moved_at: datetime | None = None
+    end_index: int | None = None  # ledger position of the linked duration
     paired_version: str | None = None  # a human command joined to the notice immediately before it
 
     @property
@@ -1204,7 +1205,7 @@ class QueueLedger:
                     slot.invalid = True
                 if (dated and type(row.get('durationMs')) is int and row['durationMs'] > 0 and moved is not None
                         and at >= max(slot.opened_at, moved)):
-                    slot.last = at
+                    slot.last, slot.end_index = at, self.count
                 else:
                     slot.invalid = True  # its own end is not a complete, dated native duration
                 self.following.remove(slot)
@@ -2603,11 +2604,12 @@ class WatchOrigin:
 class NativeSeen:
     """Bounded native evidence about one call id or task id (BackgroundBash.native_row): never a row."""
     __slots__ = ('count', 'place', 'at', 'version', 'root', 'names', 'texts', 'callbacks', 'callback_place',
-                 'callback_at', 'callback_version', 'callback_root', 'callback_text', 'contrary', 'void')
+                 'callback_at', 'callback_version', 'callback_root', 'callback_text', 'contrary', 'void', 'notices')
 
     def __init__(self):
         self.count, self.place, self.at, self.version, self.root = 0, None, None, None, False
         self.names, self.texts, self.callbacks, self.contrary, self.void = set(), set(), 0, None, False
+        self.notices = 0
         self.callback_place = self.callback_at = self.callback_version = self.callback_text = None
         self.callback_root = False
 
@@ -2621,6 +2623,7 @@ class NativeSeen:
             self.names.add(other)
 
     def text(self, text):
+        self.notices = min(4, self.notices + 1)  # three carriers, or too many for absorption
         if len(self.texts) < 2 and text not in self.texts:
             self.texts.add(text)
 
@@ -2829,6 +2832,7 @@ class BackgroundBash:
         # place, time, version and whether it was a dated root row of this session; and for a task id the calls
         # that named it, and for either the distinct notice texts (at most 2) and the last contrary row.
         self.native = {}
+        self.attachment_ids = defaultdict(int)  # competing queued attachments, even with different text
         self.unread_kills = {}  # only exact first invalidations, never task settlement
         self.native_rows = 0
         self.carrier_of = None  # the task queue's lookup: the provisional carrier turn a row was written in
@@ -3347,8 +3351,13 @@ class BackgroundBash:
             if attachment.get('type') == 'task_status' and isinstance(attachment.get('taskId'), str):
                 self._native('task', attachment['taskId']).contrary = place  # it was seen running, or otherwise
                 return
-            text = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
-            callback = False
+            if attachment.get('type') != 'queued_command':
+                return
+            for key in ('source_uuid', 'delivery_id'):
+                identity = attachment.get(key)
+                if native_task_id(identity):
+                    self.attachment_ids[identity] += 1
+            text, callback = attachment.get('prompt'), False
         elif kind == 'queue-operation' and entry.get('operation') in ('enqueue', 'remove'):
             text, callback = entry.get('content'), False
         elif kind == 'user' and isinstance(entry.get('origin'), dict) \
@@ -3387,6 +3396,36 @@ class BackgroundBash:
                     and text == shell_notice_text(task, 'failed', ack, exit_code=summary[2])):
                 return 'failed'
         return None
+
+    def absorbed_owner(self, task, slot):
+        """Only the plain described Bash of the earlier turn, never a watch or a provisional owner.
+        The three identical notices must be the enqueue, removal and attachment the ledger linked.
+        Keep the original invalidations. A later duplicate or contrary observation revokes the projection.
+        """
+        ack = task.bash_ack
+        if (task.version != LINKED_VERSION or ack is None or ack.named_by_command or not ack.prompt
+                or task.watch is not None or task.carrier is not None or task.call in self.unknown_calls
+                or task.phase != 'unknown' or task.terminal is not None or task.undated_evidence
+                or task.running_seen or task.resume_stopped_at is not None or task.latest != task.acknowledged_at
+                or task.other_evidence_at != slot.moved_at
+                or set(task.evidence_errors) != self.NATIVE_HELD | {'unmeasured-or-conflicting-task-notification'}
+                or any(self.attachment_ids.get(identity) != 1 for identity in slot.removal)
+                or shell_notice_text(task, 'completed', ack) != slot.text):
+            return False
+        call = self.native.get(('call', task.call))
+        result = self.native.get(('ack', task.call))
+        named = self.native.get(('task', task.task))
+        return (call is not None and result is not None and named is not None
+                and call.root and result.root and call.version == result.version == LINKED_VERSION
+                and call.count == result.count == 1 and result.names == {task.task} and named.names == {task.call}
+                and call.place == task.call_index and result.place == task.ack_index
+                and call.place < result.place < slot.index and call.at == task.called_at
+                and result.at == task.acknowledged_at and call.at < result.at < slot.at
+                and named.contrary is None and not call.void and not named.void
+                and call.notices == named.notices == 3 and call.texts == named.texts == {slot.text}
+                and not any(other is not task and source is not None and source.output == ack.output
+                            for other in self.tasks.values()
+                            for source in (other.watch, other.bash_ack, other.absorption_ack, other.timeout_ack)))
 
     def native_ended(self, task) -> bool:
         """'ended-native', for the projected tool state alone. The chain is exact and unique: one dated root call,

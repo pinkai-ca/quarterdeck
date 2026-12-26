@@ -44,6 +44,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 BRIDGE_VERSIONS, DEQUEUE_VERSIONS, MANUAL_COMPACT_VERSIONS, TYPED_PROMPT_VERSIONS,
                                 UNMEASURED_WAKE,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
+                                BashAbsorption, ConsumptionSpan, METADATA_RUN, foreground_bash,
                                 ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue,
                                 GROUPED_UNPROVED, GroupedRestart, OrdinaryBookkeeping, aggregate_stopped_text, route_row,
                                 WatchCompletionQueue, bridge_link_event, bridge_pointer, bridge_status, row_version,
@@ -3949,9 +3950,13 @@ class _Reader(JsonLinesReader):
         # The native view ('ended-native') is applied last, to the tool projection alone: every reading below, turn
         # closure, watch completion, the queue and its holds, reads the view as before. Both views come from one
         # reading of the children: their paths, leaves, launch, errors and extra work.
-        if any(self.background.native_ended(task) for task in self.background.tasks.values()):
+        expiry = self.task_queue.expiry_spans()
+        expiry_scope = monitor_launch_scope(self.record) if expiry else None
+        absorbed_calls = self.absorbed_bash_calls(expiry_scope)
+        if absorbed_calls or any(self.background.native_ended(task) for task in self.background.tasks.values()):
             base, native = self.children.project(root, self.background, INPUT_IGNORED, ai_title,
-                                                 launched_at=launched_at, settled_watches=settled_calls, pair=True)
+                                                 launched_at=launched_at, settled_watches=settled_calls, pair=True,
+                                                 absorbed_calls=absorbed_calls)
         else:
             base, native = self.children.project(root, self.background, INPUT_IGNORED, ai_title,
                                                  launched_at=launched_at, settled_watches=settled_calls), None
@@ -3971,8 +3976,6 @@ class _Reader(JsonLinesReader):
                                              for slot in self.queue_slots):
             state = replace(state, queue_error='unknown queue operation')
         monitor_held, owner_failed = self.monitor_proof()
-        expiry = self.task_queue.expiry_spans()
-        expiry_scope = monitor_launch_scope(self.record) if expiry else None
         # A discharged hold or a settlement's turn outside one launch; 2.1.358's settled finished child notices are
         # read under their own bound scope, every other span under the unbound one, a span in both under both.
         others, children = self.task_queue.expiry_parts()
@@ -4307,6 +4310,173 @@ class _Reader(JsonLinesReader):
             return 'a notice not uniquely placed'
         return BackgroundNotices(tuple(item for call in sorted(unknown) for item in named[call]), tasks, previous,
                                  None)
+
+    def absorbed_bash_calls(self, scope):
+        """Native tool projection only. The queue still records the break and proves consumption independently."""
+        q = self.task_queue
+        snapshot = q._snapshot() if q._snapshot else None
+        if (scope is None or scope[0].get('version') != LINKED_VERSION or snapshot is None
+                or not self.ends_newline or snapshot.skipped or len(snapshot.rows) != q.ledger.count):
+            return set()
+        ended = set()
+        for cause, slot in q.holds:
+            if (cause != 'intervening-turn' or slot is None or slot.position != 'removed' or slot.through
+                    or not slot.reply_seen or not self._native_link(slot) or not q.ledger.proved(slot)):
+                continue
+            notice = queued_task_notice(slot.text)
+            task = self.background.tasks[notice.call]
+            if (notice.kind == 'bash' and self.background.absorbed_owner(task, slot)
+                    and launch_window_owns(ConsumptionSpan(task.called_at, slot.last), scope)
+                    and self._later_bash_turn(snapshot.rows, task, slot)):
+                ended.add(task.call)
+        return ended
+
+    def _bash_origin(self, rows, task):
+        """Walk the call's parents to the typed prompt named by its acknowledgement."""
+        row = rows[task.call_index - 1][1]
+        for index in range(task.call_index - 2, -1, -1):
+            item = rows[index][1]
+            if 'uuid' not in item:
+                if item.get('type') == 'derived-from':
+                    return False
+                continue
+            if (not native_task_id(item['uuid']) or item['uuid'] != row.get('parentUuid')
+                    or not BashAbsorption.root(item, self.record.stem) or item.get('type') == 'system'):
+                return False
+            if item.get('type') == 'user' and root_tool_result(item) is None:
+                return self._bash_prompt(item, task.bash_ack.prompt)
+            row = item
+        return False
+
+    @staticmethod
+    def _bash_prompt(row, prompt):
+        message = row.get('message')
+        return (row.get('promptId') == row.get('turnPromptId') == prompt
+                and row.get('promptSource') == 'typed' and row.get('origin') == {'kind': 'human'}
+                and row.get('turnOrigin') == 'human' and isinstance(message, dict) and message.get('role') == 'user'
+                and isinstance(message.get('content'), str) and bool(message['content']))
+
+    def _later_bash_turn(self, rows, task, slot):
+        """The previous turn's direct call and acknowledgement, then the next typed turn through its own end.
+        Positions in the ledger are one-based. No skipped physical line can stand between the measured steps."""
+        ledger = self.task_queue.ledger
+        session = self.record.stem
+        first, last = task.call_index, slot.end_index
+        if (last is None or last <= slot.removed_index + 2 or rows[last - 1][0] - rows[first - 1][0] != last - first
+                or ledger.prompts.get(task.bash_ack.prompt) != 1 or ledger.prompts.get(slot.turn) != 1
+                or task.bash_ack.prompt == slot.turn or not self._bash_origin(rows, task)):
+            return False
+        call = BashAbsorption.assistant_block(rows[first - 1][1])
+        if (call is None or call.get('caller') != {'type': 'direct'} or call.get('id') != task.call
+                or call.get('name') != 'Bash' or rows[first - 1][1].get('madeBy') != 'model'
+                or not isinstance(call.get('input'), dict)
+                or set(call['input']) != {'command', 'description', 'run_in_background'}
+                or call['input']['run_in_background'] is not True):
+            return False
+        ack = rows[task.ack_index - 1][1]
+        result = root_tool_result(ack)
+        if (result is None or result.get('is_error') is not False or result.get('tool_use_id') != task.call
+                or ack.get('uuid') != task.bash_ack.result or ack.get('promptId') != task.bash_ack.prompt
+                or not isinstance(ack.get('toolUseResult'), dict)
+                or ack['toolUseResult'].keys() != {'backgroundTaskId', 'stdout', 'stderr', 'interrupted',
+                                                  'isImage', 'noOutputExpected'}):
+            return False
+        previous_end = prompt_at = parent = None
+        seen = set()
+        for index in range(first, last + 1):
+            row = rows[index - 1][1]
+            kind = row.get('type')
+            if index in (slot.index, slot.removed_index):
+                continue  # both operations are exact and the remove binds both ids in _native_link
+            if kind in ('api-request', 'api-request-blob', 'data-flow-records', 'file-history-snapshot', *METADATA_RUN):
+                if ('uuid' in row or row.get('sessionId', session) != session
+                        or row.get('version', LINKED_VERSION) != LINKED_VERSION):
+                    return False
+                continue
+            uuid = row.get('uuid')
+            at = dated_row(when(row.get('timestamp')), row)
+            if (not BashAbsorption.root(row, session) or not native_task_id(uuid) or at is None
+                    or uuid in seen or parent is not None and row.get('parentUuid') != parent
+                    or kind in ('user', 'assistant') and self.children.uuids[uuid] != 1
+                    or not task.called_at <= at <= slot.last):
+                return False
+            seen.add(uuid)
+            parent = uuid
+            if kind == 'system':
+                if (row.get('subtype') != 'turn_duration' or type(row.get('durationMs')) is not int
+                        or row['durationMs'] <= 0):
+                    return False
+                if index == last:
+                    reply = rows[last - 2][1]
+                    return (at == slot.last and prompt_at is not None and reply.get('type') == 'assistant'
+                            and reply.get('madeBy') == 'model' and isinstance(reply.get('message'), dict)
+                            and reply['message'].get('stop_reason') == 'end_turn'
+                            and self._absorbed_bash_rows(rows, slot, prompt_at))
+                if previous_end is not None or index <= task.ack_index or at <= task.acknowledged_at:
+                    return False
+                previous_end = at
+            elif kind == 'user' and root_tool_result(row) is None:
+                if (previous_end is None or prompt_at is not None or not previous_end <= at < slot.at
+                        or not self._bash_prompt(row, slot.turn)):
+                    return False
+                prompt_at = at
+            elif previous_end is not None and prompt_at is None:
+                return False
+            elif kind == 'attachment' and index != slot.removed_index + 2:
+                value = row.get('attachment')
+                if (not isinstance(value, dict) or value.get('type') not in
+                        ('deferred_tools_record', 'silent_turn_reminder', 'environment')):
+                    return False
+            elif (kind not in ('user', 'assistant', 'attachment')
+                  or kind == 'user' and row.get('promptId') != (slot.turn if prompt_at else task.bash_ack.prompt)):
+                return False
+        return False
+
+    def _absorbed_bash_rows(self, rows, slot, prompt_at):
+        """Request, enqueue, thinking and foreground Bash, optional whole metadata run, remove, result, attachment."""
+        start, remove = slot.index, slot.removed_index
+        session = self.record.stem
+        if remove - start not in (3, 3 + len(METADATA_RUN)) or start < 3:
+            return False
+        request, flow, _, thinking, foreground = (r for _, r in rows[start - 3:start + 2])
+        result, attachment = rows[remove][1], rows[remove + 1][1]
+        req = self.task_queue.ledger.requests.get(request.get('id')) if main_thread_request(request, session) else None
+        if (req is None or req.ambiguous or req.index != start - 2 or not prompt_at <= req.at <= slot.at
+                or flow.get('type') != 'data-flow-records' or not data_flow_metadata(flow)
+                or flow.get('sessionId') != session or attachment.get('uuid') != slot.recorded_attachment
+                or attachment.get('type') != 'attachment' or 'slug' not in attachment
+                or result.get('uuid') != attachment.get('parentUuid')):
+            return False
+        thought = BashAbsorption.assistant_block(thinking)
+        tool = foreground_bash(foreground, when(foreground.get('timestamp')))
+        if (thought is None or thought.get('type') != 'thinking' or not isinstance(thought.get('thinking'), str)
+                or tool is None or not native_task_id(thinking.get('requestId'))
+                or req.assistant != (tool.row, foreground['message'].get('id'))
+                or not native_task_id(thinking['message'].get('id'))
+                or thinking['message']['id'] != foreground['message'].get('id')
+                or thinking['requestId'] != foreground.get('requestId')
+                or any(row.get('madeBy') != 'model' or row.get('requestRef') != request['id']
+                       for row in (thinking, foreground))
+                or not slot.at <= when(thinking['timestamp']) <= tool.started
+                or not tool.started < when(result['timestamp']) <= slot.moved_at):
+            return False
+        block = foreground['message']['content'][0]
+        if (block.get('caller') != {'type': 'direct'} or set(block['input']) != {'command', 'description'}
+                or not block['input']['command']
+                or not isinstance(block['input']['description'], str) or not block['input']['description']
+                or self.children.calls[tool.call] != 1 or self.children.returns[tool.call] != 1):
+            return False
+        metadata = [r for _, r in rows[start + 2:remove - 1]]
+        if metadata and (tuple(r.get('type') for r in metadata) != METADATA_RUN
+                         or not all(_refresh_bookkeeping(r, session, tool.row) for r in metadata)):
+            return False
+        mirror, returned = result.get('toolUseResult'), root_tool_result(result)
+        return (returned is not None and returned.get('tool_use_id') == tool.call and returned.get('is_error') is False
+                and result.get('sourceToolAssistantUUID') == tool.row and result.get('promptId') == slot.turn
+                and isinstance(mirror, dict) and mirror.keys() == {'stdout', 'stderr', 'interrupted', 'isImage',
+                                                                  'noOutputExpected'}
+                and all(mirror[key] is False for key in ('interrupted', 'isImage', 'noOutputExpected'))
+                and all(isinstance(mirror[key], str) for key in ('stdout', 'stderr')))
 
     def _native_link(self, slot) -> bool:
         """A held slot's own native link (BackgroundItem.proved): unique and exact (own session, dated, the measured
