@@ -455,27 +455,100 @@ def test_a_screen_that_shows_work_holds_a_turn_the_record_proves_closed(crew, mo
 
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)
-def test_a_composer_beside_an_unmeasured_sign_keeps_its_own_hold(crew, monkeypatch):
-    """The record's proof of rest lifts the unmeasured working sign alone. Text in the composer is decided as before:
-    only the carriage's proof of the current reply lifts it (_counted_turn); otherwise the arm is refused once in its
-    word and never started."""
+def test_a_composer_beside_an_unmeasured_sign_is_lifted_by_the_proved_counted_reply_and_starts_once(crew, monkeypatch):
+    """The record proves rest and the screen leaves its working sign unmeasured, with text in the composer. The
+    carriage proves the seat's own counted reply in this turn (the existing lift for waiting input): it arms, the gate
+    passes, and exactly one start carries its handoff."""
     w = crew
-    explicit_waiting(w, monkeypatch, read=unmeasured)
+    _, hand, _, _ = explicit_waiting(w, monkeypatch, read=unmeasured)
     end_turn(w)
-    screen(w, monkeypatch, working=None, box='synthetic draft')
-    record, reading, _ = compaction.current(w.seat)
-    lifted = compaction._counted_turn(w.seat, journal(w), record, reading)
+    screen(w, monkeypatch, working=None, box='synthetic typed')
     w.svc.compactions()
-    if lifted:
-        assert w.calls in ([], ['down', 'fresh'])
-    else:
-        data = journal(w)
-        assert data['attestation']['refused'] == 'readiness refused: composer not empty' and not w.calls
-        [told] = to_ship(w)
-        assert 'composer not empty' in told.body
+    assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+    assert not journal(w).get('break') and to_ship(w) == []
     for _ in range(2):
         w.svc.compactions()
-    assert w.calls in ([], ['down', 'fresh'])
+    assert w.calls == ['down', 'fresh']
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_a_composer_beside_an_unmeasured_sign_without_its_lift_is_refused_once_and_never_starts(crew, monkeypatch):
+    """The same reading, but the counted reply's proof fails on its own account: the publication evidence of its
+    reply is not found (delivery_hold.publication). The record's proof of rest lifts the unmeasured sign alone, never
+    the composer: the waiting readiness is refused once in its word, told once, and nothing starts."""
+    w = crew
+    request, hand, _, _ = explicit_waiting(w, monkeypatch, read=unmeasured)
+    end_turn(w)
+    screen(w, monkeypatch, working=None, box='synthetic typed')
+    monkeypatch.setattr(delivery_hold, 'publication', lambda *args, **kwargs: None)
+    w.svc.compactions()
+    data = journal(w)
+    assert data['attestation']['refused'] == 'readiness refused: composer not empty' and data['ready'] is None
+    [told] = to_ship(w)
+    assert 'composer not empty' in told.body and request.id in told.body and hand.id in told.body
+    for _ in range(2):
+        w.svc.compactions()
+    assert not w.calls and to_ship(w) == [told] and handoff_refresh.records(w.runtime) == []
+
+
+def crossing(w, monkeypatch, moment):
+    """The screen at rest, and the clock moved to MOMENT during the waiting readiness's own reading of it, once: the
+    reading the arm decides on (compaction._arm_word, called by rearm_waiting with the screen it has just read)
+    returns only after MOMENT, so the pass began inside the wait and proves rest at MOMENT."""
+    screen(w, monkeypatch, working=False)
+    real, done = compaction._arm_word, []
+
+    def read(*args, **kwargs):
+        found = real(*args, **kwargs)
+        if not done:
+            done.append(moment)
+            w.clock.pin(moment)
+        return found
+    monkeypatch.setattr(compaction, '_arm_word', read)
+    return done
+
+
+@pytest.mark.parametrize('route', ['explicit', 'clearance'])
+@pytest.mark.parametrize('crossed', [True, False], ids=['crossed', 'last-valid'])
+def test_a_deadline_crossed_during_the_screen_reading_arms_nothing(crew, monkeypatch, route, crossed):
+    """Both waiting routes. The pass begins before the deadline and its screen reads at rest, but the clock passes
+    the deadline during that reading: the hold and the deadline are checked again at the decision, so it is refused
+    once in its last word, with no use and no start. The same pass whose reading ends a second before the deadline is
+    the last valid one: it arms, and the gate starts it once."""
+    w = crew
+    if route == 'explicit':
+        request, hand, _, _ = explicit_waiting(w, monkeypatch)
+        end_turn(w)
+    else:
+        request = threshold(w)
+        hand, _ = clearance(w, request)
+        unreadable(w, monkeypatch)
+        w.source[0].finish()
+    w.svc.compactions()
+    data = journal(w)
+    assert data['ready'] is None and data['attestation']['waiting']['word'] == SCREEN_UNREAD
+    until = deadline(w)
+    w.clock.pin(until - timedelta(seconds=2))
+    assert post.now() < until
+    read = crossing(w, monkeypatch, until + timedelta(seconds=1) if crossed else until - timedelta(seconds=1))
+    w.svc.compactions()
+    assert read, 'the waiting readiness read its screen on this pass'
+    if not crossed:
+        assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+        [use] = handoff_refresh.records(w.runtime)
+        assert (use['order'], use['handoff'], use['phase']) == (request.id, hand.id, 'done')
+        return
+    data = journal(w)
+    assert data['ready'] is None and not w.calls and handoff_refresh.records(w.runtime) == []
+    if route == 'explicit':
+        assert data['attestation']['refused'] == f'readiness refused: {SCREEN_UNREAD}'
+    else:
+        assert data['attestation'] is None and data['reserved'] == hand.id
+    [told] = to_ship(w)
+    assert SCREEN_UNREAD in told.body and hand.id in told.body
+    for _ in range(2):
+        w.svc.compactions()
+    assert not w.calls and to_ship(w) == [told] and handoff_refresh.records(w.runtime) == []
 
 
 def test_the_record_proof_lifts_the_unmeasured_working_sign_alone():

@@ -820,11 +820,12 @@ def rearm_waiting(seat, data, record, reading) -> None:
         return  # stale: the tick's own release decides it, never a wait
     word = intent['waiting'].get('word')
     uncertain = word if word in TRANSIENT else GATE_WORD
-    deadline = _deadline(intent)
-    if wait_hold(seat, data) is not None and deadline is not None and post.now() < deadline:
+    if _within(seat, data, intent):
         screen = Door(seat).screen()
         found = _arm_word(seat, data, record, reading, screen)
-        if found is None and _at_rest(reading, screen):
+        # The hold and the deadline again at the decision itself, after the reading: a pass that began inside the
+        # wait but proved rest only after its deadline, or after its hold ended, arms nothing and is refused below.
+        if found is None and _at_rest(reading, screen) and _within(seat, data, intent):
             _arm_commit(seat, data, intent, intent['binding'])
             return  # armed on this pass's own reading: the gate below takes it now
         if found is None:
@@ -834,6 +835,13 @@ def rearm_waiting(seat, data, record, reading) -> None:
         if found not in SETTLING or found in TRANSIENT:
             uncertain = found  # another arm word, or its hold or deadline ended on this very reading
     _refuse_waiting(seat, data, intent, uncertain)
+
+
+def _within(seat, data, intent) -> bool:
+    """The wait still stands as read now: its own hold in force (wait_hold) and the deadline its first wait read not
+    yet reached. An armed start is never bounded by it."""
+    deadline = _deadline(intent)
+    return wait_hold(seat, data) is not None and deadline is not None and post.now() < deadline
 
 
 def _refuse_waiting(seat, data, intent, word) -> None:
