@@ -63,25 +63,49 @@ def manual_words(w):
 
 
 UNFINISHED = 'its compaction record holds unfinished work'
+OPEN_TURN = 'its turn is open or its record cannot be read'
+SCREEN_HOLDS = 'its screen cannot be read, or shows a turn'
 
 
-def route_words(w, request, hand):
-    """What the counted manual fresh start on the threshold route is told (handoff_refresh._check): the lifecycle hold
-    with that route's own published set, the threshold request and its handoff alone, as _check passes it."""
+def lifecycle_component(w, request, hand):
+    """The lifecycle hold alone, as the counted threshold route consults it near its end (handoff_refresh._check):
+    with that route's own published set, the threshold request and its handoff. It proves this component only: _check
+    decides an open turn and the screen before it, and passes it the acting and a takeover besides."""
     return handoff_refresh.lifecycle_hold(w.seat, published=(request.to_json(), hand.to_json()))
 
 
+def counted_decision(w):
+    """The counted manual fresh start's own read-only decision, as qd fresh's verdict reaches it (Seat._fresh_verdict):
+    the selection (explicit_handoff), then the act's first check (handoff_refresh.first_check) with an acting that
+    names the selected handoff, a direct caller. ((request, handoff, owner) or None, the first refusal or None).
+    Nothing is claimed, saved or spent."""
+    from types import SimpleNamespace as Acting
+    store = post.Store(w.runtime)
+    candidate, why = handoff_refresh.explicit_handoff(w.seat, store)
+    if candidate is None:
+        return None, why
+    order, handoff, evidence = candidate
+    acting = Acting(request=None, handoff=handoff.id, counted_record=None, direct=True)
+    _, refused = handoff_refresh.first_check(Acting(runtime=w.runtime), w.seat, w.seat.name, order.id, store,
+                                             acting=acting)
+    return (order.id, handoff.id, evidence['owner']), refused
+
+
 def housekeeping(w, request, hand):
-    """Right after the arm the readiness report is in the store, but its intent is still in the journal: the route's
-    true hold is unfinished publication. The next pass, still inside the open turn, clears the intents (recover), and
-    the route is then told the readiness's own state."""
+    """Right after the arm the readiness report is in the store, but its intent is still in the journal. The counted
+    route's first decision is the open turn, before any lifecycle hold; its lifecycle component alone says unfinished
+    publication. The next pass, still inside the open turn, clears the intents (recover): the first decision is still
+    the open turn, and the lifecycle component now gives the readiness's own state, which it returns."""
     data = journal(w)
     report = post.Message.from_json(data['attestation']['report'])
     assert data['attestation']['report'] in data['intents'] and w.store.get(report.id) == report
-    assert route_words(w, request, hand) == UNFINISHED, 'the true unfinished-publication hold, before housekeeping'
+    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), OPEN_TURN), 'the first decision: its turn'
+    assert lifecycle_component(w, request, hand) == UNFINISHED, 'the component alone, before housekeeping'
     w.svc.compactions()
     assert journal(w)['intents'] == [] and w.store.get(report.id) == report and not w.calls
-    return route_words(w, request, hand)
+    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), OPEN_TURN), 'still its turn after it'
+    assert handoff_refresh.records(w.runtime) == [], 'the checks spend no use'
+    return lifecycle_component(w, request, hand)
 
 
 def explicit_waiting(w, monkeypatch, *, read=unreadable):
@@ -167,6 +191,9 @@ def test_the_first_proved_rest_starts_before_the_next_delivery_on_its_own_handof
     assert data['ready'] is None and data['attestation']['waiting']['word'] == SCREEN_UNREAD and not w.calls
     assert to_ship(w) == [] and handoff_refresh.records(w.runtime) == [], 'no wake, no use, nothing spent'
     assert data['reserved'] == hand.id and hand.id not in data['used']
+    # The timed closure, the screen still holding: the counted route's first decision is its screen, before any hold.
+    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), SCREEN_HOLDS)
+    assert handoff_refresh.records(w.runtime) == [] and not w.calls
     assert compaction.valid_binding(w.seat, journal(w), compaction.current(w.seat)[1],
                                     journal(w)['attestation']['binding']), 'the held post never staled it'
 
@@ -641,6 +668,10 @@ def test_a_subjectless_threshold_request_starts_by_its_own_route_once_without_a_
     assert handoff_refresh.records(w.runtime) == [] and not w.calls, 'a refusal is no start'
     end_turn(w)
     unmeasured(w, monkeypatch)
+    # The timed closure beside the unmeasured sign, before the pass: the counted route reads its own screen, which
+    # does not show rest, and refuses on that before any hold; the automatic route's record proof is its own.
+    assert counted_decision(w) == ((request.id, hand.id, 'compaction'), SCREEN_HOLDS)
+    assert handoff_refresh.records(w.runtime) == [] and not w.calls
     w.svc.compactions()
     assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
     [use] = handoff_refresh.records(w.runtime)
