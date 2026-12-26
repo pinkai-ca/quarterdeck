@@ -85,6 +85,11 @@ WAITING = [SimpleNamespace(at=T0)]
     (Reading(True, working=True), WAITING, True, False, None),
     (UNKNOWN_ACTIVITY, [], True, False, None),
     (UNKNOWN_ACTIVITY, [], False, False, alarms.UNKNOWN),
+    (None, [], True, False, None),  # a proved empty queue clears whether or not the door was read
+    (Reading(False, CAPTURE_BUSY, 'time'), [], True, True, None),
+    (None, [], False, False, alarms.UNKNOWN),
+    (Reading(False, CAPTURE_BUSY, 'time'), [], False, True, alarms.UNKNOWN),
+    (OPEN, [], False, False, None),  # an incomplete empty list, but the door read open
     (Reading(False, CAPTURE_BUSY, 'time'), WAITING, True, True, alarms.UNKNOWN),
     (UNKNOWN_ACTIVITY, WAITING, True, True, alarms.UNKNOWN),
     (None, WAITING, True, False, alarms.UNKNOWN),
@@ -94,8 +99,9 @@ WAITING = [SimpleNamespace(at=T0)]
     (Reading(False, 'synthetic wall', 'quota reset or another pool'), WAITING, True, False, alarms.UNKNOWN),
     (Reading(False, 'synthetic question', 'dismissable'), WAITING, True, False, alarms.UNKNOWN),
 ], ids=['activity-unknown', 'blank', 'starting-incomplete', 'startup-choice', 'open', 'open-working', 'none-waiting',
-        'none-waiting-incomplete', 'capture-busy', 'busy-flag', 'door-not-read', 'working-no-queue', 'needs-a-human',
-        'no-program', 'pool-walled', 'dismissable'])
+        'none-waiting-incomplete', 'none-waiting-door-not-read', 'none-waiting-busy', 'incomplete-door-not-read',
+        'incomplete-busy', 'incomplete-open', 'capture-busy', 'busy-flag', 'door-not-read', 'working-no-queue',
+        'needs-a-human', 'no-program', 'pool-walled', 'dismissable'])
 def test_only_a_time_reason_with_mail_waiting_stands_and_only_an_observed_clear_clears(reading, waiting, complete,
                                                                                          busy, expected):
     found = dw.classify(reading, waiting, complete, busy=busy)
@@ -176,6 +182,36 @@ def test_nothing_waiting_is_a_clear_only_from_a_complete_reading(yard):
     assert len(yard.reports()) == 1
     yard.step(901, BLANK, [], complete=True)  # proved: nothing waits
     assert yard.journal()['key'] is None
+
+
+@pytest.mark.parametrize('unread', [(None, False), (Reading(False, CAPTURE_BUSY, 'time'), True)],
+                         ids=['door-not-read', 'capture-busy'])
+def test_a_proved_empty_queue_clears_without_a_door_reading_and_a_new_wait_starts_from_zero(yard, unread):
+    reading, busy = unread
+    first = yard.send(0)
+    yard.step(0, UNKNOWN_ACTIVITY, [first])
+    yard.step(600, reading, [], complete=True, busy=busy)  # delivered meanwhile: nothing waits, proved
+    assert yard.journal()['key'] is None
+    later = yard.send(700)
+    yard.step(700, UNKNOWN_ACTIVITY, [later])
+    yard.step(900, UNKNOWN_ACTIVITY, [later])  # 900 s after the first wait began, but 200 s into this one
+    yard.step(1599, BLANK, [later])
+    assert yard.reports() == []
+    yard.step(1600, BLANK, [later])
+    (to, body), = yard.reports()
+    assert to == 'sentry' and 'the oldest 15 minutes old' in body
+
+
+@pytest.mark.parametrize('unread', [(None, False), (Reading(False, CAPTURE_BUSY, 'time'), True)],
+                         ids=['door-not-read', 'capture-busy'])
+def test_an_incomplete_empty_reading_without_an_open_door_clears_nothing(yard, unread):
+    reading, busy = unread
+    message = yard.send(0)
+    yard.step(0, UNKNOWN_ACTIVITY, [message])
+    yard.step(600, reading, [], complete=False, busy=busy)
+    assert yard.journal()['key'] == dw.KEY
+    yard.step(900, UNKNOWN_ACTIVITY, [message])
+    assert len(yard.reports()) == 1  # the time counted on
 
 
 def test_flipping_between_time_reasons_does_not_restart_the_clock(yard):

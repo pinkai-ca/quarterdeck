@@ -8,10 +8,11 @@ alarm at once (Service.needs_human), and a person's seat keeps its hour alarm (o
 The clock runs while the door reads closed for any reason that clears by time ('current activity unknown', 'blank
 screen', a start that does not end...) and a message waits for the seat. A change from one such reason to another does
 not restart it: a seat that flips between two of them is as stuck as one that stays on either. It starts over only on
-an observed clear: the door read open, or a complete reading that nothing waits. Every other reading is unknown: no
+an observed clear, each on its own: a complete reading that nothing waits, whatever the screen shows or whether it was
+read at all, so a later delivery's wait counts from zero; or the door read open. Every other reading is unknown: no
 door read on this pass (a hold that comes first), a capture busy for one pass, a turn the door reads as working, a
-closed door for any other kind of reason, or an empty waiting list from an incomplete inventory. Unknown neither files
-nor clears, and its time counts, since the door has not been seen open.
+closed door for any other kind of reason, or an empty waiting list from an incomplete inventory with the door not read
+open. Unknown neither files nor clears, and its time counts, since the door has not been seen open.
 
 The clock is the alarm journal's own (alarms.notify with its delay): its first observation is kept in the seat's
 trusted folder, so a restart keeps it, and a restart past the bound reports at once. Between the first observation and
@@ -39,12 +40,14 @@ KEY = ['door-wait']  # one key while the closed door stands: its reason, count a
 def classify(reading, waiting, complete: bool, *, busy: bool = False):
     """KEY while a reason that clears by time stands with a message waiting; None on an observed clear;
     alarms.UNKNOWN otherwise. READING is the door's (None when the door was not read on this pass)."""
+    if not waiting and complete:
+        return None  # proved: nothing waits, whatever the screen; a later delivery's wait starts from zero
     if reading is None or busy:
         return alarms.UNKNOWN
     if reading.open:
         return None  # the door read open: an observed clear
     if not waiting:
-        return None if complete else alarms.UNKNOWN  # only a complete reading proves that nothing waits
+        return alarms.UNKNOWN  # an incomplete reading proves nothing about what waits
     if reading.clears == 'time' and reading.working is not True:
         return KEY
     return alarms.UNKNOWN
