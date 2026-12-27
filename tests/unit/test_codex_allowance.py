@@ -88,7 +88,8 @@ def offline(tmp_path, monkeypatch):
 
         def request(self, method, path, headers):
             calls.append((method, path))
-            assert headers == {'Authorization': 'Bearer example', 'ChatGPT-Account-Id': 'sample'}
+            assert headers == {'Authorization': 'Bearer example', 'ChatGPT-Account-Id': 'sample',
+                               'Accept': 'application/json', 'User-Agent': 'quarterdeck/usage-observation'}
 
         def getresponse(self):
             state.change()

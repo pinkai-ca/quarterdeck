@@ -84,7 +84,8 @@ def _headers(pool):
     if not all(isinstance(value, str) and value and value.isascii() and value.isprintable() and ' ' not in value
                for value in (access, account)):
         raise ValueError
-    return {'Authorization': 'Bearer ' + access, 'ChatGPT-Account-Id': account}
+    return {'Authorization': 'Bearer ' + access, 'ChatGPT-Account-Id': account,
+            'Accept': 'application/json', 'User-Agent': 'quarterdeck/usage-observation'}
 
 
 def _retry(value, now):
