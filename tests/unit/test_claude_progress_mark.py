@@ -284,6 +284,48 @@ def test_an_unfinished_line_after_bookkeeping_keeps_the_mark_with_its_tail_unrea
     assert reader_of(path) not in (None, first)
 
 
+def stall_fact(tmp_path, monkeypatch, path):
+    """The stall check's own reading of a record (stalled_turn.read), through a synthetic seat of one launch: the
+    fact its line and alarm are worded from, its time included."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(stalled_turn.compaction, 'key_for', lambda launched: {'launch': 'synthetic'})
+    seat = SimpleNamespace(launched=lambda: object(), record=lambda: path,
+                           trusted=tmp_path / f'trusted-{path.parent.name}', harness=SimpleNamespace(state=claude.state))
+    return stalled_turn.read(seat, at(10))
+
+
+def test_identical_bytes_give_the_same_alarm_time_and_digest_cached_or_cold(tmp_path, monkeypatch):
+    """The second run's case: a compatible reading of a cached record, rows not kept, that gains an undecodable
+    unfinished line. Its prefix is proved and not decoded again, so the snapshot's last decoded row is the cached
+    entry's object, not the walk's; the reader's own unterminated misses every row the walk takes. The progress
+    walk holds the unfinished row by its line number instead, so the reading equals a cold one of the same bytes:
+    no mark, the same digest and the same alarm time."""
+    import os
+    from quarterdeck.harness import claude_record
+    modes(monkeypatch, 'compatible', False)
+    rows = [prompt(0), call(1, 'A'), result(2, 'A')]
+    cached = record(tmp_path / 'cached', rows)
+    assert progress(cached) == claude.Progress(at(2), 0, 3, 3, True, True)
+    rest = unfinished(cached, call(3, 'B'))
+    cold = record(tmp_path / 'cold', [])
+    cold.write_bytes(cached.read_bytes())
+    stamp_ns = 1_798_000_000 * 10 ** 9
+    for path in (cached, cold):
+        os.utime(path, ns=(stamp_ns, stamp_ns))
+    snapshot = claude_record.parse(cached)
+    walked = claude._Reader(cached, snapshot)
+    assert snapshot.last_row[0] == 3 and not any(walked.unterminated is row for _, row in snapshot.rows[:]), \
+        'the reparsed prefix: the reader\'s own unterminated is not a row of the walk'
+    states = [claude.state(path) for path in (cached, cold)]
+    assert [claude.progress(state) for state in states] == [None, None]
+    assert stalled_turn.evidence(states[0]) == stalled_turn.evidence(states[1])
+    facts = [stall_fact(tmp_path, monkeypatch, path) for path in (cached, cold)]
+    assert facts[0]['since'] == facts[1]['since'] and facts[0]['evidence'] == facts[1]['evidence']
+    assert 'later_unread' not in facts[0] and 'later_unread' not in facts[1]
+    complete(cached, rest)
+    assert progress(cached) == claude.Progress(at(3), 0, 4, 4, True, True)
+
+
 def test_the_public_reading_keeps_the_mark_through_its_projection_replacement(tmp_path):
     """read_snapshot replaces the walked state to add its projection usage: the mark must survive that, on the
     unbound and the bound public paths alike, while any other rebuilt state still drops it."""

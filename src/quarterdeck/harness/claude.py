@@ -3952,6 +3952,11 @@ class _Reader(JsonLinesReader):
         self.progress_sequence = 0
         self.progress_trusted = self.progress_tail = True
         self.progress_spent = False
+        # On a snapshot that does not end its last line, the line number of its last decoded row: the row the walk
+        # holds unfinished for progress alone, by its place in the record, as a cold walk has it, so the same bytes
+        # give the same mark whichever cache served the rows. Readers are carried over an append only between
+        # newline-ended readings, so a reader that walks an unfinished snapshot is never carried.
+        self.progress_unfinished = snapshot.last_row[0] if not snapshot.ends_newline and snapshot.last_row else None
         super().__init__(record, snapshot)
         self.unread_stops = _unread_stops(self.task_queue, snapshot)
 
@@ -5148,16 +5153,17 @@ class _Reader(JsonLinesReader):
             self.progress_turn, self.progress_at, self.progress_line = len(self.turns), None, None
             self.progress_sequence, self.progress_trusted, self.progress_tail = 0, True, True
             self.progress_spent = False
+        unfinished = self.progress_unfinished is not None and line == self.progress_unfinished
         if after[0] is before[0] and after[1:] == before[1:]:
-            if not clean or entry is self.unterminated:
+            if not clean or unfinished:
                 self.progress_tail = False
             return
         at = dated_row(when(entry.get('timestamp')), entry) if isinstance(entry, dict) else None
-        measured = (clean and entry is not self.unterminated and isinstance(line, int) and isinstance(entry, dict)
+        measured = (clean and not unfinished and isinstance(line, int) and isinstance(entry, dict)
                     and entry.get('type') in STEP_KINDS and entry.get('isSidechain') is not True and at is not None)
         if not measured:
             self.progress_tail = False
-            if not (opened and clean and entry is not self.unterminated):
+            if not (opened and clean and not unfinished):
                 self.progress_spent = True  # an unmeasured change: no older time stands for the rest of the turn
             return
         self.progress_sequence += 1
