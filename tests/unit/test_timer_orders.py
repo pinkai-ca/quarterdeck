@@ -7,6 +7,7 @@ import json
 import pytest
 
 from quarterdeck import carriage_plan, cli, compaction, delivery_hold, output, post, post_sender, post_threads
+from quarterdeck import durable, post_dir, post_index, post_lookup, post_timer, post_view
 from quarterdeck.ship import ShipError
 
 from .test_compaction_protocol import world  # noqa: F401
@@ -30,7 +31,13 @@ def outside(ship, monkeypatch, *options, to='worker', kind='order'):
 
 
 def timer(w, **fields):
-    return notice(w, BODY, kind='order', timer=UNIT, **fields)
+    store = w.svc.store
+    message = store.prepare('order', post.SHIP, w.seat.name, BODY, timer=UNIT, **fields)
+    post.write_drop(w.svc.runtime, message)
+    post.file_drops(store, w.svc.ship)
+    found = store.get(message.id)
+    assert found.timer == UNIT
+    return found
 
 
 def test_only_the_marked_local_order_waits_and_the_index_names_its_unit(held, monkeypatch, tmp_path):
@@ -47,7 +54,11 @@ def test_only_the_marked_local_order_waits_and_the_index_names_its_unit(held, mo
     assert marked.timer == UNIT and marked.sender == plain.sender == post.SHIP
     assert marked.id not in waiting(w) and plain.id in waiting(w)
     assert holds(w, marked) and not holds(w, plain)
-    assert json.loads(marked.to_json())['timer'] == UNIT
+    unlabelled = replace(marked, timer=None)
+    assert marked.to_json() == unlabelled.to_json()
+    assert (store.dir / f'{marked.id}.json').read_text() == unlabelled.to_json()
+    assert post.Message.from_json(marked.to_json()).timer is None
+    assert set(post.delivered_forms(unlabelled)) <= set(post.delivered_forms(marked))
     assert 'timer' not in json.loads(plain.to_json())
     legacy = dict(id=plain.id, kind='order', to=w.seat.name, at=plain.at.isoformat(), body=BODY,
                   re=None, subject=UNIT, due=None, speed=None)
@@ -196,3 +207,111 @@ def test_fast_due_alarms_questions_and_operator_posts_still_go(held):
     for message in passing:
         assert message.id in ready and message.id not in saved and not holds(w, message)
     assert held_later.id not in ready and held_later.id in saved and holds(w, held_later)
+
+
+def staged(runtime):
+    store = post.Store(runtime)
+    order = store.prepare('order', post.SHIP, 'worker', BODY, subject='Fictional round', timer=UNIT)
+    drop = post.write_drop(runtime, order)
+    raw = replace(order, timer=None).to_json().encode()
+    assert drop.read_bytes() == raw
+    assert post.Message.from_json(raw.decode()).timer is None
+    assert not post_timer.filed(runtime, order).exists()
+    assert not store.all()
+    return store, order, drop
+
+
+@pytest.mark.parametrize('cut', ['before mark', 'before order', 'after order'])
+def test_a_cut_during_filing_never_exposes_an_unmarked_order_or_loses_the_drop(tmp_path, monkeypatch, cut):
+    runtime = tmp_path / 'runtime'
+    store, order, drop = staged(runtime)
+    path = store.dir / drop.name
+    mark = post_timer.filed(runtime, order)
+    rename, write = post_dir.rename, durable.replace_file
+
+    def interrupt_mark(source, destination):
+        if destination == mark and cut == 'before mark':
+            raise OSError('synthetic interruption')
+        rename(source, destination)
+
+    def interrupt_order(destination, text, **kwargs):
+        if destination == path:
+            assert not path.exists() and post_timer.view(runtime, replace(order, timer=None)).timer == UNIT
+            if cut == 'before order':
+                raise OSError('synthetic interruption')
+        write(destination, text, **kwargs)
+        if destination == path and cut == 'after order':
+            raise OSError('synthetic interruption')
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(post_dir, 'rename', interrupt_mark)
+        interrupted.setattr(durable, 'replace_file', interrupt_order)
+        post.file_drops(store)
+    assert drop.exists() and mark.exists() == (cut != 'before mark')
+    assert path.exists() == (cut == 'after order')
+    if path.exists():
+        assert post.Store(runtime).get(order.id).timer == UNIT
+    post.file_drops(store)
+    assert not drop.exists() and path.read_bytes() == order.to_json().encode()
+    only, = post.Store(runtime).canonical_inventory()
+    assert only.id == order.id and only.timer == UNIT
+
+
+@pytest.mark.parametrize('fault', ['absent', 'truncated', 'other unit type', 'other id', 'changed digest', 'new drop'])
+def test_only_the_matching_drop_can_supply_the_label(tmp_path, fault):
+    runtime = tmp_path / 'runtime'
+    store, message, drop = staged(runtime)
+    mark, = (runtime / 'post/timer-drops').glob('*.json')
+    if fault == 'new drop':
+        durable.replace_file(drop, message.to_json())  # another file with even the same bytes
+    elif fault == 'absent':
+        mark.unlink()
+    elif fault == 'truncated':
+        mark.write_text('{')
+    else:
+        change = {'other unit type': dict(unit=42), 'other id': dict(message='fictional-other'),
+                  'changed digest': dict(sha256='0' * 64)}[fault]
+        mark.write_text(json.dumps(dict(json.loads(mark.read_text()), **change)))
+    post.file_drops(store)
+    only, = store.all()
+    assert only.id == message.id and only.timer is None and store.is_open(only)
+    assert not drop.exists() and not post_timer.filed(runtime, message).exists()
+
+
+def test_a_filed_mark_names_exactly_one_immutable_order(tmp_path):
+    runtime = tmp_path / 'runtime'
+    store, message, drop = staged(runtime)
+    post.file_drops(store)
+    plain = replace(message, timer=None)
+    for change in [dict(body='Different synthetic body'), dict(to='other'), dict(at=message.at + timedelta(seconds=1)),
+                   dict(due='another instant'), dict(speed='now'), dict(subject='Changed')]:
+        assert post_timer.view(runtime, replace(plain, **change)).timer is None
+    other = store.new('order', post.SHIP, 'worker', BODY)
+    post_timer.filed(runtime, other).write_bytes(post_timer.filed(runtime, message).read_bytes())
+    assert post.Store(runtime).get(other.id).timer is None
+    post_timer.filed(runtime, message).write_text('{')
+    assert post.Store(runtime).get(message.id).timer is None
+    assert len(post.Store(runtime).all()) == 2
+
+
+def test_an_older_filer_cannot_add_a_label_to_an_already_stored_order(tmp_path):
+    runtime = tmp_path / 'runtime'
+    store, message, drop = staged(runtime)
+    store.write(post.Message.from_json(drop.read_text()))
+    post.file_drops(store)
+    assert not drop.exists() and not post_timer.filed(runtime, message).exists()
+    assert post.Store(runtime).get(message.id).timer is None
+
+
+def test_thread_lookup_and_a_local_copy_read_the_same_label(tmp_path):
+    runtime = tmp_path / 'runtime'
+    store, order, drop = staged(runtime)
+    post.file_drops(store)
+    with post_index.MessageIndex(store) as index:
+        assert index.get(order.id).timer == UNIT
+    thread = post_threads.whole(store, order.id, 'worker')
+    data = dict(vars(thread), messages=[order.to_json()])
+    assert post_lookup._thread_from_wire(data, runtime).messages[0].timer == UNIT
+    view = post_view.refresh(runtime, 'worker')
+    assert (view / 'store' / drop.name).read_bytes() == order.to_json().encode()
+    assert post.Store(view.parent).get(order.id).timer == UNIT

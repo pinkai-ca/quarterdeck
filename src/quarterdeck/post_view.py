@@ -45,7 +45,7 @@ import shutil
 import stat
 from pathlib import Path
 
-from . import durable, post, post_dir
+from . import durable, post, post_dir, post_timer
 from .post_message import short_of
 from .ship import ShipError
 
@@ -150,13 +150,18 @@ def _store(runtime: Path, seat: str, snapshot: Snapshot, view: Path) -> None:
     for name in party:
         target = view / "store" / f"{name}.json"
         if name in held:
+            if name.startswith('ord-') and post.id_sender(name) == post.SHIP:
+                (view / 'timers' / target.name).unlink(missing_ok=True)
             data = json.loads(texts[name])
             shown = post._shown(messages[name], withheld, told, context.sender_seat)
             data['subject'], data['body'] = shown.subject, shown.body
             _write_if_changed(target, json.dumps(data, indent=2, ensure_ascii=False) + '\n')
         elif f"{name}.json" not in copied or name in written:
             # immutable: a message once copied never changes, unless the view held it as its notice
-            durable.replace_file(target, post_dir.read_text(snapshot.dir / f"{name}.json"))
+            text = post_dir.read_text(snapshot.dir / f"{name}.json")
+            if name.startswith('ord-') and post.id_sender(name) == post.SHIP:
+                post_timer.copy_visible(runtime, view, post.Message.from_json(text))
+            durable.replace_file(target, text)
     if written - held:
         _write_if_changed(record, ''.join(f'{name}\n' for name in sorted(held)))
 

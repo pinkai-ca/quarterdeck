@@ -100,6 +100,21 @@ def test_local_drop_rechecks_each_stage_and_leaves_no_certificate(warmed, monkey
 
 
 @crew
+def test_a_filed_timer_keeps_its_header_in_both_reads_without_an_extra_listing(warmed):
+    w = warmed
+    unit = 'fictional-daily-round'
+    w.new = w.svc.store.prepare('order', post.SHIP, w.seat.name, 'Synthetic round', timer=unit)
+    w.inventories.clear()
+    with filing(w):
+        publish(w)
+        w.svc.drain_deliveries()
+        assert w.hits == ['inbox', 'queue'] and not w.inventories
+        text = (w.svc.runtime / 'post/inbox' / (w.seat.name + '.md')).read_text()
+        assert f'timer {unit}' in text
+    accepted_once(w, w.new)
+
+
+@crew
 @pytest.mark.parametrize('stage', ['before inbox', 'before queue'])
 @pytest.mark.parametrize('change', ['replace', 'arrival', 'route', 'lost', 'clock'])
 def test_invalidation_reopens_the_current_reading(warmed, monkeypatch, stage, change):

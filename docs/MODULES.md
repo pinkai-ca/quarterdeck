@@ -249,7 +249,8 @@ The modules that the framework table does not list, the module of each part amon
 | `post_index.py` | disposable metadata index for exact post references and recipient inboxes |
 | `post_lookup.py` | optional bounded candidate reads for ordinary reply references and threads |
 | `post_dir.py` | every path under `runtime/post` opened folder by folder, so that a link is refused by name and never followed |
-| `post_message.py` | a message's immutable identity, its optional timer unit, its JSON and the envelope the message is typed in |
+| `post_message.py` | immutable message JSON, local display metadata and the envelope the message is typed in |
+| `post_timer.py` | stage and file a local timer label beside its exact order and read it by name |
 | `post_output.py` | byte and line bounds for post tool output and UTF-8 partitioning at line boundaries |
 | `post_reads.py` | receipts for a seat's complete `qd thread` readings, with bounded progress for numbered parts of one snapshot |
 | `post_retirement.py` | scoped locked checks of quiet post selections and a fresh whole proof for moves, with finished delivery evidence retained in batches that every reader still resolves |

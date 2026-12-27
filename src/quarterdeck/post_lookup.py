@@ -16,7 +16,7 @@ import threading
 import time
 import tomllib
 
-from . import file_watch, fleet_post, post, post_dir, post_index, post_threads, trusted_files
+from . import file_watch, fleet_post, post, post_dir, post_index, post_threads, post_timer, trusted_files
 from .post_view import REFUSED, SHORTS
 from .ship import ShipError
 
@@ -59,11 +59,13 @@ def _connect(store, request, deadline):
     return None
 
 
-def _thread_from_wire(data):
+def _thread_from_wire(data, runtime=None):
     def rows(key):
         return tuple(data[key])
-    return post_threads.Thread(data['root'], data['requested'],
-                               tuple(post.Message.from_json(text) for text in data['messages']),
+    messages = tuple(post.Message.from_json(text) for text in data['messages'])
+    if runtime is not None:
+        messages = tuple(post_timer.view(runtime, message) for message in messages)
+    return post_threads.Thread(data['root'], data['requested'], messages,
                                rows('others'), rows('continuations'), rows('forwards'),
                                rows('readable'), tuple(map(tuple, data['settled'])), rows('unshown'))
 
@@ -89,9 +91,9 @@ def try_read(store, reference, *, reader=None):
             packet = _connect(store, request, deadline)
             if packet is not None and _remaining(deadline):
                 if reader is None:
-                    result = post.Message.from_json(packet.decode())
+                    result = post_timer.view(store.dir.parent.parent, post.Message.from_json(packet.decode()))
                 else:
-                    result = _thread_from_wire(json.loads(packet))
+                    result = _thread_from_wire(json.loads(packet), store.dir.parent.parent)
         except _UNPROVED:
             pass
         finally:

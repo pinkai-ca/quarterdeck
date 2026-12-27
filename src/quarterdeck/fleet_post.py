@@ -247,10 +247,13 @@ def local_view(runtime, message, *, data=None, imported=UNREAD):
     """Present local parties as bare names without changing one stored byte. ``imported`` is the message's import
     record when the caller has read it already (None: it has none), so it is read once per message."""
     here = owner(runtime)
+    if here is not None and imported is UNREAD:
+        imported = provenance(runtime, message.id)
+    if message.sender == 'ship' and message.kind == 'order' and (imported is None or imported is UNREAD):
+        from . import post_timer
+        message = post_timer.view(runtime, message)
     if here is None:
         return message
-    if imported is UNREAD:
-        imported = provenance(runtime, message.id)
     if imported and data is not None and imported['sha256'] != digest(data):
         raise ShipError('imported post differs from its immutable source; retained')
     origin = imported['origin'] if imported else here

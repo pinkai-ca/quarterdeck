@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 
-from . import durable, post_dir, ship_locks
+from . import durable, post_dir, post_timer, ship_locks
 from .ship import ShipError
 from .post_message import KINDS, REPLY_VERB, SECOND, Message, delivered_forms, line_ends, short_of, typed
 
@@ -986,6 +986,8 @@ class Store:
             raise ShipError("drop bytes are not this message")
 
         def publish():
+            if post_timer.eligible(message):
+                return self._write_text(message, text, ship_order_drop=True)
             return self._write_text(message, text)
 
         append = _APPEND.get()
@@ -1029,7 +1031,7 @@ class Store:
         """Publish while the caller holds admission; fixed-intent recovery verifies first."""
         return self._write_text(message, message.to_json())
 
-    def _write_text(self, message: Message, text: str) -> Path:
+    def _write_text(self, message: Message, text: str, *, ship_order_drop=False) -> Path:
         """Publish while the caller holds admission. A name already there is refused, link or not."""
         post_dir.ensure_directory(self.dir)
         if '@' in message.to:
@@ -1040,6 +1042,10 @@ class Store:
         path = self.dir / f"{message.id}.json"
         if post_dir.exists(path):
             raise ShipError(f"{message.id} exists; messages are immutable")  # law: post-is-files
+        if message.timer is not None:
+            raise ShipError('post a timer order through the ship drop')
+        if ship_order_drop:
+            post_timer.publish(self.dir.parent.parent, message, text)
         durable.replace_file(path, text)
         self._cache = None
         self._cache_at = None
@@ -1612,7 +1618,10 @@ def write_drop(runtime: Path, message: Message, *, seat: str | None = None, boun
     path = folder / f"{message.id}.json"
     if _mode(path) is not None:
         raise ShipError(f"{message.id} exists; messages are immutable")  # law: post-is-files
-    durable.replace_file(path, document, encoding='utf-8' if bounded else None)
+    if message.timer is not None:
+        post_timer.stage(runtime, path, message, document)
+    else:
+        durable.replace_file(path, document, encoding='utf-8' if bounded else None)
     return path
 
 

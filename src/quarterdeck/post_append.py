@@ -7,7 +7,7 @@ import os
 import stat
 import time
 
-from . import fleet_post, forward_post, post, post_dir, post_index
+from . import fleet_post, forward_post, post, post_dir, post_index, post_timer
 
 
 def _insert(messages, message):
@@ -100,6 +100,7 @@ class DeliveryAppend:
         # neither file identity nor content. Both are checked again at each use.
         if self.watch.names() != {self.path.name}:
             return False
+        self.message = post_timer.view(self.runtime, self.message)
         self.after = self._generation()
         self.identity = self._file()
         return (self.after is not None and self.after[1] == self.before[1]
@@ -133,7 +134,8 @@ class DeliveryAppend:
         if data != self.data or self._file() != self.identity:
             return False
         raw = post.Message.from_json(data.decode(locale.getpreferredencoding(False)))
-        return (raw == self.message == fleet_post.local_view(self.runtime, raw)
+        viewed = fleet_post.local_view(self.runtime, raw)
+        return (raw == self.message == viewed and self.message.timer == viewed.timer
                 and post.reading_names_complete() and self._generation() == self.after
                 and self.watch.names() == set())
 

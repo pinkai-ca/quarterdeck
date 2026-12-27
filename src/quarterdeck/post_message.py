@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Collection
 
@@ -39,7 +39,8 @@ class Message:
     subject: str | None = None
     due: str | None = None
     speed: str | None = None
-    timer: str | None = field(default=None, metadata={"omit_if_none": True})
+    # A local display and delivery hint, outside immutable message identity.
+    timer: str | None = field(default=None, compare=False, metadata={"omit_if_none": True})
 
     @property
     def short(self) -> str:
@@ -52,8 +53,7 @@ class Message:
 
     def to_json(self) -> str:
         data = asdict(self)
-        if self.timer is None:
-            del data["timer"]  # preserve the exact bytes of every unmarked message
+        del data["timer"]  # both marked and unmarked posts use the original wire format
         data["from"] = data.pop("sender")
         data["at"] = self.at.isoformat()
         return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
@@ -63,9 +63,8 @@ class Message:
         data = json.loads(text)
         data["sender"] = data.pop("from")
         data["at"] = datetime.fromisoformat(data["at"])
-        if 'timer' in data and (data['sender'] != 'ship' or data['kind'] != 'order'
-                                or '@' in data['to'] or not timer_unit(data['timer'])):
-            raise ValueError('a timer must name the unit posting a local ship order')
+        if 'timer' in data:
+            raise ValueError('a timer label is not part of a message')
         return cls(**data)
 
 
@@ -124,4 +123,7 @@ def delivered_forms(message: Message) -> tuple[str, ...]:
     forms = (typed([message]), typed([message], second=(message.id,)),
              _typed([message], ends=False), _typed([message], second=(message.id,), ends=False),
              _typed([message], legacy=True, ends=False), _typed([message], second=(message.id,), legacy=True, ends=False))
+    if message.timer is not None:
+        # A surviving older watch or a rolled-back service prints the original header.
+        forms += delivered_forms(replace(message, timer=None))
     return tuple(dict.fromkeys(forms))
