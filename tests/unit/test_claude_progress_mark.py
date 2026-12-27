@@ -4,11 +4,13 @@ records read statically; nothing is sampled. A turn opened, a call opened, a res
 steps; a queue row, an attachment, an unknown row or a child's row never is."""
 
 from dataclasses import replace
+import json
 
 from quarterdeck.harness import claude
 from quarterdeck.harness.types import State
 from tests.contract.test_claude_2331_background import write
 from tests.contract.test_claude_own_watch import SESSION, queue, record, row, stamp, tool
+from tests.unit.test_claude_data_flow_metadata import LISTED_RESPONSE
 
 VERSION = '2.1.358'
 
@@ -156,3 +158,100 @@ def test_a_state_rebuilt_from_the_reading_drops_the_mark(tmp_path):
     assert claude.progress(state) is not None
     assert claude.progress(replace(state)) is None, 'kept out of the fields: a rebuilt state is not the reading'
     assert replace(state) == state, 'and out of comparisons'
+
+
+# -- the program's data-flow bookkeeping between steps, earlier unknown tools, bound readings, unfinished tails ---
+
+
+def listed():
+    """A data-flow row in the measured listed-response form: untimed bookkeeping, generated identifiers only."""
+    return dict(type='data-flow-records', v=1, sessionId=SESSION, records=[LISTED_RESPONSE])
+
+
+def short_calls(count, start=1):
+    """A long turn of short calls, each call and its result with a listed-response row after it, as the measured
+    span had them: (row, the time the mark stands at after it)."""
+    rows, seconds = [], start
+    for index in range(count):
+        name = f'Span{chr(ord("A") + index % 26)}{index // 26}'
+        rows += [(call(seconds, name), seconds), (listed(), seconds),
+                 (result(seconds + 1, name), seconds + 1), (listed(), seconds + 1)]
+        seconds += 2
+    return rows
+
+
+def test_listed_response_rows_between_short_calls_never_move_or_spend_the_mark(tmp_path):
+    rows = [prompt(0)]
+    path = record(tmp_path / 'cached', rows)
+    sequence = 1
+    for index, (entry, seconds) in enumerate(short_calls(30)):
+        rows.append(entry)
+        mark = appended(path, entry)
+        sequence += entry['type'] != 'data-flow-records'
+        assert mark is not None, 'a listed-response row never spends the mark'
+        assert (mark.at, mark.sequence, mark.time_trusted, mark.tail_known) == (at(seconds), sequence, True, True)
+        if index % 7 == 0:
+            assert mark == progress(record(tmp_path / str(index), rows)), 'incremental and full walks agree'
+    assert claude.data_flow_metadata(listed())
+
+
+def test_earlier_unknown_tools_do_not_stop_the_mark_or_its_tail(tmp_path):
+    """Tools held unknown before the turn stay unknown in the state; the turn's own clean steps still count."""
+    unknown = dict(type='synthetic-unmeasured-row', timestamp=stamp(0), sessionId=SESSION)
+    rows = [unknown, prompt(1)] + [entry for entry, _ in short_calls(5, start=2)]
+    path = record(tmp_path, rows)
+    state = claude.state(path)
+    assert state.pending_tools is None, 'the earlier unknown stands'
+    assert claude.progress(state) == claude.Progress(at(11), 0, 11, len(rows) - 1, True, True)
+
+
+def test_a_bound_reading_carries_the_same_mark(tmp_path):
+    rows = [prompt(0), call(1, 'A'), result(2, 'A')]
+    path = record(tmp_path, rows)
+    binding = claude.eligibility.Binding(VERSION, '0' * 64, {'root-turn'})
+    state, _ = claude.read_bound(path, binding)
+    assert claude.progress(state) == progress(record(tmp_path / 'unbound', rows)) == \
+        claude.Progress(at(2), 0, 3, 3, True, True)
+
+
+def test_an_unfinished_line_completed_by_the_next_append_is_read_as_a_full_walk_reads_it(tmp_path):
+    rows = [prompt(0), call(1, 'A'), result(2, 'A')]
+    path = record(tmp_path, rows)
+    assert progress(path).tail_known
+    text = json.dumps(call(3, 'B'))
+    with path.open('a') as stream:
+        stream.write(text[:len(text) // 2])
+    unfinished = progress(path)
+    assert (unfinished.at, unfinished.sequence, unfinished.tail_known) == (at(2), 3, False)
+    with path.open('a') as stream:
+        stream.write(text[len(text) // 2:] + '\n')
+    assert progress(path) == progress(record(tmp_path / 'full', rows + [call(3, 'B')])) == \
+        claude.Progress(at(3), 0, 4, 4, True, True)
+
+
+def test_the_public_reading_keeps_the_mark_through_its_projection_replacement(tmp_path):
+    """read_snapshot replaces the walked state to add its projection usage: the mark must survive that, on the
+    unbound and the bound public paths alike, while any other rebuilt state still drops it."""
+    rows = [prompt(0), call(1, 'A'), result(2, 'A')]
+    path = record(tmp_path, rows)
+    walked = claude._Reader(path).state()
+    expected = claude.progress(walked)
+    assert expected == claude.Progress(at(2), 0, 3, 3, True, True)
+    state, _ = claude._Reader.read_snapshot(path, claude._Reader.parse_snapshot(path))
+    assert state is not walked and claude.progress(state) == expected
+    assert claude.progress(claude.read(path)[0]) == expected
+    binding = claude.eligibility.Binding(VERSION, '0' * 64, {'root-turn'})
+    assert claude.progress(claude.read_bound(path, binding)[0]) == expected
+    assert claude.progress(replace(state, projection_usage=None)) is None
+
+
+def test_a_change_of_calls_of_the_same_count_is_still_a_change(tmp_path):
+    """The signature names the calls themselves, not how many: one call for another is a change."""
+    reader = claude._Reader(record(tmp_path, [prompt(0), call(1, 'A')]))
+    before = reader.progress_signature()
+    reader.pending = {'toolu_SyntheticOther': next(iter(reader.pending.values()))}
+    reader.live_tools = {'toolu_SyntheticOther': 'Write'}
+    after = reader.progress_signature()
+    assert len(after[3]) == len(before[3]) and after != before
+    reader.progress_step(call(2, 'Other'), 3, before, after, clean=True)
+    assert reader.progress_mark() == claude.Progress(at(2), 0, 3, 3, True, True)

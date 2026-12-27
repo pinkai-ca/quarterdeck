@@ -20,9 +20,15 @@ progress), the digest decides, as before: when the progress changes, the step is
 never later than the pass that saw it, and the first reading of a launch is dated the same way. Both can only make
 the line later than the true step, never earlier.
 
+Where rows after the marked step went unread or unclassified (the mark's tail is not known), they may hold a step
+the reader could not count. The kept fact says so apart from the time (later_unread), and the line and the alarm
+then say there has been no measured step since the mark's time and that later rows are unread, never plainly that
+there has been no new step (law: record-first). A good reading whose tail is known clears it.
+
 A reading that fails (law: record-first) does not let the kept fact age into a claim it cannot see: the kept fact
 of an open turn is marked unread from the first failure, and while the mark stands the line says the turn's reading
-has failed since then, never that there has been no new step. The next good reading clears the mark.
+has failed since then, never that there has been no new step; this wording comes before the unread rows'. The next
+good reading clears the mark.
 
 Measured on twelve days of the crew's records of one program, timings and row kinds only: with no tool open, the
 longest span between two changes of that progress, one model response, was 162 s (p99.9 66 s over 35,199 spans);
@@ -102,6 +108,7 @@ def read(seat, now: datetime) -> dict | None:
     digest = evidence(state)
     prior = _kept(seat)
     mark = progress_at(state) if state.turn_open is True else None
+    doubt = mark is not None and getattr(getattr(state, '_progress', None), 'tail_known', None) is not True
     if mark is not None:
         since = min(now, mark).astimezone(timezone.utc).isoformat()  # the step's own time, never after this pass
     elif prior is not None and prior.get('launch') == launch and prior.get('evidence') == digest and prior.get('since'):
@@ -110,8 +117,11 @@ def read(seat, now: datetime) -> dict | None:
         written = state.last_write
         at = min(now, written) if isinstance(written, datetime) and written.tzinfo is not None else now
         since = at.astimezone(timezone.utc).isoformat()
-    return dict(version=VERSION, launch=launch, open=state.turn_open if type(state.turn_open) is bool else None,
+    fact = dict(version=VERSION, launch=launch, open=state.turn_open if type(state.turn_open) is bool else None,
                 evidence=digest, since=since)
+    if doubt:
+        fact['later_unread'] = True  # rows after the marked step went unread: kept apart from the time
+    return fact
 
 
 def observe(seat, now: datetime | None = None) -> dict | None:
@@ -170,18 +180,20 @@ def standing(seat, now: datetime | None = None) -> datetime | None:
     return found[0] if found is not None else None
 
 
-def _found(seat, now: datetime) -> tuple[datetime, datetime | None] | None:
-    """Where the line stands: since when no new step was read, and since when the readings have failed, if they
-    have (_unread); None where it stands nothing."""
+def _found(seat, now: datetime) -> tuple[datetime, datetime | None, bool] | None:
+    """Where the line stands: since when no new step was read, since when the readings have failed if they have
+    (_unread), and whether rows after the marked step went unread (later_unread); None where it stands nothing."""
     try:
         since = _standing(seat, now)
         if since is None:
             return None
-        unread = (_kept(seat) or {}).get('unread')
+        data = _kept(seat) or {}
+        later = data.get('later_unread') is True
+        unread = data.get('unread')
         if unread is None:
-            return since, None
+            return since, None, later
         failed = datetime.fromisoformat(unread)
-        return (since, failed) if failed.tzinfo is not None else None
+        return (since, failed, later) if failed.tzinfo is not None else None
     except FAILURES:
         return None
 
@@ -220,14 +232,18 @@ def _clock(at: datetime) -> str:
 
 def line(seat, now: datetime | None = None) -> str | None:
     """The status line's words: the seat, how long the open turn has had no new step, and that its watch is off; or,
-    where its readings fail, since when they have failed, never a claim of no new step."""
+    where its readings fail, since when they have failed; or, where rows after the last measured step went unread,
+    the time of that step and that later rows are unread. Never a claim of no new step it could not see."""
     now = now or datetime.now(timezone.utc)
     found = _found(seat, now)
     if found is None:
         return None
-    since, failed = found
+    since, failed, later = found
     if failed is not None:
         return f'{seat.name}: turn open, its reading failed since {_clock(failed)} UTC; inbox watch off'
+    if later:
+        return (f'{seat.name}: turn open, no measured step since {_clock(since)} UTC; later rows unread; '
+                'inbox watch off')
     return f'{seat.name}: turn open, no new step for {_span((now - since).total_seconds())}; inbox watch off'
 
 
@@ -236,7 +252,9 @@ def alarm(seat) -> str | None:
     found = _found(seat, datetime.now(timezone.utc))
     if found is None:
         return None
-    since, failed = found
+    since, failed, later = found
     if failed is not None:
         return f'turn open, its reading failed since {_clock(failed)} UTC; inbox watch off'
+    if later:
+        return f'turn open, no measured step since {_clock(since)} UTC; later rows unread; inbox watch off'
     return f'turn open with no new step since {_clock(since)} UTC; inbox watch off'

@@ -494,3 +494,88 @@ def test_a_failed_reading_leaves_a_closed_turns_fact_alone(desk, monkeypatch):
     failing(desk, monkeypatch)
     stalled_turn.observe(desk.seat, t0 + BOUND)
     assert (desk.seat.trusted / stalled_turn.FACT).read_text() == kept
+
+
+# -- rows after the last measured step that went unread (claude.Progress.tail_known) ---------------------------
+
+
+def unmeasured(d, moment):
+    """A row the reader cannot classify: it holds the tools unknown, and may have held a step."""
+    return dict(type='synthetic-unmeasured-row', timestamp=moment.isoformat(), sessionId=d.record.session)
+
+
+def test_later_unread_rows_qualify_both_the_line_and_the_alarm(desk):
+    """Record-first: no measured step since the mark, and the rows after it unread; never plainly no new step."""
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    rows(desk, unmeasured(desk, t0 + timedelta(minutes=2)))
+    written(desk, t0 + timedelta(minutes=2))
+    stalled_turn.observe(desk.seat, t0 + timedelta(minutes=3))
+    fact = json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())
+    assert fact['since'] == t0.isoformat() and fact['later_unread'] is True
+    clock = t0.strftime('%H:%M:%S')
+    assert stalled_turn.line(desk.seat, t0 + BOUND - timedelta(seconds=1)) is None, 'the bound still applies'
+    assert stalled_turn.line(desk.seat, t0 + BOUND) == \
+        f'desk: turn open, no measured step since {clock} UTC; later rows unread; inbox watch off'
+    assert stalled_turn.alarm(desk.seat) == \
+        f'turn open, no measured step since {clock} UTC; later rows unread; inbox watch off'
+
+
+def test_a_failed_reading_comes_before_the_unread_rows(desk, monkeypatch):
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    rows(desk, unmeasured(desk, t0 + timedelta(minutes=2)))
+    stalled_turn.observe(desk.seat, t0 + timedelta(minutes=3))
+    failing(desk, monkeypatch)
+    failed = t0 + timedelta(minutes=4)
+    stalled_turn.observe(desk.seat, failed)
+    fact = json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())
+    assert fact['later_unread'] is True and fact['unread'] == failed.isoformat()
+    assert stalled_turn.line(desk.seat, t0 + BOUND) == \
+        f"desk: turn open, its reading failed since {failed.strftime('%H:%M:%S')} UTC; inbox watch off"
+
+
+def test_a_good_reading_with_its_tail_known_clears_the_unread_rows(desk):
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    rows(desk, unmeasured(desk, t0 + timedelta(minutes=2)))
+    stalled_turn.observe(desk.seat, t0 + timedelta(minutes=3))
+    stepped = t0 + timedelta(minutes=5)
+    rows(desk, call(desk, stepped, 'synthetic-after-unread'))
+    stalled_turn.observe(desk.seat, stepped + timedelta(seconds=30))
+    fact = json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())
+    assert set(fact) == {'version', 'launch', 'open', 'evidence', 'since'} and fact['since'] == stepped.isoformat()
+    assert stalled_turn.line(desk.seat, stepped + BOUND) == 'desk: turn open, no new step for 15m; inbox watch off'
+
+
+def listed(d):
+    """The program's data-flow row in its measured listed-response form: untimed, generated identifiers only."""
+    from tests.unit.test_claude_data_flow_metadata import LISTED_RESPONSE
+    return dict(type='data-flow-records', v=1, sessionId=d.record.session, records=[LISTED_RESPONSE])
+
+
+def test_short_calls_with_listed_response_rows_between_them_never_alarm_and_earn_no_credit(desk):
+    """The measured span's shape, generated: data-flow rows between every call and result. The mark moves with the
+    calls and results alone, is never spent, and its tail stays known; the passes fall between steps."""
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    stalled_turn.observe(desk.seat, t0 + timedelta(seconds=50))
+    for minute in range(1, 21):
+        ident = f'synthetic-listed-call-{minute}'
+        done = t0 + timedelta(minutes=minute, seconds=20)
+        rows(desk, call(desk, t0 + timedelta(minutes=minute, seconds=10), ident), listed(desk),
+             result(desk, done, ident), listed(desk))
+        written(desk, t0 + timedelta(minutes=minute, seconds=40))
+        sample = t0 + timedelta(minutes=minute, seconds=50)
+        stalled_turn.observe(desk.seat, sample)
+        mark = mark_of(desk)
+        assert mark is not None and mark.at == done and mark.tail_known, 'moved by the result, not the rows after'
+        fact = json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())
+        assert fact['since'] == done.isoformat() and 'later_unread' not in fact
+        assert stalled_turn.line(desk.seat, sample) is None
+    rows(desk, listed(desk), listed(desk))
+    written(desk, t0 + timedelta(minutes=40))
+    stalled_turn.observe(desk.seat, t0 + timedelta(minutes=40))
+    assert mark_of(desk).at == t0 + timedelta(minutes=20, seconds=20), 'bookkeeping alone earns no credit'
+    assert stalled_turn.line(desk.seat, t0 + timedelta(minutes=20, seconds=20) + BOUND) == \
+        'desk: turn open, no new step for 15m; inbox watch off'

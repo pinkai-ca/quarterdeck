@@ -3844,7 +3844,7 @@ class _Reader(JsonLinesReader):
         state = replace(read, projection_usage=claude_record.projection_usage(snapshot))
         if (closed := getattr(read, '_closed_history', None)) is not None:
             object.__setattr__(state, '_closed_history', closed)  # private, as the marks below
-        for mark in ('_background_notices', '_background_blocker', '_unread_restart'):
+        for mark in ('_background_notices', '_background_blocker', '_unread_restart', '_progress'):
             if (value := getattr(read, mark, None)) is not None:
                 object.__setattr__(state, mark, value)
         refused = reader.open.get('limit_refused') if reader.open is not None else None
@@ -5112,17 +5112,22 @@ class _Reader(JsonLinesReader):
         """Apply each unreadable line before the next decoded row, without keeping a row-position index."""
         diagnostics = iter(skipped)
         gap = next(diagnostics, None)
+        # One signature per row: a row's progress after it is the next row's before it, since nothing between two
+        # rows of one walk (an unread line's unknown_tools included) changes the turn, its calls or its turns.
+        before = self.progress_signature()
         for line, entry in rows:
             while gap is not None and gap[0] < line:
                 self.unknown_tools(*gap)
                 self.progress_tail = False  # an unread line may have been anything, a step included
                 gap = next(diagnostics, None)
-            before, marks = self.progress_signature(), self.__dict__.get('unknown_marks', 0)
+            marks = self.__dict__.get('unknown_marks', 0)
             try:
                 self.take(entry, line=line)
             except (TypeError, ValueError, AttributeError, KeyError):
                 self.unknown_tools()  # a row this reader could not take
-            self.progress_step(entry, line, before, clean=self.__dict__.get('unknown_marks', 0) == marks)
+            after = self.progress_signature()
+            self.progress_step(entry, line, before, after, clean=self.__dict__.get('unknown_marks', 0) == marks)
+            before = after
         while gap is not None:
             self.unknown_tools(*gap)
             self.progress_tail = False
@@ -5135,9 +5140,9 @@ class _Reader(JsonLinesReader):
         return (self.open, len(self.turns), len(self.completed_turns), tuple(self.pending), tuple(self.live_tools),
                 tuple(starts or ()))
 
-    def progress_step(self, entry, line, before, *, clean) -> None:
-        """Walk the open turn's measured progress over one row the reader has just taken (Progress)."""
-        after = self.progress_signature()
+    def progress_step(self, entry, line, before, after, *, clean) -> None:
+        """Walk the open turn's measured progress over one row the reader has just taken (Progress), from the
+        progress signatures before and after it."""
         opened = self.open is not None and self.open is not before[0]
         if opened:  # a new turn: nothing of the previous one carries over
             self.progress_turn, self.progress_at, self.progress_line = len(self.turns), None, None
