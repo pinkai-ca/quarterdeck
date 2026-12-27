@@ -2631,12 +2631,12 @@ def _shown(message: Message, withheld: frozenset[str] | None, told: frozenset[st
     """
     from .refusal import withheld_words
     if withheld is None:
-        return replace(message, subject=None, body=UNREADABLE)
+        return replace(message, subject=None, timer=None, body=UNREADABLE)
     if message.id not in withheld:
         return message
     told_it = message.id in told  # never a notice not made, never a seat not declared
     words = withheld_words(told_it, None if told_it or seat is None else seat(message.sender))
-    return replace(message, subject=None, body=words)
+    return replace(message, subject=None, timer=None, body=words)
 
 
 def inbox_text(store: Store, seat: str, *, open_only: bool | None = None, context: InboxContext | None = None) -> str:
@@ -2674,6 +2674,8 @@ def _entry(message: Message, closed: str | None, settled: str | None = None) -> 
         details.append(settled)
     if message.re:
         details.append(f"re {message.re}")
+    if message.timer:
+        details.append(f"timer {message.timer}")
     if message.due:
         details.append(f"due {message.due}")
     if message.kind == "order":

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import heapq
 import shlex
@@ -68,6 +68,7 @@ class IndexRow:
     awaiting: tuple[str, ...] = ()
     withheld: tuple[str, ...] = ()
     settled: tuple[str, ...] = ()
+    timer: str | None = field(default=None, metadata={"omit_if_none": True})
 
 
 def _descends(message: post.Message, anchors: set[str], by_id: dict[str, post.Message]) -> bool:
@@ -130,7 +131,8 @@ def index_rows(store: post.Store, roots: tuple[post.Message, ...],
     for root in sorted((by_id[identifier] for identifier in selected_roots), key=lambda message: (message.at, message.id)):
         members = grouped[root.id] if seat is None else [m for m in grouped[root.id] if party(m, seat)]
         shown = post._shown(root, withheld, told, sender_seat)
-        subject = shown.subject if seat is None or party(root, seat) else None
+        visible = seat is None or party(root, seat)
+        subject = shown.subject if visible else None
         open_here = {message.id for message in members if message.id in active_ids}
         open_here |= {message.id for message in sent if root_for[message.id] == root.id}
         # What amends the line's open messages: the seat's messages that descend, at any depth, from one of them. A
@@ -145,7 +147,8 @@ def index_rows(store: post.Store, roots: tuple[post.Message, ...],
                              notice,
                              tuple(message.id for message in members if message.id in active_ids), waiting,
                              hidden, tuple(f'{message.id}: {settled[message.id]}'
-                                           for message in members if message.id in settled)))
+                                           for message in members if message.id in settled),
+                             timer=shown.timer if visible else None))
     return tuple(rows)
 
 

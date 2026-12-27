@@ -76,8 +76,8 @@ def _fresh_forms():
 def routine(message):
     """The class of a ship's routine informational notice, or None: a report from the ship naming no message, with
     no speed, whose whole body is one of the fixed notices (notice_class) or a fresh start's notice (_fresh_forms).
-    Anything else the ship says, an alarm among it, is not routine. A delivery hold holds only these of the ship's
-    messages, and its due rule applies to them as to any post (delivery_hold.ordinary)."""
+    Anything else the ship says, an alarm among it, is not routine. A delivery hold also holds marked timer orders
+    under the same deadline (delivery_hold.ordinary). They remain open orders, never settled as notices."""
     if message.speed is not None:
         return None
     if (found := notice_class(message)) is not None:

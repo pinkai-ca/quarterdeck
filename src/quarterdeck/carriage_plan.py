@@ -105,6 +105,8 @@ def build(rows: tuple[IndexRow, ...], *, handoff: str, header: str, directory: P
     lines = []
     for row in rows:
         data = asdict(row)
+        if data.get('timer') is None:
+            data.pop('timer', None)
         if not data.get('settled'):
             data.pop('settled', None)  # keep ordinary index rows unchanged
         data['thread'] = f'qd thread {row.id}'

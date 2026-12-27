@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -22,7 +22,10 @@ class Reading:
 def value(item: Any) -> Any:
     """JSON's types, with explicit encodings for the types readings carry."""
     if is_dataclass(item) and not isinstance(item, type):
-        return value(asdict(item))
+        # Visit nested messages before flattening them so absent optional
+        # fields stay absent in both inbox and thread output.
+        return {f.name: value(child) for f in fields(item)
+                if (child := getattr(item, f.name)) is not None or not f.metadata.get('omit_if_none')}
     if isinstance(item, (datetime, date)):
         return item.isoformat()
     if isinstance(item, Path):

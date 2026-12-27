@@ -526,6 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--re", help="the message this answers, by id or short id")
     p.add_argument("--from", dest="sender", help="the sender, from a shell that is no seat (default: the operator); a seat always posts as itself")
     p.add_argument("--subject")
+    p.add_argument("--timer", metavar="UNIT", help="name the timer posting a local order --from ship outside a seat")
     p.add_argument("--due")
     p.add_argument("--body-file", help="read the body from a file")
     speed = p.add_mutually_exclusive_group()
@@ -2242,6 +2243,13 @@ def cmd_post(args: argparse.Namespace) -> str:
     ship = load_ship(args)
     handoff = args.speed == post.HANDOFF_SPEED
     seat_here = os.environ.get("QD_SEAT")
+    timer = getattr(args, 'timer', None)
+    if timer is not None:
+        from .post_message import timer_unit
+        if seat_here or args.kind != 'order' or args.sender != post.SHIP:
+            raise ShipError('--timer requires post order --from ship from a shell that is no seat')
+        if not timer_unit(timer):
+            raise ShipError('--timer must name a unit')
     if handoff:
         if args.kind != 'order':
             raise ShipError('--handoff requires post order')
@@ -2285,6 +2293,8 @@ def cmd_post(args: argparse.Namespace) -> str:
         to = post_target(ship, to, explain=office_seat)
         remote = '@' in to
         group = not remote and to in ship.groups
+        if timer is not None and (remote or to in getattr(ship, 'forward', {})):
+            raise ShipError('--timer requires a local order')
         if handoff and (remote or group or to != seat_here):
             raise ShipError('--handoff requires a local order addressed to the posting seat')
         if group and args.kind != 'order':
@@ -2293,7 +2303,7 @@ def cmd_post(args: argparse.Namespace) -> str:
             reference = lookup(store, args.re)
         message = (None if group else
                    store.prepare(args.kind, sender, to, body, re=reference or args.re, subject=args.subject,
-                                 due=args.due, speed=None if handoff else args.speed))
+                                 due=args.due, speed=None if handoff else args.speed, timer=timer))
         if handoff:
             # Reserve a normal order and id. The service files the marked drop under its existing checks.
             message = replace(message, speed=post.HANDOFF_SPEED)
@@ -2307,7 +2317,7 @@ def cmd_post(args: argparse.Namespace) -> str:
     if message is None:
         from . import group_post
         root, count = group_post.stage(ship, store, to, sender, body, re=args.re,
-                                        subject=args.subject, due=args.due, speed=args.speed)
+                                        subject=args.subject, due=args.due, speed=args.speed, timer=timer)
         return posted(root, f'group {to}', f'{count} body-identical copies · common id {root.id} · '
                       f'{delivery_note(ship, root.to)}')
     if message.sender == seat_here and message.re:

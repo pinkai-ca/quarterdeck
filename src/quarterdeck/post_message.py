@@ -7,12 +7,19 @@ message values and their exact typed forms.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Collection
 
 KINDS = ("order", "report", "question", "answer", "ack")
 REPLY_VERB = {"order": "report", "question": "answer"}
+
+
+def timer_unit(name: str) -> bool:
+    """A unit name or its stem, retained as a label. No unit lookup."""
+    return (isinstance(name, str) and 0 < len(name) <= 255 and name not in ('.', '..')
+            and re.fullmatch(r'(?:[A-Za-z0-9_.@:-]|\\x[0-9a-fA-F]{2})+', name) is not None)
 
 
 def short_of(message_id: str) -> str:
@@ -32,6 +39,7 @@ class Message:
     subject: str | None = None
     due: str | None = None
     speed: str | None = None
+    timer: str | None = field(default=None, metadata={"omit_if_none": True})
 
     @property
     def short(self) -> str:
@@ -44,6 +52,8 @@ class Message:
 
     def to_json(self) -> str:
         data = asdict(self)
+        if self.timer is None:
+            del data["timer"]  # preserve the exact bytes of every unmarked message
         data["from"] = data.pop("sender")
         data["at"] = self.at.isoformat()
         return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
@@ -53,6 +63,9 @@ class Message:
         data = json.loads(text)
         data["sender"] = data.pop("from")
         data["at"] = datetime.fromisoformat(data["at"])
+        if 'timer' in data and (data['sender'] != 'ship' or data['kind'] != 'order'
+                                or '@' in data['to'] or not timer_unit(data['timer'])):
+            raise ValueError('a timer must name the unit posting a local ship order')
         return cls(**data)
 
 
@@ -87,6 +100,8 @@ def _typed(messages: list[Message], *, second: Collection[str] = (), whole: bool
             header += f" · re {short_of(message.re)}"
         if message.subject:
             header += f" · {message.subject}"
+        if message.timer:
+            header += f" · timer {message.timer}"
         if message.due:
             header += f" · due {message.due}"
         footer = ""

@@ -158,7 +158,7 @@ def _copies(store: post.Store, group, root: post.Message, taken: set[str] | None
 
 def stage(ship: Ship, store: post.Store, group_name: str, sender: str, body: str,
           *, re: str | None = None, subject: str | None = None,
-          due: str | None = None, speed: str | None = None) -> tuple[post.Message, int]:
+          due: str | None = None, speed: str | None = None, timer: str | None = None) -> tuple[post.Message, int]:
     """A seat's group order: the root in its drop folder, and an intent beside it. Nothing is stored yet.
 
     A forward leaves the existing root where it is and writes only the intent. The service files both.
@@ -176,7 +176,8 @@ def stage(ship: Ship, store: post.Store, group_name: str, sender: str, body: str
             if not store.is_open(root):
                 raise ShipError('cannot start a group review of a closed order')
         else:
-            root = store.prepare('order', sender, group.lead, body, subject=subject, due=due, speed=speed)
+            # The lead's child orders are its own posts. Only the ship's root can name a timer.
+            root = store.prepare('order', sender, group.lead, body, subject=subject, due=due, speed=speed, timer=timer)
     if re is None:
         post.write_drop(ship.runtime, root)
     folder = post.drop_dir(ship.runtime, sender)
