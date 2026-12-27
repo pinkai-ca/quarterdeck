@@ -370,18 +370,20 @@ class Service:
                 driver = getattr(self, 'account_driver', None)
                 # The stop waits for the killed planner's exit within its one bound (accounting_slices.STOP_REAP).
                 accounting_closed = driver is None or driver.close(stopping=True) is True
+                from . import usage_poll
+                polls_closed = usage_poll.close(self)
             finally:
                 ledger_close_ms, ledger_closed = self._close_writable_ledger()
             if (unwound := getattr(stop, 'unwound', None)) is not None:
                 observations_closed = unwound(ledger_close_ms=ledger_close_ms)
                 # Every term must hold for the direct exit; the first that does not is named by its fixed word
-                # (shutdown.INCOMPLETE_WORDS) on the declined stop's one row. A usage poll, where one is added, is
-                # one more term here: ('usage-poll', its child's close).
+                # (shutdown.INCOMPLETE_WORDS) on the declined stop's one row. The usage poll's term is its children's
+                # close (usage_poll.close).
                 terms = (('not-received', getattr(stop, 'stop_ns', None) is not None),
                          ('deferred', not getattr(stop, 'stop_deferred', False)),
                          ('observations', observations_closed is True), ('accounting', bool(accounting_closed)),
                          ('ledger', bool(ledger_closed)), ('status-reader', bool(status_closed)),
-                         ('sample', bool(sample_closed)), ('store', store_closed),
+                         ('sample', bool(sample_closed)), ('store', store_closed), ('usage-poll', bool(polls_closed)),
                          ('journals', shutdown.journals_clear(self.runtime)))
                 self.shutdown_refusal = next((word for word, holds in terms if not holds), None)
                 self.shutdown_complete = self.shutdown_refusal is None
@@ -711,7 +713,7 @@ class Service:
     # Quotas' usage_reads triggers can delete usage_holds even on a successful read that leaves no hold.
     # The accounting driver reads and writes wall evidence, so the wall tables stay outside this set.
     NON_ACCOUNTING_TABLES = frozenset(('pools', 'usage_samples', 'usage_reads', 'usage_holds', 'usage_commit',
-                                       'usage_expired_access', 'usage_absent'))
+                                       'usage_expired_access', 'usage_absent', 'usage_polls'))
 
     @contextmanager
     def non_accounting(self, name):

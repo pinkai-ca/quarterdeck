@@ -40,7 +40,7 @@ OWNER_STILL_LIVE = 'stop-owner-still-live'
 # (Service.run), then the exit's own gates (exit_after_callbacks); 'unknown' only where no word can be named.
 EXIT_REFUSED = 'stop-exit-refused'
 INCOMPLETE_WORDS = ('not-received', 'deferred', 'observations', 'accounting', 'ledger', 'status-reader', 'sample',
-                    'store', 'journals')
+                    'store', 'usage-poll', 'journals')
 EXIT_WORDS = ('platform', 'status', 'threads', 'thread-exit-hooks', 'log-flush', 'callback', 'hook-changed', 'flush',
               'native-flush', 'lock-close')
 REFUSAL_WORDS = frozenset((*INCOMPLETE_WORDS, *EXIT_WORDS, 'unknown'))

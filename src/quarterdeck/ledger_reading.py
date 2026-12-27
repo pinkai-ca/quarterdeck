@@ -113,6 +113,11 @@ def collect(book: Ledger, ship: Ship | None = None, *, by: str | None = None, to
         item = window_reading(row, now)
         item["wall"] = any(w == row.label or w.startswith(row.label + " ·") for w in walls)
         windows.append(item)
+    if book.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_polls'").fetchone():
+        polls = [dict(pool=pool, started=started, retry_at=retry_at, error=error) for pool, started, retry_at, error
+                 in book.db.execute("SELECT pool,started,retry_at,error FROM usage_polls ORDER BY pool")]
+        if polls:
+            data["usage_polls"] = polls
     from .usage_forecast import collect as forecasts
     if ship is not None and (spends := key_spends(ship, book, now)):
         data["key_spends"] = spends
@@ -269,6 +274,9 @@ def render_pools(data: dict) -> list[str]:
     lines += data.get("key_spends", [])
     if data["usage_absent_reason"]:
         lines.append(data["usage_absent_reason"])
+    for poll in data.get("usage_polls", ()):
+        verdict = poll["error"] or "succeeded"
+        lines.append(f"{poll['pool']} status read at {poll['started']} · {verdict}")
     for attempt in data["usage_attempts"]:
         if skipped := skipped_access_read(attempt["error"]):
             lines.append(f"{attempt['pool']} latest usage attempt · {skipped}")

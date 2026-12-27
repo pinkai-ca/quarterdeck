@@ -87,6 +87,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `trusted_files.py` | where the files the service writes for a seat and trusts are kept: `runtime/trusted/<seat>`, which no jail can see, and their names |
 | `turn_failure.py` | recorded turn failures and open error holds: delivery obstructions, alarms, unsettled receipts and a human seat's operational metadata |
 | `output_limit.py` | a seat whose last turn stopped at its output limit with an order open: its status line and its one alarm to the systems seats, cleared when a new turn starts or the order closes |
+| `usage_poll.py` | the durable interval for active allowance reads, their child processes and the choice between a record observation and a provider observation |
 | `usage_cache.py` | the latest real reading of each usage window, and its last attempt |
 | `usage_forecast.py` | bounded weekly usage history, three-hour spending rates, exhaustion forecasts and once-per-period systems notifications |
 | `record_growth.py` | owned-pointer size sampling, a once-per-record half-size notice and growth warning, and the current forecast the status line asks on |
@@ -395,6 +396,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `opencode_staged.py` | dormant OpenCode batch binding, separate local route claims and independent readback of evidence |
 | `pi_editor.py` | pi's measured curly punctuation wraps in the whole composer, for the door |
 | `pi_release.py` | a disabled offline check of one standalone archive: both publisher digests must match the compressed bytes before a member is read, file bytes are hashed in chunks inside finite bounds taken from the measured layout, and a supplied label is not publisher signature verification; `offline_checked` does not admit a release, and the receipt says the TLS-only check does not include cooling or a digest recheck |
+| `allowance.py` | the Codex status request for a verified release, with a read-only subscription and a dated, normalized response |
 | `codex_usage.py` | Codex usage windows, from one snapshot dated by its record event |
 | `compactions.py` | a complete snapshot of the current record and its work frontier, for fresh readiness |
 | `grok_models.py` | Grok's model selection diagnostics and its cached model list, read only |

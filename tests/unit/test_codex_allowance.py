@@ -1,0 +1,393 @@
+"""Offline status observations, joined events and service scheduling. No native executable or network."""
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from email.message import Message
+from email.utils import format_datetime
+from io import BytesIO
+import json
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import ledger_reading, program_bundle, quota, usage_poll
+from quarterdeck.harness import allowance, codex_release, codex_usage
+from quarterdeck.harness.limits import Wall
+from quarterdeck.ledger import Ledger
+from quarterdeck.service import Service, ship_file_stamp
+from quarterdeck.ship import Pool, ProgramPin
+
+AT = datetime(2032, 1, 1, tzinfo=UTC)
+WEEK = int((AT + timedelta(days=7)).timestamp())
+
+
+def window(seconds=604800, used=42):
+    return dict(limit_window_seconds=seconds, used_percent=used, reset_at=WEEK)
+
+
+def record(at, used=30):
+    return codex_usage.snapshot(dict(primary=dict(window_minutes=10080, used_percent=used, resets_at=WEEK),
+                                     secondary=None), at)
+
+
+class Response:
+    def __init__(self, at=AT, status=200):
+        self.headers = Message()
+        self.headers['Date'] = format_datetime(at, usegmt=True)
+        self.status = status
+        self.slots = dict(primary_window=window(), secondary_window=None)
+
+    def getheader(self, key):
+        return self.headers.get(key)
+
+    def read(self, bound):
+        assert bound == allowance.LIMIT + 1
+        return json.dumps(dict(rate_limit=self.slots, other='unused')).encode()
+
+
+def test_exact_release_and_package_layout(tmp_path):
+    programs = tmp_path / 'runtime' / 'programs'
+    programs.mkdir(parents=True, mode=0o700)
+    bundle = programs / 'synthetic'
+    (bundle / 'bin').mkdir(parents=True, mode=0o700)
+    bundle.chmod(0o700)
+    entry = bundle / codex_release.ENTRY
+    entry.write_bytes(b'synthetic')
+    entry.chmod(0o500)
+    layout = bundle / 'codex-package.json'
+    target = 'x86_64-unknown-linux-musl'
+    layout.write_text(json.dumps(dict(entrypoint='bin/codex', version='0.177.1', target=target)))
+    layout.chmod(0o400)
+    digest = program_bundle.bundle_digest(bundle, codex_release.ENTRY)
+    claimed = programs / codex_release.bundle_name('0.177.1', target, digest)
+    bundle.rename(claimed)
+    pin = ProgramPin('codex', claimed / codex_release.ENTRY, digest, claimed)
+    ship = SimpleNamespace(program_pins={}, program_candidates={'codex': pin})
+    assert not allowance.measured(ship)
+    ship.program_pins['codex'] = pin
+    assert allowance.measured(ship)
+    newer = programs / codex_release.bundle_name('0.180.0', target, digest)
+    claimed.rename(newer)
+    ship.program_pins['codex'] = replace(pin, path=newer / codex_release.ENTRY, bundle=newer)
+    assert not allowance.measured(ship)
+
+
+@pytest.fixture
+def offline(tmp_path, monkeypatch):
+    pool = Pool('plan', 'openai', tmp_path)
+    auth = tmp_path / 'auth.json'
+    auth.write_text(json.dumps(dict(auth_mode='chatgpt', tokens=dict(access_token='example', account_id='sample'))))
+    auth.chmod(0o600)
+    calls = []
+    state = SimpleNamespace(response=Response(), pool=pool, auth=auth, calls=calls, change=lambda: None)
+
+    class Connection:
+        def __init__(self, host, timeout):
+            assert host == 'chatgpt.com' and timeout <= allowance.TIMEOUT
+
+        def request(self, method, path, headers):
+            calls.append((method, path))
+            assert headers == {'Authorization': 'Bearer example', 'ChatGPT-Account-Id': 'sample'}
+
+        def getresponse(self):
+            state.change()
+            return state.response
+
+        def close(self):
+            state.closed = True
+
+    monkeypatch.setattr(allowance.http.client, 'HTTPSConnection', Connection)
+    monkeypatch.setattr(allowance, 'datetime', SimpleNamespace(now=lambda tz: AT, fromisoformat=datetime.fromisoformat))
+    return state
+
+
+@pytest.mark.parametrize('status,error', [(200, None), (302, allowance.FAILED), (401, allowance.REFUSED),
+                                          (403, allowance.REFUSED), (429, allowance.FAILED)])
+def test_one_read_and_only_normalized_evidence(offline, status, error):
+    offline.response.status = status
+    offline.response.headers['Retry-After'] = '900'
+    before = allowance.generation(offline.pool)
+    result = allowance.read(offline.pool, lambda: True)
+    assert offline.calls == [('GET', '/backend-api/wham/usage')] and offline.closed
+    assert before == allowance.generation(offline.pool)
+    raw = json.dumps(result)
+    assert all(value not in raw for value in ('example', 'sample', 'unused'))
+    usage = allowance.decode(raw, offline.pool, AT, AT)
+    assert usage.error == error
+    if error:
+        assert usage.retry_after == 900 and not usage.windows
+    else:
+        assert usage.read_at == AT and usage.absent == ('5h',)
+        only, = usage.windows
+        assert only.bucket_name == allowance.STATUS and replace(only, bucket_name=None) == record(AT, 42).windows[0]
+
+
+@pytest.mark.parametrize('bad', ['missing', 'duplicate', 'fraction', 'reset', 'duration', 'date', 'future', 'bucket'])
+def test_unproved_snapshot_does_not_supply_room(offline, bad):
+    response = offline.response
+    slots = response.slots
+    if bad == 'missing':
+        del slots['secondary_window']
+    elif bad == 'duplicate':
+        slots['secondary_window'] = window()
+    elif bad == 'fraction':
+        slots['primary_window']['used_percent'] = True
+    elif bad == 'reset':
+        slots['primary_window']['reset_at'] = int(AT.timestamp())
+    elif bad == 'duration':
+        slots['primary_window']['limit_window_seconds'] = 604801
+    elif bad == 'date':
+        del response.headers['Date']
+    elif bad == 'future':
+        response.headers.replace_header('Date', format_datetime(AT + timedelta(seconds=1), usegmt=True))
+    else:
+        slots['limit_id'] = 'another'
+    assert allowance.read(offline.pool, lambda: True)['error'] == allowance.INVALID
+
+
+def test_full_window_survives_an_unproved_sibling_without_proving_room(offline):
+    offline.response.slots.update(primary_window=window(18000, 100), secondary_window=window(604800, 'unknown'))
+    result = allowance.read(offline.pool, lambda: True)
+    usage = allowance.decode(json.dumps(result), offline.pool, AT, AT)
+    assert usage.error == allowance.INVALID and not usage.absent
+    assert [(w.name, w.used) for w in usage.windows] == [('5h', 1), ('7d', None)]
+
+
+def test_explicit_null_and_window_duration_follow_the_record_reader(offline):
+    offline.response.slots.update(primary_window=window(18000, 0), secondary_window=window(604800, 95))
+    usage = allowance.decode(json.dumps(allowance.read(offline.pool, lambda: True)), offline.pool, AT, AT)
+    assert [(w.name, w.used) for w in usage.windows] == [('5h', 0), ('7d', .95)]
+
+
+@pytest.mark.parametrize('when', ['before', 'during', 'after'])
+def test_incomplete_or_changing_file_means_one_failure(offline, when):
+    def change():
+        offline.auth.write_text('{')
+
+    if when == 'before':
+        change()
+    if when == 'during':
+        offline.change = change
+    result = allowance.read(offline.pool, lambda: True)
+    if when == 'after':
+        change()
+    usage = allowance.decode(json.dumps(result), offline.pool, AT, AT)
+    assert usage.error == (allowance.UNAVAILABLE if when == 'before' else allowance.CHANGED)
+    assert not usage.windows and len(offline.calls) == int(when != 'before')
+
+
+class Child:
+    def __init__(self):
+        self.returncode = None
+        self.stdout = BytesIO()
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+    def finish(self, at=AT, used=42, error=None, retry=None):
+        slots = dict(primary=dict(window_minutes=10080, used_percent=used, resets_at=WEEK), secondary=None)
+        result = dict(error=error, retry=retry) if error else dict(at=at.isoformat(), slots=slots, generation=[1])
+        self.stdout = BytesIO(json.dumps(result).encode())
+        self.returncode = 0
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    state = SimpleNamespace(now=AT, children=[], events={}, logs=[])
+    ship = SimpleNamespace(file=tmp_path / 'ship.toml', folder=tmp_path, pools={'plan': Pool('plan', 'openai', tmp_path)})
+    ship.file.write_text('# synthetic')
+    path = tmp_path / 'ledger.sqlite'
+
+    def restart():
+        if hasattr(state, 'svc'):
+            state.svc.ledger.close()
+        state.svc = SimpleNamespace(ship=ship, ship_stamp=ship_file_stamp(ship), ledger=Ledger(path),
+                                    usage_read={}, usage_hold={}, usage_logged={}, resolved_seats=lambda: (),
+                                    log=lambda event, **fields: state.logs.append((event, fields)))
+
+    def start(args, **kwargs):
+        name = args[5]
+        with Ledger.reading(path) as other:
+            assert other.db.execute('SELECT error FROM usage_polls WHERE pool=?', (name,)).fetchone() == (usage_poll.PENDING,)
+        child = Child()
+        state.children.append(child)
+        return child
+
+    def tick(seconds=0):
+        state.now = AT + timedelta(seconds=seconds)
+        with Service.non_accounting(state.svc, 'refresh_usage'):
+            quota.refresh_declared(state.svc)
+
+    def records(service, pool, reader):
+        return state.events.get(pool.name, codex_usage.read([], state.now))
+
+    clock = SimpleNamespace(now=lambda tz=None: state.now, fromisoformat=datetime.fromisoformat)
+    monkeypatch.setattr(quota, 'datetime', clock)
+    monkeypatch.setattr(ledger_reading, 'datetime', clock)
+    monkeypatch.setattr(usage_poll, 'time', SimpleNamespace(monotonic=lambda: (state.now - AT).total_seconds()))
+    monkeypatch.setattr(usage_poll, 'subprocess', SimpleNamespace(Popen=start, DEVNULL=-3, PIPE=-1))
+    monkeypatch.setattr(allowance, 'generation', lambda pool: [1])
+    monkeypatch.setattr(quota, '_records', records)
+    state.tick, state.restart = tick, restart
+    restart()
+    yield state
+    state.svc.ledger.close()
+
+
+def test_idle_poll_nonblocking_no_turn_or_accounting_invalidation(world):
+    svc = world.svc
+    before = svc.ledger.db.total_changes
+    world.tick()
+    world.tick(1)
+    assert len(world.children) == 1 and not svc.ledger.db.in_transaction
+    world.children[0].finish()
+    world.tick(2)
+    assert svc.non_accounting_writes == svc.ledger.db.total_changes - before
+    assert svc.ledger.db.execute('SELECT COUNT(*) FROM turns').fetchone() == (0,)
+    world.tick(70)
+    data = ledger_reading.collect(svc.ledger)
+    assert len(data['windows']) == 1 and data['windows'][0]['age_seconds'] == 70
+    assert '42% used (Codex status)' in '\n'.join(ledger_reading.render(data))
+    assert svc.ledger.usage.absent(world.now) == {('plan', '5h')}
+    world.restart()
+    world.tick(301)
+    assert len(world.children) == 1
+    world.tick(302)
+    assert len(world.children) == 2
+
+
+def test_record_first_stale_replay_and_newer_recovery(world):
+    world.events['plan'] = record(AT)
+    world.tick()
+    assert not world.children
+    world.tick(300)
+    world.children[0].finish(world.now)
+    world.tick(301)
+    world.tick(361)
+    book = world.svc.ledger
+    row, = book.usage.rows('plan')
+    assert row.used == .42 and row.current(world.now) and row.read_at == (AT + timedelta(seconds=300)).isoformat()
+    assert book.usage.absent(world.now) == {('plan', '5h')}
+    world.events['plan'] = record(world.now, 50)
+    world.tick(421)
+    row, = book.usage.rows('plan')
+    assert row.used == .5 and row.bucket_name == allowance.RECORD
+    assert len(world.children) == 1
+
+
+@pytest.mark.parametrize('failure', [None, allowance.REFUSED])
+def test_new_event_during_request_wins_even_over_failure(world, failure):
+    world.tick()
+    world.events['plan'] = record(AT + timedelta(seconds=1), 75)
+    world.children[0].finish(error=failure)
+    world.tick(2)
+    row, = world.svc.ledger.usage.rows('plan')
+    assert row.used == .75 and row.current(world.now)
+    assert ledger_reading.collect(world.svc.ledger)['usage_polls'][0]['error'] == failure
+
+
+def test_newer_cached_event_wins_and_cannot_be_invalidated_by_old_replays(world):
+    world.tick()
+    book = world.svc.ledger
+    at = AT + timedelta(seconds=1)
+    book.record_usage('plan', record(at, 60))
+    world.events['plan'] = record(AT - timedelta(minutes=10))
+    world.children[0].finish()
+    world.tick(2)
+    world.tick(62)
+    only, = book.usage.rows()
+    assert only.used == .6 and only.read_at == at.isoformat() and only.current(world.now)
+    assert book.usage.absent(world.now) == {('plan', '5h')}
+
+
+def test_conflicting_tie_is_not_room(world):
+    world.tick()
+    world.events['plan'] = record(AT)
+    world.children[0].finish()
+    world.tick(1)
+    assert not world.svc.ledger.usage_known('plan')
+    assert usage_poll.CONFLICT in '\n'.join(ledger_reading.render(ledger_reading.collect(world.svc.ledger)))
+
+
+def test_failure_age_wall_restart_and_retry_hold_survive_record_checks(world):
+    world.events['plan'] = record(AT - timedelta(seconds=350), 100)
+    world.tick()
+    world.children[0].finish(error=allowance.REFUSED, retry=900)
+    world.tick(1)
+    world.tick(61)
+    book = world.svc.ledger
+    assert book.walled('plan', now=world.now)
+    data = ledger_reading.collect(book)
+    assert not data['windows'][0]['current'] and data['windows'][0]['age_seconds'] == 411
+    assert allowance.REFUSED in '\n'.join(ledger_reading.render(data))
+    world.events['plan'] = record(world.now, 55)
+    world.tick(121)
+    assert book.usage.rows('plan')[0].current(world.now)
+    world.restart()
+    world.tick(900)
+    assert len(world.children) == 1
+    world.tick(901)
+    assert len(world.children) == 2
+
+
+def test_interruption_and_wall_cannot_shorten_reservation(world):
+    world.tick()
+    world.restart()
+    world.tick(1)
+    book = world.svc.ledger
+    assert allowance.INTERRUPTED in '\n'.join(book.quota.usage_notes())
+    later = AT + timedelta(seconds=2)
+    book.quota.observe('synthetic', 'seat', 'plan', Wall('one', later, later + timedelta(hours=1)), later)
+    world.tick(3)
+    world.tick(314)
+    assert len(world.children) == 1
+    world.tick(315)
+    assert len(world.children) == 2
+
+
+def test_changed_declaration_or_timeout_cannot_publish(world):
+    world.tick()
+    world.children[0].finish()
+    world.svc.ship.file.write_text('# new declaration')
+    world.tick(1)
+    assert not world.svc.ledger.usage.rows('plan')
+    assert allowance.CHANGED in '\n'.join(world.svc.ledger.quota.usage_notes())
+    world.restart()
+    world.tick(301)
+    world.tick(320)
+    assert world.children[-1].returncode == -9
+    assert allowance.INTERRUPTED in '\n'.join(world.svc.ledger.quota.usage_notes())
+
+
+def test_two_plans_have_independent_jobs_and_key_has_none(world):
+    pools = world.svc.ship.pools
+    pools['other'] = Pool('other', 'openai', pools['plan'].config_dir / 'other')
+    pools['key'] = Pool('key', 'openai', api_key='keys:synthetic')
+    world.tick()
+    assert len(world.children) == 2
+    world.children[1].finish(used=88)
+    world.tick(1)
+    assert world.svc.ledger.pool_windows()[0][:3] == ('other', '7d', .88)
+    del pools['plan']
+    world.tick(2)
+    assert world.children[0].returncode == -9
+
+
+def test_failed_reservation_launches_nothing_and_failed_settlement_rolls_back(world):
+    book = world.svc.ledger
+    book.db.execute("CREATE TRIGGER fail BEFORE INSERT ON usage_polls BEGIN SELECT RAISE(ABORT,'fault'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        world.tick()
+    assert not world.children and not book.db.in_transaction
+    book.db.execute('DROP TRIGGER fail')
+    world.tick(60)
+    world.children[0].finish(world.now)
+    book.db.execute("CREATE TRIGGER fail BEFORE INSERT ON usage_reads BEGIN SELECT RAISE(ABORT,'fault'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        world.tick(61)
+    assert not book.pool_windows() and not book.db.in_transaction
+    assert book.db.execute('SELECT error FROM usage_polls').fetchone() == (usage_poll.PENDING,)

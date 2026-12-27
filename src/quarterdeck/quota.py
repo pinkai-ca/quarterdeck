@@ -256,6 +256,8 @@ class Quotas:
                     all_models INTEGER NOT NULL DEFAULT 0, evidence TEXT NOT NULL, error TEXT,
                     PRIMARY KEY (source, event));
                 CREATE TABLE IF NOT EXISTS usage_reads (pool TEXT PRIMARY KEY, at TEXT NOT NULL, error TEXT);
+                CREATE TABLE IF NOT EXISTS usage_polls (
+                    pool TEXT PRIMARY KEY, started TEXT NOT NULL, retry_at TEXT NOT NULL, error TEXT);
                 CREATE TABLE IF NOT EXISTS usage_holds (
                     pool TEXT PRIMARY KEY, retry_at TEXT, set_at TEXT NOT NULL, reason TEXT NOT NULL);
                 CREATE TRIGGER IF NOT EXISTS usage_hold_insert AFTER INSERT ON usage_reads
@@ -740,10 +742,25 @@ def read_usage(service, pool, reader) -> Usage | None:
         reconcile()  # a failed billing call can still have refreshed its sign-in
 
 
+def _records(service, pool, reader):
+    from .record_owner import launch_reader
+    from .seat import launch_pool_refusal
+    sources = []
+    for seat in service.resolved_seats():
+        launched = seat.launched()
+        if (launched is not None and launched.pool == pool.name and launch_pool_refusal(seat, launched) is None
+                and launch_reader(launched) == reader.name and seat.spec.harness == reader.name):
+            sources.append((seat.record(), launched.when))
+    return replace(reader.usage_from_records(sources, datetime.now(timezone.utc))
+                    or Usage((), datetime.now(timezone.utc), "provider usage unavailable"), called=False)
+
+
 def refresh_declared(service) -> None:
     """Adapters with background subscription reads run even with no active seat."""
-    from . import harness as harnesses
+    from . import harness as harnesses, usage_poll
+    from .harness import allowance
 
+    usage_poll.discard_removed(service)
     shared = {}
     for pool in service.ship.pools.values():
         if pool.kind != "subscription":
@@ -754,21 +771,17 @@ def refresh_declared(service) -> None:
             continue
         if not strict_ready(service, pool, reader):
             continue
-        if (not reader.background_usage or held(service, pool.name)
-                or not service.ledger.quota.due(pool.name, datetime.now(timezone.utc), reader.usage_interval)):
+        if not reader.background_usage or held(service, pool.name):
+            continue
+        if reader.usage_from_records is not None and allowance.supported(reader, pool):
+            usage_poll.refresh(service, pool, reader, datetime.now(timezone.utc),
+                               lambda: _records(service, pool, reader))
+            continue
+        if not service.ledger.quota.due(pool.name, datetime.now(timezone.utc), reader.usage_interval):
             continue
         key = reader.shared_usage_key(pool)
         if reader.usage_from_records is not None:
-            from .record_owner import launch_reader
-            sources = []
-            for seat in service.resolved_seats():
-                launched = seat.launched()
-                from .seat import launch_pool_refusal
-                if (launched is not None and launched.pool == pool.name and launch_pool_refusal(seat, launched) is None
-                        and launch_reader(launched) == reader.name and seat.spec.harness == reader.name):
-                    sources.append((seat.record(), launched.when))
-            usage = replace(reader.usage_from_records(sources, datetime.now(timezone.utc))
-                            or Usage((), datetime.now(timezone.utc), "provider usage unavailable"), called=False)
+            usage = allowance.from_record(reader, _records(service, pool, reader))
         else:
             usage = shared[key] if key is not None and key in shared else read_usage(service, pool, reader)
         if usage is None and getattr(reader, "strict_usage_interval", False):
