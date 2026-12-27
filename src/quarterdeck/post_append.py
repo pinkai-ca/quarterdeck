@@ -58,7 +58,9 @@ class DeliveryAppend:
         return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, routes), markers
 
     def _arm(self, store, message, text):
+        inventory = getattr(store, '_inventory', None)
         if (type(store) is not post.Store or store.dir != self.runtime / 'post' / 'store'
+                or inventory is not None and inventory.watched  # the kept inventory owns the cache meanwhile
                 or not post_dir.under_post(store.dir) or store._cache_at is None
                 or message.kind == 'ack' or not post_dir._plain_name(message.id)
                 or not fleet_post.component(message.sender) or not fleet_post.component(message.to)):

@@ -71,19 +71,27 @@ class Inputs:
             *self.projection, self.messages, *self.refusals.values(), self.folder, *self.outputs.values()))
 
 
-def inputs(service):
-    runtime = service.runtime
-    observe = Observation(runtime.parent)
-    roles = {name: getattr(spec, 'role', None) for name, spec in service.ship.seats.items()}
+def projection(runtime, observe=None):
+    """The projection's own inputs, each with its ancestors and age: the ship file, the post's import, addressed
+    and forwarded folders, and the journals of declared routes. The service's kept store inventory reads these
+    alone (post._Inventory)."""
+    observe = Observation(runtime.parent) if observe is None else observe
     # Forward declarations can reserve an undeclared old address's handoff too.
     journals = sorted(forward_post.declared(runtime))
-    projection = (
+    return (
         observe.stamp(runtime.parent / 'ship.toml'),
         *(observe.stamp(runtime / 'post' / name, directory=True) for name in PROJECTION_DIRECTORIES),
         *(observe.stamp(trusted_files.path(runtime, name, trusted_files.COMPACTION)) for name in journals),
     )
+
+
+def inputs(service):
+    runtime = service.runtime
+    observe = Observation(runtime.parent)
+    roles = {name: getattr(spec, 'role', None) for name, spec in service.ship.seats.items()}
+    projection_inputs = projection(runtime, observe)
     folder = runtime / 'post' / 'inbox'
-    return Inputs(roles, projection, observe.stamp(service.store.dir, directory=True),
+    return Inputs(roles, projection_inputs, observe.stamp(service.store.dir, directory=True),
                   {name: observe.stamp(trusted_files.path(runtime, name, trusted_files.REFUSAL)) for name in roles},
                   observe.stamp(folder, directory=True),
                   {name: observe.stamp(folder / f'{name}.md') for name in roles})
@@ -199,7 +207,11 @@ def refresh(service, sample):
     service.inbox_projection = None
     if (projection != prior_projection or before is None
             or not all(item.aged(started) for item in before.projection)):
-        service.store = post.Store(service.runtime)
+        old, factory = service.store, getattr(service, 'new_store', None)
+        service.store = factory() if callable(factory) else post.Store(service.runtime)
+        close = getattr(old, 'close', None)
+        if close is not None and old is not service.store:
+            close()  # a replaced store's kept inventory, if any, ends with its watch
         sample.replacement = replacement_cause(prior_projection, before, started)
 
     reuse = (monotonic < getattr(service, 'inbox_full_due', 0)

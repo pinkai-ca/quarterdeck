@@ -70,7 +70,9 @@ class DirectoryChanges:
             self.cause = file_watch.reason(stage, error.errno)
             self.close()
 
-    def names(self):
+    def names(self, *, others=None):
+        """The changed .json names, or None for a lost or overflowed watch. Given a list, OTHERS also receives
+        every other child name an event carried (a writer's temporary), for a reader that must explain a move."""
         if self.fd is None:
             return None
         names, lost = set(), False
@@ -110,6 +112,8 @@ class DirectoryChanges:
                         return None
                 elif name.endswith('.json'):
                     names.add(name)
+                elif others is not None:
+                    others.append(name)
         self.cause = file_watch.reason('drain')
         return None  # Continuous arrivals can prevent a complete drain.
 

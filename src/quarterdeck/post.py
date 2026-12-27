@@ -596,11 +596,302 @@ def _single_link(info):
     return type(count) is int and count == 1
 
 
+def _arrival_order(message: Message):
+    return message.at, message.id
+
+
+def _file_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode
+
+
+class _Inventory:
+    """The service's own store, kept proved complete across its filings and drains, taking in only changed names.
+
+    A watch on the store directory (post_index.DirectoryChanges) is made before a canonical read's stamp and listing
+    (arm); whatever it had reported is consumed there and forces that read to list. When that read listed the store,
+    nothing touched the directory during it, the path still names the watched directory at its stamp, the inventory
+    is complete and single-link, and the projection's own inputs (service_inbox.projection: the ship file, the
+    post's import, addressed and forwarded folders, with their ancestors) stood the same before and after it and are
+    aged, the read becomes the baseline (seeded); a reused older listing never does.
+    A later read takes in only the names the watch reports since (read). Each drain is bracketed by the path's
+    identity and stamps; an empty drain must leave the stamp as the baseline had it; and nothing is published, quiet
+    or changed, before a final drain is empty, the path's stamp is the same, the projection's inputs are unchanged and
+    aged, and the reading's names are complete. Anything else, at any step, is a canonical refresh that lists the
+    store whatever its stamp says: a lost or overflowed watch, a replaced directory, movement within a bracket, a
+    second name before the finish, a temporary alone, a removed, rewritten, linked or unreadable file, a declared
+    route, a young or changed projection input, a clock that went back. The baseline is invalidated before anything
+    that can fail and restored only by a publication; consumed names are never retried from it, and no certificate
+    survives a failed seed.
+
+    Publication builds new lists and mappings and assigns them at once; nothing a reading pass already holds is
+    changed, and a quiet read copies nothing. The watch never grants the time certificate: _cache_at is given only by
+    the canonical listing's own rule, so a quiet reading whose stamps have aged without one goes to that listing
+    once, and a quiet reading keeps a certificate it already had, unchanged. Where the watch is unsupported, or routes
+    are declared, the store reads canonically, aged reuse included, and nothing here forces a full read again.
+    """
+
+    def __init__(self, store: 'Store'):
+        self.store = store
+        self.runtime = store.dir.parent.parent
+        self.watch = None
+        self.armed = False
+        self.armed_context = None  # the projection's inputs as they stood when the watch was armed
+        self.baseline = None  # (cache, validated, imports, projection inputs): what was last published, apart
+        self.started = None  # the last seed's or publication's clock
+        self.retry_at = float('-inf')  # an unsupported watch is tried again only after the index's retry interval
+        self.copied = 0  # entries copied into new structures, for the cost's own measure
+        self.taken = 0  # names taken in by deltas
+
+    @property
+    def watched(self) -> bool:
+        return self.baseline is not None
+
+    def close(self) -> None:
+        self.baseline, self.armed = None, False
+        if self.watch is not None:
+            watch, self.watch = self.watch, None
+            watch.close()
+
+    def _lose(self) -> None:
+        """Every failed proof ends here: the next read lists the store, whatever its stamp says."""
+        self.close()
+        self.store._cache = None
+        self.store._cache_at = None
+
+    def arm(self) -> bool:
+        """Before a canonical read: make the watch, or drain it. True when that consumed a report or found the watch
+        lost, so that the read must list rather than reuse a certified stamp."""
+        self.armed, self.baseline, self.armed_context = False, None, None
+        try:
+            return self._arm()
+        except Exception:
+            self.close()  # an optional watch never changes the canonical read
+            return True
+
+    def _arm(self) -> bool:
+        from .forward_post import declared
+        consumed = False
+        if declared(self.runtime):
+            self.close()  # routes preclude it: canonical, as before
+            return False
+        if self.watch is not None:
+            others = []
+            names = self.watch.names(others=others)
+            if names is None:
+                self.close()
+                consumed = True
+            elif names or others:
+                consumed = True
+        if self.watch is None:
+            if time.monotonic() < self.retry_at:
+                return consumed
+            from .post_index import WATCH_RETRY_SECONDS, DirectoryChanges
+            try:
+                descriptor = post_dir.open_directory(self.store.dir, create=False)
+            except FileNotFoundError:
+                return consumed
+            try:
+                info = os.fstat(descriptor)
+                watch = DirectoryChanges(descriptor, (info.st_dev, info.st_ino))
+            finally:
+                os.close(descriptor)
+            if watch.fd is None:
+                self.retry_at = time.monotonic() + WATCH_RETRY_SECONDS
+                return consumed
+            self.watch = watch
+        self.armed_context = self._projection()  # before the listing: a change during it forbids the seed
+        self.armed = True
+        return consumed
+
+    def _path(self):
+        """The store path's own identity and times, only while it names the watched directory."""
+        info = post_dir.metadata(self.store.dir)
+        if (info is None or not stat.S_ISDIR(info.st_mode) or self.watch is None
+                or (info.st_dev, info.st_ino) != self.watch.identity):
+            return None
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+    def _bracket(self):
+        """One drain between two readings of the path: the names, whether anything else stirred, the stamp."""
+        before = self._path()
+        if before is None:
+            return None
+        others = []
+        names = self.watch.names(others=others)
+        if names is None or self._path() != before:
+            return None  # lost, overflowed, or moved within the bracket
+        return names, bool(others), before
+
+    def _projection(self):
+        from .service_inbox import projection
+        return projection(self.runtime)
+
+    @staticmethod
+    def _aged(context, started) -> bool:
+        now = time.time_ns()
+        return all(item.aged(started) and item.changed <= now for item in context)
+
+    def _context(self, context, started) -> bool:
+        """The projection's own inputs, unwatched: no declared route, unchanged since the baseline, all aged."""
+        from .forward_post import declared
+        return not declared(self.runtime) and self._projection() == context and self._aged(context, started)
+
+    def _finish(self, stamp, context, started) -> bool:
+        """Before any publication: a final empty drain at the same stamp, the projection again, complete names."""
+        final = self._bracket()
+        return (final is not None and not final[0] and not final[1] and final[2] == stamp
+                and self._context(context, started) and reading_names_complete())
+
+    def seeded(self, started: int, *, listed: bool) -> None:
+        """After a canonical read: keep it as the baseline only if it listed the store under this watch, nothing
+        stirred during it, the projection's inputs stood the same before and after it, and it is proved. Whatever
+        else, no certificate it leaves can stand for a change the watch reported or lost."""
+        if not self.armed:
+            return
+        self.armed = False
+        armed_context, self.armed_context = self.armed_context, None
+        store = self.store
+        try:
+            others = []
+            names = self.watch.names(others=others)
+            if names is None or names or others:
+                if names is None:
+                    self.close()
+                store._cache_at = None  # what stirred is consumed: the next read lists again
+                return
+            cache = store._cache
+            if (not listed or cache is None or not store._validated_complete or not store._single_links
+                    or not reading_names_complete()):
+                return  # a reused older listing, or one that cannot establish a negative, seeds nothing
+            if self._path() != cache[0][:4]:
+                self.close()
+                store._cache_at = None
+                return
+            from .forward_post import stamp as projection_stamp
+            context = self._projection()
+            if (context != armed_context
+                    or projection_stamp(self.runtime, canonical=True) != cache[0][4]):
+                store._cache_at = None  # the projection moved during the read: never a seed, nor a certificate
+                return
+            if (not self._aged(context, started) or self.started is not None and started < self.started):
+                return
+        except Exception:
+            self.close()
+            store._cache_at = None
+            return
+        self.baseline, self.started = (cache, store._validated, store._imports, context), started
+
+    def read(self, cached_at):
+        """The kept inventory with only the reported names taken in, or None for the canonical read."""
+        baseline, self.baseline = self.baseline, None  # invalidated first; only a publication restores it
+        if baseline is None:
+            return None
+        try:
+            kept = self._read(baseline, cached_at)
+        except Exception:
+            kept = None  # the canonical read meets whatever is real, and raises it there as before
+        if kept is None:
+            self._lose()
+        return kept
+
+    def _read(self, baseline, cached_at):
+        cache, validated, imports, context = baseline
+        started = time.time_ns()
+        if self.watch is None or started < self.started:
+            return None
+        first = self._bracket()
+        if first is None or not self._context(context, started):
+            return None
+        names, others, stamp = first
+        if not names:
+            if others or stamp != cache[0][:4]:
+                return None  # a temporary alone, or a move nothing explains
+            return self._quiet(baseline, cached_at, started, stamp)
+        built = self._delta(cache, validated, imports, names, started)
+        if built is None or not self._finish(stamp, context, started):
+            return None  # not quiet at the finish: canonical, no retry from the old baseline
+        messages, replies, validated, imports = built
+        self._publish(((*stamp, cache[0][4]), messages, replies), validated, imports, context, started)
+        self.taken += len(names)
+        return messages, replies
+
+    def _publish(self, cache, validated, imports, context, started, cached_at=None) -> None:
+        store = self.store
+        store._validated, store._imports = validated, imports
+        store._validated_complete = store._single_links = True
+        store._validated_context = (cache[0][0], cache[0][1], cache[0][4])
+        store._cache, store._cache_at = cache, cached_at
+        self.baseline, self.started = (cache, validated, imports, context), started
+
+    def _quiet(self, baseline, cached_at, started, stamp):
+        """Nothing changed: the baseline again, unchanged and uncopied, after its own final drain."""
+        cache, validated, imports, context = baseline
+        if cached_at is not None and self.store._cache is cache and cached_at <= started:
+            certified = cached_at  # certified before by the listing rule, and still the very same reading
+        else:
+            newest = max(stamp[2], stamp[3], *(max(item[-2:]) for item in cache[0][4] if item is not None),
+                         *(item.changed for item in context))
+            if newest + POST_TIMESTAMP_TICK_NS < started:
+                return None  # aged without a certificate: the canonical listing gives it, by its own rule
+            certified = None
+        if not self._finish(stamp, context, started):
+            return None
+        self._publish(cache, validated, imports, context, started, certified)
+        return cache[1], cache[2]
+
+    def _message(self, path, record):
+        from .fleet_post import local_view, stable_bytes
+        store = self.store
+        if record is None:
+            text = store._read_body(path, post_dir.read_text)
+            return local_view(self.runtime, Message.from_json(text), imported=None)
+        data = store._read_body(path, stable_bytes)
+        return local_view(self.runtime, Message.from_json(data.decode('utf-8')), data=data, imported=record)
+
+    def _delta(self, cache, validated, imports, names, started):
+        """New structures with exactly the reported names inserted, or None at the first doubt."""
+        from bisect import insort
+        from .fleet_post import provenance, unrouted
+        store = self.store
+        local = unrouted(self.runtime)
+        messages, replies = list(cache[1]), dict(cache[2])
+        validated, imports = dict(validated), dict(imports)
+        self.copied += len(messages) + len(replies) + len(validated) + len(imports)
+        for name in sorted(names):
+            path = store.dir / name
+            if not post_dir._plain_name(name) or name in validated:
+                return None  # a held file touched, or a name not plain: immutability doubted
+            info = post_dir.metadata(path)
+            if (info is None or not stat.S_ISREG(info.st_mode) or not _single_link(info)
+                    or max(info.st_mtime_ns, info.st_ctime_ns) > time.time_ns()):
+                return None  # removed, linked, not a file, or from the future
+            record = None if local is not None and local(path.stem) else provenance(self.runtime, path.stem)
+            message = self._message(path, record)
+            after = post_dir.metadata(path)
+            if after is None or _file_identity(after) != _file_identity(info) or name != f'{message.id}.json':
+                return None
+            checked = time.time_ns()
+            changed = max(info.st_mtime_ns, info.st_ctime_ns)
+            certified = started if changed + POST_TIMESTAMP_TICK_NS < started <= checked else None
+            validated[name] = (_file_identity(info), record, message, certified)
+            imports[path.stem] = record
+            insort(messages, message, key=_arrival_order)
+            if message.re:
+                thread = list(replies.get(message.re, ()))
+                self.copied += len(thread)
+                insort(thread, message, key=_arrival_order)
+                replies[message.re] = thread
+        return messages, replies, validated, imports
+
+
 class Store:
     """Every message of a ship, one immutable file each."""
 
-    def __init__(self, runtime: Path):
+    def __init__(self, runtime: Path, *, inventory: bool = False):
         self.dir = runtime / "post" / "store"
+        # The service's own store alone keeps a watched inventory across its filings and drains (_Inventory);
+        # every other Store reads as before.
+        self._inventory = _Inventory(self) if inventory else None
         self._cache: tuple[tuple[object, ...], list[Message], dict[str, list[Message]]] | None = None
         self._cache_at: int | None = None
         self._validated: dict[str, tuple[tuple[int, ...], object, Message, int | None]] = {}
@@ -939,6 +1230,16 @@ class Store:
             else:
                 self._cache_at = cached_at
             return self._cache[1], self._cache[2]
+        inventory = self._inventory
+        if inventory is not None:
+            kept = inventory.read(cached_at)
+            if kept is not None:
+                return kept
+            if self._cache is None:
+                cached_at = None  # a lost inventory forces the listing below, never a stale stamp's reuse
+            if inventory.arm():  # its watch exists before the stamp and the listing below
+                cached_at = None  # what it had reported is consumed: this read lists
+            before = self._cache
         try:
             descriptor = post_dir.open_directory(self.dir, create=False)
         except FileNotFoundError:
@@ -1000,6 +1301,8 @@ class Store:
                     self._cache_at = started
             else:
                 self._cache_at = cached_at
+            if inventory is not None:
+                inventory.seeded(started, listed=self._cache is not before)
             return self._cache[1], self._cache[2]
         finally:
             os.close(descriptor)
@@ -1032,6 +1335,11 @@ class Store:
     def inventory_complete(self) -> bool:
         """Whether the last canonical store reading can establish negative evidence."""
         return self._validated_complete
+
+    def close(self) -> None:
+        """Close the kept inventory's watch, if this store keeps one; the store reads canonically afterwards."""
+        if self._inventory is not None:
+            self._inventory.close()
 
     def reply_inventory_complete(self):
         """The reader supplying this pass must have seen the whole store to prove a receipt."""

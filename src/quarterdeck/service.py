@@ -176,7 +176,8 @@ class Service:
         self.ship, self.tmux = ship, tmux
         self.ship_stamp = None  # the ship file's identity as this pass's load read it; None: not loaded by a pass
         self.runtime = ship.runtime
-        self.store = Store(self.runtime)
+        self.store_inventory = False  # run() keeps the service's own store inventory; a constructed service does not
+        self.store = self.new_store()
         from .fleet_post import ExportWorklist
         self.fleet_exports = ExportWorklist()
         self.inbox_certificate = None  # a new service always renders its first inbox pass
@@ -243,6 +244,18 @@ class Service:
         self.earlier_installer: tuple[int, str] | None = None  # an earlier-code installer that started this service
         self.legacy_lock: int | None = None  # the earlier service lock, held for that installer until it exits
 
+    def new_store(self) -> Store:
+        """The service's own store, wherever it is made or replaced (service_inbox.refresh): from run() on, one that
+        keeps its proved inventory across filings and drains (post._Inventory)."""
+        return Store(self.runtime, inventory=bool(getattr(self, 'store_inventory', False)))
+
+    def replace_store(self) -> None:
+        """A new store from the factory; the replaced one's watch is closed."""
+        old, self.store = getattr(self, 'store', None), self.new_store()
+        close = getattr(old, 'close', None)
+        if close is not None and old is not self.store:
+            close()
+
     def run(self) -> None:
         self.shutdown_complete = False
         from . import disposable_lease, pool_fence
@@ -256,6 +269,8 @@ class Service:
             self.legacy_lock = servicectl.hold_legacy(self.runtime)
         servicectl.acknowledge(self.runtime, self.copy_identity, self.copy_start_token)
         self.log("start", pid=os.getpid())
+        self.store_inventory = True
+        self.replace_store()
         self.clean_server_environment()
         self.move_seat_files()
         (self.runtime / SEAT_HOLDS).unlink(missing_ok=True)  # an earlier service's holds are its own; this one observes anew
@@ -329,6 +344,10 @@ class Service:
                         arrival_status.update(watch_status())
                     self.timings().publish(self.log)
         finally:
+            try:
+                getattr(self.store, 'close', lambda: None)()
+            except Exception:  # its watch's descriptor alone; the shutdown goes on
+                pass
             try:
                 status_closed = self.status_reader is None or self.status_reader.close()
                 arrival_status.clear()

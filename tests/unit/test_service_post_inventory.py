@@ -1,0 +1,788 @@
+"""The service's kept store inventory: every read equals the canonical one, and its cost no longer follows the store.
+
+Costs are counted, never timed: listings of the store and the entries they stat, every stat call, every body read,
+every read of the store, and every entry the inventory copies. Clocks are controlled the way the store's own tests
+control them: an aged store reads a clock several ticks ahead; a young one reads the real clock, with the projection's
+own inputs aged separately where a case needs them aged.
+"""
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from quarterdeck import post, post_append, post_index
+from .test_delivery_notice_eligibility import accepted_once, crew, delivery  # noqa: F401 - fixtures
+from .test_delivery_reading import human_delivery  # noqa: F401 - fixture
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+SEAT = 'seat-synthetic'
+REAL_AGED = post._Inventory._aged  # before any test ages the projection's inputs separately
+OTHER = 'other-synthetic'
+ISSUER = 'issuer-synthetic'
+
+
+class Counts:
+    """What one stretch of work cost, in the test's own thread."""
+
+    FIELDS = ('listings', 'listed', 'stats', 'bodies', 'appended', 'reads', 'checkpoints', 'drains')
+
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.thread = threading.get_ident()
+        self.reset()
+
+    def reset(self):
+        for name in self.FIELDS:
+            setattr(self, name, 0)
+
+    def mine(self):
+        return threading.get_ident() == self.thread
+
+    def taken(self):
+        return {name: getattr(self, name) for name in self.FIELDS}
+
+
+@pytest.fixture
+def counted(monkeypatch):
+    """Install the counters on a store folder; returns a function that makes them."""
+    from quarterdeck.service import Service
+    made = []
+    listing, read_body, load = post.post_dir.list_children, post.Store._read_body, post.Store._load_current
+    read_bytes = post.post_dir.read_bytes
+    stats = {name: getattr(os, name) for name in ('stat', 'lstat', 'fstat')}
+    checkpoints = {name: getattr(Service, name) for name in ('mail_checkpoint', 'act_checkpoint')}
+    drain = Service.drain_deliveries
+
+    def listed(folder, *args, **kwargs):
+        found = listing(folder, *args, **kwargs)
+        for counts in made:
+            if counts.mine() and Path(folder) == counts.folder and kwargs.get('with_stat'):
+                counts.listings += 1
+                counts.listed += len(found)
+        return found
+
+    def body(self, path, read):
+        for counts in made:
+            if counts.mine() and Path(path).parent == counts.folder:
+                counts.bodies += 1
+        return read_body(self, path, read)
+
+    def loaded(self):
+        for counts in made:
+            if counts.mine() and self.dir == counts.folder:
+                counts.reads += 1
+        return load(self)
+
+    def appended(path, *args, **kwargs):  # the append's own rereads (_unchanged), outside Store._read_body
+        for counts in made:
+            if counts.mine() and Path(path).parent == counts.folder:
+                counts.bodies += 1
+                counts.appended += 1
+        return read_bytes(path, *args, **kwargs)
+
+    def checkpoint(real):
+        def call(self, *args, **kwargs):
+            for counts in made:
+                if counts.mine():
+                    counts.checkpoints += 1
+            return real(self, *args, **kwargs)
+        return call
+
+    def drained(self, *args, **kwargs):
+        hinted = len(getattr(self, 'filed_recipients', None) or ())
+        try:
+            return drain(self, *args, **kwargs)
+        finally:
+            if len(getattr(self, 'filed_recipients', None) or ()) < hinted:
+                for counts in made:
+                    if counts.mine():
+                        counts.drains += 1  # a drain that took a hinted address
+
+    def stat_call(real):
+        def call(*args, **kwargs):
+            for counts in made:
+                if counts.mine():
+                    counts.stats += 1
+            return real(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(post.post_dir, 'list_children', listed)
+    monkeypatch.setattr(post.Store, '_read_body', body)
+    monkeypatch.setattr(post.Store, '_load_current', loaded)
+    monkeypatch.setattr(post.post_dir, 'read_bytes', appended)
+    for name, real in checkpoints.items():
+        monkeypatch.setattr(Service, name, checkpoint(real))
+    monkeypatch.setattr(Service, 'drain_deliveries', drained)
+    for name, real in stats.items():
+        monkeypatch.setattr(os, name, stat_call(real))
+
+    def make(folder):
+        counts = Counts(folder)
+        made.append(counts)
+        return counts
+
+    return make
+
+
+def aged_clock(monkeypatch):
+    """Every stamp reads as older than the tick: a clock several ticks ahead, for the store and the append alike."""
+    def later():
+        return time.time_ns() + 5 * post.POST_TIMESTAMP_TICK_NS
+    monkeypatch.setattr(post_append, 'time', SimpleNamespace(time_ns=later))
+    monkeypatch.setattr(post, 'time', Mock(wraps=time, time_ns=later))
+
+
+def aged_context(monkeypatch):
+    """The projection's own inputs aged separately, the store left young: they must still be unchanged."""
+    real = post._Inventory._aged
+
+    def aged(context, started):
+        return real(context, started + 10 * post.POST_TIMESTAMP_TICK_NS)
+    monkeypatch.setattr(post._Inventory, '_aged', staticmethod(aged))
+
+
+def projection_folders(runtime):
+    """Each projection folder present, so that each input is its own folder's time, not the post folder's."""
+    for name in ('imports', 'addressed', 'forwarded'):
+        (runtime / 'post' / name).mkdir(parents=True, exist_ok=True)
+
+
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
+    folder = tmp_path / 'ship-synthetic' / 'runtime'  # the production layout: the store's canonical reader
+    projection_folders(folder)
+    aged_context(monkeypatch)
+    return folder
+
+
+def file(runtime, to=SEAT, body='Synthetic work', kind='order', sender=ISSUER, **fields):
+    return post.Store(runtime).new(kind, sender, to, body, **fields)
+
+
+def canonical(runtime):
+    """A fresh Store's own reading: the reference every kept reading must equal. It runs in a thread of its own,
+    so that the counters, which count the test's own thread, never count the reference."""
+    out = []
+
+    def read():
+        messages, replies = post.Store(runtime)._loaded()
+        out.append(([m.id for m in messages], {k: [m.id for m in v] for k, v in replies.items()}))
+
+    thread = threading.Thread(target=read)
+    thread.start()
+    thread.join(60)
+    [result] = out
+    return result
+
+
+def kept(store):
+    messages, replies = store._loaded()
+    return [m.id for m in messages], {k: [m.id for m in v] for k, v in replies.items()}
+
+
+def seeded(runtime, filler=1):
+    for n in range(filler):
+        file(runtime, OTHER, f'Synthetic filler {n}')
+    store = post.Store(runtime, inventory=True)
+    store.all()
+    assert store._inventory.watched, 'a quiet, complete canonical read is the baseline'
+    return store
+
+
+# -- the store alone ------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('inventory', [True, False], ids=['kept', 'canonical'])
+def test_one_filing_costs_the_same_whatever_the_store_size(runtime, counted, inventory):
+    file(runtime, OTHER, 'Synthetic first')
+    store = post.Store(runtime, inventory=inventory)
+    store.all()
+    counts = counted(store.dir)
+    measured = []
+    for more in (10, 40):
+        for n in range(more):
+            file(runtime, OTHER, f'Synthetic filler {more} {n}')
+        store.all()  # takes the filler in
+        copied = store._inventory.copied if inventory else 0
+        new = file(runtime)
+        counts.reset()
+        store.all()  # the one read that takes the filing in
+        measured.append(dict(counts.taken(), copied=(store._inventory.copied - copied) if inventory else 0))
+        assert kept(store) == canonical(runtime) and new.id in {m.id for m in store.all()}
+    print('per filing, smaller then larger store:', json.dumps(measured))
+    small, large = measured
+    if inventory:
+        assert small['listings'] == large['listings'] == 0 and small['listed'] == large['listed'] == 0
+        assert small['bodies'] == large['bodies'] == 1
+        assert small['stats'] == large['stats'], 'a kept read stats nothing per stored file'
+        assert small['copied'] < large['copied']  # the stated cost: one copy of the structures per delta
+    else:
+        assert small['listings'] == large['listings'] == 1  # young: every read lists again
+        assert large['listed'] == small['listed'] + 41  # the 40 filler and the first filing
+
+
+def test_quiet_reads_list_nothing_and_copy_nothing(runtime, counted):
+    store = seeded(runtime, filler=5)
+    counts = counted(store.dir)
+    first = store._loaded()[0]
+    copied = store._inventory.copied
+    for _ in range(3):
+        assert store._loaded()[0] is first
+    assert counts.listings == 0 and counts.bodies == 0 and store._inventory.copied == copied
+
+
+def test_the_time_certificate_keeps_real_aging(runtime, counted, monkeypatch):
+    store = seeded(runtime)
+    new = file(runtime)
+    store.all()
+    assert store._inventory.watched and store._cache_at is None, 'a young delta grants no time certificate'
+    assert store.proved_inventory() is None
+    aged_clock(monkeypatch)
+    counts = counted(store.dir)
+    store.all()
+    assert counts.listings == 1, 'young files, once aged, are certified by the canonical listing rule'
+    assert store._cache_at is not None and new.id in {m.id for m in store.proved_inventory()}
+    assert store._inventory.watched
+    counts.reset()
+    copied = store._inventory.copied
+    store.all()
+    assert counts.listings == 0 and counts.bodies == 0 and store._inventory.copied == copied
+    assert store._cache_at is not None, 'a quiet read keeps the certificate it had'
+
+
+def test_a_lost_watch_forces_a_listing_and_a_new_seed(runtime, counted, monkeypatch):
+    store = seeded(runtime, filler=3)
+    file(runtime)
+    monkeypatch.setattr(store._inventory.watch, 'names', lambda **kwargs: None)
+    counts = counted(store.dir)
+    assert kept(store) == canonical(runtime)
+    assert counts.listings == 1, 'a lost watch is a listing, never a stale stamp'
+    assert store._inventory.watched, 'the listing seeds a new watch'
+    file(runtime, body='Synthetic second')
+    counts.reset()
+    store.all()
+    assert counts.listings == 0 and kept(store) == canonical(runtime)
+
+
+def test_an_unsupported_watch_reads_canonically_with_aged_reuse(runtime, counted, monkeypatch):
+    class Unsupported(post_index.DirectoryChanges):
+        def __init__(self, directory, identity):
+            self.identity, self.fd, self.cause = identity, None, 'unsupported'
+
+    monkeypatch.setattr(post_index, 'DirectoryChanges', Unsupported)
+    file(runtime)
+    aged_clock(monkeypatch)
+    store = post.Store(runtime, inventory=True)
+    counts = counted(store.dir)
+    store.all()
+    assert counts.listings == 1 and not store._inventory.watched
+    reads = counts.taken()
+    for _ in range(3):
+        store.all()
+    assert counts.listings == reads['listings'] and counts.bodies == reads['bodies'], 'aged reuse, no forced reads'
+
+
+def test_a_second_name_during_a_delta_under_a_same_stamp_is_canonical(runtime, counted, monkeypatch):
+    store = seeded(runtime, filler=2)
+    base = store._cache[0]
+    real_metadata = post.post_dir.metadata
+
+    def coarse(path, *args, **kwargs):
+        info = real_metadata(path, *args, **kwargs)
+        if info is not None and Path(path) == store.dir:  # a filesystem whose directory time did not move
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                                   st_mtime_ns=base[2], st_ctime_ns=base[3])
+        return info
+
+    monkeypatch.setattr(post.post_dir, 'metadata', coarse)
+    first = file(runtime)
+    second = []
+    message = post._Inventory._message
+
+    def reading(self, path, record):
+        if not second:
+            second.append(file(runtime, body='Synthetic second'))  # lands while the delta is under way
+        return message(self, path, record)
+
+    monkeypatch.setattr(post._Inventory, '_message', reading)
+    counts = counted(store.dir)
+    ids, _ = kept(store)
+    assert counts.listings == 1, 'not quiet at the finish: canonical, no retry'
+    assert ids == canonical(runtime)[0] and {first.id, second[0].id} <= set(ids)
+
+
+def test_a_temporary_alone_is_canonical(runtime, counted):
+    store = seeded(runtime)
+    (store.dir / post.post_dir.temporary_name('ord-20320405-0000-synthetic-zzzzaa.json')).write_text('{')
+    counts = counted(store.dir)
+    assert kept(store) == canonical(runtime)
+    assert counts.listings == 1
+
+
+def test_a_failure_halfway_keeps_the_published_view(runtime, counted, monkeypatch):
+    store = seeded(runtime, filler=2)
+    held = store._loaded()[0]
+    before = [m.id for m in held]
+    file(runtime)
+    file(runtime, body='Synthetic second')
+    calls = []
+    message = post._Inventory._message
+
+    def failing(self, path, record):
+        calls.append(path)
+        if len(calls) == 2:
+            raise ValueError('synthetic failure halfway through a delta')
+        return message(self, path, record)
+
+    monkeypatch.setattr(post._Inventory, '_message', failing)
+    counts = counted(store.dir)
+    assert kept(store) == canonical(runtime)
+    assert counts.listings == 1 and len(calls) == 2
+    assert [m.id for m in held] == before, 'the view already published is never changed'
+
+
+def test_a_suspended_view_and_its_indexes_are_unchanged_by_a_delta(runtime):
+    store = seeded(runtime, filler=2)
+    first = store.all()[0]
+    with post.reading_pass(store=store):
+        messages, replies = store._loaded()
+        ids, threads = [m.id for m in messages], {k: list(v) for k, v in replies.items()}
+        assert store.get(first.id) == first  # the index is built on this view
+        shorts = store._shorts()
+        with post.suspend_reading():  # a checkpoint inside the pass
+            new = file(runtime)
+            assert new.id in {m.id for m in store.all()}
+        assert [m.id for m in messages] == ids and {k: list(v) for k, v in replies.items()} == threads
+        assert new.short not in shorts, 'a held index is never changed in place'
+        assert store.get(new.id).id == new.id and new.short in store._shorts()  # no stale index after it
+    assert [m.id for m in store.for_seat(SEAT)][-1] == new.id
+
+
+def test_a_second_name_during_a_quiet_finish_under_a_same_stamp_is_canonical(runtime, counted, monkeypatch):
+    store = seeded(runtime, filler=2)
+    base = store._cache[0]
+    real_metadata = post.post_dir.metadata
+
+    def coarse(path, *args, **kwargs):
+        info = real_metadata(path, *args, **kwargs)
+        if info is not None and Path(path) == store.dir:
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                                   st_mtime_ns=base[2], st_ctime_ns=base[3])
+        return info
+
+    monkeypatch.setattr(post.post_dir, 'metadata', coarse)
+    landed = []
+    context = post._Inventory._context
+
+    def checking(self, projection, started):
+        if not landed:
+            landed.append(file(runtime, body='Synthetic quiet-finish arrival'))  # after the first, quiet drain
+        return context(self, projection, started)
+
+    monkeypatch.setattr(post._Inventory, '_context', checking)
+    counts = counted(store.dir)
+    ids, _ = kept(store)
+    assert landed and counts.listings == 1, 'the final drain was not empty: canonical'
+    assert landed[0].id in ids and ids == canonical(runtime)[0]
+
+
+def test_every_kept_read_equals_the_canonical_one(runtime):
+    store = seeded(runtime, filler=3)
+    orders = []
+    for n in range(8):
+        to = SEAT if n % 2 else OTHER
+        orders.append(file(runtime, to, f'Synthetic step {n}'))
+        if n % 3 == 2:
+            file(runtime, ISSUER, f'Synthetic reply {n}', kind='report', sender=orders[-2].to, re=orders[-2].id)
+        assert kept(store) == canonical(runtime)
+        assert store._inventory.watched
+    assert store._validated_complete and store._single_links
+
+
+def test_a_young_projection_input_is_canonical(runtime, counted, monkeypatch):
+    store = seeded(runtime)
+    monkeypatch.setattr(post._Inventory, '_aged', staticmethod(REAL_AGED))  # this case ages nothing separately
+    os.utime(runtime / 'post' / 'imports')  # an unwatched projection input changes
+    file(runtime)
+    counts = counted(store.dir)
+    assert kept(store) == canonical(runtime)
+    assert counts.listings == 1 and not store._inventory.watched
+
+
+def test_a_filing_after_a_read_in_a_pass_is_in_the_next_read(runtime, counted):
+    store = seeded(runtime)
+    with post.reading_pass(store=store):
+        before = [m.id for m in store._loaded()[0]]
+        new = file(runtime)
+        assert [m.id for m in store._loaded()[0]] == before  # the pass keeps its one view
+    counts = counted(store.dir)
+    assert new.id in {m.id for m in store.all()}
+    assert counts.listings == 0 and counts.bodies == 1
+
+
+def bare_runtime(tmp_path, monkeypatch, folders=('imports', 'addressed')):
+    """The ship's own shape: imports and addressed present, no forwarded folder."""
+    runtime = tmp_path / 'ship-synthetic' / 'runtime'
+    for name in folders:
+        (runtime / 'post' / name).mkdir(parents=True, exist_ok=True)
+    aged_context(monkeypatch)
+    return runtime
+
+
+def test_with_no_forwarded_folder_a_change_of_the_post_folder_is_one_canonical_read(tmp_path, monkeypatch, counted):
+    """With forwarded absent, as on this ship, its input is the post folder's own time: a filing into the store
+    alone stays a delta, while an entry made in the post folder itself is one canonical read and a new seed."""
+    runtime = bare_runtime(tmp_path, monkeypatch)
+    file(runtime, body='Synthetic warm-up')  # the seat's first filing makes its own folders, before the seed
+    store = seeded(runtime, filler=3)
+    counts = counted(store.dir)
+    file(runtime)
+    store.all()
+    assert counts.listings == 0 and counts.bodies == 1, 'a filing into the store leaves the post folder as it was'
+    (runtime / 'post' / 'transient-synthetic').mkdir()  # any entry made in post/ itself
+    counts.reset()
+    assert kept(store) == canonical(runtime)
+    assert counts.listings == 1 and store._inventory.watched
+    file(runtime, body='Synthetic after the change')
+    counts.reset()
+    store.all()
+    assert counts.listings == 0
+    print('absent forwarded: per filing', json.dumps(counts.taken()))
+
+
+def test_a_removed_file_is_canonical_and_equal(runtime, counted):
+    store = seeded(runtime, filler=3)
+    victim = store.all()[1]
+    (store.dir / f'{victim.id}.json').unlink()
+    counts = counted(store.dir)
+    assert kept(store) == canonical(runtime)
+    assert counts.listings == 1 and victim.id not in {m.id for m in store.all()}
+
+
+def test_a_replaced_directory_is_canonical_and_equal(runtime, counted):
+    import shutil
+    store = seeded(runtime, filler=3)
+    old = store._inventory.watch.identity
+    aside = store.dir.with_name('store-replaced-synthetic')
+    os.rename(store.dir, aside)
+    shutil.copytree(aside, store.dir)
+    counts = counted(store.dir)
+    assert kept(store) == canonical(runtime)
+    assert counts.listings == 1
+    info = os.lstat(store.dir)
+    assert store._inventory.watched and store._inventory.watch.identity == (info.st_dev, info.st_ino) != old
+
+
+def test_an_incomplete_first_listing_never_seeds(runtime, counted):
+    file(runtime, OTHER, 'Synthetic filler')
+    odd = runtime / 'post' / 'store' / 'ord-20320405-0003-synthetic-zzzzad.json'
+    odd.mkdir()  # not a regular file: the listing cannot establish a negative
+    store = post.Store(runtime, inventory=True)
+    assert kept(store) == canonical(runtime) and not store._inventory.watched
+    assert not store.inventory_complete()
+    odd.rmdir()
+    counts = counted(store.dir)
+    assert kept(store) == canonical(runtime)
+    assert counts.listings == 1 and store._inventory.watched
+
+
+def test_an_unreadable_name_fails_as_the_canonical_reader_does(runtime):
+    store = seeded(runtime, filler=2)
+    partial = store.dir / 'ord-20320405-0004-synthetic-zzzzae.json'
+    partial.write_text('{"id": "ord-20320405-0004-synthetic-zzzzae", "kind": "ord')  # written in part
+    with pytest.raises(Exception) as kept_error:
+        store.all()
+    out = []
+
+    def fresh():
+        try:
+            post.Store(runtime).all()
+        except Exception as error:  # noqa: BLE001 - compared below
+            out.append(error)
+
+    thread = threading.Thread(target=fresh)
+    thread.start()
+    thread.join(60)
+    assert [type(error) for error in out] == [type(kept_error.value)]
+    partial.unlink()
+    assert kept(store) == canonical(runtime)
+
+
+def test_a_projection_change_during_the_seeding_read_never_seeds(runtime, counted, monkeypatch):
+    file(runtime, OTHER, 'Synthetic filler')
+    store = post.Store(runtime, inventory=True)
+    listing = post.post_dir.list_children
+    moved = []
+
+    def listed(folder, *args, **kwargs):
+        found = listing(folder, *args, **kwargs)
+        if Path(folder) == store.dir and kwargs.get('with_stat') and not moved:
+            moved.append(True)
+            os.utime(runtime / 'post' / 'imports')  # the projection moves while the store is being listed
+        return found
+
+    monkeypatch.setattr(post.post_dir, 'list_children', listed)
+    assert kept(store) == canonical(runtime)
+    assert moved and not store._inventory.watched and store._cache_at is None, 'no stale seed, no certificate'
+    counts = counted(store.dir)
+    assert kept(store) == canonical(runtime)
+    assert counts.listings == 1 and store._inventory.watched, 'the next listing, the projection stable, seeds'
+
+
+# -- the service ----------------------------------------------------------------------------------------------------
+
+
+def served(w, monkeypatch, *, inventory, aged):
+    svc = w.svc
+    svc.delivery_ready = True
+    projection_folders(svc.runtime)
+    if aged:
+        aged_clock(monkeypatch)
+    else:
+        aged_context(monkeypatch)
+    svc.store_inventory = inventory
+    svc.replace_store()
+    svc.store.all()
+    assert svc.store._inventory is None if not inventory else svc.store._inventory.watched
+    return svc
+
+
+def delivered_once_in_order(w, messages):
+    for message in messages:
+        assert [a.result for a in w.svc.attempts.for_message(message.id)] == ['delivered']
+    typed = ''.join(w.terminal.typed)
+    positions = [typed.index(message.short) for message in messages]
+    assert positions == sorted(positions)
+
+
+@contextmanager
+def filing(svc):
+    with post.service_pass(filed=(svc.runtime, svc.filed_recipients)):
+        yield
+
+
+@crew
+@pytest.mark.parametrize('case', ['append-fast', 'append-missed', 'young', 'kept-aged', 'kept-young'])
+def test_each_filing_counted_through_its_drain(delivery, monkeypatch, counted, case):
+    w = delivery
+    inventory, aged = case.startswith('kept'), case in ('append-fast', 'append-missed', 'kept-aged')
+    svc = served(w, monkeypatch, inventory=inventory, aged=aged)
+    if case == 'append-missed':
+        monkeypatch.setattr(post_append.DeliveryAppend, '_arm', lambda *args: False)
+    hits = []
+    read = post_append.DeliveryAppend.read
+
+    def observed(self, reader, recipient, *, selection):
+        found = read(self, reader, recipient, selection=selection)
+        if found is not None:
+            hits.append('queue' if selection else 'inbox')
+        return found
+
+    monkeypatch.setattr(post_append.DeliveryAppend, 'read', observed)
+    counts = counted(svc.store.dir)
+    new = svc.store.prepare('order', 'worker', w.seat.name, 'New work')
+    if aged:  # the aged baseline is real: the clock the store and the append read is ahead by more than the tick
+        assert post_append.time.time_ns() - time.time_ns() >= 4 * post.POST_TIMESTAMP_TICK_NS
+        assert svc.store._cache_at is not None
+    with filing(svc):
+        if case.startswith('append'):
+            post.time.time_ns = time.time_ns  # as the append's own tests: a young directory after publication
+        post.write_drop(svc.runtime, new)
+        assert post.file_drops(svc.store) == []
+        assert list(svc.filed_recipients) == [w.seat.name]
+        svc.drain_deliveries()
+    print(case, json.dumps(dict(counts.taken(), hits=hits,
+                                copied=svc.store._inventory.copied if inventory else 0)))
+    assert counts.drains == 1 and counts.checkpoints == 0
+    if case == 'append-fast':
+        assert hits == ['inbox', 'queue'] and counts.listings == 0 and counts.appended == 2
+    elif case == 'append-missed':
+        assert hits == [] and counts.listings == 2 and counts.appended == 0
+    elif case == 'young':
+        assert hits == [] and counts.listings >= 1
+    else:
+        # Young, the drain lists nothing. Aged, the first quiet reading after the delta goes once to the canonical
+        # listing, which alone grants the time certificate; the new file it already holds is not read again.
+        assert hits == [] and counts.listings == (1 if aged else 0) and counts.bodies == 1
+        assert svc.store._inventory.watched and svc.store._inventory.taken >= 1
+    assert not svc.filed_recipients
+    accepted_once(w, new)
+
+
+@crew
+def test_an_external_filing_is_delivered_by_the_regular_walk(delivery, monkeypatch, counted):
+    w = delivery
+    svc = served(w, monkeypatch, inventory=True, aged=False)
+    out = []
+    thread = threading.Thread(target=lambda: out.append(post.Store(svc.runtime).new(
+        'order', 'worker', w.seat.name, 'Work filed elsewhere')))
+    thread.start()
+    thread.join(60)
+    [new] = out
+    assert w.seat.name not in svc.filed_recipients, 'only the service hints its own filings'
+    counts = counted(svc.store.dir)
+    svc.deliveries()
+    assert counts.listings == 0
+    accepted_once(w, new)
+
+
+@crew
+def test_a_second_store_filing_in_the_service_pass_is_hinted(delivery, monkeypatch, counted):
+    w = delivery
+    svc = served(w, monkeypatch, inventory=True, aged=False)
+    new = svc.store.prepare('order', 'worker', w.seat.name, 'Work filed by another store')
+    counts = counted(svc.store.dir)
+    with filing(svc):
+        post.write_drop(svc.runtime, new)
+        assert post.file_drops(post.Store(svc.runtime)) == []
+        assert list(svc.filed_recipients) == [w.seat.name]
+        svc.drain_deliveries()
+    assert counts.listings == 0 and not svc.filed_recipients
+    accepted_once(w, new)
+
+
+@crew
+def test_a_filing_during_a_drain_is_delivered_without_another_filing(delivery, monkeypatch, counted):
+    w = delivery
+    svc = served(w, monkeypatch, inventory=True, aged=False)
+    first = svc.store.prepare('order', 'worker', w.seat.name, 'First work')
+    later = []
+    deliver = svc.deliveries
+
+    def after_inbox(*, only):
+        later.append(post.Store(svc.runtime).new('order', 'worker', w.seat.name, 'Work filed mid-drain'))
+        deliver(only=only)
+
+    monkeypatch.setattr(svc, 'deliveries', after_inbox)
+    with filing(svc):
+        post.write_drop(svc.runtime, first)
+        assert post.file_drops(svc.store) == []
+        svc.drain_deliveries()
+    monkeypatch.setattr(svc, 'deliveries', deliver)
+    if not svc.attempts.for_message(later[0].id):
+        w.record.end('Done.')
+        counts = counted(svc.store.dir)
+        svc.deliveries()  # the regular walk, with no new filing
+        assert counts.listings == 0
+    delivered_once_in_order(w, [first, later[0]])
+
+
+@crew
+def test_the_factory_keeps_its_choice_and_a_replaced_store_closes_its_watch(delivery, monkeypatch):
+    w = delivery
+    svc = served(w, monkeypatch, inventory=True, aged=False)
+    old = svc.store
+    watch = old._inventory.watch
+    assert watch is not None and watch.fd is not None
+    svc.inboxes()  # the inbox refresh's first pass replaces the store through the factory
+    assert svc.store is not old and svc.store._inventory is not None
+    assert watch.fd is None and old._inventory.watch is None
+    svc.store.all()
+    svc.replace_store()
+    assert svc.store._inventory is not None
+
+
+def checkpoint_ready(svc, monkeypatch, *, due=True):
+    """A pass's own conditions for a checkpoint: within the accounting tick, the mail check due or not."""
+    svc._accounting_tick = True
+    svc.next_mail_check = 0 if due else float('inf')
+    monkeypatch.setattr(svc, 'heartbeat', lambda: None)  # the beat's own files: not what is measured
+    monkeypatch.setattr(svc, 'loop_stamp', lambda duty: None)
+    monkeypatch.setattr(svc, 'status_due', lambda: None)
+
+
+@crew
+@pytest.mark.parametrize('case', ['append-fast', 'append-missed', 'young', 'kept-aged', 'kept-young'])
+def test_each_filing_counted_through_a_mail_checkpoint(delivery, monkeypatch, counted, case):
+    """A drop left by a seat, filed by the checkpoint's own drain of drops and delivered by its own hinted drain."""
+    w = delivery
+    inventory, aged = case.startswith('kept'), case in ('append-fast', 'append-missed', 'kept-aged')
+    svc = served(w, monkeypatch, inventory=inventory, aged=aged)
+    checkpoint_ready(svc, monkeypatch)
+    if case == 'append-missed':
+        monkeypatch.setattr(post_append.DeliveryAppend, '_arm', lambda *args: False)
+    new = svc.store.prepare('order', 'worker', w.seat.name, 'Work left as a drop')
+    if aged:
+        assert post_append.time.time_ns() - time.time_ns() >= 4 * post.POST_TIMESTAMP_TICK_NS
+    post.write_drop(svc.runtime, new)
+    checks = len(w.checks)
+    counts = counted(svc.store.dir)
+    with filing(svc):
+        if case.startswith('append'):
+            post.time.time_ns = time.time_ns
+        svc.mail_checkpoint('inboxes')
+    print(case, json.dumps(dict(counts.taken(), checks=len(w.checks) - checks,
+                                copied=svc.store._inventory.copied if inventory else 0)))
+    assert counts.checkpoints == 1 and counts.drains == 1 and not svc.filed_recipients
+    assert len(w.checks) - checks >= 1
+    if case == 'append-fast':
+        assert counts.listings == 0 and counts.appended == 2
+    elif case == 'append-missed':
+        assert counts.listings == 2 and counts.appended == 0
+    elif case == 'young':
+        assert counts.listings >= 1
+    else:
+        assert counts.listings == (1 if aged else 0) and counts.bodies == 1 and counts.appended == 0
+    accepted_once(w, new)
+
+
+@crew
+def test_a_checkpoint_not_due_drains_nothing_and_a_due_one_delivers_once(delivery, monkeypatch, counted):
+    w = delivery
+    svc = served(w, monkeypatch, inventory=True, aged=False)
+    checkpoint_ready(svc, monkeypatch, due=False)
+    new = svc.store.prepare('order', 'worker', w.seat.name, 'Work waiting for a checkpoint')
+    counts = counted(svc.store.dir)
+    with filing(svc):
+        post.write_drop(svc.runtime, new)
+        assert post.file_drops(svc.store) == []
+        svc.mail_checkpoint('inboxes')
+        assert counts.checkpoints == 1 and counts.drains == 0 and list(svc.filed_recipients) == [w.seat.name]
+        svc.next_mail_check = 0
+        svc.mail_checkpoint('inboxes')
+    assert counts.checkpoints == 2 and counts.drains == 1 and counts.listings == 0
+    accepted_once(w, new)
+
+
+@crew
+def test_a_checkpoint_inside_a_pass_reads_fresh_and_the_pass_resumes_fresh(delivery, monkeypatch, counted):
+    w = delivery
+    svc = served(w, monkeypatch, inventory=True, aged=False)
+    checkpoint_ready(svc, monkeypatch)
+    new = svc.store.prepare('order', 'worker', w.seat.name, 'Work filed during an inbox walk')
+    counts = counted(svc.store.dir)
+    with filing(svc), post.reading_pass(store=svc.store):
+        before = [m.id for m in svc.store.all()]
+        post.write_drop(svc.runtime, new)
+        svc.mail_checkpoint('inboxes')  # suspends the walk's view: its drains read fresh
+        assert svc.attempts.for_message(new.id), 'the nested drain delivered it'
+        after = [m.id for m in svc.store.all()]  # the resumed walk reads afresh, not its old view
+    assert new.id not in before and after == before + [new.id]
+    assert counts.checkpoints == 1 and counts.drains == 1 and counts.listings == 0
+    accepted_once(w, new)
+
+
+@crew
+def test_an_act_checkpoint_leaves_the_active_seat_to_its_act(delivery, monkeypatch, counted):
+    w = delivery
+    svc = served(w, monkeypatch, inventory=True, aged=False)
+    checkpoint_ready(svc, monkeypatch)
+    new = svc.store.prepare('order', 'worker', w.seat.name, 'Work for the seat whose act is under way')
+    checks = len(w.checks)
+    counts = counted(svc.store.dir)
+    with filing(svc):
+        post.write_drop(svc.runtime, new)
+        svc.act_checkpoint(w.seat)  # files the drop, and drains every address but the active seat's
+        assert list(svc.filed_recipients) == [w.seat.name] and not svc.attempts.for_message(new.id)
+        assert counts.checkpoints == 1 and counts.drains == 0 and len(w.checks) == checks
+        svc.drain_deliveries()  # after the act
+    assert counts.drains == 1 and counts.listings == 0
+    accepted_once(w, new)
