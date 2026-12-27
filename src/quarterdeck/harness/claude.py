@@ -6541,7 +6541,9 @@ class ClaudeHarness(Harness):
         if getattr(state, '_refresh_background', None) != state.active_tools:
             # Removing a registered watch from the idle view loses private marks.
             # Only that exact projection of the independently proved tools counts.
-            if proved_tools is None or not any(
+            if proved_tools is None:
+                return False
+            if proved_tools != state.active_tools and not any(
                     tool.inbox_watch_started is not None and proved_tools[:i] + proved_tools[i + 1:] == state.active_tools
                     for i, tool in enumerate(proved_tools)):
                 return False
@@ -6647,9 +6649,25 @@ class ClaudeHarness(Harness):
                 if getattr(state, 'input_hold', None) == MIXED_REMOTE_INPUT:
                     state = replace(state, input_hold=None)
             if counted_reply:
-                # The caller proved background ownership separately. Never
-                # use tool rest to infer closure or to excuse a later row.
-                return getattr(state, 'input_hold', None) or getattr(state, 'error_hold', None), positions
+                # The receiving root and every row through the final duration
+                # have now been proved. Replay execution in isolation, projecting
+                # only the remote events that proof placed. A marked Read still
+                # needs its own measured form. Any other unknown stays unknown.
+                if getattr(state, 'input_hold', None) or getattr(state, 'error_hold', None):
+                    return 'its input or error hold remains unproved', ()
+                view = _MarkedReadExecution(record, projected or snapshot, binding=reader.binding)
+                observed = view.state(read_history_note=True)
+                if (not view.tools_known or not snapshot.ends_newline or snapshot.skipped
+                        or observed.turn_open is not False
+                        or observed.open_tool or observed.failure or getattr(observed, 'error_hold', None)
+                        or getattr(observed, 'input_hold', None)
+                        or observed.last_input_at != state.last_input_at
+                        or observed.active_tools != state.active_tools
+                        or observed.queue_error != state.queue_error or observed.queued != state.queued
+                        or (observed.pending_tools != () or observed.active_tools)
+                        and not ClaudeHarness.counted_background(observed, launch)):
+                    return 'the native reading cannot prove its remaining tools are its own background work', ()
+                return None, positions
             if state.active_tools:
                 candidates = [task for task in reader.background.tasks.values()
                               if task.call in results and task.version == LINKED_VERSION

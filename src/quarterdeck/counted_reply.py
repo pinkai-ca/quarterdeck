@@ -146,6 +146,9 @@ def refresh_act(service, data, seat, order_id):
                            metadata=meta, posted_reply=True)
 
 
+BACKGROUND_UNPROVED = 'its remaining tools are not proved to be its own background work'
+
+
 def independent_hold(seat, state, *, proved_tools=None):
     """A counted decision may lose waiting input and the seat's own background tasks.
 
@@ -165,4 +168,4 @@ def independent_hold(seat, state, *, proved_tools=None):
     allows = getattr(seat.harness, 'counted_background', None)
     if allows is not None and allows(state, seat.launched(), proved_tools=proved_tools):
         return None
-    return held or 'its remaining tools are not proved to be its own background work'
+    return BACKGROUND_UNPROVED if allows is not None else held or BACKGROUND_UNPROVED

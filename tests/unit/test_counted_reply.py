@@ -1,12 +1,13 @@
 """Generated general requests, with a real publication and two service entry points."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
+import json
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, counted_reply, delivery_hold, handoff_refresh, pending, post, recovery
+from quarterdeck import caller_seat, cli, counted_reply, delivery_hold, handoff_refresh, pending, post, recovery
 from quarterdeck import refusal, request_queue, service, write_bound
 from quarterdeck import seat as seatmod
 from quarterdeck.harness.claude import ClaudeHarness
@@ -14,7 +15,10 @@ from quarterdeck.harness.types import ActiveTool, State
 from quarterdeck.service import Service
 from tests.contract import test_claude_own_watch as forms
 
-from .test_restart_input_proof import WAITING, publish_reply, stand_in
+from .test_claude_handoff_turn_rows import plain_marked_read, restating_snapshot
+from .test_claude_task_notice_consumption import HELD, NOTICE
+from .test_refresh_own_watch import receipt, remote_event, remote_snapshot
+from .test_restart_input_proof import SESSION, WAITING, publish_reply, stand_in
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -29,6 +33,10 @@ def posted(tmp_path, monkeypatch):
     lines = [f'Handoff: {reply.short}', *(f'{kind}: none open' for kind in handoff_refresh.OFFICE)]
     store.new('report', 'worker', post.SHIP, '\n'.join(lines), re=request.id)
     rig.source.end('Synthetic closing answer')
+    return bind_desk(rig, request, reply, store, monkeypatch)
+
+
+def bind_desk(rig, request, reply, store, monkeypatch):
     rig.live['screens'] = [WAITING['a draft']]
     # The stand-in has only the target pane. Give the caller a stable separate launch.
     origin = dict(pane='%91', pid=901, start='75', at=rig.seat.launched().at, harness='claude')
@@ -119,7 +127,7 @@ def test_waiting_input_and_own_shell_survive_as_doubt_until_the_counted_decision
 @pytest.mark.parametrize('route', ['refresh', 'fresh'])
 @pytest.mark.parametrize('change', ['later turn', 'cancelled', 'at admission', 'caller', 'clearance',
                                     'delivery', 'recovery', 'program working', 'missing close',
-                                    'provider refusal', 'write bound', 'newer reply', 'permission'])
+                                    'provider refusal', 'write bound', 'newer reply', 'permission', 'prior retirement'])
 def test_the_same_reply_must_still_count_at_the_stop(posted, monkeypatch, route, change):
     rig = posted
     path = file(rig, route)
@@ -145,9 +153,12 @@ def test_the_same_reply_must_still_count_at_the_stop(posted, monkeypatch, route,
         monkeypatch.setattr(write_bound, 'reason', lambda *args: 'synthetic hold')
     elif change == 'newer reply':
         rig.store.new('order', 'worker', 'worker', 'Synthetic replacement', re=rig.order.id)
+    elif change == 'prior retirement':
+        rig.live['alive'] = True
+        monkeypatch.setattr(rig.seat, 'retiring', lambda: dict(pid=None, start=None))
     elif change == 'permission':
-        path = rig.ship.file
-        path.write_text(path.read_text().replace('refresh = true', 'refresh = false'))
+        declaration = rig.ship.file
+        declaration.write_text(declaration.read_text().replace('refresh = true', 'refresh = false'))
     elif change == 'recovery':
         monkeypatch.setattr(recovery, 'held', lambda seat: 'synthetic recovery')
     elif change == 'program working':
@@ -237,3 +248,151 @@ def test_an_unexplained_tool_does_not_become_background_work(posted):
     state = State(pending_tools=None, active_tools=(ActiveTool('Bash', posted.reply.at),))
     assert counted_reply.independent_hold(posted.seat, state)
     assert counted_reply.independent_hold(posted.seat, replace(state, open_tool='Read'))
+
+
+def native_reply(tmp_path, monkeypatch, form):
+    """Publish inside an actual open native turn, append its report, watch and close."""
+    rig = stand_in(tmp_path, monkeypatch, human=True, refresh=True, version=forms.NEW)
+    runtime, record = rig.ship.runtime, rig.source.path
+    store, attempts = post.Store(runtime), post.Attempts(runtime)
+    launch = rig.seat.launched()
+    start = post.now() - timedelta(seconds=20)
+
+    def moment(seconds):
+        return start + timedelta(seconds=seconds)
+
+    def append(*rows):
+        with record.open('a') as stream:
+            for row in rows:
+                item = dict(row, sessionId=SESSION)
+                if 'timestamp' in item:
+                    delta = datetime.fromisoformat(item['timestamp']) - forms.AT
+                    item['timestamp'] = (start + delta).isoformat()
+                stream.write(json.dumps(item) + '\n')
+
+    def answer(at, name, parent):
+        return forms.row('assistant', at, forms.NEW, uuid=name, parentUuid=parent,
+                         message=dict(role='assistant', stop_reason='end_turn',
+                                      content=[dict(type='text', text='Synthetic answer')]))
+
+    def duration(at, name, parent):
+        return forms.row('system', at, forms.NEW, uuid=name, parentUuid=parent,
+                         subtype='turn_duration', durationMs=1000)
+
+    # An older closed root, a measured flow row and a notification left in
+    # doubt when another prompt intervenes. It owns no call of the new turn.
+    record.write_text('')
+    previous = forms.typed(-9, 'previous', 'Earlier synthetic request')
+    previous.update(uuid='prior', parentUuid=None)
+    append(previous, answer(-8, 'prior-answer', 'prior'), duration(-7, 'prior-end', 'prior-answer'))
+    flow = remote_event(mixed=True) if form == 'mixed' else remote_snapshot()
+    if form == 'marked':
+        append(plain_marked_read(), restating_snapshot())
+    append(flow)
+    if form == 'unknown':
+        append(dict(type='data-flow-records', v=1, records=[dict(unmeasured='synthetic')]))
+    append(forms.queue('enqueue', -4, content=NOTICE))
+    monkeypatch.setattr(delivery_hold, '_seat', lambda *args: rig.seat)
+    monkeypatch.setattr(delivery_hold, '_seat_at', lambda *args: rig.seat)
+    monkeypatch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
+        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
+    with monkeypatch.context() as timing:
+        timing.setattr(post, 'now', lambda: moment(-2))
+        request = store.new('order', 'desk', 'worker', handoff_refresh.request_text(True),
+                            subject=handoff_refresh.SUBJECT)
+        timing.setattr(post, 'now', lambda: moment(-1))
+        attempts.close(attempts.open(request, 'worker', launch.pane, launch.pid, launch.at), 'delivered')
+        prompt = forms.typed(0, 'prompt-refresh', post.typed([request]).rstrip('\n'))
+        prompt.update(uuid='prompt-refresh', parentUuid='prior-end')
+        call, result = receipt('handoff', 3, 'prompt-refresh')
+        append(prompt, call)
+        timing.setattr(post, 'now', lambda: moment(3))
+        reply = store.prepare('order', 'worker', 'worker', 'Synthetic carry text', re=request.id)
+        assert delivery_hold.prove(rig.ship, reply) is not None
+        store.write(reply)
+        report, reported = receipt('report', 6, 'handoff-result', tool='Read')
+        append(result, report)
+        timing.setattr(post, 'now', lambda: moment(6))
+        lines = [f'Handoff: {reply.short}', *(f'{kind}: none open' for kind in handoff_refresh.OFFICE)]
+        store.new('report', 'worker', post.SHIP, '\n'.join(lines), re=request.id)
+    _, watch, ack, _ = forms.started_watch()
+    watch.update(timestamp=forms.stamp(8), parentUuid='report-result')
+    watch['message']['content'][0]['input']['command'] = str(runtime / 'bin/qd') + ' inbox --wait'
+    ack.update(timestamp=forms.stamp(9), uuid='watch-result', promptId='prompt-refresh')
+    append(reported, watch, ack, answer(10, 'final-answer', 'watch-result'), duration(11, 'end', 'final-answer'))
+    state, turns = rig.seat.harness.read(record)
+    assert state.turn_open is False and state.last_input_at == start
+    assert state.queue_error == HELD and state.pending_tools is None
+    assert len(state.active_tools) == 1 and state.active_tools[0].inbox_watch_started == moment(8)
+    assert getattr(state, '_refresh_background', None) is None
+    with pytest.raises(ValueError):
+        rig.seat.harness.person_inputs(record, ())
+    close = rig.seat.harness.closed_for_refresh(state, forms.NEW)
+    if form == 'mixed':
+        assert close is None and state.input_hold
+    else:
+        assert close is not None and close.turn.index == turns[-1].index and close.tail_clear
+    assert turns[-1].started == start and turns[-1].ended == moment(11)
+    assert counted_reply.independent_hold(rig.seat, state) == counted_reply.BACKGROUND_UNPROVED
+    publication = delivery_hold.publication(delivery_hold.load(runtime, 'worker'), reply.id)
+    assert counted_reply.same_turn(rig.seat, record, publication)
+    rig.ordinary = state
+
+    def later():
+        prompt = forms.typed(12, 'later-prompt', 'A later synthetic turn')
+        prompt.update(uuid='later', parentUuid='end')
+        append(prompt, answer(13, 'later-answer', 'later'), duration(14, 'later-end', 'later-answer'))
+
+    rig.later = later
+    return bind_desk(rig, request, reply, store, monkeypatch)
+
+
+@pytest.mark.parametrize('route', ['refresh', 'fresh'])
+@pytest.mark.parametrize('form', ['snapshot', 'mixed', 'marked', 'unknown', 'later'])
+def test_native_waiting_doubt_needs_its_own_execution_and_turn_proof(tmp_path, monkeypatch, route, form):
+    rig = native_reply(tmp_path, monkeypatch, form)
+    monkeypatch.setenv('QD_SEAT', 'desk')
+    monkeypatch.setattr(cli, 'load_ship', lambda args: rig.ship)
+    monkeypatch.setattr(service, 'alive', lambda runtime: True)
+    monkeypatch.setattr(caller_seat, 'read', lambda *_: SimpleNamespace(kind='seat', name='desk'))
+    # Both commands must file the same selection. Replace the client's wait
+    # with a service pass that decides from the native rows.
+
+    def request(runtime, kind, **data):
+        assert kind == 'refresh' and data['posted_reply'] == rig.binding
+        return decide(rig, request_queue.enqueue(runtime, kind, data), monkeypatch)
+
+    def counted(runtime, data, context):
+        assert context['posted_reply'] == rig.binding
+        phase, name = request_queue.file_counted(runtime, data, context)
+        assert phase == 'filed'
+        return decide(rig, runtime / 'requests' / f'{name}.json', monkeypatch)
+
+    monkeypatch.setattr(service, 'request', request)
+    monkeypatch.setattr(service, 'request_counted', counted)
+    original = rig.seat._preflight_fresh
+    seen = []
+
+    def preflight(launch):
+        original(launch)
+        assert rig.seat.harness.state(rig.source.path) == rig.ordinary
+        seen.append(rig.seat.bound_handoff)
+        if form == 'later':
+            rig.live['alive'] = True
+            rig.later()
+            held = delivery_hold.load(rig.ship.runtime, 'worker')
+            assert not counted_reply.same_turn(rig.seat, rig.source.path, delivery_hold.publication(held, rig.reply.id))
+
+    monkeypatch.setattr(rig.seat, '_preflight_fresh', preflight)
+    args = SimpleNamespace(seat='worker', order=rig.order.short, why='compactions', request_text=False)
+    answer = (cli.cmd_refresh if route == 'refresh' else cli.cmd_fresh)(args)
+    if form == 'unknown':
+        assert 'refused' in answer and 'the native reading cannot prove' in answer
+        assert not seen and not rig.live['killed']
+    elif form == 'later':
+        assert 'stale' in answer and seen == [rig.reply.id] and not rig.live['killed']
+    else:
+        assert handoff_refresh.started_line('worker', rig.order.id) in answer
+        assert seen == [rig.reply.id] and rig.live['killed'] == ['%1'] and len(rig.launches) == 1
+        use, = handoff_refresh.records(rig.ship.runtime)
+        assert use['phase'] == 'done' and use['remote_input'] == ['before']

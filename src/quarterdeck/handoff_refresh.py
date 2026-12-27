@@ -1481,15 +1481,16 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                         or datetime.fromisoformat(posting['input_at']) != state.last_input_at)):
                 return None, 'its counted handoff does not match the joined record and posting turn'
     posted = getattr(acting, 'posted_reply', False)
+    tool_doubt = None
     if state is None or state.turn_open is not False:
         return None, 'its turn is open or its record cannot be read'
     if posted:
         from . import counted_reply
         if not counted_reply.same_turn(seat, record, selected[2]):
             return None, 'its counted handoff is stale or the last posting turn cannot be proved'
-        if why := counted_reply.independent_hold(seat, state):
-            return None, why
-        acting.proved_tools = state.active_tools
+        tool_doubt = counted_reply.independent_hold(seat, state)
+        if tool_doubt and tool_doubt != counted_reply.BACKGROUND_UNPROVED:
+            return None, tool_doubt
     if threshold:
         report, why = _threshold_report(store, seat, order, handoff, selected[2], reports)
         if why is not None:
@@ -1503,6 +1504,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     close = closed_for_refresh(state, launched.version) if closed_for_refresh is not None else NotImplemented
     prove_turn = getattr(seat.harness, 'refresh_handoff_turn', None)
     measured_human = not threshold and seat.session.human and close is not NotImplemented and prove_turn is not None
+    if tool_doubt and not (measured_human and hasattr(seat.harness, 'counted_background')):
+        return None, tool_doubt
     ordinary_refusal = None
     from .harness import after_turn
     waiting = {'waiting_input_lifted': True} if counted_turn else {}
@@ -1615,6 +1618,20 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     if close is not NotImplemented or explicit is not None:
         try:
             ordinary_input_unknown = False
+            direct = []
+            if tool_doubt:
+                # The native proof below independently binds this one request to
+                # its receiving root. No other delivery gets that substitution.
+                direct = [item for item in current if item.message == order.id
+                          and item.result in ('delivered', 'queued')]
+                if len(direct) > 1 or any(
+                        (item.pane, item.pid, item.launched_at) != (launched.pane, launched.pid, launched.at)
+                        or not order.at <= item.when <= handoff.at for item in direct):
+                    return None, 'its request delivery is ambiguous or on another launch'
+                others = [item for item in current if item not in direct]
+                if why := _later_input(seat, launched, record, handoff.at, store, others, **waiting):
+                    return None, why
+                ordinary_refusal = ordinary_refusal or tool_doubt
             if ordinary_refusal is None:
                 why = _later_input(seat, launched, record, handoff.at, store, current, **waiting)
                 ordinary_input_unknown = acting is None and measured_human and why == INPUT_UNPROVED
@@ -1629,6 +1646,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                        for one in current):
                     return None, 'its handoff is stale: the ship delivered or queued input after the handoff'
                 delivery = _request_delivery(seat, launched, store, order, handoff.at, inventory)
+                if direct and delivery[1]:
+                    return None, 'its request has both direct and watch delivery evidence'
                 if why := _handoff_origin(service.runtime, seat, launched, store, order, handoff):
                     return None, _fallback_refusal(ordinary_refusal, why)
                 if not any(delivery):
@@ -1656,6 +1675,13 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     return None, _fallback_refusal(ordinary_refusal, why)
             if seat.launched() != launched or seat.record() != record or _identity(record) != before:
                 return None, 'its launch or record changed while its later input was read'
+            if posted:
+                # An idle projection may remove one registered watch. Compare
+                # it only with tools proved by this full check.
+                acting.proved_tools = state.active_tools
+                if getattr(acting, 'remote_events', remote_events) != remote_events:
+                    return None, 'its Remote Control evidence changed before retirement'
+                acting.remote_events = remote_events
             if any(remote_events) and evidence is not None:
                 evidence.append((launched, record, before, handoff.id, remote_events))
         except (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError, ShipError):
