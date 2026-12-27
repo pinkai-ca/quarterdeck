@@ -6,9 +6,13 @@ steps; a queue row, an attachment, an unknown row or a child's row never is."""
 from dataclasses import replace
 import json
 
+import pytest
+
+from quarterdeck import stalled_turn
 from quarterdeck.harness import claude
 from quarterdeck.harness.types import State
 from tests.contract.test_claude_2331_background import write
+from tests.contract.test_claude_2331_launch_history_cache import modes, reader_of
 from tests.contract.test_claude_own_watch import SESSION, queue, record, row, stamp, tool
 from tests.unit.test_claude_data_flow_metadata import LISTED_RESPONSE
 
@@ -116,14 +120,6 @@ def test_an_unreadable_line_after_the_step_leaves_the_tail_unknown(tmp_path):
     assert appended(path, call(5, 'B')) == claude.Progress(at(5), 0, 4, 5, True, True), 'its line is counted'
 
 
-def test_an_unfinished_last_line_leaves_the_tail_unknown(tmp_path):
-    path = record(tmp_path, [prompt(0), call(1, 'A'), result(2, 'A')])
-    with path.open('a') as stream:
-        stream.write('{"type": "queue-operation", "operation": "enqueue"')
-    mark = progress(path)
-    assert (mark.at, mark.sequence, mark.line, mark.tail_known) == (at(2), 3, 3, False)
-
-
 def test_an_undated_step_leaves_the_turn_without_a_mark_for_the_rest_of_it(tmp_path):
     undated = dict(call(1, 'A'), timestamp=stamp(1).replace('+00:00', ''))
     path = record(tmp_path, [prompt(0), undated])
@@ -214,19 +210,78 @@ def test_a_bound_reading_carries_the_same_mark(tmp_path):
         claude.Progress(at(2), 0, 3, 3, True, True)
 
 
-def test_an_unfinished_line_completed_by_the_next_append_is_read_as_a_full_walk_reads_it(tmp_path):
-    rows = [prompt(0), call(1, 'A'), result(2, 'A')]
-    path = record(tmp_path, rows)
-    assert progress(path).tail_known
-    text = json.dumps(call(3, 'B'))
+# A record whose last line is unfinished: the reader holds its last decoded row unfinished (claude._Reader:
+# unterminated is snapshot.last_row whenever the record does not end its last line, the undecodable partial itself
+# never being a row). Readers are carried over an append only from one newline-ended reading to another
+# (json_record._carry), so an unfinished reading is always walked fresh, and so is the one that completes it.
+
+def unfinished(path, entry):
+    """Write the first half of ENTRY's line, unfinished; return its other half, with the line's end."""
+    text = json.dumps(entry)
     with path.open('a') as stream:
         stream.write(text[:len(text) // 2])
-    unfinished = progress(path)
-    assert (unfinished.at, unfinished.sequence, unfinished.tail_known) == (at(2), 3, False)
+    return text[len(text) // 2:] + '\n'
+
+
+def complete(path, rest):
     with path.open('a') as stream:
-        stream.write(text[len(text) // 2:] + '\n')
+        stream.write(rest)
+
+
+SNAPSHOTS = pytest.mark.parametrize(('mode', 'keep_rows'), [
+    ('projected', False), ('projected', True), ('compatible', False), ('compatible', True)])
+READINGS = pytest.mark.parametrize('cached', [False, True], ids=['cold', 'cached'])
+
+
+@SNAPSHOTS
+@READINGS
+def test_an_unfinished_line_after_a_step_spends_that_readings_mark_and_the_digest_decides(
+        tmp_path, monkeypatch, mode, keep_rows, cached):
+    """An unmeasured progress change: the result, a step, is the last decoded row, held unfinished. That reading
+    carries no mark, the stall check keeps the digest it always had, and the line can only come later. Once the
+    line is complete, the fresh walk gives the exact mark."""
+    modes(monkeypatch, mode, keep_rows)
+    rows = [prompt(0), call(1, 'A'), result(2, 'A')]
+    path = record(tmp_path, rows)
+    first = None
+    if cached:
+        assert progress(path) == claude.Progress(at(2), 0, 3, 3, True, True)
+        first = reader_of(path)
+        assert first is not None
+    rest = unfinished(path, call(3, 'B'))
+    state = claude.state(path)
+    assert state.turn_open is True and claude.progress(state) is None
+    assert stalled_turn.progress_at(state) is None
+    assert stalled_turn.evidence(state) == stalled_turn.evidence(replace(state)), 'the digest, unchanged'
+    assert reader_of(path) is None, 'an unfinished reading keeps no reader to carry'
+    complete(path, rest)
     assert progress(path) == progress(record(tmp_path / 'full', rows + [call(3, 'B')])) == \
         claude.Progress(at(3), 0, 4, 4, True, True)
+    assert reader_of(path) not in (None, first), 'the completing reading is a fresh walk'
+
+
+@SNAPSHOTS
+@READINGS
+def test_an_unfinished_line_after_bookkeeping_keeps_the_mark_with_its_tail_unread(
+        tmp_path, monkeypatch, mode, keep_rows, cached):
+    """No progress change: the last decoded row is a queue row, held unfinished. The mark stands at the last step,
+    and its tail is unknown, which the stall check says as later rows unread. The completing reading clears it."""
+    modes(monkeypatch, mode, keep_rows)
+    rows = [prompt(0), call(1, 'A'), result(2, 'A'), queue('enqueue', 3, content='Synthetic queued')]
+    path = record(tmp_path, rows)
+    first = None
+    if cached:
+        assert progress(path) == claude.Progress(at(2), 0, 3, 3, True, True)
+        first = reader_of(path)
+    rest = unfinished(path, call(4, 'B'))
+    state = claude.state(path)
+    assert state.turn_open is True
+    assert claude.progress(state) == claude.Progress(at(2), 0, 3, 3, True, False)
+    assert stalled_turn.progress_at(state) == at(2)
+    complete(path, rest)
+    assert progress(path) == progress(record(tmp_path / 'full', rows + [call(4, 'B')])) == \
+        claude.Progress(at(4), 0, 4, 5, True, True)
+    assert reader_of(path) not in (None, first)
 
 
 def test_the_public_reading_keeps_the_mark_through_its_projection_replacement(tmp_path):

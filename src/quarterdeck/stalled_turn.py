@@ -9,9 +9,9 @@ A new step is a change in the reader's turn progress: a turn opened or ended, a 
 write to the record that changes none of these is not a step, so bookkeeping rows, a queued input or notice, a tool
 state the reader cannot settle, or any other metadata never restart the clock.
 
-Where the reader dates its own last step (Claude's progress mark, claude.Progress: the record's own time of the
-open turn's last measured step, monotonic in the turn), the line stands from that time, never later than the pass
-that saw it. A step that comes and goes between two passes, a call and its result, still moves the mark, where a
+Where the reader dates its own last step (a reader's progress mark, its private _progress: the record's own time
+of the open turn's last measured step, monotonic in the turn), the line stands from that time, never later than the
+pass that saw it. A step that comes and goes between two passes, a call and its result, still moves the mark, where a
 digest of the turn's state would read the same before and after it. A mark stamped ahead of the clock keeps the
 line at the pass's own time until the clock passes it: it can delay the line, never date it earlier.
 
@@ -62,8 +62,9 @@ VERSION = 1
 
 
 def progress_at(state) -> datetime | None:
-    """The reader's own time of the open turn's last measured step, where it gives one with its zone (Claude's
-    progress mark, claude.Progress), read by name so that no other program's reading changes; None otherwise."""
+    """The reader's own time of the open turn's last measured step, where it gives one with its zone (a reader's
+    progress mark, its private _progress), read by name so that no other program's reading changes; None
+    otherwise."""
     at = getattr(getattr(state, '_progress', None), 'at', None)
     return at if isinstance(at, datetime) and at.tzinfo is not None else None
 
