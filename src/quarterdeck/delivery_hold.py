@@ -1123,7 +1123,7 @@ def cancel(runtime, seat) -> dict | None:
         return None
 
 
-def release_refused_refresh(runtime, seat, order, *, now) -> None:
+def release_refused_refresh(runtime, seat, order, *, now, filed=None) -> None:
     """End only this unclaimed hold, under the refused refresh's lifecycle claim and recipient admission."""
     from . import handoff_refresh, post
 
@@ -1136,6 +1136,12 @@ def release_refused_refresh(runtime, seat, order, *, now) -> None:
     if any(use.get('order') in (order, identity) and use['phase'] != 'refused'
            for use in handoff_refresh.records(runtime)):
         return  # an earlier use is in flight, failed or indeterminate
+    # An unused filed reply can outlive its mail window. Never reopen a
+    # cancelled window or release a newer publication on the same request.
+    if filed is not None:
+        if publication(data, filed) is not None:
+            end(runtime, seat, 'expired', handoff=data['handoff'])
+        return
     end(runtime, seat, 'cancelled', handoff=data['handoff'])
 
 

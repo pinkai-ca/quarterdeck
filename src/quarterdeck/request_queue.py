@@ -987,6 +987,11 @@ def enqueue(runtime, kind, data, *, name=None):
                 context[key] = data.pop(key)
         if context.get('caller') is not None:  # without a caller the service refuses it: no proof, no act
             context['caller_proof'] = own_proof(context['caller'], context.get('caller_origin'))
+    if kind in ('refresh', 'relaunch') and 'posted_reply' in data:
+        from . import counted_reply
+        caller = context.get('caller') if kind == 'relaunch' else data.get('caller')
+        context['posted_reply'] = counted_reply.filing(data.pop('posted_reply'), caller)
+        data['bound_reply'] = True
     born = post.now().isoformat()  # the asked time, stamped at enqueue
     name = name or request_name(kind, datetime.now())
     folder = runtime / 'requests'

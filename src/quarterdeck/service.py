@@ -2996,6 +2996,32 @@ class Service:
         # The payload route and the metadata route are compared before either is merged over the other. A marked
         # route is this counted start or a refusal, before require_clear and pin_restart, and never an ordinary
         # relaunch when the ready branch is gone.
+        if 'bound_reply' in data or 'posted_reply' in meta:
+            # A different seat can ask only on an already published reply. Never
+            # put a failed selection back on the ordinary immediate-break path.
+            from . import refresh_attempts
+            bound = meta.get('posted_reply')
+            target = bound.get('target') if isinstance(bound, dict) else None
+            if (data.get('bound_reply') is not True or not isinstance(target, dict)
+                    or counted_approval.marked(data, meta) or not refresh_attempts.counted(meta)
+                    or data.get('resume') is not False or data.keys() - {'kind', 'seat', 'resume', 'bound_reply'}
+                    or bound.get('caller') != meta.get('caller')
+                    or (target.get('seat'), target.get('origin'), target.get('record'),
+                        target.get('order'), target.get('handoff')) != (
+                        data.get('seat'), meta.get('origin'), meta.get('counted_record'),
+                        meta.get('counted_request'), meta.get('expected_handoff'))):
+                return 'refused: the counted handoff filing cannot be proved'
+            seat = self.seat(data['seat'])
+            try:
+                answer = self.relaunch(seat, False, counted=meta['expected_handoff'],
+                                       counted_record=meta['counted_record'])
+            except TransitionBusy:
+                return f'refused: {seat.name}: its counted fresh start is busy; nothing was ended'
+            if answer is None:
+                reason = (self.request_wait or (None, 'its counted turn is unproved'))[1]
+                self.request_wait = None
+                return f'refused: {seat.name}: {reason}; no deferred fresh start'
+            return answer
         if counted_approval.marked(data, meta):
             self.request_own = False
             refusal = counted_approval.dispatch_refusal(self, data, meta)
@@ -3402,6 +3428,7 @@ class Service:
                 return f'refused: {seat.name}: {why}; no deferred fresh start'
             acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=counted,
                                      counted_record=counted_record, metadata=metadata,
+                                     posted_reply=isinstance(metadata, dict) and 'posted_reply' in metadata,
                                      explicit_fresh=resume is False and not approved and strict is None)
             if approved and isinstance(metadata.get('approval'), str) and metadata['approval']:
                 acting.approval = metadata['approval']
@@ -3432,7 +3459,15 @@ class Service:
                             or getattr(state, '_unread_restart', (None,))[0] != acting.grouped_stop):
                         return f'refused: {seat.name}: grouped restart reading changed'
                     hold = None
-                if hold is not None and hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown'):
+                if acting.posted_reply and hold is not None:
+                    # check just proved the counted close and the origin of the
+                    # background work. Preserve independent holds in BOTH reads.
+                    from . import counted_reply
+                    if hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown', 'tools-pending',
+                                          'tools-unknown', 'input-unknown') and state is not None:
+                        if not counted_reply.independent_hold(seat, state, proved_tools=acting.proved_tools):
+                            hold = None
+                elif hold is not None and hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown'):
                     hold = idle.check(state, explicit=True, ignore_waiting=True)
                 if (hold is not None and hold.dimension == 'tools-unknown' and acting.takeover is not None
                         and state is not None and not state.active_tools and not state.open_tool):

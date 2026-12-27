@@ -1140,9 +1140,14 @@ def cmd_refresh(args: argparse.Namespace) -> str:
     if not service.alive(ship.runtime):
         raise ShipError(f'{seat.name} was not started fresh. The service must decide, and it is not running. '
                         'Nothing was ended.')
+    from . import counted_reply
+    caller = os.environ.get('QD_SEAT') or None
+    binding = counted_reply.prepare(seat, caller, order_id=args.order)
+    options = dict(posted_reply=binding) if binding is not None else {}
+    order = binding['target']['order'] if binding is not None else args.order
     try:
-        answer = service.request(ship.runtime, 'refresh', seat=seat.name, order=args.order, why=args.why,
-                                 caller=os.environ.get('QD_SEAT') or None)
+        answer = service.request(ship.runtime, 'refresh', seat=seat.name, order=order, why=args.why,
+                                 caller=caller, **options)
     except ShipError as error:
         if str(error).startswith('service down'):
             raise ShipError(f'{seat.name} was not started fresh. The service must decide, and it is not running. '
@@ -1176,8 +1181,8 @@ def cmd_refresh(args: argparse.Namespace) -> str:
     # (nothing ended, or an older service that knows no refresh) 2, failed after it began 4, and anything else, an
     # unknown result included, 3.
     first = answer.splitlines()[0] if answer else ''
-    args.exit_code = (0 if first in (handoff_refresh.started_line(seat.name, args.order),
-                                     handoff_refresh.taken_line(seat.name, args.order)) else
+    args.exit_code = (0 if first in (handoff_refresh.started_line(seat.name, order),
+                                     handoff_refresh.taken_line(seat.name, order)) else
                       2 if answer.startswith(('refused: ', 'unknown request')) else
                       4 if answer.startswith('failed: ') else 3)
     if args.exit_code == 3 and '--outcome' not in answer:
@@ -1334,9 +1339,12 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
             # Always the service, an idle seat included: the published request is the one filing point, and from it
             # the service alone owns the act. No direct start, and no fallback to one on any uncertainty. An idle
             # seat keeps qd fresh's own contract for the answer: a refusal raises, as the act itself raised.
+            from . import counted_reply
+            binding = counted_reply.prepare(seat, tended_access.caller(), candidate=candidate)
+            options = dict(posted_reply=binding) if binding is not None else {}
             return service.request_counted(ship.runtime, dict(seat=seat.name, resume=False, **word), dict(
                 caller=tended_access.caller(), origin=request_queue.launch_binding(seat) if origin is None else origin,
-                expected_handoff=counted, counted_request=candidate[0].id, counted_record=record),
+                expected_handoff=counted, counted_request=candidate[0].id, counted_record=record, **options),
                 direct=direct_contract(seat))
         elif why == handoff_refresh.COUNTED_UNSETTLED:
             from . import end_proof
@@ -1418,6 +1426,14 @@ def person_seat_by_service(ship, seat, resume, word, caller) -> str:
                      'it is not running. Nothing was ended.')
     if not service.alive(ship.runtime):
         raise down
+    if not resume and not word:
+        from . import counted_reply
+        binding = counted_reply.prepare(seat, caller.name)
+        if binding is not None:
+            target = binding['target']
+            return service.request_counted(ship.runtime, dict(seat=seat.name, resume=False), dict(
+                caller=caller.name, origin=target['origin'], expected_handoff=target['handoff'],
+                counted_request=target['order'], counted_record=target['record'], posted_reply=binding))
     try:
         answer = service.request(ship.runtime, 'relaunch', seat=seat.name, resume=resume, **word,
                                  caller=caller.name, origin=request_queue.launch_binding(seat))

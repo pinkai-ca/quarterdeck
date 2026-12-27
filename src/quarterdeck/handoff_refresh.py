@@ -258,11 +258,15 @@ def status(ship, seat_of) -> list[str]:
     for data in records(ship.runtime):
         try:
             notices = data.get('notices')
-            if (data.get('seat') in desks and data.get('phase') in ('done', 'refused') and isinstance(notices, list)
+            if ((data.get('seat') in desks or data.get('posted_reply') is True)
+                    and data.get('phase') in ('done', 'refused') and isinstance(notices, list)
                     and notices and post.now() - datetime.fromisoformat(data['at']) <= OWN_NOTICE_SHOWN):
-                # The desk's own settled start: its latest notice stands here, never in its post. While a start is under
-                # way, failed or cut short, the one line below (or its intent's) stands instead: one line per start.
-                lines.append(str(notices[-1]))
+                # Include this bound reply's outcome even for another seat. A
+                # refusal can leave only the before notice on file.
+                if data.get('posted_reply') is True and data['phase'] == 'refused':
+                    lines.append(f"{data['seat']} stayed on its old conversation (request {data['order']})")
+                else:
+                    lines.append(str(notices[-1]))
                 continue
             if data['phase'] == 'unknown':
                 lines.append(f"a fresh start record {data['order']} cannot be read; every refresh is refused")
@@ -1341,6 +1345,14 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         selected, why = explicit_handoff(seat, store, expected=explicit, own=own, uses=inventory, acting=acting)
         if why is None and selected[0].id != order_id:
             why = 'its counted handoff no longer answers the same request'
+    if why is None and getattr(acting, 'posted_reply', False):
+        from . import counted_reply
+        if own is not None:
+            matching = [item for item in inventory if item.get('order') == own]
+            if matching != [getattr(acting, 'starting_use', None)]:
+                return None, 'its counted fresh start record changed'
+        if not counted_reply.current(seat, store, selected, acting.metadata):
+            return None, 'its counted posting, record or permission changed since filing'
     if why is None:
         found, why = _check(service, seat, order_id, store, own=own, acting=acting, evidence=evidence, requested=requested,
                             projected=projected,
@@ -1468,8 +1480,16 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     or posting.get('input_at') and (state.last_input_at is None
                         or datetime.fromisoformat(posting['input_at']) != state.last_input_at)):
                 return None, 'its counted handoff does not match the joined record and posting turn'
+    posted = getattr(acting, 'posted_reply', False)
     if state is None or state.turn_open is not False:
         return None, 'its turn is open or its record cannot be read'
+    if posted:
+        from . import counted_reply
+        if not counted_reply.same_turn(seat, record, selected[2]):
+            return None, 'its counted handoff is stale or the last posting turn cannot be proved'
+        if why := counted_reply.independent_hold(seat, state):
+            return None, why
+        acting.proved_tools = state.active_tools
     if threshold:
         report, why = _threshold_report(store, seat, order, handoff, selected[2], reports)
         if why is not None:
@@ -1575,8 +1595,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         if selected is None:
             return None, counted_approval.words('publication')
         acting.admission_candidate = selected
-        posted = selected[2] if isinstance(selected[2], dict) else {}
-        acting.admission_revision = posted.get('turn')
+        publication = selected[2] if isinstance(selected[2], dict) else {}
+        acting.admission_revision = publication.get('turn')
         acting.admission_uses = use_records
         why = counted_approval.bound_refusal(seat, acting, store, screen, candidate=selected)
         if why is not None:
@@ -1623,9 +1643,11 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     return _refresh_watch_rest(seat, launched, proved_state, screen, background, task,
                                                handoff_closed_at=closed_at if acting is None else None)
 
+                options = {'counted_reply': True} if posted and hasattr(seat.harness, 'counted_background') else {}
                 why, remote_events = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
                                                 delivery=delivery, state=state, watch_rest=watch_rest,
-                                                ordinary_input_unknown=ordinary_input_unknown, allow_remote=acting is None)
+                                                ordinary_input_unknown=ordinary_input_unknown,
+                                                allow_remote=acting is None or posted, **options)
                 if why is not None:
                     return None, _fallback_refusal(ordinary_refusal, why)
                 if ordinary_input_unknown and not any(remote_events):
@@ -2220,7 +2242,15 @@ def _release_refused(service, name, order_id) -> None:
 
     try:
         with post.admission(service.runtime, name):
-            delivery_hold.release_refused_refresh(service.runtime, name, order_id, now=post.now())
+            meta = getattr(service, 'request_metadata', None) or {}
+            if 'posted_reply' in meta:
+                bound = meta['posted_reply']
+                target = bound.get('target') if isinstance(bound, dict) else None
+                if isinstance(target, dict) and target.get('handoff'):
+                    delivery_hold.release_refused_refresh(service.runtime, name, order_id, now=post.now(),
+                                                          filed=target['handoff'])
+            else:
+                delivery_hold.release_refused_refresh(service.runtime, name, order_id, now=post.now())
     except (OSError, ShipError):
         pass  # no hold is guessed or replaced when its state cannot be read or saved
 
@@ -2299,6 +2329,10 @@ def act(service, data) -> str:
                                                 handoff=data.get('handoff'), launch=data.get('launch')))
                 else:
                     asked = dict(count=data.get('count')) if data.get('asker') == post.SHIP else {}  # the ship's own
+                from . import counted_reply
+                acting = counted_reply.refresh_act(service, data, seat, order_id)
+                if acting is not None:
+                    asked['acting'] = acting
                 result = _claimed(service, seat, store, desk, name, order_id, why, **asked)
                 if result.startswith('refused:'):
                     _release_refused(service, name, order_id)
@@ -2654,7 +2688,11 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
                 approved_target = dict(launch, start=admitted.start)
         if remote_input:
             use['remote_input'] = remote_input
+        if getattr(acting, 'posted_reply', False):
+            use['posted_reply'] = True
         _save(service.runtime, use)  # one use, saved before the notice and the stop
+        if getattr(acting, 'posted_reply', False):
+            acting.starting_use = dict(use)
         from . import refresh_attempts
         try:  # the counted attempt that carried this act is started from here
             refresh_attempts.started(service.runtime, getattr(acting, 'request', None))
@@ -2753,6 +2791,13 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
             # The transition boundary: its own admission alone may take the one floor (post.final_reserve).
             with post.final_reserve(seat.ship.runtime, name, FINAL_RESERVE):
                 proof = explicit_start()  # the ordinary fresh path owns its intent, final check, retirement and start
+        elif getattr(acting, 'posted_reply', False):
+            # Reuse explicit fresh's final counted admission and its hold takeover
+            # after retirement. No second claim, use, or notice for this refresh.
+            with relaunch_intent.section(service, seat, 'refresh', resume=False, counted_successor=True):
+                with seat._input_proved('fresh'), post.final_reserve(seat.ship.runtime, name, FINAL_RESERVE):
+                    seat._end_proof.update(order=order_id, handoff=handoff.id, acting=acting)
+                    proof = seat._fresh()
         else:
             if held := _disarm_unless_held(seat):  # every check has passed: a prepared compaction no longer starts it
                 _end('start')
@@ -2763,7 +2808,7 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         _end('start')
     except TransitionBusy as error:  # its post was busy for the whole wait before anything was ended
         _end('start')
-        if explicit_start is not None:
+        if explicit_start is not None and not getattr(acting, 'posted_reply', False):
             settled('its post was busy for the whole wait')
             raise
         from .seat import BUSY_WORDS

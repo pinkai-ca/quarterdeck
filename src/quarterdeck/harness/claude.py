@@ -3844,7 +3844,7 @@ class _Reader(JsonLinesReader):
         state = replace(read, projection_usage=claude_record.projection_usage(snapshot))
         if (closed := getattr(read, '_closed_history', None)) is not None:
             object.__setattr__(state, '_closed_history', closed)  # private, as the marks below
-        for mark in ('_background_notices', '_background_blocker', '_unread_restart', '_progress'):
+        for mark in ('_background_notices', '_background_blocker', '_unread_restart', '_progress', '_refresh_background'):
             if (value := getattr(read, mark, None)) is not None:
                 object.__setattr__(state, mark, value)
         refused = reader.open.get('limit_refused') if reader.open is not None else None
@@ -4199,6 +4199,17 @@ class _Reader(JsonLinesReader):
                                                      restarts)
             mark = '_background_blocker' if isinstance(background, str) else '_background_notices'
             object.__setattr__(state, mark, background)  # private, as the marks above
+        # Only an exact counted handoff can spend this evidence. A queue hold
+        # may hide the pending list. Preserve the root/child distinction from
+        # this very projection, before any idle or screen exception is applied.
+        if ((state.active_tools or state.pending_tools is None or held) and not tools_other and not child_doubt
+                and not root.active_tools and root.open_tool is None and not self.live_tools
+                and not self.pending and self.ends_newline and not monitor_held and not owner_failed
+                and not self.background.calls and not self.background.unbound and not self.background.early
+                and not self.background.unknown_calls and not grouped and not unread and self.tools_known
+                and self.task_queue.callback is None and not self.unproved_turns
+                and self.unterminated is None and base.pending_tools is not None and not bash_unknown):
+            object.__setattr__(state, '_refresh_background', state.active_tools)
         if (unread and state.queue_error == GROUPED_UNREAD and not tools_other and not child_doubt
                 and not unrecorded and not held and not error_hold and not absorbed and not own_completion
                 and self._only_unread_stop(state, unread[0])):
@@ -6523,6 +6534,25 @@ class ClaudeHarness(Harness):
         return _Reader(record, binding=self.binding(record)).state(launched_at=launched_at)
 
     @staticmethod
+    def counted_background(state, launch, *, proved_tools=None):
+        """Only this root's background projection, never an open or child tool."""
+        if launch is None or getattr(state, 'input_hold', None) not in (None, MIXED_REMOTE_INPUT):
+            return False
+        if getattr(state, '_refresh_background', None) != state.active_tools:
+            # Removing a registered watch from the idle view loses private marks.
+            # Only that exact projection of the independently proved tools counts.
+            if proved_tools is None or not any(
+                    tool.inbox_watch_started is not None and proved_tools[:i] + proved_tools[i + 1:] == state.active_tools
+                    for i, tool in enumerate(proved_tools)):
+                return False
+        if state.pending_tools is not None and state.pending_tools != tuple(tool.name for tool in state.active_tools):
+            return False
+        since = datetime.fromisoformat(launch.at)
+        return all(tool.name == 'Bash' and tool.started is not None and since <= tool.started
+                   and (tool.inbox_watch_started is None or since <= tool.inbox_watch_started <= tool.started)
+                   for tool in state.active_tools)
+
+    @staticmethod
     def closed_for_refresh(state: State, version: str | None):
         """The measured writer requires independent proof. Older writers keep the ordinary check."""
         if version != LINKED_VERSION and (version is None or getattr(state, '_refresh_version', None) != version):
@@ -6574,7 +6604,7 @@ class ClaudeHarness(Harness):
 
     @staticmethod
     def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest,
-                             ordinary_input_unknown=False, allow_remote=False):
+                             ordinary_input_unknown=False, allow_remote=False, counted_reply=False):
         """A human-owned seat's handoff and report must fall in its own linked native turn."""
         since = datetime.fromisoformat(launch.at)
         if launch.version != LINKED_VERSION or not since <= order.at <= handoff.at < report.at:
@@ -6616,6 +6646,10 @@ class ClaudeHarness(Harness):
                         return 'its handoff is stale: the record shows the person typed after it', ()
                 if getattr(state, 'input_hold', None) == MIXED_REMOTE_INPUT:
                     state = replace(state, input_hold=None)
+            if counted_reply:
+                # The caller proved background ownership separately. Never
+                # use tool rest to infer closure or to excuse a later row.
+                return getattr(state, 'input_hold', None) or getattr(state, 'error_hold', None), positions
             if state.active_tools:
                 candidates = [task for task in reader.background.tasks.values()
                               if task.call in results and task.version == LINKED_VERSION
