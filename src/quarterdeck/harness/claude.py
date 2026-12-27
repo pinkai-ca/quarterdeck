@@ -2650,12 +2650,16 @@ USAGE_REFUSAL_ATTACHMENTS = (
     'environment', 'model', 'deferred_tools_delta', 'agent_listing_delta', 'skill_listing',
     'session_context', 'date', 'remote_session_change', 'prompt_snapshot',
 )
+# As measured on 2.1.331: a typed prompt's first request is parented by these context attachments, in this order, each
+# the parent of the next. A provider error whose parent is the last is that request's failure.
+TYPED_REQUEST_ATTACHMENTS = ('session_context', 'date', 'credential_org', 'prompt_snapshot')
 
 
 SYNTHETIC_MODEL = '<synthetic>'
 
 
 RESUME_PLACEHOLDER = 'No response requested.'
+UNREACHED = 'The provider could not be reached.'  # the failed turn's own words for the unreached form
 
 
 def _synthetic_model(entry: dict, message: dict) -> bool:
@@ -2699,6 +2703,15 @@ def _failed_request_shape(entry: dict, message: dict) -> bool:
                     ('truncatedAfterOutput', 'streamWatchdogGaveUp'))
             and entry.get('streamCutCause') is None
             and _error_envelope(entry, message))
+
+
+def _unreached_request_shape(entry: dict, message: dict) -> bool:
+    """2.1.331's failed request when its retries end with no response at all, measured on 26 Dec: the failed-request
+    envelope naming a connection failure, with no status, no stream fields and no limit parameters."""
+    return (entry.get('apiError') == 'connection_failed' and entry.get('failedResponseHadNoToolCall') is True
+            and not entry.keys() & {'apiErrorStatus', 'truncatedAfterOutput', 'streamCutCause', 'streamWatchdogGaveUp',
+                                    'apiErrorParams'}
+            and _failed_request_shape(entry, message))
 
 
 def _error_envelope(entry: dict, message: dict) -> bool:
@@ -2952,7 +2965,7 @@ def _refresh_bookkeeping(row, session, leaf) -> bool:
 
 
 def _provider_error_bookkeeping(row, session, leaf) -> bool:
-    """Only the untimestamped bookkeeping kinds measured after an HTTP failure."""
+    """Only the untimestamped bookkeeping kinds measured after an HTTP failure or a failed connection."""
     kind = row.get('type')
     if kind == 'file-history-snapshot':
         # Both Claude readers may discard the snapshot payload while keeping the envelope.
@@ -2960,8 +2973,9 @@ def _provider_error_bookkeeping(row, session, leaf) -> bool:
                 and native_task_id(row['messageId']) and type(row['isSnapshotUpdate']) is bool)
     if 'timestamp' in row or row.get('sessionId') != session:
         return False
-    if kind == 'data-flow-records':
-        return row.keys() == {'type', 'sessionId', 'v', 'records'} and data_flow_metadata(row)
+    if kind in ('data-flow-records', 'derived-from'):
+        return row.keys() == {'type', 'sessionId', 'v', 'records' if kind == 'data-flow-records' else 'sessions'} \
+            and data_flow_metadata(row)
     if kind == 'last-prompt':
         return _refresh_bookkeeping(row, session, leaf)
     if kind == 'cost-state':
@@ -4599,7 +4613,8 @@ class _Reader(JsonLinesReader):
         self.plan_limit_at = None
         if self.provider_error is not None:
             failure, leaf = self.provider_error
-            if failure.code != 'server_error' or not _provider_error_bookkeeping(entry, self.record.stem, leaf):
+            if (failure.code not in ('server_error', 'connection_failed')
+                    or not _provider_error_bookkeeping(entry, self.record.stem, leaf)):
                 self.provider_error = None
         row, after_dequeue = entry, self.after_dequeue  # a textless dequeue counted before this row, if any
         if entry.get('type') == 'queue-operation' and not entry.get('isSidechain'):
@@ -4790,9 +4805,11 @@ class _Reader(JsonLinesReader):
         elif kind == "user":
             if self.open is not None:
                 self.open.pop('provider_error_parent', None)
+                self.open.pop('typed_request', None)
             self.user(entry)
         elif kind == 'attachment':
             self.usage_refusal_attachment(entry)
+            self.typed_request_attachment(entry)
             if (text := queued_notice(entry)) is not None:
                 self.consume_queued(text, receipt=entry)
         elif kind == "assistant":
@@ -5347,6 +5364,8 @@ class _Reader(JsonLinesReader):
                 if isinstance(uuid, str) and uuid and text.strip() and entry.get('isVirtual', False) is False:
                     self.open['usage_refusal_chain'] = [uuid]
                     self.open['provider_error_parent'] = uuid, 'user'
+                    self.open['typed_root'] = uuid
+                    self.open['typed_request'] = uuid, 0  # its lineage's tip and length (typed_request_attachment)
             return
         for block in entry.get("message", {}).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -5358,6 +5377,25 @@ class _Reader(JsonLinesReader):
                 self.close_tool(block.get("tool_use_id"), when(entry.get("timestamp")), bool(block.get("is_error")))
                 if self.open is not None and self._provider_error_root(entry):
                     self.open['provider_error_parent'] = entry['uuid'], 'user'
+
+    def typed_request_attachment(self, entry: dict) -> None:
+        """Extend a typed prompt's first-request lineage by the next measured context attachment
+        (TYPED_REQUEST_ATTACHMENTS, in order, each the parent of the next). Only the whole lineage gives a provider
+        error its parent; any other attachment ends it."""
+        if self.open is None or (lineage := self.open.get('typed_request')) is None:
+            return
+        tip, count = lineage
+        attachment, uuid = entry.get('attachment'), entry.get('uuid')
+        if (count < len(TYPED_REQUEST_ATTACHMENTS) and isinstance(attachment, dict)
+                and attachment.get('type') == TYPED_REQUEST_ATTACHMENTS[count] and entry.get('parentUuid') == tip
+                and uuid != tip and uuid != self.open.get('typed_root') and entry is not self.unterminated
+                and all(entry.get(key, False) is False for key in ('isMeta', 'isVirtual'))
+                and self._provider_error_root(entry)):
+            self.open['typed_request'] = uuid, count + 1
+            if count + 1 == len(TYPED_REQUEST_ATTACHMENTS):
+                self.open['provider_error_parent'] = uuid, 'attachment'
+            return
+        del self.open['typed_request']
 
     def usage_refusal_attachment(self, entry: dict) -> None:
         """Extend the bounded lineage from a typed root through measured context rows."""
@@ -5401,6 +5439,7 @@ class _Reader(JsonLinesReader):
         content = message.get('content')
         if self.open is not None:
             self.open.pop('provider_error_parent', None)
+            self.open.pop('typed_request', None)
             if (entry.get('isApiErrorMessage', False) is False and entry.get('isSidechain') is False
                     and entry.get('error') is None and isinstance(message.get('model'), str) and message['model']
                     and message.get('role') == 'assistant' and self.content_known(content, 'assistant')
@@ -5408,6 +5447,15 @@ class _Reader(JsonLinesReader):
                 self.open['normal_output'] = True
                 if self._provider_error_root(entry):
                     self.open['provider_error_parent'] = entry['uuid'], 'assistant'
+            elif (entry.get('isApiErrorMessage', False) is False and entry.get('isSidechain') is False
+                    and entry.get('error') is None and isinstance(message.get('model'), str) and message['model']
+                    and message['model'] != SYNTHETIC_MODEL and message.get('role') == 'assistant'
+                    and message.get('stop_reason') == 'end_turn' and self.content_known(content, 'assistant')
+                    and isinstance(content, list) and content
+                    and all(isinstance(b, dict) and b.get('type') == 'thinking' for b in content)
+                    and self._provider_error_root(entry)):
+                # As measured on 2.1.331: a reply cut off mid-stream after its thinking alone (form B's other parent).
+                self.open['provider_error_parent'] = entry['uuid'], 'thinking'
         if (entry.get('isApiErrorMessage') is True and entry.get('error') == 'authentication_failed'
                 and entry.get('isSidechain') is False
                 and message.get('role') == 'assistant' and message.get('stop_reason') == 'stop_sequence'
@@ -5527,7 +5575,19 @@ class _Reader(JsonLinesReader):
                 return None
             detail = 'The provider reported a server error.' if status is None else f'The provider returned HTTP {status}.'
             return TurnFailure(detail, at, code='server_error')
-        if (parent_kind == 'assistant' and entry.get('apiError') == 'connection_failed' and 'apiErrorStatus' not in entry
+        if parent_kind in ('user', 'attachment') and _unreached_request_shape(entry, message):
+            # Measured on 2.1.331 after retries that never reached the provider. Its two measured parents: the
+            # result of a tool (output as the existing rule gives it), or the last context attachment of a typed
+            # prompt's first request, which proves the turn had no model output at all.
+            if parent_kind == 'user':
+                if parent == self.open.get('typed_root'):
+                    return None  # a typed prompt as the direct parent is unmeasured
+                return TurnFailure(UNREACHED, at, code='connection_failed')
+            if self.open['usage'] or self.open['tools'] or self.live_tools or self.open.get('normal_output'):
+                return None
+            return TurnFailure(UNREACHED, at, model_output=False, code='connection_failed')
+        if (parent_kind in ('assistant', 'thinking') and entry.get('apiError') == 'connection_failed'
+                and 'apiErrorStatus' not in entry
                 and entry.get('truncatedAfterOutput') is True and entry.get('streamCutCause') == 'stale_connection'
                 and entry.get('streamWatchdogGaveUp', False) is False and 'failedResponseHadNoToolCall' not in entry):
             return TurnFailure('The provider connection was lost mid-response.', at, model_output=True,
