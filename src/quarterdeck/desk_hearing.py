@@ -417,7 +417,7 @@ def act(service, seat, meta) -> str:
     if (held := admitted(seat, reading)) is not None:
         if step != RESTART or meta.get('stall') is None:
             return refuse(held)
-        stall = _stall(service, seat, meta, reading)
+        stall = _stall(service, seat, meta)
         if isinstance(stall, str):
             return refuse(f'{held}, and {stall}')
     handoff = None
@@ -497,16 +497,17 @@ def act(service, seat, meta) -> str:
     return readback(seat, answer)
 
 
-def _stall(service, seat, meta, reading):
-    """The restart step's stall: the binding filed with the request, proved again now and within ANSWER_SECONDS of
-    its filing; else why not, in fixed words. Never a stall the request did not bind."""
+def _stall(service, seat, meta):
+    """The restart step's stall: the binding filed with the request, proved again now on the reader's own reading
+    (stalled_restart.record_now, never the idle reading, whose rebuilt state has dropped the reader's mark) and within
+    ANSWER_SECONDS of its filing; else why not, in fixed words. Never a stall the request did not bind."""
     from . import stalled_restart
     from .servicectl import ANSWER_SECONDS
     asked = _aware(meta.get('created_at'))
     if asked is None or not 0 <= (_now() - asked).total_seconds() <= ANSWER_SECONDS:
         return 'its stall was not read within its answer time'
     try:
-        stall = stalled_restart.admit(service, seat, reading[0])
+        stall = stalled_restart.admit(service, seat, stalled_restart.record_now(seat))
     except stalled_restart.Refused as error:
         return f'it is not proved stalled: {error}'
     if stall != meta['stall']:

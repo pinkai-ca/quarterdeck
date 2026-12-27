@@ -929,7 +929,7 @@ def stall_restart(ship: shipmod.Ship, name: str | None) -> str:
         raise ShipError(f"{undone}: an office seat's stall restart is the desk's or the operator's to ask. "
                         'Nothing was filed.')
     try:
-        binding = stalled_restart.qualify(seat, stalled_restart.reading_now(seat))
+        binding = stalled_restart.qualify(seat, stalled_restart.record_now(seat))
     except stalled_restart.Refused as error:
         raise ShipError(f'{undone}: {error}. Nothing was filed.') from None
     if not service.alive(ship.runtime):
@@ -960,7 +960,7 @@ def cmd_recover(args: argparse.Namespace) -> str:
     if bound.get('step') == desk_hearing.RESTART:
         from . import stalled_restart
         try:  # a stall measured now is bound to the request: the service admits that one alone, never a later one
-            stall = dict(stall=stalled_restart.qualify(seat, stalled_restart.reading_now(seat)))
+            stall = dict(stall=stalled_restart.qualify(seat, stalled_restart.record_now(seat)))
         except stalled_restart.Refused:
             stall = {}
     return service.request(ship.runtime, 'recover', seat=seat.name, target=seat.name, caller=caller.name,

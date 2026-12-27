@@ -157,7 +157,12 @@ def _launch(seat):
 
 
 def qualify(seat, state, *, now: datetime | None = None) -> dict:
-    """The record's reading of a stalled turn, bound whole; Refused, in fixed words, wherever any part is not proved."""
+    """The record's reading of a stalled turn, bound whole; Refused, in fixed words, wherever any part is not proved.
+
+    ``state`` is the reader's own reading (record_now), never one rebuilt since: the reader marks its measured step on
+    the reading itself, and a rebuilt state (idle.execution's, the relaunch reader's, a screen's second reading) carries
+    none. The mark is read first, from that reading; only then is the seat's own registered watch set aside, on a copy,
+    for the tool check alone. No mark is ever made or copied onto a rebuilt state."""
     from . import idle
     now = _now() if now is None else now
     if state is None:
@@ -276,17 +281,15 @@ def admit(service, seat, state, *, now: datetime | None = None) -> dict:
     return binding
 
 
-def reading_now(seat):
-    """One fresh record reading, as a relaunch reads it."""
-    from . import idle
-    state, _ = idle.reading(seat, explicit=True, relaunch=True)
-    return state
-
-
 def record_now(seat):
-    """The record read directly, as the stop boundary reads it (desk_hearing._final): nothing is published."""
-    record = seat.record()
-    return seat.harness.state(record) if record is not None else None
+    """The reader's own reading of the record, read directly as the stop boundary reads it (desk_hearing._final), so
+    that it carries the reader's mark of its measured step; nothing is published. Every stall decision reads this,
+    never idle.reading, whose rebuilt state has dropped the mark. Raises Refused where the record cannot be read."""
+    try:
+        record = seat.record()
+        return seat.harness.state(record) if record is not None else None
+    except Exception:
+        raise Refused('its record cannot be read') from None
 
 
 def matcher(binding: dict):
@@ -411,7 +414,7 @@ def act(service, seat, meta) -> str:
         launched, current = _launch(seat)
         if current is None or current != meta.get('target_launch'):
             raise Refused('its launch is not the one the request was filed against')
-        state = reading_now(seat)
+        state = record_now(seat)
         binding = admit(service, seat, state, now=now)
         if binding != meta.get('binding'):
             raise Refused('its turn, its record or its last step changed since the request was filed')
@@ -561,6 +564,8 @@ def status_words(seat) -> str | None:
         data = episode(seat)
     except Refused:
         return f'{seat.name}: stall restart record unreadable'
+    if data is not None and data.get('phase') == PENDING:
+        return f'{seat.name}: stall restart readback pending; finished by the service, never repeated'
     if data is None or data.get('phase') != UNCERTAIN:
         return None
     return f'{seat.name}: stall restart uncertain; not repeated'

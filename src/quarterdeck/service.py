@@ -814,7 +814,8 @@ class Service:
         step. It waits for that step while an earlier request for its seat waits.
         A seat's own relaunch request runs here too (request_queue.quick), by every
         check of the full step, and likewise waits while an earlier one waits. So
-        do interactive acts. Take at most one per slice, then keep scanning
+        does a stall restart, and a desk recovery that binds a stall, each decided
+        once within its answer time (stalled_restart). So do interactive acts. Take at most one per slice, then keep scanning
         for other quick work. During an act's observation waits, act_checkpoint
         gives other seats and due status a turn.
         """
@@ -2625,7 +2626,7 @@ class Service:
                         self.quick_deferred_acts[path] = data['seat']
                         continue  # recheck authority and same-seat order next slice, before claiming
                     if (kinds is not None
-                            and (data['kind'] in ('refresh', 'relaunch', 'press', 'type')
+                            and (data['kind'] in ('refresh', 'relaunch', 'press', 'type', *request_queue.STALL_KINDS)
                                  or data['kind'] == 'submit' and data.get('seat') in self.quick_deferred_acts.values())
                             and (ahead := request_queue.earlier_waiting(self.runtime, path, data))):
                         # This pause saw it and left it. A refresh is refused when next reached (handoff_refresh.act),

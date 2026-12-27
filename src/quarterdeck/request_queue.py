@@ -34,7 +34,12 @@ QUICK_KINDS = frozenset({'submit', 'resend', 'refresh'})
 # The service checks the caller and seat before taking an interactive act between duties.
 # Dispatch still makes the whole decision from current evidence, just as in the full step.
 INTERACTIVE = frozenset({'press', 'type'})
-QUICK_SCAN = QUICK_KINDS | {'relaunch'} | INTERACTIVE
+# An explicit stall restart, and the desk's recovery whose request binds a stall, is decided at its first handling
+# within its answer time or refused (stalled_restart). So it is taken between duties too, by every check of its act as
+# in the full step, and, like a refresh, never ahead of an earlier request for its seat. A recovery with no stall
+# bound waits for the full step, as before.
+STALL_KINDS = frozenset({'stall-restart', 'recover'})
+QUICK_SCAN = QUICK_KINDS | {'relaunch'} | INTERACTIVE | STALL_KINDS
 
 
 def request_name(kind, now):
@@ -63,6 +68,9 @@ def quick(data, meta) -> bool:
     kind = data.get('kind') if isinstance(data, dict) else None
     if kind in QUICK_KINDS:
         return True
+    if kind in STALL_KINDS:
+        return (isinstance(data.get('seat'), str)
+                and (kind == 'stall-restart' or isinstance(meta, dict) and isinstance(meta.get('stall'), dict)))
     return (kind == 'relaunch' and isinstance(meta, dict) and isinstance(data.get('seat'), str)
             and meta.get('caller') == data['seat'] and isinstance(meta.get('own'), dict)
             and data.get('program_pin') is None)

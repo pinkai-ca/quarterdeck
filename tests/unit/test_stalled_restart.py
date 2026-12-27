@@ -52,11 +52,20 @@ class Progress:
 
 
 def progress_of(state):
-    """The stand-in for claude.progress: None for a state that measured no step."""
-    if not isinstance(state, Stalled) or state.progress_at is None:
-        return None
-    return Progress(state.progress_at, state.progress_turn, state.progress_sequence, state.progress_line,
-                    state.progress_time_trusted, state.progress_tail_known)
+    """The stand-in for claude.progress: the reader's private mark on its own reading, None on any other."""
+    found = getattr(state, '_progress', None)
+    return found if isinstance(found, Progress) else None
+
+
+def marked(state):
+    """The stand-in reader's own reading: a copy with the measured step marked privately, as the reader marks it
+    (outside the fields, so a state rebuilt by dataclasses.replace carries none)."""
+    copy = replace(state)
+    if isinstance(state, Stalled) and state.progress_at is not None and state.turn_open is True:
+        object.__setattr__(copy, '_progress', Progress(state.progress_at, state.progress_turn, state.progress_sequence,
+                                                       state.progress_line, state.progress_time_trusted,
+                                                       state.progress_tail_known))
+    return copy
 
 
 @dataclass(frozen=True)
@@ -107,7 +116,7 @@ def world(tmp_path, monkeypatch):
                                join=lambda: SimpleNamespace(record=w.record),
                                record=lambda: w.record,
                                harness=SimpleNamespace(waiting_for_human=lambda state: w.question, name='claude',
-                                                       state=lambda record: w.state))
+                                                       state=lambda record: marked(w.state)))
 
     ship = SimpleNamespace(runtime=runtime, stalled_turn=THRESHOLD)
     seats = {'crew-a': seat_of('crew-a', 'worker', False), 'office-a': seat_of('office-a', 'office', True),
@@ -182,7 +191,7 @@ def world(tmp_path, monkeypatch):
             w.stop_changes(w)
         # The stop boundary as end_proof.require takes it: the open turn passes only for the bound stall, then the
         # route's own check, with nothing ended yet.
-        if not end_proof._stall_passes(seat, w.state):
+        if not end_proof._stall_passes(seat, marked(w.state)):
             raise end_proof.Held(f'{seat.name}: not restarted; it is busy with a turn')
         end_proof._LAST.get()(seat, 'restart')
         w.stopped.append(seat.name)
@@ -211,7 +220,7 @@ def meta_for(w, seat, *, caller=None, asked=None, binding=None):
     """The metadata enqueue writes, with the binding read as the cli reads it at filing."""
     meta = dict(version=1, created_at=(asked or w.now - timedelta(seconds=1)).isoformat(), target=seat.name,
                 target_launch=dict(w.launch),
-                binding=binding if binding is not None else sr.qualify(seat, w.state, now=w.now))
+                binding=binding if binding is not None else sr.qualify(seat, marked(w.state), now=w.now))
     if caller is not None:
         meta['caller'] = caller
     return meta
@@ -237,7 +246,7 @@ def test_a_step_one_second_inside_the_threshold_is_refused_and_nothing_waits(wor
     world.state = stalled_state(899)
     seat = world.seats['crew-a']
     with pytest.raises(sr.Refused, match='made a step 899 s ago; a stall needs 900 s'):
-        sr.qualify(seat, world.state, now=world.now)
+        sr.qualify(seat, marked(world.state), now=world.now)
     answer = sr.act(world.service, seat, meta_for(world, seat, binding={'filed': 'earlier'}))
     assert answer.startswith('refused: crew-a: not restarted as stalled: its turn made a step 899 s ago')
     assert world.stopped == [] and world.service.request_wait is None and sr.episode(seat) is None
@@ -268,7 +277,7 @@ def test_a_step_one_second_inside_the_threshold_is_refused_and_nothing_waits(wor
 ])
 def test_each_unproved_part_of_the_stall_refuses_in_its_own_words(world, changes, words):
     with pytest.raises(sr.Refused, match=words.replace('(', r'\(').replace(')', r'\)')):
-        sr.qualify(world.seats['crew-a'], replace(world.state, **changes), now=world.now)
+        sr.qualify(world.seats['crew-a'], marked(replace(world.state, **changes)), now=world.now)
 
 
 def test_a_program_that_keeps_no_mark_and_holds_of_its_record_refuse(world, monkeypatch):
@@ -277,22 +286,22 @@ def test_a_program_that_keeps_no_mark_and_holds_of_its_record_refuse(world, monk
         sr.qualify(seat, State(turn_open=True, queued=(), pending_tools=()), now=world.now)
     other = SimpleNamespace(**{**vars(seat), 'harness': SimpleNamespace(name='codex', waiting_for_human=lambda s: False)})
     with pytest.raises(sr.Refused, match='keeps no stall mark'):
-        sr.qualify(other, world.state, now=world.now)
+        sr.qualify(other, marked(world.state), now=world.now)
     from quarterdeck.harness import claude as claudemod
     monkeypatch.delattr(claudemod, 'progress')  # a reader base without the interface: refused in words
     with pytest.raises(sr.Refused, match='keeps no stall mark'):
-        sr.qualify(seat, world.state, now=world.now)
+        sr.qualify(seat, marked(world.state), now=world.now)
     monkeypatch.setattr(claudemod, 'progress', progress_of, raising=False)
     for extra, words in ((dict(input_hold='unknown input'), 'an input of unknown standing'),
                          (dict(error_hold='unmeasured error'), 'a provider error')):
         with pytest.raises(sr.Refused, match=words):
-            sr.qualify(seat, replace(world.state, **extra), now=world.now)
+            sr.qualify(seat, marked(replace(world.state, **extra)), now=world.now)
 
 
 def test_a_question_waiting_for_a_person_is_not_a_stalled_turn(world):
     world.question = True
     with pytest.raises(sr.Refused, match='a question waits for a person'):
-        sr.qualify(world.seats['crew-a'], world.state, now=world.now)
+        sr.qualify(world.seats['crew-a'], marked(world.state), now=world.now)
 
 
 # --- the stop boundary: the whole binding again ----------------------------------------------------------------------
@@ -315,12 +324,12 @@ def test_a_change_before_the_stop_refuses_with_nothing_ended(world, change, word
 @pytest.mark.parametrize('field, value', [('progress_sequence', 8), ('progress_turn', 'turn-2'), ('progress_line', 43)])
 def test_a_step_at_the_same_time_with_a_new_identity_is_a_new_step(world, field, value):
     seat = world.seats['crew-a']
-    first = sr.qualify(seat, world.state, now=world.now)
-    later = sr.qualify(seat, replace(world.state, **{field: value}), now=world.now)
+    first = sr.qualify(seat, marked(world.state), now=world.now)
+    later = sr.qualify(seat, marked(replace(world.state, **{field: value})), now=world.now)
     assert first['step'][0] == later['step'][0] and first != later
     assert json.loads(json.dumps(first)) == first  # the identity keeps across JSON
-    assert sr.matcher(first)(seat, replace(world.state, **{field: value})) is False
-    assert sr.matcher(first)(seat, world.state) is True
+    assert sr.matcher(first)(seat, marked(replace(world.state, **{field: value}))) is False
+    assert sr.matcher(first)(seat, marked(world.state)) is True
 
 
 def test_a_record_replaced_under_the_same_name_refuses_at_the_stop(world):
@@ -335,7 +344,7 @@ def test_a_record_replaced_under_the_same_name_refuses_at_the_stop(world):
 
 def test_a_binding_filed_earlier_that_no_longer_holds_is_refused_never_deferred(world):
     seat = world.seats['crew-a']
-    filed = sr.qualify(seat, world.state, now=world.now)
+    filed = sr.qualify(seat, marked(world.state), now=world.now)
     world.state = replace(world.state, progress_sequence=8, progress_at=T0 - timedelta(seconds=950))
     answer = sr.act(world.service, seat, meta_for(world, seat, binding=filed))
     assert 'changed since the request was filed' in answer and world.stopped == []
@@ -496,7 +505,7 @@ def test_a_new_launch_on_another_conversation_is_uncertain(world):
 
 def test_the_same_stall_acted_on_is_refused_and_a_new_one_opens_a_new_act(world):
     seat = world.seats['crew-a']
-    binding = sr.qualify(seat, world.state, now=world.now)
+    binding = sr.qualify(seat, marked(world.state), now=world.now)
     sr._save(seat, dict(format=sr.VERSION, phase=sr.PROVED, binding=binding))
     with pytest.raises(sr.Refused, match='this stall was already acted on'):
         sr.bound(seat, binding)
@@ -528,17 +537,17 @@ def test_a_pending_readback_is_finished_without_replaying(world):
 
 def test_end_proof_admits_an_open_turn_only_for_the_named_binding(world):
     seat = world.seats['crew-a']
-    assert end_proof._stall_passes(seat, world.state) is False  # never inferred
-    binding = sr.qualify(seat, world.state, now=world.now)
+    assert end_proof._stall_passes(seat, marked(world.state)) is False  # never inferred
+    binding = sr.qualify(seat, marked(world.state), now=world.now)
     with end_proof.stalled(sr.matcher(binding)):
-        assert end_proof._stall_passes(seat, world.state) is True
-        assert end_proof._stall_passes(seat, replace(world.state, progress_sequence=8)) is False
-    assert end_proof._stall_passes(seat, world.state) is False
+        assert end_proof._stall_passes(seat, marked(world.state)) is True
+        assert end_proof._stall_passes(seat, marked(replace(world.state, progress_sequence=8))) is False
+    assert end_proof._stall_passes(seat, marked(world.state)) is False
 
 
 def test_end_proofs_two_readings_compare_the_measured_step(world):
-    one = end_proof._stamp(world.state)
-    assert one != end_proof._stamp(replace(world.state, progress_sequence=8))
+    one = end_proof._stamp(marked(world.state))
+    assert one != end_proof._stamp(marked(replace(world.state, progress_sequence=8)))
     assert end_proof._stamp(State()) == end_proof._stamp(State())  # a reader without the mark compares as before
 
 
@@ -562,19 +571,92 @@ def test_the_binding_rides_in_the_metadata_alone(world, tmp_path):
 
 def test_the_desks_restart_step_admits_only_a_stall_bound_at_filing(world):
     seat = world.seats['desk-a']
-    reading = idle.Reading(world.state, None)
-    bound_now = sr.qualify(seat, world.state, now=world.now)
+    bound_now = sr.qualify(seat, marked(world.state), now=world.now)
     meta = dict(created_at=(world.now - timedelta(seconds=1)).isoformat(), stall=bound_now)
-    assert dh._stall(world.service, seat, meta, reading) == bound_now
-    assert dh._stall(world.service, seat, {**meta, 'stall': {**bound_now, 'step': ['x', 1]}}, reading) == \
+    assert dh._stall(world.service, seat, meta) == bound_now  # on the reader's own reading, not the idle one
+    assert dh._stall(world.service, seat, {**meta, 'stall': {**bound_now, 'step': ['x', 1]}}) == \
         'its stall changed since the request was filed'
     late = {**meta, 'created_at': (world.now - timedelta(seconds=30)).isoformat()}
-    assert dh._stall(world.service, seat, late, reading) == 'its stall was not read within its answer time'
+    assert dh._stall(world.service, seat, late) == 'its stall was not read within its answer time'
     world.state = stalled_state(100)
-    assert dh._stall(world.service, seat, meta, idle.Reading(world.state, None)).startswith('it is not proved stalled')
+    assert dh._stall(world.service, seat, meta).startswith('it is not proved stalled')
 
 
 def test_the_watch_absence_is_observed_for_every_person_seat_and_no_crew_seat(world):
     assert dh.is_person(world.seats['office-a']) and dh.is_person(world.seats['desk-a'])
     assert not dh.is_person(world.seats['crew-a'])
     assert Path(sr.episode_path(world.seats['crew-a'])).name == 'stall-restart.json'
+
+
+# --- the reader's own reading, never a rebuilt one -------------------------------------------------------------------
+
+def own_watch_state():
+    """A stalled turn whose only running tool is the seat's own registered inbox watch."""
+    return stalled_state(pending_tools=('Bash',), active_tools=(ActiveTool('Bash', T0 - timedelta(hours=1),
+                                                                           T0 - timedelta(hours=1)),))
+
+
+def test_a_registered_own_watch_is_set_aside_without_losing_the_readers_mark(world, monkeypatch):
+    from quarterdeck import inbox_watch
+    monkeypatch.setattr(inbox_watch, 'current', lambda seat, started: True)
+    seat = world.seats['crew-a']
+    reading = marked(own_watch_state())
+    rebuilt = idle.execution(seat, reading)
+    assert rebuilt.pending_tools == () and progress_of(rebuilt) is None  # replace() drops the private mark
+    with pytest.raises(sr.Refused, match='unknown'):
+        sr.qualify(seat, rebuilt, now=world.now)  # a rebuilt state never stands in for the reader's reading
+    assert sr.qualify(seat, reading, now=world.now)['step'][1:] == ['turn-1', 7, 42]
+    world.state = own_watch_state()
+    answer, _ = act(world)
+    assert answer.startswith('crew-a: restarted as stalled') and world.stopped == ['crew-a']
+
+
+def test_an_unregistered_watch_is_still_a_running_tool(world, monkeypatch):
+    from quarterdeck import inbox_watch
+    monkeypatch.setattr(inbox_watch, 'current', lambda seat, started: False)
+    with pytest.raises(sr.Refused, match='still running'):
+        sr.qualify(world.seats['crew-a'], marked(own_watch_state()), now=world.now)
+
+
+def test_no_stall_decision_reads_the_idle_reading(world, monkeypatch):
+    def refused(seat, **kw):
+        raise AssertionError('the idle reading rebuilds the state and drops the mark')
+    monkeypatch.setattr(idle, 'reading', refused)
+    answer, _ = act(world)
+    assert answer.startswith('crew-a: restarted as stalled')
+    seat = world.seats['desk-a']
+    meta = dict(created_at=(world.now - timedelta(seconds=1)).isoformat(),
+                stall=sr.qualify(seat, marked(world.state), now=world.now))
+    assert isinstance(dh._stall(world.service, seat, meta), dict)
+
+
+def test_an_unreadable_record_refuses_in_words(world):
+    seat = world.seats['crew-a']
+    broken = SimpleNamespace(**{**vars(seat), 'record': lambda: (_ for _ in ()).throw(OSError('gone'))})
+    with pytest.raises(sr.Refused, match='its record cannot be read'):
+        sr.record_now(broken)
+
+
+def test_a_pending_readback_shows_on_the_status_line(world):
+    seat = world.seats['crew-a']
+    sr._save(seat, dict(format=sr.VERSION, phase=sr.PENDING))
+    assert sr.status_words(seat) == 'crew-a: stall restart readback pending; finished by the service, never repeated'
+
+
+# --- the quick lane between duties ---------------------------------------------------------------------------------
+
+def test_a_stall_request_is_taken_between_duties_and_a_plain_recovery_is_not():
+    assert request_queue.STALL_KINDS <= request_queue.QUICK_SCAN
+    assert request_queue.quick(dict(kind='stall-restart', seat='crew-a'), {})
+    assert request_queue.quick(dict(kind='recover', seat='desk-a'), dict(stall={'step': ['x', 1]}))
+    assert not request_queue.quick(dict(kind='recover', seat='desk-a'), dict(step='restart'))
+    assert not request_queue.quick(dict(kind='recover', seat='desk-a'), dict(stall=None))
+    assert not request_queue.quick(dict(kind='stall-restart'), {})
+
+
+def test_between_duties_a_stall_request_never_overtakes_an_earlier_request_for_its_seat():
+    import inspect
+    from quarterdeck.service import Service
+    source = inspect.getsource(Service._requests)
+    assert "('refresh', 'relaunch', 'press', 'type', *request_queue.STALL_KINDS)" in source
+    assert source.index('request_queue.STALL_KINDS') < source.index('request_queue.claim(path, raw, meta)')
