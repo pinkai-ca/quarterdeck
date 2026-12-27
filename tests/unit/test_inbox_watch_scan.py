@@ -122,7 +122,7 @@ class Watch:
             assert self.scanned.wait_for(lambda: self.scans or self.ended, BOUND)
         return self
 
-    def looks(self, more=2):
+    def scans_since(self, more=2):
         """Wait until the watch has scanned MORE times from now: one whole look after anything done before it."""
         with self.scanned:
             target = len(self.scans) + more
@@ -205,10 +205,10 @@ def settled(runtime):
 def test_an_idle_watch_reads_the_whole_post_outside_its_admission_at_any_cost(runtime, monkeypatch, cost):
     watch = Watch(runtime, monkeypatch, cost)
     watch.start()
-    watch.looks()
+    watch.scans_since()
     for n in range(3):  # filings for another seat change every folder this watch's caches certify on
         file(runtime, OTHER, f'Synthetic work for another seat {n}')
-        watch.looks()
+        watch.scans_since()
     assert watch.costly, 'the injected cost never reached a read: the test proves nothing'
     assert ('store listing', False) in watch.costly  # the cold first look and each refresh, outside
     assert watch.under() == [], 'a read of the whole post ran under the idle watch admission'
@@ -289,7 +289,7 @@ def test_a_stale_yes_delivers_nothing_the_door_already_took(runtime, monkeypatch
 
     watch = Watch(runtime, monkeypatch, 0.0, scan=scan)
     watch.start()
-    watch.looks()
+    watch.scans_since()
     assert took and watch.results == [], 'the watch delivered what the door had taken'
     second = file(runtime, body='Synthetic second work')
     watch.join()
@@ -388,9 +388,9 @@ def test_the_scan_writes_nothing(runtime, monkeypatch):
 
     watch = Watch(runtime, monkeypatch, 61.0, scan=scan)  # each read past the attempts' minute: a rescan
     watch.start()
-    watch.looks()
+    watch.scans_since()
     other = file(runtime, OTHER, 'Synthetic work for another seat')
-    watch.looks()
+    watch.scans_since()
 
     def attempt():
         with post.admission(runtime, OTHER, wait=BOUND):
@@ -398,7 +398,7 @@ def test_the_scan_writes_nothing(runtime, monkeypatch):
     thread = threading.Thread(target=attempt)
     thread.start()
     thread.join(BOUND)
-    watch.looks()
+    watch.scans_since()
     message = file(runtime)
     watch.join()
     assert delivered(watch) == [message.id]
@@ -421,7 +421,7 @@ def test_a_busy_post_is_said_once_while_a_scan_says_maybe(runtime, monkeypatch, 
     holder = threading.Thread(target=keep)
     holder.start()
     assert taken.wait(BOUND)
-    watch.looks(3)  # several scans that say maybe, each meeting the busy post
+    watch.scans_since(3)  # several scans that say maybe, each meeting the busy post
     assert all(watch.scans) and watch.results == [] and watch.thread.is_alive()
     assert post.watch_reading(runtime, SEAT).armed is True
     said = capsys.readouterr().err
@@ -441,7 +441,7 @@ def test_validation_runs_under_the_admission_on_every_look(runtime, monkeypatch)
 
     watch = Watch(runtime, monkeypatch, 0.0, validate=validate)
     watch.start()
-    watch.looks(3)
+    watch.scans_since(3)
     message = file(runtime)
     watch.join()
     assert delivered(watch) == [message.id]
@@ -466,14 +466,14 @@ def test_a_reply_only_wait_is_settled_under_the_admission_and_then_rests(runtime
     report()
     watch = Watch(runtime, monkeypatch, 1.0)
     watch.start()
-    watch.looks(4)
+    watch.scans_since(4)
     assert watch.results == [], 'a settled order was delivered'
     assert watch.scans[0] is True
     results = post.Attempts(runtime).latest(SEAT)
     assert results.get(order.id) == 'replied'
     assert watch.scans[-1] is False, 'a settled order kept the watch deciding on every look'
     before = len(watch.under())
-    watch.looks()
+    watch.scans_since()
     assert len(watch.under()) == before
     message = file(runtime, body='Synthetic later work')
     watch.join()
