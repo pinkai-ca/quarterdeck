@@ -161,6 +161,9 @@ def test_stopped_reader_never_blocks_intake_or_queues_jobs_and_is_reaped_before_
     assert reader.job is current and current.obsolete and reader.generation == 2
     current.started = time.monotonic() - status_worker.LIMIT
     svc.status_due()
+    assert reader.job is current and current.late and reader.process is child and child.returncode is None
+    current.started = time.monotonic() - status_worker.HANG
+    svc.status_due()
     assert reader.process is None and reader.job is None and child.returncode == -signal.SIGKILL
     with pytest.raises(ProcessLookupError):
         os.killpg(child.pid, 0)
@@ -168,6 +171,72 @@ def test_stopped_reader_never_blocks_intake_or_queues_jobs_and_is_reaped_before_
     finish(svc)
     assert reader.reuse == reader.generation == 3
     assert status_snapshot.path(svc.runtime).is_file()
+
+
+def kept_notes(svc):
+    rows = [json.loads(text) for text in svc.log_path.read_text().splitlines()] if svc.log_path.exists() else []
+    return [row for row in rows if row.get('step') == 'publish_status' and row.get('reader') == 'kept']
+
+
+def test_a_cold_first_reading_that_answers_late_is_dropped_and_the_same_reader_publishes_next(owner):
+    svc = owner
+    start(svc)
+    reader = svc.status_reader
+    child, job = reader.process, reader.job
+    assert select.select([child.stdout], [], [], 45)[0], 'reader did not answer'
+    # The answer is ready, but older than a publication may be: it is read and dropped, never published.
+    job.started = time.monotonic() - status_worker.LIMIT - 1
+    svc.heartbeat()
+    svc.status_due()
+    assert reader.job is None and job.late and job.obsolete
+    assert reader.process is child and child.poll() is None
+    assert not (svc.runtime / presentation.NAME).exists() and not status_snapshot.path(svc.runtime).exists()
+    assert svc.status_inputs is None and reader.reuse is None and svc.status_refresh == 0
+    assert len(kept_notes(svc)) == 1
+    svc.status_due()  # a fresh reading at once, from the same warm child
+    assert reader.job is not None and reader.generation == 2 and reader.process is child
+    finish(svc)
+    assert reader.process is child and reader.reuse == 2 and svc.status_inputs is not None
+    assert status_snapshot.path(svc.runtime).is_file() and (svc.runtime / presentation.NAME).is_file()
+    assert len(kept_notes(svc)) == 1
+
+
+def test_a_missed_deadline_keeps_even_a_warm_reader_coalesces_and_its_next_reading_publishes(owner):
+    svc = owner
+    start(svc)
+    finish(svc)
+    reader = svc.status_reader
+    child = reader.process
+    line = svc.runtime / presentation.NAME
+    whole = status_snapshot.path(svc.runtime)
+    first = json.loads(whole.read_text())
+    os.kill(child.pid, signal.SIGSTOP)
+    assert os.waitid(os.P_PID, child.pid, os.WSTOPPED).si_code == os.CLD_STOPPED
+    start(svc)  # periodic: the healthy line stays while the reading runs
+    job = reader.job
+    assert job.generation == 2 and line.exists() and not whole.exists()
+    job.started = time.monotonic() - status_worker.LIMIT
+    svc.next_status = 0
+    svc.status_due()
+    # Late: never to be published, the old line withdrawn as a closed reader's was, the child kept.
+    assert reader.job is job and job.late and job.obsolete
+    assert reader.process is child and child.poll() is None
+    assert not line.exists() and not whole.exists() and len(kept_notes(svc)) == 1
+    for _ in range(3):  # one job at a time: no second job, child or note while it runs
+        svc.next_status = 0
+        svc.status_due()
+        assert reader.job is job and reader.generation == 2 and reader.process is child
+    assert len(kept_notes(svc)) == 1
+    os.kill(child.pid, signal.SIGCONT)
+    finish(svc)
+    assert reader.process is child and child.poll() is None
+    assert not line.exists() and not whole.exists()
+    assert svc.status_checked is None and svc.status_refresh == 0 and reader.reuse == 1
+    svc.status_due()
+    assert reader.generation == 3 and reader.process is child
+    finish(svc)
+    assert reader.process is child and reader.reuse == 3
+    assert json.loads(whole.read_text())['wall'] > first['wall'] and line.exists()
 
 
 def test_close_reaps_even_an_uncollected_job(owner):

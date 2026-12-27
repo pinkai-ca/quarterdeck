@@ -12,9 +12,12 @@ import time
 
 from . import presentation, service_status, service_timing, status_snapshot
 
-# A whole reading this old would already be refused. The child also has its own alarm in case
-# the service is itself stuck in a lifecycle operation. Only one result may occupy the file.
+# A whole reading this old would already be refused, so one that answers later is never published.
+# The child is not closed for it: a cold reader runs on, and what it read stays warm for the next
+# request. Only past HANG is it taken to be hung and closed, by the service or by its own alarm, in
+# case the service is itself stuck in a lifecycle operation. Only one result may occupy the file.
 LIMIT = status_snapshot.MAX_AGE_NS // 1_000_000_000
+HANG = 5 * LIMIT
 MAX_PACKET = 2 * status_snapshot.MAX_BYTES + 4 * presentation.MAX_BYTES
 COMMAND = (sys.executable, '-m', __name__)
 
@@ -53,7 +56,7 @@ def _jobs(channel, owner, readings):
     journals = pending.JournalReader()
     exports = fleet_post.ExportWorklist()
     while sys.stdin.buffer.read(1):
-        signal.alarm(LIMIT)
+        signal.alarm(HANG)
         command = _read(channel)
         started = time.process_time()
         current = ship.load(Path(command['folder']))
@@ -141,6 +144,7 @@ class Job:
     socket: str | None
     obsolete: bool = False
     traffic: bool = False
+    late: bool = False
 
 
 class Reader:
@@ -182,10 +186,22 @@ class Reader:
         os.write(self.process.stdin.fileno(), b'.')
 
     def poll(self, service, now):
-        """Changes coalesce into one retry from current inputs. A late reader can never publish or unlink."""
+        """Changes coalesce into one retry from current inputs. A late or superseded answer never publishes or unlinks.
+
+        Past LIMIT the job is late: obsolete for good, its answer read and dropped, and the child kept with its warm
+        memo, Store and journals for the next request. Past HANG, or on a reversed clock, the child is closed."""
         job = self.job
-        if now < job.started or now - job.started >= LIMIT:
+        if now < job.started or now - job.started >= HANG:
             raise TimeoutError('status reader deadline')
+        if not job.late and now - job.started >= LIMIT:
+            job.late = job.obsolete = True
+            try:  # the old line is withdrawn, as it was when a late reader was closed
+                if publications(service.runtime) == job.outputs:
+                    (service.runtime / presentation.NAME).unlink(missing_ok=True)
+            except OSError:
+                pass
+            service.log('error', step='publish_status', error=repr(TimeoutError('status reader deadline')),
+                        reader='kept')
         try:
             answer = os.read(self.process.stdout.fileno(), 1)
         except BlockingIOError:

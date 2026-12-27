@@ -1029,7 +1029,7 @@ class Service:
             cpu = packet['cpu']
             sample.mode = service_timing.StatusMode(packet['observed'])
             prepared = packet['prepared']
-            if job.obsolete:
+            if job.obsolete:  # superseded, or late (status_worker.Reader.poll): dropped, and the reader kept
                 self.status_checked = None  # take the newest request at the next boundary
                 self.status_refresh = 0
                 service_wait.defer(self)
