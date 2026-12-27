@@ -1040,8 +1040,7 @@ class Service:
             work = status_work.valid(packet.get('work'))
             sample.work, sample.work_state = work, (service_timing.StatusWork.CHARGED if work is not None
                                                     else service_timing.StatusWork.INVALID)
-            if job.traffic:
-                sample.coalescing |= {service_timing.StatusCoalescing.TRAFFIC_DURING}
+            sample.coalescing = service_timing.coalescing_after(sample, job.traffic)  # before the observed mode
             cpu = packet['cpu']
             sample.mode = service_timing.StatusMode(packet['observed'])
             prepared = packet['prepared']

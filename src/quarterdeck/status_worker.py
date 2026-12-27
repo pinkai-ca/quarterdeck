@@ -79,8 +79,7 @@ def _jobs(channel, owner, readings):
 
         # This job's own counts (status_work), charged by the service with the request's outcome.
         with status_work.job(exports) as work:
-            if mode == 'post':
-                work.add('door_seats', len(command['doors']))
+            work.add('door_seats', status_work.door_seats(command))  # as requested, before any fallback
             profile = command['profile']
             if profile:
                 errors = []

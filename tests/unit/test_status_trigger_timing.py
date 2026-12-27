@@ -479,9 +479,9 @@ def test_post_only_readings_are_counted_under_each_coalescing_rule_and_nothing_e
     check(actor, 12)  # the same pass again, one second after the last post reading
     assert actor.probes['post'] == 2 and actor.probes['full'] == 1, 'every reading ran'
     row = summary(actor)['status_work'][POST_TRIGGER]['post']['ok']
-    one = dict(calls=1, wall=.25, cpu=.125, work=work(prepares=1))
+    one = dict(calls=1, wall=.25, cpu=.125, work_states={'charged': 1}, work=work(prepares=1))
     assert row['coalescing'] == {
-        'after_full_same_pass': dict(calls=2, wall=.5, cpu=.25, work=work(prepares=2)),
+        'after_full_same_pass': dict(calls=2, wall=.5, cpu=.25, work_states={'charged': 2}, work=work(prepares=2)),
         'same_pass': one, 'within_full_interval': one, 'within_summary_interval': one}
 
 

@@ -67,6 +67,28 @@ class StatusCoalescing(Enum):
     TRAFFIC_DURING = 'traffic_during'  # post traffic arrived while it was being collected
 
 
+def _charge_work(row, state, work):
+    """One request's work into a bucket: its state counted (charged, absent or invalid: unknown work stays apart
+    from zero), and a charged vector added. A vector that was partial, or that saturates the bucket, counts as
+    partial."""
+    from . import status_work
+    states = row.setdefault('work_states', {})
+    states[state.value] = states.get(state.value, 0) + 1
+    if work is not None:
+        saturated = status_work.charge(row, work['counts'])
+        if saturated or not work['complete']:
+            row['work_partial'] = row.get('work_partial', 0) + 1
+
+
+def coalescing_after(sample, traffic):
+    """The coalescing rules of a finished request: post traffic that arrived during its collection counts only for
+    a reading requested as post-only (StatusCoalescing.TRAFFIC_DURING), never for a full or metadata one."""
+    rules = frozenset(getattr(sample, 'coalescing', frozenset()))
+    if traffic and sample.trigger is StatusTrigger.POST and sample.mode is StatusMode.POST:
+        rules |= {StatusCoalescing.TRAFFIC_DURING}
+    return rules
+
+
 class StatusMetadataSource(Enum):
     DECLARATION = 'declaration'
     LAUNCH_OR_PIN = 'launch_or_pin'
@@ -245,21 +267,18 @@ class Timings:
         work = getattr(sample, 'work', None)
         charged = state is StatusWork.CHARGED and status_work.valid(work) is not None
         state = state if charged or state is not StatusWork.CHARGED else StatusWork.INVALID
-        row.setdefault('work_states', {})[state.value] = row['work_states'].get(state.value, 0) + 1
-        if charged:
-            status_work.charge(row, work['counts'])
-            if not work['complete']:
-                row['work_partial'] = row.get('work_partial', 0) + 1
+        _charge_work(row, state, work if charged else None)
         for flag in ('superseded', 'publication_failed'):
             if getattr(sample, flag, False):
                 row[flag] = row.get(flag, 0) + 1
-        for rule in getattr(sample, 'coalescing', frozenset()):
+        # Only a post-only reading enters the savings: a rule on any other request is never charged there.
+        rules = getattr(sample, 'coalescing', frozenset()) if sample.trigger is StatusTrigger.POST else ()
+        for rule in rules:
             folded = row.setdefault('coalescing', {}).setdefault(rule.value, dict(calls=0, wall=0.0, cpu=0.0))
             folded['calls'] += 1
             folded['wall'] += wall
             folded['cpu'] += cpu
-            if charged:
-                status_work.charge(folded, work['counts'])
+            _charge_work(folded, state, work if charged else None)
 
     def written(self):
         if self.changes is None:

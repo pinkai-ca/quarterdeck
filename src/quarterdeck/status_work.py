@@ -67,12 +67,16 @@ class Work:
         unkept = counts['record_requests'] - counts['memo_hits'] - counts['loads_kept']
         complete = not self.saturated and unkept >= 0
         counts['loads_unkept'] = max(0, unkept)
-        now = _export_totals(self.exports)
-        if self.exported is not None and now is not None:
-            counts['export_classifications'] = max(0, now['classification'] - self.exported['classification'])
-            counts['export_reuses'] = max(0, now['reuse'] - self.exported['reuse'])
-            complete = complete and now['classification'] >= self.exported['classification'] \
-                and now['reuse'] >= self.exported['reuse']
+        if self.exports is not None:
+            # A worklist was supplied: its deltas are part of the work, so one that cannot be measured is partial.
+            now = _export_totals(self.exports)
+            if self.exported is None or now is None:
+                complete = False
+            else:
+                counts['export_classifications'] = max(0, now['classification'] - self.exported['classification'])
+                counts['export_reuses'] = max(0, now['reuse'] - self.exported['reuse'])
+                complete = complete and now['classification'] >= self.exported['classification'] \
+                    and now['reuse'] >= self.exported['reuse']
         return dict(counts=counts, complete=complete)
 
 
@@ -130,6 +134,12 @@ def memo_put(key, value) -> None:
     work.add('memo_hits' if previous is not None and previous is value else 'loads_kept')
 
 
+def door_seats(command) -> int:
+    """The door seats a post-only request names, counted from the request itself, so a reading that falls back to
+    full for want of a kept collection still carries them."""
+    return len(command['doors']) if command.get('mode') == 'post' else 0
+
+
 def valid(packet) -> dict | None:
     """A job's vector as charged, or None: exactly the fields, each a whole number in bounds, and the flag."""
     if not isinstance(packet, dict) or packet.keys() != {'counts', 'complete'}:
@@ -142,8 +152,14 @@ def valid(packet) -> dict | None:
     return packet
 
 
-def charge(row: dict, counts: dict) -> None:
-    """Add one job's counts into a summary row's own, saturating."""
+def charge(row: dict, counts: dict) -> bool:
+    """Add one job's counts into a summary row's own, saturating; True where a total saturated, so the caller
+    marks the bucket partial rather than letting the bound pass silently."""
     total = row.setdefault('work', dict.fromkeys(FIELDS, 0))
+    saturated = False
     for field in FIELDS:
-        total[field] = min(LIMIT, total[field] + counts[field])
+        value = total[field] + counts[field]
+        if value > LIMIT:
+            value, saturated = LIMIT, True
+        total[field] = value
+    return saturated
