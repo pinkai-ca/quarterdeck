@@ -219,6 +219,64 @@ def test_a_broken_typed_lineage_stays_open(tmp_path, change):
     assert_open(*claude.read(record))
 
 
+
+def other_attachment(uuid, parent):
+    return root('attachment', uuid, parent, START, session_id=SESSION, attachment=dict(type='environment'))
+
+
+@pytest.mark.parametrize('case', ['stale-after-extra', 'repeated-interior', 'repeated-root', 'failure-reuses-id',
+                                  'root-id-not-native'])
+def test_only_an_unbroken_chain_of_distinct_ids_gives_the_typed_parent(tmp_path, case):
+    record = tmp_path / f'{SESSION}.jsonl'
+    rows = form('typed')
+    *lineage, error = rows
+    if case == 'stale-after-extra':
+        # The whole lineage, then one more attachment: an error naming the earlier snapshot is no longer its tail.
+        rows = [*lineage, other_attachment('context-extra', lineage[-1]['uuid']), error]
+    elif case == 'repeated-interior':
+        lineage[3] = dict(lineage[3], uuid='context-session_context')
+        lineage[4] = dict(lineage[4], parentUuid='context-session_context')
+        rows = [*lineage, error]
+    elif case == 'repeated-root':
+        lineage[2] = dict(lineage[2], uuid='prompt')
+        lineage[3] = dict(lineage[3], parentUuid='prompt')
+        rows = [*lineage, error]
+    elif case == 'failure-reuses-id':
+        rows = [*lineage, dict(error, uuid='context-date')]
+    else:
+        lineage[0] = dict(lineage[0], uuid='generated prompt')
+        lineage[1] = dict(lineage[1], parentUuid='generated prompt')
+        rows = [*lineage, error]
+    write(record, *rows)
+    assert_open(*claude.read(record))
+
+
+@pytest.mark.parametrize('between', ['attachment', 'system'])
+@pytest.mark.parametrize('name', ['result', 'thinking'])
+def test_a_row_between_the_parent_and_the_error_keeps_the_turn_open(tmp_path, name, between):
+    """The measured connection forms continue the chain directly; an error naming a parent that a later row with a
+    uuid has followed is not their shape."""
+    record = tmp_path / f'{SESSION}.jsonl'
+    *prior, error = form(name)
+    parent = prior[-1]['uuid']
+    if between == 'attachment':
+        row = other_attachment('between', parent)
+    else:
+        row = root('system', 'between', parent, START, subtype='informational', content='Generated notice.',
+                   level='info', isMeta=False)
+    write(record, *prior, row, error)
+    assert_open(*claude.read(record))
+
+
+def test_the_http_form_is_unchanged_by_the_chain_rule(tmp_path):
+    """The HTTP form keeps its own parent rule, as it read before this change."""
+    record = tmp_path / f'{SESSION}.jsonl'
+    *prior, error = incident('http')
+    write(record, *prior, other_attachment('between', prior[-1]['uuid']), error)
+    state, turns = claude.read(record)
+    assert state.turn_open is False and state.failure.code == 'server_error' and turns[0].successful is False
+
+
 def test_an_open_turn_with_no_error_row_still_waits(tmp_path):
     for name in FORMS:
         record = tmp_path / name / f'{SESSION}.jsonl'

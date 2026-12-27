@@ -5365,7 +5365,8 @@ class _Reader(JsonLinesReader):
                     self.open['usage_refusal_chain'] = [uuid]
                     self.open['provider_error_parent'] = uuid, 'user'
                     self.open['typed_root'] = uuid
-                    self.open['typed_request'] = uuid, 0  # its lineage's tip and length (typed_request_attachment)
+                    if native_task_id(uuid):
+                        self.open['typed_request'] = (uuid,)  # the root, then each lineage row (typed_request_attachment)
             return
         for block in entry.get("message", {}).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -5381,21 +5382,25 @@ class _Reader(JsonLinesReader):
     def typed_request_attachment(self, entry: dict) -> None:
         """Extend a typed prompt's first-request lineage by the next measured context attachment
         (TYPED_REQUEST_ATTACHMENTS, in order, each the parent of the next). Only the whole lineage gives a provider
-        error its parent; any other attachment ends it."""
+        error its parent; any other attachment ends it, and with it a parent the whole lineage gave. Each row continues
+        the main chain directly (no row with a uuid between), and every id in it is distinct."""
         if self.open is None or (lineage := self.open.get('typed_request')) is None:
             return
-        tip, count = lineage
+        count, tip = len(lineage) - 1, lineage[-1]
         attachment, uuid = entry.get('attachment'), entry.get('uuid')
         if (count < len(TYPED_REQUEST_ATTACHMENTS) and isinstance(attachment, dict)
                 and attachment.get('type') == TYPED_REQUEST_ATTACHMENTS[count] and entry.get('parentUuid') == tip
-                and uuid != tip and uuid != self.open.get('typed_root') and entry is not self.unterminated
+                and self.chain_parent is not None and self.chain_parent[0] == tip
+                and native_task_id(uuid) and uuid not in lineage and entry is not self.unterminated
                 and all(entry.get(key, False) is False for key in ('isMeta', 'isVirtual'))
                 and self._provider_error_root(entry)):
-            self.open['typed_request'] = uuid, count + 1
+            self.open['typed_request'] = (*lineage, uuid)
             if count + 1 == len(TYPED_REQUEST_ATTACHMENTS):
                 self.open['provider_error_parent'] = uuid, 'attachment'
             return
         del self.open['typed_request']
+        if self.open.get('provider_error_parent', (None, None))[1] == 'attachment':
+            del self.open['provider_error_parent']  # the lineage it closed is no longer the chain's tip
 
     def usage_refusal_attachment(self, entry: dict) -> None:
         """Extend the bounded lineage from a typed root through measured context rows."""
@@ -5575,19 +5580,25 @@ class _Reader(JsonLinesReader):
                 return None
             detail = 'The provider reported a server error.' if status is None else f'The provider returned HTTP {status}.'
             return TurnFailure(detail, at, code='server_error')
+        # The measured connection forms continue the main chain directly: their parent is the last row with a uuid.
+        adjacent = self.chain_parent is not None and self.chain_parent[0] == parent
         if parent_kind in ('user', 'attachment') and _unreached_request_shape(entry, message):
             # Measured on 2.1.331 after retries that never reached the provider. Its two measured parents: the
             # result of a tool (output as the existing rule gives it), or the last context attachment of a typed
             # prompt's first request, which proves the turn had no model output at all.
+            if not adjacent:
+                return None
             if parent_kind == 'user':
                 if parent == self.open.get('typed_root'):
                     return None  # a typed prompt as the direct parent is unmeasured
                 return TurnFailure(UNREACHED, at, code='connection_failed')
-            if self.open['usage'] or self.open['tools'] or self.live_tools or self.open.get('normal_output'):
+            lineage = self.open.get('typed_request', ())
+            if (len(lineage) != len(TYPED_REQUEST_ATTACHMENTS) + 1 or lineage[-1] != parent or entry['uuid'] in lineage
+                    or self.open['usage'] or self.open['tools'] or self.live_tools or self.open.get('normal_output')):
                 return None
             return TurnFailure(UNREACHED, at, model_output=False, code='connection_failed')
-        if (parent_kind in ('assistant', 'thinking') and entry.get('apiError') == 'connection_failed'
-                and 'apiErrorStatus' not in entry
+        if (parent_kind in ('assistant', 'thinking') and (parent_kind == 'assistant' or adjacent)
+                and entry.get('apiError') == 'connection_failed' and 'apiErrorStatus' not in entry
                 and entry.get('truncatedAfterOutput') is True and entry.get('streamCutCause') == 'stale_connection'
                 and entry.get('streamWatchdogGaveUp', False) is False and 'failedResponseHadNoToolCall' not in entry):
             return TurnFailure('The provider connection was lost mid-response.', at, model_output=True,
