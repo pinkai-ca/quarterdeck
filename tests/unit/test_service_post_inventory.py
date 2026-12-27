@@ -6,10 +6,12 @@ control them: an aged store reads a clock several ticks ahead; a young one reads
 own inputs aged separately where a case needs them aged.
 """
 
+from collections import Counter
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -23,16 +25,41 @@ from .test_delivery_reading import human_delivery  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
+
+@pytest.fixture(autouse=True)
+def closed_inventories(monkeypatch):
+    """Every kept inventory a test makes, the service's replaced stores among them, is closed at teardown: no test
+    holds an inotify instance past its end, and none depends on how many the machine has left beyond its own."""
+    made = []
+    init = post._Inventory.__init__
+
+    def tracked(self, store):
+        init(self, store)
+        made.append(self)
+
+    monkeypatch.setattr(post._Inventory, '__init__', tracked)
+    yield made
+    for inventory in made:
+        inventory.close()
+
 SEAT = 'seat-synthetic'
 REAL_AGED = post._Inventory._aged  # before any test ages the projection's inputs separately
 OTHER = 'other-synthetic'
 ISSUER = 'issuer-synthetic'
 
 
-class Counts:
-    """What one stretch of work cost, in the test's own thread."""
+APPEND_REREAD = 'quarterdeck.post_append:DeliveryAppend._unchanged'
+KEPT_DELTA = 'quarterdeck.post:_Inventory._message'
+CANONICAL_BODIES = 'quarterdeck.post:Store._refresh_messages'
 
-    FIELDS = ('listings', 'listed', 'stats', 'bodies', 'appended', 'reads', 'checkpoints', 'drains')
+
+class Counts:
+    """What one stretch of work cost, in the test's own thread. Every read of a stored message's bytes is kept by
+    category: whether it stood inside another read already counted (a read_text reading through read_bytes, the
+    store's own reader through either), and the quarterdeck function that made it. Nothing is discarded: bodies are
+    the outer reads, each a file read once; the inner ones are kept beside them."""
+
+    FIELDS = ('listings', 'listed', 'stats', 'reads', 'checkpoints', 'drains')
 
     def __init__(self, folder):
         self.folder = Path(folder)
@@ -42,12 +69,42 @@ class Counts:
     def reset(self):
         for name in self.FIELDS:
             setattr(self, name, 0)
+        self.categories = Counter()
 
     def mine(self):
         return threading.get_ident() == self.thread
 
+    def by(self, caller, nesting='outer'):
+        return self.categories[(nesting, caller)]
+
+    @property
+    def bodies(self):
+        return sum(n for (nesting, _), n in self.categories.items() if nesting == 'outer')
+
+    @property
+    def inner(self):
+        return sum(n for (nesting, _), n in self.categories.items() if nesting == 'inner')
+
+    @property
+    def appended(self):
+        return self.by(APPEND_REREAD)
+
     def taken(self):
-        return {name: getattr(self, name) for name in self.FIELDS}
+        return dict({name: getattr(self, name) for name in self.FIELDS}, bodies=self.bodies, inner=self.inner,
+                    appended=self.appended,
+                    categories={f'{nesting} {caller}': n for (nesting, caller), n in sorted(self.categories.items())})
+
+
+def reader():
+    """The quarterdeck function that asked for a read: the first frame outside post_dir and this module's own
+    counters."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        name = frame.f_globals.get('__name__', '')
+        if name.startswith('quarterdeck') and name != 'quarterdeck.post_dir':
+            return f'{name}:{frame.f_code.co_qualname}'
+        frame = frame.f_back
+    return 'test'
 
 
 @pytest.fixture
@@ -69,11 +126,21 @@ def counted(monkeypatch):
                 counts.listed += len(found)
         return found
 
-    def body(self, path, read):
+    depth = threading.local()
+
+    def record(path):
+        nesting = 'inner' if getattr(depth, 'n', 0) else 'outer'
         for counts in made:
             if counts.mine() and Path(path).parent == counts.folder:
-                counts.bodies += 1
-        return read_body(self, path, read)
+                counts.categories[(nesting, reader())] += 1
+
+    def body(self, path, read):
+        record(path)
+        depth.n = getattr(depth, 'n', 0) + 1
+        try:
+            return read_body(self, path, read)
+        finally:
+            depth.n -= 1
 
     def loaded(self):
         for counts in made:
@@ -81,12 +148,13 @@ def counted(monkeypatch):
                 counts.reads += 1
         return load(self)
 
-    def appended(path, *args, **kwargs):  # the append's own rereads (_unchanged), outside Store._read_body
-        for counts in made:
-            if counts.mine() and Path(path).parent == counts.folder:
-                counts.bodies += 1
-                counts.appended += 1
-        return read_bytes(path, *args, **kwargs)
+    def appended(path, *args, **kwargs):  # every read_bytes of a stored message: the append's own rereads among them
+        record(path)
+        depth.n = getattr(depth, 'n', 0) + 1
+        try:
+            return read_bytes(path, *args, **kwargs)
+        finally:
+            depth.n -= 1
 
     def checkpoint(real):
         def call(self, *args, **kwargs):
@@ -164,7 +232,23 @@ def runtime(tmp_path, monkeypatch):
 
 
 def file(runtime, to=SEAT, body='Synthetic work', kind='order', sender=ISSUER, **fields):
-    return post.Store(runtime).new(kind, sender, to, body, **fields)
+    """A message filed by a separate writer, in a thread of its own: its own store's reads and listings are never
+    the counted store's (the counters count the test's own thread)."""
+    out, errors = [], []
+
+    def write():
+        try:
+            out.append(post.Store(runtime).new(kind, sender, to, body, **fields))
+        except BaseException as error:  # noqa: BLE001 - raised again in the test's own thread
+            errors.append(error)
+
+    thread = threading.Thread(target=write)
+    thread.start()
+    thread.join(60)
+    if errors:
+        raise errors[0]
+    [message] = out
+    return message
 
 
 def canonical(runtime):
@@ -193,7 +277,7 @@ def seeded(runtime, filler=1):
         file(runtime, OTHER, f'Synthetic filler {n}')
     store = post.Store(runtime, inventory=True)
     store.all()
-    assert store._inventory.watched, 'a quiet, complete canonical read is the baseline'
+    assert store._inventory.watched, f'not the baseline; watch unavailable: {store._inventory.unavailable!r}'
     return store
 
 
@@ -222,6 +306,7 @@ def test_one_filing_costs_the_same_whatever_the_store_size(runtime, counted, inv
     if inventory:
         assert small['listings'] == large['listings'] == 0 and small['listed'] == large['listed'] == 0
         assert small['bodies'] == large['bodies'] == 1
+        assert small['categories'] == large['categories'] == {f'outer {KEPT_DELTA}': 1, 'inner quarterdeck.post:Store._read_body': 1}
         assert small['stats'] == large['stats'], 'a kept read stats nothing per stored file'
         assert small['copied'] < large['copied']  # the stated cost: one copy of the structures per delta
     else:
@@ -443,10 +528,13 @@ def test_with_no_forwarded_folder_a_change_of_the_post_folder_is_one_canonical_r
     runtime = bare_runtime(tmp_path, monkeypatch)
     file(runtime, body='Synthetic warm-up')  # the seat's first filing makes its own folders, before the seed
     store = seeded(runtime, filler=3)
+    from quarterdeck import service_inbox
+    projection = service_inbox.projection(runtime)
     counts = counted(store.dir)
-    file(runtime)
+    file(runtime)  # a separate writer's filing: its own store's listing is not the kept store's
+    assert service_inbox.projection(runtime) == projection, 'a filing into the store leaves the projection unchanged'
     store.all()
-    assert counts.listings == 0 and counts.bodies == 1, 'a filing into the store leaves the post folder as it was'
+    assert counts.listings == 0 and counts.bodies == 1 and counts.by(KEPT_DELTA) == 1
     (runtime / 'post' / 'transient-synthetic').mkdir()  # any entry made in post/ itself
     counts.reset()
     assert kept(store) == canonical(runtime)
@@ -551,7 +639,10 @@ def served(w, monkeypatch, *, inventory, aged):
     svc.store_inventory = inventory
     svc.replace_store()
     svc.store.all()
-    assert svc.store._inventory is None if not inventory else svc.store._inventory.watched
+    if inventory:
+        assert svc.store._inventory.watched, f'not the baseline; watch unavailable: {svc.store._inventory.unavailable!r}'
+    else:
+        assert svc.store._inventory is None
     return svc
 
 
@@ -611,7 +702,8 @@ def test_each_filing_counted_through_its_drain(delivery, monkeypatch, counted, c
     else:
         # Young, the drain lists nothing. Aged, the first quiet reading after the delta goes once to the canonical
         # listing, which alone grants the time certificate; the new file it already holds is not read again.
-        assert hits == [] and counts.listings == (1 if aged else 0) and counts.bodies == 1
+        assert hits == [] and counts.listings == (1 if aged else 0)
+        assert counts.by(KEPT_DELTA) == 1 and counts.by(CANONICAL_BODIES) == 0, counts.taken()['categories']
         assert svc.store._inventory.watched and svc.store._inventory.taken >= 1
     assert not svc.filed_recipients
     accepted_once(w, new)
@@ -730,7 +822,8 @@ def test_each_filing_counted_through_a_mail_checkpoint(delivery, monkeypatch, co
     elif case == 'young':
         assert counts.listings >= 1
     else:
-        assert counts.listings == (1 if aged else 0) and counts.bodies == 1 and counts.appended == 0
+        assert counts.listings == (1 if aged else 0) and counts.appended == 0
+        assert counts.by(KEPT_DELTA) == 1 and counts.by(CANONICAL_BODIES) == 0, counts.taken()['categories']
     accepted_once(w, new)
 
 
@@ -786,3 +879,40 @@ def test_an_act_checkpoint_leaves_the_active_seat_to_its_act(delivery, monkeypat
         svc.drain_deliveries()  # after the act
     assert counts.drains == 1 and counts.listings == 0
     accepted_once(w, new)
+
+
+def test_the_service_says_once_when_its_store_watch_is_unsupported_and_when_it_recovers(runtime, monkeypatch):
+    """Observability, not a fallback: the kept inventory records why it could not watch, in file_watch's fixed
+    words; the service says so once in its log and keeps it in the status Systems reads while it lasts, says its
+    recovery once and removes it, and changes nothing for a store that has not yet tried a watch."""
+    from quarterdeck import operational_notices
+    from quarterdeck.service import Service
+
+    real = post_index.DirectoryChanges
+
+    class Unsupported(real):
+        def __init__(self, directory, identity):
+            self.identity, self.fd, self.cause = identity, None, 'inotify instance unavailable (EMFILE)'
+
+    file(runtime, OTHER, 'Synthetic filler')
+    monkeypatch.setattr(post_index, 'DirectoryChanges', Unsupported)
+    store = post.Store(runtime, inventory=True)
+    logged = []
+    service = SimpleNamespace(runtime=runtime, store=store, log=lambda event, **data: logged.append((event, data)))
+    Service.observe_store_watch(service)
+    assert logged == [], 'a store that has not yet tried a watch changes nothing'
+    assert kept(store) == canonical(runtime) and not store._inventory.watched  # the canonical fallback reads
+    assert store._inventory.tried and store._inventory.unavailable == 'inotify instance unavailable (EMFILE)'
+    for _ in range(2):
+        Service.observe_store_watch(service)
+    assert logged == [('store-watch-unsupported', {'cause': 'inotify instance unavailable (EMFILE)'})], 'said once'
+    assert operational_notices.readings(runtime) == [
+        'post store watch unsupported: inotify instance unavailable (EMFILE); reading in full']
+    monkeypatch.setattr(post_index, 'DirectoryChanges', real)
+    store._inventory.retry_at = float('-inf')
+    store._cache_at = None  # the next reading lists, and tries the watch again
+    assert kept(store) == canonical(runtime)
+    assert store._inventory.watched and store._inventory.unavailable is None
+    for _ in range(2):
+        Service.observe_store_watch(service)
+    assert logged[1:] == [('store-watch-recovered', {})] and operational_notices.readings(runtime) == []

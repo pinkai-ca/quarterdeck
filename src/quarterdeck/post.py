@@ -639,6 +639,8 @@ class _Inventory:
         self.baseline = None  # (cache, validated, imports, projection inputs): what was last published, apart
         self.started = None  # the last seed's or publication's clock
         self.retry_at = float('-inf')  # an unsupported watch is tried again only after the index's retry interval
+        self.tried = False  # whether a watch has been tried at all: before that, its availability is unknown
+        self.unavailable = None  # why the last try could not make a watch (file_watch's fixed words), else None
         self.copied = 0  # entries copied into new structures, for the cost's own measure
         self.taken = 0  # names taken in by deltas
 
@@ -695,9 +697,12 @@ class _Inventory:
                 watch = DirectoryChanges(descriptor, (info.st_dev, info.st_ino))
             finally:
                 os.close(descriptor)
+            self.tried = True
             if watch.fd is None:
+                self.unavailable = watch.cause or 'unsupported'  # said by the service, never by this reader
                 self.retry_at = time.monotonic() + WATCH_RETRY_SECONDS
                 return consumed
+            self.unavailable = None
             self.watch = watch
         self.armed_context = self._projection()  # before the listing: a change during it forbids the seed
         self.armed = True

@@ -531,6 +531,7 @@ class Service:
             self.loop_stamp('pass_end')
             self.structure_passes.finish()
             self.log_parse_cache()
+            self.observe_store_watch()
         if getattr(self.ship, 'release_sources', ()) or getattr(self.ship, 'release_qualification', None):
             self.loop_stamp('program_releases')
             try:
@@ -584,6 +585,31 @@ class Service:
             if getattr(self, 'qualification_schedule', None) is None:
                 self.qualification_schedule = QualificationSchedule()
             self.qualification_schedule.tick(self.ship)
+
+    STORE_WATCH_NOTICE = 'store-watch.json'
+
+    def observe_store_watch(self) -> None:
+        """Whether the service's own store inventory can watch its directory: when it cannot, said once in the log
+        and kept in the status Systems reads while it lasts (operational_notices); its recovery said once, and the
+        notice removed. A store that has not yet tried a watch changes nothing. Best effort: nothing here stops a
+        pass."""
+        from . import operational_notices
+        inventory = getattr(getattr(self, 'store', None), '_inventory', None)
+        if inventory is None or not inventory.tried:
+            return
+        cause, before = inventory.unavailable, getattr(self, 'store_watch_unavailable', None)
+        try:
+            if cause is not None:
+                if before is None:
+                    self.log('store-watch-unsupported', cause=cause)
+                operational_notices.publish(self.runtime, Service.STORE_WATCH_NOTICE,
+                                            f'post store watch unsupported: {cause}; reading in full')
+            elif before is not None:
+                self.log('store-watch-recovered')
+                operational_notices.remove(self.runtime, Service.STORE_WATCH_NOTICE)
+        except (OSError, ValueError) as error:
+            self.log('error', step='store-watch', error=type(error).__name__)
+        self.store_watch_unavailable = cause
 
     def log_parse_cache(self) -> None:
         """The record cache's size, read once a pass, so its bound is seen live (harness/json_record). It is written
