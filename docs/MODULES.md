@@ -237,7 +237,7 @@ The modules that the framework table does not list, the module of each part amon
 | `overdue_mail.py` | a message an hour old for a person's seat: one notice to the systems seats and the desk, counted from its posted time, standing until a proved catch-up, and its status words |
 | `door_wait.py` | a crew seat's door closed past fifteen minutes for reasons that clear by time while messages wait: one report to the systems seats, its clock unchanged by a change of reason, cleared only by an open door or a proved empty wait |
 | `person_quiet.py` | a human seat's quiet time, from the seat's record, and one wake per readiness |
-| `stalled_turn.py` | a person's seat whose open turn has had no new step for `[ship] stalled_turn` with its inbox watch off: the service's kept fact of turn progress, the status line's words and the one alarm report, which starts nothing |
+| `stalled_turn.py` | a person's seat whose open turn has had no new step for `[ship] stalled_turn` with its inbox watch off: the service's kept fact of turn progress, dated by the reader's own last measured step where it gives one (Claude's `claude.Progress`) and by the digest of the turn's state otherwise, marked unread from a failed reading, the status line's words and the one alarm report, which starts nothing |
 | `post.py` | Post: orders, reports, questions, answers and acknowledgments as immutable files; the store, the inbox, the attempts and the watch. The delivery duty can share candidate history while a complete same-pass inventory remains covered. |
 | `file_watch.py` | current watch fallback evidence and fixed diagnostics for private status |
 | `inotify_pressure.py` | bounded kernel inotify instance-limit read |

@@ -1,5 +1,6 @@
 """A person's seat whose turn stays open with no new step and no watch running, on the status line and the alarm
-road (law: nothing-waits-silently). Injected time throughout; the record's write time is set, never waited for."""
+road (law: nothing-waits-silently). Injected time throughout; the record's write time is set, never waited for, and
+each step's own row is stamped at the injected time it stands for, since the reader dates its last step from it."""
 
 from __future__ import annotations
 
@@ -12,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import headlines, human_wake, post, ship as shipmod, stalled_turn, watch
+from quarterdeck.harness import claude
+from quarterdeck.harness.types import State
 from tests.unit.test_human_wake_claude_validation import DESK, desk, launch  # noqa: F401 (the fixture)
 from tests.unit.test_human_wake_stalled_turn import completed, native, rows, stalled, typed
 
@@ -23,13 +26,25 @@ def written(d, at):
     os.utime(d.record.path, (at.timestamp(), at.timestamp()))
 
 
+def stamped(entry, moment):
+    """The row as written at ``moment``: its own time, which the reader dates a step by."""
+    return dict(entry, timestamp=moment.isoformat())
+
+
+def call(d, moment, ident='synthetic-call', name='Read'):
+    return stamped(native(d, 'assistant', 0, message=dict(role='assistant', stop_reason='tool_use', content=[
+        dict(type='tool_use', id=ident, name=name, input=dict(file_path='/synthetic'))])), moment)
+
+
+def result(d, moment, ident='synthetic-call'):
+    return stamped(native(d, 'user', 0, message=dict(role='user', content=[
+        dict(type='tool_result', tool_use_id=ident, content='synthetic')])), moment)
+
+
 def open_turn(d, at):
-    """A turn left open after a tool result, as in the incident, with its last write at ``at``."""
-    rows(d, typed(d, 3),
-         native(d, 'assistant', 2, message=dict(role='assistant', stop_reason='tool_use', content=[
-             dict(type='tool_use', id='synthetic-call', name='Read', input=dict(file_path='/synthetic'))])),
-         native(d, 'user', 1, message=dict(role='user', content=[
-             dict(type='tool_result', tool_use_id='synthetic-call', content='synthetic')])))
+    """A turn left open after a tool result, as in the incident: the result returned at ``at``, and the record's
+    last write is ``at``."""
+    rows(d, stamped(typed(d, 0), at - timedelta(seconds=3)), call(d, at - timedelta(seconds=2)), result(d, at))
     written(d, at)
 
 
@@ -85,14 +100,14 @@ def test_metadata_writes_never_restart_the_clock(desk):
         'desk: turn open, no new step for 41m; inbox watch off'
 
 
-def test_a_new_step_clears_the_line_and_restarts_the_clock_at_its_write(desk):
+def test_a_new_step_clears_the_line_and_restarts_the_clock_at_the_step(desk):
     t0 = post.now() - timedelta(hours=2)
     open_turn(desk, t0)
     stalled_turn.observe(desk.seat, t0)
     assert stalled_turn.line(desk.seat, t0 + BOUND)
-    rows(desk, native(desk, 'assistant', 0, message=dict(role='assistant', stop_reason='tool_use', content=[
-        dict(type='tool_use', id='synthetic-second', name='Bash', input=dict(command='true'))])))
     stepped = t0 + timedelta(minutes=20)
+    rows(desk, stamped(native(desk, 'assistant', 0, message=dict(role='assistant', stop_reason='tool_use', content=[
+        dict(type='tool_use', id='synthetic-second', name='Bash', input=dict(command='true'))])), stepped))
     written(desk, stepped)
     stalled_turn.observe(desk.seat, stepped + timedelta(minutes=1))
     assert stalled_turn.line(desk.seat, stepped + timedelta(minutes=1)) is None
@@ -303,14 +318,20 @@ def test_the_service_keeps_the_fact_in_its_persons_session_pass_only(desk, monke
     assert stalled_turn.line(desk.seat, t0 + BOUND)
 
 
-def test_a_reading_that_fails_raises_nothing_and_keeps_the_fact(desk, monkeypatch):
-    t0 = post.now() - timedelta(hours=2)
+def failing(desk, monkeypatch):
+    monkeypatch.setattr(desk.seat, 'record', lambda: (_ for _ in ()).throw(OSError('synthetic')))
+
+
+def test_a_reading_that_fails_raises_nothing_and_marks_the_kept_fact_unread(desk, monkeypatch):
+    """Law: record-first. The kept fact stays bound to its launch, and says from when its readings failed."""
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
     open_turn(desk, t0)
     stalled_turn.observe(desk.seat, t0)
-    kept = (desk.seat.trusted / stalled_turn.FACT).read_text()
-    monkeypatch.setattr(desk.seat, 'record', lambda: (_ for _ in ()).throw(OSError('synthetic')))
+    kept = json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())
+    failing(desk, monkeypatch)
     assert stalled_turn.observe(desk.seat, t0 + BOUND) is None
-    assert (desk.seat.trusted / stalled_turn.FACT).read_text() == kept
+    assert json.loads((desk.seat.trusted / stalled_turn.FACT).read_text()) == dict(
+        kept, unread=(t0 + BOUND).isoformat())
 
 
 def test_an_unconfirmed_delivery_reason_does_not_swallow_the_stall(desk, monkeypatch):
@@ -330,3 +351,146 @@ def test_an_unconfirmed_delivery_reason_does_not_swallow_the_stall(desk, monkeyp
     Service.needs_human(service, desk.seat)
     keys = [args[3] for args, kwargs in calls if kwargs.get('channel', 'human') == 'human']
     assert keys == [stalled_turn.alarm(desk.seat)]
+
+
+# -- the reader's own progress mark (claude.Progress) ---------------------------------------------------------
+
+
+def mark_of(d):
+    return claude.progress(d.seat.harness.state(d.record.path))
+
+
+def test_a_long_turn_of_short_calls_read_only_between_steps_never_alarms(desk):
+    """The false alarm's shape: every call and its result fall between two passes. The digest reads one value at
+    every pass; the reader's mark moves with each step, so the line never stands."""
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    stalled_turn.observe(desk.seat, t0 + timedelta(seconds=50))
+    baseline = stalled_turn.evidence(replace(desk.seat.harness.state(desk.record.path)))
+    for minute in range(1, 31):
+        ident = f'synthetic-call-{minute}'
+        rows(desk, call(desk, t0 + timedelta(minutes=minute, seconds=10), ident),
+             result(desk, t0 + timedelta(minutes=minute, seconds=20), ident))
+        written(desk, t0 + timedelta(minutes=minute, seconds=20))
+        sample = t0 + timedelta(minutes=minute, seconds=50)
+        stalled_turn.observe(desk.seat, sample)
+        state = desk.seat.harness.state(desk.record.path)
+        assert stalled_turn.evidence(replace(state)) == baseline, 'without the mark, every pass reads the same'
+        assert claude.progress(state).at == t0 + timedelta(minutes=minute, seconds=20)
+        assert stalled_turn.line(desk.seat, sample) is None
+    fact = json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())
+    assert fact['since'] == (t0 + timedelta(minutes=30, seconds=20)).isoformat()
+
+
+def test_the_same_passes_without_the_mark_alarm_as_before(desk, monkeypatch):
+    """The digest alone, as for every other program: the same passes stand the line at the bound."""
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    original = desk.seat.harness.state
+    monkeypatch.setattr(desk.seat.harness, 'state', lambda record: replace(original(record)))
+    stalled_turn.observe(desk.seat, t0 + timedelta(seconds=50))
+    for minute in range(1, 17):
+        ident = f'synthetic-call-{minute}'
+        rows(desk, call(desk, t0 + timedelta(minutes=minute, seconds=10), ident),
+             result(desk, t0 + timedelta(minutes=minute, seconds=20), ident))
+        written(desk, t0 + timedelta(minutes=minute, seconds=20))
+        stalled_turn.observe(desk.seat, t0 + timedelta(minutes=minute, seconds=50))
+    assert stalled_turn.line(desk.seat, t0 + timedelta(minutes=16, seconds=50)) == \
+        'desk: turn open, no new step for 16m; inbox watch off'
+
+
+def test_a_true_stall_still_alarms_at_the_bound_from_the_steps_own_time(desk):
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    for minutes in (1, 7, 14):
+        stalled_turn.observe(desk.seat, t0 + timedelta(minutes=minutes))
+    assert mark_of(desk).at == t0
+    assert stalled_turn.line(desk.seat, t0 + BOUND - timedelta(microseconds=1)) is None
+    assert stalled_turn.line(desk.seat, t0 + BOUND) == 'desk: turn open, no new step for 15m; inbox watch off'
+
+
+def test_writes_after_the_step_do_not_date_it(desk):
+    """Bookkeeping written after the step moves the record's last write, never the step's own time."""
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    rows(desk, dict(type='queue-operation', operation='enqueue', timestamp=(t0 + timedelta(minutes=3)).isoformat(),
+                    sessionId=desk.record.session, content='synthetic queued text'),
+         stamped(native(desk, 'attachment', 0, attachment=dict(type='date')), t0 + timedelta(minutes=4)))
+    written(desk, t0 + timedelta(minutes=4))
+    stalled_turn.observe(desk.seat, t0 + timedelta(minutes=5))
+    assert json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())['since'] == t0.isoformat()
+    assert stalled_turn.line(desk.seat, t0 + BOUND) == 'desk: turn open, no new step for 15m; inbox watch off'
+
+
+def test_without_a_mark_the_digest_decides_from_the_last_write(desk, monkeypatch):
+    """A reading with no mark (a state rebuilt, an unmeasured step, another program): the existing method."""
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    written(desk, t0 + timedelta(minutes=4))
+    original = desk.seat.harness.state
+    monkeypatch.setattr(desk.seat.harness, 'state', lambda record: replace(original(record)))
+    stalled_turn.observe(desk.seat, t0 + timedelta(minutes=5))
+    assert json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())['since'] == \
+        (t0 + timedelta(minutes=4)).isoformat()
+
+
+def test_another_programs_reading_keeps_the_digest_it_always_had():
+    """No mark: the digest is the one computed before the mark existed, so no other program's kept fact moves."""
+    import hashlib
+    state = State(turn_open=True, open_tool='Bash', turns=2)
+    facts = dict(open=True, tool='Bash', tool_since=None, active=[], turns=2, completed=0)
+    assert stalled_turn.evidence(state) == hashlib.sha256(
+        json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
+    assert stalled_turn.progress_at(state) is None
+
+
+def test_a_mark_ahead_of_the_clock_holds_the_line_at_the_pass(desk):
+    """A step stamped in the future dates nothing later than the pass that saw it, and delays, never advances."""
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0 + timedelta(hours=1))
+    stalled_turn.observe(desk.seat, t0)
+    assert json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())['since'] == t0.isoformat()
+    stalled_turn.observe(desk.seat, t0 + timedelta(minutes=30))
+    assert stalled_turn.line(desk.seat, t0 + timedelta(minutes=30) + BOUND - timedelta(seconds=1)) is None
+
+
+def test_the_line_says_the_reading_failed_while_the_mark_stands_and_never_no_new_step(desk, monkeypatch):
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    stalled_turn.observe(desk.seat, t0)
+    failing(desk, monkeypatch)
+    first = t0 + timedelta(minutes=3)
+    stalled_turn.observe(desk.seat, first)
+    stalled_turn.observe(desk.seat, first + timedelta(minutes=5))  # a second failure keeps the first time
+    words = stalled_turn.line(desk.seat, t0 + BOUND)
+    assert words == f"desk: turn open, its reading failed since {first.strftime('%H:%M:%S')} UTC; inbox watch off"
+    assert 'no new step' not in words
+    assert stalled_turn.alarm(desk.seat) == (
+        f"turn open, its reading failed since {first.strftime('%H:%M:%S')} UTC; inbox watch off")
+    assert stalled_turn.line(desk.seat, t0 + BOUND - timedelta(seconds=1)) is None, 'the bound still applies'
+
+
+def test_the_next_good_reading_clears_the_unread_mark(desk, monkeypatch):
+    t0 = (post.now() - timedelta(hours=2)).astimezone(timezone.utc)
+    open_turn(desk, t0)
+    stalled_turn.observe(desk.seat, t0)
+    with monkeypatch.context() as patch:
+        failing(desk, patch)
+        stalled_turn.observe(desk.seat, t0 + timedelta(minutes=3))
+    assert 'unread' in json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())
+    stalled_turn.observe(desk.seat, t0 + timedelta(minutes=4))
+    fact = json.loads((desk.seat.trusted / stalled_turn.FACT).read_text())
+    assert set(fact) == {'version', 'launch', 'open', 'evidence', 'since'}
+    assert stalled_turn.line(desk.seat, t0 + BOUND) == 'desk: turn open, no new step for 15m; inbox watch off'
+
+
+def test_a_failed_reading_leaves_a_closed_turns_fact_alone(desk, monkeypatch):
+    t0 = post.now() - timedelta(hours=2)
+    open_turn(desk, t0)
+    completed(desk)
+    stalled_turn.observe(desk.seat, t0)
+    kept = (desk.seat.trusted / stalled_turn.FACT).read_text()
+    assert json.loads(kept)['open'] is False
+    failing(desk, monkeypatch)
+    stalled_turn.observe(desk.seat, t0 + BOUND)
+    assert (desk.seat.trusted / stalled_turn.FACT).read_text() == kept

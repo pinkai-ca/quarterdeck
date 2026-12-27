@@ -3629,6 +3629,59 @@ class _ClaudeState(State):
     unassigned_usage: tuple[Turn, ...] = ()
 
 
+# The rows whose own change of the turn's progress is a measured step: the main thread's user, assistant, system and
+# call-start rows. Every other row, a queue row, an attachment, a data-flow row, an API request or one the reader does
+# not know, never moves the mark (Progress).
+STEP_KINDS = frozenset({'user', 'assistant', 'system', 'call-started'})
+
+
+@dataclass(frozen=True)
+class Progress:
+    """The open turn's last measured step, read from the record alone, never from a sample or a guess.
+
+    A step is a change in the turn's progress: the turn opened, a call opened, a result returned, the turn ended. It
+    is measured when one complete main-thread row of STEP_KINDS made it, the reader took that row with nothing held
+    unknown, and the row's own time parses with its zone.
+
+    ``at`` (progress_at) is the record's own time of the last measured step. It is monotonic within the turn: the
+    latest of the steps' own times, so a step stamped earlier than the one before never moves it back.
+
+    ``turn``, ``sequence`` and ``line`` are the step's exact identity: the open turn's ordinal, how many measured
+    steps the turn has had, and the record line of the last of them. A second step at the same or an earlier time
+    changes the sequence and the line, though ``at`` stays.
+
+    ``time_trusted``: the last step's own time is not earlier than the mark. It is False after a clock regression,
+    until a later step reaches the mark again. A step at an equal time is trusted. A time ahead of the reader's
+    clock is for the caller to judge against its own.
+
+    ``tail_known``: every row after that step, to the end of the record, was a complete line the reader took with
+    nothing held unknown and with no change to the turn's progress. An unread line, a row not taken or held unknown
+    (a child's row among them), an unfinished last line, or a reading whose bookkeeping or restart opening stands
+    unproved makes it False. Only a newly measured step clears it. It says nothing of the tools, the queue or any
+    other hold, which the state carries apart.
+
+    The reading carries it only while a turn is open and has had a measured step. After a change of the turn's
+    progress that was not a measured step (an undated step, a row held unknown, an unfinished row, any other kind),
+    the turn carries none for the rest of its life, so the reader never keeps an older time over a step it saw. A
+    turn opened by a row that is not a measured step, such as a task notice's queue row, carries none until its
+    first measured step. Kept out of the state's fields, serialization and comparisons, as the reader's other marks
+    (progress())."""
+
+    at: datetime
+    turn: int
+    sequence: int
+    line: int
+    time_trusted: bool
+    tail_known: bool
+
+
+def progress(state) -> Progress | None:
+    """The Claude reading's measured progress (Progress), or None: no turn open, no measured step yet in it, an
+    unmeasured change of its progress, another program's reading, or a state rebuilt since it was read."""
+    found = getattr(state, '_progress', None)
+    return found if isinstance(found, Progress) else None
+
+
 def own_watch_completion(state, task_queue, background) -> datetime | None:
     """The one queue form a pool move of a person's seat may read past: its own inbox watch completed, and the
     program's notice of that completion waits, enqueued and not yet taken, measured on 2.1.331 alone.
@@ -3746,6 +3799,19 @@ class _Reader(JsonLinesReader):
     label = "Claude Code"
     clock = staticmethod(_wall_clock)  # the notice grace is judged on this clock alone; a test injects its own
     reading_fingerprint = staticmethod(children_fingerprint)
+
+    @property
+    def tools_known(self):
+        return self.__dict__.get('tools_known', True)
+
+    @tools_known.setter
+    def tools_known(self, value):
+        """Every place that holds the tools unknown, counted, so the progress walk knows a row it took held something
+        unknown even where the tools were already unknown before it (Progress). The value stays where it always was,
+        in the reader's own attributes; the property, a data descriptor, only counts."""
+        if value is False:
+            self.__dict__['unknown_marks'] = self.__dict__.get('unknown_marks', 0) + 1
+        self.__dict__['tools_known'] = value
 
     @classmethod
     def for_snapshot(cls, record, snapshot):
@@ -3878,6 +3944,14 @@ class _Reader(JsonLinesReader):
         self.notice_unanswered, self.notice_at = False, None  # a notice no assistant row has followed, and its time
         self.watch_input_id = None  # input identity is distinct from a person's prompt or a receipt
         self.refresh_watch_receipt = None  # exact callback root, its native task, and the completion enqueue
+        # The open turn's measured progress (Progress), walked with the rows (take_numbered_rows): the turn it
+        # belongs to, the last measured step's time, sequence and line, whether its time is trusted and its tail
+        # known, and whether an unmeasured change has spent it for the rest of the turn.
+        self.progress_turn = None
+        self.progress_at = self.progress_line = None
+        self.progress_sequence = 0
+        self.progress_trusted = self.progress_tail = True
+        self.progress_spent = False
         super().__init__(record, snapshot)
         self.unread_stops = _unread_stops(self.task_queue, snapshot)
 
@@ -3914,12 +3988,23 @@ class _Reader(JsonLinesReader):
             held = not self.opening_events <= restart_opening_lines(self.record, found, self.binding)
         held = held or self.tools_known and bool(self.ordinary.held())
         if not held:
-            return self._state(launched_at=launched_at, read_history_note=read_history_note)
+            return self.with_progress(self._state(launched_at=launched_at, read_history_note=read_history_note))
         self.tools_known = False
         try:
-            return self._state(launched_at=launched_at, read_history_note=read_history_note)
+            state = self._state(launched_at=launched_at, read_history_note=read_history_note)
         finally:
             self.tools_known = True
+        return self.with_progress(state)
+
+    def with_progress(self, state):
+        """The reading with the open turn's measured progress marked on it (Progress), where it has one. A line held
+        after the step, unproved ordinary bookkeeping or a restart opening's event, leaves the tail unknown."""
+        if state.turn_open is not True or (mark := self.progress_mark()) is None:
+            return state
+        if mark.tail_known and any(line > mark.line for line in (*self.ordinary.held(), *self.opening_events)):
+            mark = replace(mark, tail_known=False)
+        object.__setattr__(state, '_progress', mark)  # private, as the marks below
+        return state
 
     def grouped_causes(self) -> tuple:
         """The hold causes of this record's 2.1.351 grouped stops (GroupedRestart), proved again at this reading
@@ -5030,14 +5115,61 @@ class _Reader(JsonLinesReader):
         for line, entry in rows:
             while gap is not None and gap[0] < line:
                 self.unknown_tools(*gap)
+                self.progress_tail = False  # an unread line may have been anything, a step included
                 gap = next(diagnostics, None)
+            before, marks = self.progress_signature(), self.__dict__.get('unknown_marks', 0)
             try:
                 self.take(entry, line=line)
             except (TypeError, ValueError, AttributeError, KeyError):
                 self.unknown_tools()  # a row this reader could not take
+            self.progress_step(entry, line, before, clean=self.__dict__.get('unknown_marks', 0) == marks)
         while gap is not None:
             self.unknown_tools(*gap)
+            self.progress_tail = False
             gap = next(diagnostics, None)
+
+    def progress_signature(self):
+        """The turn's progress as the walk holds it: the open turn itself, the turns recorded and completed, and the
+        calls open, live and started. A change in it is a step; nothing else is."""
+        starts = self.open.get('call_starts') if self.open is not None else None
+        return (self.open, len(self.turns), len(self.completed_turns), tuple(self.pending), tuple(self.live_tools),
+                tuple(starts or ()))
+
+    def progress_step(self, entry, line, before, *, clean) -> None:
+        """Walk the open turn's measured progress over one row the reader has just taken (Progress)."""
+        after = self.progress_signature()
+        opened = self.open is not None and self.open is not before[0]
+        if opened:  # a new turn: nothing of the previous one carries over
+            self.progress_turn, self.progress_at, self.progress_line = len(self.turns), None, None
+            self.progress_sequence, self.progress_trusted, self.progress_tail = 0, True, True
+            self.progress_spent = False
+        if after[0] is before[0] and after[1:] == before[1:]:
+            if not clean or entry is self.unterminated:
+                self.progress_tail = False
+            return
+        at = dated_row(when(entry.get('timestamp')), entry) if isinstance(entry, dict) else None
+        measured = (clean and entry is not self.unterminated and isinstance(line, int) and isinstance(entry, dict)
+                    and entry.get('type') in STEP_KINDS and entry.get('isSidechain') is not True and at is not None)
+        if not measured:
+            self.progress_tail = False
+            if not (opened and clean and entry is not self.unterminated):
+                self.progress_spent = True  # an unmeasured change: no older time stands for the rest of the turn
+            return
+        self.progress_sequence += 1
+        self.progress_line, self.progress_tail = line, True
+        if self.progress_at is None or at >= self.progress_at:
+            self.progress_at, self.progress_trusted = at, True
+        else:
+            self.progress_trusted = False  # a clock regression: the step's identity moves, its time cannot
+
+    def progress_mark(self) -> Progress | None:
+        """The open turn's measured progress as walked so far, or None (Progress). An unfinished last line leaves
+        its tail unknown."""
+        if (self.open is None or self.progress_spent or self.progress_at is None
+                or self.progress_turn != len(self.turns)):
+            return None
+        return Progress(self.progress_at, self.progress_turn, self.progress_sequence, self.progress_line,
+                        self.progress_trusted, self.progress_tail and self.ends_newline)
 
     def unassigned_turns(self) -> tuple:
         """Each step of usage outside any open turn as one ledger turn: a negative index in first-seen order (stable
