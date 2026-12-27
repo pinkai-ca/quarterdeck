@@ -19,12 +19,15 @@ import json
 import secrets
 from collections.abc import Mapping
 from contextlib import contextmanager
+from bisect import bisect_left, bisect_right
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from time import monotonic
+import weakref
+from weakref import WeakKeyDictionary
 
 from .harness.base import Turn, Usage
 from .post import Store
@@ -1000,6 +1003,7 @@ class Ledger:
                 machine = replace(machine, cpu_seconds=None, cpu_measured=False, program_cpu={}, earlier_child=False)
             machine = {own[-1].index: machine} if own else {}
         changed = 0
+        matcher = OrderMatch.lazy(store)  # one index per post snapshot, not a scan of the post per turn
         for turn in turns:
             previous = known.get(turn.index)
             evidence = self.costs.get(record, turn.index)
@@ -1026,7 +1030,7 @@ class Ledger:
             if previous and recorded is None:
                 recorded = evidence.recorded_cost if evidence else previous["cost"]
             row = dict(record=str(record), turn=turn.index, seat=owner, pool=charged_pool,
-                       order_id=attribution(store, owner, turn), started=started, ended=ended,
+                       order_id=matcher(owner, turn), started=started, ended=ended,
                        seconds=turn.seconds, model=turn.model, read_cached=turn.tokens.read_cached,
                        read_uncached=turn.tokens.read_uncached, cache_written=turn.tokens.cache_written,
                        written=turn.tokens.written, cost=cost, tool_calls=len(turn.tools), tool_failures=failures,
@@ -1236,6 +1240,128 @@ def attribution(store: Store, seat: str, turn: Turn) -> str:
                  and not any(r.kind == "report" and r.sender == seat and r.re == m.id and r.at <= turn.ended for r in messages)]
     return open_then[0].id if len(open_then) == 1 else UNATTRIBUTED  # law: every-turn-accounted
 
+
+class OrderMatch:
+    """``attribution`` for every turn of one post snapshot, by lookup in place of a scan of the whole post per turn.
+
+    The answers are ``attribution``'s, which stays the rule and the tests' oracle: a report the seat sent in the turn,
+    the latest in post order; else ``Store.claimed`` at the turn's end; else the seat's only order open at its end.
+    The snapshot is the store's own reading, its messages and their replies, captured once: each seat's part is
+    finished from it the first time a turn of that seat asks, and no lookup reads the post again. ``of`` keeps one
+    index per store for as long as the store's reading is the same list, so a later record, an ingest or an accounting
+    job reads a changed post afresh and never a stale index. The index holds its store only weakly.
+    """
+
+    _kept: WeakKeyDictionary = WeakKeyDictionary()
+
+    def __init__(self, store: Store, loaded: tuple):
+        self._store = weakref.ref(store)  # only for a reading out of time order; never a key's strong reference
+        self.messages, self.replies = loaded
+        messages = self.messages
+        # The post is read oldest first, by (at, id). Should a reading ever come otherwise, this snapshot asks
+        # attribution itself, turn by turn, rather than trust an order it cannot prove.
+        self.ordered = all(a.at <= b.at for a, b in zip(messages, messages[1:]))
+        self.by_id: dict[str, object] = {}
+        self.reports: dict[str, list] = {}  # sender -> its reports that refer to a message, in post order
+        self.acks: dict[str, list] = {}  # sender -> its acks that refer to a message, in post order
+        self.orders: dict[str, list] = {}  # addressee -> its orders, in post order
+        self.first_report: dict[tuple[str, str], object] = {}  # (sender, referenced id) -> its earliest report time
+        for m in messages:
+            self.by_id[m.id] = m  # the last of one id, as Store.claimed's own map
+            if m.kind == "report" and m.re:
+                self.reports.setdefault(m.sender, []).append(m)
+                first = self.first_report.get((m.sender, m.re))
+                if first is None or m.at < first:
+                    self.first_report[m.sender, m.re] = m.at
+            elif m.kind == "ack" and m.re:
+                self.acks.setdefault(m.sender, []).append(m)
+            elif m.kind == "order":
+                self.orders.setdefault(m.to, []).append(m)
+        self.seats: dict[str, tuple] = {}
+
+    @classmethod
+    def of(cls, store: Store):
+        loaded = getattr(store, '_loaded', None)
+        if loaded is None:  # a stand-in without the store's reading: attribution itself, turn by turn
+            return lambda seat, turn: attribution(store, seat, turn)
+        # The store's own reading, uncopied: the list it keeps while its proof holds, as the accounting child's thread
+        # graph reads it. Holding the list here keeps its identity from being reused while the index stands.
+        reading = loaded()
+        kept = cls._kept.get(store)
+        if kept is None or kept.messages is not reading[0]:
+            kept = cls._kept[store] = cls(store, reading)
+        return kept
+
+    @classmethod
+    def lazy(cls, store: Store):
+        """The match for one ingest: a turn that is negative or unfinished is unattributed without reading the post,
+        as in ``attribution``; the post is read at the first turn that needs it."""
+        found = []
+
+        def match(seat: str, turn: Turn) -> str:
+            if turn.ended is None or turn.index < 0:
+                return UNATTRIBUTED  # law: every-turn-accounted; as attribution, before any reading of the post
+            if not found:
+                found.append(cls.of(store))
+            return found[0](seat, turn)
+        return match
+
+    def _closed_at(self, claim):
+        """When ``claim`` closed, by ``Store.closing``'s rule, read from this snapshot's replies: an order by its
+        addressee's first report, a question by its earliest answer; any other kind stands closed by itself."""
+        replies = self.replies.get(claim.id, [])
+        if claim.kind == "order":
+            closed = next((m for m in replies if m.kind == "report" and m.sender == claim.to), None)
+        elif claim.kind == "question":
+            closed = min((m for m in replies if m.kind == "answer"), key=lambda m: m.at, default=None)
+        else:
+            closed = claim
+        return None if closed is None else closed.at
+
+    def _seat(self, seat: str) -> tuple:
+        view = self.seats.get(seat)
+        if view is not None:
+            return view
+        reports = self.reports.get(seat, [])
+        acks = []
+        for ack in self.acks.get(seat, []):
+            claim = self.by_id.get(ack.re)
+            acks.append((ack.at, claim.id if claim else None, self._closed_at(claim) if claim else None))
+        # The seat's open orders, as a step function of time: an order is open at T from its own time until the first
+        # report the seat sent on it, both read at or before T. Events at one time are applied together.
+        orders = self.orders.get(seat, [])
+        events: dict = {}
+        for position, order in enumerate(orders):
+            events.setdefault(order.at, []).append((position, True))
+            first = self.first_report.get((seat, order.id))
+            if first is not None:
+                events.setdefault(max(order.at, first), []).append((position, False))
+        times, states, open_now = sorted(events), [], set()
+        for at in times:
+            for position, opening in sorted(events[at], key=lambda event: not event[1]):
+                (open_now.add if opening else open_now.discard)(position)
+            states.append((len(open_now), orders[next(iter(open_now))].id if len(open_now) == 1 else None))
+        view = self.seats[seat] = ([m.at for m in reports], reports, [a[0] for a in acks], acks, times, states)
+        return view
+
+    def __call__(self, seat: str, turn: Turn) -> str:
+        if turn.ended is None or turn.index < 0:
+            return UNATTRIBUTED  # law: every-turn-accounted; as attribution
+        if not self.ordered:
+            return attribution(self._store(), seat, turn)
+        report_at, reports, ack_at, acks, times, states = self._seat(seat)
+        if turn.started is not None:
+            low, high = bisect_left(report_at, turn.started), bisect_right(report_at, turn.ended)
+            if high > low:
+                return reports[high - 1].re
+        for position in range(bisect_right(ack_at, turn.ended) - 1, -1, -1):  # the seat's own acks, latest first
+            _, claim, closed = acks[position]
+            if claim and (closed is None or closed > turn.ended):
+                return claim
+        at = bisect_right(times, turn.ended) - 1
+        if at >= 0 and states[at][0] == 1:
+            return states[at][1]
+        return UNATTRIBUTED  # law: every-turn-accounted
 
 PLUS_NOTE = "a figure with + has turns beside it that the record did not measure: at least this much"
 OUTSIDE_NOTE = ("usage a record holds outside every turn: in the token and cost sums, never counted as a turn, "
