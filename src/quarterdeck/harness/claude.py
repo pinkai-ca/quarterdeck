@@ -3612,6 +3612,63 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
     return (results, remote_events, closed_at), None
 
 
+# Ordinary refresh reports the native reader's original reasons. For a counted
+# reply name what the ship still needs to prove, without quoting record contents.
+_COUNTED_ROW_REASONS = {
+    'unclassified Remote Control row before the request turn':
+        'the ship cannot identify what an earlier Remote Control row recorded before the request',
+    'record chronology before the request turn is unproved':
+        'the ship cannot put the earlier activity in time order with the request',
+    'unreadable physical row before the request turn':
+        'a row before the request cannot be read, so the ship cannot place the earlier input',
+    'unreadable physical row in the handoff turn':
+        'a record row is missing or unreadable, so the ship cannot rule out a later turn',
+    "a tool or unclassified reply in its own notice's turn":
+        'the ship cannot prove that the reply to its own notice made no tool call',
+    "unclassified row in its own notice's turn":
+        'the ship cannot show that a row belongs only to the handling of its own notice',
+    'unclassified physical file-history row in the handoff turn':
+        'the ship cannot tell whether a file history row in the handoff turn is only bookkeeping',
+    'unclassified or unlinked physical row in the handoff turn':
+        'the ship cannot place a record row in the chain of events in the handoff turn',
+    'unclassified assistant row in the handoff turn':
+        'the ship cannot identify the reply or tool activity in an assistant row in the handoff turn',
+    'unclassified physical row in the handoff turn':
+        'the ship cannot tell what happened in one row of the handoff turn',
+    'later turn or unclassified row after the handoff turn':
+        'a row after the handoff turn is unexplained, so the ship cannot rule out a later turn',
+    MIXED_REMOTE_INPUT:
+        'the ship cannot place a Remote Control input before or after the handoff',
+}
+
+
+def _counted_execution_refusal(view, snapshot, state, launch):
+    """Explain the first failed check on the separate reading of the posting turn."""
+    observed = view.state(read_history_note=True)
+    if not view.tools_known:
+        return 'the ship cannot classify all tool activity, so it cannot rule out unfinished foreground work'
+    if not snapshot.ends_newline or snapshot.skipped:
+        return 'the ship cannot prove that every record row is complete and readable'
+    if observed.turn_open is not False:
+        return 'the ship cannot prove that the last turn ended'
+    if observed.open_tool:
+        return 'a foreground tool is still open'
+    if observed.failure or getattr(observed, 'error_hold', None):
+        return 'the second reading shows an unresolved failure'
+    if getattr(observed, 'input_hold', None):
+        return 'the second reading still cannot account for the input'
+    if observed.last_input_at != state.last_input_at:
+        return 'the two readings disagree about the time of the last input'
+    if observed.active_tools != state.active_tools:
+        return 'the two readings disagree about which tools are active'
+    if observed.queue_error != state.queue_error or observed.queued != state.queued:
+        return 'the two readings disagree about what is waiting in the queue'
+    if ((observed.pending_tools != () or observed.active_tools)
+            and not ClaudeHarness.counted_background(observed, launch)):
+        return "the ship cannot prove that the remaining tools are this seat's own background work"
+    return None
+
+
 @dataclass(frozen=True)
 class _ClaudeState(State):
     extra_usage: tuple[ExtraUsage, ...] = ()
@@ -6625,11 +6682,11 @@ class ClaudeHarness(Harness):
             proof, why = _refresh_native_turn(snapshot, session, index, handoff.at, report.at, prior_queue, attachments,
                                              allow_remote=allow_remote, taken=taken)
             if why is not None:
-                return why, ()
+                return (_COUNTED_ROW_REASONS.get(why, why) if counted_reply else why), ()
             results, after_handoff, closed_at = proof
             before_request, why = _refresh_before_request(snapshot, session, index) if allow_remote else (set(), None)
             if why is not None:
-                return why, ()
+                return (_COUNTED_ROW_REASONS.get(why, why) if counted_reply else why), ()
             remote_events = before_request | after_handoff
             positions = tuple(sorted(before_request)), tuple(sorted(after_handoff))
             projected = None
@@ -6653,20 +6710,14 @@ class ClaudeHarness(Harness):
                 # have now been proved. Replay execution in isolation, projecting
                 # only the remote events that proof placed. A marked Read still
                 # needs its own measured form. Any other unknown stays unknown.
-                if getattr(state, 'input_hold', None) or getattr(state, 'error_hold', None):
-                    return 'its input or error hold remains unproved', ()
+                if getattr(state, 'input_hold', None):
+                    return 'the ship cannot establish when the remaining input arrived', ()
+                if getattr(state, 'error_hold', None):
+                    return 'the ship cannot identify the error in the handoff turn', ()
                 view = _MarkedReadExecution(record, projected or snapshot, binding=reader.binding)
-                observed = view.state(read_history_note=True)
-                if (not view.tools_known or not snapshot.ends_newline or snapshot.skipped
-                        or observed.turn_open is not False
-                        or observed.open_tool or observed.failure or getattr(observed, 'error_hold', None)
-                        or getattr(observed, 'input_hold', None)
-                        or observed.last_input_at != state.last_input_at
-                        or observed.active_tools != state.active_tools
-                        or observed.queue_error != state.queue_error or observed.queued != state.queued
-                        or (observed.pending_tools != () or observed.active_tools)
-                        and not ClaudeHarness.counted_background(observed, launch)):
-                    return 'the native reading cannot prove its remaining tools are its own background work', ()
+                why = _counted_execution_refusal(view, snapshot, state, launch)
+                if why is not None:
+                    return why, ()
                 return None, positions
             if state.active_tools:
                 candidates = [task for task in reader.background.tasks.values()
