@@ -20,6 +20,9 @@ window gone and its process ended, holds nothing to read: it relaunches as befor
 
 A hand fresh start on the seat's counted refresh or compaction handoff (handoff_refresh.check) can use its exact
 handoff proof in place of the waiting-input check. The other lifecycle checks still apply.
+
+A stall restart (stalled_restart) names its own binding through ``stalled``: an open turn then passes only where
+that binding's check accepts the very reading, and its screen may show its working sign. Every other check holds.
 """
 
 from contextlib import contextmanager
@@ -66,6 +69,26 @@ def last_check(check):
         yield
     finally:
         _LAST.reset(token)
+
+
+_STALLED: ContextVar = ContextVar('end_proof_stalled', default=None)
+
+
+@contextmanager
+def stalled(check):
+    """A stall restart's one exception, named at its call and never inferred: an open turn that is not a question passes
+    where ``check(seat, state)`` accepts the reading (stalled_restart.matcher, the binding the route admitted), and the
+    screen may show its working sign. Nothing else of the proof is lifted."""
+    token = _STALLED.set(check)
+    try:
+        yield
+    finally:
+        _STALLED.reset(token)
+
+
+def _stall_passes(seat, state) -> bool:
+    check = _STALLED.get()
+    return check is not None and check(seat, state) is True
 
 
 def wanted() -> bool:
@@ -140,7 +163,14 @@ def _stamp(state) -> tuple:
             getattr(state, 'input_hold', None), getattr(state, 'error_hold', None),
             state.last_input_at.isoformat() if state.last_input_at is not None else None,
             len(turns), last.ended.isoformat() if last is not None and last.ended is not None else None,
-            state.conversation, None if state.pending_tools is None else tuple(state.pending_tools))
+            state.conversation, None if state.pending_tools is None else tuple(state.pending_tools),
+            _step(state))
+
+
+def _step(state) -> tuple:
+    """The measured step of the turn, where the reader keeps one: a newer step between the two readings disagrees."""
+    from .stalled_restart import stamp
+    return stamp(state)
 
 
 def read(seat, verb: str) -> Reading:
@@ -204,13 +234,14 @@ def read(seat, verb: str) -> Reading:
         if (held := getattr(state, 'input_hold', None)):
             _held(seat, verb, f'An input of unknown standing is in its record ({held}), so input may be waiting')
         question = state.turn_open is True and seat.harness.waiting_for_human(state)
-        if state.turn_open is not False and not question:
+        stall = state.turn_open is True and not question and _stall_passes(seat, state)
+        if state.turn_open is not False and not question and not stall:
             _held(seat, verb, 'It is busy with a turn, or the ship cannot tell whether it is, so input may be waiting',
                   settle=True, look=False)
-        if not both and state.turn_open is not False:
+        if not both and state.turn_open is not False and not stall:
             _held(seat, verb, 'Its record does not show its turn ended, so input may be waiting')
     else:
-        question = False
+        question = stall = False
 
     # The screen second: two captures, the same, showing nothing waiting.
     door = Door(seat)
@@ -234,7 +265,7 @@ def read(seat, verb: str) -> Reading:
     if state is not None and state.turn_open is False and screen.working is True:
         _held(seat, verb, 'Its record and its screen disagree about whether it is working, so input may be '
               'waiting', settle=True, look=False)
-    if (blind is not None or not both) and not idle.at_rest(screen):
+    if (blind is not None or not both) and not (idle.at_rest(screen) or stall and _stalled_screen(screen)):
         _held(seat, verb, 'Its screen is not at rest, so input may be waiting in its program')
     proved = ()
     if witness == witnesses.PREVIEW:
@@ -249,6 +280,12 @@ def read(seat, verb: str) -> Reading:
                    None if record is None else (str(record), *witnesses.identity(info)),
                    None if state is None else _stamp(state),
                    door.captured_text, proved, blind)
+
+
+def _stalled_screen(screen) -> bool:
+    """A stalled turn's screen: the door's empty box, nothing queued or unknown; its working sign may show."""
+    return not (screen.box != '' or screen.queued or screen.unknown or screen.interruption or screen.starting
+                or screen.fresh)
 
 
 def _unconfirmed_hold(seat, verb: str) -> None:

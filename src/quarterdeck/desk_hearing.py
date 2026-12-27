@@ -16,6 +16,11 @@ One episode takes one restart and, on a separate request, one fresh start. The s
 episode when the request is filed, and the episode record moves before anything is ended, so a second copy of a
 step can never become the next one. Progress that cannot be read back is uncertain and is never repeated by itself.
 A watch seen armed again, or a launch this route did not make, ends the episode.
+
+The restart step also admits a turn that has stalled (stalled_restart), and only where the stall was measured and
+bound when the request was filed: the same binding must hold at the first handling, within ANSWER_SECONDS, and again
+at the stop. The fresh step never admits one. The watch's absence is observed for every person's seat, so that the
+same three conditions can be read for an office seat's stall restart.
 """
 
 from __future__ import annotations
@@ -81,7 +86,12 @@ def is_desk(seat) -> bool:
     return getattr(spec, 'role', None) == 'desk' and getattr(getattr(seat, 'session', None), 'human', False)
 
 
-# --- the watch's absence, observed by the service on the desk alone -------------------------------------------------
+def is_person(seat) -> bool:
+    """A seat in a person's session: the desk and every office seat."""
+    return bool(getattr(getattr(seat, 'session', None), 'human', False))
+
+
+# --- the watch's absence, observed by the service on every person's seat -------------------------------------------------
 
 def absence_path(seat):
     return seat.trusted / WATCH_ABSENCE
@@ -103,10 +113,11 @@ def _generation(value) -> bool:
 
 
 def observe(seat, *, now: datetime | None = None) -> None:
-    """On the service's pass for the desk: keep when its watch was first seen absent, on one generation of one launch.
+    """On the service's pass for a person's seat: keep when its watch was first seen absent, on one generation of one
+    launch.
 
     An armed watch ends the absence and any open episode. An unknown reading changes nothing and never qualifies."""
-    if not is_desk(seat):
+    if not is_person(seat):
         return
     complete(seat)  # a readback left pending by a slow join is finished here, never replayed
     now = _now() if now is None else now
@@ -302,13 +313,14 @@ def _refusal(seat, why: str) -> str:
     return f'refused: {seat.name}: {REASON} not acted on: {why}; nothing was ended'
 
 
-def caller_proved(service, ship, meta) -> str | None:
-    """The request came from a systems seat of this ship, on the launch it still runs. None, or the fixed refusal."""
+def caller_proved(service, ship, meta, *, role: str = 'systems') -> str | None:
+    """The request came from a seat of ``role`` of this ship (a systems seat, unless named), on the launch it still
+    runs. None, or the fixed refusal."""
     from . import request_queue
     name = meta.get('caller')
     spec = getattr(ship, 'seats', {}).get(name) if isinstance(name, str) else None
-    if spec is None or spec.role != 'systems' or '@' in name:
-        return 'only a systems seat of this ship may ask'
+    if spec is None or spec.role != role or '@' in name:
+        return f'only a {role} seat of this ship may ask'
     proof, origin = meta.get('caller_proof'), meta.get('caller_origin')
     try:
         current = request_queue.launch_binding(service.seat(name))
@@ -321,7 +333,7 @@ def caller_proved(service, ship, meta) -> str | None:
     return None
 
 
-def _final(service, seat, meta, step, identifier, required, handoff, conversation):
+def _final(service, seat, meta, step, identifier, required, handoff, conversation, stall=None):
     """The check at the stop boundary itself (end_proof.last_check): everything again, with nothing yet ended."""
     def check(_seat, verb):
         check.ran = True
@@ -351,7 +363,14 @@ def _final(service, seat, meta, step, identifier, required, handoff, conversatio
             raise StopRefused(str(error)) from None
         record = seat.record()
         state = seat.harness.state(record) if record is not None else None
-        if (held := admitted(seat, (state, idle.check(state, explicit=True)))) is not None:
+        if stall is not None:
+            from . import stalled_restart
+            try:
+                if stalled_restart.admit(service, seat, state) != stall:
+                    raise StopRefused('a newer step, or its record changed, before its stop')
+            except stalled_restart.Refused as error:
+                raise StopRefused(str(error)) from None
+        elif (held := admitted(seat, (state, idle.check(state, explicit=True)))) is not None:
             raise StopRefused(held)
         if step == RESTART and (_record_name(seat) or '').removesuffix('.jsonl') != conversation:
             raise StopRefused('its joined conversation changed before its stop')
@@ -394,8 +413,13 @@ def act(service, seat, meta) -> str:
         return refuse(str(error))
     from . import idle
     reading = idle.reading(seat, explicit=True, relaunch=True)
+    stall = None
     if (held := admitted(seat, reading)) is not None:
-        return refuse(held)
+        if step != RESTART or meta.get('stall') is None:
+            return refuse(held)
+        stall = _stall(service, seat, meta, reading)
+        if isinstance(stall, str):
+            return refuse(f'{held}, and {stall}')
     handoff = None
     if step == FRESH:
         try:
@@ -431,10 +455,13 @@ def act(service, seat, meta) -> str:
     refusals = ((StopRefused, None), (TransitionBusy, 'its post was busy'), (end_proof.Held, 'input waits in its program'),
                 (resume_target.Unproved, 'its conversation cannot be resumed'))
     conversation = (old['record'] or '').removesuffix('.jsonl') or None
-    final = _final(service, seat, meta, step, identifier, required, handoff, conversation)
+    final = _final(service, seat, meta, step, identifier, required, handoff, conversation, stall)
     identity = pre_act_identity(seat, before, found['launch'], joined_record)  # tied to the action's own sample
+    from contextlib import nullcontext
+    from . import stalled_restart
     try:
-        with end_proof.last_check(final):
+        with (end_proof.stalled(stalled_restart.matcher(stall)) if stall is not None else nullcontext(),
+              end_proof.last_check(final)):
             answer = Service._relaunch(service, seat, step == RESTART, reading=(state, None))
     except tuple(kind for kind, _ in refusals) as error:
         # Each is raised before anything of the old launch ends: at the stop boundary, or earlier.
@@ -468,6 +495,23 @@ def act(service, seat, meta) -> str:
         return _left_as_is(service, seat, identifier, step, None)
     _save(seat, {**data, 'phase': PENDING, 'launches_at_stop': final.launches})
     return readback(seat, answer)
+
+
+def _stall(service, seat, meta, reading):
+    """The restart step's stall: the binding filed with the request, proved again now and within ANSWER_SECONDS of
+    its filing; else why not, in fixed words. Never a stall the request did not bind."""
+    from . import stalled_restart
+    from .servicectl import ANSWER_SECONDS
+    asked = _aware(meta.get('created_at'))
+    if asked is None or not 0 <= (_now() - asked).total_seconds() <= ANSWER_SECONDS:
+        return 'its stall was not read within its answer time'
+    try:
+        stall = stalled_restart.admit(service, seat, reading[0])
+    except stalled_restart.Refused as error:
+        return f'it is not proved stalled: {error}'
+    if stall != meta['stall']:
+        return 'its stall changed since the request was filed'
+    return stall
 
 
 def launches(seat) -> list[str]:

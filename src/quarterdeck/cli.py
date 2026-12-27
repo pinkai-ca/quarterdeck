@@ -352,6 +352,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--release', action='store_true',
                    help="the seat's own word, for its own request alone: apply at the end of this turn without "
                         "waiting for what the seat has running, which is lost")
+    p.add_argument('--stalled', action='store_true',
+                   help="restart a seat whose turn has made no step for the ship's stalled_turn (15 minutes by "
+                        "default), keeping its conversation; decided once, now, and never waits. A crew seat as its "
+                        "restart; an office seat by the desk or the operator; the desk by qd recover desk")
     p = verb('recover', cmd_recover, "a systems seat's recovery of its ship's desk that cannot hear: restart, then fresh")
     p.add_argument('seat', help="the ship's own desk")
     p = verb('release-move', cmd_release_move, 'move or return a seat on a verified release pair')
@@ -892,8 +896,46 @@ def cmd_render_lend(args: argparse.Namespace) -> str:
 
 
 def cmd_restart(args: argparse.Namespace) -> str:
+    if getattr(args, 'stalled', False):
+        if getattr(args, 'cancel', None) is not None or getattr(args, 'release', False):
+            raise ShipError('--stalled is asked alone, without --cancel or --release. Nothing was filed.')
+        return stall_restart(load_ship(args), args.seat)
     return relaunch(load_ship(args), args.seat, resume=True, cancel=getattr(args, 'cancel', None),
                     release=getattr(args, 'release', False))
+
+
+def stall_restart(ship: shipmod.Ship, name: str | None) -> str:
+    """File the explicit restart of a seat whose turn has stalled (stalled_restart), bound to its launch and its
+    measured step as read now; the service decides it once, at its first handling, against the same binding."""
+    from . import caller_seat, desk_hearing, request_queue, stalled_restart, tended_access
+    if not name or '@' in name:
+        raise ShipError('qd restart --stalled names one seat of this ship. Nothing was filed.')
+    seat = seat_of(ship, this_seat(ship, name))
+    undone = f'{seat.name} was not restarted as stalled'
+    if (actor := tended_access.actor()) is not None:
+        if (refused := tended_access.authority(ship, actor, 'restart', seat)) is not None:
+            raise ShipError(refused)
+    if desk_hearing.is_desk(seat):
+        raise ShipError(f"{undone}: the desk's stall restart is qd recover desk, by a systems seat. Nothing was filed.")
+    caller = caller_seat.read(ship, [seat_of(ship, other) for other in getattr(ship, 'seats', ())])
+    if caller.kind not in ('seat', 'terminal'):
+        raise ShipError(f'{undone}: qd could not tell which seat this command came from ({caller.why}). '
+                        'Nothing was filed.')
+    filed = {}
+    if caller.kind == 'seat':
+        filed = dict(caller=caller.name, caller_origin=request_queue.launch_binding(seat_of(ship, caller.name)))
+    if desk_hearing.is_person(seat) and caller.kind == 'seat' and getattr(
+            getattr(ship, 'seats', {}).get(caller.name), 'role', None) != 'desk':
+        raise ShipError(f"{undone}: an office seat's stall restart is the desk's or the operator's to ask. "
+                        'Nothing was filed.')
+    try:
+        binding = stalled_restart.qualify(seat, stalled_restart.reading_now(seat))
+    except stalled_restart.Refused as error:
+        raise ShipError(f'{undone}: {error}. Nothing was filed.') from None
+    if not service.alive(ship.runtime):
+        raise ShipError(f'{undone}: the service decides, and it is not running. Nothing was filed.')
+    return service.request(ship.runtime, 'stall-restart', seat=seat.name, target=seat.name,
+                           target_launch=binding['launch'], binding=binding, **filed)
 
 
 def cmd_recover(args: argparse.Namespace) -> str:
@@ -914,8 +956,15 @@ def cmd_recover(args: argparse.Namespace) -> str:
     if not service.alive(ship.runtime):
         raise ShipError(f'{seat.name} was not recovered: the service decides, and it is not running. Nothing was filed.')
     origin = request_queue.launch_binding(seat_of(ship, caller.name))
+    stall = {}
+    if bound.get('step') == desk_hearing.RESTART:
+        from . import stalled_restart
+        try:  # a stall measured now is bound to the request: the service admits that one alone, never a later one
+            stall = dict(stall=stalled_restart.qualify(seat, stalled_restart.reading_now(seat)))
+        except stalled_restart.Refused:
+            stall = {}
     return service.request(ship.runtime, 'recover', seat=seat.name, target=seat.name, caller=caller.name,
-                           caller_origin=origin, target_launch=desk_hearing.launch_key(seat), **bound)
+                           caller_origin=origin, target_launch=desk_hearing.launch_key(seat), **bound, **stall)
 
 
 def cmd_release_move(args: argparse.Namespace) -> str:

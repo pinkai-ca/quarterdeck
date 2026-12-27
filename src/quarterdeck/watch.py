@@ -1411,10 +1411,10 @@ POST, SLOW, DOOR = 'post', 'slow', 'door'
 _HUMAN_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW),
                 ('admission', SLOW), ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW),
                 ('human-held', SLOW), ('human-wake', SLOW), ('stalled', POST), ('unarmed', POST),
-                ('desk-recovery', POST), ('overdue', POST), ('fresh-refused', POST))
+                ('desk-recovery', POST), ('overdue', POST), ('fresh-refused', POST), ('stall-restart', SLOW))
 _CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('admission', SLOW),
                ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('queue', SLOW),
-               ('door', DOOR), ('detached', POST))
+               ('door', DOOR), ('detached', POST), ('stall-restart', SLOW))
 _SEAT_LISTS = ('waiting', 'needs_human', 'unarmed', 'stalled_turns', 'pending', 'routes', 'unknown', 'queue_unknown',
                'queue_diagnostics', 'compactions', 'turn_errors', 'output_limits', 'sign_in_failures', 'ending',
                'pane_obstructions', 'seat_holds', 'delivery_holds', 'release_limitations', 'overdue_waits')
@@ -1584,6 +1584,10 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
         elif step == 'desk-recovery':
             from . import desk_hearing
             if desk_hearing.is_desk(seat) and (words := desk_hearing.status_words(seat)):
+                ops.append(('pending', words, 'append'))  # law: nothing-waits-silently
+        elif step == 'stall-restart':
+            from . import stalled_restart
+            if words := stalled_restart.status_words(seat):  # an uncertain stall restart, never repeated by itself
                 ops.append(('pending', words, 'append'))  # law: nothing-waits-silently
         elif step == 'unarmed':
             from . import inbox_watch

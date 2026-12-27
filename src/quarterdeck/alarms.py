@@ -15,6 +15,7 @@ UNKNOWN = object()
 PROVIDER_WAIT_FILE = 'provider-wait-alert.json'
 DESK_RECOVERY_FILE = 'desk-recovery-alert.json'  # service-owned from its first version: never a file that moved
 DESK_RECOVERY_LEFT_FILE = 'desk-recovery-left-alert.json'  # an uncertain step whose episode was left as it is
+STALL_RESTART_FILE = 'stall-restart-alert.json'  # an uncertain stall restart (stalled_restart.alarm)
 FILES = {'human': 'human-alert.json', 'detached': 'unconfirmed-delivery-alert.json',
          'selection': 'selection-alert.json', 'manual-fresh': 'manual-fresh-alert.json',
          'write-bound-floor': 'write-bound-floor-alert.json', 'jail-sweep': 'jail-sweep-alert.json',
@@ -52,6 +53,8 @@ def path(runtime, name, channel):
         return compaction.path(runtime, name).with_name(DESK_RECOVERY_FILE)  # the desk's trusted folder, beside the rest
     if channel == 'desk-recovery-left':
         return compaction.path(runtime, name).with_name(DESK_RECOVERY_LEFT_FILE)
+    if channel == 'stall-restart':
+        return compaction.path(runtime, name).with_name(STALL_RESTART_FILE)  # the seat's trusted folder
     if channel == 'overdue-mail':
         return compaction.path(runtime, name).with_name(OVERDUE_FILE)  # in the seat's trusted folder, beside the rest
     if channel == 'break':

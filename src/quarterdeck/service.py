@@ -1737,6 +1737,8 @@ class Service:
                                                                     replied=replied)
                             pending = [m for m in waiting if self._due(m, seat)]
                             observation = notices.observation_for_selection()
+                    if only is None:  # the full pass, on a held launch too: an uncertain act is told
+                        Service.stall_restart_pass(self, seat)
                     if launch_held:
                         service_wait.defer(self)
                         if seat.session.human:
@@ -1810,11 +1812,27 @@ class Service:
             except Exception as error:
                 self.log('error', step=step, seat=seat.name, error=type(error).__name__)
 
+    def stall_restart_pass(self, seat: Seat) -> None:
+        """A stall restart's readback left pending is finished, and an uncertain one told once to the systems and
+        captain seats (stalled_restart.complete, .alarm). A stat where no act stands; a failure is logged by its kind
+        and never stops the pass."""
+        from . import alarms, stalled_restart
+        for step, run in (('stall-restart-readback', lambda: stalled_restart.complete(seat)),
+                          ('stall-restart-alarm', lambda: stalled_restart.alarm(self, seat))):
+            try:
+                run()
+            except ship_locks.Busy:
+                service_wait.defer(self)
+            except alarms.JournalError:
+                self.log('held', step=step, seat=seat.name, reason='alarm journal unreadable; reports held')
+            except Exception as error:
+                self.log('error', step=step, seat=seat.name, error=type(error).__name__)
+
     def desk_watch_absence(self, seat: Seat) -> None:
-        """Keep when the desk's watch was first seen absent (desk_hearing.observe). The desk alone; its failure is
-        logged by its kind and never stops the pass."""
+        """Keep when a person's seat's watch was first seen absent (desk_hearing.observe): the desk's, and each office
+        seat's for its stall restart. Its failure is logged by its kind and never stops the pass."""
         from . import desk_hearing
-        if not desk_hearing.is_desk(seat):
+        if not desk_hearing.is_person(seat):
             return
         try:
             desk_hearing.observe(seat)
@@ -2928,6 +2946,9 @@ class Service:
         if kind == "recover":
             from . import desk_hearing
             return desk_hearing.act(self, self.seat(data['seat']), getattr(self, 'request_metadata', {}) or {})
+        if kind == "stall-restart":  # explicit, decided at its first handling: never an ordinary relaunch, never waiting
+            from . import stalled_restart
+            return stalled_restart.act(self, self.seat(data['seat']), getattr(self, 'request_metadata', {}) or {})
         if kind == "select":  # the seats failover acts on: a seat whose selection is unknown is held, not guessed
             self.refresh_ship()
             name = data['seat']
