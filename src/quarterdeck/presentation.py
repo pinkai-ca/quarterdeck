@@ -433,9 +433,10 @@ def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only
 
 def prepare(ship, tmux, framework, store, attempts, kept, door_seats, line_only, metadata, owner):
     """Collect and render together. Only the owning service may commit the resulting documents."""
-    from . import post, record_owner, ship as shipmod, status_snapshot, watch
+    from . import post, record_owner, ship as shipmod, status_snapshot, status_work, watch
     from .harness import reading_scope
 
+    status_work.add('prepares')
     wall, monotonic = time.time_ns(), time.monotonic_ns()
     stamp = fingerprint(ship.file)
     whole_reading = None

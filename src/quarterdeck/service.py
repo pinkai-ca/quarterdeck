@@ -984,6 +984,7 @@ class Service:
             self.status_request, self.status_done = request, None
             self.status_line_only = line_only
             sample = self.status_sample = service_timing.StatusSample(trigger, mode)
+            sample.coalescing = self.status_coalescing(request[0], now)
             if trigger is service_timing.StatusTrigger.METADATA:
                 (sample.metadata_sources, sample.metadata_unknown_families,
                  sample.metadata_trusted_other_kinds) = service_status.metadata_attribution(
@@ -997,12 +998,20 @@ class Service:
                     raise
                 return
             duty = {'full': 'status', 'post': 'status_post', 'metadata': 'status_metadata'}[request[0]]
+            from . import status_work
             with self.timings().measure(duty, status=sample):
-                if profile is not None and request[0] == 'full':
-                    from . import status_profile
-                    published = status_profile.run(self, profile, self.publish_status)
-                else:
-                    published = self.publish_status()
+                with status_work.job(getattr(self, 'fleet_exports', None)) as work:
+                    if request[0] == 'post':
+                        work.add('door_seats', len(request[1]))
+                    try:
+                        if profile is not None and request[0] == 'full':
+                            from . import status_profile
+                            published = status_profile.run(self, profile, self.publish_status)
+                        else:
+                            published = self.publish_status()
+                    finally:
+                        # Charged with the request whatever its outcome: a raised collection did this work too.
+                        sample.work, sample.work_state = work.packet(), service_timing.StatusWork.CHARGED
                 sample.failed = published is False
             if published is False:
                 service_wait.defer(self)
@@ -1022,14 +1031,22 @@ class Service:
         sample = job.sample
         duty = {'full': 'status', 'post': 'status_post', 'metadata': 'status_metadata'}[sample.mode.value]
         cpu = 0.0
+        packet = None
         try:
             packet = reader.poll(self, now)
             if packet is None:
                 return
+            from . import status_work
+            work = status_work.valid(packet.get('work'))
+            sample.work, sample.work_state = work, (service_timing.StatusWork.CHARGED if work is not None
+                                                    else service_timing.StatusWork.INVALID)
+            if job.traffic:
+                sample.coalescing |= {service_timing.StatusCoalescing.TRAFFIC_DURING}
             cpu = packet['cpu']
             sample.mode = service_timing.StatusMode(packet['observed'])
             prepared = packet['prepared']
             if job.obsolete:  # superseded, or late (status_worker.Reader.poll): dropped, and the reader kept
+                sample.superseded = True
                 self.status_checked = None  # take the newest request at the next boundary
                 self.status_refresh = 0
                 service_wait.defer(self)
@@ -1051,6 +1068,8 @@ class Service:
             sample.failed = False
             self.accept_status(packet['mode'], job.line_only, job.inputs, packet['pending'])
         except Exception as error:
+            if packet is not None and not job.obsolete:
+                sample.publication_failed = True  # a result came back and could not be published
             reader.close()
             self.status_refresh = 0
             service_wait.defer(self)
@@ -1067,6 +1086,32 @@ class Service:
                     self.status_profile = None
                 self.timings().record_duration(duty, max(0, time.monotonic() - job.started), cpu, status=sample)
                 self.next_status = time.monotonic() + STATUS_INTERVAL
+
+    def status_coalescing(self, mode, now):
+        """The coalescing rules a new status request falls under (service_timing.StatusCoalescing), for a post-only
+        one; every request's start is kept to judge the next. Counted only: no request is held, merged or moved."""
+        try:
+            return self._status_coalescing(mode, now)
+        except Exception:  # a count never changes a request: an unreadable one is simply not counted
+            return frozenset()
+
+    def _status_coalescing(self, mode, now):
+        rules = service_timing.StatusCoalescing
+        current = getattr(self.timings(), 'passes_done', None)
+        last = getattr(self, 'status_last_starts', {})
+        found = set()
+        if mode == 'post':
+            if current is not None and last.get('post', (None, None))[0] == current:
+                found.add(rules.SAME_PASS)
+            if current is not None and last.get('whole', (None, None))[0] == current:
+                found.add(rules.AFTER_FULL_SAME_PASS)
+            before = last.get('post', (None, None))[1]
+            if before is not None and 0 <= now - before < FULL_STATUS_INTERVAL:
+                found.add(rules.WITHIN_FULL_INTERVAL)
+            if before is not None and 0 <= now - before < service_timing.INTERVAL:
+                found.add(rules.WITHIN_SUMMARY_INTERVAL)
+        self.status_last_starts = dict(last, **{'post' if mode == 'post' else 'whole': (current, now)})
+        return frozenset(found)
 
     def accept_status(self, done, line_only, inputs, pending):
         """Only a successful publication accepts input stamps and renews the corresponding deadlines."""

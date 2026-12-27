@@ -50,6 +50,23 @@ class StatusMode(Enum):
     DECLINED = 'fallback_declined'
 
 
+class StatusWork(Enum):
+    """How a request's work counts (status_work) reached the summary."""
+    CHARGED = 'charged'  # a valid vector, charged to its bucket
+    ABSENT = 'absent'  # no packet came back: the work done before the failure is unknown
+    INVALID = 'invalid'  # a packet came back without a valid vector
+
+
+class StatusCoalescing(Enum):
+    """The fixed rules a post-only reading is counted under, to measure what folding it into another would save.
+    Counted only, never acted on."""
+    SAME_PASS = 'same_pass'  # another post-only reading already started in this pass
+    AFTER_FULL_SAME_PASS = 'after_full_same_pass'  # a full or metadata reading already started in this pass
+    WITHIN_FULL_INTERVAL = 'within_full_interval'  # started within the service's FULL_STATUS_INTERVAL of the last
+    WITHIN_SUMMARY_INTERVAL = 'within_summary_interval'  # started within this summary's INTERVAL of the last
+    TRAFFIC_DURING = 'traffic_during'  # post traffic arrived while it was being collected
+
+
 class StatusMetadataSource(Enum):
     DECLARATION = 'declaration'
     LAUNCH_OR_PIN = 'launch_or_pin'
@@ -100,6 +117,11 @@ class StatusSample:
     metadata_sources: frozenset[StatusMetadataSource] = frozenset()
     metadata_unknown_families: frozenset[StatusMetadataFamily] = frozenset()
     metadata_trusted_other_kinds: frozenset[StatusTrustedInputKind] = frozenset()
+    work: dict | None = None  # the job's own counts (status_work.valid), where they came back
+    work_state: StatusWork = StatusWork.ABSENT
+    superseded: bool = False  # its inputs changed during collection: obsolete, not published
+    publication_failed: bool = False  # a valid result came back, and publishing it failed
+    coalescing: frozenset[StatusCoalescing] = frozenset()
 
 
 def duty_name(name):
@@ -124,9 +146,11 @@ class Timings:
         self.rows = {}
         self.status_checks = 0
         self.status_requests = {}
+        self.status_work = {}  # the same buckets' work counts (record_work); published only when there is one
         self.previous_line = None  # digest of the last published line, across summaries
         self.accounting_waits = 0
         self.parse_cache = None  # the record cache, read each pass: {records, record_bytes, max_record_bytes, max_records}
+        self.passes_done = 0  # every pass this service has finished, across summaries: one pass's readings share it
 
     def cache_reading(self, records: int, held: int) -> None:
         """The record cache's size after a pass (harness/json_record): the last, and the most bytes in the minute."""
@@ -151,7 +175,10 @@ class Timings:
 
     def record_duration(self, name, elapsed, used, *, status=None, writes=None):
         """Record a completed duty, including a reader whose CPU clock belongs to another process."""
-        row = self.rows.setdefault(duty_name(name), dict(calls=0, wall=0.0, cpu=0.0, max_wall=0.0, max_cpu=0.0))
+        label = duty_name(name)
+        if label == 'pass':
+            self.passes_done += 1
+        row = self.rows.setdefault(label, dict(calls=0, wall=0.0, cpu=0.0, max_wall=0.0, max_cpu=0.0))
         if writes is not None:
             row['ledger_writes'] = row.get('ledger_writes', 0) + writes
         row['calls'] += 1
@@ -197,6 +224,7 @@ class Timings:
             kinds = row.setdefault('metadata_trusted_other_kinds', {})
             for kind in sample.metadata_trusted_other_kinds:
                 kinds[kind.value] = kinds.get(kind.value, 0) + 1
+        self.record_work(sample, wall, cpu)
         if sample.line is not None:
             # The renderer supplies only successfully published lines, outside their publication envelope.
             digest = sha256(json.dumps(sample.line).encode()).digest()
@@ -204,6 +232,34 @@ class Timings:
                 row['line_compared'] += 1
                 row['line_equal'] += int(self.previous_line == digest)
             self.previous_line = digest
+
+    def record_work(self, sample, wall, cpu):
+        """The request's work counts, charged once to the same bucket as its timing (trigger, mode, outcome) in the
+        summary's own status_work section (status_work): the vector where it came back, the absent and invalid ones
+        counted apart, never as zero work. For a post-only reading, each coalescing rule it falls under gets its
+        calls, time and counts, so what folding such readings would save can be measured."""
+        from . import status_work
+        row = (self.status_work.setdefault(sample.trigger.value, {}).setdefault(sample.mode.value, {})
+               .setdefault('failed' if sample.failed else 'ok', {}))
+        state = getattr(sample, 'work_state', StatusWork.ABSENT)
+        work = getattr(sample, 'work', None)
+        charged = state is StatusWork.CHARGED and status_work.valid(work) is not None
+        state = state if charged or state is not StatusWork.CHARGED else StatusWork.INVALID
+        row.setdefault('work_states', {})[state.value] = row['work_states'].get(state.value, 0) + 1
+        if charged:
+            status_work.charge(row, work['counts'])
+            if not work['complete']:
+                row['work_partial'] = row.get('work_partial', 0) + 1
+        for flag in ('superseded', 'publication_failed'):
+            if getattr(sample, flag, False):
+                row[flag] = row.get(flag, 0) + 1
+        for rule in getattr(sample, 'coalescing', frozenset()):
+            folded = row.setdefault('coalescing', {}).setdefault(rule.value, dict(calls=0, wall=0.0, cpu=0.0))
+            folded['calls'] += 1
+            folded['wall'] += wall
+            folded['cpu'] += cpu
+            if charged:
+                status_work.charge(folded, work['counts'])
 
     def written(self):
         if self.changes is None:
@@ -229,6 +285,8 @@ class Timings:
             extra['inbox_store'] = self.inbox_store
         if self.status_requests:
             extra['status_requests'] = self.status_requests
+        if self.status_work:
+            extra['status_work'] = self.status_work
         exports = self.export_counts() if self.export_counts is not None else None
         if exports is not None:
             extra['export_worklist'] = {
@@ -246,5 +304,6 @@ class Timings:
         self.parse_cache = None
         self.status_checks = 0
         self.status_requests = {}
+        self.status_work = {}
         self.accounting_waits = 0
         self.since = now

@@ -11,7 +11,7 @@ import pytest
 
 from quarterdeck import post, presentation, service, service_status, service_timing, servicectl
 from quarterdeck import ship as shipmod
-from quarterdeck import status_profile, status_snapshot, watch
+from quarterdeck import status_profile, status_snapshot, status_work, watch
 
 
 SEAT = 'PRIVATE-SYNTHETIC-SEAT'
@@ -131,8 +131,16 @@ def summary(actor):
     timing.publish(actor.service.log)
     event, row = actor.logs[-1]
     assert event == 'service-timing'
-    assert set(row) == {'seconds', 'passes', 'status_checks', 'duties', 'status_requests', 'export_worklist'}
+    assert set(row) == {'seconds', 'passes', 'status_checks', 'duties', 'status_requests', 'export_worklist',
+                        'status_work'}
     assert row['export_worklist'] == dict.fromkeys(('total', 'transport', 'status'), dict(reuse=0, classification=0))
+    # Every request's work is charged once, to the same bucket as its timing (status_work).
+    for trigger, modes in row['status_requests'].items():
+        for mode, outcomes in modes.items():
+            for outcome, timing in outcomes.items():
+                assert sum(row['status_work'][trigger][mode][outcome]['work_states'].values()) == timing['calls']
+    assert {(t, m, o) for t, modes in row['status_work'].items() for m, outcomes in modes.items() for o in outcomes} \
+        == {(t, m, o) for t, modes in row['status_requests'].items() for m, outcomes in modes.items() for o in outcomes}
     return row
 
 
@@ -435,3 +443,56 @@ def test_adding_a_path_stamped_absent_is_a_changed_path(actor):
     assert summary(actor)['status_requests']['metadata_change'] == {
         'full': {'ok': unchanged(sources={'unknown': 1}, families={'runtime_wake': 1})},
     }
+
+
+def work(**counts):
+    return dict(dict.fromkeys(status_work.FIELDS, 0), **counts)
+
+
+def test_each_request_charges_its_own_counted_work_with_its_outcome(actor):
+    """Equal work can be compared: each bucket carries its prepares (a declined refresh's fallback included)."""
+    check(actor, 10)
+    actor.post = 2
+    check(actor, 11)  # a post refresh
+    actor.post_result, actor.post = 'decline', 3
+    check(actor, 12)  # declined, then the full fallback: two prepares
+    actor.post_result, actor.full_result, actor.post = 'raise', 'ok', 4
+    check(actor, 14)  # a raised refresh is still charged, to the failed bucket
+    logged = summary(actor)['status_work']
+    assert logged['first_collection'] == {'full': {'ok': dict(work_states={'charged': 1}, work=work(prepares=1))}}
+    post = logged[POST_TRIGGER]
+    assert post['post']['ok']['work_states'] == {'charged': 1} and post['post']['ok']['work'] == work(prepares=1)
+    assert post['fallback_declined']['ok']['work'] == work(prepares=2)
+    assert post['post']['failed']['work_states'] == {'charged': 1}
+    assert post['post']['failed']['work'] == work(prepares=1)
+    assert not any('work_partial' in row for modes in logged.values() for outcomes in modes.values()
+                   for row in outcomes.values())
+
+
+def test_post_only_readings_are_counted_under_each_coalescing_rule_and_nothing_else_changes(actor):
+    """What folding post-only readings would save: each rule a reading falls under gets its calls, time and work.
+    Counted only: the readings themselves run and publish exactly as before."""
+    check(actor, 10)  # the first, full reading of pass 0
+    actor.post = 2
+    check(actor, 11)  # after a full reading in the same pass; no earlier post reading
+    actor.post = 3
+    check(actor, 12)  # the same pass again, one second after the last post reading
+    assert actor.probes['post'] == 2 and actor.probes['full'] == 1, 'every reading ran'
+    row = summary(actor)['status_work'][POST_TRIGGER]['post']['ok']
+    one = dict(calls=1, wall=.25, cpu=.125, work=work(prepares=1))
+    assert row['coalescing'] == {
+        'after_full_same_pass': dict(calls=2, wall=.5, cpu=.25, work=work(prepares=2)),
+        'same_pass': one, 'within_full_interval': one, 'within_summary_interval': one}
+
+
+def test_a_pass_between_post_readings_ends_the_same_pass_rule(actor):
+    check(actor, 10)
+    actor.post = 2
+    check(actor, 11)
+    actor.service.timings().record_duration('pass', 1.0, 0.5)
+    actor.post = 3
+    check(actor, 20)  # a later pass, more than the full interval after the last post reading
+    row = summary(actor)['status_work'][POST_TRIGGER]['post']['ok']
+    assert set(row['coalescing']) == {'after_full_same_pass', 'within_summary_interval'}
+    assert row['coalescing']['within_summary_interval']['calls'] == 1
+    assert row['coalescing']['after_full_same_pass']['calls'] == 1

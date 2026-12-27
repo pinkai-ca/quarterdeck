@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from . import presentation, service_status, service_timing, status_snapshot
+from . import presentation, service_status, service_timing, status_snapshot, status_work
 
 # A whole reading this old would already be refused, so one that answers later is never published.
 # The child is not closed for it: a cold reader runs on, and what it read stays warm for the next
@@ -77,27 +77,32 @@ def _jobs(channel, owner, readings):
                                             None if mode == 'full' else kept, frozenset(command['doors']),
                                             command['line_only'], mode == 'metadata', owner)
 
-        profile = command['profile']
-        if profile:
-            errors = []
-            state = SimpleNamespace(log=lambda *a, **kw: errors.append(kw))
-            result, collection = status_profile.run(state, {'path': Path(profile)}, collect)
-            if errors:
-                raise OSError('status profile write failed')
-        else:
-            try:
-                result, collection = collect()
-            except Exception:
-                if mode != 'metadata':
-                    raise
-                result = None
-            if result is None or mode == 'metadata' and not result:
-                mode, observed = 'full', service_timing.StatusMode.DECLINED.value
-                result, collection = collect()
+        # This job's own counts (status_work), charged by the service with the request's outcome.
+        with status_work.job(exports) as work:
+            if mode == 'post':
+                work.add('door_seats', len(command['doors']))
+            profile = command['profile']
+            if profile:
+                errors = []
+                state = SimpleNamespace(log=lambda *a, **kw: errors.append(kw))
+                result, collection = status_profile.run(state, {'path': Path(profile)}, collect)
+                if errors:
+                    raise OSError('status profile write failed')
+            else:
+                try:
+                    result, collection = collect()
+                except Exception:
+                    if mode != 'metadata':
+                        raise
+                    result = None
+                if result is None or mode == 'metadata' and not result:
+                    mode, observed = 'full', service_timing.StatusMode.DECLINED.value
+                    result, collection = collect()
         generation = command['generation']
         kept = collection
         _write(channel, dict(generation=generation, mode=mode, observed=observed, prepared=result,
-                             pending=bool(collection and collection.pending_work), cpu=time.process_time() - started))
+                             pending=bool(collection and collection.pending_work), cpu=time.process_time() - started,
+                             work=work.packet()))
         signal.alarm(0)
         os.write(1, b'.')
 

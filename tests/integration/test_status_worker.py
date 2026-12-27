@@ -489,3 +489,30 @@ def test_stopping_reader_ends_a_blocked_descendant_too(owner, monkeypatch):
         assert output.read(2) == b'1\n'
         assert reader.close()
         assert select.select([output], [], [], 30)[0] and output.read(1) == b''
+
+
+@pytest.mark.parametrize('owner', [('synthetic-alpha', 'synthetic-bravo')], indirect=True)
+def test_a_reader_job_returns_its_counted_work_and_the_service_charges_it_once(owner):
+    """The real reader child counts its job (status_work) and returns it in the packet; the service charges it to
+    the request's own bucket. Counts and categories only."""
+    from quarterdeck import status_work
+    svc = owner
+    start(svc)
+    finish(svc)
+    row = svc.timings().status_work['first_collection']['full']['ok']
+    assert row['work_states'] == {'charged': 1} and 'work_partial' not in row
+    counted = row['work']
+    assert set(counted) == set(status_work.FIELDS)
+    assert (counted['prepares'], counted['collections'], counted['whole_readings']) == (1, 1, 1)
+    assert counted['seats_selected'] == 2 and counted['seats_readable'] <= 2
+    assert counted['post_refreshes'] == counted['door_seats'] == 0
+    assert counted['record_requests'] == counted['memo_hits'] + counted['loads_kept'] + counted['loads_unkept']
+
+
+def test_a_reader_that_dies_mid_job_is_charged_as_absent_work_never_as_zero(owner):
+    svc = owner
+    start(svc)
+    os.killpg(svc.status_reader.process.pid, signal.SIGKILL)
+    finish(svc)
+    row = svc.timings().status_work['first_collection']['full']['failed']
+    assert row['work_states'] == {'absent': 1} and 'work' not in row

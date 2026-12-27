@@ -28,7 +28,7 @@ from .door import PROVIDER_WAIT_ALARM, Door, Reading
 from .harness.capabilities import provider_wait_reader, selection_label
 from .harness import admission_keys, operational_models, queue_display, reading_scope, scratch as scratchmod
 from .harness.base import record_fingerprint
-from . import disposable_lease, pool_plan, resting_failover
+from . import disposable_lease, pool_plan, resting_failover, status_work
 from .provenance import owning_launch_evidence
 from .seat import SEAT_HOLDS, LaunchUnreadable, Seat, SelectionChanging, UnresolvedSeat, launch_pool_refusal, leftover_seats, seats
 from .ship import Ship, ShipError
@@ -493,6 +493,7 @@ def reading_ship(ship):
 @resting_failover.reading_pass()
 def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dict:
     from .harness import claude_extra_usage as extra_usage
+    status_work.add('whole_readings')
     ship, declared = reading_ship(ship)
     if declared is None and isinstance(collected, Facts):
         collected = replace(collected, source_loss=_source_loss(ship.runtime, None))
@@ -1310,7 +1311,13 @@ class HeldReadings(dict):
 
     def __setitem__(self, key, value):
         self.used.add(key)
+        status_work.memo_put(key, value)  # counted in a status job alone: a hit puts back the very entry it popped
         super().__setitem__(key, value)
+
+    def pop(self, key, *default):
+        value = super().pop(key, *default)
+        status_work.memo_popped(key, value)  # reading_scope.read pops once per logical read
+        return value
 
 
 @contextmanager
@@ -1325,8 +1332,10 @@ def held_readings(memo: HeldReadings):
             yield memo
     finally:
         reading_scope._READING.reset(token)
-        for key in [key for key in memo if key not in memo.used]:
+        dropped = [key for key in memo if key not in memo.used]
+        for key in dropped:
             del memo[key]
+        status_work.add('memo_dropped', len(dropped))
 
 
 def _imports_hold(runtime) -> str | None:
@@ -1885,6 +1894,9 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     held, limit_unknown, move_reasons = limit_state(ship, selected, panes=panes)
     reading = Collection(ship, tmux, selected, readable, {}, {}, prefix=dict(pending=list(limit_unknown),
                       seat_holds=service_holds(ship.runtime)), suffix={}, slow={}, request_rows=request_rows)
+    status_work.add('collections')
+    status_work.add('seats_selected', len(selected))
+    status_work.add('seats_readable', len(readable))
     # The admission file is immutable for this collection. The map dies with it: a later pass reads again.
     admission_resolved = {}
     for seat in selected:
@@ -1892,7 +1904,9 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         for step, _ in _steps_of(seat):
             ran.append(result := _run_step(step, seat, ctx, store, attempts, latest,
                                            admission_resolved=admission_resolved))
+            status_work.add('steps_run')
             if result.stop:
+                status_work.add('steps_stopped')
                 break
         reading.steps[seat.name], reading.contexts[seat.name] = ran, ctx
     reading.suffix['pending'] = [f"request claimed: {path.name}; inspect requests/ before retrying"
@@ -1990,18 +2004,22 @@ def refresh_post(reading: Collection, *, store=None, attempts=None, door_seats=f
     when a seat's last reading stopped at a post step, whose later steps never ran: only a full collection can
     say what they give."""
     ship, _ = reading_ship(reading.ship)
+    status_work.add('post_refreshes')
     store, attempts, post_held, records, latest = _post_reading(ship, store, attempts, None)
     for seat in reading.selected:
         ran, ctx = reading.steps.get(seat.name, []), reading.contexts.get(seat.name, {})
         kinds = dict(_steps_of(seat))
         order = [step for step, _ in _steps_of(seat)]
         if ran and ran[-1].stop and kinds[order[len(ran) - 1]] != SLOW:
+            status_work.add('post_refreshes_declined')
             return None
         for index, result in enumerate(ran):
             kind = kinds[order[index]]
             if kind == POST or kind == DOOR and seat.name in door_seats:
                 ran[index] = _run_step(order[index], seat, ctx, store, attempts, latest)
+                status_work.add('post_steps_rerun')
                 if ran[index].stop:
+                    status_work.add('post_refreshes_declined')
                     return None  # a post step now stops the seat: the steps after it need a full collection
     lists = _replay(reading)
     return _facts(reading, lists, _post_fields(ship, store, attempts, post_held, records, latest, lists['waiting'],
