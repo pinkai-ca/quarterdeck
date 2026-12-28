@@ -4132,7 +4132,7 @@ class Service:
         self.status_checked = None
         self.status_refresh = 0
         if (reader := getattr(self, 'status_reader', None)) is not None and reader.job is not None:
-            reader.job.obsolete = True
+            reader.job.obsolete = reader.job.superseded = True
         for path in (self.runtime / presentation.NAME, status_snapshot.path(self.runtime)):
             try:
                 path.unlink(missing_ok=True)

@@ -149,7 +149,8 @@ class Job:
     obsolete: bool = False
     traffic: bool = False
     late: bool = False
-    superseded: bool = False  # an input change was observed during collection (Reader.poll); late is its age alone
+    superseded: bool = False  # an input change was observed during collection (Reader.poll, or a record source's
+    # loss, return or unattended-order transition: Service.source_status_changed); late is its age alone
 
 
 class Reader:

@@ -81,6 +81,14 @@ def test_reader_only_prepares_one_generation_and_the_service_owns_publication(ow
     assert json.loads(path.read_text())['wall'] > whole['wall']
 
 
+def discarded(svc):
+    """Totals over the summary's discarded (failed) status_work rows: answers charged, superseded and late."""
+    rows = [row for modes in svc.timings().status_work.values() for outcomes in modes.values()
+            for outcome, row in outcomes.items() if outcome == 'failed']
+    return dict(charged=sum(row.get('work_states', {}).get('charged', 0) for row in rows),
+                superseded=sum(row.get('superseded', 0) for row in rows), late=sum(row.get('late', 0) for row in rows))
+
+
 def test_finished_but_unpublished_reading_cannot_outlive_a_loss_or_return(owner, tmp_path):
     svc = owner
     source = tmp_path / 'synthetic-record'
@@ -89,9 +97,10 @@ def test_finished_but_unpublished_reading_cannot_outlive_a_loss_or_return(owner,
         book.mark_accounted(source, 'synthetic checkpoint')
     line = svc.runtime / presentation.NAME
     whole = status_snapshot.path(svc.runtime)
-    for lost in (True, False):
+    for index, lost in enumerate((True, False)):
         start(svc)
         reader = svc.status_reader
+        job = reader.job
         assert select.select([reader.process.stdout], [], [], 45)[0], 'old reading ready for the publisher'
         if lost:
             source.unlink()
@@ -103,11 +112,15 @@ def test_finished_but_unpublished_reading_cannot_outlive_a_loss_or_return(owner,
             else:
                 book.mark_record(source, 'worker', 'fake', None, commit=False)
             assert not reader.job.obsolete
-        assert reader.job.obsolete
+        assert reader.job is job and job.obsolete and job.superseded and not job.late
+        assert discarded(svc) == dict(charged=index, superseded=index, late=0)
         finish(svc)
         assert not line.exists() and not whole.exists()
+        # The discarded answer: superseded by the source change, not late, its work charged exactly once.
+        assert discarded(svc) == dict(charged=index + 1, superseded=index + 1, late=0)
         svc.status_due()
         finish(svc)
+        assert discarded(svc) == dict(charged=index + 1, superseded=index + 1, late=0)
         publication = json.loads(line.read_text())
         reading = json.loads(whole.read_text())['reading']
         assert publication['line'].count('record source newly gone') == int(lost)
