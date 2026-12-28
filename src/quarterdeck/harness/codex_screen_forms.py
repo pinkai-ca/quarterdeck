@@ -100,7 +100,7 @@ class PlainRestCapture(Screen):
     launch_key: tuple = ()
 
 
-def plain_capture(screen, pane, read_launch):
+def plain_capture(screen, pane, read_launch, fresh_pane=None):
     """The Door's capture as a PlainRestCapture, or None: only a plain Screen (never framed, never another form),
     empty and not working, nothing unknown, interrupted, starting, fresh or queued, from a live pane of exactly the
     measured geometry, whose launch is exactly the measured version on that same pane and process. A matched framed
@@ -108,7 +108,8 @@ def plain_capture(screen, pane, read_launch):
     the crew's 318 by 71 and 319 by 77) and then to framed_capture, each under its own conditions; any other form is
     None."""
     if type(screen) is FramedScreen:
-        return background_capture(screen, pane, read_launch) or framed_capture(screen, pane, read_launch)
+        return (background_capture(screen, pane, read_launch, fresh_pane=fresh_pane)
+                or framed_capture(screen, pane, read_launch))
     if (type(screen) is not Screen or screen.box != '' or screen.working is not False or screen.unknown
             or screen.interruption is not None or screen.starting or screen.fresh is not None or screen.queued):
         return None
@@ -178,7 +179,7 @@ class BackgroundCapture(FramedScreen):
     launch_key: tuple = ()
 
 
-def background_capture(screen, pane, read_launch):
+def background_capture(screen, pane, read_launch, fresh_pane=None):
     """The Door's capture of a measured 0.180.0 rest as a BackgroundCapture with working False, or None.
 
     Only a matched FramedScreen (empty box, nothing unknown, interrupted, starting, fresh or queued), from a live pane
@@ -188,7 +189,10 @@ def background_capture(screen, pane, read_launch):
       unknown, and the initial and ended rests, which it read not working. A rest there rests only through this
       binding, since no width witness of its own exists at those sizes.
     The launch is read only after all of that, so no other screen gains a launch read; it must be exactly 0.180.0 on
-    that same pane and process. Every other reading is kept as it was."""
+    that same pane and process. At a crew size the pane is then read once more, afresh (fresh_pane, the Door's
+    _fresh_pane): it must still be that live pane and process, not in a mode, of exactly the captured size, and the
+    launch must still be the same. A frame captured across a resize, or with no such fresh evidence (absent, failed,
+    stale or mismatched), is no crew background. Every other reading is kept as it was."""
     if (type(screen) is not FramedScreen or screen.box != '' or screen.unknown
             or screen.interruption is not None or screen.starting or screen.fresh is not None or screen.queued):
         return None
@@ -213,7 +217,27 @@ def background_capture(screen, pane, read_launch):
     key = launch_key(launch)
     if key is None or key[3] != BACKGROUND_180_VERSION or key[:2] != (pane_id, pane_pid):
         return None
+    if (width, height) != BACKGROUND_180_GEOMETRY and not _crew_pane_unchanged(facts, key, fresh_pane, read_launch):
+        return None
     return BackgroundCapture(**{**vars(screen), 'working': False}, version=key[3], launch_key=key)
+
+
+def _crew_pane_unchanged(facts, key, fresh_pane, read_launch) -> bool:
+    """After a crew-size form and its launch matched: the pane read afresh is still the captured live pane and process,
+    not in a mode, of exactly the captured size, and the launch is still the same. Absent, failed, stale or mismatched
+    evidence is False; the fresh read is never retried."""
+    if fresh_pane is None:
+        return False
+    after = fresh_pane()
+    if after is None:
+        return False
+    now = tuple(getattr(after, name, None) for name in ('id', 'pid', 'width', 'height', 'dead', 'in_mode'))
+    if now != facts or now[4] is not False or now[5] is not False:
+        return False
+    try:
+        return launch_key(read_launch()) == key
+    except (OSError, ValueError):
+        return False
 
 
 # 0.180.0's resting composer, measured once on the subscription as structure only, in the release rehearsal's live

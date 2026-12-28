@@ -303,6 +303,18 @@ class Door:
             self.capture_busy = True
             raise
 
+    def _fresh_pane(self):
+        """This seat's live pane read afresh, uncached, after a capture, for a screen-form witness that must see the
+        pane unchanged across it; None where it cannot be read. Its failure is never the capture's: a TmuxError or
+        OSError here leaves the captured screen as it is and only withholds that witness (capture_failed untouched)."""
+        read = getattr(self.seat, 'pane', None)
+        if read is None:
+            return None
+        try:
+            return read()
+        except (TmuxError, OSError):
+            return None
+
     def read_frame(self, pane, text: str) -> Screen:
         """Interpret the captured frame with evidence specific to its launch."""
         read_launch = getattr(self.seat, 'launched', None)
@@ -322,8 +334,9 @@ class Door:
                         and pool.provider == self.harness.native_provider):
                     return limit
         if read_launch is not None and (witness := plain_capture_reader(self.harness.name)):
-            # This pane's own geometry and launch, bound to the plain composer read from it (no width is inferred).
-            screen = witness(screen, pane, read_launch) or screen
+            # This pane's own geometry and launch, bound to the plain composer read from it (no width is inferred). A
+            # witness that must see the pane unchanged across the capture may read it once more (_fresh_pane).
+            screen = witness(screen, pane, read_launch, fresh_pane=self._fresh_pane) or screen
         forms = screen_forms(self.harness.name)
         if forms is not None and read_launch is not None:
             if question := forms.interruption(screen, pane, read_launch):

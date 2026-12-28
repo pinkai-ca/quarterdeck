@@ -14,11 +14,13 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import idle
+from quarterdeck.door import Door
 from quarterdeck.harness import codex, codex_screen_forms as forms
 from quarterdeck.harness.codex import CodexHarness
 from quarterdeck.harness.types import _cells
+from quarterdeck.tmux import TmuxError
 from .test_codex_background_177 import ONE, TWO, unread
-from .test_codex_background_180 import at, door, rows as rows_80, seat_with
+from .test_codex_background_180 import at, rows as rows_80, seat_with
 
 NATIVE = CodexHarness()
 VERSION = '0.180.0'
@@ -54,11 +56,29 @@ def text(width, height, background='', **options):
     return '\n'.join(rows(width, height, background, **options)) + '\n'
 
 
-def crew_door(width, height, background='', reads=None, pane=None, **options):
+def crew_seat(value, width, height, *, after=None, fresh=None, **options):
+    """seat_with's stand-in, with the pane as the door reads it afresh after its capture: by default the very pane the
+    capture was taken from; AFTER changes some of its facts, or is a callable answering (or raising) for the read;
+    FRESH counts the reads."""
+    seat = seat_with(value, width=width, height=height, **options)
+    before = seat.read_pane()[0]
+
+    def pane():
+        if fresh is not None:
+            fresh.append(1)
+        if callable(after):
+            return after()
+        return before if after is None else SimpleNamespace(**{**vars(before), **after})
+    seat.pane = pane
+    return seat
+
+
+def crew_door(width, height, background='', reads=None, pane=None, after=None, fresh=None, **options):
     pane = pane or {}
-    return door(text(width, height, background, **options), width=pane.get('width', width),
-                height=pane.get('height', height), reads=reads, **{k: v for k, v in pane.items()
-                                                                    if k not in ('width', 'height')})
+    seat = crew_seat(text(width, height, background, **options), pane.get('width', width), pane.get('height', height),
+                     reads=reads, after=after, fresh=fresh,
+                     **{k: v for k, v in pane.items() if k not in ('width', 'height')})
+    return Door(seat).screen()
 
 
 # -- the measured structure -------------------------------------------------------------------------------------------
@@ -244,11 +264,12 @@ def test_the_capture_pairs_each_form_with_the_parse_it_was_measured_with(width, 
         return SimpleNamespace(version=VERSION, pane='%7', pid=4242, at=at())
     for row, _, form in FORMS:
         plain = NATIVE.screen_at_width(text(width, height, row), width)
-        assert type(forms.background_capture(plain, pane, launch)) is forms.BackgroundCapture
+        assert type(forms.background_capture(plain, pane, launch, fresh_pane=lambda: pane)) is forms.BackgroundCapture
+        assert forms.background_capture(plain, pane, launch) is None  # no fresh pane evidence: never a crew witness
         flipped = replace(plain, working=False if form == 'counted' else None)
         for changed in (flipped, replace(plain, working=True), replace(plain, box='x'), replace(plain, unknown='x'),
                         replace(plain, queued=1), replace(plain, frame_width=width - 1)):
-            assert forms.background_capture(changed, pane, launch) is None
+            assert forms.background_capture(changed, pane, launch, fresh_pane=lambda: pane) is None
 
 
 @pytest.mark.parametrize(('width', 'height'), SIZES)
@@ -259,13 +280,14 @@ def test_a_wrong_form_at_a_crew_size_gains_no_launch_read(width, height):
         crew_door(width, height, options.pop('background', TWO), reads=reads, **options)
         assert reads == []
     reads = []
-    assert type(crew_door(width, height, TWO, reads=reads)) is forms.BackgroundCapture and reads == [1]
+    assert type(crew_door(width, height, TWO, reads=reads)) is forms.BackgroundCapture
+    assert reads == [1, 1]  # the launch once at the match and once more beside the fresh pane
 
 
 # -- the production verdict, and 80 by 50 unchanged -------------------------------------------------------------------
 
 def second(width, height, background, version=VERSION, **options):
-    seat = seat_with(text(width, height, background), width=width, height=height, version=version, **options)
+    seat = crew_seat(text(width, height, background), width, height, version=version, **options)
     return idle.second(seat, unread(), idle.Hold('tools-unknown', 'tool state unknown'))
 
 
@@ -299,3 +321,99 @@ def test_80_by_50_is_read_by_its_own_form_alone():
     assert forms.BACKGROUND_180_GEOMETRY == (80, 50) and forms.CREW_180_GEOMETRIES == {(318, 71), (319, 77)}
     for width, height in SIZES:
         assert forms.background_180_form(rows(width, height, TWO))[0] is None
+
+
+# -- the pane on both sides of the capture: a frame captured across a resize is no crew background ---------------------
+
+@pytest.mark.parametrize(('width', 'height'), SIZES)
+@pytest.mark.parametrize('after', [
+    dict(width=319, height=77), dict(width=318, height=71), dict(width=320, height=71), dict(height=61),
+    dict(id='%8'), dict(pid=4243), dict(dead=True), dict(in_mode=True), dict(width=None)],
+    ids=['now 319x77', 'now 318x71', 'now unmeasured', 'now 61 rows', 'another pane', 'another process', 'dead',
+         'in a mode', 'width unread'])
+def test_a_capture_across_a_resize_or_change_holds_though_the_old_frame_matched_its_pane(width, height, after):
+    if (after.get('width'), after.get('height')) == (width, height):
+        pytest.skip('the same size is the positive case below')
+    for row, _, _ in FORMS:
+        fresh = []
+        holder = Door(crew_seat(text(width, height, row), width, height, after=after, fresh=fresh))
+        screen = holder.screen()
+        assert fresh == [1] and holder.capture_failed is False
+        assert type(screen) is codex.FramedScreen and screen.frame_width == width  # the ordinary captured screen
+        assert NATIVE.background(screen, VERSION) is None
+
+
+def test_a_318x71_frame_with_the_pane_now_319x77_holds():
+    for row, _, _ in FORMS:
+        screen = crew_door(318, 71, row, after=dict(width=319, height=77))
+        assert type(screen) is not forms.BackgroundCapture and NATIVE.background(screen, VERSION) is None
+
+
+@pytest.mark.parametrize(('width', 'height'), SIZES)
+def test_a_whole_new_frame_after_a_resize_reads_at_its_new_measured_size(width, height):
+    """The pane resized to a measured size and the program drew its frame there: pane, capture and fresh read agree."""
+    for row, expected, form in FORMS:
+        screen = crew_door(width, height, row, after=dict(width=width, height=height))
+        assert type(screen) is forms.BackgroundCapture and NATIVE.background(screen, VERSION) == expected
+
+
+@pytest.mark.parametrize(('width', 'height'), SIZES)
+def test_a_frame_and_pane_of_different_sizes_hold_with_no_fresh_read(width, height):
+    other = (319, 77) if (width, height) == (318, 71) else (318, 71)
+    fresh = []
+    screen = crew_door(width, height, TWO, pane=dict(width=other[0], height=other[1]), fresh=fresh)
+    assert fresh == [] and type(screen) is not forms.BackgroundCapture
+
+
+@pytest.mark.parametrize(('width', 'height'), SIZES)
+@pytest.mark.parametrize('failure', ['absent', 'none', 'tmux', 'os'])
+def test_a_missing_or_failed_fresh_read_withholds_only_the_witness(width, height, failure):
+    def raising(error):
+        def read():
+            raise error
+        return read
+    for row, _, _ in FORMS:
+        seat = crew_seat(text(width, height, row), width, height,
+                         after={'none': lambda: None, 'tmux': raising(TmuxError('generated')),
+                                'os': raising(OSError('generated'))}.get(failure))
+        if failure == 'absent':
+            del seat.pane
+        holder = Door(seat)
+        screen = holder.screen()
+        assert holder.capture_failed is False and holder.captured_pane is not None  # never the capture's failure
+        assert type(screen) is codex.FramedScreen and screen.box == ''
+        assert NATIVE.background(screen, VERSION) is None
+
+
+@pytest.mark.parametrize(('width', 'height'), SIZES)
+def test_a_launch_that_changed_beside_the_fresh_read_holds(width, height):
+    seat = crew_seat(text(width, height, TWO), width, height)
+    first = seat.launched()
+    later = SimpleNamespace(**{**vars(first), 'pid': first.pid + 1})
+    state = {'launch': first}
+    seat.launched = lambda: state['launch']
+    pane = seat.pane
+
+    def resized_launch():
+        state['launch'] = later
+        return pane()
+    seat.pane = resized_launch
+    screen = Door(seat).screen()
+    assert type(screen) is not forms.BackgroundCapture and NATIVE.background(screen, VERSION) is None
+
+
+@pytest.mark.parametrize(('width', 'height'), SIZES)
+def test_no_fresh_read_for_unmatched_forms_other_versions_or_80_by_50(width, height):
+    for options in (dict(state=status(effort='max')), dict(wrapped='  tail'), dict(background=THREE),
+                    dict(last='x')):
+        fresh = []
+        crew_door(width, height, options.pop('background', TWO), fresh=fresh, **options)
+        assert fresh == []
+    for version in ('0.177.1', '0.180.1'):
+        fresh = []
+        crew_door(width, height, TWO, pane=dict(version=version), fresh=fresh)
+        assert fresh == []
+    fresh = []
+    seat = seat_with('\n'.join(rows_80(TWO)) + '\n')
+    seat.pane = lambda: fresh.append(1)
+    assert type(Door(seat).screen()) is forms.BackgroundCapture and fresh == []  # 80 by 50 as before
