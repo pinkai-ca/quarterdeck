@@ -17,7 +17,7 @@ from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.harness.synthetic_record import ClaudeShape
 from quarterdeck.ledger import Ledger
 from quarterdeck.service import Service
-from .test_accounting_slices import finish
+from .test_accounting_slices import declare, finish
 from .test_accounting_stitched import two_seats
 
 
@@ -66,9 +66,11 @@ def assert_completions(svc, path, reference, times):
 def test_scoped_whole_inventory_equals_full_job_in_every_ledger_row(tmp_path, monkeypatch, overlap, race):
     times = completion_clock(monkeypatch)
     ship = shipmod.Ship(tmp_path, 'ordinary', 'operator', tmp_path, {}, {}, {})
-    ship.file.write_text('[ship]\nname="ordinary"\ncode="checkout"\n')
     pool = shipmod.Pool('ordinary-pool', 'synthetic', endpoint='http://ordinary.invalid')
     ship.pools[pool.name] = pool
+    # Both seats it resolves below, declared in the ship and its file alike, on that pool.
+    specs = declare(ship, 'ordinary-alpha', 'ordinary-beta', write=True, pools=False, name='ordinary', pool=pool.name,
+                    provider=pool.provider, endpoint=pool.endpoint, session='ordinary-session')
     origin = datetime(2040, 1, 1, tzinfo=timezone.utc)
     at = [origin]
     monkeypatch.setattr(synthetic_record, 'now', lambda: at[0])
@@ -99,7 +101,7 @@ def test_scoped_whole_inventory_equals_full_job_in_every_ledger_row(tmp_path, mo
     beta = create('ordinary-beta', 'ordinary-other-seat', 5000, 5010)
     for name, current in [('ordinary-alpha', active), ('ordinary-beta', beta)]:
         home = current.path.parents[2]
-        spec = shipmod.SeatSpec(name, 'ordinary-session', 'worker', 'fake', (pool.name,))
+        spec = specs[name]
         selected.append(SimpleNamespace(name=name, home=home, trusted=trusted_files.of_home(home), harness=reader,
                         spec=spec, pool=pool,
                         session=SimpleNamespace(human=False), pane=lambda: None, launched=lambda: None,

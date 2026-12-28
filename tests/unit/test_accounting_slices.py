@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from quarterdeck import trusted_files
+from quarterdeck import ship as shipmod, trusted_files
 from quarterdeck import accounting_slices, quota, record_owner, service, watch
 from quarterdeck.accounting_slices import Driver
 from quarterdeck.harness.fake import FakeHarness
@@ -21,8 +21,37 @@ from quarterdeck.service import Service
 from quarterdeck.ship import Pool, Ship
 
 
-def world(tmp_path, monkeypatch, count=1):
+def declaration(names, *, name='synthetic', pool='synthetic-pool', provider='synthetic', endpoint=None,
+                session='synthetic-crew'):
+    """A ship file declaring these seats, each a worker on the fake program, on one pool and in one session."""
+    lines = ['[ship]', f'name = "{name}"', 'code = "checkout"', f'[pools.{pool}]', f'provider = "{provider}"']
+    lines += [f'endpoint = "{endpoint}"'] if endpoint is not None else []
+    lines += [f'[sessions.{session}]', 'title = "Synthetic Crew"']
+    for seat in names:
+        lines += [f'[seats.{seat}]', 'harness = "fake"', 'role = "worker"', f'session = "{session}"', f'pool = "{pool}"']
+    return '\n'.join(lines) + '\n'
+
+
+def declare(ship, *names, write=False, pools=True, **form):
+    """Declare each seat a test resolves, as qd loads it from a ship file: the service resolves only declared seats
+    (seat.seats), and accounting binds each seat's plan to that declaration (Driver.policy), so the plan of a seat
+    resolved from none is never accepted. Where the test writes the ship file, it holds this same declaration, so a
+    reader of the file (accounting_history.retirements) finds what the service holds. POOLS false keeps the pools the
+    test declared itself. Returns the declared seats."""
+    text = declaration(names, **form)
+    loaded = shipmod._from_text(text, ship.folder, resolve_paths=False)
+    if pools:
+        ship.pools.update(loaded.pools)
+    ship.sessions.update(loaded.sessions)
+    ship.seats.update(loaded.seats)
+    if write:
+        ship.file.write_text(text)
+    return loaded.seats
+
+
+def world(tmp_path, monkeypatch, count=1, **declared):
     ship = Ship(tmp_path, 'synthetic', 'operator', tmp_path, {}, {}, {})
+    declare(ship, 'worker', **declared)  # the seat it resolves below
     home = ship.runtime / 'seats' / 'worker' / 'home'
     writer = ClaudeShape(home, tmp_path / 'workspace', 'synthetic-session', 'synthetic-model')
     for _ in range(count):
@@ -339,6 +368,7 @@ def two_seats(tmp_path, monkeypatch):
     other = SimpleNamespace(name='synthetic-other', home=home, trusted=trusted_files.of_home(home), harness=FakeHarness(),
                             session=SimpleNamespace(human=False), pane=lambda: None,
                             launched=lambda: None, record=lambda: writer.path)
+    declare(svc.ship, other.name)
     svc.resolved_seats = lambda: [changed, other]
     sources = {changed.name: record, other.name: writer.path}
     monkeypatch.setattr(record_owner, 'records', lambda s: [

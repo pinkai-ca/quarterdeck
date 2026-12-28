@@ -344,6 +344,13 @@ def held_status(memo, current):
         return watch.status_reading(current, SimpleNamespace())
 
 
+def undeclared(current):
+    """The planning world's ship as its status was read before the world declared its seat: the same folder and
+    runtime with no seats, pools or sessions, so the status rows and the ownership these counts are read under stay
+    as they were. The planner still reads the declaration (Driver.policy)."""
+    return replace(current, seats={}, pools={}, sessions={})
+
+
 def test_one_committed_alert_on_every_line_path_without_inventory(tmp_path, monkeypatch, scans):
     w = world(tmp_path, monkeypatch, records=('first', 'second', 'historical'))
     first, second, historical = w.paths
@@ -389,7 +396,7 @@ def test_planned_loss_and_return_invalidate_both_publications_after_commit(tmp_p
     try:
         svc.account_records()
         raw = source.read_bytes()
-        assert held_status(memo, svc.ship)['native_records'] == SourceCounts()
+        assert held_status(memo, undeclared(svc.ship))['native_records'] == SourceCounts()
         for lost in (True, False):
             line.write_text('previous line')
             whole.write_text('previous count')
@@ -405,7 +412,7 @@ def test_planned_loss_and_return_invalidate_both_publications_after_commit(tmp_p
                 driver.close()
             assert not line.exists() and not whole.exists()
             assert svc.status_checked is None and svc.status_refresh == 0
-            data = held_status(memo, svc.ship)
+            data = held_status(memo, undeclared(svc.ship))
             assert data['facts'].source_loss is lost
             assert data['native_records'] == SourceCounts(with_rows=int(lost), newly_gone=int(lost))
     finally:

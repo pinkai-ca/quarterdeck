@@ -231,3 +231,66 @@ def test_a_record_absent_while_its_rule_changed_is_read_again_when_it_returns():
     forget_other_rule(service, rules, {}, dict(both, name='synthetic-other-hand', history=None,
                                                sources=[(two, 'pi', None, False)]))
     assert Path(two) not in service.read_marks
+
+
+# The accounting fixtures on a real Ship: the service resolves only seats its ship declares (seat.seats), from the same
+# declaration the plan is bound to, in one step. A fixture that resolves a seat its ship does not declare gives that
+# seat UNBOUND_POLICY, so every plan for it is rejected and every retry collects it unbound again: a job that never
+# finishes. These keep the fixtures faithful.
+
+def driver_fixtures():
+    from .test_accounting_slices import two_seats as slice_two_seats, world
+    from .test_accounting_stitched import two_seats as stitched_two_seats
+    return {'slices-world': lambda tmp_path, monkeypatch: world(tmp_path, monkeypatch)[0],
+            'slices-two-seats': lambda tmp_path, monkeypatch: slice_two_seats(tmp_path, monkeypatch)[0],
+            'stitched-two-seats': lambda tmp_path, monkeypatch: stitched_two_seats(tmp_path, monkeypatch)[0]}
+
+
+@pytest.mark.parametrize('fixture', ['slices-world', 'slices-two-seats', 'stitched-two-seats'])
+def test_each_accounting_fixture_declares_every_seat_it_resolves_and_its_plan_is_accepted(tmp_path, monkeypatch,
+                                                                                          fixture):
+    service = driver_fixtures()[fixture](tmp_path, monkeypatch)
+    try:
+        names = [seat.name for seat in service.resolved_seats()]
+        assert names and set(names) <= set(service.ship.seats)
+        driver = collected(Driver(), service)
+        assert sorted(driver.policies) == sorted(names)
+        assert all(policy is not UNBOUND_POLICY for policy in driver.policies.values())
+        assert driver.valid(service, names)
+    finally:
+        service.ledger.close()
+
+
+@pytest.mark.parametrize('fixture', ['stitched-two-seats', 'written-world'])
+def test_a_fixture_that_writes_the_ship_file_declares_there_what_the_service_holds(tmp_path, monkeypatch, fixture):
+    """accounting_history.retirements reads the file and gives no proof where its seats differ from the service's."""
+    from quarterdeck import ledger, ship
+    from .test_accounting_slices import world
+    if fixture == 'written-world':
+        service = world(tmp_path, monkeypatch, name='ordinary', pool='ordinary-pool', write=True)[0]
+    else:
+        service = driver_fixtures()[fixture](tmp_path, monkeypatch)
+    try:
+        current = ship._from_text(service.ship.file.read_text(), service.ship.folder, resolve_paths=False)
+        ship._validate(current, read_homes=False)
+        assert ledger.seat_names(current.seats) == ledger.seat_names(service.ship.seats)
+        assert {name: spec.pools for name, spec in current.seats.items()} == {
+            name: spec.pools for name, spec in service.ship.seats.items()}
+    finally:
+        service.ledger.close()
+
+
+def test_a_seat_resolved_from_no_declaration_is_rejected_on_every_retry_until_it_is_declared(tmp_path, monkeypatch):
+    """The derived cause of the planning child that never finished: each fresh collection reads the seat unbound."""
+    from .test_accounting_slices import declare, world
+    service, seat, _, _ = world(tmp_path, monkeypatch)
+    try:
+        service.ship.seats.clear()  # resolved, as the fixture's stand-in resolves it, but declared nowhere
+        for _ in range(2):
+            driver = collected(Driver(), service)
+            assert driver.policies[seat.name] is UNBOUND_POLICY and not driver.valid(service, [seat.name])
+        declare(service.ship, seat.name)
+        driver = collected(Driver(), service)
+        assert driver.policies[seat.name] is not UNBOUND_POLICY and driver.valid(service, [seat.name])
+    finally:
+        service.ledger.close()

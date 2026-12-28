@@ -20,7 +20,8 @@ from quarterdeck.attribution_cache import Attribution
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.ledger import UsageCommitRolledBack, UsageCommitUnproved
 from quarterdeck.ship import Pool, Ship
-from .test_ledger_pass_boundaries import AT, grow, world
+from .test_accounting_slices import declare
+from .test_ledger_pass_boundaries import AT, SEAT, grow, world
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -328,6 +329,10 @@ def test_normal_usage_duty_counts_rollbacks_once_and_clears_on_commit(tmp_path, 
         pool = Pool('synthetic-declared', 'anthropic')
         readers[pool.provider] = declared_reader
         svc.ship.pools[pool.name] = pool
+    # The seat the world resolves, declared here on its own pool (the live one where it has one), among the pools this
+    # test declared itself: the shared world stays as it is.
+    own = getattr(w.seat, 'pool', None) or svc.ship.pools['synthetic-declared']
+    declare(svc.ship, SEAT, pools=False, pool=own.name, provider=own.provider)
     monkeypatch.setattr(harness, 'native_for', readers.__getitem__)
     monkeypatch.setattr(quota, 'time', w.clock)
     monkeypatch.setattr(quota, 'datetime', SimpleNamespace(now=lambda *_: AT + timedelta(seconds=w.clock.now - 1000),

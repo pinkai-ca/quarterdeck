@@ -151,7 +151,9 @@ def usage_dispatch(service):
     ((2, 2), True, (8, 8), True),
 ])
 def test_real_usage_attempts_between_driver_slices(tmp_path, monkeypatch, windows, holds, writes, dependency):
-    service, seat, _, _ = native_world(tmp_path, monkeypatch)
+    # Declared on the endpoint it runs on below: an endpoint pool has no usage to read, so the duty's attempts are its own.
+    service, seat, _, _ = native_world(tmp_path, monkeypatch, pool='ordinary-endpoint', provider='fake',
+                                       endpoint='http://ordinary.invalid')
     # Age the generated declarations and records without waiting for the filesystem tick.
     monkeypatch.setattr(accounting_gate, 'time', SimpleNamespace(
         time_ns=lambda: time.time_ns() + 10_000_000_000, monotonic=time.monotonic))

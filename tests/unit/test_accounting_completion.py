@@ -594,10 +594,9 @@ def certificate_decisions(tmp_path, monkeypatch, recording):
     from quarterdeck import accounting_gate
     tmp_path.mkdir(parents=True, exist_ok=True)
     Clock(monkeypatch)
-    svc, seat, _ = epoch_world(tmp_path, monkeypatch)
     # What certification needs, as test_accounting_full_continuation.ready() gives it: the declaration, the seat's
     # resolved settings, and a gate clock past every input's young window.
-    svc.ship.file.write_text('[ship]\nname="ordinary"\ncode="checkout"\n')
+    svc, seat, _ = epoch_world(tmp_path, monkeypatch, name='ordinary', pool='ordinary-pool', write=True)
     seat.spec = SimpleNamespace(model='ordinary-model')
     seat.pool = SimpleNamespace(name='ordinary-pool')
     monkeypatch.setattr(accounting_gate.time, 'time_ns', lambda: 9_000_000_000_000_000_000)

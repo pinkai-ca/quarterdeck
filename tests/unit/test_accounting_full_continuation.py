@@ -14,8 +14,7 @@ FENCE = ('UPDATE accounting_progress SET pending=0 WHERE singleton=1', (), False
 
 
 def ready(tmp_path, monkeypatch):
-    svc, seat, record, _ = world(tmp_path, monkeypatch)
-    svc.ship.file.write_text('[ship]\nname="ordinary"\ncode="checkout"\n')
+    svc, seat, record, _ = world(tmp_path, monkeypatch, name='ordinary', pool='ordinary-pool', write=True)
     seat.spec = SimpleNamespace(model='ordinary-model')
     seat.pool = SimpleNamespace(name='ordinary-pool')
     monkeypatch.setattr(accounting_gate.time, 'time_ns', lambda: 9_000_000_000_000_000_000)

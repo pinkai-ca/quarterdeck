@@ -155,7 +155,7 @@ def two_seats(tmp_path, monkeypatch):
     from quarterdeck import accounting_gate, accounting_slices, record_owner
     from quarterdeck.harness.fake import FakeHarness
     from quarterdeck.harness.synthetic_record import ClaudeShape
-    from .test_accounting_slices import world as slices_world
+    from .test_accounting_slices import declare, world as slices_world
     svc, changed, record, _ = slices_world(tmp_path, monkeypatch, 3)
     home = svc.runtime / 'seats' / 'synthetic-other' / 'home'
     writer = ClaudeShape(home, tmp_path / 'workspace', 'other-session', 'synthetic-model')
@@ -169,7 +169,7 @@ def two_seats(tmp_path, monkeypatch):
     for seat in (changed, other):
         seat.spec, seat.pool = SimpleNamespace(model='synthetic-model'), SimpleNamespace(name='synthetic-pool')
     svc.resolved_seats = lambda: [changed, other]
-    svc.ship.file.write_text('[ship]\nname="synthetic"\ncode="checkout"\n')
+    declare(svc.ship, changed.name, other.name, write=True)  # the file declares what the service holds
     sources = {changed.name: record, other.name: writer.path}
     monkeypatch.setattr(record_owner, 'records', lambda s: [record_owner.Owned(sources[s.name], 'fake', s.harness)])
     monkeypatch.setattr(accounting_gate.time, 'time_ns', lambda: 9_000_000_000_000_000_000)  # nothing reads as young
