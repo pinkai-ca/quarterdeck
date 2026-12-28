@@ -26,9 +26,13 @@ READS = ('recovery', 'arm', 'recheck', 'delivery', 'lifecycle', 'refresh', 'hand
     ('arm', replace(REST, working=None), 'working state unknown'),
     ('arm', replace(REST, box=DETAIL), 'composer not empty'),
     ('arm', replace(REST, queued=1), 'screen shows queued input'),
-    ('arm', replace(REST, unknown=DETAIL), 'screen unknown'),
+    # Screen normalizes an unknown layout or startup without a positive work sign to working=None.
+    # Arming checks that uncertainty first. A positive sign leaves the other observations reachable.
+    ('arm', replace(REST, unknown=DETAIL), 'working state unknown'),
+    ('arm', replace(REST, working=True, unknown=DETAIL), 'screen unknown'),
     ('arm', replace(REST, interruption=DETAIL), 'screen interrupted'),
-    ('arm', replace(REST, starting=True), 'program starting'),
+    ('arm', replace(REST, starting=True), 'working state unknown'),
+    ('arm', replace(REST, working=True, starting=True), 'program starting'),
     ('recovery', DETAIL, 'recovery held'),
     ('recheck', DETAIL, 'recovery held on recheck'),
     ('delivery', [DETAIL], 'delivery unsettled'),
@@ -62,9 +66,13 @@ READS = ('recovery', 'arm', 'recheck', 'delivery', 'lifecycle', 'refresh', 'hand
     ('final', None, 'final screen unavailable'),
     ('final', replace(REST, working=True), 'final screen shows work'),
     ('final', replace(REST, working=None), 'final working state unknown'),
-    ('final', replace(REST, unknown=DETAIL), 'final screen unknown'),
+    ('final', replace(REST, unknown=DETAIL), 'final working state unknown'),
+    ('final', replace(REST, starting=True), 'final working state unknown'),
+    # The final check also stops on working=True. Only independent stub fields can exercise
+    # these two later reporting branches while the real Screen normalizes both combinations.
+    ('final', SimpleNamespace(**(vars(REST) | dict(unknown=DETAIL))), 'final screen unknown'),
     ('final', replace(REST, interruption=DETAIL), 'final screen interrupted'),
-    ('final', replace(REST, starting=True), 'final screen shows startup'),
+    ('final', SimpleNamespace(**(vars(REST) | dict(starting=True))), 'final screen shows startup'),
     ('final', replace(REST, box=DETAIL), 'final composer not proved empty'),
     ('final', replace(REST, queued=1), 'final screen shows queued input'),
 ])
