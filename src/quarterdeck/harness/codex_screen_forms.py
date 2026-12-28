@@ -177,24 +177,33 @@ class BackgroundCapture(FramedScreen):
 
 
 def background_capture(screen, pane, read_launch):
-    """The Door's capture of 0.180.0's counted rest as a BackgroundCapture with working False, or None.
+    """The Door's capture of a measured 0.180.0 rest as a BackgroundCapture with working False, or None.
 
-    Only a matched FramedScreen that the parse left unknown (empty box, working None, nothing unknown, interrupted,
-    starting, fresh or queued), from a live pane with every fact present, of exactly the measured 80 by 50 with the
-    frame at the pane's width, whose text is exactly the measured counted form (background_180_form). The
-    launch is read only after all of that, so no other screen gains a launch read; it must be exactly 0.180.0 on that
-    same pane and process. Every other reading is kept as it was."""
-    if (type(screen) is not FramedScreen or screen.box != '' or screen.working is not None or screen.unknown
+    Only a matched FramedScreen (empty box, nothing unknown, interrupted, starting, fresh or queued), from a live pane
+    with every fact present, of exactly a measured geometry with the frame at the pane's width:
+    - at 80 by 50, the counted form alone, which the parse left unknown (background_180_form), as measured there;
+    - at the crew's 318 by 71 and 319 by 77, every measured form (crew_180_form): the counted one, which the parse left
+      unknown, and the initial and ended rests, which it read not working. A rest there rests only through this
+      binding, since no width witness of its own exists at those sizes.
+    The launch is read only after all of that, so no other screen gains a launch read; it must be exactly 0.180.0 on
+    that same pane and process. Every other reading is kept as it was."""
+    if (type(screen) is not FramedScreen or screen.box != '' or screen.unknown
             or screen.interruption is not None or screen.starting or screen.fresh is not None or screen.queued):
         return None
     facts = tuple(getattr(pane, name, None) for name in ('id', 'pid', 'width', 'height', 'dead', 'in_mode'))
     pane_id, pane_pid, width, height, dead, in_mode = facts
     if (pane_id is None or pane_pid is None or dead is not False or in_mode is not False
-            or (width, height) != BACKGROUND_180_GEOMETRY or screen.frame_width != width):
+            or (width, height) not in BACKGROUND_180_GEOMETRIES or screen.frame_width != width):
         return None
     lines = [row.rstrip(' ') for row in screen.text.removesuffix('\n').split('\n')]
-    if background_180_form(lines)[0] != 'counted':
-        return None
+    if (width, height) == BACKGROUND_180_GEOMETRY:
+        if screen.working is not None or background_180_form(lines)[0] != 'counted':
+            return None
+    else:
+        form = crew_180_form(lines, width, height)[0]
+        # As measured: the parse leaves the count unknown and reads both rests not working; any other pairing holds.
+        if form is None or screen.working is not (None if form == 'counted' else False):
+            return None
     try:
         launch = read_launch()
     except (OSError, ValueError):
@@ -223,6 +232,16 @@ LAST_180_CELLS = 79
 # Row 48 is the status text's wrapped tail, so its length moves with what the status shows (11 cells before the first
 # turn, 34 and 35 after one, as measured). It is read by its place and class: two spaces, then 1 to 78 cells.
 CONTINUATION_180_CONTENT = (1, 78)
+# The same composer at the crew's own pane sizes, measured once each on the subscription as structure only, at the
+# fresh rest, with two and then one live exec session, and after both ended, in a launch of exactly that size. Read
+# relative to the composer: the placeholder stands four rows above the last; full-width rules directly above and below
+# it; the background row three rows above it, as at 80 by 50 (the 19-cell fresh row, the whole count rows, blank once
+# ended) with blanks at -8 to -4 and -2; one unwrapped status at +2 (86 cells fresh, 108 and 109 after the turn, so its
+# length is read by class and bound, never fixed); and the last row at +3, of the pane's width less one.
+CREW_180_GEOMETRIES = frozenset({(318, 71), (319, 77)})
+BACKGROUND_180_GEOMETRIES = frozenset({BACKGROUND_180_GEOMETRY, *CREW_180_GEOMETRIES})
+CREW_180_PROMPT_FROM_END = 4  # the placeholder's row is the height less four
+CREW_180_EFFORT = 'high'  # the crew's declared effort, the one measured; any other effort, or any tier word, holds
 
 
 def observed_class(line: str) -> str:
@@ -317,17 +336,92 @@ def background_180_form(lines: list[str]) -> tuple[str | None, str]:
     return form, 'passed'
 
 
+def crew_180_form(lines: list[str], width: int, height: int) -> tuple[str | None, str]:
+    """The measured 0.180.0 form ('initial', 'counted' or 'ended') of a capture at one of the crew's pane sizes, or None
+    with the first check that failed. Text only, read relative to the composer; the screen's type, the pane and the
+    launch are judged by the caller.
+
+    The placeholder is the only one, on the height less four; the rules stand directly above and below it, each the
+    pane's full width, and nowhere else. Rows -8 to -4 and -2 are blank. The status is the composer's own, exactly
+    one and unwrapped, at +2: the crew's high effort, no tier word, classed indented, every grapheme's width
+    established and its content within the pane less its indent. The last row, +3, is indented, the pane's width less
+    one, and no status. Nothing below the prompt is a second status, a queue preview, item or hint; no row anywhere
+    carries an activity marker or an elapsed time; no count or 'background terminal' stands anywhere but at -3, where
+    the row is blank ('ended'), a whole measured count ('counted') or the 19-cell fresh row ('initial'). Any other
+    size, a wrapped status, another effort or tier, or any other row is no measured form.
+    """
+    from .codex import _COMPOSER_STATUS, ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, PLACEHOLDER, QUEUE_HINT
+    from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
+    from .types import _cells
+    if (width, height) not in CREW_180_GEOMETRIES or len(lines) != height:
+        return None, 'height'
+    prompt = height - CREW_180_PROMPT_FROM_END
+    if [at for at, row in enumerate(lines) if row == '› ' + PLACEHOLDER] != [prompt]:
+        return None, 'placeholder'
+    rules = [at for at, row in enumerate(lines) if COMPOSER_RULE.fullmatch(row.strip())]
+    if rules != [prompt - 1, prompt + 1] or not lines[prompt - 1] == lines[prompt + 1] == '─' * width:
+        return None, 'rules'
+    if any(lines[prompt - 8:prompt - 3]) or lines[prompt - 2]:
+        return None, 'rest-gap'
+    status, last = lines[prompt + 2], lines[prompt + 3]
+    found = _COMPOSER_STATUS.match(status)
+    content = _cells(status[2:])  # None where a grapheme's width is not established: unknown, never a status
+    if (not found or found.group(2) != CREW_180_EFFORT or found.group(3) or observed_class(status) != 'indented-2'
+            or content is None or not 1 <= content <= width - 2):
+        return None, 'status'
+    if (observed_class(last) != 'indented-2' or _COMPOSER_STATUS.match(last) or _cells(last) != width - 1):
+        return None, 'last-row'
+    below = lines[prompt + 1:]
+    if any(any(header in row for header in CODEX_PREVIEW) or row[2:].lstrip().startswith(CODEX_ITEM)
+           or QUEUE_HINT.strip() in row for row in below):
+        return None, 'queue'
+    if any('esc to interrupt' in row or ACTIVITY_ELAPSED.search(row) for row in lines):
+        return None, 'activity'
+    if any(COUNT_FRAGMENT.search(row) or 'background terminal' in row
+           for at, row in enumerate(lines) if at != prompt - 3):
+        return None, 'count-location'
+    row = lines[prompt - 3]
+    if row == '':
+        return 'ended', 'passed'
+    if row in BACKGROUND_180_COUNTS.values():
+        return 'counted', 'passed'
+    if observed_class(row) == 'terminal':
+        return None, 'count-form'  # never guessed: only the two measured counts are read
+    if observed_class(row) == 'indented-2' and _cells(row) == INITIAL_180_CELLS:
+        return 'initial', 'passed'
+    return None, 'rest-row'
+
+
+def _crew_180_steps(screen, lines):
+    """background_180_steps at a crew size: the measured form, and every form, counted or at rest, only through the
+    door's launch-bound capture of exactly 0.180.0 at exactly that size (background_capture)."""
+    form, label = crew_180_form(lines, screen.frame_width, len(lines))
+    if form is None:
+        return None, label, None
+    if not (type(screen) is BackgroundCapture and screen.version == BACKGROUND_180_VERSION):
+        return None, 'launch', None
+    if screen.queued or screen.unknown or screen.interruption or screen.starting or screen.fresh:
+        return None, 'obstruction', None
+    if form == 'counted':
+        count = next(n for n, text in BACKGROUND_180_COUNTS.items() if text == lines[len(lines) - 7])
+        return (('terminal', count),), 'passed', form
+    return (), 'passed', form
+
+
 def background_180_steps(screen):
     """The 0.180.0 rest reading, the first of its checks that failed as a fixed label ('passed' when none did), and
     the measured form it read (None when none).
 
-    Both rest forms ('initial', 'ended') parse at rest without any launch and need only the door's own width witness
-    (_FramedCapture). A count rests only through the door's launch-bound capture of this exact version, pane and
-    form (background_capture): the version-free parse leaves it unknown. The adapter reaches it through
-    capabilities.background_reader, so no screen module joins the record reader's own set.
+    At 80 by 50 both rest forms ('initial', 'ended') parse at rest without any launch and need only the door's own
+    width witness (_FramedCapture). A count rests only through the door's launch-bound capture of this exact version,
+    pane and form (background_capture): the version-free parse leaves it unknown. At the crew's 318 by 71 and 319 by
+    77 every form rests only through that capture (crew_180_form). Any other size holds. The adapter reaches it
+    through capabilities.background_reader, so no screen module joins the record reader's own set.
     """
     from .codex import _FramedCapture
     lines = [row.rstrip(' ') for row in screen.text.removesuffix('\n').split('\n')]
+    if isinstance(screen, FramedScreen) and (screen.frame_width, len(lines)) in CREW_180_GEOMETRIES:
+        return _crew_180_steps(screen, lines)  # the crew's sizes; 80 by 50 below is unchanged, any other size holds
     if len(lines) != BACKGROUND_180_GEOMETRY[1]:
         return None, 'height', None
     if not isinstance(screen, FramedScreen) or screen.frame_width != BACKGROUND_180_GEOMETRY[0]:
