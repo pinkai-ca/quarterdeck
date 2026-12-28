@@ -1792,6 +1792,77 @@ def _background_178_steps(screen):
     return (), 'passed'
 
 
+# 0.180.0's resting composer, measured once on the subscription as structure only, in the release rehearsal's live
+# geometry: an 80-column pane with 50 rows, the program framed at the pane's width. Counting from zero, rows 37 to 41
+# and 43 are blank, identical 80-cell rules stand on rows 44 and 46 around the placeholder on row 45, the composer's
+# status is on row 47 with one indented continuation on row 48, and the last row, 49, is an indented row of 79 cells.
+# Row 42 is the background row, in one of three measured forms.
+BACKGROUND_180_ROW = 42
+BACKGROUND_180_COUNTS = {  # the whole count row, as 0.177.1 draws it, measured for two and then one live terminal
+    1: '  1 background terminal running · /ps to view · /stop to close',
+    2: '  2 background terminals running · /ps to view · /stop to close',
+}
+INITIAL_180_CELLS = 19  # before the first input: an indented row of 19 cells that names no terminal
+LAST_180_CELLS = 79
+
+
+def _background_180_steps(screen, *, witnessed: bool = True):
+    """The 0.180.0 rest reading, the first of its checks that failed as a fixed label ('passed' when none did), and
+    the measured form it read: 'initial', 'counted' or 'ended' (None when none).
+
+    Measured with no terminal before the first input, with two and then one live exec session after the turn ended,
+    and after both ended. Only row 42 differed. Before the first input it held an indented row of 19 cells, which is
+    no count: nothing in the background ('initial'). While terminals ran it held the whole count row for two, then
+    one ('counted'). Once both had ended it was blank ('ended'), a form of its own and not the initial row. Any other
+    row there, a count for another number, a count fragment or 'background terminal' anywhere else, a fast status, a
+    second continuation row, another last row, other geometry, or activity anywhere is no measured form: unknown.
+
+    WITNESSED requires the door's own reading of the pane's width (_FramedCapture), as background() does. The screen
+    parse checks the form before that witness exists, on its provisional frame of the same width.
+    """
+    lines = [row.rstrip(' ') for row in screen.text.removesuffix('\n').split('\n')]
+    if len(lines) != 50:
+        return None, 'height', None
+    if (not isinstance(screen, FramedScreen) or screen.frame_width != 80
+            or (witnessed and not isinstance(screen, _FramedCapture))):
+        return None, 'width', None
+    if lines[45] != '› ' + PLACEHOLDER:
+        return None, 'placeholder', None
+    rules = [i for i, row in enumerate(lines) if COMPOSER_RULE.fullmatch(row.strip())]
+    if rules != [44, 46] or not lines[44] == lines[46] == '─' * 80:
+        return None, 'rules', None
+    if any(lines[37:42]) or lines[43]:
+        return None, 'rest-gap', None
+    status, continuation, last = lines[47:50]
+    found = _COMPOSER_STATUS.match(status)
+    if not found or found.group(3) or _row_class(status, 80) != 'indented-2':
+        return None, 'status', None  # the fast tier was not measured on 0.180.0
+    if _row_class(continuation, 80) != 'indented-2' or continuation[2:].startswith('•'):
+        return None, 'continuation', None
+    if _row_class(last, 80) != 'indented-2' or _cells(last) != LAST_180_CELLS:
+        return None, 'last-row', None
+    if any('esc to interrupt' in row or ACTIVITY_ELAPSED.search(row) for row in lines):
+        return None, 'activity', None
+    # Measured: no count fragment and no 'background terminal' anywhere else. The transcript's own words are free
+    # text, the typed order's among them, so nothing more is asked of it.
+    if any(COUNT_FRAGMENT.search(row) or 'background terminal' in row
+           for at, row in enumerate(lines) if at != BACKGROUND_180_ROW):
+        return None, 'count-location', None
+    if screen.queued or screen.unknown or screen.interruption or screen.starting or screen.fresh:
+        return None, 'obstruction', None
+    row = lines[BACKGROUND_180_ROW]
+    if row == '':
+        return (), 'passed', 'ended'
+    for count, form in BACKGROUND_180_COUNTS.items():
+        if row == form:
+            return (('terminal', count),), 'passed', 'counted'
+    if COUNT_FRAGMENT.search(row) or 'background terminal' in row:
+        return None, 'count-form', None  # never guessed: only the two measured counts are read
+    if _row_class(row, 80) == 'indented-2' and _cells(row) == INITIAL_180_CELLS:
+        return (), 'passed', 'initial'
+    return None, 'rest-row', None
+
+
 def _starting(lines: list[str]) -> bool:
     """The observed initial header, logo and untouched placeholder, before a ready footer."""
     rows = [line.rstrip() for line in lines if line.strip()]
@@ -2109,6 +2180,9 @@ class CodexHarness(Harness):
                 provisional = FramedScreen(text, box=box, working=False, shows=shows, frame_width=frame[0],
                                            shown_model=frame[1])
                 counted = _background_177_steps(provisional, rows)[0] if box == "" else None
+                if counted is None and box == "":  # 0.180.0's measured counted rest, read by its own whole form
+                    found = _background_180_steps(provisional, witnessed=False)
+                    counted = found[0] if found[2] == 'counted' else None
             else:
                 counted = _background_166(rows) if box == "" else None
             working = False if counted else None  # the sole count, read and counted by its measured form, or unknown
@@ -2118,7 +2192,7 @@ class CodexHarness(Harness):
             return FramedScreen(text, **read, frame_width=frame[0], shown_model=frame[1]), tiered
         return Screen(text, **read), tiered
 
-    background_rest_versions = frozenset({'0.166.0', '0.177.1', '0.178.0'})
+    background_rest_versions = frozenset({'0.166.0', '0.177.1', '0.178.0', '0.180.0'})
     background_versions = background_rest_versions | {'0.172.0'}
 
     def background(self, screen: Screen, version: str | None) -> tuple[tuple[str, int], ...] | None:
@@ -2132,6 +2206,8 @@ class CodexHarness(Harness):
             return None
         if version == '0.178.0':
             return _background_178_steps(screen)[0]
+        if version == '0.180.0':
+            return _background_180_steps(screen)[0]
         lines = [line.rstrip() for line in screen.text.rstrip().split('\n')]
         if version == '0.172.0':
             return self._background_172(lines)
@@ -2156,6 +2232,8 @@ class CodexHarness(Harness):
             return 'activity'
         if version == '0.178.0':
             return _background_178_steps(screen)[1]
+        if version == '0.180.0':
+            return _background_180_steps(screen)[1]
         if version == '0.177.1':
             return _background_177_steps(screen, [line.rstrip() for line in screen.text.rstrip().split('\n')])[1]
         return 'passed' if self.background(screen, version) is not None else 'form'
