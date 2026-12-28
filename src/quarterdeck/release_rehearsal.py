@@ -827,6 +827,11 @@ SOURCE = 'src/quarterdeck/'  # where a module lies in a commit of the framework'
 # its rehearsal adapter (harness.release_sources.REHEARSAL_VERDICT), so that no program is named outside the harness.
 # A program the rehearsal tests has a set there, or no live attempt.
 VERDICT_COMMON = ('release_rehearsal.py', 'idle.py', 'harness/release_sources.py')
+# The modules whose text defines every set: VERDICT_COMMON here, each program's own set in harness.release_sources and
+# reader_stamp.MODULES. The sets this code uses are its own, so these bytes must be the installed copy's, or a checkout
+# could change a key on an unchanged copy.
+MEMBERSHIP = ('release_rehearsal.py', 'harness/release_sources.py', 'harness/reader_stamp.py')
+_RUNNING = Path(__file__).resolve().parent  # the package this code was loaded from
 
 
 def attempt_modules(program: str) -> tuple[str, ...]:
@@ -851,14 +856,16 @@ def attempt_key(program: str, files: dict[str, bytes]) -> str:
 
 def installed_key(origin, program: str) -> str:
     """The key of the ship's installed copy, from its bytes once they are proved to be the package its good recorded
-    proof names; never the code that runs this. A copy pending, unproved, unusable, differing from its recorded digest
-    or missing a module holds, whichever checkout asks."""
+    proof names; never the code that runs this. A copy pending (or with no pending field to rule it out), unproved,
+    unusable, differing from its recorded digest or missing a module holds, whichever checkout asks. So does a running
+    copy whose set definitions (MEMBERSHIP) are not byte for byte the installed ones: nothing installed is run."""
     from . import copy_state, journal_generation
     runtime = origin.runtime
     try:
         data = copy_state.read(runtime)
         fact = copy_state.current(data)
-        if (data is None or data.get('pending') is not None or fact is None or fact.get('proof') != 'good'
+        if (data is None or 'pending' not in data or data['pending'] is not None or fact is None
+                or fact.get('proof') != 'good'
                 or 'instance' not in fact or copy_state.usable(runtime / 'venv', fact) is not None):
             raise Refused(INSTALLED_UNVERIFIED)
         package = journal_generation._package(runtime / 'venv')
@@ -871,6 +878,13 @@ def installed_key(origin, program: str) -> str:
         raise Refused(INSTALLED_UNVERIFIED) from None
     if digest.hexdigest() != fact['package_digest']:
         raise Refused(INSTALLED_UNVERIFIED)
+    for name in MEMBERSHIP:
+        try:
+            same = isinstance(files.get(name), bytes) and (_RUNNING / name).read_bytes() == files[name]
+        except OSError:
+            same = False
+        if not same:
+            raise Refused(INSTALLED_UNVERIFIED)
     return attempt_key(program, files)
 
 
@@ -901,8 +915,11 @@ def commit_key(repository: Path, program: str, commit: str) -> str:
 
 
 def _bounded_json(path: Path):
-    """A private regular file of this user, within FILE_BYTES, as JSON; anything else raises."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    """A private regular file of this user, within FILE_BYTES, as JSON; anything else raises. A file that is not
+    regular is refused before it is opened, and opened without waiting, so a FIFO or a device never blocks."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError('not a regular file')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > FILE_BYTES:

@@ -201,8 +201,8 @@ def test_the_key_is_the_installed_copys_not_the_running_codes(ship, program):
 
 
 @pytest.mark.parametrize('program', PROGRAMS)
-@pytest.mark.parametrize('problem', ['no-record', 'pending', 'failed', 'historical', 'no-instance', 'digest',
-                                     'missing-module', 'no-executable', 'marker'])
+@pytest.mark.parametrize('problem', ['no-record', 'pending', 'no-pending-field', 'failed', 'historical',
+                                     'no-instance', 'digest', 'missing-module', 'no-executable', 'marker'])
 def test_an_installed_copy_not_proved_holds(ship, program, problem):
     files = source_files()
     if problem == 'no-record':
@@ -210,6 +210,10 @@ def test_an_installed_copy_not_proved_holds(ship, program, problem):
     elif problem == 'pending':
         data = json.loads((ship.runtime / copy_state.RECORD).read_text())
         data['pending'] = dict(commit='d' * 40)
+        (ship.runtime / copy_state.RECORD).write_text(json.dumps(data))
+    elif problem == 'no-pending-field':  # nothing rules a pending operation out
+        data = json.loads((ship.runtime / copy_state.RECORD).read_text())
+        del data['pending']
         (ship.runtime / copy_state.RECORD).write_text(json.dumps(data))
     elif problem == 'failed':
         ship.record(proof='failed')
@@ -231,6 +235,59 @@ def test_an_installed_copy_not_proved_holds(ship, program, problem):
     with pytest.raises(rr.Refused, match=rr.INSTALLED_UNVERIFIED):
         claim(ship, program, manual=True)
     assert ship.attempts(program) == [], 'nothing is claimed while the installed reader is unproved'
+
+
+def running_copy(tmp_path, name, tail=b'# another set definition\n'):
+    """A running package whose MEMBERSHIP files are the code under test's, but NAME is changed by TAIL."""
+    root = tmp_path / 'running'
+    for member in rr.MEMBERSHIP:
+        (root / member).parent.mkdir(parents=True, exist_ok=True)
+        (root / member).write_bytes((SOURCE / member).read_bytes() + (tail if member == name else b''))
+    return root
+
+
+@pytest.mark.parametrize('program', PROGRAMS)
+@pytest.mark.parametrize('definition', rr.MEMBERSHIP)
+def test_a_checkout_with_other_set_definitions_holds_on_an_unchanged_installation(ship, tmp_path, monkeypatch,
+                                                                                program, definition):
+    claim(ship, program, manual=True)
+    before = ship.attempts(program)
+    # A checkout that adds a module the installation already has to a set: the shared modules in release_rehearsal.py,
+    # the program's own set in harness/release_sources.py, or reader_stamp.MODULES. It loads its own sets, and its
+    # files differ from the installed ones; nothing is synced.
+    added = next(name for name in sorted(source_files()) if name not in rr.attempt_modules(program))
+    if definition == 'release_rehearsal.py':
+        monkeypatch.setattr(rr, 'VERDICT_COMMON', (*rr.VERDICT_COMMON, added))
+    elif definition == 'harness/release_sources.py':
+        own = release_sources.REHEARSAL_VERDICT
+        monkeypatch.setitem(own, program, (*own[program], added))
+    else:
+        monkeypatch.setitem(reader_stamp.MODULES, program, tuple(sorted({*reader_stamp.MODULES[program], added})))
+    monkeypatch.setattr(rr, '_RUNNING', running_copy(tmp_path, definition))
+    with pytest.raises(rr.Refused, match=rr.INSTALLED_UNVERIFIED):
+        rr.installed_key(ship, program)
+    with pytest.raises(rr.Refused, match=rr.INSTALLED_UNVERIFIED):
+        claim(ship, program, manual=True)
+    assert ship.attempts(program) == before, 'no second attempt without a sync'
+
+
+@pytest.mark.parametrize('program', PROGRAMS)
+def test_the_running_definitions_equal_to_the_installed_ones_keep_the_key(ship, tmp_path, monkeypatch, program):
+    key = rr.installed_key(ship, program)
+    monkeypatch.setattr(rr, '_RUNNING', running_copy(tmp_path, None))
+    assert rr.installed_key(ship, program) == key
+    mended = changed(source_files(), 'idle.py')  # an installed verdict change still moves the key as it should
+    ship.install(mended)
+    assert rr.installed_key(ship, program) == framed(program, mended) != key
+
+
+@pytest.mark.parametrize('program', PROGRAMS)
+@pytest.mark.parametrize('definition', rr.MEMBERSHIP)
+def test_an_installation_whose_set_definitions_differ_from_the_running_ones_holds(ship, program, definition):
+    ship.install(changed(source_files(), definition))
+    with pytest.raises(rr.Refused, match=rr.INSTALLED_UNVERIFIED):
+        claim(ship, program, manual=True)
+    assert ship.attempts(program) == []
 
 
 # -- the manual entry: one attempt per key ----------------------------------------------------------------------------
@@ -314,7 +371,7 @@ def test_the_legacy_attempt_counts_at_its_installed_commit_and_stays_untouched(s
     assert rr.legacy_key(ship, program, DIGEST) == framed(program, source_files())
     with pytest.raises(rr.Refused, match=rr.SAME_READER):
         claim(ship, program, manual=True)
-    ship.install(changed(source_files(), 'release_rehearsal.py'))
+    ship.install(changed(source_files(), 'idle.py'))
     claim(ship, program, manual=True)
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before, 'the legacy file is read, never changed'
     assert ship.attempts(program) == sorted([f'{DIGEST}.json', f'{DIGEST}.{rr.installed_key(ship, program)}.json'])
@@ -398,6 +455,19 @@ def test_an_unproved_legacy_attempt_holds(ship, repository, monkeypatch, program
     assert ship.attempts(program) == [f'{DIGEST}.json'], 'nothing is claimed beside an unproved legacy attempt'
     if before is not None:
         assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('which', ['claim', 'result'])
+def test_a_legacy_file_that_is_not_regular_is_refused_without_waiting(ship, repository, which):
+    path = legacy(ship, 'codex', commit=repository.head)
+    if which == 'result':
+        path = ship.runtime / rr.EVIDENCE / 'codex' / '20261227-010203-abcd' / 'result.json'
+    path.unlink()
+    os.mkfifo(path, 0o600)  # an open for reading would wait for a writer that never comes
+    with pytest.raises(rr.Refused, match=rr.UNVERIFIED):
+        rr.legacy_key(ship, 'codex', DIGEST)
+    with pytest.raises(rr.Refused, match=rr.UNVERIFIED):
+        claim(ship, 'codex', manual=True)
 
 
 def test_no_legacy_attempt_reads_as_none(ship, repository):
