@@ -1794,73 +1794,132 @@ def _background_178_steps(screen):
 
 # 0.180.0's resting composer, measured once on the subscription as structure only, in the release rehearsal's live
 # geometry: an 80-column pane with 50 rows, the program framed at the pane's width. Counting from zero, rows 37 to 41
-# and 43 are blank, identical 80-cell rules stand on rows 44 and 46 around the placeholder on row 45, the composer's
-# status is on row 47 with one indented continuation on row 48, and the last row, 49, is an indented row of 79 cells.
-# Row 42 is the background row, in one of three measured forms.
+# and 43 are blank, identical 80-cell rules stand on rows 44 and 46 around the placeholder on row 45. Below the frame
+# stand three two-space indented rows: the composer's status on row 47 (77 cells), its one wrapped continuation on
+# row 48 and a last row of 79 cells on row 49. Row 42 is the background row, in one of three measured forms.
+BACKGROUND_180_VERSION = '0.180.0'
+BACKGROUND_180_GEOMETRY = (80, 50)  # the Door's pane width and height, both as measured
 BACKGROUND_180_ROW = 42
 BACKGROUND_180_COUNTS = {  # the whole count row, as 0.177.1 draws it, measured for two and then one live terminal
     1: '  1 background terminal running · /ps to view · /stop to close',
     2: '  2 background terminals running · /ps to view · /stop to close',
 }
 INITIAL_180_CELLS = 19  # before the first input: an indented row of 19 cells that names no terminal
+STATUS_180_CELLS = 77
 LAST_180_CELLS = 79
+# Row 48 is the status text's wrapped tail, so its length moves with what the status shows (11 cells before the first
+# turn, 34 and 35 after one, as measured). It is read by its place and class: two spaces, then 1 to 78 cells.
+CONTINUATION_180_CONTENT = (1, 78)
 
 
-def _background_180_steps(screen, *, witnessed: bool = True):
-    """The 0.180.0 rest reading, the first of its checks that failed as a fixed label ('passed' when none did), and
-    the measured form it read: 'initial', 'counted' or 'ended' (None when none).
+def _observed_class(line: str) -> str:
+    """A row's class as the 0.180.0 observation classed it, in its order: the status forms (STATUS_LINE and the fast
+    tier), the footer, activity and a terminal count each have a class of their own, so an indented row is one that is
+    none of them."""
+    if not line:
+        return 'blank'
+    if COMPOSER_RULE.fullmatch(line.strip()):
+        return 'rule'
+    if line == '› ' + PLACEHOLDER:
+        return 'placeholder'
+    if BOX_START.match(line):
+        return 'box'
+    if STATUS_LINE.match(line) or FAST_STATUS_LINE.match(line):
+        return 'status'
+    if line == UNFRAMED_FOOTER:
+        return 'footer'
+    if 'esc to interrupt' in line or ACTIVITY_ELAPSED.search(line):
+        return 'activity'
+    if COUNT_FRAGMENT.search(line) or 'background terminal' in line:
+        return 'terminal'
+    if line.startswith('• '):
+        return 'bullet'
+    if re.fullmatch(r'  \S.*', line):
+        return 'indented-2'
+    return 'other-indent' if line.startswith(' ') else 'unindented'
+
+
+def _background_180_form(lines: list[str]) -> tuple[str | None, str]:
+    """The measured 0.180.0 form of a 50-row capture's text ('initial', 'counted' or 'ended'), or None with the first
+    check that failed. Text only: the screen's type, the pane and the launch are judged by the caller.
 
     Measured with no terminal before the first input, with two and then one live exec session after the turn ended,
-    and after both ended. Only row 42 differed. Before the first input it held an indented row of 19 cells, which is
-    no count: nothing in the background ('initial'). While terminals ran it held the whole count row for two, then
-    one ('counted'). Once both had ended it was blank ('ended'), a form of its own and not the initial row. Any other
-    row there, a count for another number, a count fragment or 'background terminal' anywhere else, a fast status, a
-    second continuation row, another last row, other geometry, or activity anywhere is no measured form: unknown.
-
-    WITNESSED requires the door's own reading of the pane's width (_FramedCapture), as background() does. The screen
-    parse checks the form before that witness exists, on its provisional frame of the same width.
+    and after both had ended. Row 42 held an indented row of 19 cells that names no terminal ('initial'), the whole
+    count row for two, then one ('counted'), and blank once both had ended ('ended'), a form of its own. Row 47 was 77
+    cells and row 49 79 in all four. Row 48, the status's wrapped tail, is read by place and class alone, never as
+    evidence of rest: that comes from the absence of activity and of any other terminal row. Any other row, width,
+    count, class or geometry is no measured form.
     """
-    lines = [row.rstrip(' ') for row in screen.text.removesuffix('\n').split('\n')]
-    if len(lines) != 50:
-        return None, 'height', None
-    if (not isinstance(screen, FramedScreen) or screen.frame_width != 80
-            or (witnessed and not isinstance(screen, _FramedCapture))):
-        return None, 'width', None
+    if len(lines) != BACKGROUND_180_GEOMETRY[1]:
+        return None, 'height'
     if lines[45] != '› ' + PLACEHOLDER:
-        return None, 'placeholder', None
+        return None, 'placeholder'
     rules = [i for i, row in enumerate(lines) if COMPOSER_RULE.fullmatch(row.strip())]
-    if rules != [44, 46] or not lines[44] == lines[46] == '─' * 80:
-        return None, 'rules', None
+    if rules != [44, 46] or not lines[44] == lines[46] == '─' * BACKGROUND_180_GEOMETRY[0]:
+        return None, 'rules'
     if any(lines[37:42]) or lines[43]:
-        return None, 'rest-gap', None
+        return None, 'rest-gap'
     status, continuation, last = lines[47:50]
     found = _COMPOSER_STATUS.match(status)
-    if not found or found.group(3) or _row_class(status, 80) != 'indented-2':
-        return None, 'status', None  # the fast tier was not measured on 0.180.0
-    if _row_class(continuation, 80) != 'indented-2' or continuation[2:].startswith('•'):
-        return None, 'continuation', None
-    if _row_class(last, 80) != 'indented-2' or _cells(last) != LAST_180_CELLS:
-        return None, 'last-row', None
-    if any('esc to interrupt' in row or ACTIVITY_ELAPSED.search(row) for row in lines):
-        return None, 'activity', None
+    # The status as far as measured: the composer's own status row, no fast tier, classed indented and 77 cells.
+    if not found or found.group(3) or _observed_class(status) != 'indented-2' or _cells(status) != STATUS_180_CELLS:
+        return None, 'status'
+    least, most = CONTINUATION_180_CONTENT
+    if (_observed_class(continuation) != 'indented-2' or _COMPOSER_STATUS.match(continuation)
+            or continuation[2:].startswith('•') or not least <= _cells(continuation[2:]) <= most):
+        return None, 'continuation'  # an activity row never stands in the status area, marked or not
+    if (_observed_class(last) != 'indented-2' or _COMPOSER_STATUS.match(last)
+            or _cells(last) != LAST_180_CELLS):
+        return None, 'last-row'
+    if any(_observed_class(row) == 'activity' for row in lines):
+        return None, 'activity'
     # Measured: no count fragment and no 'background terminal' anywhere else. The transcript's own words are free
     # text, the typed order's among them, so nothing more is asked of it.
     if any(COUNT_FRAGMENT.search(row) or 'background terminal' in row
            for at, row in enumerate(lines) if at != BACKGROUND_180_ROW):
-        return None, 'count-location', None
-    if screen.queued or screen.unknown or screen.interruption or screen.starting or screen.fresh:
-        return None, 'obstruction', None
+        return None, 'count-location'
     row = lines[BACKGROUND_180_ROW]
     if row == '':
-        return (), 'passed', 'ended'
-    for count, form in BACKGROUND_180_COUNTS.items():
-        if row == form:
-            return (('terminal', count),), 'passed', 'counted'
-    if COUNT_FRAGMENT.search(row) or 'background terminal' in row:
-        return None, 'count-form', None  # never guessed: only the two measured counts are read
-    if _row_class(row, 80) == 'indented-2' and _cells(row) == INITIAL_180_CELLS:
-        return (), 'passed', 'initial'
-    return None, 'rest-row', None
+        form = 'ended'
+    elif row in BACKGROUND_180_COUNTS.values():
+        form = 'counted'
+    elif _observed_class(row) == 'terminal':
+        return None, 'count-form'  # never guessed: only the two measured counts are read
+    elif _observed_class(row) == 'indented-2' and _cells(row) == INITIAL_180_CELLS:
+        form = 'initial'
+    else:
+        return None, 'rest-row'
+    return form, 'passed'
+
+
+def _background_180_steps(screen):
+    """The 0.180.0 rest reading, the first of its checks that failed as a fixed label ('passed' when none did), and
+    the measured form it read (None when none).
+
+    Both rest forms ('initial', 'ended') parse at rest without any launch and need only the door's own width witness
+    (_FramedCapture). A count rests only through the door's launch-bound capture of this exact version, pane and
+    form (codex_screen_forms.background_capture): the version-free parse leaves it unknown.
+    """
+    from .codex_screen_forms import BackgroundCapture
+    lines = [row.rstrip(' ') for row in screen.text.removesuffix('\n').split('\n')]
+    if len(lines) != BACKGROUND_180_GEOMETRY[1]:
+        return None, 'height', None
+    if not isinstance(screen, FramedScreen) or screen.frame_width != BACKGROUND_180_GEOMETRY[0]:
+        return None, 'width', None
+    form, label = _background_180_form(lines)
+    if form is None:
+        return None, label, None
+    if form == 'counted':
+        if not (type(screen) is BackgroundCapture and screen.version == BACKGROUND_180_VERSION):
+            return None, 'launch', None
+    elif type(screen) is not _FramedCapture:
+        return None, 'width', None
+    if screen.queued or screen.unknown or screen.interruption or screen.starting or screen.fresh:
+        return None, 'obstruction', None
+    if form == 'counted':
+        count = next(n for n, text in BACKGROUND_180_COUNTS.items() if text == lines[BACKGROUND_180_ROW])
+        return (('terminal', count),), 'passed', form
+    return (), 'passed', form
 
 
 def _starting(lines: list[str]) -> bool:
@@ -2180,9 +2239,6 @@ class CodexHarness(Harness):
                 provisional = FramedScreen(text, box=box, working=False, shows=shows, frame_width=frame[0],
                                            shown_model=frame[1])
                 counted = _background_177_steps(provisional, rows)[0] if box == "" else None
-                if counted is None and box == "":  # 0.180.0's measured counted rest, read by its own whole form
-                    found = _background_180_steps(provisional, witnessed=False)
-                    counted = found[0] if found[2] == 'counted' else None
             else:
                 counted = _background_166(rows) if box == "" else None
             working = False if counted else None  # the sole count, read and counted by its measured form, or unknown
