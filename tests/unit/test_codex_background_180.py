@@ -18,7 +18,7 @@ import pytest
 
 from quarterdeck import idle
 from quarterdeck.door import Door
-from quarterdeck.harness import codex, codex_screen_forms as forms
+from quarterdeck.harness import capabilities, codex, codex_screen_forms as forms
 from quarterdeck.harness.codex import CodexHarness
 from quarterdeck.harness.types import _cells
 from .test_codex_background_177 import ONE, TWO, framed as framed_177, unread
@@ -73,7 +73,7 @@ def test_the_generated_frame_keeps_the_measured_geometry_and_widths():
     assert (_cells(STATUS), _cells(LAST), _cells(INITIAL), _cells(ONE), _cells(TWO)) == (77, 79, 19, 62, 63)
     assert [_cells(TAILS[k]) for k in ('initial', 'counted', 'ended', 'ended35')] == [11, 34, 34, 35]
     assert codex._COMPOSER_STATUS.match(STATUS) and not codex.STATUS_LINE.match(STATUS)
-    assert {codex._observed_class(row) for row in (STATUS, LAST, INITIAL, *TAILS.values())} == {'indented-2'}
+    assert {forms.observed_class(row) for row in (STATUS, LAST, INITIAL, *TAILS.values())} == {'indented-2'}
 
 
 @pytest.mark.parametrize(('row', 'tail', 'expected', 'form', 'kind'), [
@@ -88,7 +88,7 @@ def test_the_measured_readings_through_the_door(row, tail, expected, form, kind)
     assert type(screen) is kind and screen.frame_width == WIDTH
     assert idle.at_rest(screen) and screen.working is False
     assert NATIVE.background(screen, VERSION) == expected
-    assert codex._background_180_steps(screen) == (expected, 'passed', form)
+    assert forms.background_180_steps(screen) == (expected, 'passed', form)
     assert NATIVE.background_failure(screen, VERSION) == 'passed'
     if kind is forms.BackgroundCapture:
         assert screen.version == VERSION and screen.launch_key == ('%7', 4242, at(), VERSION)
@@ -97,8 +97,8 @@ def test_the_measured_readings_through_the_door(row, tail, expected, form, kind)
 def test_the_initial_row_is_no_count_and_the_ended_blank_is_its_own_form():
     assert codex.TERMINAL_ROW.match(INITIAL) is None and not codex.COUNT_FRAGMENT.search(INITIAL)
     assert codex._composer_activity(rows(INITIAL), 45) is False
-    assert codex._background_180_form(rows(INITIAL, tail=TAILS['initial'])) == ('initial', 'passed')
-    assert codex._background_180_form(rows('', tail=TAILS['ended'])) == ('ended', 'passed')
+    assert forms.background_180_form(rows(INITIAL, tail=TAILS['initial'])) == ('initial', 'passed')
+    assert forms.background_180_form(rows('', tail=TAILS['ended'])) == ('ended', 'passed')
 
 
 # -- the version-free parse is unchanged ------------------------------------------------------------------------------
@@ -151,7 +151,7 @@ def test_the_capture_reads_only_a_matched_frame_left_unknown():
 # -- exact widths, the continuation's bounds and the class exclusions -------------------------------------------------
 
 def form(**options):
-    return codex._background_180_form(rows(options.pop('background', TWO), **options))
+    return forms.background_180_form(rows(options.pop('background', TWO), **options))
 
 
 @pytest.mark.parametrize(('options', 'label'), [
@@ -204,20 +204,20 @@ def test_the_continuation_is_read_by_place_and_class(tail, expected):
 def test_swapped_and_misplaced_rows_stay_unknown():
     lines = rows(TWO)
     swapped = lines[:47] + [lines[48], lines[47], lines[49]]
-    assert codex._background_180_form(swapped)[0] is None
-    assert codex._background_180_form(lines[:47] + [LAST, lines[48], STATUS])[0] is None
+    assert forms.background_180_form(swapped)[0] is None
+    assert forms.background_180_form(lines[:47] + [LAST, lines[48], STATUS])[0] is None
     higher = rows()
     higher[41] = TWO
-    assert codex._background_180_form(higher) == (None, 'rest-gap')
-    assert codex._background_180_form(rows(INITIAL, transcript=TWO))[1] == 'count-location'
-    assert codex._background_180_form(rows('', transcript='• the background terminal ended'))[1] == 'count-location'
-    assert codex._background_180_form(rows('', transcript='• Generated (13s • esc to interrupt)'))[1] == 'activity'
+    assert forms.background_180_form(higher) == (None, 'rest-gap')
+    assert forms.background_180_form(rows(INITIAL, transcript=TWO))[1] == 'count-location'
+    assert forms.background_180_form(rows('', transcript='• the background terminal ended'))[1] == 'count-location'
+    assert forms.background_180_form(rows('', transcript='• Generated (13s • esc to interrupt)'))[1] == 'activity'
     extra_rule = rows()
     extra_rule[40] = RULE
-    assert codex._background_180_form(extra_rule) == (None, 'rules')
-    assert codex._background_180_form(rows()[1:] + [LAST]) == (None, 'placeholder')
-    assert codex._background_180_form(rows()[1:]) == (None, 'height')
-    assert codex._background_180_form(['• Generated reply.'] + rows()) == (None, 'height')
+    assert forms.background_180_form(extra_rule) == (None, 'rules')
+    assert forms.background_180_form(rows()[1:] + [LAST]) == (None, 'placeholder')
+    assert forms.background_180_form(rows()[1:]) == (None, 'height')
+    assert forms.background_180_form(['• Generated reply.'] + rows()) == (None, 'height')
 
 
 # -- version isolation and the production verdict ---------------------------------------------------------------------
@@ -233,7 +233,7 @@ def test_0_177_1_reads_its_own_forms_as_before_and_not_these():
     assert NATIVE.background(NATIVE.screen(framed_177(ONE)), '0.177.1') == (('terminal', 1),)
     assert NATIVE.background(NATIVE.screen(framed_177('')), '0.177.1') == ()
     assert NATIVE.background(NATIVE.screen(framed_177(ONE)), VERSION) is None
-    assert codex._background_180_steps(NATIVE.screen(framed_177(TWO)))[1] == 'height'
+    assert forms.background_180_steps(NATIVE.screen(framed_177(TWO)))[1] == 'height'
 
 
 def second(value, version=VERSION, **options):
@@ -281,7 +281,7 @@ def test_an_unmeasurable_width_is_unknown(row, tail, where):
     else:
         options['last'] = LAST[:-2] + ACCENT
     assert _cells(options.get('tail') if where == 'continuation' else options.get(where)) is None
-    assert codex._background_180_form(rows(row, **options)) == (None, where if where == 'status' else
+    assert forms.background_180_form(rows(row, **options)) == (None, where if where == 'status' else
                                                                  'last-row' if where == 'last' else 'continuation')
     screen = door(text(row, **options))
     assert type(screen) is not forms.BackgroundCapture and NATIVE.background(screen, VERSION) is None
@@ -298,8 +298,8 @@ MASKED = {
 @pytest.mark.parametrize(('row', 'tail'), REST_AND_COUNT, ids=['initial', 'ended', 'two', 'one'])
 @pytest.mark.parametrize('marker', MASKED.values(), ids=MASKED.keys())
 def test_activity_is_found_whatever_class_the_row_takes_first(row, tail, marker):
-    assert codex._observed_class(marker) in ('box', 'status')  # an earlier class than activity
-    assert codex._background_180_form(rows(row, tail=TAILS[tail], transcript=marker)) == (None, 'activity')
+    assert forms.observed_class(marker) in ('box', 'status')  # an earlier class than activity
+    assert forms.background_180_form(rows(row, tail=TAILS[tail], transcript=marker)) == (None, 'activity')
     screen = door(text(row, tail=TAILS[tail], transcript=marker))
     assert type(screen) is not forms.BackgroundCapture and NATIVE.background(screen, VERSION) is None
 
@@ -315,10 +315,20 @@ QUEUE_ROWS = {
 @pytest.mark.parametrize(('row', 'tail'), REST_AND_COUNT, ids=['initial', 'ended', 'two', 'one'])
 @pytest.mark.parametrize('queued', QUEUE_ROWS.values(), ids=QUEUE_ROWS.keys())
 def test_a_queue_row_is_never_the_status_tail(row, tail, queued):
-    assert codex._observed_class(queued) == 'indented-2' and 1 <= _cells(queued[2:]) <= 78
-    assert codex._background_180_form(rows(row, tail=queued)) == (None, 'continuation')
+    assert forms.observed_class(queued) == 'indented-2' and 1 <= _cells(queued[2:]) <= 78
+    assert forms.background_180_form(rows(row, tail=queued)) == (None, 'continuation')
     screen = door(text(row, tail=queued))
     assert type(screen) is not forms.BackgroundCapture and NATIVE.background(screen, VERSION) is None
+
+
+def test_the_adapter_reaches_these_forms_only_through_the_control_side_accessor():
+    """The 0.180.0 forms live with the door's screen forms; the adapter's background() reaches them through
+    capabilities, so no screen module joins the Codex record reader's own set."""
+    assert capabilities.background_reader('codex', VERSION) is forms.background_180_steps
+    for harness, version in (('codex', '0.177.1'), ('codex', '0.178.0'), ('codex', None), ('claude', VERSION),
+                             ('opencode', VERSION), (None, VERSION)):
+        assert capabilities.background_reader(harness, version) is None
+    assert not hasattr(codex, 'background_180_steps') and not hasattr(codex, '_background_180_steps')
 
 
 def test_the_version_is_a_measured_rest_version():

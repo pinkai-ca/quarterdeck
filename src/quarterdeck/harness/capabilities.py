@@ -50,6 +50,15 @@ def plain_capture_reader(harness: str):
     return None
 
 
+def background_reader(harness: str, version: str | None):
+    """Optional reading of a release's measured background row that lives with the adapter's launch-bound screen forms
+    (codex_screen_forms), for the adapter's own background() and background_failure()."""
+    if harness == "codex" and version == "0.180.0":
+        from .codex_screen_forms import background_180_steps
+        return background_180_steps
+    return None
+
+
 def plain_rest_reader(harness: str):
     """Optional reading of a measured empty rest, plain or framed, that settles a record's unknown tool state
     (idle.second)."""
