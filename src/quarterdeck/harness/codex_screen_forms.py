@@ -371,3 +371,99 @@ def framed_reply_rest(screen, state, version, launched) -> bool:
                 or row.lstrip(' ').startswith(CODEX_ITEM)):
             return False
     return True
+
+
+# Where the record proves the last turn ended and the box reads empty, the Door may type once into a screen whose
+# activity it did not see (door.unseen_admission). The reader's own None stands: this only names why it was None, from
+# the rows above the composer, never the composer's own rows. Two classes yield, each with the fixed words the seat's
+# watch shows: interrupt markers in unequivocal history prose alone (MENTION), and no marker, live form, count or
+# terminal row at all (UNACCOUNTED). Every live form, ambiguity, count or terminal sign holds.
+MENTION = 'mention'
+UNACCOUNTED = 'unaccounted'
+UNSEEN_LABELS = {MENTION: 'marker read as transcript text', UNACCOUNTED: 'activity unaccounted'}
+MARKER = 'esc to interrupt'
+# A live row's tail as the program draws it, whole or cut: the elapsed time, its separator, then the marker.
+LIVE_TAIL = re.compile(r'\d+s\s*•\s*esc to interrupt')
+
+
+def activity_class(screen) -> str:
+    """Why a readable Codex screen's activity is unknown, as a fixed label: MENTION where the only signs are interrupt
+    markers in unequivocal prose, UNACCOUNTED where there is no sign at all, otherwise the first hold found. No text is
+    returned.
+
+    Holds, in order:
+    - 'reading': no box, a known working or rest, or anything unknown, interrupted, starting, fresh or queued (a box
+      with text, after the paste, is classified: its own rows are never read);
+    - 'composer': no status row with a composer above it;
+    - 'live-form': any row above the composer in a live row's whole, cut or tail form: the measured live row, the
+      activity row, the working row, or the elapsed time and the marker;
+    - 'terminal': any terminal row, or a count at the count position;
+    - 'nearest': a marker or a count in the placed positions (the five rows above the composer) or in the nearest
+      non-blank row above it, past the frame's rule and blank rows, and its indented rows;
+    - 'below': a marker or a count under the composer's first row;
+    - 'wrap': a marker row a live row could have wrapped onto: at column 0, opening on the marker, a bullet or a
+      parenthesis before its marker, or under a bullet row whose parenthesis is still open;
+    - 'unaccounted': no sign found at all (UNACCOUNTED, which yields like MENTION)."""
+    from .codex import (ACTIVITY, BOX_START, COMPOSER_RULE, COUNT_FRAGMENT, PLACED_GAP, PLACED_ROWS, TERMINAL_ROW,
+                        ULTRA_BOX_START, WORKING, _COMPOSER_STATUS, _live_row)
+
+    PLACED_SPAN = 1 + max(PLACED_ROWS.values()) + PLACED_GAP  # the task row, its two detail rows and the two blanks
+
+    if (screen is None or screen.box is None or screen.working is not None or screen.unknown is not None
+            or screen.interruption is not None or screen.starting or screen.fresh is not None or screen.queued):
+        return 'reading'
+    lines = screen.text.rstrip('\n').split('\n')
+    status = next((i for i in range(len(lines) - 1, -1, -1) if _COMPOSER_STATUS.match(lines[i])), None)
+    start = None if status is None else next(
+        (i for i in range(status - 1, -1, -1) if BOX_START.match(lines[i]) or ULTRA_BOX_START.match(lines[i])), None)
+    if start is None:
+        return 'composer'
+    above = lines[:start]
+
+    def live_form(row):
+        return (_live_row(row) or bool(WORKING.search(row)) or bool(ACTIVITY.match(row.rstrip(' ')))
+                or bool(LIVE_TAIL.search(row)))
+
+    def sign(row):
+        return MARKER in row or live_form(row) or bool(COUNT_FRAGMENT.search(row)) or bool(TERMINAL_ROW.match(row))
+
+    if any(live_form(row) for row in above):
+        return 'live-form'
+    if any(TERMINAL_ROW.match(row) for row in above) or (start >= 3 and COUNT_FRAGMENT.search(lines[start - 3])):
+        return 'terminal'
+    at = start - 1
+    if at >= 0 and COMPOSER_RULE.match(lines[at].rstrip(' ')):
+        at -= 1
+    while at >= 0 and not lines[at].strip():
+        at -= 1
+    head = at
+    while head > 0 and lines[head].startswith('  ') and lines[head].strip() and at - head < 3:
+        head -= 1  # the head row and up to three indented rows under it: where a live row and its details stand
+    # The placed positions too, whatever stands in them: a live row and its detail rows over the two blank rows above
+    # the plain composer (PLACED_ROWS, PLACED_GAP: the composer less five to less one), the count position among them.
+    placed = range(max(start - PLACED_SPAN, 0), start)
+    if any(sign(lines[i]) for i in placed) or (at >= 0 and any(sign(row) for row in lines[max(head, 0):at + 1])):
+        return 'nearest'
+    if any(MARKER in row or COUNT_FRAGMENT.search(row) for row in lines[status:]):
+        return 'below'
+    marked = [i for i, row in enumerate(above) if MARKER in row]
+    if not marked:
+        return UNACCOUNTED
+    for i in marked:
+        row = above[i]
+        if not row.startswith('  ') or row.lstrip(' ').startswith(MARKER):
+            return 'wrap'
+        for found in re.finditer(re.escape(MARKER), row):
+            before = row[:found.start()].rstrip(' ')
+            if not before.strip() or before.endswith(('(', '•')) or '•' in before:
+                return 'wrap'
+        previous = next((above[j] for j in range(i - 1, -1, -1) if above[j].strip()), '')
+        if previous.lstrip(' ').startswith('•') and previous.count('(') > previous.count(')'):
+            return 'wrap'
+    return MENTION
+
+
+def activity_unseen(screen) -> str | None:
+    """The fixed watch label of the class under which the Door may treat this readable screen's unknown activity as
+    not seen (activity_class, UNSEEN_LABELS), or None where it holds."""
+    return UNSEEN_LABELS.get(activity_class(screen))

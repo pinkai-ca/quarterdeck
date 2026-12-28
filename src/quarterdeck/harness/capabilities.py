@@ -59,6 +59,17 @@ def plain_rest_reader(harness: str):
     return None
 
 
+def activity_unseen_reader(harness: str):
+    """Optional reading, for a readable empty box whose activity the screen reader left unknown, of whether that
+    activity was simply not seen (door.unseen_admission): a callable taking the screen and returning the fixed watch
+    label of the program's own positive classification, or None where it holds. None where the program has none, which
+    holds as before."""
+    if harness == "codex":
+        from .codex_screen_forms import activity_unseen
+        return activity_unseen
+    return None
+
+
 def supports_program_pin(adapter) -> bool:
     return adapter.name in ('opencode', 'codex', 'antigravity') or hasattr(adapter, 'with_program_pin')
 

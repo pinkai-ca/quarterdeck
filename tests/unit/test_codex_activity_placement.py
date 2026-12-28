@@ -67,10 +67,15 @@ def test_the_nearest_live_row_is_working_as_before():
 }.items(), ids=lambda item: item[0])
 def test_unplaced_or_conflicting_activity_is_unknown_with_the_box_kept(case):
     read = case[1]
-    # The box stays read and no dialog is named: the door holds 'current activity unknown' and never admits the screen
-    # as unread (blind), which only a box not found or an unknown dialog can be; no start or send-now reads None.
+    # The box stays read and no dialog is named, so the screen is never admitted as unread (blind), which only a box not
+    # found or an unknown dialog can be; no start or send-now reads None. The door's single delivery after a proved
+    # closed turn (Door.unseen_admission) yields only to interrupt markers in unequivocal history prose or to no sign at
+    # all: every case here is a live form, a terminal or count, or a marker in the nearest rows, so each still holds
+    # 'current activity unknown' there, whatever the record says.
+    from quarterdeck.harness.codex_screen_forms import activity_unseen
     assert read.working is None and read.box is not None
     assert read.unknown is None and read.interruption is None
+    assert activity_unseen(read) is None
 
 
 @pytest.mark.parametrize('read', [screen('', ''), screen('• Worked for 3s', '', '')], ids=['rest', 'after a turn'])

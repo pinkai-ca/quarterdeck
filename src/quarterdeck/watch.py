@@ -724,7 +724,8 @@ def seat_reading(seat: Seat | UnresolvedSeat) -> dict:
 
 
 def unread_delivery(seat, launched) -> dict | None:
-    """The latest delivery the door typed into this launch without reading its screen (law: one-door), or None."""
+    """The latest delivery the door typed into this launch without reading its screen, or without seeing its program's
+    activity after a closed turn (kind 'unseen'), as law one-door asks, or None."""
     from .door import UNREAD_NOTE
     try:
         note = json.loads((seat.trusted / UNREAD_NOTE).read_text())
@@ -732,7 +733,10 @@ def unread_delivery(seat, launched) -> dict | None:
         return None
     if not isinstance(note, dict) or launched is None or note.get('launch') != launched.at:
         return None
-    return dict(at=note.get('at'), message=note.get('message'))
+    shown = dict(at=note.get('at'), message=note.get('message'))
+    if note.get('kind') == 'unseen':  # its turn closed, its activity not seen (Door.unseen_admission), by class
+        shown.update(kind='unseen', label=note.get('label'))
+    return shown
 
 
 def render_full(data: dict) -> list[str]:
@@ -755,7 +759,9 @@ def render_full(data: dict) -> list[str]:
     if r.person_quiet:
         lines.append(f"  {r.person_quiet['text']}")
     if note := data.get("unread_delivery"):
-        lines.append(f"  last delivery typed without reading the screen: {note.get('message') or 'a message'} at "
+        what = (f"after its closed turn with activity not seen ({note.get('label') or 'class unknown'})"
+                if note.get('kind') == 'unseen' else "without reading the screen")
+        lines.append(f"  last delivery typed {what}: {note.get('message') or 'a message'} at "
                      f"{note.get('at')}; the record confirms it")
     record, state = data["record"], data["state"]
     if record:
