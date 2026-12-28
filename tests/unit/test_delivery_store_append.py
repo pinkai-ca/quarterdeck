@@ -48,7 +48,7 @@ def warmed(delivery, monkeypatch):
 
     monkeypatch.setattr(post_append.DeliveryAppend, 'read', observed)
     monkeypatch.setattr(post.post_dir, 'list_children', listed)
-    monkeypatch.setattr(svc, 'needs_human', lambda seat: w.alarms.append(seat.name))
+    monkeypatch.setattr(svc, 'needs_human', lambda seat, **kwargs: w.alarms.append(seat.name))
     return w
 
 

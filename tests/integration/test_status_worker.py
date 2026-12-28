@@ -343,7 +343,7 @@ def test_traffic_after_every_reading_still_publishes_alarms_and_whole_demand(own
 def test_long_open_batch_releases_claim_and_yields_even_when_first_item_is_held(owner, monkeypatch):
     svc = owner
     svc.delivery_ready = True
-    svc.needs_human = lambda seat: None
+    svc.needs_human = lambda seat, **kwargs: None
     monkeypatch.setattr(service, 'Door', lambda seat: SimpleNamespace(reading=lambda: SimpleNamespace(open=True)))
     monkeypatch.setattr(type(svc.seat('east')), 'is_up', property(lambda self: True))
     sent = []
@@ -403,7 +403,7 @@ def test_thirty_drops_make_fair_bounded_progress_while_reader_is_stopped(owner):
     svc.delivery_ready = True
     svc.drain_accounting = svc.drain_requests = lambda: None
     svc.resolved_seats = lambda: pytest.fail('unexpected full walk')
-    svc.needs_human = lambda seat: None
+    svc.needs_human = lambda seat, **kwargs: None
     svc.seat = lambda name: SimpleNamespace(name=name, spec=svc.ship.seat(name), ship=svc.ship, is_up=True,
                                             session=SimpleNamespace(human=False), launched=lambda: None)
     addresses = list(svc.ship.seats)

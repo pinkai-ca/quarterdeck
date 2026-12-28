@@ -14,7 +14,7 @@ def worker(tmp_path):
     seat = SimpleNamespace(name='survivor', spec=svc.ship.seat('survivor'), session=SimpleNamespace(human=False),
                            ship=svc.ship, is_up=True, launched=lambda: None)
     svc.seat = lambda name: seat
-    svc.needs_human = lambda seat: None
+    svc.needs_human = lambda seat, **kwargs: None
     svc.resolved_seats = lambda: pytest.fail('a priority turn must not walk the crew')
     svc.log = lambda *a, **kw: pytest.fail(str(kw))
     try:

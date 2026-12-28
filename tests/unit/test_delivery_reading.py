@@ -32,7 +32,7 @@ def world(tmp_path):
             attempt = svc.attempts.open(message, subject.name, '%1', 123, subject.launched().at)
             svc.attempts.close(attempt, 'delivered')
 
-    def alarm(subject):
+    def alarm(subject, **kwargs):
         assert post._READING.get() is None
         alarms.append(subject.name)
 
@@ -834,10 +834,10 @@ def test_stable_pass_shares_one_inventory_across_crew_wake_and_alarm(human_deliv
     alarm = w.svc.needs_human
     alarms = []
 
-    def observe(seat):
+    def observe(seat, **kwargs):
         alarms.append(seat.name)
         if seat is w.seat:
-            alarm(seat)
+            alarm(seat, **kwargs)
 
     monkeypatch.setattr(w.svc, 'needs_human', observe)
     complete_reads, metadata_reads, folds, selections = [], [], [], []
@@ -908,8 +908,8 @@ def test_delivery_sees_edit_between_crew_lanes(tmp_path, archived):
 
     alarm = w.svc.needs_human
 
-    def between_lanes(seat):
-        alarm(seat)
+    def between_lanes(seat, **kwargs):
+        alarm(seat, **kwargs)
         if seat is w.seat:
             change_result_in_place(path)
 
@@ -1140,7 +1140,7 @@ def two_seats(tmp_path, monkeypatch, runtime=None):
         if event.startswith('delivery-wait'):
             order.append(('log', event, data.get('seat')))
         Service.log(svc, event, **data)
-    svc.deliver, svc.needs_human, svc.log = deliver, lambda subject: None, log
+    svc.deliver, svc.needs_human, svc.log = deliver, lambda subject, **kwargs: None, log
     monkeypatch.setattr(delivery_hold, 'settle_expiry', lambda service, name: None)  # its own step, not this change's
     for name in ('load', 'save', '_discover'):
         real = getattr(delivery_wait, name)

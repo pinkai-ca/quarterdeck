@@ -102,7 +102,7 @@ def test_one_wake_failure_is_named_and_later_crew_deliveries_continue(monkeypatc
     service.resolved_seats = lambda: [human, crew]
     service._due = lambda *args: True
     service.deliver = lambda seat, messages: calls.append((seat.name, messages))
-    service.needs_human = lambda seat: None
+    service.needs_human = lambda seat, **kwargs: None
     service.log = lambda event, **fields: logs.append((event, fields))
     monkeypatch.setattr(recovery, 'held', lambda seat: False)
     monkeypatch.setattr(auth_failure, 'status', lambda seat: None)

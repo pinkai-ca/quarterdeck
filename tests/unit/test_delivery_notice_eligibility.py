@@ -62,7 +62,7 @@ def delivery(human_delivery, monkeypatch):
     monkeypatch.setattr(post, 'admission', locked)
     monkeypatch.setattr(w.svc.store, 'settled_notices', history)
     monkeypatch.setattr(post_notices, 'delivery_settled', checked)
-    monkeypatch.setattr(w.svc, 'needs_human', lambda seat: None)
+    monkeypatch.setattr(w.svc, 'needs_human', lambda seat, **kwargs: None)
     return w
 
 
