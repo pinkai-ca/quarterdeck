@@ -910,6 +910,7 @@ class Facts:
     wake_holds: dict[str, int] = field(default_factory=dict)  # unarmed human watches, waiting count by seat
     wake_since: dict[str, str] = field(default_factory=dict)  # local time of each held seat's oldest waiting message
     fresh_refusals: list[str] = field(default_factory=list)  # a refused fresh start of a seat that still cannot hear
+    overdue_waits: tuple[str, ...] = ()  # standing crew door alarms with mail still waiting, oldest mail first
 
     def line(self) -> str:  # law: nothing-waits-silently
         from .headlines import status_line
@@ -1413,7 +1414,7 @@ _CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('laun
                ('door', DOOR), ('detached', POST))
 _SEAT_LISTS = ('waiting', 'needs_human', 'unarmed', 'stalled_turns', 'pending', 'routes', 'unknown', 'queue_unknown',
                'queue_diagnostics', 'compactions', 'turn_errors', 'output_limits', 'sign_in_failures', 'ending',
-               'pane_obstructions', 'seat_holds', 'delivery_holds', 'release_limitations')
+               'pane_obstructions', 'seat_holds', 'delivery_holds', 'release_limitations', 'overdue_waits')
 
 
 @dataclass
@@ -1470,6 +1471,17 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
             ops.append(('waiting', pending, 'extend'))
             # In the same reading that leaves held posts out of waiting: they are never shown nowhere.
             runtime = getattr(getattr(seat, 'ship', None), 'runtime', None)
+            if pending and runtime is not None:
+                from . import alarms, door_wait
+
+                session = (seat.ship.session_of(seat.spec) if isinstance(seat, UnresolvedSeat)
+                           else getattr(seat, 'session', None))
+                if getattr(session, 'human', None) is False:
+                    try:
+                        if alarms.aged(runtime, name, door_wait.CHANNEL, door_wait.KEY, door_wait.BOUND):
+                            ops.append(('overdue_waits', (min(message.at for message in pending), name), 'append'))
+                    except alarms.JournalError:
+                        ops.append(('seat_holds', f'{name}: door wait alarm unreadable', 'append'))
             if runtime is not None and (words := delivery_hold.line(runtime, store, name, now=post.now())):
                 ops.append(('delivery_holds', words, 'append'))  # law: nothing-waits-silently
             if pending and getattr(getattr(seat, 'spec', None), 'role', None) == 'hand':
@@ -1731,7 +1743,9 @@ def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False, curr
     if values['service'] == 'down':
         values['startup_delivery'] = shutdown.startup_diagnosis(reading.ship.runtime)
     for name in _SEAT_LISTS:
-        if name != 'waiting':
+        if name == 'overdue_waits':
+            values[name] = tuple(seat for _, seat in sorted(lists[name]))
+        elif name != 'waiting':
             values[name] = lists[name]
     # Both full and post-only readings replay unarmed only for human seats with undelivered mail.
     # Rejoin the current count here so a rearm or the last delivery clears this alarm immediately.

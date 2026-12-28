@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import accounting_health, fleet, fleet_post, headlines, post, presentation, servicectl, ship as shipmod, watch
-from quarterdeck import service_timing
+from quarterdeck import alarms, door_wait, service_timing
 from quarterdeck.service import Service
 from tests.unit.test_fleet_export_worklist import clock  # noqa: F401
 from tests.unit.test_fleet_post import pair  # noqa: F401
@@ -73,7 +73,7 @@ def test_waiting_headline_uses_the_oldest_destination_in_full_and_post_only_publ
         assert f'2 waiting, oldest 25m ({desk.to})' in facts.line().split(headlines.SEPARATOR)
 
         for waiting in ('2 waiting, oldest 25m', '2 waiting'):
-            # Reserve the remaining columns for a wide annotation, the unarmed count and the pointer.
+            # Both old fallbacks lost the destination. Keep it even at the expense of a lesser alert.
             other = ('service ok', waiting, '1 unarmed', headlines.POINTER)
             room = headlines.WIDTH - headlines.columns(headlines.SEPARATOR.join(other)) - len(headlines.SEPARATOR)
             padding = '界' * (room // 2) + 'x' * (room % 2)
@@ -81,8 +81,10 @@ def test_waiting_headline_uses_the_oldest_destination_in_full_and_post_only_publ
             cold = presentation.collected_line(facts, None, notes=notes)
             published, age = presentation.published_reading(ship.folder, notes=notes)
             assert published == cold and age is None
-            assert cold.split(headlines.SEPARATOR) == ['service ok', padding, waiting, '1 unarmed', headlines.POINTER]
-            assert headlines.columns(cold) == headlines.WIDTH
+            assert cold.startswith(f'service ok · {padding} · 2 waiting: desk')
+            assert cold.endswith(' · qd status') and headlines.columns(cold) <= headlines.WIDTH
+            if 'oldest' in waiting:
+                assert '1 unarmed' in cold
 
         attempts.close(attempts.open(desk, desk.to, None, None, None), 'watch')
         written, _ = presentation.publish_collected(ship, tmux, framework, store, attempts, kept=kept)
@@ -91,6 +93,76 @@ def test_waiting_headline_uses_the_oldest_destination_in_full_and_post_only_publ
         assert (facts.waiting, facts.oldest, facts.oldest_waiting_seat) == (1, 8, worker.to)
         assert f'1 waiting, oldest 8m ({worker.to})' in facts.line().split(headlines.SEPARATOR)
         assert presentation.published_line(ship.folder) == facts.line()
+
+        # Mail age alone keeps the captain. A separate, standing door clock adds the other seat.
+        store.new('question', 'desk', 'worker-1', 'Synthetic closed door')
+        monkeypatch.setattr(alarms, 'now', lambda: now)
+        alarms.save(ship.runtime, 'worker-1', door_wait.CHANNEL, dict(
+            version=1, key=door_wait.KEY, first_at=now.isoformat(), reports=[], body='Synthetic alarm'))
+        now += timedelta(minutes=15)
+        for metadata in (False, True):
+            written, kept = presentation.publish_collected(ship, tmux, framework, store, attempts, kept=kept,
+                                                           metadata=metadata)
+            assert written
+            facts = watch.facts(ship, tmux, store=store, attempts=attempts)
+            assert '2 waiting, oldest 23m (captain), also worker-1' in facts.line()
+            assert presentation.published_line(ship.folder) == facts.line()
+            published, age = presentation.published_reading(ship.folder, notes=notes)
+            assert age is None and published == presentation.collected_line(facts, None, notes=notes)
+            assert '2 waiting: captain +1' in published
+
+
+def test_post_refresh_names_only_current_waits_on_the_standing_door_clock(drydock, tmux, monkeypatch):
+    ship = shipmod.load(drydock)
+    store, attempts = post.Store(ship.runtime), post.Attempts(ship.runtime)
+    now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    monkeypatch.setattr(post, 'now', lambda: now)
+    monkeypatch.setattr(alarms, 'now', lambda: now)
+    load, reads = alarms.load, []
+
+    def observe(runtime, name, channel):
+        if channel == door_wait.CHANNEL:
+            reads.append(name)
+        return load(runtime, name, channel)
+
+    monkeypatch.setattr(alarms, 'load', observe)
+    _, kept = watch.collect(ship, tmux, store=store, attempts=attempts)
+    assert not reads
+    workers = [store.new('question', 'desk', 'worker-1', 'Synthetic wait') for _ in range(8)]
+    now += timedelta(hours=7)
+    captains = [store.new('question', 'desk', 'captain', 'Synthetic wait') for _ in range(8)]
+    now += timedelta(minutes=1)
+    store.new('question', 'captain', 'desk', 'Synthetic office wait')
+    now += timedelta(minutes=44)
+    for seat in ('worker-1', 'captain', 'desk'):
+        alarms.save(ship.runtime, seat, door_wait.CHANNEL, dict(
+            version=1, key=door_wait.KEY, first_at=now.isoformat(), reports=[], body='Synthetic alarm'))
+    now += timedelta(seconds=899)
+    before = watch.refresh_post(kept, store=store, attempts=attempts)
+    assert sorted(reads) == ['captain', 'worker-1']
+    assert before.overdue_waits == () and before.oldest_waiting_seat == 'worker-1'
+    now += timedelta(seconds=1)
+    reads.clear()
+    due = watch.refresh_post(kept, store=store, attempts=attempts)
+    assert sorted(reads) == ['captain', 'worker-1']
+    assert (due.waiting, due.oldest, due.overdue_waits) == (17, 480, ('worker-1', 'captain'))
+    assert '17 waiting, oldest 480m (worker-1), also captain' in headlines.details(due)
+    for metadata in (False, True):
+        fresh = watch.facts(ship, tmux, store=store, attempts=attempts, alerts_only=metadata)
+        assert fresh.overdue_waits == due.overdue_waits and fresh.line() == due.line()
+
+    alarms.path(ship.runtime, 'worker-1', door_wait.CHANNEL).write_text('{')
+    partial = watch.refresh_post(kept, store=store, attempts=attempts)
+    assert partial.overdue_waits == ('captain',) and partial.oldest_waiting_seat == 'worker-1'
+    assert 'worker-1: door wait alarm unreadable' in partial.seat_holds
+    for messages, remaining in ((workers, ('captain',)), (captains, ())):
+        for message in messages:
+            attempts.close(attempts.open(message, message.to, None, None, None), 'delivered')
+        reads.clear()
+        after = watch.refresh_post(kept, store=store, attempts=attempts)
+        assert tuple(reads) == after.overdue_waits == remaining
+        assert after.oldest_waiting_seat == ('captain' if remaining else 'desk')
+        assert 'worker-1: door wait alarm unreadable' not in after.seat_holds
 
 
 def test_service_fleet_reading_preserves_line_alerts_and_summary_in_each_mode(pair, clock, tmux, monkeypatch):

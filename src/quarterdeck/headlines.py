@@ -17,6 +17,16 @@ class Group(NamedTuple):
     count: int
     short_details: tuple[str, ...] = ()
     fallback: str = ""
+    # When present the summary is mandatory. These additional names follow it in priority order.
+    reserve: tuple[str, ...] | None = None
+
+    def compact(self, shown=None):
+        names = self.reserve or ()
+        rest = 0 if shown is None else len(names) - shown
+        return ', '.join((self.summary, *names[:shown])) + (f' +{rest}' if rest else '')
+
+    def items(self):
+        return self.details or (self.compact(),)
 
 
 class Headline(NamedTuple):
@@ -84,7 +94,16 @@ def _waiting(facts):
     age = f'{facts.waiting} waiting, oldest {facts.oldest}m' if facts.waiting else None
     group = _count(facts.waiting, 'waiting', age)
     if age and facts.oldest_waiting_seat:
-        return group._replace(details=(_plain(f'{age} ({facts.oldest_waiting_seat})'),), fallback=age)
+        from .door_wait import BOUND
+
+        oldest = facts.oldest_waiting_seat
+        detail = _plain(f'{age} ({oldest})')
+        if facts.oldest * 60 >= BOUND or facts.overdue_waits:
+            others = tuple(name for name in dict.fromkeys(facts.overdue_waits) if name != oldest)
+            if others:
+                detail += ', also ' + ', '.join(others)
+            return Group((detail,), f'{group.summary}: {oldest}', group.count, reserve=others)
+        return group._replace(details=(detail,), fallback=age)
     return group
 
 
@@ -215,6 +234,10 @@ def sections(facts, *, detailed=False) -> Headline:
         seat_holds = facts.seat_holds
     else:
         humans, seat_holds = _human_holds(facts, names)
+    waiting = _waiting(facts) if not holds or detailed or facts.waiting != sum(holds.values()) else None
+    if waiting and waiting.reserve is not None and names and not detailed:
+        action = 'needs a human' if len(names) == 1 else 'need human'
+        humans = humans._replace(summary=f'{", ".join(names)} {action}', short_details=(), reserve=())
     resting, other_relaunches = _relaunch_holds(facts.relaunches)
     immediate = (
         humans,
@@ -233,7 +256,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.held, 'held at limit', lambda name: f'{name} held at limit', singular='limit hold'),
         _named(getattr(facts, 'program_hold_alerts', ()), 'unreadable program holds', singular='unreadable program hold'),
         _named(past, 'past read bound'),
-        *((_waiting(facts),) if not holds or detailed or facts.waiting != sum(holds.values()) else ()),
+        *((waiting,) if waiting else ()),
         _count(facts.queued, 'queued', f'{facts.queued} queued behind a turn, oldest {facts.oldest_queued}m'),
         _count(facts.blind, 'blind'),
         _count(facts.unsettled, 'unsettled', f'{facts.unsettled} unsettled after an error'),
@@ -330,7 +353,7 @@ def _fits(parts):
 def _preferred(group):
     if group.short_details:
         return (*group.details, *_human_summary(group.count - len(group.details)))
-    return group.details or (group.summary,)
+    return group.items()
 
 
 def _short_lead(lead):
@@ -342,7 +365,7 @@ def _short_lead(lead):
     return 'service unknown'
 
 
-def _wake_prefix(headline):
+def _wake_prefix(headline, required=()):
     """Put every name and the action before the first count. Never summarize away a recipient.
 
     A time the oldest message arrived gives way before a name, the action or a count does."""
@@ -362,7 +385,7 @@ def _wake_prefix(headline):
         stages = ((f'{names} cannot hear you. Type into each', *timed),
                   (short, *timed),
                   (short, *(f'{name} {count} waiting' for name, count in holds)))
-    return next((stage for stage in stages if _fits(stage)), stages[-1])
+    return next((stage for stage in stages if _fits((*stage, *required))), stages[-1])
 
 
 def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False, shown_alerts=None) -> str:
@@ -383,9 +406,12 @@ def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False, 
 
 def _render(headline, *, lead, notes, extra, compact, shown_alerts):
     """Reserve service state, provenance and the pointer. Optionally collect the local alert items shown."""
-    prefix = _wake_prefix(headline)
     shown_lead = _plain(lead or headline.lead)
-    immediate = [*headline.immediate, *extra]
+    front = [shown_lead, *(group.summary for group in notes)]
+    reserved = [group for group in headline.immediate if group.reserve is not None]
+    immediate = [*reserved, *(group for group in headline.immediate if group.reserve is None), *extra]
+    compact_names = [group.compact() for group in reserved]
+    prefix = _wake_prefix(headline, (*front, *compact_names, POINTER) if reserved else ())
     later_groups = headline.lower
     named = [_preferred(group) for group in (*notes, *immediate, *later_groups)]
     full = (*prefix, shown_lead, *(item for group in named for item in group), POINTER)
@@ -395,11 +421,21 @@ def _render(headline, *, lead, notes, extra, compact, shown_alerts):
                                 for item in _preferred(group))
         return SEPARATOR.join(full)
 
-    front = [shown_lead, *(group.summary for group in notes)]
     immediate = [group for group in immediate if group.count]  # a quiet counter must not displace an alert
     hidden = sum(group.count for group in later_groups)
-    choices = [min(((group.summary,), _preferred(group)), key=lambda items: columns(SEPARATOR.join(items)))
-               for group in immediate]
+    # Spend columns on complete names before optional alerts, even their counts. The suffix counts
+    # seats, unlike the waiting count (messages) or the independent +more (other alerts).
+    minimum = [group.compact(0) for group in reserved]
+    for index, group in enumerate(reserved):
+        for shown in range(1, len(group.reserve) + 1):
+            item = group.compact(shown)
+            trial = (*prefix, _short_lead(shown_lead), *front[1:], *minimum[:index], item, *minimum[index + 1:], POINTER)
+            if not _fits(trial):
+                break
+            minimum[index] = item
+    choices = [(item,) for item in minimum]
+    choices.extend(min(((group.summary,), _preferred(group)), key=lambda items: columns(SEPARATOR.join(items)))
+                   for group in immediate[len(reserved):])
     after = []
 
     def line(required=choices, later=after, more=None):
@@ -409,10 +445,13 @@ def _render(headline, *, lead, notes, extra, compact, shown_alerts):
 
     if not _fits(line()):
         front[0] = _short_lead(shown_lead)
-    while immediate and not _fits(line()):
+    while len(immediate) > len(reserved) and not _fits(line()):
         hidden += immediate.pop().count
         choices.pop()
     if not _fits(line()):
+        if reserved:
+            # Like wake instructions, irreducible names can exceed the budget. Never slice one.
+            return SEPARATOR.join(line(more=0))
         if _fits((*prefix, *front, POINTER)):
             return SEPARATOR.join((*prefix, *front, POINTER))
         if prefix:
@@ -501,14 +540,18 @@ def recover_document(raw):
         for items, summary, count, *extra in groups:
             short = extra[0] if extra else ()
             fallback = extra[1] if len(extra) > 1 else ""
+            reserve = extra[2] if len(extra) > 2 else None
             if (not isinstance(items, (list, tuple)) or not all(isinstance(item, str) for item in items)
                     or not isinstance(summary, str) or type(count) is not int or count < 0
-                    or len(extra) > 2 or not isinstance(short, (list, tuple)) or not isinstance(fallback, str)
+                    or len(extra) > 3 or not isinstance(short, (list, tuple)) or not isinstance(fallback, str)
+                    or (reserve is not None and (not isinstance(reserve, (tuple, list)) or not count or short
+                        or not all(isinstance(name, str) and name and _plain(name) == name for name in reserve)))
                     or (short and (len(short) != len(items) or len(short) > count
                                    or not all(isinstance(item, str) for item in short)))):
                 raise ValueError('invalid status group')
             result.append(Group(tuple(_plain(item) for item in items), _plain(summary), count,
-                                tuple(_plain(item) for item in short), _plain(fallback)))
+                                tuple(_plain(item) for item in short), _plain(fallback),
+                                None if reserve is None else tuple(reserve)))
         return tuple(result)
     holds = tuple((name, count) for name, count in raw[4]) if len(raw) >= 5 else ()
     if any(not isinstance(name, str) or not name or _plain(name) != name or type(count) is not int or count <= 0

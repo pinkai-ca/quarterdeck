@@ -118,7 +118,7 @@ def _complete(reading):
     if not isinstance(reading['open_orders'], list) or any(
             not isinstance(order, dict) or order.keys() != OPEN_ORDER_FIELDS for order in reading['open_orders']):
         return False
-    required_facts = {field.name for field in fields(Facts)} - {'oldest_waiting_seat'}
+    required_facts = {field.name for field in fields(Facts)} - {'oldest_waiting_seat', 'overdue_waits'}
     if not isinstance(reading['facts'], dict) or not required_facts <= reading['facts'].keys():
         return False
     if any(not isinstance(reading[name], list) for name in

@@ -85,10 +85,14 @@ def _healthy_line(data, line, *, peer=False):
     if not isinstance(line, str) or not line.isprintable():
         return False
     if line.startswith('service ok · '):
-        return not peer or (line.endswith(headlines.SEPARATOR + headlines.POINTER)
-                            and headlines.columns(line) <= headlines.WIDTH)
+        if not peer or (line.endswith(headlines.SEPARATOR + headlines.POINTER)
+                        and headlines.columns(line) <= headlines.WIDTH):
+            return True
+        if data.get('headline') is None:
+            return False
     document = headlines.recover_document(data.get('headline'))
-    return bool(document.wake_holds and document.lead == 'service ok' and headlines.render(document) == line)
+    named = document.wake_holds or any(group.reserve is not None for group in document.immediate)
+    return bool(named and document.lead == 'service ok' and headlines.render(document) == line)
 
 
 def _render(data, *, lead=None, notes=(), fleet=None, gates=()):
@@ -277,7 +281,7 @@ def _peer_publication(ship, beat):
                 return None
             return [*headlines.wake_details(document),
                     *(item for group in (*document.immediate, *document.lower, *document.trailing) if group.count
-                      for item in (group.details or (group.summary,)))]
+                      for item in group.items())]
         return [item for item in line.split(headlines.SEPARATOR)[1:-1] if item != '0 waiting']
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None

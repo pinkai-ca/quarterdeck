@@ -278,10 +278,12 @@ def test_fresh_json_status_accepts_a_publication_without_the_waiting_seat(publis
     path = status_snapshot.path(ship.runtime)
     publication = json.loads(path.read_text())
     del publication['reading']['facts']['oldest_waiting_seat']
+    del publication['reading']['facts']['overdue_waits']
     path.write_text(json.dumps(publication))
     result = status()
     assert result['reading']['mode'] == 'served'
     assert 'oldest_waiting_seat' not in result['facts']
+    assert 'overdue_waits' not in result['facts']
 
 
 @pytest.mark.parametrize(('change', 'reason'), [

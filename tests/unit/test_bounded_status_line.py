@@ -44,6 +44,70 @@ def test_every_category_obeys_the_budget_and_uses_complete_items():
     assert facts.seat_holds[0] in headlines.details(facts)
 
 
+def test_seventeen_waiting_keep_the_oldest_crew_name_in_ten_to_twenty_two_columns():
+    facts = watch.Facts('ok', 17, 480, 0, oldest_waiting_seat='alpha')
+    publication = json.loads(json.dumps(dict(line=facts.line(), headline=headlines.cache_document(facts))))
+    fixed = headlines.columns('service ok ·  ·  · qd status')
+    for room in range(10, 23):
+        width = headlines.WIDTH - fixed - room
+        padding = '界' * (width // 2) + 'x' * (width % 2)
+        notes = (headlines.note(padding, padding),)
+        cold = presentation.collected_line(facts, None, notes=notes)
+        assert cold == presentation._render(publication, notes=notes)
+        assert cold == f'service ok · {padding} · 17 waiting: alpha · qd status'
+        short = replace(facts, oldest=14)
+        assert short.line() == 'service ok · 17 waiting, oldest 14m (alpha) · qd status'
+        previous = '17 waiting, oldest 14m' if room == 22 else '17 waiting'
+        assert presentation.collected_line(short, None, notes=notes) == f'service ok · {padding} · {previous} · qd status'
+
+
+def test_overdue_seats_keep_oldest_first_and_count_only_omitted_names(monkeypatch):
+    facts = watch.Facts('ok', 17, 15, 0, oldest_waiting_seat='alpha', overdue_waits=('alpha', 'beta', 'beta'))
+    exact = 'service ok · 17 waiting: alpha, beta · qd status'
+    for loss, expected in ((0, exact), (1, exact.replace(', beta', ' +1'))):
+        monkeypatch.setattr(headlines, 'WIDTH', headlines.columns(exact) - loss)
+        assert facts.line() == expected
+        raw = json.loads(json.dumps(headlines.cache_document(facts)))
+        assert headlines.render(headlines.recover_document(raw)) == expected
+    # A non-stalled oldest still leads. The suffix counts seats beyond the names that fit.
+    many = replace(facts, overdue_waits=('beta', 'gamma', 'delta', 'epsilon'))
+    expected = exact.replace('beta', 'beta +3')
+    monkeypatch.setattr(headlines, 'WIDTH', headlines.columns(expected))
+    assert many.line() == expected
+    assert '17 waiting, oldest 15m (alpha), also beta, gamma, delta, epsilon' in headlines.details(many)
+
+
+def test_held_names_survive_recomposition_and_overflow_in_priority_order(monkeypatch):
+    monkeypatch.setattr(headlines, 'WIDTH', 60)
+    facts = watch.Facts('ok', 17, 480, 1, oldest_waiting_seat='alpha', overdue_waits=('alpha', 'beta'),
+                        needs_human=['desk', 'operator', 'builder'], wake_holds={'desk': 2},
+                        seat_holds=['builder: ' + '界' * 100], disks=[('/', 99)], pending=['other'])
+    publication = json.loads(json.dumps(dict(line=facts.line(), headline=headlines.cache_document(facts),
+                                            alerts=headlines.details(facts))))
+    presentation.mark_pending_post(publication)
+    stale = headlines.note('status stale: published 80s ago', 'status stale')
+    for line, state in ((presentation._render(publication, lead='service busy 20s', notes=(stale,)),
+                         'service busy · status stale'),
+                        (presentation.collected_line(facts, 120), 'service ok · collected here')):
+        assert line == (f'Type into desk · 2 waiting · {state} · operator, builder need human · '
+                        '17 waiting: alpha +1 · qd status')
+    # A peer may accept an over-budget service line only when the structured choices reproduce it.
+    large = replace(facts, wake_holds={}, needs_human=['operator', 'builder'])
+    data = dict(line=large.line(), headline=headlines.cache_document(large))
+    assert headlines.columns(data['line']) > headlines.WIDTH
+    assert presentation._healthy_line(data, data['line'], peer=True)
+    assert not presentation._healthy_line(data, data['line'] + ' extra', peer=True)
+    assert not presentation._healthy_line({}, data['line'], peer=True)
+
+
+def test_invalid_name_list_is_not_a_rendering_choice():
+    facts = watch.Facts('ok', 3, 15, 0, oldest_waiting_seat='alpha', overdue_waits=('beta',))
+    raw = json.loads(json.dumps(headlines.cache_document(facts)))
+    raw[1][0][-1] = [None]
+    with pytest.raises(ValueError, match='invalid status group'):
+        headlines.recover_document(raw)
+
+
 def test_wide_items_and_both_annotations_share_final_cached_and_cold_budget():
     facts = watch.Facts('ok', 2, 5, 1, needs_human=['界' * 100] * 50, disks=[('root', 97)],
                         operational_notices=['界' * 100])
