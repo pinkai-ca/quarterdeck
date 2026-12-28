@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import pool_plan, record_owner, trusted_files
-from quarterdeck.accounting_slices import Driver, forget_other_rule
+from quarterdeck.accounting_slices import UNBOUND_POLICY, Driver, forget_other_rule
 from quarterdeck.provenance import UNKNOWN, JobSeat, Provenance, declared_events, history_pools
 
 DECLARED, FORMER = 'synthetic-local-a', 'synthetic-local-b'
@@ -104,35 +104,51 @@ def test_a_changed_rule_reads_the_same_journal_again(tmp_path):
     assert again is not None and [event['pool'] for event in again] == [FORMER, DECLARED]
 
 
-def test_collect_carries_the_real_rule_and_its_inputs(tmp_path, monkeypatch):
-    seat, runtime = stand_in(tmp_path)
-    service = SimpleNamespace(runtime=runtime, ship_stamp=('synthetic-ship', 1), resolved_seats=lambda: [seat])
-    monkeypatch.setattr(record_owner, 'records', lambda seat: [])
-    driver = Driver()
+def declaring(runtime, *seats, stamp=('synthetic-ship', 1)):
+    """A service that loaded a ship declaring these seats, with its pools by kind, and resolves them all at once, as
+    Service.resolved_seats does, before the first is visited."""
+    ship = SimpleNamespace(seats={seat.name: seat.spec for seat in seats},
+                           pools={DECLARED: SimpleNamespace(kind='endpoint'), FORMER: SimpleNamespace(kind='endpoint')})
+    resolved = []
+
+    def resolved_seats():
+        resolved.append(True)  # each seat resolved from the declaration loaded now
+        return [SimpleNamespace(**{**vars(seat), 'spec': ship.seats.get(seat.name, seat.spec)}) for seat in seats]
+    return SimpleNamespace(runtime=runtime, ship=ship, ship_stamp=stamp, resolved_seats=resolved_seats,
+                           resolutions=resolved)
+
+
+def collected(driver, service):
     for _ in driver.collect(service):
         pass
+    driver.identities = {name: Driver.identity(service.runtime, name) for name in driver.policies}
+    return driver
+
+
+def test_collect_carries_the_real_rule_and_its_inputs(tmp_path, monkeypatch):
+    seat, runtime = stand_in(tmp_path)
+    service = declaring(runtime, seat)
+    monkeypatch.setattr(record_owner, 'records', lambda seat: [])
+    driver = collected(Driver(), service)
     assert [entry['history'] for entry in driver.seats] == [[DECLARED]]
     assert driver.policies[seat.name] == Driver.policy(service, seat.name)
     free, free_runtime = stand_in(tmp_path / 'free', jailed=False)
-    other = Driver()
-    for _ in other.collect(SimpleNamespace(runtime=free_runtime, ship_stamp=None, resolved_seats=lambda: [free])):
-        pass
+    other = collected(Driver(), declaring(free_runtime, free, stamp=None))
     assert [entry['history'] for entry in other.seats] == [None]
 
 
-@pytest.mark.parametrize('change', [None, 'ship', 'pool', 'explicit', 'plan', 'launch'])
+@pytest.mark.parametrize('change', [None, 'ship', 'declaration', 'pool', 'explicit', 'plan', 'launch'])
 def test_a_plan_read_under_a_moved_rule_input_is_rejected(tmp_path, monkeypatch, change):
     seat, runtime = stand_in(tmp_path)
-    service = SimpleNamespace(runtime=runtime, ship_stamp=('synthetic-ship', 1), resolved_seats=lambda: [seat])
+    service = declaring(runtime, seat)
     monkeypatch.setattr(record_owner, 'records', lambda seat: [])
-    driver = Driver()
-    for _ in driver.collect(service):
-        pass
-    driver.identities = {seat.name: Driver.identity(runtime, seat.name)}
+    driver = collected(Driver(), service)
     assert driver.valid(service, [seat.name])
     folder = trusted_files.folder(runtime, seat.name)
     if change == 'ship':
         service.ship_stamp = ('synthetic-ship', 2)
+    elif change == 'declaration':  # the loaded declaration itself, under an unchanged stamp
+        service.ship.seats[seat.name] = SimpleNamespace(pools=(DECLARED, FORMER), sandbox=None, role='hand')
     elif change is not None:
         part = {'pool': trusted_files.POOL, 'explicit': trusted_files.EXPLICIT, 'plan': pool_plan.FILE,
                 'launch': trusted_files.LAUNCH}[change]
@@ -141,14 +157,54 @@ def test_a_plan_read_under_a_moved_rule_input_is_rejected(tmp_path, monkeypatch,
     assert (seat.name in driver.invalid) is (change is not None)
 
 
-def test_the_child_forgets_a_seats_marks_once_when_its_rule_changes():
+@pytest.mark.parametrize('change', ['pool', 'ship', 'declaration'])
+def test_a_change_while_collection_pauses_between_seats_rejects_the_later_seat(tmp_path, monkeypatch, change):
+    """Both seats are resolved before the first is visited. A change made while the collection pauses after the
+    first seat is a change after the second seat's rule was read: its plan is rejected before any of it is applied,
+    a fresh collection then converges, and an unchanged collection still runs."""
+    first, runtime = stand_in(tmp_path, name='synthetic-hand-one')
+    second, _ = stand_in(tmp_path, name='synthetic-hand-two')
+    service = declaring(runtime, first, second)
+    monkeypatch.setattr(record_owner, 'records', lambda seat: [])
+    driver = Driver()
+    inventory = driver.collect(service)
+    next(inventory)  # the first seat is collected; both were resolved
+    assert service.resolutions == [True] and [entry['name'] for entry in driver.seats] == [first.name]
+    if change == 'pool':
+        (trusted_files.folder(runtime, second.name) / trusted_files.POOL).write_text('synthetic other choice\n')
+    elif change == 'ship':
+        service.ship_stamp = ('synthetic-ship', 2)
+    else:
+        service.ship.seats[second.name] = SimpleNamespace(pools=(DECLARED, FORMER), sandbox=None, role='hand')
+    for _ in inventory:
+        pass
+    driver.identities = {name: Driver.identity(runtime, name) for name in driver.policies}
+    assert not driver.valid(service, [second.name])  # rejected before its groups are applied
+    assert driver.valid(service, [first.name]) is (change != 'ship')  # a new stamp moves every seat's inputs
+    retry = collected(Driver(), service)  # the fresh retry reads the moved inputs before resolving
+    assert retry.valid(service, [first.name, second.name])
+    expected = [DECLARED, FORMER] if change == 'declaration' else [DECLARED]
+    assert [entry['history'] for entry in retry.seats] == [[DECLARED], expected]
+
+
+def test_a_seat_with_no_declared_inputs_is_never_accepted(tmp_path, monkeypatch):
+    seat, runtime = stand_in(tmp_path)
+    service = declaring(runtime, seat)
+    service.ship.seats = {}  # resolved, but absent from the declaration the inputs were read from
+    monkeypatch.setattr(record_owner, 'records', lambda seat: [])
+    driver = collected(Driver(), service)
+    assert driver.policies[seat.name] is UNBOUND_POLICY
+    assert not driver.valid(service, [seat.name])
+
+
+def test_the_child_forgets_a_records_mark_once_when_its_rule_changes():
     records = ['/synthetic/record-one.jsonl', '/synthetic/record-two.jsonl']
     item = dict(name='synthetic-hand', history=[DECLARED], sources=[(path, 'pi', None, False) for path in records])
     service = SimpleNamespace(read_marks={Path(path): 'mark' for path in records},
                               account_errors={Path(records[0]): 'error'})
     rules, errors = {}, {records[1]: 'attribution'}
     forget_other_rule(service, rules, errors, item)  # first sight: nothing to forget
-    assert len(service.read_marks) == 2 and rules == {'synthetic-hand': [DECLARED]}
+    assert len(service.read_marks) == 2
     forget_other_rule(service, rules, errors, item)  # the same rule: marks stand
     assert len(service.read_marks) == 2
     forget_other_rule(service, rules, errors, dict(item, history=None))  # changed: read again, once
@@ -157,3 +213,21 @@ def test_the_child_forgets_a_seats_marks_once_when_its_rule_changes():
     forget_other_rule(service, rules, errors, dict(item, history=None))
     assert service.read_marks == {Path(records[0]): 'mark'}
 
+
+def test_a_record_absent_while_its_rule_changed_is_read_again_when_it_returns():
+    one, two = '/synthetic/record-one.jsonl', '/synthetic/record-two.jsonl'
+    service = SimpleNamespace(read_marks={Path(one): 'mark', Path(two): 'mark'}, account_errors={})
+    rules = {}
+    both = dict(name='synthetic-hand', history=[DECLARED], sources=[(one, 'pi', None, False), (two, 'pi', None, False)])
+    forget_other_rule(service, rules, {}, both)
+    # The rule changes in a job where the second record is absent.
+    forget_other_rule(service, rules, {}, dict(both, history=None, sources=[(one, 'pi', None, False)]))
+    assert Path(one) not in service.read_marks and Path(two) in service.read_marks
+    service.read_marks[Path(one)] = 'new mark'
+    forget_other_rule(service, rules, {}, dict(both, history=None))  # it returns under the new rule
+    assert service.read_marks == {Path(one): 'new mark'}
+    # A record moved to another seat under the same rule is read again too.
+    service.read_marks[Path(two)] = 'mark'
+    forget_other_rule(service, rules, {}, dict(both, name='synthetic-other-hand', history=None,
+                                               sources=[(two, 'pi', None, False)]))
+    assert Path(two) not in service.read_marks

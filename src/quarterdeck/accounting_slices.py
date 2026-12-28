@@ -6,6 +6,7 @@ from collections import Counter, deque
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import pickle
@@ -144,17 +145,32 @@ def held_packet(service, seat, record):
     return None if hold is None else ('hold', seat, hold)
 
 
+UNBOUND_POLICY = ('unbound',)  # a collected seat with no rule inputs read before resolution: never accepted
+
+
+def declaration_key(ship, name):
+    """The loaded declaration's content that a seat's history rule reads (seat.declared_pools, seat.jailed_seat): its
+    declared pools and sandbox, and the kind of every pool the ship names, by name. None where it declares no such
+    seat."""
+    spec = getattr(ship, 'seats', {}).get(name) if ship is not None else None
+    if spec is None:
+        return None
+    pools = getattr(ship, 'pools', None) or {}
+    return json.dumps([list(spec.pools), spec.sandbox, sorted((pool, getattr(value, 'kind', None))
+                                                              for pool, value in pools.items())])
+
+
 def forget_other_rule(service, history_rules, attribution_errors, item):
-    """A mark made under another history rule certifies nothing under this one: where a job names a seat's rule
-    and this child last read that seat under a different one, the seat's records are read again, once, so a changed
-    declaration re-accounts exactly what it changes. The rule is then remembered for the next job."""
-    name, rule = item['name'], item['history']
-    if name in history_rules and history_rules[name] != rule:
-        for path, *_ in item['sources']:
+    """A mark made under another history rule certifies nothing under this one. Each record's mark is remembered
+    with the seat and rule it was read under, so a record absent while its seat's rule changed is still read again
+    when it returns; a changed declaration re-accounts exactly what it changes, once."""
+    bound = (item['name'], item['history'])
+    for path, *_ in item['sources']:
+        if path in history_rules and history_rules[path] != bound:
             service.read_marks.pop(Path(path), None)
             service.account_errors.pop(Path(path), None)
             attribution_errors.pop(path, None)
-    history_rules[name] = rule
+        history_rules[path] = bound
 
 
 def worker():
@@ -177,7 +193,7 @@ def worker():
     service = Service.__new__(Service)
     service.read_marks, service.account_errors, service.meters = {}, {}, {}
     attribution_errors = {}
-    history_rules = {}  # the history rule each seat's marks were made under, across this child's jobs
+    history_rules = {}  # each record's (seat, history rule) its mark was made under, across this child's jobs
     graph, graph_messages = None, None
     store_runtime = None
     service.pane_died = lambda *args: None  # the parent already observed and logged dead panes
@@ -415,6 +431,11 @@ class Driver:
         return not self.reaping
 
     def collect(self, service):
+        # Every seat's history-rule inputs, read before any seat is resolved: resolved_seats builds every seat, and so
+        # reads each one's selection, at once, before the first is visited, and this generator yields between seats. A
+        # change after this point is therefore a change after the rule was read, and the plan is rejected (valid).
+        declared = getattr(getattr(service, 'ship', None), 'seats', None)
+        before = {name: self.policy(service, name) for name in declared} if declared is not None else None
         for seat in service.resolved_seats():
             if self.scope is not None and seat.name not in self.scope:
                 continue
@@ -433,7 +454,10 @@ class Driver:
                 pool = launch.pool if launch is not None and launch_pool_refusal(seat, launch) is None else UNKNOWN
                 # The declared-pool rule of the seat's launch history, read here where the ship is held. Its inputs are
                 # read first: a plan read under a rule whose inputs have moved since is rejected (valid).
-                policy = self.policy(service, seat.name)
+                # A stand-in service with no declaration reads the inputs here; a seat missing from the ship's own
+                # declaration has none to bind, and its plan is never accepted.
+                policy = (self.policy(service, seat.name) if before is None
+                          else before.get(seat.name, UNBOUND_POLICY))
                 rule = history_pools(seat)
                 entry = dict(name=seat.name, home=str(seat.home), trusted=str(seat.trusted), harness=seat.harness.name,
                              human=seat.session.human, session=getattr(seat.session, 'name', None),
@@ -553,12 +577,13 @@ class Driver:
 
     @staticmethod
     def policy(service, name):
-        """What a seat's history rule (provenance.history_pools) is read from: the ship file as the service last
-        loaded it, and the seat's launch, pool choice, explicit choice and pool plan. Fingerprints only."""
+        """What a seat's history rule (provenance.history_pools) is read from: the ship file's stamp as the service
+        last loaded it, the loaded declaration's own content that the rule reads (declaration_key), and the seat's
+        launch, pool choice, explicit choice and pool plan. Fingerprints and declared names only."""
         if Path(name).name != name:
             raise ValueError('invalid accounting seat identity')
         folder = trusted_files.folder(service.runtime, name)
-        return (getattr(service, 'ship_stamp', None),
+        return (getattr(service, 'ship_stamp', None), declaration_key(getattr(service, 'ship', None), name),
                 *(record_fingerprint(folder / part) for part in (trusted_files.LAUNCH, trusted_files.POOL,
                                                                  trusted_files.EXPLICIT, pool_plan.FILE)))
 
@@ -571,7 +596,8 @@ class Driver:
         for name in names:
             if name not in self.identities or self.identity(service.runtime, name) != self.identities[name]:
                 self.invalid.add(name)
-            elif name in self.policies and self.policy(service, name) != self.policies[name]:
+            elif name in self.policies and (self.policies[name] is UNBOUND_POLICY
+                                            or self.policy(service, name) != self.policies[name]):
                 self.invalid.add(name)  # its history rule may have changed since this job read under it
         return not self.invalid.intersection(names)
 
