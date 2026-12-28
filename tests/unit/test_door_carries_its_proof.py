@@ -3,8 +3,8 @@
 The probe (check.probe) begins the delivery's journal, phase 'prepared', before it calls Door.deliver, and the real
 delivery reads with that proof as its own (Door._deliver sets self.proof). A Door built afterwards without the proof
 reads the same frame as held: pending.held finds a prepared journal it may not ignore and names the uncertain
-delivery that is never resent. r3's pre-marker check read the door that way. The case shows both readings on one
-captured frame and pane; nothing is typed or pressed.
+delivery that is never resent, so a check made that way sees its own delivery's reservation as another's. The case
+shows both readings on one captured frame and pane; nothing is typed or pressed.
 
 It uses test_pending_delivery's synthetic Codex seat.
 """
@@ -27,7 +27,7 @@ def test_a_door_built_after_proof_begin_must_carry_that_proof(setup):  # noqa: F
     proof = pending.Proof.begin(seat, attempt, post.typed([message]))  # as check.probe does, before Door.deliver
     assert [p.path for p in pending.active(seat)] == [proof.path] and proof.data['phase'] == 'prepared'
 
-    first = Door(seat)  # built afterwards with no proof: r3's reading
+    first = Door(seat)  # built afterwards with no proof
     screen = first.screen()
     assert screen is not None and screen.box == '' and first.captured_pane is not None
     owned = Door(seat)  # the same frame and pane, carrying the delivery's own proof as Door._deliver sets it

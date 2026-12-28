@@ -25,7 +25,7 @@ VERSION = '0.180.0'
 SIZES = [(318, 71), (319, 77)]
 INITIAL = '  generated notices'  # 19 cells, no terminal named
 THREE = '  3 background terminals running · /ps to view · /stop to close'
-PATHS = ['~/dev/project', '~/dev/project/work/generated-worktree-03c1cf73', '/srv/generated/' + 'nested/' * 12]
+PATHS = ['~/dev/project', '~/dev/project/work/generated-worktree-name', '/srv/generated/' + 'nested/' * 12]
 FORMS = [(INITIAL, (), 'initial'), (TWO, (('terminal', 2),), 'counted'), (ONE, (('terminal', 1),), 'counted'),
          ('', (), 'ended')]
 
@@ -143,6 +143,51 @@ ACCENT = 'é'  # a decomposed accent: its width is not established (types._cell
 def test_every_other_row_or_status_holds(width, height, options, label):
     assert crew_form(width, height, **options) == (None, label)
 
+
+# -- widths: only established ones count; a sequence of uncertain width holds -----------------------------------------
+
+UNCERTAIN = {  # each one's drawn width is not established on its own, whatever the general cell count reads
+    'variation selector': '\u2764\ufe0f',
+    'keycap': '1\ufe0f\u20e3',
+    'skin tone': '\U0001F44D\U0001F3FD',
+    'flag': '\U0001F1E8\U0001F1E6',
+    'hangul jamo': '\u1100\u1161',
+}
+
+
+def test_only_established_widths_count_in_the_crew_reading():
+    assert forms._crew_cells('  ~/dev/日本語') == _cells('  ~/dev/日本語') == 14  # single wide characters keep two cells
+    assert forms._crew_cells('\U0001F600') == 2 and forms._crew_cells(ACCENT) is None
+    for sequence in UNCERTAIN.values():
+        assert forms._crew_cells(sequence) is None and _cells(sequence) is not None  # the general count reads one
+
+
+@pytest.mark.parametrize(('width', 'height'), SIZES)
+@pytest.mark.parametrize('sequence', [*UNCERTAIN.values(), ACCENT], ids=[*UNCERTAIN, 'accent'])
+def test_an_uncertain_width_in_the_status_holds(width, height, sequence):
+    assert crew_form(width, height, state=status('~/dev/' + sequence)) == (None, 'status')
+
+
+@pytest.mark.parametrize(('width', 'height'), SIZES)
+@pytest.mark.parametrize('sequence', UNCERTAIN.values(), ids=UNCERTAIN)
+def test_a_fresh_or_last_row_padded_to_the_measured_apparent_width_holds(width, height, sequence):
+    fresh = '  ' + 'g' * (19 - 2 - _cells(sequence)) + sequence
+    assert _cells(fresh) == 19 and crew_form(width, height, fresh) == (None, 'rest-row')
+    last = last_row(width)[:width - 1 - _cells(sequence)] + sequence
+    assert _cells(last) == width - 1 and crew_form(width, height, last=last) == (None, 'last-row')
+
+
+@pytest.mark.parametrize(('width', 'height'), SIZES)
+def test_a_wide_path_reads_within_its_bound_and_holds_past_it(width, height):
+    base = status('~/', title='')
+    fits = status('~/' + '日' * ((width - 2 - _cells(base[2:])) // 2), title='')
+    if _cells(fits[2:]) < width - 2:
+        fits += 'p'
+    assert _cells(fits[2:]) == width - 2
+    assert crew_form(width, height, state=fits) == ('counted', 'passed')
+    assert crew_form(width, height, state=fits + '日') == (None, 'status')
+    screen = crew_door(width, height, TWO, state=status('~/dev/日本語のプロジェクト'))
+    assert type(screen) is forms.BackgroundCapture and NATIVE.background(screen, VERSION) == (('terminal', 2),)
 
 @pytest.mark.parametrize(('width', 'height'), SIZES)
 @pytest.mark.parametrize('queued', [

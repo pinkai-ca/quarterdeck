@@ -104,8 +104,9 @@ def plain_capture(screen, pane, read_launch):
     """The Door's capture as a PlainRestCapture, or None: only a plain Screen (never framed, never another form),
     empty and not working, nothing unknown, interrupted, starting, fresh or queued, from a live pane of exactly the
     measured geometry, whose launch is exactly the measured version on that same pane and process. A matched framed
-    composer is given to background_capture (0.180.0's counted rest, which the parse leaves unknown) and then to
-    framed_capture, each under its own conditions; any other form is None."""
+    composer is given to background_capture (0.180.0's measured rests: the counted form at 80 by 50, every form at
+    the crew's 318 by 71 and 319 by 77) and then to framed_capture, each under its own conditions; any other form is
+    None."""
     if type(screen) is FramedScreen:
         return background_capture(screen, pane, read_launch) or framed_capture(screen, pane, read_launch)
     if (type(screen) is not Screen or screen.box != '' or screen.working is not False or screen.unknown
@@ -168,9 +169,10 @@ def framed_capture(screen, pane, read_launch):
 
 @dataclass(frozen=True)
 class BackgroundCapture(FramedScreen):
-    """0.180.0's counted rest as the Door captured it: a matched frame of the pane's own width, exactly the measured
-    geometry and form, from a live pane whose launch is exactly 0.180.0 on that pane and process. Only here does a
-    count read as not working; the version-free parse leaves it unknown."""
+    """A measured 0.180.0 rest as the Door captured it: a matched frame of the pane's own width, exactly a measured
+    geometry and form, from a live pane whose launch is exactly 0.180.0 on that pane and process. At 80 by 50 it is
+    the counted form alone; at the crew's sizes every form, the rests included. Only here does a count read as not
+    working (the version-free parse leaves it unknown), and only here does a crew-size rest read at all."""
 
     version: str = ''
     launch_key: tuple = ()
@@ -242,6 +244,24 @@ CREW_180_GEOMETRIES = frozenset({(318, 71), (319, 77)})
 BACKGROUND_180_GEOMETRIES = frozenset({BACKGROUND_180_GEOMETRY, *CREW_180_GEOMETRIES})
 CREW_180_PROMPT_FROM_END = 4  # the placeholder's row is the height less four
 CREW_180_EFFORT = 'high'  # the crew's declared effort, the one measured; any other effort, or any tier word, holds
+# Widths the crew reading does not take as established, beyond types._cells's own guards (control and format
+# characters, nonzero combining classes): every mark (Mn, Mc, Me, so variation selectors and the enclosing keycap
+# too), the emoji skin-tone modifiers, regional indicators (their pairs draw as one flag) and the combining Hangul
+# vowel and final jamo (U+1160-U+11FF, U+D7B0-U+D7FF). Ordinary established text, single wide characters included,
+# keeps its cells.
+CREW_180_UNCERTAIN = ((0x1F3FB, 0x1F3FF), (0x1F1E6, 0x1F1FF), (0x1160, 0x11FF), (0xD7B0, 0xD7FF))
+
+
+def _crew_cells(text: str) -> int | None:
+    """types._cells, but None wherever any character's width is uncertain in a sequence (CREW_180_UNCERTAIN, or any
+    mark): such a row is unknown in the crew reading, never a width."""
+    import unicodedata
+    from .types import _cells
+    for char in text:
+        point = ord(char)
+        if unicodedata.category(char).startswith('M') or any(low <= point <= high for low, high in CREW_180_UNCERTAIN):
+            return None
+    return _cells(text)
 
 
 def observed_class(line: str) -> str:
@@ -352,7 +372,6 @@ def crew_180_form(lines: list[str], width: int, height: int) -> tuple[str | None
     """
     from .codex import _COMPOSER_STATUS, ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, PLACEHOLDER, QUEUE_HINT
     from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
-    from .types import _cells
     if (width, height) not in CREW_180_GEOMETRIES or len(lines) != height:
         return None, 'height'
     prompt = height - CREW_180_PROMPT_FROM_END
@@ -365,11 +384,11 @@ def crew_180_form(lines: list[str], width: int, height: int) -> tuple[str | None
         return None, 'rest-gap'
     status, last = lines[prompt + 2], lines[prompt + 3]
     found = _COMPOSER_STATUS.match(status)
-    content = _cells(status[2:])  # None where a grapheme's width is not established: unknown, never a status
+    content = _crew_cells(status[2:])  # None where any width is uncertain: unknown, never a status
     if (not found or found.group(2) != CREW_180_EFFORT or found.group(3) or observed_class(status) != 'indented-2'
             or content is None or not 1 <= content <= width - 2):
         return None, 'status'
-    if (observed_class(last) != 'indented-2' or _COMPOSER_STATUS.match(last) or _cells(last) != width - 1):
+    if (observed_class(last) != 'indented-2' or _COMPOSER_STATUS.match(last) or _crew_cells(last) != width - 1):
         return None, 'last-row'
     below = lines[prompt + 1:]
     if any(any(header in row for header in CODEX_PREVIEW) or row[2:].lstrip().startswith(CODEX_ITEM)
@@ -387,7 +406,7 @@ def crew_180_form(lines: list[str], width: int, height: int) -> tuple[str | None
         return 'counted', 'passed'
     if observed_class(row) == 'terminal':
         return None, 'count-form'  # never guessed: only the two measured counts are read
-    if observed_class(row) == 'indented-2' and _cells(row) == INITIAL_180_CELLS:
+    if observed_class(row) == 'indented-2' and _crew_cells(row) == INITIAL_180_CELLS:
         return 'initial', 'passed'
     return None, 'rest-row'
 
@@ -403,7 +422,8 @@ def _crew_180_steps(screen, lines):
     if screen.queued or screen.unknown or screen.interruption or screen.starting or screen.fresh:
         return None, 'obstruction', None
     if form == 'counted':
-        count = next(n for n, text in BACKGROUND_180_COUNTS.items() if text == lines[len(lines) - 7])
+        row = lines[len(lines) - CREW_180_PROMPT_FROM_END - 3]  # the background row, as crew_180_form places it
+        count = next(n for n, text in BACKGROUND_180_COUNTS.items() if text == row)
         return (('terminal', count),), 'passed', form
     return (), 'passed', form
 
