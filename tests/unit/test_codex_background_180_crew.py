@@ -18,6 +18,7 @@ from quarterdeck.door import Door
 from quarterdeck.harness import codex, codex_screen_forms as forms
 from quarterdeck.harness.codex import CodexHarness
 from quarterdeck.harness.types import _cells
+from quarterdeck.seat import LaunchUnreadable
 from quarterdeck.tmux import TmuxError
 from .test_codex_background_177 import ONE, TWO, unread
 from .test_codex_background_180 import at, rows as rows_80, seat_with
@@ -325,15 +326,21 @@ def test_80_by_50_is_read_by_its_own_form_alone():
 
 # -- the pane on both sides of the capture: a frame captured across a resize is no crew background ---------------------
 
-@pytest.mark.parametrize(('width', 'height'), SIZES)
-@pytest.mark.parametrize('after', [
-    dict(width=319, height=77), dict(width=318, height=71), dict(width=320, height=71), dict(height=61),
-    dict(id='%8'), dict(pid=4243), dict(dead=True), dict(in_mode=True), dict(width=None)],
-    ids=['now 319x77', 'now 318x71', 'now unmeasured', 'now 61 rows', 'another pane', 'another process', 'dead',
-         'in a mode', 'width unread'])
+CHANGES = {  # the pane as read afresh after the capture: each one differs from the pane the frame was captured from
+    'now unmeasured': dict(width=320, height=71), 'now 61 rows': dict(height=61), 'another pane': dict(id='%8'),
+    'another process': dict(pid=4243), 'dead': dict(dead=True), 'in a mode': dict(in_mode=True),
+    'width unread': dict(width=None),
+}
+ACROSS = [  # the other measured size, for each size: a resize between the two measured sizes across the capture
+    pytest.param(318, 71, dict(width=319, height=77), id='318x71-now-319x77'),
+    pytest.param(319, 77, dict(width=318, height=71), id='319x77-now-318x71'),
+    *(pytest.param(width, height, change, id=f'{width}x{height}-{name}')
+      for width, height in SIZES for name, change in CHANGES.items()),
+]
+
+
+@pytest.mark.parametrize(('width', 'height', 'after'), ACROSS)
 def test_a_capture_across_a_resize_or_change_holds_though_the_old_frame_matched_its_pane(width, height, after):
-    if (after.get('width'), after.get('height')) == (width, height):
-        pytest.skip('the same size is the positive case below')
     for row, _, _ in FORMS:
         fresh = []
         holder = Door(crew_seat(text(width, height, row), width, height, after=after, fresh=fresh))
@@ -366,7 +373,7 @@ def test_a_frame_and_pane_of_different_sizes_hold_with_no_fresh_read(width, heig
 
 
 @pytest.mark.parametrize(('width', 'height'), SIZES)
-@pytest.mark.parametrize('failure', ['absent', 'none', 'tmux', 'os'])
+@pytest.mark.parametrize('failure', ['absent', 'none', 'tmux', 'os', 'launch unreadable'])
 def test_a_missing_or_failed_fresh_read_withholds_only_the_witness(width, height, failure):
     def raising(error):
         def read():
@@ -375,7 +382,8 @@ def test_a_missing_or_failed_fresh_read_withholds_only_the_witness(width, height
     for row, _, _ in FORMS:
         seat = crew_seat(text(width, height, row), width, height,
                          after={'none': lambda: None, 'tmux': raising(TmuxError('generated')),
-                                'os': raising(OSError('generated'))}.get(failure))
+                                'os': raising(OSError('generated')),
+                                'launch unreadable': raising(LaunchUnreadable('generated'))}.get(failure))
         if failure == 'absent':
             del seat.pane
         holder = Door(seat)

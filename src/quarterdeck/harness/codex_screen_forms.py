@@ -228,7 +228,10 @@ def _crew_pane_unchanged(facts, key, fresh_pane, read_launch) -> bool:
     evidence is False; the fresh read is never retried."""
     if fresh_pane is None:
         return False
-    after = fresh_pane()
+    try:
+        after = fresh_pane()  # optional evidence: an unreadable launch or pane is no witness, never an error here
+    except (OSError, ValueError):
+        return False
     if after is None:
         return False
     now = tuple(getattr(after, name, None) for name in ('id', 'pid', 'width', 'height', 'dead', 'in_mode'))

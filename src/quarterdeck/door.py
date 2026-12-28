@@ -305,14 +305,15 @@ class Door:
 
     def _fresh_pane(self):
         """This seat's live pane read afresh, uncached, after a capture, for a screen-form witness that must see the
-        pane unchanged across it; None where it cannot be read. Its failure is never the capture's: a TmuxError or
-        OSError here leaves the captured screen as it is and only withholds that witness (capture_failed untouched)."""
+        pane unchanged across it; None where it cannot be read. Its failure is never the capture's: a TmuxError, an
+        OSError or a ValueError (Seat.pane reads the launch first, and an unreadable launch is one) leaves the captured
+        screen as it is and only withholds that witness (capture_failed untouched)."""
         read = getattr(self.seat, 'pane', None)
         if read is None:
             return None
         try:
             return read()
-        except (TmuxError, OSError):
+        except (TmuxError, OSError, ValueError):
             return None
 
     def read_frame(self, pane, text: str) -> Screen:
