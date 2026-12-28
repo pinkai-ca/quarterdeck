@@ -142,6 +142,7 @@ class StatusSample:
     work: dict | None = None  # the job's own counts (status_work.valid), where they came back
     work_state: StatusWork = StatusWork.ABSENT
     superseded: bool = False  # its inputs changed during collection: obsolete, not published
+    late: bool = False  # older than a publication may be when it answered: obsolete, not published, reader kept
     publication_failed: bool = False  # a valid result came back, and publishing it failed
     coalescing: frozenset[StatusCoalescing] = frozenset()
 
@@ -268,7 +269,7 @@ class Timings:
         charged = state is StatusWork.CHARGED and status_work.valid(work) is not None
         state = state if charged or state is not StatusWork.CHARGED else StatusWork.INVALID
         _charge_work(row, state, work if charged else None)
-        for flag in ('superseded', 'publication_failed'):
+        for flag in ('superseded', 'late', 'publication_failed'):
             if getattr(sample, flag, False):
                 row[flag] = row.get(flag, 0) + 1
         # Only a post-only reading enters the savings: a rule on any other request is never charged there.

@@ -149,6 +149,7 @@ class Job:
     obsolete: bool = False
     traffic: bool = False
     late: bool = False
+    superseded: bool = False  # an input change was observed during collection (Reader.poll); late is its age alone
 
 
 class Reader:
@@ -237,7 +238,7 @@ class Reader:
                     titles = [session.title for session in service.ship.sessions.values()]
                     changed = service.tmux.clients_attached(titles) is not False
             if changed:
-                job.obsolete = True
+                job.obsolete = job.superseded = True
                 if outputs == job.outputs:
                     (service.runtime / presentation.NAME).unlink(missing_ok=True)
             elif job.traffic and not self.pending_post and outputs[0] is not None:

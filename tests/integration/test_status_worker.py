@@ -516,3 +516,58 @@ def test_a_reader_that_dies_mid_job_is_charged_as_absent_work_never_as_zero(owne
     finish(svc)
     row = svc.timings().status_work['first_collection']['full']['failed']
     assert row['work_states'] == {'absent': 1} and 'work' not in row
+
+
+def dropped(svc):
+    """The one dropped request's row in the summary's status_work section, wherever its trigger and mode put it."""
+    rows = [row for modes in svc.timings().status_work.values() for outcomes in modes.values()
+            for outcome, row in outcomes.items() if outcome == 'failed']
+    assert len(rows) == 1
+    return rows[0]
+
+
+def test_an_answer_dropped_for_its_age_alone_is_late_not_superseded_and_its_work_is_charged(owner):
+    svc = owner
+    start(svc)
+    reader = svc.status_reader
+    job = reader.job
+    assert select.select([reader.process.stdout], [], [], 45)[0], 'reader did not answer'
+    job.started = time.monotonic() - status_worker.LIMIT - 1
+    svc.heartbeat()
+    svc.status_due()
+    assert reader.job is None and job.obsolete and job.late and not job.superseded
+    row = dropped(svc)
+    assert row.get('late') == 1 and 'superseded' not in row and row['work_states'] == {'charged': 1}
+
+
+def test_an_answer_whose_inputs_changed_is_superseded_not_late_and_its_work_is_charged(owner):
+    svc = owner
+    start(svc)
+    reader = svc.status_reader
+    job = reader.job
+    (svc.runtime / 'seat-holds.json').write_text('{"crew":{"pending":"new alarm"}}')
+    finish(svc)
+    assert job.obsolete and job.superseded and not job.late
+    row = dropped(svc)
+    assert row.get('superseded') == 1 and 'late' not in row and row['work_states'] == {'charged': 1}
+
+
+def test_an_answer_superseded_and_then_late_counts_both_and_its_work_once(owner):
+    svc = owner
+    start(svc)
+    reader = svc.status_reader
+    child, job = reader.process, reader.job
+    os.kill(child.pid, signal.SIGSTOP)
+    assert os.waitid(os.P_PID, child.pid, os.WSTOPPED).si_code == os.CLD_STOPPED
+    (svc.runtime / 'seat-holds.json').write_text('{"crew":{"pending":"new alarm"}}')
+    svc.next_status = 0
+    svc.status_due()
+    assert reader.job is job and job.obsolete and job.superseded and not job.late
+    job.started = time.monotonic() - status_worker.LIMIT
+    svc.next_status = 0
+    svc.status_due()
+    assert reader.job is job and job.superseded and job.late and reader.process is child
+    os.kill(child.pid, signal.SIGCONT)
+    finish(svc)
+    row = dropped(svc)
+    assert (row.get('superseded'), row.get('late')) == (1, 1) and row['work_states'] == {'charged': 1}
