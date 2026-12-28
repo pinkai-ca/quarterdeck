@@ -82,6 +82,15 @@ REAPED_VERSIONS = {  # the killed notice with REAPED, by its carrier
     ('queue-operation', 'enqueue'): frozenset({VERSION}),
     ('user', 'task-notification'): frozenset({VERSION}),
 }
+# The same note measured on literal 2.1.331 (27 Dec 2026: seven kills of root background Bash tasks, four of them the
+# seat's own inbox watch, on five records), byte for byte REAPED, in its own envelope and on its own chain: a header
+# of exactly task-id, tool-use-id, output-file and status 'killed', this summary naming the call's own description,
+# then the note; an unversioned enqueue, the bare dequeue right after it and one recorded user task-notification of
+# the same text. Only the task-notice queue reads it, on that chain alone (TaskNoticeQueue.reaped_carrier), and never
+# on any other release, a binding's admitted one included. Three of the measured kills were queued together (three
+# enqueues, three dequeues, three carriers): that form is not read, and holds as before.
+REAPED_LINKED_VERSION = LINKED_VERSION
+REAPED_SUMMARY = 'was stopped because the system is running low on memory'
 
 
 # The single-shell resume emitters measured on 2.1.317 and 2.1.325 write these exact notes. They describe
@@ -291,6 +300,31 @@ def queued_task_notice(text):
             and FAILED_BASH.fullmatch(text.partition('<summary>')[2].partition('</summary>')[0])):
         return TaskNotice('failed-bash', fields['task-id'], call, output)
     return None
+
+
+def queued_reaped_notice(text):
+    """The envelope of the 2.1.331 memory-pressure kill (REAPED_LINKED_VERSION) as a 'killed' TaskNotice, or None.
+    Only its fields are read here: the summary and the note are proved whole against the task's own acknowledgement
+    (reaped_notice_text) before anything ends."""
+    envelope = NOTICE_ENVELOPE.fullmatch(text) if isinstance(text, str) else None
+    if envelope is None:
+        return None
+    fields, rest = _header(envelope[1]), _header(envelope[2])
+    if (fields is None or fields.keys() != {'task-id', 'tool-use-id', 'output-file', 'status'}
+            or fields['status'] != 'killed' or not native_task_id(fields['task-id'])
+            or not native_task_id(fields['tool-use-id']) or not fields['output-file'] or rest != {'note': REAPED}):
+        return None
+    return TaskNotice('killed', fields['task-id'], fields['tool-use-id'], fields['output-file'])
+
+
+def reaped_notice_text(task, acknowledgement):
+    """The exact 2.1.331 memory-pressure kill notice of an owned root background task, from its acknowledgement's
+    output file and description, or None for a call named by its command, whose killed form is not measured."""
+    killed = shell_notice_text(task, 'killed', acknowledgement, disposition=REAPED_SUMMARY)
+    ending = '</summary>\n</task-notification>'
+    if killed is None or not killed.endswith(ending):
+        return None
+    return killed[:-len(ending)] + f'</summary>\n<note>{REAPED}</note>\n</task-notification>'
 
 
 def linked_root(entry, session):
@@ -1934,6 +1968,23 @@ class TaskNoticeQueue:
         rests on a provisional carrier turn, so the key is its own."""
         self.provisional_owners[cause, pending.slot] = pending.slot
 
+    def reaped_carrier(self, row, at, pending):
+        """The one recorded carrier of a pending 2.1.331 memory-pressure kill, already matched to it by its exact text,
+        after its own dequeue: the task ends as killed only where the ledger joins this carrier to that dequeue as its
+        first and only one, and the task is the root background call the notice names in full
+        (BackgroundBash.reaped_notice_task). It opens the notice's own turn, as a completion's carrier does, and is never
+        a watch's delivery. Anything short of that holds as an unmatched carrier, as it did before this form was read."""
+        task = self.background.reaped_notice_task(pending)
+        if (task is None or pending.notice.call in self.earlier_calls
+                or not self.ledger.dequeued_carrier(pending.slot, row.get('uuid'), at, pending.dequeued_index)):
+            self._unknown('recorded-carrier-unmatched', pending)
+            return self.carrier_turn(row, at)
+        self.pending = None
+        self.rests_on('recorded-carrier-unmatched', task, pending)
+        self.background.end(task, 'killed', pending.at)
+        self.turn = RootTurn(row['promptId'], at)
+        return True, TakenTaskNotice(pending.notice, pending.at)
+
     def notice_callback(self, row, at, pending):
         prompt, uuid = row['promptId'], row.get('uuid')
         if (self.callback is not None or pending.previous_end is None or pending.read != 2
@@ -2126,8 +2177,8 @@ class TaskNoticeQueue:
             notice = linked_user_notice(entry, own_shell=pending is not None and pending.dequeued_at is not None
                                         and pending.notice.kind == 'bash',
                                         versions=DEQUEUE_VERSIONS if remeasured else linked)
-            if pending is not None and pending.notice.kind == 'failed-bash':
-                text = recorded_task_notice_text(entry)
+            if pending is not None and pending.notice.kind in ('failed-bash', 'killed'):
+                text = recorded_task_notice_text(entry)  # on the literal linked release alone
                 notice = pending.notice if text == pending.text else None
             if pending is not None and pending.notice.kind == 'monitor':
                 content = entry.get('message', {}).get('content') if isinstance(entry.get('message'), dict) else None
@@ -2141,6 +2192,8 @@ class TaskNoticeQueue:
                 if pending.child and not self._child_carrier(entry, at, pending):
                     self._unknown(FINISHED_CHILD_OWNER, pending)
                     return self.carrier_turn(entry, at)  # held; it opens only the turn the ledger can follow
+                if notice.kind == 'killed':
+                    return self.reaped_carrier(entry, at, pending)
                 if (self._linked(pending.version) and notice.kind in ('bash', 'failed-bash')
                         and not self.ledger.dequeued_slot(pending.slot, pending.dequeued_index)):
                     cause = 'dequeued-bash-owner-unproved' if notice.kind == 'bash' else 'recorded-carrier-unmatched'
@@ -2269,11 +2322,19 @@ class TaskNoticeQueue:
                 else:
                     self._unknown('enqueue-unproved')
                 return True, None
+        if (operation == 'enqueue' and pending is None and literal(self.version, (REAPED_LINKED_VERSION,))
+                and own and dated_row(at, entry) is not None and set(entry) == keys | {'content'}
+                and (notice := queued_reaped_notice(text)) is not None):
+            # The memory-pressure kill, on its literal release alone and only with no other notice pending: any
+            # other enqueue of it stays with the ordinary queue reader, as before.
+            self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end, slot=self.ledger.current,
+                                         version=self.version)
+            return True, None
         if pending is None:
             return False, None
         timed = own and dated_row(at, entry) is not None and at > pending.at
         if (timed and operation == 'dequeue' and set(entry) == keys and pending.dequeued_at is None
-                and (pending.notice.kind not in ('failed-bash', 'monitor') or pending.read == 1)):
+                and (pending.notice.kind not in ('failed-bash', 'monitor', 'killed') or pending.read == 1)):
             # 2.1.331 also delivers an own Bash notice this way (measured on person's seats): it settles only on
             # the linked recorded notice row with the same text, after the dequeue, as every dequeued notice does.
             pending.dequeued_at = at
@@ -3162,6 +3223,30 @@ class BackgroundBash:
         if summary is not None and summary[1] == ack.description:
             expected = shell_notice_text(task, 'failed', ack, exit_code=summary[2])
             return task if pending.text == expected else None
+
+    def reaped_notice_task(self, pending):
+        """The task of a pending 2.1.331 memory-pressure kill, or None. The notice must be, byte for byte, the one
+        reaped_notice_text builds from the task's own measured acknowledgement: the seat's own watch on its exact
+        arm, or an explicit background call's acknowledgement, plain or with its cwd hint; never a timed-out call's or
+        one named by its command. The task is the literal 2.1.331 root call that one result named, still pending and
+        valid, called, acknowledged and then killed in that order of time (owns_notice). Its reader is
+        TaskNoticeQueue.reaped_carrier alone."""
+        task = self.tasks.get(pending.notice.call)
+        if task is None:
+            return None
+        if task.watch is not None:
+            acknowledgement = task.watch if task.watch.exact_acknowledgement else None
+        else:
+            acknowledgement = task.bash_ack or task.absorption_ack
+        if (acknowledgement is None or task.timeout_ack is not None
+                or getattr(acknowledgement, 'named_by_command', False)
+                or not literal(task.version, (REAPED_LINKED_VERSION,)) or pending.version != task.version
+                or self.task_calls.get(task.task) != task.call
+                or not self.owns_notice(task, pending, acknowledgement, (REAPED_LINKED_VERSION,))
+                or not task.called_at < task.acknowledged_at < pending.at
+                or pending.text != reaped_notice_text(task, acknowledgement)):
+            return None
+        return task
 
     def _named(self, call, acknowledgement):
         if acknowledgement is None or call not in self.named_by_command:

@@ -4927,6 +4927,10 @@ class _Reader(JsonLinesReader):
                         self.background.delivered_to_child(
                             notice, enqueued_at, self.children.compacted_at,
                             carrier if self.binding.admits('child', carrier) else LINKED_VERSION)
+                elif notice.kind == 'killed':
+                    # The memory-pressure kill ended its task (TaskNoticeQueue.reaped_carrier). Its turn opens as a
+                    # completion's does; a watch's kill delivers nothing, so it is never a watch turn.
+                    self.start_notice_turn(at, refresh_input=entry)
                 elif notice.kind in ('failed-bash', 'monitor'):
                     self.start_notice_turn(at, task_callback=True, refresh_input=entry)
                 elif notice.kind == 'carrier':
