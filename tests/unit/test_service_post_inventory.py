@@ -8,6 +8,7 @@ own inputs aged separately where a case needs them aged.
 
 from collections import Counter
 from contextlib import contextmanager
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -792,8 +793,14 @@ def checkpoint_ready(svc, monkeypatch, *, due=True):
 
 
 @crew
-@pytest.mark.parametrize('case', ['append-fast', 'append-missed', 'young', 'kept-aged', 'kept-young'])
-def test_each_filing_counted_through_a_mail_checkpoint(delivery, monkeypatch, counted, case):
+@pytest.mark.parametrize('case, slow', [
+    pytest.param(case, False, id=case) for case in ('append-fast', 'append-missed', 'young', 'kept-aged', 'kept-young')
+] + [
+    pytest.param('append-fast', False, id='append-fast-repeat'),
+    pytest.param('append-fast', True, id='append-fast-slow'),
+    pytest.param('append-fast', True, id='append-fast-slow-repeat'),
+])
+def test_each_filing_counted_through_a_mail_checkpoint(delivery, monkeypatch, counted, case, slow):
     """A drop left by a seat, filed by the checkpoint's own drain of drops and delivered by its own hinted drain."""
     w = delivery
     inventory, aged = case.startswith('kept'), case in ('append-fast', 'append-missed', 'kept-aged')
@@ -804,16 +811,28 @@ def test_each_filing_counted_through_a_mail_checkpoint(delivery, monkeypatch, co
     new = svc.store.prepare('order', 'worker', w.seat.name, 'Work left as a drop')
     if aged:
         assert post_append.time.time_ns() - time.time_ns() >= 4 * post.POST_TIMESTAMP_TICK_NS
-    post.write_drop(svc.runtime, new)
+    drop = post.write_drop(svc.runtime, new)
+    # The scanner yields at the folder and again before filing the drop. Two 11 ms steps
+    # exhaust its normal 20 ms slice there. Keep the append's aged clock and the store's
+    # young directory independent of this budget and leave the service's clock alone.
+    ticks = count(0.0, 0.011 if slow else 0.001)
+    wall = time.time_ns if case.startswith('append') else post.time.time_ns
+    monkeypatch.setattr(post, 'time', Mock(wraps=time, monotonic=ticks.__next__, time_ns=wall))
     checks = len(w.checks)
     counts = counted(svc.store.dir)
     with filing(svc):
-        if case.startswith('append'):
-            post.time.time_ns = time.time_ns
+        if slow:
+            svc.mail_checkpoint('inboxes')
+            print(case, 'before publication', json.dumps(counts.taken()))
+            assert counts.checkpoints == 1 and counts.drains == counts.appended == counts.listings == 0
+            assert svc.drop_filer.steps is not None and drop.is_file() and not (svc.store.dir / drop.name).exists()
+            assert not svc.filed_recipients and len(w.checks) == checks and not w.terminal.typed
+            svc.next_mail_check = 0  # the next due checkpoint resumes the same scan
         svc.mail_checkpoint('inboxes')
     print(case, json.dumps(dict(counts.taken(), checks=len(w.checks) - checks,
                                 copied=svc.store._inventory.copied if inventory else 0)))
-    assert counts.checkpoints == 1 and counts.drains == 1 and not svc.filed_recipients
+    assert counts.checkpoints == (2 if slow else 1) and counts.drains == 1 and not svc.filed_recipients
+    assert not drop.exists()
     assert len(w.checks) - checks >= 1
     if case == 'append-fast':
         assert counts.listings == 0 and counts.appended == 2
