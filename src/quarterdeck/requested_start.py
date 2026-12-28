@@ -44,8 +44,57 @@ NOT_RECORDED = 'its record does not prove its last turn'
 NOT_FILED = 'its handoff or report is not the one the start was filed on'
 NO_HANDOFF = 'its request has no handoff and report from it'
 WRONG_DESTINATION = 'its report on its request is not addressed to ship'
+
+# Only fixed observations of this pass go in the journal. In particular an idle hold's
+# reason can contain details from the record or screen. Its dimension is the stable fact.
+RECOVERY_RECHECK = 'recovery held on recheck'
+DELIVERY_ACTIVE = 'delivery unsettled'
+LIFECYCLE_PENDING = 'lifecycle request pending'
+LIFECYCLE_UNREADABLE = 'lifecycle request unreadable'
+REFRESH_PENDING = 'refresh pending or unsettled'
+REFRESH_UNREADABLE = 'refresh record unreadable'
+REFRESH_UNCERTAIN = 'request uncertain at refresh check'
+REFRESH_HELD = 'refresh check held'
+HANDOFF_HELD = 'handoff lifecycle check held'
+CALLER_HELD = 'caller request open or unreadable'
+RELAUNCH_PENDING = 'relaunch pending'
+RECEIPT_WORDS = {
+    None: 'post attempt unfinished',
+    'pending': 'post receipt pending',
+    'blind': 'post delivery blind',
+    'queued': 'post delivery queued',
+}
+INCOMING = 'incoming work still waiting'
+IDLE_WORDS = {
+    'record': 'idle record unavailable',
+    'identity': 'identity changed during idle check',
+    'error-unmeasured': 'idle check found an unmeasured error',
+    'turn-unknown': 'idle turn state unknown',
+    'turn-open': 'idle check found an open turn',
+    'queue-unknown': 'idle queue state unknown',
+    'queue-pending': 'idle check found queued input',
+    'queue-unrecorded': 'idle check found unrecorded queued input',
+    'input-unknown': 'idle input state unknown',
+    'tools-unknown': 'idle tool state unknown',
+    'tools-pending': 'idle check found pending tools',
+    'completion': 'idle check lacks a recorded completion',
+}
+IDLE_OTHER = 'idle check inconclusive'
+SCREEN_MISSING = 'final screen unavailable'
+SCREEN_WORKING = 'final screen shows work'
+SCREEN_UNCERTAIN = 'final working state unknown'
+SCREEN_UNKNOWN = 'final screen unknown'
+SCREEN_INTERRUPTED = 'final screen interrupted'
+SCREEN_STARTING = 'final screen shows startup'
+SCREEN_BOX = 'final composer not proved empty'
+SCREEN_QUEUED = 'final screen shows queued input'
 FIXED_WORDS = frozenset({LAUNCH_CHANGED, RECORD_UNREADABLE, TURN_UNPROVED, DUPLICATE, ANSWERED, NOT_CLEAN, NOT_NAMED,
                          NOT_LAST, NOT_POSTED, NOT_RECORDED, NOT_FILED, NO_HANDOFF, WRONG_DESTINATION,
+                         RECOVERY_RECHECK, DELIVERY_ACTIVE, LIFECYCLE_PENDING, LIFECYCLE_UNREADABLE, REFRESH_PENDING,
+                         REFRESH_UNREADABLE, REFRESH_UNCERTAIN, REFRESH_HELD, HANDOFF_HELD, CALLER_HELD, RELAUNCH_PENDING,
+                         *RECEIPT_WORDS.values(), INCOMING, *IDLE_WORDS.values(), IDLE_OTHER,
+                         SCREEN_MISSING, SCREEN_WORKING, SCREEN_UNCERTAIN, SCREEN_UNKNOWN, SCREEN_INTERRUPTED,
+                         SCREEN_STARTING, SCREEN_BOX, SCREEN_QUEUED,
                          'its counted start found its handoff stale',
                          'its counted start was refused', 'its counted start failed',
                          'the outcome of its counted start is unknown'})
@@ -177,26 +226,37 @@ def hold(seat, order, record, reading, *, displaced=False):
     read = replace(state, queued=(), queue_error=kept) if displaced else state
     if (uncertain := compaction.arm_uncertainty(read, recovery.held(seat), Door(seat).screen())) is not None:
         return uncertain
-    if recovery.held(seat) or pending.active(seat):
-        return 'recovery or delivery uncertainty; automatic fresh held'
-    if compaction.lifecycle_pending(seat.ship.runtime, seat.name):
-        return 'explicit lifecycle request pending or uncertain; automatic fresh held'
+    if recovery.held(seat):
+        return RECOVERY_RECHECK
+    if pending.active(seat):
+        return DELIVERY_ACTIVE
+    # lifecycle_pending is exactly this single reading tested against None.
+    if (lifecycle := compaction.lifecycle_reading(seat.ship.runtime, seat.name)) is not None:
+        return LIFECYCLE_PENDING if lifecycle == 'pending' else LIFECYCLE_UNREADABLE
     if reason := compaction.refresh_hold(seat):
-        return reason
+        if reason == compaction.REFRESH_PENDING:
+            return REFRESH_PENDING
+        if reason == compaction.REFRESH_UNREADABLE:
+            return REFRESH_UNREADABLE
+        if reason == compaction.LIFECYCLE_UNCERTAIN:
+            return REFRESH_UNCERTAIN
+        return REFRESH_HELD
     # What the counted act's own checks hold, read here first: recovery, the write bound, a pending relaunch, a
     # lifecycle request, the compaction journal's own readiness, a staged handoff, a refused conversation, and an open
     # request of the seat's own.
-    if held := (handoff_refresh.lifecycle_hold(seat)
-                or handoff_refresh.open_caller_request(seat.ship.runtime, seat.name)):
-        return held
+    if handoff_refresh.lifecycle_hold(seat):
+        return HANDOFF_HELD
+    if handoff_refresh.open_caller_request(seat.ship.runtime, seat.name):
+        return CALLER_HELD
     if relaunch_intent.pending(seat):
-        return compaction.UNFINISHED
+        return RELAUNCH_PENDING
     attempts, store = post.Attempts(seat.ship.runtime), post.Store(seat.ship.runtime)
-    if any(value in (None, 'pending', 'blind', 'queued') for value in attempts.latest(seat.name).values()):
-        return 'unconfirmed or queued post receipt; automatic fresh held'
+    for value in attempts.latest(seat.name).values():
+        if value in (None, 'pending', 'blind', 'queued'):
+            return RECEIPT_WORDS[value]
     if any(message.id != order.id for message in attempts.undelivered(store, seat.name)):
         # The request itself is answered by the seat's own report, as the gate excludes its threshold request.
-        return 'incoming work has not reached the seat; automatic fresh held'
+        return INCOMING
     record_hold = None
 
     def observe(event, **fields):
@@ -209,11 +269,22 @@ def hold(seat, order, record, reading, *, displaced=False):
     if displaced and found is not None and found.dimension in compaction.QUEUE_HOLDS:
         found, _ = compaction.counted_idle(seat, proved, record_hold)
     if found is not None:
-        return f'{found.reason}; automatic fresh held'
+        return IDLE_WORDS.get(found.dimension, IDLE_OTHER)
     screen = Door(seat).screen()
-    if (screen is None or screen.working is not False or screen.unknown or screen.interruption or screen.starting
-            or screen.box != '' or screen.queued):
-        return 'composer/queue not proved empty and idle'
+    if screen is None:
+        return SCREEN_MISSING
+    if (working := screen.working) is not False:
+        return SCREEN_WORKING if working is True else SCREEN_UNCERTAIN
+    if screen.unknown:
+        return SCREEN_UNKNOWN
+    if screen.interruption:
+        return SCREEN_INTERRUPTED
+    if screen.starting:
+        return SCREEN_STARTING
+    if screen.box != '':
+        return SCREEN_BOX
+    if screen.queued:
+        return SCREEN_QUEUED
     return None
 
 
@@ -465,7 +536,8 @@ def step(seat, store, *, now=None):
             return None
         if (held := hold(seat, order, record, reading, displaced=displaced)) is not None:
             data['decided'] = dict(request=order.id, outcome='refused')
-            _tell(data, handoff=handoff.id, outcome='refused', word=compaction.fixed_word(held), **common)
+            word = held if held in FIXED_WORDS else compaction.fixed_word(held)
+            _tell(data, handoff=handoff.id, outcome='refused', word=word, **common)
             if (binding := _hold_binding(order, handoff, proved.get('hold'))) is not None:
                 # Its own delivery hold, as it stands for exactly this proved answer, to be ended after this decision
                 # (release_refused); another request's pending release stays as it is.
