@@ -279,6 +279,88 @@ def mixed_remote_input(row) -> bool:
             and all(_data_flow_response(item) or _data_flow_event(item, ('RemoteControlInput',)) for item in items))
 
 
+# For the quiet time alone (person_inputs), measured on one desk record of Claude Code 2.1.331 (27 Dec 2026, by
+# structure): the mixed row (mixed_remote_input), exactly one Remote Control input then one response, sits inside a
+# root turn opened by a typed prompt, right after that turn's root system bridge_status (the latest timed row before
+# it), and its next timed row is the turn's root assistant row parented on that bridge_status. The input is dated at
+# that assistant row, the latest it can have come. Its event id is then known, so a later compaction snapshot of the
+# same session restating only that input is no new input. Nothing else reads this: the reader's state, its holds,
+# receipts, consumption, restart, wake, compaction, opening and handoff are unchanged, and the mixed row stays held
+# there under MIXED_REMOTE_INPUT. Only this literal release and this place, with no resume between the root and the
+# bound; any other leaves the quiet time unknown, as before.
+PHONE_INPUT_VERSION = '2.1.331'
+
+
+def _phone_root(row, session: str) -> bool:
+    """The typed prompt that opens the turn the measured mixed row sits in."""
+    message = row.get('message') if isinstance(row, dict) else None
+    return (row.get('type') == 'user' and row.get('isSidechain') is False and row.get('sessionId') == session
+            and row.get('version') == PHONE_INPUT_VERSION and row.get('origin') == {'kind': 'human'}
+            and row.get('promptSource') == 'typed' and row.get('turnOrigin') == 'human'
+            and isinstance(message, dict) and isinstance(message.get('content'), str))
+
+
+def _phone_bridge(row, session: str) -> bool:
+    """The turn's root bridge_status that the measured mixed row follows."""
+    return (isinstance(row, dict) and row.get('type') == 'system' and row.get('subtype') == 'bridge_status'
+            and row.get('isSidechain') is False and row.get('sessionId') == session
+            and row.get('version') == PHONE_INPUT_VERSION and isinstance(row.get('uuid'), str) and bool(row['uuid'])
+            and dated_row(when(row.get('timestamp')), row) is not None)
+
+
+def _phone_answer(row, session: str, parent: str):
+    """The bound: the turn's root assistant row parented on that bridge_status, its time, or None."""
+    if not (isinstance(row, dict) and row.get('type') == 'assistant' and row.get('isSidechain') is False
+            and row.get('sessionId') == session and row.get('version') == PHONE_INPUT_VERSION
+            and row.get('parentUuid') == parent and isinstance(row.get('uuid'), str) and bool(row['uuid'])):
+        return None
+    return dated_row(when(row.get('timestamp')), row)
+
+
+def _phone_event(row):
+    """The measured mixed row's one Remote Control input event id: exactly two items, the input then a response."""
+    items = row.get('records')
+    if (mixed_remote_input(row) and len(items) == 2 and _data_flow_event(items[0], ('RemoteControlInput',))
+            and _data_flow_response(items[1])):
+        return items[0]['event_id']
+    return None
+
+
+def _phone_bounds(rows, session: str) -> dict:
+    """Each measured mixed row's line, with its bound's time and its event id, in one forward pass (and, for each such
+    row, the few rows up to its next timed one). A row out of its measured place is absent and stays unknown."""
+    bounds = {}
+    timed = root = None  # the latest timed row, and the latest prompt with string content, by index
+    crossed = False  # a turn end or a resume since that prompt
+    for index, (line, row) in enumerate(rows):
+        if not isinstance(row, dict):
+            timed = root = None
+            continue
+        kind = row.get('type')
+        if kind == 'data-flow-records' and row.get('sessionId') == session and (event := _phone_event(row)):
+            bridge = rows[timed][1] if timed is not None else None
+            if (bridge is not None and _phone_bridge(bridge, session) and root is not None and not crossed
+                    and _phone_root(rows[root][1], session)):
+                after = index + 1
+                while after < len(rows) and isinstance(rows[after][1], dict) and 'timestamp' not in rows[after][1]:
+                    if rows[after][1].get('type') == 'derived-from':
+                        break
+                    after += 1
+                answer = rows[after][1] if after < len(rows) and isinstance(rows[after][1], dict) else None
+                bound = _phone_answer(answer, session, bridge['uuid']) if answer is not None else None
+                opened, bridged = when(rows[root][1].get('timestamp')), when(bridge['timestamp'])
+                if bound is not None and opened is not None and opened <= bridged <= bound:
+                    bounds[line] = bound, event
+            continue
+        if kind == 'user' and isinstance((row.get('message') or {}).get('content'), str):
+            root, crossed = index, False
+        elif kind == 'derived-from' or (kind == 'system' and row.get('subtype') == 'turn_duration'):
+            crossed = True
+        if 'timestamp' in row:
+            timed = index
+    return bounds
+
+
 def _derived_session(entry, session: str) -> bool:
     return (isinstance(entry, dict) and entry.keys() == {'type', 'id', 'via'}
             and entry['type'] == 'claude_code_session' and isinstance(entry['id'], str) and bool(entry['id'])
@@ -2522,6 +2604,8 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
     phone = flow_row = None  # (line, event id) of a Remote Control input waiting for its queued row, and its row
     counted = set()  # the Remote Control inputs counted at their time in this record
     read_marks = set()  # the marked Read events read alone in a plain row of this record, as bookkeeping
+    phone_bounds = None  # each measured mixed row's (bound, event id) (_phone_bounds), read once, when one is met
+    phone_counted = set()  # their event ids: restated by a later compaction snapshot alone, never another repeat rule
 
     def person(row, text):
         if text is not None and text.strip() in excluded:
@@ -2563,6 +2647,9 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
                         continue
                     if _remote_input_restated(row, session, counted):
                         continue
+                    if (phone_counted and version == PHONE_INPUT_VERSION
+                            and _remote_input_restated(row, session, counted | phone_counted)):
+                        continue  # a compaction snapshot restating a measured mixed row's input, already dated
                     flagged = _marked_bookkeeping(row, session)
                     if flagged is not None and (data_flow_metadata(flagged)
                                                 or _remote_input_restated(flagged, session, counted)):
@@ -2571,6 +2658,13 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
                     if _marked_read_restated(row, session, read_marks, counted):
                         continue  # a snapshot restating marked Reads already read: no new input
                 if mixed_remote_input(row):
+                    if phone_bounds is None:
+                        phone_bounds = _phone_bounds(rows, session)
+                    if line in phone_bounds and version == PHONE_INPUT_VERSION:
+                        bound, event = phone_bounds[line]
+                        found.append(bound)  # the latest it can have come: never later quiet
+                        phone_counted.add(event)
+                        continue
                     raise ValueError(MIXED_REMOTE_INPUT)
                 raise UnknownDataFlow.of(row)
             undated_remote |= remote_events[line]
