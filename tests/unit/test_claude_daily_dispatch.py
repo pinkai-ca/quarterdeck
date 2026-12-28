@@ -264,7 +264,7 @@ def test_busy_manual_legacy_and_journal_locks_are_outside_both_legs(day, monkeyp
 @pytest.mark.parametrize('kind', ['manual', 'qualification'])
 def test_prior_work_stops_before_claim(day, kind):
     if kind == 'manual':
-        rr._claim(day.origin, rr.Result('manual', 'claude', True), NS(digest=day.digest))
+        rr._claim(day.origin, rr.Result('manual', 'claude', True), NS(digest=day.digest), manual=True)
     else:
         folder = day.source / 'qualifications'
         folder.mkdir(mode=0o700)

@@ -123,15 +123,15 @@ def _intents(runtime, record):
 
 
 def attempted(runtime, digest):
-    """Prove absence at both spend locations. A read failure cannot clear either path."""
-    for path in (runtime / rr.EVIDENCE / PROGRAM / 'attempts' / f'{digest}.json',
-                 claude_admission.location(runtime, digest)):
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            continue
+    """Prove absence at both spend locations: no rehearsal attempt of the digest under any key, and no admission.
+    A read failure cannot clear either path."""
+    if rr.attempted(runtime, PROGRAM, digest):
         return True
-    return False
+    try:
+        claude_admission.location(runtime, digest).lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _markers(runtime, place, record, files):

@@ -192,11 +192,12 @@ def test_uncertain_attempt_cannot_prove_absence(day, monkeypatch, side, location
     old = strand(day, monkeypatch, 'found')
     next_day(day)
     digest = day.digest if side == 'old' else day.candidate.sha256
-    path = (day.runtime / rr.EVIDENCE / 'claude' / 'attempts' / f'{digest}.json' if location == 'attempts'
+    # The attempts are read as a folder, every key of the digest at once; the admission by its own path.
+    path = (day.runtime / rr.EVIDENCE / 'claude' / 'attempts' if location == 'attempts'
             else day.source / 'qualifications' / digest)
     before = rehearsal_files(day)
     seen = []
-    lstat = Path.lstat
+    lstat, listdir = Path.lstat, rr.os.listdir
 
     def uncertain(target):
         if target == path:
@@ -204,9 +205,18 @@ def test_uncertain_attempt_cannot_prove_absence(day, monkeypatch, side, location
             raise OSError('generated read failure')
         return lstat(target)
 
+    def unlisted(target='.'):
+        if isinstance(target, (str, Path)) and Path(target) == path:  # a folder read by descriptor is not it
+            seen.append(target)
+            raise OSError('generated read failure')
+        return listdir(target)
+
     monkeypatch.setattr(chain, 'advance', unexpected)
     with monkeypatch.context() as patch:
-        patch.setattr(Path, 'lstat', uncertain)
+        if location == 'attempts':
+            patch.setattr(rr.os, 'listdir', unlisted)
+        else:
+            patch.setattr(Path, 'lstat', uncertain)
         step = day.step()
     assert seen and step.action == 'unreadable' and day.read() == old
     assert not identity._path(day.origin, day.candidate).exists()

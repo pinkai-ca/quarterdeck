@@ -621,10 +621,12 @@ def compare(observed: dict, names) -> dict:
 
 
 def rehearse(origin, program: str, candidate: str, baseline: str, *, live: bool = False, root: Path | None = None,
-             invoke=None, now=None, code: Code | None = None, rehearsal=None, deliver=None) -> Result:
+             invoke=None, now=None, code: Code | None = None, rehearsal=None, deliver=None,
+             manual: bool = False) -> Result:
     """Rehearse CANDIDATE beside BASELINE (both manifest digests). Account-free startup always; live turns only
-    with LIVE, and only after both account-free grids passed whole, once per ship and candidate digest, never
-    retried by itself. Returns the result; the report is written and delivered on every path."""
+    with LIVE, and only after both account-free grids passed whole, once per ship, candidate digest and installed
+    code (_claim), never retried by itself: MANUAL is the crew's GO, the one entry that may use a changed key. Returns
+    the result; the report is written and delivered on every path."""
     rehearsal = rehearsal or adapter(program)
     run = datetime.now(UTC).strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(2)
     result = Result(run, program, live, input_limit=getattr(rehearsal, 'INPUT_LIMIT', None))
@@ -640,7 +642,7 @@ def rehearse(origin, program: str, candidate: str, baseline: str, *, live: bool 
                 work = getattr(rehearsal, 'work', None)
                 with work(result) if work else nullcontext():
                     _run(origin, program, candidate, baseline, live, root, invoke, now, code, rehearsal, result,
-                         evidence, gates)
+                         evidence, gates, manual)
             finally:  # still under the lock: the root is swept only by its owner
                 try:
                     result.cleanup['after'] = sweep(root)
@@ -676,7 +678,8 @@ def rehearse(origin, program: str, candidate: str, baseline: str, *, live: bool 
     return result
 
 
-def _run(origin, program, candidate, baseline, live, root, invoke, now, code, rehearsal, result, evidence, gates):
+def _run(origin, program, candidate, baseline, live, root, invoke, now, code, rehearsal, result, evidence, gates,
+         manual=False):
     """The rehearsal itself, inside the owned root: bind, the account-free grids, then the live parts."""
     result.code = asdict(code or bind_code())
     bundles = {'candidate': bind_bundle(origin, program, candidate, rehearsal),
@@ -702,7 +705,7 @@ def _run(origin, program, candidate, baseline, live, root, invoke, now, code, re
     if live:
         if (why := grids_incomplete(result)) is not None:
             raise Refused(f'live turns hold: {why}')
-        gate = LiveGate(origin, rehearsal, result, bundles['candidate'], now)
+        gate = LiveGate(origin, rehearsal, result, bundles['candidate'], now, manual=manual)
         gates.append(gate)
         for side, bundle in bundles.items():
             if side == 'baseline' and not gate.claimed:
@@ -759,12 +762,13 @@ def grids_incomplete(result: Result) -> str | None:
 class LiveGate:
     """What every paid input of a live part passes through. admit(ran): once the adapter has the actual launch, it
     holds unless what runs is exactly the bound bundle, then takes the current preflight (the old sweep quiet, the
-    pool signed in, read at that moment) and, the first time in a run, the candidate digest's one attempt, claimed
-    once per ship and candidate digest (O_EXCL) before any paid input. take(kind): immediately before each paid input,
+    pool signed in, read at that moment) and, the first time in a run, the candidate's one attempt under the installed
+    code's key, claimed (O_EXCL, _claim) before any paid input. take(kind): immediately before each paid input,
     one plain and one tool turn per version at most, four in all, failures included."""
 
-    def __init__(self, origin, rehearsal, result: Result, candidate: Bundle, now):
+    def __init__(self, origin, rehearsal, result: Result, candidate: Bundle, now, *, manual: bool = False):
         self.origin, self.rehearsal, self.result, self.candidate, self.now = origin, rehearsal, result, candidate, now
+        self.manual = manual  # the crew's GO, given outside the code: the one entry that may use a changed key
         self.side = self.bundle = None
         self.started = self.claimed = False
         self.taken: dict[str, set] = {}
@@ -787,7 +791,7 @@ class LiveGate:
         if reading not in ('valid', 'renewable'):
             raise Refused(f'live turns hold: the pool reads {reading}')
         if not self.claimed:
-            _claim(self.origin, self.result, self.candidate)
+            _claim(self.origin, self.result, self.candidate, manual=self.manual)
             self.claimed = True
         self.admitted = True
 
@@ -808,18 +812,196 @@ class LiveGate:
         self.result.paid_turns = self.spent  # reserved before the input, so a failed turn still counts
 
 
-def _claim(origin, result: Result, candidate: Bundle) -> None:
-    """The candidate digest's one live attempt on this ship, claimed exclusively: a cut after it loses the attempt,
-    never repeats it."""
-    attempts = origin.runtime / EVIDENCE / result.program / 'attempts'
-    for folder in (origin.runtime / EVIDENCE, origin.runtime / EVIDENCE / result.program, attempts):
+# -- the live attempt: one per candidate digest and the installed code its verdict rests on --------------------------
+
+ATTEMPTS = 'attempts'  # under EVIDENCE/<program>: <digest>.json (before the key, kept as it is) and <digest>.<key>.json
+SPENT = 'this candidate digest has had its one live attempt on this ship; it is never retried by itself'
+SAME_READER = 'This candidate already had its live attempt with the installed reader'
+UNVERIFIED = "The earlier attempt's reader could not be verified"
+INSTALLED_UNVERIFIED = 'The installed reader could not be verified'
+COMMIT = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+SOURCE = 'src/quarterdeck/'  # where a module lies in a commit of the framework's repository
+
+# The code a program's rehearsal verdict rests on, beside its record readers (harness.reader_stamp.MODULES): shared,
+# the rehearsal itself, the background admission (idle.py) and the registry that keeps each program's own set beside
+# its rehearsal adapter (harness.release_sources.REHEARSAL_VERDICT), so that no program is named outside the harness.
+# A program the rehearsal tests has a set there, or no live attempt.
+VERDICT_COMMON = ('release_rehearsal.py', 'idle.py', 'harness/release_sources.py')
+
+
+def attempt_modules(program: str) -> tuple[str, ...]:
+    """The sorted, unique modules a live attempt's key covers for PROGRAM: its record readers and its verdict's code."""
+    from .harness.reader_stamp import MODULES
+    from .harness.release_sources import REHEARSAL_VERDICT
+    if program not in REHEARSAL_VERDICT or program not in MODULES:
+        raise Refused(INSTALLED_UNVERIFIED)
+    return tuple(sorted({*MODULES[program], *VERDICT_COMMON, *REHEARSAL_VERDICT[program]}))
+
+
+def attempt_key(program: str, files: dict[str, bytes]) -> str:
+    """The key of a set of module bytes, framed as reader_stamp frames its sets (name, NUL, bytes, NUL, in sorted
+    order) with no interpreter, path, sync or time in it. A module missing from FILES holds."""
+    digest = hashlib.sha256()
+    for name in attempt_modules(program):
+        if not isinstance(files.get(name), bytes):
+            raise Refused(INSTALLED_UNVERIFIED)
+        digest.update(name.encode() + b'\0' + files[name] + b'\0')
+    return digest.hexdigest()
+
+
+def installed_key(origin, program: str) -> str:
+    """The key of the ship's installed copy, from its bytes once they are proved to be the package its good recorded
+    proof names; never the code that runs this. A copy pending, unproved, unusable, differing from its recorded digest
+    or missing a module holds, whichever checkout asks."""
+    from . import copy_state, journal_generation
+    runtime = origin.runtime
+    try:
+        data = copy_state.read(runtime)
+        fact = copy_state.current(data)
+        if (data is None or data.get('pending') is not None or fact is None or fact.get('proof') != 'good'
+                or 'instance' not in fact or copy_state.usable(runtime / 'venv', fact) is not None):
+            raise Refused(INSTALLED_UNVERIFIED)
+        package = journal_generation._package(runtime / 'venv')
+        files, digest = {}, hashlib.sha256()
+        for path in sorted(package.rglob('*.py')):  # read once: the digest proved and the key are of the same bytes
+            name = path.relative_to(package).as_posix()
+            files[name] = path.read_bytes()
+            digest.update(name.encode() + b'\0' + files[name] + b'\0')
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError, UnicodeError):
+        raise Refused(INSTALLED_UNVERIFIED) from None
+    if digest.hexdigest() != fact['package_digest']:
+        raise Refused(INSTALLED_UNVERIFIED)
+    return attempt_key(program, files)
+
+
+def commit_key(repository: Path, program: str, commit: str) -> str:
+    """The key of PROGRAM's modules as they stand at COMMIT in the local repository, read from git and never run.
+    A commit or a module git cannot give holds."""
+    import io
+    import tarfile
+    if not COMMIT.fullmatch(commit or ''):
+        raise Refused(UNVERIFIED)
+    names = attempt_modules(program)
+    try:
+        done = subprocess.run(['git', '-C', str(repository), 'archive', '--format=tar', f'{commit}^{{commit}}',
+                               *(SOURCE + name for name in names)], capture_output=True, timeout=60)
+        if done.returncode:
+            raise Refused(UNVERIFIED)
+        files = {}
+        with tarfile.open(fileobj=io.BytesIO(done.stdout)) as archive:
+            for member in archive.getmembers():
+                if member.isfile() and member.name.startswith(SOURCE):
+                    files[member.name[len(SOURCE):]] = archive.extractfile(member).read()
+    except (OSError, subprocess.SubprocessError, tarfile.TarError, ValueError):
+        raise Refused(UNVERIFIED) from None
+    try:
+        return attempt_key(program, files)
+    except Refused:
+        raise Refused(UNVERIFIED) from None
+
+
+def _bounded_json(path: Path):
+    """A private regular file of this user, within FILE_BYTES, as JSON; anything else raises."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > FILE_BYTES:
+            raise ValueError('not a private bounded file')
+        return json.loads(stream.read(FILE_BYTES + 1))
+
+
+def _names_digest(identity: dict, digest: str) -> bool:
+    """Whether a saved candidate identity is DIGEST's: by its manifest digest, or a one-file executable's SHA-256."""
+    return (identity.get('manifest_digest') == digest
+            or identity.get('digest_kind') == 'executable-sha256' and identity.get('executable_sha256') == digest)
+
+
+def legacy_key(origin, program: str, digest: str, *, repository=None) -> str | None:
+    """The key of the attempt made before attempts were keyed, or None where there is none. Its file is read and never
+    changed. Its run's saved result must be this program's live run of this candidate, from an installed copy at a
+    full commit; the key is then that commit's, from local git. Anything missing, unreadable or ambiguous holds."""
+    path = origin.runtime / EVIDENCE / program / ATTEMPTS / f'{digest}.json'
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refused(UNVERIFIED) from None
+    try:
+        claim = _bounded_json(path)
+        run = claim.get('run') if isinstance(claim, dict) else None
+        if not isinstance(run, str) or not LABEL.fullmatch(run) or not isinstance(claim.get('at'), str):
+            raise ValueError('no run')
+        saved = _bounded_json(origin.runtime / EVIDENCE / program / run / 'result.json')
+        code = saved.get('code') if isinstance(saved, dict) else None
+        identity = (((saved.get('versions') or {}).get('candidate') or {}).get('identity')
+                    if isinstance(saved, dict) else None)
+        if (saved.get('run') != run or saved.get('program') != program or saved.get('live') is not True
+                or not isinstance(identity, dict) or not _names_digest(identity, digest)
+                or not isinstance(code, dict) or code.get('kind') != 'installed'
+                or not isinstance(code.get('commit'), str) or not COMMIT.fullmatch(code['commit'])):
+            raise ValueError('not bound')
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError, UnicodeError):
+        raise Refused(UNVERIFIED) from None
+    if repository is None:
+        from .install import source_repo
+        try:
+            repository = source_repo(origin)
+        except (ShipError, OSError):
+            raise Refused(UNVERIFIED) from None
+    return commit_key(repository, program, code['commit'])
+
+
+def _attempt_names(runtime: Path, program: str, digest: str) -> list[str]:
+    """Every entry of the attempts folder that names DIGEST, in any form. A folder that cannot be read raises OSError:
+    it proves nothing absent."""
+    try:
+        names = os.listdir(runtime / EVIDENCE / program / ATTEMPTS)
+    except FileNotFoundError:
+        return []
+    return sorted(name for name in names if name == f'{digest}.json' or name.startswith(f'{digest}.'))
+
+
+def attempted(runtime: Path, program: str, digest: str) -> bool:
+    """Whether any live attempt of this candidate digest stands on the ship, whatever its key: what a daily or other
+    automatic entry holds on. A folder that cannot be read raises OSError, and is never read as no attempt."""
+    return bool(_attempt_names(runtime, program, digest))
+
+
+def _claim(origin, result: Result, candidate: Bundle, *, manual: bool = False) -> None:
+    """The candidate's live attempt under the installed code's key, claimed exclusively before any paid input: a cut
+    after it spends that key, never repeats it, and a rollback to that code finds it again. Automatic entries (the
+    default) hold on any earlier attempt of the digest; only a MANUAL one, the crew's GO, may use a changed key."""
+    digest, program = candidate.digest, result.program
+    attempts = origin.runtime / EVIDENCE / program / ATTEMPTS
+    try:
+        names = _attempt_names(origin.runtime, program, digest)
+    except OSError:
+        raise Refused(UNVERIFIED if manual else SPENT) from None
+    if not manual and names:
+        raise Refused(SPENT)
+    key = installed_key(origin, program)
+    if manual:
+        keyed = re.compile(re.escape(digest) + r'\.[0-9a-f]{64}\.json')
+        if any(name != f'{digest}.json' and not keyed.fullmatch(name) for name in names):
+            raise Refused(UNVERIFIED)
+        if f'{digest}.{key}.json' in names or legacy_key(origin, program, digest) == key:
+            raise Refused(SAME_READER)
+    for folder in (origin.runtime / EVIDENCE, origin.runtime / EVIDENCE / program, attempts):
         folder.mkdir(mode=0o700, exist_ok=True)
     try:
-        fd = os.open(attempts / f'{candidate.digest}.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = os.open(attempts / f'{digest}.{key}.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError:
-        raise Refused('this candidate digest has had its one live attempt on this ship; it is never retried by itself') from None
+        raise Refused(SAME_READER if manual else SPENT) from None
     with os.fdopen(fd, 'w') as stream:
-        json.dump(dict(run=result.run, at=datetime.now(UTC).isoformat(timespec='seconds')), stream)
+        json.dump(dict(run=result.run, at=datetime.now(UTC).isoformat(timespec='seconds'), key=key), stream)
+    if not manual:
+        try:
+            beside = _attempt_names(origin.runtime, program, digest) != [f'{digest}.{key}.json']
+        except OSError:
+            beside = True
+        if beside:
+            raise Refused(SPENT)  # another attempt came beside this one: this key is spent, and nothing is typed
 
 
 def _pool_reading(origin, rehearsal) -> str:

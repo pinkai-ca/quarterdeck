@@ -5,6 +5,24 @@ from datetime import UTC, timedelta
 
 NAMES = ('claude', 'opencode', 'codex')
 REHEARSALS = ('codex', 'claude')  # programs with an adapter for the uncounted release rehearsal (release_rehearsal)
+# The code each program's rehearsal verdict rests on, beside its record readers (reader_stamp.MODULES) and the
+# rehearsal's shared modules (release_rehearsal.VERDICT_COMMON); its live attempt's key frames them all
+# (release_rehearsal.attempt_modules). Codex's are its adapter and the fixed case contract's own files
+# (codex_cases.FILES). Claude's are the registered offline adapter, the bounded adapter and its two-sided verdict, the
+# live cases and their launch, the copy proof that verdict compares, and the qualification's predicates those cases
+# call (the ready composer, the opening hold, the launched arguments) and the door that reads the composer.
+REHEARSAL_VERDICT = {
+    'codex': ('harness/codex_rehearsal.py', 'harness/codex_cases.py', 'harness/codex_program.py',
+              'harness/codex_release.py', 'harness/codex_qualification_diagnostics.py', 'harness/codex_signature.py',
+              'release_qualification.py', 'daily_live.py', 'check.py', 'seat.py', 'door.py', 'ledger.py',
+              'order_attribution.py', 'sandbox.py', 'key_launch.py', 'harness/capabilities.py',
+              'harness/codex_screen_forms.py', 'harness/codex_editor.py', 'harness/codex_linebreak_0177.py',
+              'harness/codex_linebreak_0177_source.py'),
+    'claude': ('harness/claude_rehearsal.py', 'harness/claude_bounded_rehearsal.py',
+               'harness/claude_rehearsal_launch.py', 'harness/claude_rehearsal_identity.py',
+               'harness/claude_qualification_evidence.py', 'harness/claude_qualification.py',
+               'harness/claude_qualification_seat.py', 'door.py'),
+}
 # The Claude release-qualification thread's own attempt lock under program-releases (claude_qualification), held from
 # its preflight to its terminal result, apart from the source's poll lock; and its name in a sync's refusal
 # (release_quiet). Its last folder is made as that thread's first attempt makes it; the ones above it never are.

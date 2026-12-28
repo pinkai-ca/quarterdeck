@@ -36,8 +36,12 @@ def make_bundle(runtime: Path, version: str, text: str = STAND_IN) -> str:
     return digest
 
 
+KEY = 'e' * 64  # the installed code's attempt key in these tests (rr.installed_key; its own tests prove it)
+
+
 @pytest.fixture
-def ship(tmp_path):
+def ship(tmp_path, monkeypatch):
+    monkeypatch.setattr(rr, 'installed_key', lambda origin, program: KEY)
     folder = tmp_path / 'project' / 'ships' / 'example'
     runtime = folder / 'runtime'
     runtime.mkdir(parents=True)

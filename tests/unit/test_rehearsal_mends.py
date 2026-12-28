@@ -17,7 +17,7 @@ import pytest
 
 from quarterdeck import release_rehearsal as rr
 from quarterdeck.harness import codex_rehearsal as cr, rehearsal_jail
-from .test_release_rehearsal import CODE, StandIn, root_of, run, ship, stand_in_invoke  # noqa: F401
+from .test_release_rehearsal import CODE, KEY, StandIn, root_of, run, ship, stand_in_invoke  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -142,7 +142,7 @@ def test_no_paid_input_before_the_launch_is_admitted_and_claimed(ship, tmp_path)
     assert adapter.pool_reads == 0 and not (origin.runtime / rr.EVIDENCE / 'codex' / 'attempts').exists(), (
         'a launch that is not the bound bundle reads no pool and claims nothing')
     gate.admit([bundle.digest])
-    assert (origin.runtime / rr.EVIDENCE / 'codex' / 'attempts' / f'{bundle.digest}.json').is_file()
+    assert (origin.runtime / rr.EVIDENCE / 'codex' / 'attempts' / f'{bundle.digest}.{KEY}.json').is_file()
     gate.take('tool')
     assert result.paid_turns == 1
 

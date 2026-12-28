@@ -325,8 +325,14 @@ def check_owners(runtime: Path, program: str, *, recipients, now=None, owner=Non
 
 
 def attempted(runtime: Path, program: str, digest: str) -> bool:
-    """Whether this candidate's one live attempt on the ship is spent, by a manual or a daily rehearsal alike."""
-    return os.path.lexists(runtime / EVIDENCE / program / 'attempts' / f'{digest}.json')
+    """Whether any live attempt of this candidate stands on the ship, by a manual or a daily rehearsal alike and under
+    any key, a cut one or one an installed mend has since passed included: a daily entry holds on it, and only the
+    crew's manual GO may use a changed key (release_rehearsal._claim). An unreadable folder counts as an attempt."""
+    from .release_rehearsal import attempted as any_attempt
+    try:
+        return any_attempt(runtime, program, digest)
+    except OSError:
+        return True
 
 
 def hold_notice(record):

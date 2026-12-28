@@ -569,7 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--candidate", required=True, metavar="DIGEST", help="the candidate bundle's manifest digest")
     p.add_argument("--baseline", required=True, metavar="DIGEST", help="the bundle to compare it with")
     p.add_argument("--live", action="store_true",
-                   help="also one plain and one tool turn per version on the subscription (spends tokens; once per candidate)")
+                   help="also one plain and one tool turn per version on the subscription (spends tokens; once per candidate and installed reader)")
     p.add_argument("--to", metavar="SEAT", action="append", default=[], help="post the short report to this seat")
     p.add_argument("--re", metavar="ID", help="the message the posted report answers")
     p = verb("daily-live", cmd_daily_live,
@@ -2590,7 +2590,7 @@ def cmd_rehearse(args: argparse.Namespace) -> list[str]:
             for name in args.to:
                 store.new("answer", sender, name, text, re=original.id)
     result = release_rehearsal.rehearse(ship, args.program, args.candidate, args.baseline, live=args.live,
-                                        deliver=deliver)
+                                        deliver=deliver, manual=True)
     args.exit_code = 0 if result.held is None else 1
     return release_rehearsal.report_text(result).rstrip("\n").split("\n")
 

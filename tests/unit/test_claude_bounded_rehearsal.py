@@ -19,6 +19,7 @@ from tests.integration.test_claude_qualification_retry_installed import declare
 from tests.unit.test_claude_qualification import READY, declared_form, staged_world
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+KEY = 'd' * 64  # the installed code's attempt key in the lab (rr.installed_key; its own tests prove it)
 
 
 class Cut(BaseException):
@@ -130,6 +131,7 @@ class Lab:
         patch.setattr(identity.install, 'running_from', lambda path: True)
         patch.setattr(identity.install, 'source_repo', lambda origin: tmp)
         patch.setattr(rr, '_git', self.git)
+        patch.setattr(rr, 'installed_key', lambda origin, program: KEY)
         patch.setattr(rr, 'disposable_root', lambda base=None: self.root)
         patch.setattr(rr, 'sweep_hold', lambda *args: None)
         patch.setattr(releases, '_platform', lambda: 'linux-x64')
@@ -383,7 +385,7 @@ def test_no_use_of_an_unproved_candidate(lab, monkeypatch, problem):
         lab.world.staged.write_bytes(b'x' * len(lab.world.body))
         lab.world.staged.chmod(0o500)
     elif problem == 'prior':
-        rr._claim(lab.origin, rr.Result('manual', 'claude', True), NS(digest=lab.candidate.sha256))
+        rr._claim(lab.origin, rr.Result('manual', 'claude', True), NS(digest=lab.candidate.sha256), manual=True)
     elif problem == 'sweep':
         monkeypatch.setattr(rr, 'sweep_hold', lambda *args: 'due')
     else:
