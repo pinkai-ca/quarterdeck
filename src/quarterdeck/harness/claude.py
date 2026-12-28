@@ -285,21 +285,24 @@ def mixed_remote_input(row) -> bool:
 # - the typed root;
 # - its four root attachments, environment, deferred_tools_delta, mcp_instructions_delta and remote_session_change,
 #   each parented on the row before it;
-# - untimed bookkeeping rows of the measured kinds;
+# - the untimed bookkeeping rows, in their measured order and number (PHONE_BOOKKEEPING), each of this session in a
+#   form the reader already knows;
 # - the turn's root system bridge_status, parented on the last attachment;
 # - the mixed row;
 # - right after it, the turn's root assistant row, parented on that bridge_status.
 # Every timed row of it is root, of this literal release and session, and carries a zoned time; the attachments are
 # dated before the root (a 2.1.331 trait), so their order in time is not read, only that none is after the bound.
 # The input is dated at that assistant row, the latest it can have come. Its event id is then known, so a later
-# compaction snapshot of the same session restating only that input is no new input. Nothing else reads this: the
+# compaction snapshot of the same session whose one Remote Control input is that one, beside measured snapshot items
+# only, is no new input (_phone_input_restated). Nothing else reads this: the
 # reader's state, its holds, receipts, consumption, restart, wake, compaction, opening and handoff are unchanged, and
 # the mixed row stays held there under MIXED_REMOTE_INPUT. Any other row, order, parent, release, session or time in
 # that stretch, a resume or a new prompt in it, or a second mixed row, leaves the quiet time unknown, as before.
 PHONE_INPUT_VERSION = '2.1.331'
 PHONE_ATTACHMENTS = ('environment', 'deferred_tools_delta', 'mcp_instructions_delta', 'remote_session_change')
-PHONE_UNTIMED = frozenset({'data-flow-incomplete', 'last-prompt', 'custom-title', 'agent-name', 'mode',
-                           'permission-mode', 'session-owner', 'atis-latch', 'history-suppression', 'bridge-session'})
+# The untimed bookkeeping between the last attachment and the bridge_status, in its measured order and number.
+PHONE_BOOKKEEPING = ('data-flow-incomplete', 'last-prompt', 'custom-title', 'agent-name', 'mode', 'permission-mode',
+                     'session-owner', 'atis-latch', 'history-suppression', 'bridge-session', 'bridge-session')
 
 
 def _phone_row(row, session: str, kind: str):
@@ -331,6 +334,26 @@ def _phone_attachment(row, session: str, kind: str, parent: str):
     return None
 
 
+def _phone_bookkeeping(row, session: str, kind: str):
+    """One untimed bookkeeping row of the stretch, of this kind and session, in a form the reader already knows: its
+    exact keys, so no time, version, id or parent. Field values the measurement did not read are not required. Its
+    time, for the one kind that carries one (history-suppression's own), or True; None where it is not that row."""
+    if not isinstance(row, dict) or row.get('type') != kind or row.get('sessionId') != session:
+        return None
+    if kind == 'data-flow-incomplete':
+        known = row.keys() == {'type', 'v', 'sessionId', 'codes'} and data_flow_metadata(row)
+    elif kind == 'last-prompt':
+        known = isinstance(row.get('leafUuid'), str) and _refresh_bookkeeping(row, session, row['leafUuid'])
+    elif kind in _REFRESH_METADATA_FIELDS:  # its fields, each text, whatever the text
+        fields = _REFRESH_METADATA_FIELDS[kind]
+        known = row.keys() == fields | {'type', 'sessionId'} and all(isinstance(row[field], str) for field in fields)
+    elif kind == HISTORY_SUPPRESSION:
+        return dated_row(when(row['ts']), dict(timestamp=row['ts'])) if _history_suppression(row) else None
+    else:  # the bridge pointer, in either measured form
+        known = _refresh_bookkeeping(row, session, None)
+    return True if known else None
+
+
 def _phone_bridge(row, session: str, parent: str):
     at = _phone_row(row, session, 'system')
     return at if at is not None and row.get('subtype') == 'bridge_status' and row.get('parentUuid') == parent else None
@@ -354,11 +377,22 @@ def _phone_event(row):
     return None
 
 
+def _phone_input_restated(row, session: str, dated: set[str]) -> bool:
+    """A compaction snapshot of the session, in _compaction_remote_input's measured form, whose one Remote Control
+    input is one a measured mixed row dated at its bound (DATED). Two inputs, the same one twice, or one with another
+    id is not this rule's; the counted inputs keep their own rule (_remote_input_restated), unchanged."""
+    if not ('snapshot' in row and row.get('sessionId') == session and _compaction_remote_input(row)):
+        return False
+    inputs = [item for item in row['records'] if _data_flow_event(item, ('RemoteControlInput',))]
+    return len(inputs) == 1 and inputs[0]['event_id'] in dated
+
+
 def _phone_bounds(rows, session: str) -> dict:
     """Each measured mixed row's line, with its bound's time and its event id, in one forward pass that holds only the
     stretch it is in. A row that does not continue the measured stretch ends it; a mixed row is in the result only
     where it closes a whole stretch and the next row is its bound. Never raises: what it cannot read is absent."""
     bounds = {}
+    bridge_stage = len(PHONE_ATTACHMENTS) + len(PHONE_BOOKKEEPING)  # the stage of the bridge_status
     stretch = None  # the measured stretch so far: its stage, the last parent, its uuids and its times
     for line, row in rows:
         opened = _phone_root(row, session)
@@ -370,13 +404,20 @@ def _phone_bounds(rows, session: str) -> dict:
         stage, parent, step = stretch['stage'], stretch['parent'], None
         if stage < len(PHONE_ATTACHMENTS):
             step = _phone_attachment(row, session, PHONE_ATTACHMENTS[stage], parent)
-        elif stage == len(PHONE_ATTACHMENTS):
-            if isinstance(row, dict) and row.get('type') in PHONE_UNTIMED and 'timestamp' not in row:
-                continue  # measured untimed bookkeeping: not in the chain, no time
+        elif stage < bridge_stage:
+            noted = _phone_bookkeeping(row, session, PHONE_BOOKKEEPING[stage - len(PHONE_ATTACHMENTS)])
+            if noted is None:
+                stretch = None  # another kind, order, number, session or form ends the stretch
+            else:
+                stretch['stage'] = stage + 1
+                if noted is not True:  # the suppression note's own time: never after the bound
+                    stretch['latest'] = max(stretch['latest'], noted)
+            continue
+        elif stage == bridge_stage:
             step = _phone_bridge(row, session, parent)
             if step is not None and not stretch['opened'] <= step:
                 step = None
-        elif stage == len(PHONE_ATTACHMENTS) + 1:
+        elif stage == bridge_stage + 1:
             event = (_phone_event(row) if isinstance(row, dict) and row.get('type') == 'data-flow-records'
                      and row.get('sessionId') == session else None)
             if event is not None:
@@ -394,7 +435,7 @@ def _phone_bounds(rows, session: str) -> dict:
             continue
         stretch['uuids'].add(row['uuid'])
         stretch.update(stage=stage + 1, parent=row['uuid'], latest=max(stretch['latest'], step))
-        if stage == len(PHONE_ATTACHMENTS):
+        if stage == bridge_stage:
             stretch['bridged'] = step
     return bounds
 
@@ -2685,9 +2726,9 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
                         continue
                     if _remote_input_restated(row, session, counted):
                         continue
-                    if (phone_counted and version == PHONE_INPUT_VERSION
-                            and _remote_input_restated(row, session, counted | phone_counted)):
-                        continue  # a compaction snapshot restating a measured mixed row's input, already dated
+                    if phone_counted and version == PHONE_INPUT_VERSION and _phone_input_restated(row, session,
+                                                                                                 phone_counted):
+                        continue  # a compaction snapshot restating one measured mixed row's input, already dated
                     flagged = _marked_bookkeeping(row, session)
                     if flagged is not None and (data_flow_metadata(flagged)
                                                 or _remote_input_restated(flagged, session, counted)):

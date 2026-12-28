@@ -4,10 +4,11 @@ add nothing.
 Measured by structure on one desk record (Claude Code 2.1.331, 27 Dec 2026). The mixed row (one Remote Control input,
 then one response) closes one unbroken stretch: a typed root prompt; its four root attachments, environment,
 deferred_tools_delta, mcp_instructions_delta and remote_session_change, each parented on the row before it and dated
-before the root; untimed bookkeeping rows of measured kinds; the turn's root bridge_status, parented on the last
-attachment; the mixed row; and right after it the turn's root assistant row, parented on that bridge_status. Three
-later compaction snapshots of the same session each restate that one input alone. The quiet reading dates the input
-at the bound and reads those restatements as no new input. The reader's state, its holds and receipts are unchanged:
+before the root; the untimed bookkeeping rows in their measured order and number; the turn's root bridge_status,
+parented on the last attachment; the mixed row; and right after it the turn's root assistant row, parented on that
+bridge_status. Three later compaction snapshots of the same session each restate that one input alone. The quiet
+reading dates the input at the bound and reads those restatements as no new input; a snapshot with that input twice,
+or beside another id, stays unknown. The reader's state, its holds and receipts are unchanged:
 the mixed row stays held under MIXED_REMOTE_INPUT there. Any other row, order, parent, release, session, time or id
 leaves the quiet time unknown, as before, as a ValueError and never another exception. Rows are synthetic and recreate
 only measured structure.
@@ -26,13 +27,24 @@ from tests.unit.test_claude_data_flow_metadata import REMOTE_INPUT, RESPONSE
 SESSION, VERSION = 'synthetic-session', '2.1.331'
 AT = datetime(2032, 6, 7, 8, 9, tzinfo=timezone.utc)
 OTHER_EVENT = dict(REMOTE_INPUT, event_id='event_00000000-0000-4000-8000-000000000099')
-# The bookkeeping rows written between the attachments and the bridge_status: measured kinds, no time, in the forms
-# the other synthetic records of these readers use.
-BOOKKEEPING = [('last-prompt', dict(lastPrompt='Synthetic', leafUuid='phone-root')),
-               ('custom-title', dict(customTitle='Synthetic')), ('agent-name', dict(agentName='Synthetic')),
-               ('mode', dict(mode='normal')), ('permission-mode', dict(permissionMode='bypassPermissions')),
-               ('session-owner', dict(accountUuid='synthetic', organizationUuid='synthetic')),
-               ('atis-latch', dict(atis='synthetic'))]
+
+
+# The bookkeeping rows written between the attachments and the bridge_status, in their measured order and number, each
+# in a form the reader already knows (the field values are synthetic: the measurement read kinds and order, not them).
+def bookkeeping():
+    def meta(kind, **fields):
+        return dict(type=kind, sessionId=SESSION, **fields)
+
+    pointer = meta('bridge-session', bridgeSessionId='synthetic-bridge', lastSequenceNum=0,
+                   ownerAccountUuid='synthetic-account', ownerOrganizationUuid='synthetic-organization')
+    return [dict(type='data-flow-incomplete', v=1, sessionId=SESSION, codes=[1]),
+            meta('last-prompt', lastPrompt='Synthetic', leafUuid='phone-root'),
+            meta('custom-title', customTitle='Synthetic'), meta('agent-name', agentName='Synthetic'),
+            meta('mode', mode='normal'), meta('permission-mode', permissionMode='bypassPermissions'),
+            meta('session-owner', accountUuid='synthetic', organizationUuid='synthetic'),
+            meta('atis-latch', atis='synthetic'),
+            meta('history-suppression', ts=stamp(-1), cause='migration'),
+            pointer, dict(pointer)]
 
 
 def stamp(second):
@@ -64,7 +76,7 @@ def turn(start=0, name='phone', parent=None):
     rows = [typed(start, f'{name}-root', parent)]
     for kind in claude.PHONE_ATTACHMENTS:
         rows.append(row('attachment', start - 0.5, f'{name}-{kind}', rows[-1]['uuid'], attachment={'type': kind}))
-    rows += [dict(type=kind, sessionId=SESSION, **values) for kind, values in BOOKKEEPING]
+    rows += bookkeeping()
     bridge = row('system', start + 1, f'{name}-bridge', rows[len(claude.PHONE_ATTACHMENTS)]['uuid'],
                  subtype='bridge_status')
     answer = row('assistant', start + 2, f'{name}-answer', bridge['uuid'], message=dict(
@@ -221,6 +233,38 @@ def near_miss(fault):
         rows.insert(bridge_at, dict(type='summary', sessionId=SESSION, summary='Synthetic'))
     elif fault == 'timed-bookkeeping':
         rows[bridge_at - 1] = dict(rows[bridge_at - 1], timestamp=stamp(0.8))
+    elif fault in ('bookkeeping-missing', 'bookkeeping-reordered', 'bookkeeping-extra', 'bridge-session-other-session',
+                   'suppression-malformed', 'suppression-unzoned', 'suppression-after-bound',
+                   'bookkeeping-unhashable-kind',
+                   'bookkeeping-with-version', 'bookkeeping-extra-field', 'bookkeeping-other-session'):
+        first = 1 + len(claude.PHONE_ATTACHMENTS)  # the first bookkeeping row
+        kept = rows[first:bridge_at]
+        if fault == 'bookkeeping-missing':
+            rows.remove(kept[3])
+        elif fault == 'bookkeeping-reordered':
+            rows[first + 2], rows[first + 3] = rows[first + 3], rows[first + 2]
+        elif fault == 'bookkeeping-extra':
+            rows.insert(bridge_at, dict(kept[-1]))  # a third bridge pointer
+        elif fault == 'bridge-session-other-session':
+            kept[-1]['sessionId'] = 'other-session'
+        elif fault == 'suppression-malformed':
+            kept[8]['cause'] = 'synthetic-other-cause'
+        elif fault == 'suppression-unzoned':
+            kept[8]['ts'] = stamp(-1).split('+')[0]
+        elif fault == 'suppression-after-bound':
+            kept[8]['ts'] = stamp(2.5)
+        elif fault == 'bookkeeping-unhashable-kind':
+            kept[4]['type'] = ['mode']
+        elif fault == 'bookkeeping-with-version':
+            kept[2]['version'] = VERSION
+        elif fault == 'bookkeeping-extra-field':
+            kept[5]['synthetic'] = 'field'
+        else:
+            kept[0]['sessionId'] = 'other-session'
+    elif fault == 'snapshot-duplicate-input':
+        rows[-1] = dict(snapshot(), records=[REMOTE_INPUT, REMOTE_INPUT])
+    elif fault == 'snapshot-input-and-another-id':
+        rows[-1] = dict(snapshot(), records=[REMOTE_INPUT, OTHER_EVENT])
     elif fault == 'notice-root':
         root.update(origin={'kind': 'task-notification', 'producer': 'session-task', 'runId': 'run'},
                     promptSource='system', turnOrigin='task_notification', rowSource='recorded')
@@ -249,9 +293,15 @@ FAULTS = ['snapshot-other-id', 'snapshot-before-input', 'snapshot-other-session'
           'attachment-missing', 'attachment-duplicated', 'attachments-reordered', 'attachment-parent',
           'attachment-session', 'attachment-release', 'attachment-repeats-an-id', 'unmeasured-untimed-row',
           'timed-bookkeeping', 'notice-root', 'resume-in-the-stretch', 'resume-before-bound',
-          'new-prompt-in-the-stretch', 'no-row-after', 'projected-release']
+          'new-prompt-in-the-stretch', 'no-row-after', 'projected-release', 'bookkeeping-missing',
+          'bookkeeping-reordered',
+          'bookkeeping-extra', 'bridge-session-other-session', 'suppression-malformed', 'suppression-unzoned',
+          'suppression-after-bound', 'bookkeeping-with-version',
+          'bookkeeping-extra-field', 'bookkeeping-other-session', 'snapshot-duplicate-input',
+          'snapshot-input-and-another-id']
 # Faults in the snapshots alone: the input keeps its bound, and a restatement that is not its own is unknown.
-SNAPSHOT_FAULTS = {'snapshot-other-id', 'snapshot-before-input', 'snapshot-other-session', 'plain-repeat-of-the-event'}
+SNAPSHOT_FAULTS = {'snapshot-other-id', 'snapshot-before-input', 'snapshot-other-session', 'plain-repeat-of-the-event',
+                   'snapshot-duplicate-input', 'snapshot-input-and-another-id'}
 
 
 @pytest.mark.parametrize('fault', FAULTS)
@@ -271,3 +321,8 @@ def test_a_malformed_user_message_anywhere_is_passed_over_by_the_walk(message):
     assert len(bounds(rows)) == 1
     assert len(bounds([None, 'not a row', *rows])) == 1  # rows that are not objects are passed over
     assert bounds([7, 'not a row', None]) == {}
+
+
+def test_a_bookkeeping_row_of_an_unhashable_kind_ends_the_stretch_without_raising():
+    """The walk compares a kind by equality alone; what the other readers make of such a row is theirs."""
+    assert bounds(near_miss('bookkeeping-unhashable-kind')) == {}
