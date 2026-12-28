@@ -18,7 +18,7 @@ from quarterdeck.harness import reader_stamp, synthetic_record
 from quarterdeck.service import Service
 from . import record_resume_worker
 from .test_accounting_scoped_replay import all_rows, append_turn, completion_clock, completion_rows
-from .test_accounting_slices import finish, two_seats
+from .test_accounting_slices import declare, finish, two_seats
 
 
 class Observed(Driver):
@@ -177,7 +177,7 @@ def test_restart_with_committed_records_and_unfinished_catchup(tmp_path, monkeyp
             keys = record_resume_worker.prior_keys()
             initial.setattr(reader_stamp, 'readers', lambda root=None: keys)
         svc, first, path, other, writer = two_seats(tmp_path, monkeypatch)
-        svc.ship.file.write_text('[ship]\nname="synthetic"\ncode="checkout"\n')
+        declare(svc.ship, first.name, other.name, write=True)  # the file declares both seats the service holds
         seats = [first, other]
         epoch = svc.accounting_epoch
         book = svc.ledger
