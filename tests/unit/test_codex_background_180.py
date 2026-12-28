@@ -5,9 +5,10 @@ the resting composer with no terminal before the first input, with two and then 
 ended, and after both ended. Counting from zero: rows 37 to 41 and 43 blank; identical rules on rows 44 and 46
 around the placeholder on row 45; the status on row 47, indented and 77 cells, not in the standard status form; its
 wrapped tail on row 48, indented (11 cells before the first turn, 34 after it, and 35 at the ordinary rehearsal's
-live rest of the same candidate); and the last row, 49, indented, of 79 cells. Only row 42 differed: an indented row
-of 19 cells before the first input, which names no terminal; the whole count row for two, then one; and blank once
-both had ended. Every text below is generated to that structure.
+live rest of the same candidate); and the last row, 49, indented, of 79 cells. Row 42 differed in form: an indented
+row of 19 cells before the first input, which names no terminal; the whole count row for two, then one; and blank once
+both had ended. Row 48, the status's wrapped tail, differed in length alone. Every text below is generated to that
+structure.
 """
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -261,6 +262,63 @@ def test_a_real_count_is_never_lifted_on_another_launch():
     assert found.dimension == 'tools-unknown' and state.pending_tools is None
     state, found, _ = second(text(TWO), launch_pid=4243)
     assert found.dimension == 'tools-unknown' and state.pending_tools is None
+
+
+# -- unmeasurable widths, masked activity and queue rows: unknown, never an exception or a tail -------------------
+
+ACCENT = 'e\u0301'  # a decomposed accent: its width is not established (types._cells reads None)
+REST_AND_COUNT = [(INITIAL, 'initial'), ('', 'ended'), (TWO, 'counted'), (ONE, 'counted')]
+
+
+@pytest.mark.parametrize(('row', 'tail'), REST_AND_COUNT, ids=['initial', 'ended', 'two', 'one'])
+@pytest.mark.parametrize('where', ['continuation', 'status', 'last'])
+def test_an_unmeasurable_width_is_unknown(row, tail, where):
+    options = dict(tail=TAILS[tail])
+    if where == 'continuation':
+        options['tail'] = TAILS[tail] + ACCENT
+    elif where == 'status':
+        options['status'] = STATUS[:-2] + ACCENT
+    else:
+        options['last'] = LAST[:-2] + ACCENT
+    assert _cells(options.get('tail') if where == 'continuation' else options.get(where)) is None
+    assert codex._background_180_form(rows(row, **options)) == (None, where if where == 'status' else
+                                                                 'last-row' if where == 'last' else 'continuation')
+    screen = door(text(row, **options))
+    assert type(screen) is not forms.BackgroundCapture and NATIVE.background(screen, VERSION) is None
+
+
+MASKED = {
+    'box row with the interrupt marker': '› generated (13s • esc to interrupt)',
+    'box row with an elapsed time alone': '› generated (5s)',
+    'status row with an elapsed time': '  GPT-6.2-Sol high · ~/generated (1m 05s)',
+    'status row with the interrupt marker': '  GPT-6.2-Sol high · ~/generated · esc to interrupt',
+}
+
+
+@pytest.mark.parametrize(('row', 'tail'), REST_AND_COUNT, ids=['initial', 'ended', 'two', 'one'])
+@pytest.mark.parametrize('marker', MASKED.values(), ids=MASKED.keys())
+def test_activity_is_found_whatever_class_the_row_takes_first(row, tail, marker):
+    assert codex._observed_class(marker) in ('box', 'status')  # an earlier class than activity
+    assert codex._background_180_form(rows(row, tail=TAILS[tail], transcript=marker)) == (None, 'activity')
+    screen = door(text(row, tail=TAILS[tail], transcript=marker))
+    assert type(screen) is not forms.BackgroundCapture and NATIVE.background(screen, VERSION) is None
+
+
+QUEUE_ROWS = {
+    'a preview header': '  Queued follow-up inputs',
+    'another preview header': '  Messages to be submitted at end of turn',
+    'a preview item': '  ↳ generated follow-up',
+    'the queue hint': codex.QUEUE_HINT,
+}
+
+
+@pytest.mark.parametrize(('row', 'tail'), REST_AND_COUNT, ids=['initial', 'ended', 'two', 'one'])
+@pytest.mark.parametrize('queued', QUEUE_ROWS.values(), ids=QUEUE_ROWS.keys())
+def test_a_queue_row_is_never_the_status_tail(row, tail, queued):
+    assert codex._observed_class(queued) == 'indented-2' and 1 <= _cells(queued[2:]) <= 78
+    assert codex._background_180_form(rows(row, tail=queued)) == (None, 'continuation')
+    screen = door(text(row, tail=queued))
+    assert type(screen) is not forms.BackgroundCapture and NATIVE.background(screen, VERSION) is None
 
 
 def test_the_version_is_a_measured_rest_version():

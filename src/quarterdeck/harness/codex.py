@@ -1864,14 +1864,22 @@ def _background_180_form(lines: list[str]) -> tuple[str | None, str]:
     # The status as far as measured: the composer's own status row, no fast tier, classed indented and 77 cells.
     if not found or found.group(3) or _observed_class(status) != 'indented-2' or _cells(status) != STATUS_180_CELLS:
         return None, 'status'
+    from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
     least, most = CONTINUATION_180_CONTENT
+    content = _cells(continuation[2:])  # None where a grapheme's width is not established: unknown, never a tail
     if (_observed_class(continuation) != 'indented-2' or _COMPOSER_STATUS.match(continuation)
-            or continuation[2:].startswith('•') or not least <= _cells(continuation[2:]) <= most):
+            or continuation[2:].startswith('•') or content is None or not least <= content <= most):
         return None, 'continuation'  # an activity row never stands in the status area, marked or not
+    # The program's queue preview, its items and its queue hint are never read as the status's tail. No reading shows
+    # one there; each is refused by name rather than passing as an ordinary indented row.
+    if (any(header in continuation for header in CODEX_PREVIEW) or continuation[2:].lstrip().startswith(CODEX_ITEM)
+            or QUEUE_HINT.strip() in continuation):
+        return None, 'continuation'
     if (_observed_class(last) != 'indented-2' or _COMPOSER_STATUS.match(last)
             or _cells(last) != LAST_180_CELLS):
         return None, 'last-row'
-    if any(_observed_class(row) == 'activity' for row in lines):
+    # Every row, whatever class it would take first (a status, a box, a placeholder): no class masks the markers.
+    if any('esc to interrupt' in row or ACTIVITY_ELAPSED.search(row) for row in lines):
         return None, 'activity'
     # Measured: no count fragment and no 'background terminal' anywhere else. The transcript's own words are free
     # text, the typed order's among them, so nothing more is asked of it.
