@@ -380,3 +380,70 @@ def test_the_crew_delivery_pass_is_the_one_caller_that_hands_its_waiting_list():
     source = inspect.getsource(service.Service.deliveries)
     assert source.count('self.needs_human(seat, waiting=waiting)') == 1
     assert inspect.getsource(service).count('waiting=waiting)') == 1
+
+
+def test_the_service_pass_tells_at_the_bound_with_no_new_wait_logged_and_nothing_arriving(yard, monkeypatch):
+    """Through the crew delivery pass itself, as on the day that asked for this case: each message's wait is logged
+    once, when it is first withheld; the door stays closed for a reason that clears by time; nothing new arrives and
+    no further wait is logged; and the bound still tells the systems seat once, on an ordinary pass."""
+    from quarterdeck import (auth_failure, box_text_frames, delivery_hold, delivery_wait, pending, program_rollout,
+                             seat_exit, signed_out, turn_failure, unconfirmed_alert)
+    frame = 'a generated closed frame'
+
+    class FakeDoor:  # the same closed screen on every pass: nothing changes, so no withheld message is due again
+        def __init__(self, seat):
+            self.capture_failed = self.capture_busy = False
+
+        def human_obstruction(self):
+            return UNKNOWN_ACTIVITY, None
+
+        def screen(self):
+            return SimpleNamespace(text=frame)
+
+    seat, logged, delivered = yard.seat(), [], []
+
+    def withhold(seat, pending):  # the door's withholding, as the delivery records it
+        for message in pending:
+            delivered.append(message.id)
+            yard.svc.withheld[(message.id, seat.name)] = frame
+            delivery_wait.note(yard.svc, seat.name, message, 'activity unknown')
+
+    monkeypatch.setattr(service, 'seats', lambda *a: [seat])
+    monkeypatch.setattr(service, 'Door', FakeDoor)
+    monkeypatch.setattr(Seat, 'is_up', property(lambda self: True))  # the seat is up, so the door is what holds it
+    monkeypatch.setattr(yard.svc, 'deliver', withhold)
+    monkeypatch.setattr(yard.svc, 'log', lambda event, *a, **fields: logged.append((event, fields.get('seat'))))
+    monkeypatch.setattr(seat_exit, 'observe', lambda service, seat: None)
+    monkeypatch.setattr(delivery_hold, 'settle_expiry', lambda service, name: None)
+    monkeypatch.setattr(program_rollout, 'launch_held', lambda seat, **kw: None)
+    monkeypatch.setattr(program_rollout, 'fresh_start_hold', lambda seat: None)
+    monkeypatch.setattr(turn_failure, 'error_hold', lambda seat: None)
+    monkeypatch.setattr(auth_failure, 'status', lambda seat: None)
+    monkeypatch.setattr(auth_failure, 'waiting', lambda authentication: False)
+    monkeypatch.setattr(pending, 'detached', lambda seat: {})
+    monkeypatch.setattr(unconfirmed_alert, 'step', lambda service, seat, detached: None)
+    monkeypatch.setattr(signed_out, 'observe', lambda service, seat, why: None)
+    monkeypatch.setattr(box_text_frames, 'keep', lambda *a: None)
+
+    def walk(seconds):
+        yard.clock[0] = at(seconds)
+        yard.deferred.clear()
+        service.Service.deliveries(yard.svc)
+
+    first = yard.send(0)
+    walk(0)
+    second = yard.send(30)
+    walk(30)  # the second message's wait: the last one ever logged here
+    waits = [entry for entry in logged if entry == ('delivery-wait', 'worker-1')]
+    assert delivered == [first.id, second.id] and len(waits) == 2
+    for seconds in (31, 120, 450, 899):  # nothing arrives, nothing is typed and no wait is logged again
+        walk(seconds)
+        assert yard.reports() == [] and any(due is not None for due in yard.deferred)  # woken at the bound
+    walk(900)
+    walk(960)
+    walk(1200)
+    (to, body), = yard.reports()
+    assert to == 'sentry' and body.startswith(dw.PREFIX + 'worker-1 over 15 minutes')
+    assert 'current activity unknown' in body and '2 messages waiting, the oldest 15 minutes old' in body
+    assert delivered == [first.id, second.id] and [e for e in logged if e[0] == 'delivery-wait'] == waits
+    assert {m.id for m in yard.svc.store.all() if m.sender == 'captain'} == {first.id, second.id}  # nothing arrived
