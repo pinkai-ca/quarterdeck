@@ -280,41 +280,69 @@ def mixed_remote_input(row) -> bool:
 
 
 # For the quiet time alone (person_inputs), measured on one desk record of Claude Code 2.1.331 (27 Dec 2026, by
-# structure): the mixed row (mixed_remote_input), exactly one Remote Control input then one response, sits inside a
-# root turn opened by a typed prompt, right after that turn's root system bridge_status (the latest timed row before
-# it), and its next timed row is the turn's root assistant row parented on that bridge_status. The input is dated at
-# that assistant row, the latest it can have come. Its event id is then known, so a later compaction snapshot of the
-# same session restating only that input is no new input. Nothing else reads this: the reader's state, its holds,
-# receipts, consumption, restart, wake, compaction, opening and handoff are unchanged, and the mixed row stays held
-# there under MIXED_REMOTE_INPUT. Only this literal release and this place, with no resume between the root and the
-# bound; any other leaves the quiet time unknown, as before.
+# structure): the mixed row (mixed_remote_input), exactly one Remote Control input then one response, closes one
+# unbroken stretch of rows that opens with a typed root prompt. In order, with nothing else between:
+# - the typed root;
+# - its four root attachments, environment, deferred_tools_delta, mcp_instructions_delta and remote_session_change,
+#   each parented on the row before it;
+# - untimed bookkeeping rows of the measured kinds;
+# - the turn's root system bridge_status, parented on the last attachment;
+# - the mixed row;
+# - right after it, the turn's root assistant row, parented on that bridge_status.
+# Every timed row of it is root, of this literal release and session, and carries a zoned time; the attachments are
+# dated before the root (a 2.1.331 trait), so their order in time is not read, only that none is after the bound.
+# The input is dated at that assistant row, the latest it can have come. Its event id is then known, so a later
+# compaction snapshot of the same session restating only that input is no new input. Nothing else reads this: the
+# reader's state, its holds, receipts, consumption, restart, wake, compaction, opening and handoff are unchanged, and
+# the mixed row stays held there under MIXED_REMOTE_INPUT. Any other row, order, parent, release, session or time in
+# that stretch, a resume or a new prompt in it, or a second mixed row, leaves the quiet time unknown, as before.
 PHONE_INPUT_VERSION = '2.1.331'
+PHONE_ATTACHMENTS = ('environment', 'deferred_tools_delta', 'mcp_instructions_delta', 'remote_session_change')
+PHONE_UNTIMED = frozenset({'data-flow-incomplete', 'last-prompt', 'custom-title', 'agent-name', 'mode',
+                           'permission-mode', 'session-owner', 'atis-latch', 'history-suppression', 'bridge-session'})
 
 
-def _phone_root(row, session: str) -> bool:
-    """The typed prompt that opens the turn the measured mixed row sits in."""
-    message = row.get('message') if isinstance(row, dict) else None
-    return (row.get('type') == 'user' and row.get('isSidechain') is False and row.get('sessionId') == session
-            and row.get('version') == PHONE_INPUT_VERSION and row.get('origin') == {'kind': 'human'}
-            and row.get('promptSource') == 'typed' and row.get('turnOrigin') == 'human'
-            and isinstance(message, dict) and isinstance(message.get('content'), str))
+def _phone_row(row, session: str, kind: str):
+    """A root row of the measured stretch: its kind, release and session, its own uuid, and its zoned time, or None."""
+    if not (isinstance(row, dict) and row.get('type') == kind and row.get('isSidechain') is False
+            and row.get('sessionId') == session and row.get('version') == PHONE_INPUT_VERSION
+            and isinstance(row.get('uuid'), str) and bool(row['uuid'])):
+        return None
+    return dated_row(when(row.get('timestamp')), row)  # an unzoned or malformed time is no time
 
 
-def _phone_bridge(row, session: str) -> bool:
-    """The turn's root bridge_status that the measured mixed row follows."""
-    return (isinstance(row, dict) and row.get('type') == 'system' and row.get('subtype') == 'bridge_status'
-            and row.get('isSidechain') is False and row.get('sessionId') == session
-            and row.get('version') == PHONE_INPUT_VERSION and isinstance(row.get('uuid'), str) and bool(row['uuid'])
-            and dated_row(when(row.get('timestamp')), row) is not None)
+def _phone_root(row, session: str):
+    """The typed prompt that opens the stretch, and its time, or None."""
+    at = _phone_row(row, session, 'user')
+    message = row.get('message') if at is not None else None
+    if (at is not None and row.get('origin') == {'kind': 'human'} and row.get('promptSource') == 'typed'
+            and row.get('turnOrigin') == 'human' and isinstance(message, dict)
+            and isinstance(message.get('content'), str)):
+        return at
+    return None
+
+
+def _phone_attachment(row, session: str, kind: str, parent: str):
+    at = _phone_row(row, session, 'attachment')
+    attachment = row.get('attachment') if at is not None else None
+    if (at is not None and row.get('parentUuid') == parent and isinstance(attachment, dict)
+            and attachment.get('type') == kind):
+        return at
+    return None
+
+
+def _phone_bridge(row, session: str, parent: str):
+    at = _phone_row(row, session, 'system')
+    return at if at is not None and row.get('subtype') == 'bridge_status' and row.get('parentUuid') == parent else None
 
 
 def _phone_answer(row, session: str, parent: str):
-    """The bound: the turn's root assistant row parented on that bridge_status, its time, or None."""
-    if not (isinstance(row, dict) and row.get('type') == 'assistant' and row.get('isSidechain') is False
-            and row.get('sessionId') == session and row.get('version') == PHONE_INPUT_VERSION
-            and row.get('parentUuid') == parent and isinstance(row.get('uuid'), str) and bool(row['uuid'])):
-        return None
-    return dated_row(when(row.get('timestamp')), row)
+    """The bound: the turn's root assistant row parented on that bridge_status, and its time, or None."""
+    at = _phone_row(row, session, 'assistant')
+    message = row.get('message') if at is not None else None
+    if at is not None and row.get('parentUuid') == parent and isinstance(message, dict):
+        return at
+    return None
 
 
 def _phone_event(row):
@@ -327,37 +355,47 @@ def _phone_event(row):
 
 
 def _phone_bounds(rows, session: str) -> dict:
-    """Each measured mixed row's line, with its bound's time and its event id, in one forward pass (and, for each such
-    row, the few rows up to its next timed one). A row out of its measured place is absent and stays unknown."""
+    """Each measured mixed row's line, with its bound's time and its event id, in one forward pass that holds only the
+    stretch it is in. A row that does not continue the measured stretch ends it; a mixed row is in the result only
+    where it closes a whole stretch and the next row is its bound. Never raises: what it cannot read is absent."""
     bounds = {}
-    timed = root = None  # the latest timed row, and the latest prompt with string content, by index
-    crossed = False  # a turn end or a resume since that prompt
-    for index, (line, row) in enumerate(rows):
-        if not isinstance(row, dict):
-            timed = root = None
+    stretch = None  # the measured stretch so far: its stage, the last parent, its uuids and its times
+    for line, row in rows:
+        opened = _phone_root(row, session)
+        if opened is not None:  # a typed root starts a stretch; inside one, it also ends the one before
+            stretch = dict(stage=0, parent=row['uuid'], uuids={row['uuid']}, opened=opened, latest=opened)
             continue
-        kind = row.get('type')
-        if kind == 'data-flow-records' and row.get('sessionId') == session and (event := _phone_event(row)):
-            bridge = rows[timed][1] if timed is not None else None
-            if (bridge is not None and _phone_bridge(bridge, session) and root is not None and not crossed
-                    and _phone_root(rows[root][1], session)):
-                after = index + 1
-                while after < len(rows) and isinstance(rows[after][1], dict) and 'timestamp' not in rows[after][1]:
-                    if rows[after][1].get('type') == 'derived-from':
-                        break
-                    after += 1
-                answer = rows[after][1] if after < len(rows) and isinstance(rows[after][1], dict) else None
-                bound = _phone_answer(answer, session, bridge['uuid']) if answer is not None else None
-                opened, bridged = when(rows[root][1].get('timestamp')), when(bridge['timestamp'])
-                if bound is not None and opened is not None and opened <= bridged <= bound:
-                    bounds[line] = bound, event
+        if stretch is None:
             continue
-        if kind == 'user' and isinstance((row.get('message') or {}).get('content'), str):
-            root, crossed = index, False
-        elif kind == 'derived-from' or (kind == 'system' and row.get('subtype') == 'turn_duration'):
-            crossed = True
-        if 'timestamp' in row:
-            timed = index
+        stage, parent, step = stretch['stage'], stretch['parent'], None
+        if stage < len(PHONE_ATTACHMENTS):
+            step = _phone_attachment(row, session, PHONE_ATTACHMENTS[stage], parent)
+        elif stage == len(PHONE_ATTACHMENTS):
+            if isinstance(row, dict) and row.get('type') in PHONE_UNTIMED and 'timestamp' not in row:
+                continue  # measured untimed bookkeeping: not in the chain, no time
+            step = _phone_bridge(row, session, parent)
+            if step is not None and not stretch['opened'] <= step:
+                step = None
+        elif stage == len(PHONE_ATTACHMENTS) + 1:
+            event = (_phone_event(row) if isinstance(row, dict) and row.get('type') == 'data-flow-records'
+                     and row.get('sessionId') == session else None)
+            if event is not None:
+                stretch.update(stage=stage + 1, line=line, event=event)
+                continue
+        else:
+            bound = _phone_answer(row, session, parent)
+            if (bound is not None and row['uuid'] not in stretch['uuids'] and stretch['bridged'] <= bound
+                    and stretch['latest'] <= bound):
+                bounds[stretch['line']] = bound, stretch['event']
+            stretch = None
+            continue
+        if step is None or row['uuid'] in stretch['uuids']:
+            stretch = None  # any other row, parent, release, session, time or a repeated uuid ends the stretch
+            continue
+        stretch['uuids'].add(row['uuid'])
+        stretch.update(stage=stage + 1, parent=row['uuid'], latest=max(stretch['latest'], step))
+        if stage == len(PHONE_ATTACHMENTS):
+            stretch['bridged'] = step
     return bounds
 
 
