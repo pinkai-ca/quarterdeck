@@ -115,15 +115,29 @@ def watched(seat, message, label):
     data = watch.seat_reading(seat)
     assert data['unread_delivery'] == dict(at=note['at'], message=message.id, kind='unseen', label=label)
     lines = watch.render_full(data)
-    assert any(f'last delivery typed after its closed turn with activity not seen ({label}): {message.id} at '
-               in line for line in lines)
-    assert not any('without reading the screen' in line for line in lines)
+    [line] = [line for line in lines if 'last delivery' in line]
+    assert line == (f"  last delivery submitted after its closed turn with activity not seen ({label}): {message.id} "
+                    f"at {note['at']}")
+    assert 'confirm' not in line and 'without reading the screen' not in line
 
 
 def test_the_delivery_is_noted_on_the_watch_as_a_marker_read_as_transcript_text(crew):
     svc, seat, live, record = crew
     message = send(svc, seat)
     watched(seat, message, 'marker read as transcript text')
+
+
+def test_an_unconfirmed_delivery_is_shown_as_submitted_never_as_confirmed(crew):
+    """The note is written when the Enter is sent; the record has not shown the message: the watch says only that it
+    was submitted, with its class and time."""
+    svc, seat, live, record = crew
+    message = send(svc, seat)
+    assert svc.attempts.latest()[message.id] == 'pending' and pending.active(seat)
+    lines = watch.render_full(watch.seat_reading(seat))
+    [line] = [line for line in lines if 'last delivery' in line]
+    assert line.startswith('  last delivery submitted after its closed turn with activity not seen (marker read as '
+                           'transcript text): ' + message.id)
+    assert 'the record confirms it' not in line and 'confirm' not in line
 
 
 @pytest.mark.parametrize('rows', [

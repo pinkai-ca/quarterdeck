@@ -759,10 +759,14 @@ def render_full(data: dict) -> list[str]:
     if r.person_quiet:
         lines.append(f"  {r.person_quiet['text']}")
     if note := data.get("unread_delivery"):
-        what = (f"after its closed turn with activity not seen ({note.get('label') or 'class unknown'})"
-                if note.get('kind') == 'unseen' else "without reading the screen")
-        lines.append(f"  last delivery typed {what}: {note.get('message') or 'a message'} at "
-                     f"{note.get('at')}; the record confirms it")
+        if note.get('kind') == 'unseen':
+            # Written when the Enter was sent, before the record is read: only what is known, no claim of confirmation.
+            lines.append(f"  last delivery submitted after its closed turn with activity not seen "
+                         f"({note.get('label') or 'class unknown'}): {note.get('message') or 'a message'} at "
+                         f"{note.get('at')}")
+        else:
+            lines.append(f"  last delivery typed without reading the screen: {note.get('message') or 'a message'} at "
+                         f"{note.get('at')}; the record confirms it")
     record, state = data["record"], data["state"]
     if record:
         if data["record_error"] is not None:
