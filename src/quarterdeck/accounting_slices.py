@@ -32,7 +32,8 @@ from .harness.base import record_fingerprint
 from .accounting_scope import SCOPE_END
 from .ledger import Ledger
 from .order_attribution import Threads
-from .provenance import UNKNOWN, Provenance
+from .provenance import UNKNOWN, JobSeat, Provenance, history_pools
+from . import pool_plan
 from .seat import launch_pool_refusal
 from .usage_cache import UsageCache
 from .accounting_gate import Gate
@@ -143,6 +144,19 @@ def held_packet(service, seat, record):
     return None if hold is None else ('hold', seat, hold)
 
 
+def forget_other_rule(service, history_rules, attribution_errors, item):
+    """A mark made under another history rule certifies nothing under this one: where a job names a seat's rule
+    and this child last read that seat under a different one, the seat's records are read again, once, so a changed
+    declaration re-accounts exactly what it changes. The rule is then remembered for the next job."""
+    name, rule = item['name'], item['history']
+    if name in history_rules and history_rules[name] != rule:
+        for path, *_ in item['sources']:
+            service.read_marks.pop(Path(path), None)
+            service.account_errors.pop(Path(path), None)
+            attribution_errors.pop(path, None)
+    history_rules[name] = rule
+
+
 def worker():
     """No provider calls, native launches, source writes or operational ledger writes."""
     os.nice(10)
@@ -163,6 +177,7 @@ def worker():
     service = Service.__new__(Service)
     service.read_marks, service.account_errors, service.meters = {}, {}, {}
     attribution_errors = {}
+    history_rules = {}  # the history rule each seat's marks were made under, across this child's jobs
     graph, graph_messages = None, None
     store_runtime = None
     service.pane_died = lambda *args: None  # the parent already observed and logged dead panes
@@ -215,12 +230,18 @@ def worker():
 
                 def adapter(name, bound=bound):
                     return admission_keys.reading_adapter(name, get(name), bound)
-                seat = SimpleNamespace(name=item['name'], home=Path(item['home']), trusted=Path(item['trusted']),
-                                       harness=adapter(item['harness']), trial_ship=trial_ship,
-                                       spec=SimpleNamespace(role=item.get('role')),
-                                       session=SimpleNamespace(human=item['human'], name=item.get('session')),
-                                       pane=lambda pane=pane: pane,
-                                       launched=lambda launch=launch: launch, record=lambda current=current: current)
+                # The seat's history rule as its service read it from the ship (Job.collect): never one judged here,
+                # where no declaration is held, so this preparation keeps and drops exactly the pools the ordinary one
+                # does.
+                rule = item['history']
+                forget_other_rule(service, history_rules, attribution_errors, item)
+                seat = JobSeat(name=item['name'], home=Path(item['home']), trusted=Path(item['trusted']),
+                               history_pools=tuple(rule) if rule is not None else None,
+                               harness=adapter(item['harness']), trial_ship=trial_ship,
+                               spec=SimpleNamespace(role=item.get('role')),
+                               session=SimpleNamespace(human=item['human'], name=item.get('session')),
+                               pane=lambda pane=pane: pane,
+                               launched=lambda launch=launch: launch, record=lambda current=current: current)
                 selected.append(seat)
                 sources[seat.name] = [record_owner.Owned(Path(path), name, adapter(name) if name else None, reason,
                                                          transient)
@@ -288,6 +309,7 @@ def worker():
         except Exception as error:
             send(('error', accounting_health.cause(error)))
             service.read_marks, service.account_errors, service.meters = {}, {}, {}
+            history_rules.clear()
         finally:
             admission_keys.proof_cache.reset(token)
             if book is not None:
@@ -326,6 +348,7 @@ class Driver:
         self.started = None
         self.context = (None, [])
         self.identities, self.invalid = {}, set()
+        self.policies = {}  # each collected seat's history-rule inputs, as read just before its rule (policy)
         self.progress = 0
         self.reset_child = False
         self.changed = False
@@ -408,6 +431,10 @@ class Driver:
                 screen = Door(seat).screen() if pane is not None and seat.harness.screen_walls else None
                 # law: every-turn-accounted -- a pool not declared for the seat is never charged; its turns count unattributed
                 pool = launch.pool if launch is not None and launch_pool_refusal(seat, launch) is None else UNKNOWN
+                # The declared-pool rule of the seat's launch history, read here where the ship is held. Its inputs are
+                # read first: a plan read under a rule whose inputs have moved since is rejected (valid).
+                policy = self.policy(service, seat.name)
+                rule = history_pools(seat)
                 entry = dict(name=seat.name, home=str(seat.home), trusted=str(seat.trusted), harness=seat.harness.name,
                              human=seat.session.human, session=getattr(seat.session, 'name', None),
                              role=getattr(getattr(seat, 'spec', None), 'role', None),
@@ -416,7 +443,8 @@ class Driver:
                              launch=dict(at=launch.at, pool=pool, harness=record_owner.launch_reader(launch),
                                          price=getattr(launch, 'price', None), start=getattr(launch, 'start', None))
                              if launch else None,
-                             sources=sources)
+                             sources=sources, history=list(rule) if rule is not None else None)
+                self.policies[seat.name] = policy
                 collected = True
             if not collected:
                 continue
@@ -523,6 +551,17 @@ class Driver:
         return tuple(record_fingerprint(folder / part) for part in (trusted_files.LAUNCH, trusted_files.READERS,
                                                                     trusted_files.LAUNCHES))
 
+    @staticmethod
+    def policy(service, name):
+        """What a seat's history rule (provenance.history_pools) is read from: the ship file as the service last
+        loaded it, and the seat's launch, pool choice, explicit choice and pool plan. Fingerprints only."""
+        if Path(name).name != name:
+            raise ValueError('invalid accounting seat identity')
+        folder = trusted_files.folder(service.runtime, name)
+        return (getattr(service, 'ship_stamp', None),
+                *(record_fingerprint(folder / part) for part in (trusted_files.LAUNCH, trusted_files.POOL,
+                                                                 trusted_files.EXPLICIT, pool_plan.FILE)))
+
     def valid(self, service, names=None):
         names = self.context[1] if names is None else names
         self.watched.update(names)
@@ -532,6 +571,8 @@ class Driver:
         for name in names:
             if name not in self.identities or self.identity(service.runtime, name) != self.identities[name]:
                 self.invalid.add(name)
+            elif name in self.policies and self.policy(service, name) != self.policies[name]:
+                self.invalid.add(name)  # its history rule may have changed since this job read under it
         return not self.invalid.intersection(names)
 
     def current_continuation(self):
@@ -702,6 +743,7 @@ class Driver:
                 self.completed_records = self.reported_records = 0
                 self.context = (None, [])
                 self.seats, self.screens = [], []
+                self.policies = {}
                 # The certificate's 'before' precedes collection, so a change made while collecting starts the next job.
                 self.gate.begin(service, history=self.scope is None or continuation is not None)
                 self.inventory = iter(self.collect(service))

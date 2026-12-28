@@ -11,6 +11,7 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from . import trusted_files
 from .harness.base import record_fingerprint
 
@@ -238,13 +239,31 @@ def remember_launch(folder: Path, record: Path, launched) -> None:
             stream.write(json.dumps(event) + "\n")
 
 
-def declared_events(seat, events):
+class JobSeat(SimpleNamespace):
+    """A seat rebuilt inside an accounting job (accounting_slices), which holds no ship to read its declaration from:
+    it carries the history rule (history_pools) its service read from the real seat when it collected the job."""
+
+
+def history_pools(seat):
+    """The pools a seat's launch history keeps: None keeps every named pool (an unjailed seat), else the pools
+    declared for it (a jailed seat). A JobSeat answers with the rule its service read; every other seat is judged by
+    its own declaration, so the ordinary and the sliced preparation of one seat agree."""
+    if isinstance(seat, JobSeat):
+        rule = seat.history_pools
+        return None if rule is None else tuple(rule)
+    from .seat import declared_pools, jailed_seat
+    return declared_pools(seat) if jailed_seat(seat) else None  # an unjailed seat's history is its own
+
+
+_JUDGE = object()  # declared_events: judge the seat's rule now
+
+
+def declared_events(seat, events, rule=_JUDGE):
     """The seat's launch history as accounting may use it. The file sits in the seat's folder, which a jail can
     write: a line that is not a launch qd wrote is dropped, and for a jailed seat a pool not declared for it is
     charged nothing (UNKNOWN), so no jail's turns, walls or prices land on another pool. An unjailed seat's
     history keeps its pools: it holds the operator's power, and a switch leaves its old pool behind it."""
-    from .seat import declared_pools, jailed_seat
-    declared = declared_pools(seat) if jailed_seat(seat) else None  # an unjailed seat's history is its own
+    declared = history_pools(seat) if rule is _JUDGE else rule  # RULE: one already read for this same reading
     kept = []
     for event in events:
         if (not isinstance(event, dict) or not isinstance(event.get('record'), str)
@@ -322,7 +341,11 @@ class Provenance:
         """Read launch evidence before the record transaction; cache the pre-read stamp."""
         path = seat.trusted / trusted_files.LAUNCHES
         active = launch_event(current, launched) if current is not None and launched is not None else None
-        stamp = (record_fingerprint(path), json.dumps(active, sort_keys=True))
+        # The history rule is part of what was read: a changed declaration or jail reads the same journal anew, so no
+        # event kept or dropped under the old rule, and no mark made on it, stands for the new one.
+        rule = history_pools(seat)
+        stamp = (record_fingerprint(path), json.dumps(active, sort_keys=True),
+                 json.dumps(list(rule) if rule is not None else None))
         if self.sources.get(path) == stamp and path in self.launch_events:
             return path, stamp, None
         events = []
@@ -333,7 +356,7 @@ class Provenance:
                 continue  # not a line qd wrote: dropped, as declared_events drops any other
         if active is not None:
             events.append(active)
-        events = declared_events(seat, events)
+        events = declared_events(seat, events, rule)  # under the very rule the stamp names
         self.launch_events[path] = events
         return path, stamp, events
 
