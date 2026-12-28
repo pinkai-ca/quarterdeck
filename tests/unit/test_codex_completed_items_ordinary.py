@@ -74,7 +74,7 @@ def test_172_agent_completion_count_is_metadata(tmp_path, phase, count):
     assert state.pending_tools == () and state.turn_open is False
 
 
-@pytest.mark.parametrize('version', [None, '0.166.0', '0.172.1'])
+@pytest.mark.parametrize('version', [None, '0.166.0', '0.172.1', '0.179.0', '0.180.1'])
 def test_agent_completion_count_requires_the_measured_record_version(tmp_path, version):
     rows = history(counted_message())
     rows[0]['payload']['cli_version'] = version
@@ -88,15 +88,15 @@ def test_172_agent_completion_count_must_be_a_nonnegative_integer(tmp_path, coun
     assert codex.state(write(tmp_path, rows)).pending_tools is None
 
 
-def test_172_count_admits_neither_other_items_nor_extra_fields(tmp_path):
+@pytest.mark.parametrize('version', ['0.172.0', '0.180.0'])
+def test_count_admits_neither_other_items_nor_extra_fields(tmp_path, version):
     unknown_phase = counted_message(phase='future')
     command = completed(ITEMS[3])
     command['payload']['content_token_count'] = 1
     extra = counted_message()
     extra['payload']['other_count'] = 1
     for entry in (unknown_phase, command, extra):
-        rows = history(entry)
-        rows[0]['payload']['cli_version'] = '0.172.0'
+        rows = versioned(version, entry)
         assert codex.state(write(tmp_path, rows)).pending_tools is None
 
 
@@ -218,7 +218,7 @@ def test_177_measured_completion_forms_are_metadata(tmp_path):
     assert state.pending_tools == () and state.turn_open is False and idle.check(state) is None
 
 
-@pytest.mark.parametrize('version', [None, '0.166.0', '0.172.0', '0.177.0', '0.177.3'])
+@pytest.mark.parametrize('version', [None, '0.166.0', '0.172.0', '0.177.0', '0.177.3', '0.180.0'])
 def test_a_reasoning_summary_is_metadata_only_on_the_measured_version(tmp_path, version):
     assert codex.state(write(tmp_path, versioned(version, summarized()))).pending_tools is None
 
@@ -234,15 +234,17 @@ def test_unmeasured_reasoning_forms_stay_unknown(tmp_path, summary, raw):
     assert codex.state(write(tmp_path, versioned('0.177.1', summarized(summary, raw)))).pending_tools is None
 
 
-def test_177_counted_messages_keep_every_172_bound(tmp_path):
+@pytest.mark.parametrize('version', ['0.177.1', '0.180.0'])
+def test_counted_messages_keep_every_172_bound(tmp_path, version):
     missing_phase = counted_message()
     del missing_phase['payload']['item']['phase']
     for entry in (counted_message(phase='future'), counted_message(count=-1), counted_message(count=True),
-                  missing_phase):
-        assert codex.state(write(tmp_path, versioned('0.177.1', entry))).pending_tools is None
+                  counted_message(count='5'), missing_phase):
+        assert codex.state(write(tmp_path, versioned(version, entry))).pending_tools is None
 
 
-def test_177_code_mode_exec_stays_opaque_beside_measured_completions(tmp_path):
+@pytest.mark.parametrize('version', ['0.177.1', '0.180.0'])
+def test_code_mode_exec_stays_opaque_beside_measured_completions(tmp_path, version):
     """The measured turn ran its shell through the code-mode exec tool, with no structural link from its
     CommandExecution completion to the call: the run is not proved ended, and the tools stay unknown."""
     call = row('response_item', {'type': 'custom_tool_call', 'call_id': 'wrapper-example', 'status': 'completed',
@@ -250,8 +252,25 @@ def test_177_code_mode_exec_stays_opaque_beside_measured_completions(tmp_path):
     output = row('response_item', {'type': 'custom_tool_call_output', 'call_id': 'wrapper-example',
                                   'output': [{'type': 'text', 'text': 'generated'}, {'type': 'text', 'text': 'x'}]})
     command = completed(dict(ITEMS[3], source='unified_exec_startup'))
-    rows = versioned('0.177.1', summarized(), counted_message(), call, command, output,
+    reasoning = [summarized()] if version == '0.177.1' else []
+    rows = versioned(version, *reasoning, counted_message(), call, command, output,
                      counted_message(phase='final_answer'))
     state = codex.state(write(tmp_path, rows))
     assert state.pending_tools is None and idle.check(state).dimension == 'tools-unknown'
 
+
+@pytest.mark.parametrize('version', ['0.177.1', '0.180.0'])
+def test_two_completed_turns_with_counted_agent_messages(tmp_path, version):
+    # Isolate the completions from the opaque calls tested above. Only the older
+    # record has an empty Reasoning item before the second final answer.
+    first = history(completed(ITEMS[0]), counted_message(), counted_message(phase='final_answer', count=5))
+    reasoning = [summarized(())] if version == '0.177.1' else []
+    second = history(completed(ITEMS[0]), *reasoning, counted_message(phase='final_answer', count=9))
+    first[0]['payload'].update(cli_version=version, id='thread-example')
+    for turn_id, rows in [('first', first), ('second', second)]:
+        for entry in rows:
+            if entry['type'] == 'event_msg':
+                entry['payload']['turn_id'] = turn_id
+    state, turns = codex.read(write(tmp_path, first + second[1:]))
+    assert len(turns) == 2 and all(turn.successful for turn in turns)
+    assert state.turn_open is False and state.pending_tools == () and idle.check(state) is None

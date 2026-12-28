@@ -497,8 +497,8 @@ def _extension_failure(item):
 # The record versions whose completion forms were measured on the subscription: 0.172.0's AgentMessage carries a
 # content_token_count, as 0.177.1's does; 0.177.1's Reasoning carries its auto summary (one non-empty summary string per
 # completed reasoning, raw content empty). Measured structure-only on gpt-6.2-sol, 11 December 2026.
-# 0.178.0 completed commentary and final answers with the same count. Its exec calls remain opaque.
-COUNTED_VERSIONS = frozenset({'0.172.0', '0.177.1', '0.178.0'})
+# 0.178.0 and 0.180.0 completed commentary and final answers with the same count. Exec calls remain opaque.
+COUNTED_VERSIONS = frozenset({'0.172.0', '0.177.1', '0.178.0', '0.180.0'})
 SUMMARY_VERSIONS = frozenset({'0.177.1'})
 
 
