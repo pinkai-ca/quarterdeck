@@ -46,7 +46,7 @@ class Response:
         return json.dumps(dict(rate_limit=self.slots, other='unused')).encode()
 
 
-def test_exact_release_and_package_layout(tmp_path):
+def package(tmp_path, version):
     programs = tmp_path / 'runtime' / 'programs'
     programs.mkdir(parents=True, mode=0o700)
     bundle = programs / 'synthetic'
@@ -57,16 +57,23 @@ def test_exact_release_and_package_layout(tmp_path):
     entry.chmod(0o500)
     layout = bundle / 'codex-package.json'
     target = 'x86_64-unknown-linux-musl'
-    layout.write_text(json.dumps(dict(entrypoint='bin/codex', version='0.177.1', target=target)))
+    layout.write_text(json.dumps(dict(entrypoint='bin/codex', version=version, target=target)))
     layout.chmod(0o400)
     digest = program_bundle.bundle_digest(bundle, codex_release.ENTRY)
-    claimed = programs / codex_release.bundle_name('0.177.1', target, digest)
+    claimed = programs / codex_release.bundle_name(version, target, digest)
     bundle.rename(claimed)
     pin = ProgramPin('codex', claimed / codex_release.ENTRY, digest, claimed)
+    return pin, programs, target
+
+
+def test_exact_release_and_package_layout(tmp_path, monkeypatch):
+    pin, programs, target = package(tmp_path, '0.177.1')
     ship = SimpleNamespace(program_pins={}, program_candidates={'codex': pin})
     assert not allowance.measured(ship)
     ship.program_pins['codex'] = pin
-    assert allowance.measured(ship)
+    assert allowance.measured(ship) == '/backend-api/wham/usage'
+    claimed, digest = pin.bundle, pin.sha256
+    monkeypatch.setitem(codex_release.STATUS_PATHS, '0.180.0', '/synthetic')
     newer = programs / codex_release.bundle_name('0.180.0', target, digest)
     claimed.rename(newer)
     ship.program_pins['codex'] = replace(pin, path=newer / codex_release.ENTRY, bundle=newer)
@@ -103,13 +110,41 @@ def offline(tmp_path, monkeypatch):
     return state
 
 
+def current_read(offline):
+    return allowance.read(offline.pool, lambda: True, codex_release.STATUS_PATHS['0.177.1'])
+
+
+def test_only_a_measured_package_reads_its_own_path(offline, tmp_path, monkeypatch):
+    pin, _, _ = package(tmp_path, '0.999.1')
+    ship = SimpleNamespace(program_pins={'codex': pin})
+    result = allowance.observe(ship, offline.pool, lambda: True)
+    usage = allowance.decode(json.dumps(result), offline.pool, AT, AT)
+    assert usage.error == allowance.UNMEASURED and not usage.called and not usage.windows
+    assert offline.calls == []
+    monkeypatch.setitem(codex_release.STATUS_PATHS, '0.999.1', '/synthetic')
+    assert allowance.observe(ship, offline.pool, lambda: True)['error'] is None
+    assert offline.calls == [('GET', '/synthetic')]
+    pin.path.chmod(0o700)
+    pin.path.write_bytes(b'changed')
+    pin.path.chmod(0o500)
+    assert allowance.observe(ship, offline.pool, lambda: True) == dict(error=allowance.UNMEASURED)
+    assert offline.calls == [('GET', '/synthetic')]
+
+
+def test_measured_current_request(offline, tmp_path):
+    pin, _, _ = package(tmp_path, '0.177.1')
+    ship = SimpleNamespace(program_pins={'codex': pin})
+    assert allowance.observe(ship, offline.pool, lambda: True)['error'] is None
+    assert offline.calls == [('GET', '/backend-api/wham/usage')]
+
+
 @pytest.mark.parametrize('status,error', [(200, None), (302, allowance.FAILED), (401, allowance.REFUSED),
                                           (403, allowance.REFUSED), (429, allowance.FAILED)])
 def test_one_read_and_only_normalized_evidence(offline, status, error):
     offline.response.status = status
     offline.response.headers['Retry-After'] = '900'
     before = allowance.generation(offline.pool)
-    result = allowance.read(offline.pool, lambda: True)
+    result = current_read(offline)
     assert offline.calls == [('GET', '/backend-api/wham/usage')] and offline.closed
     assert before == allowance.generation(offline.pool)
     raw = json.dumps(result)
@@ -144,12 +179,12 @@ def test_unproved_snapshot_does_not_supply_room(offline, bad):
         response.headers.replace_header('Date', format_datetime(AT + timedelta(seconds=1), usegmt=True))
     else:
         slots['limit_id'] = 'another'
-    assert allowance.read(offline.pool, lambda: True)['error'] == allowance.INVALID
+    assert current_read(offline)['error'] == allowance.INVALID
 
 
 def test_full_window_survives_an_unproved_sibling_without_proving_room(offline):
     offline.response.slots.update(primary_window=window(18000, 100), secondary_window=window(604800, 'unknown'))
-    result = allowance.read(offline.pool, lambda: True)
+    result = current_read(offline)
     usage = allowance.decode(json.dumps(result), offline.pool, AT, AT)
     assert usage.error == allowance.INVALID and not usage.absent
     assert [(w.name, w.used) for w in usage.windows] == [('5h', 1), ('7d', None)]
@@ -157,7 +192,7 @@ def test_full_window_survives_an_unproved_sibling_without_proving_room(offline):
 
 def test_explicit_null_and_window_duration_follow_the_record_reader(offline):
     offline.response.slots.update(primary_window=window(18000, 0), secondary_window=window(604800, 95))
-    usage = allowance.decode(json.dumps(allowance.read(offline.pool, lambda: True)), offline.pool, AT, AT)
+    usage = allowance.decode(json.dumps(current_read(offline)), offline.pool, AT, AT)
     assert [(w.name, w.used) for w in usage.windows] == [('5h', 0), ('7d', .95)]
 
 
@@ -170,7 +205,7 @@ def test_incomplete_or_changing_file_means_one_failure(offline, when):
         change()
     if when == 'during':
         offline.change = change
-    result = allowance.read(offline.pool, lambda: True)
+    result = current_read(offline)
     if when == 'after':
         change()
     usage = allowance.decode(json.dumps(result), offline.pool, AT, AT)

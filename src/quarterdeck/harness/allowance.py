@@ -15,7 +15,6 @@ import time
 from . import codex_usage
 from .limits import Usage
 
-RELEASE = '0.177.1'
 RECORD = 'Codex record'
 STATUS = 'Codex status'
 LIMIT = 64 * 1024
@@ -54,22 +53,26 @@ def _unique(items):
     return result
 
 
-def measured(ship):
-    """Bind the declared entry, bundle digest, platform and package's own version. No PATH or candidate."""
+def measured(ship) -> str | None:
+    """Look up the exact version, then verify the pin and the package's own layout."""
     from . import codex_release
 
     try:
         pin = ship.program_pins['codex']
-        if pin.name != 'codex' or codex_release.active_version(pin) != RELEASE:
-            return False
+        version = codex_release.active_version(pin)
+        path = codex_release.STATUS_PATHS.get(version)
+        if pin.name != 'codex' or not path:
+            return None
         pin.verified()
         with (pin.bundle / 'codex-package.json').open('rb') as stream:
             layout = json.loads(stream.read(LIMIT + 1), object_pairs_hook=_unique)
-            return (stream.tell() <= LIMIT and layout['version'] == RELEASE
+            if (stream.tell() <= LIMIT and layout['version'] == version
                     and layout['entrypoint'] == str(codex_release.ENTRY)
-                    and layout['target'] == codex_release.RELEASE_DIRECTORY.fullmatch(pin.bundle.name)[2])
+                    and layout['target'] == codex_release.RELEASE_DIRECTORY.fullmatch(pin.bundle.name)[2]):
+                return path
     except Exception:
-        return False
+        return None
+    return None
 
 
 def _headers(pool):
@@ -151,7 +154,7 @@ def _response(response, sent, account):
         return dict(error=INVALID)
 
 
-def read(pool, current):
+def read(pool, current, path):
     """One direct GET. No redirect handler, automatic retry, renewal or writeback."""
     try:
         before = generation(pool)
@@ -164,7 +167,7 @@ def read(pool, current):
         connection = http.client.HTTPSConnection('chatgpt.com', timeout=5)
         try:
             sent = datetime.now(UTC)
-            connection.request('GET', '/backend-api/wham/usage', headers=headers)
+            connection.request('GET', path, headers=headers)
             result = _response(connection.getresponse(), sent, headers['ChatGPT-Account-Id'])
         finally:
             connection.close()
@@ -227,11 +230,16 @@ def _worker(folder, name, stamp, deadline, parent):
 
     if pool.kind != 'subscription' or pool.provider != 'openai' or not current():
         return dict(error=CHANGED)
-    if not measured(declared):
+    return observe(declared, pool, current)
+
+
+def observe(declared, pool, current):
+    path = measured(declared)
+    if path is None:
         return dict(error=UNMEASURED)
     if not current():
         return dict(error=CHANGED)
-    return read(pool, current)
+    return read(pool, current, path)
 
 
 if __name__ == '__main__':

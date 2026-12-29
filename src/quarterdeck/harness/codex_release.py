@@ -53,6 +53,12 @@ MEMBER = re.compile(r'(?:[A-Za-z0-9][A-Za-z0-9._+-]*/)*[A-Za-z0-9][A-Za-z0-9._+-
 STAGE = '.codex-stage'
 ROUTE = 'subscription'
 
+# Exact package versions with a measured subscription GET and response of the form
+# accepted by allowance. Only the path varies. The subscription host stays fixed.
+STATUS_PATHS = {
+    '0.177.1': '/backend-api/wham/usage',
+}
+
 
 class Reason(StrEnum):
     ACTIVE = 'active pin version is unknown'
