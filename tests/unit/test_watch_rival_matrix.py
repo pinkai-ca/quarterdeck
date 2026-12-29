@@ -25,7 +25,7 @@ from quarterdeck.harness import claude, claude_watch, json_record
 from quarterdeck.harness.claude_background import STOPPED_RESUME
 from tests.contract.test_claude_own_watch import (AT, CALL, END, NEW, TASK, completed_notice, immediate, queue,
                                                   record, resume_notice, row, stamp, started_watch, tool)
-from tests.contract.test_claude_watch_resume_binding import append, bind, current_seat, launch, register
+from tests.contract.test_claude_watch_resume_binding import append, bind, current_seat, launch, next_watch, register
 from tests.unit.test_human_wake_claude_validation import desk  # noqa: F401 (the desk fixture)
 from tests.unit.test_watch_rivals import OTHER_CALL, OTHER_TASK, watch_rows
 
@@ -285,12 +285,17 @@ def test_the_newest_generation_alone_completes_as_before(tmp_path, monkeypatch):
     assert inbox_watch.completed(w.seat, AT + timedelta(seconds=9), inventory(w))
 
 
-def completed_watch(call, task, shift):
+def completed_watch(call, task, shift, *, after=None):
     """The measured immediate completion of a watch (test_claude_own_watch.immediate): the watch turn's own answer and
-    end, the notice's enqueue and dequeue, and its callback turn, with identities and clock moved by SHIFT seconds."""
+    end, the notice's enqueue and dequeue, and its callback turn, with identities and clock moved by SHIFT seconds.
+    AFTER, the uuid of a turn end already in the record: the completion of a watch armed in an earlier turn, its notice
+    and callback alone, the callback parented to that end as the measured callback is to the turn before it."""
     text = json.dumps(immediate())
-    for old, new in ((CALL, call), (TASK, task), (END, f'end-{call}')):
+    for old, new in ((CALL, call), (TASK, task), (END, after or f'end-{call}')):
         text = text.replace(old, new)
+    if after is not None:
+        rows = [entry for entry in json.loads(text) if entry.get('uuid') not in ('synthetic-first-answer', after)]
+        text = json.dumps(rows)
     rows = json.loads(text)
     for entry in rows:
         if 'timestamp' in entry:
@@ -331,6 +336,64 @@ def test_an_overwritten_watch_drains_to_its_own_completion_with_no_credit_to_the
             'B ended after its registration: it could have made it')
     rest = idle.own_watch_rest(w.seat, state, idle.check(state))
     assert (rest is None) is overwritten, 'credited to its own generation alone'
+
+
+# -- the overwritten watch's own attempt and receipt, under its own generation --------------------------------------
+
+
+def evidence(w, registration, attempt):
+    path = inbox_watch._evidence_folder(w.seat.ship.runtime, registration['generation']) / attempt.path.name
+    return path.read_bytes() if path.exists() else None
+
+
+def attempt_result(w, attempt):
+    return json.loads(post.attempt_path(w.seat.ship.runtime, attempt.path.name).read_text()).get('result')
+
+
+def test_an_overwritten_watchs_own_attempt_closes_under_its_own_generation_and_settles_on_its_own_record(
+        tmp_path, monkeypatch):
+    """A registers and its waiter opens an attempt under A's generation, exactly as post.wait_batch opens it; B arms,
+    registers over A and its waiter opens its own distinct attempt under B's generation; A's waiter then prints and
+    closes its attempt (post.printed, the ordinary reconciliation). Only A's attempt closes, under A; B's generation,
+    binding, marker, attempt and evidence stand as they were. A's own completion then ends A's task on A's own record
+    path (its callback), and neither generation is credited with A's job."""
+    w = world(tmp_path, monkeypatch, watch_rows(), 2.5)
+    runtime = w.seat.ship.runtime
+    store, attempts = post.Store(runtime), post.Attempts(runtime)
+    first = store.new('order', 'captain', w.seat.name, 'Synthetic first order')
+    opened_a = attempts.open(first, w.seat.name, None, None, None, watch_generation=w.registration['generation'])
+    append(w.path, *watch_rows(OTHER_CALL, OTHER_TASK, second=4, prompt='prompt-second'))
+    newest = register(w.seat, 7.5, monkeypatch)
+    bind(w.seat)  # B's own retention: A still runs, so B's registration is left unbound
+    saved_b = w.folder / f"{newest['generation']}.json"
+    second = store.new('order', 'captain', w.seat.name, 'Synthetic second order')
+    opened_b = attempts.open(second, w.seat.name, None, None, None, watch_generation=newest['generation'])
+    marker_b = inbox_watch._attempt_marker(runtime, newest['generation'])
+    before_b = (evidence(w, newest, opened_b), saved_b.exists(), inbox_watch.generation(runtime, w.seat.name))
+    assert evidence(w, w.registration, opened_a) is not None and evidence(w, newest, opened_a) is None
+    assert attempt_result(w, opened_a) is None and attempt_result(w, opened_b) is None
+    assert before_b[2] == newest['generation'] and not before_b[1]
+
+    post.printed(runtime, [opened_a])  # A's waiter: its text reached the seat
+    assert attempt_result(w, opened_a) == 'watch', 'A closes its own attempt'
+    assert evidence(w, w.registration, opened_a) is not None and evidence(w, newest, opened_a) is None, (
+        "A's receipt stays under A's generation")
+    assert attempt_result(w, opened_b) is None, "B's distinct attempt is untouched"
+    assert (evidence(w, newest, opened_b), saved_b.exists(),
+            inbox_watch.generation(runtime, w.seat.name)) == before_b, "B's generation, binding and evidence stand"
+    assert inbox_watch._attempt_marker(runtime, newest['generation']) == marker_b
+
+    # A's own completion: its notice's enqueue and dequeue, then its callback turn after B's turn end.
+    append(w.path, *completed_watch(CALL, TASK, 9, after=f'end-{OTHER_CALL}'))
+    json_record.release(w.path)
+    background = claude._Reader(w.path).background
+    assert background.tasks[CALL].phase == 'ended', "A's task ends on its own record path"
+    assert background.tasks[OTHER_CALL].phase == 'pending', 'B still runs'
+    found = inventory(w)
+    inbox_watch.retire(runtime, w.seat.name, newest)
+    monkeypatch.setattr(inbox_watch, 'process', lambda pid: None)
+    assert not inbox_watch.completed(w.seat, AT + timedelta(seconds=1), found), "A's job is not B's generation's"
+    assert not inbox_watch.completed(w.seat, AT + timedelta(seconds=5), found), "nor is B's, while A could own it"
 
 
 # -- the historical binding on a tie, at the resumed stop and at the completion ------------------------------------
@@ -414,3 +477,64 @@ def test_the_first_pass_keeps_the_fact_from_the_record_and_the_status_names_it_w
     assert desk.pastes() == [] and desk.keys() == [], 'no waking line'
     assert human_wake.candidate_hold(desk.seat) == f'human wake held: {words}'
     assert not human_wake.action_required(desk.seat, human_wake.candidate_hold(desk.seat)), 'nothing asked'
+
+
+# -- the ship's own proof that an earlier watch ended ---------------------------------------------------------------
+
+
+def resumed_rearm(tmp_path, monkeypatch, proof):
+    """Main's resume case (test_exact_binding_survives_retirement_rearm_and_reader_restart): watch A bound in launch
+    one, its generation retired, a resume, A's stopped notice, then watch B called and registered in launch two. The
+    record never proves A gone. PROOF says what the ship holds of A: 'gone' (its registering process, by its saved
+    pid and start, is gone), 'alive' (that process still runs) or 'no-identity' (A's saved binding has no recorded
+    start)."""
+    path = record(tmp_path, started_watch())
+    current = [launch(path, -1)]
+    seat = current_seat(path, current)
+    first = register(seat, 1.5, monkeypatch)
+    bind(seat)
+    folder = claude_watch.bindings_path(path)
+    saved = folder / (first['generation'] + '.json')
+    assert json.loads(saved.read_text())['call'] == CALL
+    inbox_watch.retire(seat.ship.runtime, seat.name, first)
+    append(path, resume_notice())
+    current[0] = launch(path, 5, resume=True)
+    monkeypatch.setattr(claude_watch, '_watch_ended', lambda pid, start: proof != 'alive'
+                        and (pid, start) == (os.getpid(), '1000'))
+    if proof == 'no-identity':
+        kept = json.loads(saved.read_text())
+        del kept['process_start']
+        saved.write_text(json.dumps(kept) + '\n')
+    append(path, *next_watch())
+    second = register(seat, 9.5, monkeypatch)
+    ended = claude_watch.ship_ended(path)
+    bind(seat)
+    return SimpleNamespace(path=path, seat=seat, first=first, second=second, ended=ended, saved=saved,
+                           rearmed=folder / (second['generation'] + '.json'), current=current)
+
+
+def test_a_retired_watch_whose_process_is_gone_is_no_rival_after_a_resume(tmp_path, monkeypatch):
+    r = resumed_rearm(tmp_path, monkeypatch, 'gone')
+    assert r.ended == frozenset({CALL})
+    inventory = r.seat.harness.inbox_watch_inventory(r.path, r.current[0])
+    assert [entry.call for entry in inventory if entry.gone_at is None] == [CALL, CALL + 'B'], 'the record alone'
+    assert json.loads(r.rearmed.read_text())['call'] == CALL + 'B'
+    registered = claude_watch._timestamp(r.second['watch'].split()[1])
+    assert not claude.ClaudeHarness.inbox_watch_rivalled(None, inventory, AT + timedelta(seconds=9), registered,
+                                                         record=r.path)
+    assert claude.ClaudeHarness.inbox_watch_rivalled(None, inventory, AT + timedelta(seconds=9), registered), \
+        'with no record, the reading alone rules'
+    assert inbox_watch.observe_conflict(r.seat) is None
+    # The generation A registered still the canonical one: never replaced, so never retired, and A no longer excluded.
+    inbox_watch.generation_path(r.seat.ship.runtime, r.seat.name).write_text(r.first['generation'] + '\n')
+    assert CALL not in claude_watch.ship_ended(r.path)
+
+
+@pytest.mark.parametrize('proof', ['alive', 'no-identity'])
+def test_anything_less_than_the_ships_whole_proof_keeps_the_earlier_watch_a_rival(tmp_path, monkeypatch, proof):
+    r = resumed_rearm(tmp_path, monkeypatch, proof)
+    assert r.ended == frozenset()
+    assert not r.rearmed.exists(), 'B is left unbound: A may still own its registration'
+    registered = claude_watch._timestamp(r.second['watch'].split()[1])
+    assert claude.ClaudeHarness.inbox_watch_rivalled(None, r.seat.harness.inbox_watch_inventory(r.path, r.current[0]),
+                                                     AT + timedelta(seconds=9), registered, record=r.path)
