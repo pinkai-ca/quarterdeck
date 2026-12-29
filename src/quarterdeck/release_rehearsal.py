@@ -835,12 +835,13 @@ _RUNNING = Path(__file__).resolve().parent  # the package this code was loaded f
 
 
 def attempt_modules(program: str) -> tuple[str, ...]:
-    """The sorted, unique modules a live attempt's key covers for PROGRAM: its record readers and its verdict's code."""
+    """The sorted, unique modules a live attempt's key covers for PROGRAM: its record readers, its verdict's code and the
+    harness modules that code imports."""
     from .harness.reader_stamp import MODULES
-    from .harness.release_sources import REHEARSAL_VERDICT
-    if program not in REHEARSAL_VERDICT or program not in MODULES:
+    from .harness.release_sources import REHEARSAL_CLOSURE, REHEARSAL_VERDICT
+    if program not in REHEARSAL_VERDICT or program not in REHEARSAL_CLOSURE or program not in MODULES:
         raise Refused(INSTALLED_UNVERIFIED)
-    return tuple(sorted({*MODULES[program], *VERDICT_COMMON, *REHEARSAL_VERDICT[program]}))
+    return tuple(sorted({*MODULES[program], *VERDICT_COMMON, *REHEARSAL_VERDICT[program], *REHEARSAL_CLOSURE[program]}))
 
 
 def attempt_key(program: str, files: dict[str, bytes]) -> str:

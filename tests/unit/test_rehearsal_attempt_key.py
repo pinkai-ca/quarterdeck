@@ -7,7 +7,9 @@ only a manual rehearsal may use a changed key, and every automatic entry holds o
 No program runs and no account is used.
 """
 
+import ast
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -28,8 +30,8 @@ CODEX_VERDICT = (
     'harness/codex_editor.py', 'harness/codex_linebreak_0177.py', 'harness/codex_linebreak_0177_source.py',
     'harness/codex_program.py', 'harness/codex_qualification_diagnostics.py', 'harness/codex_rehearsal.py',
     'harness/codex_release.py', 'harness/codex_screen_forms.py', 'harness/codex_signature.py',
-    'harness/release_sources.py', 'idle.py', 'key_launch.py', 'ledger.py', 'order_attribution.py',
-    'release_qualification.py', 'release_rehearsal.py', 'sandbox.py', 'seat.py')
+    'harness/queue_witness.py', 'harness/release_sources.py', 'idle.py', 'key_launch.py', 'ledger.py',
+    'order_attribution.py', 'release_qualification.py', 'release_rehearsal.py', 'sandbox.py', 'seat.py')
 CLAUDE_VERDICT = (
     'door.py', 'harness/claude_bounded_rehearsal.py', 'harness/claude_qualification.py',
     'harness/claude_qualification_evidence.py', 'harness/claude_qualification_seat.py',
@@ -159,14 +161,22 @@ def changed(files, name, tail=b'# a mend\n'):
 
 def test_every_rehearsed_program_has_its_exact_set():
     assert set(release_sources.REHEARSAL_VERDICT) == set(PROGRAMS) == {'codex', 'claude'}
-    assert rr.attempt_modules('codex') == tuple(sorted({*reader_stamp.MODULES['codex'], *CODEX_VERDICT}))
-    assert rr.attempt_modules('claude') == tuple(sorted({*reader_stamp.MODULES['claude'], *CLAUDE_VERDICT}))
+    assert rr.attempt_modules('codex') == tuple(sorted({*reader_stamp.MODULES['codex'], *CODEX_VERDICT,
+                                                        *release_sources.REHEARSAL_CLOSURE['codex']}))
+    assert rr.attempt_modules('claude') == tuple(sorted({*reader_stamp.MODULES['claude'], *CLAUDE_VERDICT,
+                                                         *release_sources.REHEARSAL_CLOSURE['claude']}))
+    assert set(release_sources.REHEARSAL_CLOSURE) == set(PROGRAMS)
     for program in PROGRAMS:
         names = rr.attempt_modules(program)
         assert list(names) == sorted(set(names)), 'sorted and unique'
         assert {'idle.py', 'release_rehearsal.py'} <= set(names)
         assert set(reader_stamp.MODULES[program]) <= set(names), 'the record readers are all in it'
         assert all((SOURCE / name).is_file() for name in names)
+    for program, closure in release_sources.REHEARSAL_CLOSURE.items():
+        assert list(closure) == sorted(set(closure)), 'sorted and unique'
+        assert all(name.startswith('harness/') for name in closure), 'the closure is of the harness alone'
+        own = release_sources.REHEARSAL_VERDICT[program]
+        assert not set(closure) & {*reader_stamp.MODULES[program], *rr.VERDICT_COMMON, *own}
 
 
 def test_codex_covers_its_fixed_case_contract_and_claude_its_cases():
@@ -174,6 +184,68 @@ def test_codex_covers_its_fixed_case_contract_and_claude_its_cases():
     assert {'harness/codex_rehearsal.py', 'harness/codex_cases.py'} <= set(rr.attempt_modules('codex'))
     assert {'harness/claude_rehearsal.py', 'harness/claude_bounded_rehearsal.py',
             'harness/claude_rehearsal_launch.py'} <= set(rr.attempt_modules('claude'))
+
+
+def static_imports(name):
+    """Every module of the package that NAME's source names in an import, read with ast and never run: function-local
+    imports included, relative ones resolved, and each parent package an import loads."""
+    dotted = 'quarterdeck.' + name[:-3].replace('/', '.')
+    package = dotted.removesuffix('.__init__') if name.endswith('__init__.py') else dotted.rpartition('.')[0]
+    found = set()
+    for node in ast.walk(ast.parse((SOURCE / name).read_bytes())):
+        if isinstance(node, ast.Import):
+            targets = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            stem = importlib.util.resolve_name('.' * node.level + (node.module or ''), package)
+            targets = [stem] + [stem + '.' + alias.name for alias in node.names]
+        else:
+            continue
+        for target in targets:
+            parts = target.split('.')
+            for end in range(2, len(parts) + 1):
+                stem = '/'.join(parts[1:end])
+                for candidate in (stem + '.py', stem + '/__init__.py'):
+                    if parts[0] == 'quarterdeck' and (SOURCE / candidate).is_file() and candidate != name:
+                        found.add(candidate)
+    return found
+
+
+@pytest.mark.parametrize('program', PROGRAMS)
+def test_every_harness_module_a_covered_module_imports_is_covered(program):
+    """A hand-kept list can miss a module. Walk the static imports of every module the key covers, function-local and
+    relative ones included, and refuse any module of quarterdeck.harness they import that the key leaves out: a mend
+    there could change a verdict without moving the key, and so leave a mended reader with no retest."""
+    covered = set(rr.attempt_modules(program))
+    missed = {name: sorted(imported for imported in static_imports(name)
+                           if imported.startswith('harness/') and imported not in covered)
+              for name in sorted(covered)}
+    assert {name: found for name, found in missed.items() if found} == {}
+
+
+def test_the_walk_sees_function_local_relative_and_package_imports():
+    found = static_imports('harness/codex_screen_forms.py')
+    assert 'harness/queue_witness.py' in found, 'a function-local relative import'
+    door = static_imports('door.py')  # 'from .harness.base import ...' at module level
+    assert {'harness/base.py', 'harness/__init__.py'} <= door, 'a relative import and the package it loads'
+    assert 'door.py' not in door, 'a module is never its own import'
+
+
+@pytest.mark.parametrize('program', PROGRAMS)
+def test_queue_witness_alone_moves_both_keys(ship, program):
+    files = source_files()
+    assert 'harness/queue_witness.py' in rr.attempt_modules(program)
+    mended = changed(files, 'harness/queue_witness.py')
+    assert rr.attempt_key(program, mended) != rr.attempt_key(program, files)
+    ship.install(mended)
+    assert rr.installed_key(ship, program) == framed(program, mended) != framed(program, files)
+
+
+@pytest.mark.parametrize('program', PROGRAMS)
+def test_every_covered_module_alone_moves_the_key(program):
+    files = source_files()
+    key = rr.attempt_key(program, files)
+    keys = {name: rr.attempt_key(program, changed(files, name)) for name in rr.attempt_modules(program)}
+    assert key not in keys.values() and len(set(keys.values())) == len(keys)
 
 
 def test_a_program_with_no_set_has_no_key():

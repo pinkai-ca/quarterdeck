@@ -7,21 +7,76 @@ NAMES = ('claude', 'opencode', 'codex')
 REHEARSALS = ('codex', 'claude')  # programs with an adapter for the uncounted release rehearsal (release_rehearsal)
 # The code each program's rehearsal verdict rests on, beside its record readers (reader_stamp.MODULES) and the
 # rehearsal's shared modules (release_rehearsal.VERDICT_COMMON); its live attempt's key frames them all
-# (release_rehearsal.attempt_modules). Codex's are its adapter and the fixed case contract's own files
-# (codex_cases.FILES). Claude's are the registered offline adapter, the bounded adapter and its two-sided verdict, the
-# live cases and their launch, the copy proof that verdict compares, and the qualification's predicates those cases
-# call (the ready composer, the opening hold, the launched arguments) and the door that reads the composer.
+# (release_rehearsal.attempt_modules). Codex's are its adapter, the fixed case contract's own files
+# (codex_cases.FILES) and the queue witness its screen forms read. Claude's are the registered offline adapter, the
+# bounded adapter and its two-sided verdict, the live cases and their launch, the copy proof that verdict compares,
+# and the qualification's predicates those cases call (the ready composer, the opening hold, the launched arguments)
+# and the door that reads the composer.
 REHEARSAL_VERDICT = {
     'codex': ('harness/codex_rehearsal.py', 'harness/codex_cases.py', 'harness/codex_program.py',
               'harness/codex_release.py', 'harness/codex_qualification_diagnostics.py', 'harness/codex_signature.py',
               'release_qualification.py', 'daily_live.py', 'check.py', 'seat.py', 'door.py', 'ledger.py',
               'order_attribution.py', 'sandbox.py', 'key_launch.py', 'harness/capabilities.py',
               'harness/codex_screen_forms.py', 'harness/codex_editor.py', 'harness/codex_linebreak_0177.py',
-              'harness/codex_linebreak_0177_source.py'),
+              'harness/codex_linebreak_0177_source.py', 'harness/queue_witness.py'),
     'claude': ('harness/claude_rehearsal.py', 'harness/claude_bounded_rehearsal.py',
                'harness/claude_rehearsal_launch.py', 'harness/claude_rehearsal_identity.py',
                'harness/claude_qualification_evidence.py', 'harness/claude_qualification.py',
                'harness/claude_qualification_seat.py', 'door.py'),
+}
+# The harness modules that the code above and the shared modules reach by their static imports, function-local and
+# relative ones included, and that the sets leave out. A change to one of them can change a verdict, so each one moves
+# its program's key. The lists are kept by hand and closed by a test that walks every covered module's imports
+# (test_rehearsal_attempt_key). Modules outside the harness that a verdict reaches are the captain's to decide on.
+REHEARSAL_CLOSURE = {
+    'codex': ('harness/admission_keys.py', 'harness/after_turn.py', 'harness/antigravity.py',
+              'harness/antigravity_deadline.py', 'harness/antigravity_models.py', 'harness/antigravity_program.py',
+              'harness/antigravity_quota.py', 'harness/antigravity_record.py', 'harness/antigravity_release.py',
+              'harness/antigravity_wire.py', 'harness/check_evidence.py', 'harness/claude.py',
+              'harness/claude_admission.py', 'harness/claude_background.py', 'harness/claude_children.py',
+              'harness/claude_default_eligibility.py', 'harness/claude_eligibility.py', 'harness/claude_held_box.py',
+              'harness/claude_limits.py', 'harness/claude_opening.py', 'harness/claude_prompt.py',
+              'harness/claude_publication.py', 'harness/claude_publication_evidence.py',
+              'harness/claude_qualification.py', 'harness/claude_qualification_evidence.py',
+              'harness/claude_qualification_hook.py', 'harness/claude_qualification_seat.py',
+              'harness/claude_qualification_shapes.py', 'harness/claude_qualification_usage.py',
+              'harness/claude_record.py', 'harness/claude_rehearsal.py', 'harness/claude_release.py',
+              'harness/claude_reviewed_publication.py', 'harness/claude_screen_forms.py',
+              'harness/claude_statusline.py', 'harness/claude_trial_proof.py', 'harness/claude_watch.py',
+              'harness/claude_worker_compaction_trial.py', 'harness/codex_rollout.py', 'harness/costs.py',
+              'harness/endpoint.py', 'harness/grok_record.py', 'harness/grok_release.py', 'harness/grok_screen.py',
+              'harness/handoff_prefix.py', 'harness/home.py', 'harness/key_prices.py', 'harness/key_routes.py',
+              'harness/muse.py', 'harness/muse_home.py', 'harness/muse_program.py', 'harness/muse_record.py',
+              'harness/muse_release.py', 'harness/muse_screen.py', 'harness/muse_usage.py', 'harness/opencode.py',
+              'harness/opencode_cases.py', 'harness/opencode_program.py', 'harness/opencode_record.py',
+              'harness/opencode_release.py', 'harness/opencode_rollout.py', 'harness/opencode_thinking.py',
+              'harness/pi.py', 'harness/pi_editor.py', 'harness/pi_thinking.py', 'harness/record_presence.py',
+              'harness/rehearsal_jail.py', 'harness/resume_target.py', 'harness/scratch.py',
+              'harness/scratch_retention.py', 'harness/sqlite_snapshot.py', 'harness/synthetic_start.py',
+              'harness/thinking.py'),
+    'claude': ('harness/admission_keys.py', 'harness/after_turn.py', 'harness/antigravity.py',
+              'harness/antigravity_deadline.py', 'harness/antigravity_models.py', 'harness/antigravity_program.py',
+              'harness/antigravity_quota.py', 'harness/antigravity_record.py', 'harness/antigravity_release.py',
+              'harness/antigravity_wire.py', 'harness/capabilities.py', 'harness/check_evidence.py',
+              'harness/claude_default_eligibility.py', 'harness/claude_held_box.py', 'harness/claude_prompt.py',
+              'harness/claude_publication.py', 'harness/claude_publication_evidence.py',
+              'harness/claude_qualification_hook.py', 'harness/claude_qualification_shapes.py',
+              'harness/claude_qualification_usage.py', 'harness/claude_release.py',
+              'harness/claude_reviewed_publication.py', 'harness/claude_screen_forms.py',
+              'harness/claude_statusline.py', 'harness/claude_trial_proof.py',
+              'harness/claude_worker_compaction_trial.py', 'harness/codex.py', 'harness/codex_cases.py',
+              'harness/codex_editor.py', 'harness/codex_linebreak_0177.py', 'harness/codex_linebreak_0177_source.py',
+              'harness/codex_program.py', 'harness/codex_qualification_diagnostics.py', 'harness/codex_rehearsal.py',
+              'harness/codex_release.py', 'harness/codex_rollout.py', 'harness/codex_screen_forms.py',
+              'harness/codex_signature.py', 'harness/codex_usage.py', 'harness/costs.py', 'harness/endpoint.py',
+              'harness/grok_record.py', 'harness/grok_release.py', 'harness/grok_screen.py', 'harness/home.py',
+              'harness/muse.py', 'harness/muse_home.py', 'harness/muse_program.py', 'harness/muse_record.py',
+              'harness/muse_release.py', 'harness/muse_screen.py', 'harness/muse_usage.py', 'harness/opencode.py',
+              'harness/opencode_cases.py', 'harness/opencode_program.py', 'harness/opencode_record.py',
+              'harness/opencode_release.py', 'harness/opencode_rollout.py', 'harness/opencode_thinking.py',
+              'harness/pi.py', 'harness/pi_editor.py', 'harness/pi_thinking.py', 'harness/queue_witness.py',
+              'harness/rehearsal_jail.py', 'harness/resume_target.py', 'harness/scratch.py',
+              'harness/scratch_retention.py', 'harness/sqlite_snapshot.py', 'harness/thinking.py'),
 }
 # The Claude release-qualification thread's own attempt lock under program-releases (claude_qualification), held from
 # its preflight to its terminal result, apart from the source's poll lock; and its name in a sync's refusal
