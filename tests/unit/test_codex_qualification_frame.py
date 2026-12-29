@@ -32,7 +32,7 @@ def observe(monkeypatch, screen, *, width=80, height=1, phase='composer-wait', r
 
 
 def save(folder, observer, *, codex=True):
-    qualification._save_failure(folder, 'first-failure.json', observer, 'launch', ValueError(), codex=codex)
+    qualification._save_failure(folder, 'first-failure.json', observer, 'launch', ValueError(), private_screen=codex)
 
 
 def test_final_frame_is_private_and_distinct_from_structure(tmp_path, monkeypatch):

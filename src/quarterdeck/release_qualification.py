@@ -268,7 +268,7 @@ def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool
     return _run(origin, scratch, release, campaign, suite.CASES, suite.driver,
                 measurement_contract=contract, now=now, qd=qd, pool=pool, claimed_day=claimed_day,
                 discovered=discovered, consume=consume, initial_only=initial_only, reviewed_attempt=reviewed_attempt,
-                publish=publish)
+                publish=publish, private_screen=getattr(suite, 'PRIVATE_SCREEN', False))
 
 
 def _batch_claim(day, consume=None):
@@ -312,12 +312,12 @@ def _publish_screen(folder, projection=None):
         pass  # no retry of the probe or change to the verdict on a storage fault
 
 
-def _save_failure(folder, diagnostic, observer, name, error, *, codex):
+def _save_failure(folder, diagnostic, observer, name, error, *, private_screen):
     if os.path.lexists(folder / diagnostic):
         return
     try:
         fields = observer(name, error)
-        if codex:
+        if private_screen:
             _publish_screen(folder, getattr(observer, 'private_screen', None))
         discovery.write_record(folder, diagnostic, fields)
     except (OSError, ValueError, TypeError):
@@ -325,7 +325,8 @@ def _save_failure(folder, diagnostic, observer, name, error, *, codex):
 
 
 def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None, pool=None,
-         claimed_day=None, discovered=None, consume=None, initial_only=False, reviewed_attempt=None, publish=None):
+         claimed_day=None, discovered=None, consume=None, initial_only=False, reviewed_attempt=None, publish=None,
+         private_screen=False):
     if getattr(origin, 'local_engines', ()):
         from . import check, harness
         scope = origin if pool is None else replace(origin, pools={pool: origin.pool(pool)})
@@ -343,7 +344,7 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
         with discovery.poll_lock(folder.path / 'poll.lock') as owned:
             if not owned:
                 return 'busy'
-            if fixed and release.program == 'codex':
+            if fixed and private_screen:
                 _publish_screen(folder.path)  # finish an interrupted rename without another seat read
             state = _read(folder, release, names, measurement_contract, pool_route=route, optional=initial_only,
                           name=state_name)
@@ -421,7 +422,7 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                                     note(PREPARATION)
                                 if fixed and diagnostics:
                                     _save_failure(folder.path, diagnostic, diagnostics[0], name, error,
-                                                  codex=release.program == 'codex')
+                                                  private_screen=private_screen)
                                 raise
                             save(replace(state, reserved=None, cases={**state.cases, name: observed}))
                 except BaseException:

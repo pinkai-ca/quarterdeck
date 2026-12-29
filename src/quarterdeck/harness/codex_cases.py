@@ -24,6 +24,7 @@ from . import codex_qualification_diagnostics, reader_stamp
 from .codex import CodexHarness
 
 PROGRAM = 'codex'
+PRIVATE_SCREEN = True  # the failure observer supplies a separate, masked final frame
 CASES = ('launch', 'startup-record', 'screen', 'quiet', 'queued-input', 'tool', 'turn', 'receipt', 'limit',
          'refusal', 'record-read', 'allowance', 'attribution')
 FILES = ('harness/codex_cases.py', 'harness/codex_program.py', 'harness/codex_release.py',

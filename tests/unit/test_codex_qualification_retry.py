@@ -250,3 +250,54 @@ def test_first_case_diagnostic_survives_teardown_and_keeps_only_structural_field
                                         box_length=len(private), box_length_capped=False, activity='idle',
                                         prompt_class='composer'))
     assert all(not path.exists() for path in disposable)
+
+
+@pytest.mark.parametrize('fault', [False, True])
+def test_final_frame_storage_has_no_vote_in_campaign(origin, authorized, disposable, monkeypatch, fault):
+    from quarterdeck.harness import codex_qualification_diagnostics as diagnostics
+
+    @contextmanager
+    def temporary(ship, tmux, spec, *args, **kwargs):
+        yield SimpleNamespace(ship=ship, name=spec.name)
+
+    def probe(ship, seat, orders, *, observe, **kwargs):
+        checks = [check.ProbeCheck('fixture', False, 'fixture', 'door')]
+        observe('composer-wait', checks)
+        return checks
+
+    text = 'Continue'
+    reads = []
+
+    def read():
+        reads.append(True)
+        return Screen(text, box=None)
+
+    pane = SimpleNamespace(width=80, height=1, dead=False, in_mode=False)
+    monkeypatch.setattr(codex_cases, 'temporary_seat', temporary)
+    monkeypatch.setattr(codex_cases.check, 'probe', probe)
+    monkeypatch.setattr(diagnostics, 'Door', lambda seat: SimpleNamespace(
+        screen=read, captured_text=text, captured_pane=pane))
+    write = qualification.discovery.write_record
+    captures = []
+
+    def store(folder, name, fields):
+        if name.endswith('.ready'):
+            captures.append(True)
+            if fault:
+                raise OSError()
+        write(folder, name, fields)
+
+    monkeypatch.setattr(qualification.discovery, 'write_record', store)
+    run = codex.qualify_authorized(origin.ship, TAG, authorized.digest, fetcher=authorized.publisher.fetcher,
+                                    clock=lambda: TOMORROW)
+    assert run['qualification'] == 'held'
+    path = fixed_state(origin, codex.release(run['candidate'], codex_cases.contract()))
+    state = json.loads(path.read_bytes())
+    assert state['reserved'] == 'launch' and not state['teardown_pending'] and state['cases'] == {}
+    assert reads == captures == [True]
+    assert path.with_name(qualification._SCREEN).exists() == (not fault)
+    assert json.loads(path.with_name('first-failure.json').read_bytes()) == dict(
+        format=1, case='launch', phase='composer-wait', reason='composer-not-ready', exception='Held',
+        probes=[dict(name='door', passed=False)], screen=dict(
+            footer_match=False, box_present=False, box_length=None, box_length_capped=False,
+            activity='unknown', prompt_class='unclassified'))
