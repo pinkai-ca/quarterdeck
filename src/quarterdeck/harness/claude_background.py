@@ -91,6 +91,7 @@ REAPED_VERSIONS = {  # the killed notice with REAPED, by its carrier
 # enqueues, three dequeues, three chained carriers in one turn) are read as one batch (QueueDrain), each item settled
 # or held on its own proof.
 REAPED_LINKED_VERSION = LINKED_VERSION
+REAPED_BATCH = 3  # the one measured count of kills queued together (QueueDrain); any other count stays held
 REAPED_SUMMARY = 'was stopped because the system is running low on memory'
 
 
@@ -1050,17 +1051,20 @@ class QueueSlot:
 
 @dataclass(eq=False)
 class QueueDrain:
-    """A run that takes a whole queue of 2.1.331 memory-pressure kills (REAPED_LINKED_VERSION) at once, measured on a
-    person's seat on 28 Dec 2026: N exact kill notices enqueued one after another into an empty queue, then N textless
-    dequeues one after another, which leave it empty, then N recorded notice rows, each its own prompt, each carrying
-    one item's text, in the order of the enqueues. A textless dequeue names no item, so none of them says which one it
-    took; but together they took all N, so each item left the queue by the last of them. Each item is placed there only
-    when its own carrier comes (QueueLedger._drain_carrier); one that never comes stays uncertain, never guessed."""
-    slots: tuple  # the N items, in enqueue order
+    """A run that takes a whole queue of 2.1.331 memory-pressure kills (REAPED_LINKED_VERSION) at once, as measured on
+    a person's seat on 28 Dec 2026 and only in that count (REAPED_BATCH, three): three exact kill notices enqueued one
+    after another into an empty queue, then three textless dequeues one after another, which leave it empty, then three
+    recorded notice rows on the rows right after, each its own row and its own prompt, each carrying one item's text, in
+    the order of the enqueues. A textless dequeue names no item, so none of them says which one it took; but together
+    they took all three, so each item left the queue by the last of them. Each item is placed there only when its own
+    carrier comes (QueueLedger._drain_carrier); one that never comes stays uncertain, never guessed, and the items
+    already placed stay placed."""
+    slots: tuple  # the three items, in enqueue order
     dequeues: list  # (time, ordinal) of each dequeue taken so far
     carried: int = 0  # carriers matched so far, in order
     last: str | None = None  # the previous carrier's row, which the next one must be parented to
     prompts: set = field(default_factory=set)  # the carriers' prompts: each its own
+    rows: set = field(default_factory=set)  # the carriers' own rows: each its own
 
     @property
     def emptied(self):
@@ -1497,7 +1501,7 @@ class QueueLedger:
         drain, exact = self.drain, dated and set(row) == self.QUEUE_KEYS
         if drain is None:
             slots = tuple(self.queue)
-            if (exact and len(slots) >= 2 and literal(self.version, (REAPED_LINKED_VERSION,))
+            if (exact and len(slots) == REAPED_BATCH and literal(self.version, (REAPED_LINKED_VERSION,))
                     and slots[-1].index == self.count - 1
                     and all(slot.exact and slot.position == 'queued' and slot.at is not None
                             and slot.index == slots[0].index + number
@@ -1516,22 +1520,26 @@ class QueueLedger:
 
     def _drain_carrier(self, row, at, uuid, parent):
         """Place the drain's next item at its last dequeue on its own carrier: the recorded notice row with that
-        item's exact text, its only enqueue, dated after that dequeue, a prompt of its own and, after the first, parented
-        to the carrier before it. Anything else ends the drain; the items not yet carried stay uncertain."""
+        item's exact text, its only enqueue, observed right after the last dequeue or the carrier before it (no row
+        between, not even one this ledger otherwise passes over), dated after that dequeue, a row and a prompt of its
+        own and, after the first, parented to the carrier before it. Anything else ends the drain; the items already
+        placed stay placed, and those not yet carried stay uncertain."""
         drain = self.drain
         slot = drain.slots[drain.carried]
         text = recorded_task_notice_text(row) if 'queueTranscriptOnly' not in row else None
         last_at, last_index = drain.dequeues[-1]
         prompt = row.get('promptId')
         if (text is None or text != slot.text or self.unique(text) is not slot or slot.position != 'uncertain'
+                or self.count != last_index + drain.carried + 1
                 or at is None or at <= last_at or not native_task_id(uuid) or not native_task_id(prompt)
-                or prompt in drain.prompts or drain.last is not None and parent != drain.last):
+                or uuid in drain.rows or prompt in drain.prompts or drain.last is not None and parent != drain.last):
             self.drain = None
             return
         slot.position, slot.moved_at, slot.moved_index = 'dequeued', last_at, last_index
         drain.carried += 1
         drain.last = uuid
         drain.prompts.add(prompt)
+        drain.rows.add(uuid)
         if drain.carried == len(drain.slots):
             self.drain = None
 
@@ -2440,7 +2448,8 @@ class TaskNoticeQueue:
             return True, None
         if (operation == 'enqueue' and pending is not None and pending.notice.kind == 'killed'
                 and pending.dequeued_at is None and pending.drained == 0 and pending.after is None
-                and pending.read == len(pending.followers) + 1 and literal(self.version, (REAPED_LINKED_VERSION,))
+                and pending.read == len(pending.followers) + 1 and len(pending.followers) < REAPED_BATCH - 1
+                and literal(self.version, (REAPED_LINKED_VERSION,))
                 and pending.version == self.version and own and dated_row(at, entry) is not None
                 and set(entry) == keys | {'content'} and (notice := queued_reaped_notice(text)) is not None
                 and at > (pending.followers[-1].at if pending.followers else pending.at)
@@ -2457,7 +2466,8 @@ class TaskNoticeQueue:
             # A batch of kills: exactly as many textless dequeues as items, right after its last enqueue and one after
             # another, which leave the queue empty. None names its item, so each item departs at the last of them.
             items = (pending, *pending.followers)
-            if (operation == 'dequeue' and own and dated_row(at, entry) is not None and set(entry) == keys
+            if (len(items) == REAPED_BATCH and operation == 'dequeue' and own and dated_row(at, entry) is not None
+                    and set(entry) == keys
                     and pending.dequeued_at is None and pending.drained < len(items)
                     and pending.read == len(items) + pending.drained and at > items[-1].at
                     and (pending.drained == 0 or at >= pending.dequeued_from)):
