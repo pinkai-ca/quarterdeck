@@ -2353,6 +2353,25 @@ def compaction_hold(runtime, name, *, published=(), takeover=None) -> str | None
     return None
 
 
+def _bound_threshold_posts(runtime, seat) -> tuple:
+    """For an act bound to its checked handoff (seat.bound_handoff) on the journal's own request where that request is
+    the ship's threshold request in the one form (ship_request): the request and that handoff exactly as filed, whose
+    publication intents the checks excused as already published (_check). () for any other journal or request, a
+    handoff that does not answer it, or a post that cannot be read, which excuses nothing."""
+    from . import compaction
+    bound = getattr(seat, 'bound_handoff', None)
+    try:
+        data = compaction.load(runtime, seat.name)
+        request = compaction._request(seat.name, data) if data is not None else None
+        if not bound or request is None or ship_request(request) != 'threshold':
+            return ()
+        store = post.Store(runtime)
+        filed, handoff = store.get(request.id), store.get(bound)
+    except ShipError:
+        return ()
+    return (filed.to_json(), handoff.to_json()) if handoff.re == request.id else ()
+
+
 def _disarm_unless_held(seat) -> str | None:
     """Disarm a prepared compaction under the seat's post, but only if, read again under that post, its journal still
     holds nothing (compaction_hold): a journal made ready or claimed since the checks is left exactly as it is, and
@@ -2362,7 +2381,8 @@ def _disarm_unless_held(seat) -> str | None:
     runtime = seat.ship.runtime
     try:
         with post.admission(runtime, seat.name):
-            if held := compaction_hold(runtime, seat.name):
+            # The one-form threshold request's own posts are excused here as in the checks; nothing else is.
+            if held := compaction_hold(runtime, seat.name, published=_bound_threshold_posts(runtime, seat)):
                 return held
             if compaction.path(runtime, seat.name).exists():
                 compaction.disarm_locked(seat, 'ordinary lifecycle action; prepare a current handoff',
