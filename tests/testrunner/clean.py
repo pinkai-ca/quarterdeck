@@ -837,8 +837,6 @@ def unregistered_plan(root: Root, changes: int, args) -> dict:
     if (gitops.status(path, config=gitops.PINNED_CONFIG) or gitops.gitlinks(path, head)
             or gitops.tracked_manifest(path, head)['differ']):
         raise Refused('unregistered worktree must be clean, including ignored files')
-    if unused_worktree(path):
-        raise Refused('cannot inspect all process links')
     return {'path': str(path), 'identity': ident, 'admin': str(admin), 'admin_identity': identity(admin.lstat()),
             'head': head, 'tree': target.tree, 'branch': target.branch,
             'main': main, 'proof': proof}
@@ -853,14 +851,17 @@ def clean_unregistered(root: Root, changes: int, args) -> int:
         journals = root.child(RETIREMENTS)
         try:
             name = f'worktree-{args.change}-{args.unregistered}-{time.time_ns()}.json'
-            intent = {'plan': plan, 'started': now(), 'seat': os.environ.get('QD_SEAT')}
+            intent = {'plan': plan, 'started': now(), 'seat': os.environ.get('QD_SEAT'),
+                      'uninspectable_processes_not_participants': unused_worktree(Path(plan['path']))}
             write_json(journals, name, intent)
             if unregistered_plan(root, changes, args) != plan:
                 raise Refused('worktree or landing changed during clean')
+            final_count = unused_worktree(Path(plan['path']))
             gitops.git(root.project, 'worktree', 'remove', plan['path'], config=gitops.PINNED_CONFIG)
             if os.path.lexists(plan['path']) or Path(plan['path']) in gitops.worktrees(root.project):
                 raise Refused('worktree removal incomplete')
-            write_json(journals, name, {**intent, 'removed': now()})
+            write_json(journals, name, {**intent, 'removed': now(),
+                                        'final_uninspectable_processes_not_participants': final_count})
             print(f"removed worktree {plan['path']} at {plan['head']} · {root.path / RETIREMENTS / name}")
         finally:
             os.close(journals)

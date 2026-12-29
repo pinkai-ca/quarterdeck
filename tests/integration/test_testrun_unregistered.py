@@ -124,5 +124,15 @@ def test_user_appearing_after_intent(project, monkeypatch, capsys):
     refuse(work, command(work), capsys, 'in use')
     journal, = (project / '.testruns/retirements').glob('worktree-*.json')
     assert 'removed' not in json.loads(journal.read_text())
-    monkeypatch.setattr(clean.procs, 'users_of', lambda path: ([], 1))
-    refuse(work, command(work), capsys, 'cannot inspect')
+
+
+def test_uninspectable_count_is_evidence_only(project, monkeypatch):
+    work = linked(project)
+    probes = iter([([], 4), ([], 3)])
+    monkeypatch.setattr(clean.procs, 'users_of', lambda path: next(probes))
+    assert cli.main(command(work), []) == 0
+    journal, = (project / '.testruns/retirements').glob('worktree-*.json')
+    record = json.loads(journal.read_text())
+    assert record['uninspectable_processes_not_participants'] == 4
+    assert record['final_uninspectable_processes_not_participants'] == 3
+    assert record['removed'] and not work.exists()
