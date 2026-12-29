@@ -862,7 +862,10 @@ def test_managed_opaque_shapes_attest_then_hold_at_the_gate_with_explicit_fallba
     if where == 'older':
         assert 'ready for manual fresh' not in compaction.status(w.seat), 'the protocol reads no tool state of its own'
         assert not any(message.kind == 'report' for message in w.svc.store.all())
-        assert 'Leave that handoff open' in request.body and '--cancel' in request.body
+        # The one form's exact words (docs/design/seats.md): the open self-handoff and its report lines; the
+        # readiness words of the forms posted before it stay with those forms (compaction.THRESHOLD_BODY).
+        assert request.body == compaction.threshold_body() and 'as an open order to yourself' in request.body
+        assert 'Leave that handoff open' in compaction.THRESHOLD_BODY and '--cancel' in compaction.THRESHOLD_BODY
     if where == 'attestation':
         opaque_call(native)
     else:

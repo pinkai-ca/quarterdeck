@@ -1531,9 +1531,12 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         return None, 'a delivery to it is in progress or not confirmed'
     if pending.active(seat):
         return None, 'a delivery to it is in progress'
-    # A threshold request and its handoff were read as exact immutable posts above. Their publication intents
-    # may still await the journal's next housekeeping pass, but neither can publish anything different.
-    published = (order.to_json(), handoff.to_json()) if threshold else ()
+    # A threshold request and its handoff were read as exact immutable posts above: on the threshold's own route, or
+    # for the ship's threshold request in the one form (ship_request), as this act's exact request and the open handoff
+    # its report names. Their publication intents (the request's, and the reservation compaction.admitting saved before
+    # the handoff was filed) may still await the journal's next housekeeping pass, but neither can publish anything
+    # different. Every other intent, an error or a readiness still holds (compaction_hold).
+    published = (order.to_json(), handoff.to_json()) if threshold or ship_request(order) == 'threshold' else ()
     verified = takeover_problem = None
 
     def take_over(data):

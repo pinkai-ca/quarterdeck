@@ -638,19 +638,28 @@ def test_the_record_proof_lifts_the_unmeasured_working_sign_alone():
     assert compaction.record_rest(SimpleNamespace(complete=False, state=None)) is False
 
 
-# --- 4: a threshold request without a subject ---------------------------------------------------------------------
+# --- 4: the threshold request in the one form, and one posted before it -------------------------------------------
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)
 def test_the_ordinary_refresh_keeps_its_identity_check_on_a_threshold_request_and_takes_a_canonical_one(crew):
-    """The ship's own threshold request carries no subject. The ordinary refresh decision on it is the canonical
-    identity refusal, unchanged; a canonical Systems request with the fixed subject passes that same identity check
-    (control). Neither is described as ready, and neither check starts or spends anything."""
+    """The ship's own threshold request is posted in the one form, with the fixed subject: the ordinary refresh
+    decision takes it as its exact request, and with no report on it yet refuses for that report alone. A threshold
+    request in a form posted before it, with no subject, still gets the canonical identity refusal, unchanged; a
+    canonical Systems request with the fixed subject passes that same identity check (control). None is described as
+    ready, and no check starts or spends anything."""
     w = crew
     request = threshold(w)
-    assert (request.kind, request.sender, request.to, request.subject) == ('order', post.SHIP, w.seat.name, None)
+    assert (request.kind, request.sender, request.to, request.subject) == ('order', post.SHIP, w.seat.name,
+                                                                           handoff_refresh.SUBJECT)
+    assert handoff_refresh.ship_request(request) == 'threshold'
     found, why = handoff_refresh.check(w.svc, w.seat, request.id, w.store)
     assert found is None
-    assert why == f'{request.id} is not a request to {w.seat.name} with the subject "{handoff_refresh.SUBJECT}"'
+    assert why == f'{request.id} has 0 reports; exactly one, from {w.seat.name} to ship, counts'
+    earlier = w.store.new('order', post.SHIP, w.seat.name, compaction.THRESHOLD_BODY)
+    assert compaction.threshold_form(earlier) and earlier.subject is None
+    found, why = handoff_refresh.check(w.svc, w.seat, earlier.id, w.store)
+    assert found is None
+    assert why == f'{earlier.id} is not a request to {w.seat.name} with the subject "{handoff_refresh.SUBJECT}"'
     canonical = w.store.new('order', 'systems', w.seat.name, 'Synthetic request', subject=handoff_refresh.SUBJECT)
     _, control = handoff_refresh.check(w.svc, w.seat, canonical.id, w.store)
     assert control is not None and 'with the subject' not in control and 'is ready' not in control
@@ -665,7 +674,8 @@ def test_a_subjectless_threshold_request_starts_by_its_own_route_once_without_a_
     operator sees never calls the waiting readiness ready, and no refusal is counted as a start."""
     w = crew
     request, hand, clean, said = explicit_waiting(w, monkeypatch, read=unmeasured)
-    assert request.subject is None and request.sender == post.SHIP
+    assert request.subject == handoff_refresh.SUBJECT and request.sender == post.SHIP
+    assert handoff_refresh.ship_request(request) == 'threshold'
     reports = [reply for reply in w.store.replies(request) if reply.kind == 'report']
     assert clean in reports and len(reports) == 2, 'the clean report beside the ready report'
     assert not said.startswith('refused:') and 'waits for its screen' in said
@@ -673,7 +683,9 @@ def test_a_subjectless_threshold_request_starts_by_its_own_route_once_without_a_
     assert f'waits for its screen to read at rest ({UNREAD})' in words and hand.id in words
     assert 'the ship starts it on the first pass that reads it so' in words and 'is ready' not in words
     _, why = handoff_refresh.check(w.svc, w.seat, request.id, w.store)
-    assert 'with the subject' in why, 'the canonical identity check stands for the ordinary refresh'
+    # The ordinary refresh takes the one form as its exact request, and its one-report check stands: the clean report
+    # and the ready report are two, so it starts nothing; the threshold's own route is the one that progresses.
+    assert why == f'{request.id} has 2 reports; exactly one, from {w.seat.name} to ship, counts', why
     assert handoff_refresh.records(w.runtime) == [] and not w.calls, 'a refusal is no start'
     end_turn(w)
     unmeasured(w, monkeypatch)
@@ -713,7 +725,7 @@ def tools_unknown(w, monkeypatch):
 @pytest.mark.parametrize('crew', ['claude'], indirect=True)
 @pytest.mark.parametrize('ending', ['arm-before-end', 'arm-after-end', 'never-settles'])
 def test_an_armed_start_its_gate_holds_is_named_and_starts_once_at_first_proved_rest(crew, monkeypatch, ending):
-    """The threshold request without a subject, the handoff, the clean report and the ready report, the arm on
+    """The threshold request in the one form, the handoff, the clean report and the ready report, the arm on
     either side of the turn's timed end: armed. Its gate then finds the tools unknown on every pass (the record
     lists calls it cannot settle and no second witness reads them): held, with that hold named, never 'ready', the
     post filed meanwhile held by the delivery walk and the drain, and nothing inferred from the record's silence.
@@ -721,7 +733,7 @@ def test_an_armed_start_its_gate_holds_is_named_and_starts_once_at_first_proved_
     settles, the deadline passes untaken and nothing starts on the unknown."""
     w = crew
     request = threshold(w)
-    assert request.subject is None
+    assert request.subject == handoff_refresh.SUBJECT and handoff_refresh.ship_request(request) == 'threshold'
     w.source[0].call()
     hand = posted(w, 'order', w.seat.name, 'Synthetic durable handoff', re=request.id)
     clean = posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: none open', re=request.id)

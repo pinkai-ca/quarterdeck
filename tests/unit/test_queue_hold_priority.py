@@ -79,7 +79,10 @@ def test_a_counting_handoff_by_the_ships_own_fresh_handoff(tmp_path, monkeypatch
     monkeypatch.setattr(r.seat, '_lifecycle_pane', lambda launched: r.live['pane'])
     svc = Service(r.ship, r.seat.tmux)
     try:
-        ready = fresh_handoff._ready(svc, r.seat, {'restart': False, 'record': None}, 'ord-synthetic', None)
+        # The staged request as _publish_order gives it, in the form posted before the one form (no subject), so its
+        # report is the one handoff line and no one-form statement is read (fresh_handoff._statement_refusal).
+        order = SimpleNamespace(id='ord-synthetic', short='ord-synthetic', subject=None)
+        ready = fresh_handoff._ready(svc, r.seat, {'restart': False, 'record': None}, order, None)
         assert (ready is None) if pending else (ready == (False, (report, handoff)))
     finally:
         svc.ledger.close()

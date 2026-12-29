@@ -85,6 +85,7 @@ def test_each_request_of_the_one_form_is_exact_and_its_one_answer_starts_the_sea
 
 def test_the_threshold_path_from_the_posted_order_to_its_start_reads_the_journal_as_its_own(ship, tmux, monkeypatch):
     case = Case(ship, tmux, monkeypatch)
+    general = case.order  # Case's own general refresh request, posted before the ship asked
     order = threshold_request(case)
     data = compaction.load(ship.runtime, case.name)
     assert compaction._request(case.name, data) == order and order.id in data['protocol_requests']
@@ -92,8 +93,11 @@ def test_the_threshold_path_from_the_posted_order_to_its_start_reads_the_journal
     assert 'Handed on:' in order.body and handoff_refresh.NOT_READY in order.body
     answer(case, order)
     assert compaction.clearance_handoff(case.report, order) == case.handoff.id, 'its clearance on its own routes too'
-    assert handoff_refresh.current_refresh_request(case.store, case.name, case.seat.launched()) is None, (
+    assert handoff_refresh.current_refresh_request(case.store, case.name, case.seat.launched()) == general, (
         "the ship's own request is not the general refresh request a manual fresh start selects")
+    saved = compaction.load(ship.runtime, case.name)
+    assert data['intents'] == [] and [compaction.decode(intent).id for intent in saved['intents']] == [case.handoff.id], (
+        'the reservation admitting saved for the filed handoff awaits the next housekeeping pass, and does not hold')
     said = case.act()
     assert said.splitlines()[0] == handoff_refresh.started_line(case.name, order.id), said
 
@@ -112,6 +116,25 @@ def test_an_armed_or_attested_compaction_journal_holds_the_refresh_and_is_left_a
     compaction.save(ship.runtime, case.name, data)
     kept = (compaction.path(ship.runtime, case.name)).read_text()
     refused(case, case.act(), 'it is held: a compaction')
+    assert compaction.path(ship.runtime, case.name).read_text() == kept, 'the hold is neither cleared nor bypassed'
+
+
+@pytest.mark.parametrize('unfinished', ['an unpublished intent', 'an unresolved error'])
+def test_unfinished_compaction_work_beside_the_threshold_posts_still_holds_and_is_left_as_it_was(ship, tmux, monkeypatch,
+                                                                                                 unfinished):
+    """Only the threshold request's own posts and the reservation of its filed handoff are excused as already
+    published: another saved intent that was never filed, or an unresolved error, is unfinished work and holds."""
+    case = Case(ship, tmux, monkeypatch)
+    answer(case, threshold_request(case))
+    data = compaction.load(ship.runtime, case.name)
+    if unfinished == 'an unpublished intent':
+        later = case.store.prepare('order', post.SHIP, case.name, 'Synthetic later work')  # prepared, never filed
+        data['intents'].append(later.to_json())
+    else:
+        data['error'] = 'immutable intent publication unresolved; automatic fresh held'
+    compaction.save(ship.runtime, case.name, data)
+    kept = compaction.path(ship.runtime, case.name).read_text()
+    refused(case, case.act(), 'it is held: its compaction record holds unfinished work')
     assert compaction.path(ship.runtime, case.name).read_text() == kept, 'the hold is neither cleared nor bypassed'
 
 

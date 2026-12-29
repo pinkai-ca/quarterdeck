@@ -460,7 +460,9 @@ def test_record_growth_handoff_requires_a_proved_record_reader(running):
     r.svc.attempts.close(r.svc.attempts.open(order, 'worker', launch.pane, launch.pid, launch.at), 'delivered')
     r.source.begin('Synthetic handoff preparation', r.seat.spec.model, 'high')
     handoff = r.svc.store.new('order', 'worker', 'worker', 'Synthetic handoff', re=order.id)
-    report = r.svc.store.new('report', 'worker', post.SHIP, f'Handoff: {handoff.id}', re=order.id)
+    # The record-size request is in the one form, whose report is its three lines (fresh_handoff._named).
+    report = r.svc.store.new('report', 'worker', post.SHIP,
+                             f'Handoff: {handoff.id}\nProtected work: none open\nHanded on: none', re=order.id)
     r.source.end('Synthetic handoff complete')
     assert fresh_handoff._reported_handoff(r.svc.store, order) == (report, handoff)
     assert r.seat.record() is None
