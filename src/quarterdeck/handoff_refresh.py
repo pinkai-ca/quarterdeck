@@ -1317,6 +1317,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
     whose own relaunch intent and request (lifecycle_hold) do not count against it. The act's evidence list
     receives the exact Remote Control rows if this check used that permission."""
+    _section('intent')  # the timed sections of this check (_Steps.INNER): a monotonic read each, nothing else
     if acting is not None:
         from . import relaunch_intent
         state = relaunch_intent.own_intent_state(seat)
@@ -1331,9 +1332,12 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
                 return None, checked(why)
             return None, why
     explicit = getattr(acting, 'handoff', None)
+    _section('uses')
     inventory = records(service.runtime)  # one fresh reading of every use for this one check
+    _size('uses', inventory)
     selected = why = found = None
     if explicit is not None:
+        _section('explicit')
         selected, why = explicit_handoff(seat, store, expected=explicit, own=own, uses=inventory, acting=acting)
         if why is None and selected[0].id != order_id:
             why = 'its counted handoff no longer answers the same request'
@@ -1352,6 +1356,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     from . import pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
+    _section('request')
     use_records = inventory  # attempts reuse the name later; the admission keeps this exact reading
     threshold = selected is not None and selected[2]['owner'] == 'compaction'
     if not threshold and not seat.spec.refresh:
@@ -1407,11 +1412,13 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
             or explicit is not None and handoff_id != explicit):
         return None, f'{handoff_id} is not its open handoff posted in answer to {order_id}'
     attempts = getattr(service, 'attempts', None) or Attempts(service.runtime)  # the service's warm readers
+    _section('newest')
     newest = seat.newest_handoff(store, attempts)  # the carriage's own choice, by its own list, order and refused rule
     if newest is None or newest.id != handoff_id:
         return None, f'{handoff_id} is not its newest open order to itself, so a recovery would carry another'
     if any(use.get('handoff') == handoff_id for use in uses):
         return None, f'handoff {handoff_id} was already used'
+    _section('decision')
     if not threshold and (why := _systems_decision(seat, store, order, handoff, own, requested, projected,
                                                    use_records)):
         return None, why
@@ -1429,6 +1436,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     if launch_at > order.at:
         if why := _resume_refusal(seat, launched, order, handoff, attempts):
             return None, why if approved else 'the request is not addressed to the launch that runs now'
+    _section('record')
     record = seat.record()
     if record is None:
         return None, 'its record is not joined to this launch'
@@ -1508,6 +1516,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
             return None, 'its record changed while it was read'
     except OSError:
         return None, 'its record changed while it was read'
+    _section('screen')
     screen = Door(seat).screen()
     if screen is None or screen.working is not False:
         return None, 'its screen cannot be read, or shows a turn'
@@ -1523,9 +1532,11 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         acting.grouped_stop = stop
         acting.grouped_reading = (before, launched, stop, screen)
     since = datetime.fromisoformat(launched.at)
+    _section('attempts')
     try:
         with post.reading_pass(attempts=attempts, store=store if grouped else None, fresh=True):
             inventory = attempts.all()
+            _size('attempts', inventory)
             current = [one for one in inventory if one.seat == seat.name and one.when >= since]
             if (grouped or close is not NotImplemented) and not attempts.inventory_complete():
                 return None, 'its delivery attempts cannot all be read'
@@ -1542,6 +1553,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     # its report names. Their publication intents (the request's, and the reservation compaction.admitting saved before
     # the handoff was filed) may still await the journal's next housekeeping pass, but neither can publish anything
     # different. Every other intent, an error or a readiness still holds (compaction_hold).
+    _section('hold')
     published = (order.to_json(), handoff.to_json()) if threshold or ship_request(order) == 'threshold' else ()
     verified = takeover_problem = None
 
@@ -1579,6 +1591,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     resting_failover.require_clear(seat)
     if why := open_caller_request(service.runtime, seat.name, excluding=getattr(acting, 'request', None)):
         return None, why
+    _section('input')
     if close is not NotImplemented or explicit is not None:
         try:
             ordinary_input_unknown = False
@@ -1625,6 +1638,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                 evidence.append((launched, record, before, handoff.id, remote_events))
         except (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError, ShipError):
             return None, _fallback_refusal(ordinary_refusal, 'its input binding or ship delivery evidence cannot be read')
+    _section('identity')
     if explicit is not None and (seat.launched() != launched or seat.record() != record or _identity(record) != before):
         return None, 'its launch or record changed during its counted handoff check'
     return handoff, None
@@ -2439,19 +2453,74 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None, 
 
 
 class _Steps:
-    """The counted act's own stages, timed on the monotonic clock: fixed labels and seconds only, best effort."""
+    """The counted act's own stages, timed on the monotonic clock: fixed labels, counts and seconds only, best effort.
+
+    Inside first_check and recheck, each check's own sections (INNER) are timed apart for each of the two: a section
+    runs from its marker (_section) to the next marker or to the end of its stage, so a check that returns early
+    closes its last section at the stage's end. Each reached section counts its entries; SIZES are the lengths of the
+    check's two inventories as it read them. A marker costs one monotonic read: no IO, no extra pass, nothing shared
+    between the two checks or across the notice."""
     STAGES = ('first_check', 'notice', 'recheck', 'start')
+    CHECKED = ('first_check', 'recheck')
+    INNER = ('intent', 'uses', 'explicit', 'request', 'newest', 'decision', 'record', 'screen', 'attempts', 'hold',
+             'input', 'identity')
+    SIZES = ('uses', 'attempts')
 
     def __init__(self):
         self.started, self.seconds = {}, {}
+        self.outer = self.inner = self.inner_at = None
+        self.inner_seconds, self.inner_counts, self.sizes = {}, {}, {}
 
     def begin(self, stage):
         self.started.setdefault(stage, time.monotonic())
+        if stage in self.CHECKED and stage not in self.seconds:
+            self.outer = stage
 
     def end(self, stage):
         """Once, for a stage that began: its time ends here, before any refusal handling or follow-up notice."""
+        now = time.monotonic()
+        if stage == self.outer:
+            self._close(now)
+            self.outer = None
         if stage in self.started and stage not in self.seconds:
-            self.seconds[stage] = round(time.monotonic() - self.started[stage], 3)
+            self.seconds[stage] = round(now - self.started[stage], 3)
+
+    def section(self, label):
+        """A check's section begins: the one before it ends here. Outside first_check and recheck, nothing."""
+        if self.outer is None or label not in self.INNER:
+            return
+        now = time.monotonic()
+        self._close(now)
+        self.inner, self.inner_at = label, now
+        key = (self.outer, label)
+        self.inner_counts[key] = self.inner_counts.get(key, 0) + 1
+
+    def size(self, label, items):
+        if self.outer is not None and label in self.SIZES:
+            self.sizes[(self.outer, label)] = len(items)
+
+    def _close(self, now):
+        if self.inner is not None:
+            key = (self.outer, self.inner)
+            self.inner_seconds[key] = self.inner_seconds.get(key, 0.0) + (now - self.inner_at)
+            self.inner = self.inner_at = None
+
+    def inner_fields(self):
+        """{'<stage>_sections': {label: {'n': entries, 's': seconds or 'unknown'}}, '<stage>_sizes': {label: n}} for
+        each checked stage that reached a section; a section still open when the act ended reads 'unknown'."""
+        fields = {}
+        for stage in self.CHECKED:
+            sections = {label: {'n': self.inner_counts[(stage, label)],
+                                's': (round(self.inner_seconds[(stage, label)], 3)
+                                      if (stage, label) in self.inner_seconds
+                                      and not (self.outer == stage and self.inner == label) else 'unknown')}
+                        for label in self.INNER if (stage, label) in self.inner_counts}
+            if sections:
+                fields[f'{stage}_sections'] = sections
+            sizes = {label: self.sizes[(stage, label)] for label in self.SIZES if (stage, label) in self.sizes}
+            if sizes:
+                fields[f'{stage}_sizes'] = sizes
+        return fields
 
     def log(self, service, label, outcome):
         """One line, best effort: the runtime's lookup, the import and the write are all inside the guard, and a
@@ -2463,7 +2532,7 @@ class _Steps:
             from .servicectl import append_log
             append_log(runtime, 'counted-fresh-steps', path=label, outcome=outcome,
                        **{f'{stage}_s': self.seconds.get(stage, 'unknown' if stage in self.started else 'unreached')
-                          for stage in self.STAGES})
+                          for stage in self.STAGES}, **self.inner_fields())
         except Exception:
             pass  # a log that cannot be written changes nothing
 
@@ -2479,6 +2548,23 @@ def _begin(stage):
 def _end(stage):
     if (steps := _STEPS.get()) is not None:
         steps.end(stage)
+
+
+def _section(label):
+    """A timed section of a check begins (_Steps.section); best effort, it never raises."""
+    try:
+        if (steps := _STEPS.get()) is not None:
+            steps.section(label)
+    except Exception:
+        pass
+
+
+def _size(label, items):
+    try:
+        if (steps := _STEPS.get()) is not None:
+            steps.size(label, items)
+    except Exception:
+        pass
 
 
 def _approved_unspent(seat, target) -> bool:
