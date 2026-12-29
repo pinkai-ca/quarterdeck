@@ -9,6 +9,7 @@ tmux server; on a real ship when one is named, with real programs and real token
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -38,6 +39,14 @@ SETTLEMENT_GUARD = 180.0  # seconds per seat, independent of the matrix patience
 SETTLEMENT_FALLBACK = 1.0  # a flock release need not generate a directory notification
 EVIDENCE_VARIABLE = "QD_DRILL_EVIDENCE"  # a test's folder for a copy of the drill's scratch before it is removed
 FAILURE_EVIDENCE_VARIABLE = "QD_DRILL_FAILURE_EVIDENCE"  # the synthetic subset for the local test tool
+# A test parent's inherited descriptor (one end of its Unix socket pair), for the temporary drydock alone: each private
+# server's verified birth is reported on it, still under the namespace locks, and confirmed before the drill goes on
+# (BirthReport). The parent publishes it to its run's record of the container, so an interrupted run's leftover is
+# retired on proof. No registry, checkout or test code is reached from here.
+BIRTH_CHANNEL_VARIABLE = "QD_DRILL_BIRTH_CHANNEL"
+BIRTH_PACKET_VERSION = 1
+BIRTH_CONFIRM_SECONDS = 30.0  # the parent's bound to check and publish one birth
+BIRTH_REPLY_BYTES = 512
 DRAWING_BOX = frozenset({
     "obstructed: starting, the input box is not drawn yet, time",
     "obstructed: blank screen, the program is starting or drawing, time",
@@ -604,8 +613,90 @@ class Drill:
             wait_for(lambda: watch.reading(seat).door.open or seat.session.human, self.patience)
 
 
-def temporary_drydock() -> tuple[shipmod.Ship, Tmux, Path]:
-    """A copy of the drydock with quick simulators, on a private tmux server."""
+class BirthReport:
+    """One temporary drydock's channel to the test parent that started it: Tmux.birth_report. Each report is one line
+    of JSON, bounded, with the creator's and the server's process identities, the boot, the server's owner nonce, the
+    endpoint's place relative to its session container (the namespace folder and the socket's name) and the identities
+    of the namespace folder, its lock and the socket, read from the held descriptors, and the network namespace. The
+    drill waits for the parent's one-line confirmation, which it gives only after publishing the birth; anything else,
+    a timeout included, fails the server's start (OwnershipError)."""
+
+    def __init__(self, channel):
+        self.channel = channel
+
+    @staticmethod
+    def _identity(info) -> list:
+        return [info.st_dev, info.st_ino, info.st_uid]
+
+    def packet(self, owned, held) -> bytes:
+        from .tmux_socket import LOCK, process_state
+        creator = process_state(os.getpid())
+        packet = dict(version=BIRTH_PACKET_VERSION,
+                      creator=dict(pid=os.getpid(), start=creator[19] if creator else None),
+                      server=dict(pid=owned.pid, start=owned.start),
+                      boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(), owner=owned.nonce,
+                      parts=[owned.namespace.folder.name, owned.name],
+                      directories=[self._identity(os.fstat(held.directory))],
+                      lock=self._identity(os.stat(LOCK, dir_fd=held.directory, follow_symlinks=False)),
+                      socket=self._identity(os.fstat(owned.socket_fd)),
+                      netns=self._identity(os.stat('/proc/self/ns/net')))
+        return (json.dumps(packet, sort_keys=True) + "\n").encode()
+
+    def __call__(self, owned, held) -> None:
+        from .tmux_socket import OwnershipError
+        data = self.packet(owned, held)
+        reply = b''
+        try:
+            self.channel.settimeout(BIRTH_CONFIRM_SECONDS)
+            self.channel.sendall(data)
+            while not reply.endswith(b"\n") and len(reply) <= BIRTH_REPLY_BYTES:
+                chunk = self.channel.recv(BIRTH_REPLY_BYTES)
+                if not chunk:
+                    break
+                reply += chunk
+        except OSError as error:
+            raise OwnershipError(f'private server birth not confirmed by its test parent ({type(error).__name__}); '
+                                 'retained') from None
+        if reply != b"confirmed\n":
+            words = reply.decode('utf-8', 'replace').strip()[:200] or 'no answer'
+            raise OwnershipError(f'private server birth not confirmed by its test parent ({words}); retained')
+
+    def close(self) -> None:
+        self.channel.close()
+
+
+def birth_channel() -> BirthReport | None:
+    """The inherited birth channel named by BIRTH_CHANNEL_VARIABLE, popped from the environment so that no child
+    inherits its name, or None. It must be an open, connected Unix stream socket; it is made non-inheritable at once."""
+    import socket
+    text = os.environ.pop(BIRTH_CHANNEL_VARIABLE, None)
+    if text is None:
+        return None
+    if not text.isdigit() or int(text) < 3:
+        raise ShipError(f'{BIRTH_CHANNEL_VARIABLE} names no inherited descriptor')
+    descriptor = int(text)
+    try:
+        if not stat.S_ISSOCK(os.fstat(descriptor).st_mode):
+            raise ShipError(f'{BIRTH_CHANNEL_VARIABLE} is not a socket')
+        channel = socket.socket(fileno=descriptor)
+    except OSError:
+        raise ShipError(f'{BIRTH_CHANNEL_VARIABLE} names no open descriptor') from None
+    try:
+        if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_STREAM:
+            raise ShipError(f'{BIRTH_CHANNEL_VARIABLE} is not a Unix stream socket')
+        channel.getpeername()  # connected, or OSError
+        os.set_inheritable(descriptor, False)
+    except (OSError, ShipError) as error:
+        channel.detach()
+        if isinstance(error, ShipError):
+            raise
+        raise ShipError(f'{BIRTH_CHANNEL_VARIABLE} is not connected') from None
+    return BirthReport(channel)
+
+
+def temporary_drydock(birth_report: BirthReport | None = None) -> tuple[shipmod.Ship, Tmux, Path]:
+    """A copy of the drydock with quick simulators, on a private tmux server. ``birth_report``: its test parent's
+    channel, set on the server's creator before anything can start it (BirthReport)."""
     folder = Path(tempfile.mkdtemp(prefix="qd-drill-")) / "drydock"
     shutil.copytree(DRYDOCK, folder)
     declaration = folder / 'ship.toml'
@@ -622,6 +713,7 @@ def temporary_drydock() -> tuple[shipmod.Ship, Tmux, Path]:
             text = shipmod.edit(text, f"seats.{name}.settings", key, value)
     ship.file.write_text(text)
     tmux = Tmux.private(standing.PROJECT_DIR / 'work')
+    tmux.birth_report = birth_report  # before anything of it starts
     pool_fence.mark(folder.parent, created=pool_fence.creation('drill-drydock', None))  # its own mkdtemp
     pool_fence.stage_copy(folder.parent, folder, DRYDOCK, socket=tmux.socket)  # before anything of it starts
     ship = shipmod.load(folder)
@@ -752,8 +844,17 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
     Its scratch lives ``life`` seconds from its first start, 30 minutes unless chosen (disposable_lease)."""
     private = ship is None
     previous_socket = os.environ.get('QD_TMUX_SOCKET')
+    report = birth_channel()
+    if report is not None and not private:
+        report.close()
+        raise ShipError(f'{BIRTH_CHANNEL_VARIABLE} is for the temporary drydock alone; nothing was started')
     if private:
-        ship, tmux, folder = temporary_drydock()
+        try:
+            ship, tmux, folder = temporary_drydock(report)
+        except BaseException:
+            if report is not None:
+                report.close()
+            raise
         os.environ["QD_TMUX_SOCKET"] = tmux.socket
     else:
         ship, folder = temporary_copy(ship)
@@ -806,6 +907,8 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                     os.environ.pop('QD_TMUX_SOCKET', None)
                 else:
                     os.environ['QD_TMUX_SOCKET'] = previous_socket
+            if report is not None:
+                report.close()  # after the private server's close: no birth can follow it
     if retained:
         lines.insert(0, f"FAIL  cleanup: {retained}")
         passed = False

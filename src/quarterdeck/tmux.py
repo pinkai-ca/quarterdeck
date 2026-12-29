@@ -359,6 +359,10 @@ class Tmux:
         self.held = None
         self.found_gone = False  # its own private server was already ending when the close came
         self._closed = False
+        # Called as birth_report(owned, held) right after this creator records its server's birth, under both
+        # namespace locks: a temporary drydock's report to the test parent that started it (drill.BirthReport). Never
+        # set anywhere else; a report that fails or is not confirmed fails the start.
+        self.birth_report = None
         self.ship = ship or legacy
         self.legacy = legacy
         self.command_timeout = command_timeout
@@ -388,7 +392,9 @@ class Tmux:
             raise TmuxError('only a private namespace creator may delegate a peer')
         try:
             owned = OwnedSocket(self._owned.namespace, suffix)
-            return Tmux(str(owned.path), _owned=owned)
+            peer = Tmux(str(owned.path), _owned=owned)
+            peer.birth_report = self.birth_report  # a delegated peer's birth is reported as its creator's is
+            return peer
         except OwnershipError as error:
             raise TmuxError(str(error)) from error
 
@@ -499,6 +505,8 @@ class Tmux:
                     if start:
                         self._owned.record(held, lambda: self._run('display-message', '-p', '#{pid}', ';',
                                                                  'show-environment', '-g', OWNER))
+                        if self.birth_report is not None:
+                            self.birth_report(self._owned, held)  # still under both locks, its birth verified
                     return result
             except NamespaceBusy as error:
                 raise PrivateNamespaceBusy(str(error)) from error
