@@ -1,7 +1,7 @@
 """One crew handoff and fresh start for a launch that needs a new conversation."""
 
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 
@@ -519,6 +519,24 @@ def _stale(state, handoff, report) -> bool:
             or (last is not None and last.started is not None and last.started > report.at))
 
 
+def _unresolved_task(state) -> bool:
+    """The record's own evidence of an unresolved task row: its queue error names the task notification queue left
+    unresolved (idle.OWN_WATCH_NOTICE), and carries no marker that is not waiting input (idle.unlifted_queue_error).
+    Queued input alone, or tools unknown with no such row, is not this."""
+    error = state.queue_error
+    return isinstance(error, str) and idle.OWN_WATCH_NOTICE in error and not idle.unlifted_queue_error(state)
+
+
+def _counted_tools(state):
+    """The hold that stands once a counted handoff has lifted its queue's unresolved task row (_unresolved_task) and
+    the tool state is still unknown: a row whose owner is unproved leaves its tasks unknown, and that is the seat's own
+    unfinished background work, which the counted handoff lifts with what waits in its program (the orders). The rest
+    of the record is checked again without that one dimension: an error form, an input of unknown standing and an
+    unrecorded completion still hold, and so does named work, which is tools-pending and never reaches here. The
+    screen, the box and the deliveries are checked after (Service.handoff_quiet)."""
+    return idle.check(replace(state, pending_tools=(), active_tools=()), ignore_waiting=True)
+
+
 def _readiness(service, seat, data, order, launched) -> Readiness:
     """The one proof of every staged route that starts a new conversation on a handoff: the handoff its newest report
     names, posted by the seat after it was asked and reported in its last completed turn with no input after it. A
@@ -557,6 +575,8 @@ def _readiness(service, seat, data, order, launched) -> Readiness:
         hold = None  # a fresh start on the seat's own handoff goes ahead whatever waits in its program (the orders)
     elif hold is not None and counted and hold.dimension in compaction.QUEUE_HOLDS:
         hold, _ = compaction.counted_idle(seat, proved, None)
+        if hold is not None and hold.dimension == 'tools-unknown' and _unresolved_task(state):
+            hold = _counted_tools(state)
     if hold is not None:
         if hold.dimension == 'turn-open' and _reporting_turn_running(state, report):
             return Readiness(None)

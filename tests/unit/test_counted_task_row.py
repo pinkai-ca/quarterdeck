@@ -1,0 +1,223 @@
+"""The ship's staged start on a seat's counted handoff (fresh_handoff) over an unresolved task row: a queued task whose
+owner is unproved leaves the seat's tool state unknown, and where the screen cannot settle it the counted handoff lifts
+it with the row, as it lifts what waits in the program. Only that: the lift needs the counted queue path and the
+record's own unresolved task evidence. An unlifted queue error, named work, an input of unknown standing, an error form,
+an unrecorded completion, the box, a stale handoff and a missing report each still hold. The counted handoff is the
+seat's own affirmative witness that its protected work is finished or handed on, so no open order's text is read: a
+seat that reports protected work open has none and stays, and a structured act of the ship's own for the seat (a
+delivery not settled) still holds a counted one.
+
+Generated stand-ins only (test_record_size_refusal's staged seat over a synthetic record): no live seat, program,
+account or tmux server is touched, and no message text of any seat is used.
+"""
+
+from dataclasses import dataclass, replace
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import fresh_handoff, handoff_refresh, idle, post
+from quarterdeck.harness.claude_admission import GROUPED_HOLD
+from quarterdeck.harness.types import Screen, State, Tokens, Turn
+
+from .test_cross_program_failover import running, usage  # noqa: F401
+from .test_record_size_refusal import later_turn, reported, shown, staged, stale_words, told  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+ROW = idle.OWN_WATCH_NOTICE  # the reader's own words for the task notification queue left unresolved
+UNKNOWN = idle.REASONS['tools-unknown']
+
+
+@pytest.fixture
+def rowed(request, monkeypatch):
+    """The staged seat whose record reads, with r.shape set, as the given queue and tool evidence over the real
+    synthetic record; and idle.second observed where the shared proof asks the screen."""
+    r = request.getfixturevalue('staged')
+    r.shape = None
+    real = idle.reading
+
+    def reading(seat, **kwargs):
+        got = real(seat, **kwargs)
+        if r.shape is None or got.state is None:
+            return got
+        state = replace(got.state, **r.shape)
+        return idle.Reading(state, idle.check(state))
+
+    monkeypatch.setattr(fresh_handoff, 'idle', SimpleNamespace(
+        reading=reading, check=idle.check, Reading=idle.Reading, OWN_WATCH_NOTICE=idle.OWN_WATCH_NOTICE,
+        unlifted_queue_error=idle.unlifted_queue_error))
+    second, r.seconds = idle.second, []
+
+    def observed(*args, **kwargs):
+        result = second(*args, **kwargs)
+        r.seconds.append(result[1].dimension if result[1] is not None else None)
+        return result
+
+    monkeypatch.setattr(idle, 'second', observed)
+    return r
+
+
+def task_row(**more):
+    """The refused seat's shape, structure only: an unresolved task row in the queue error, nothing queued, the
+    tools unknown."""
+    return dict(queue_error=ROW, queued=(), pending_tools=None, active_tools=(), **more)
+
+
+def refused(handoff, why):
+    return f'worker: its fresh start on handoff {handoff.id} is refused: {why}'
+
+
+def started_once(r, handoff):
+    assert len(r.launches) == 1 and r.seat.launched().resume is None
+    assert handoff.body in r.launches[-1][-1]
+    assert shown(r.svc) is None and told(r) == []
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1, 'one handoff, one start'
+
+
+def test_a_counted_handoff_starts_over_an_unresolved_task_row_whose_tools_the_screen_cannot_settle(rowed):
+    r = rowed
+    handoff = reported(r)
+    r.shape = task_row()
+    assert idle.check(fresh_handoff.idle.reading(r.seat).state).dimension == 'queue-unknown'
+    r.svc.fresh_handoffs()
+    assert r.seconds and set(r.seconds) == {'tools-unknown'}, 'the screen was asked and did not settle the tools'
+    started_once(r, handoff)
+
+
+def test_the_same_row_with_more_detail_in_its_words_starts_too(rowed):
+    r = rowed
+    handoff = reported(r)
+    r.shape = task_row(queue_error=f'{ROW} (synthetic detail)')
+    r.svc.fresh_handoffs()
+    started_once(r, handoff)
+
+
+@pytest.mark.parametrize('marker', [GROUPED_HOLD, f'{ROW} + {GROUPED_HOLD}'])
+def test_an_unlifted_queue_error_beside_unknown_tools_still_holds(rowed, marker):
+    r = rowed
+    handoff = reported(r)
+    r.shape = task_row(queue_error=marker)
+    r.svc.fresh_handoffs()
+    assert not r.launches and GROUPED_HOLD in (shown(r.svc) or ''), shown(r.svc)
+    [notice] = told(r)
+    assert notice.body.startswith(refused(handoff, f'queue unknown: {marker}'))
+
+
+def test_named_work_beside_the_row_still_holds(rowed):
+    r = rowed
+    handoff = reported(r)
+    r.shape = task_row(pending_tools=('Bash',))
+    r.svc.fresh_handoffs()
+    assert not r.launches and 'tools pending' in (shown(r.svc) or ''), shown(r.svc)
+    assert len(told(r)) == 1 and handoff.id in told(r)[0].body
+
+
+@pytest.mark.parametrize('shape', ['queued input', 'no queue'])
+def test_unknown_tools_without_the_records_unresolved_task_row_still_hold(rowed, shape):
+    r = rowed
+    handoff = reported(r)
+    r.shape = (dict(queue_error=None, queued=('synthetic queued input',), pending_tools=None, active_tools=())
+               if shape == 'queued input' else dict(queue_error=None, queued=(), pending_tools=None, active_tools=()))
+    r.svc.fresh_handoffs()
+    assert not r.launches and refused(handoff, UNKNOWN) in (shown(r.svc) or ''), shown(r.svc)
+    assert len(told(r)) == 1
+
+
+def test_a_draft_in_the_box_still_holds_after_the_lift(rowed, monkeypatch):
+    r = rowed
+    handoff = reported(r)
+    r.shape = task_row()
+    monkeypatch.setattr(type(r.seat.harness), 'screen', lambda *a: Screen('', 'Synthetic draft', working=False))
+    r.svc.fresh_handoffs()
+    assert not r.launches and refused(handoff, 'the box is not proved empty and idle') in (shown(r.svc) or ''), \
+        shown(r.svc)
+
+
+def test_a_turn_after_the_handoff_makes_it_stale_whatever_the_row_says(rowed):
+    r = rowed
+    handoff = reported(r)
+    later_turn(r)
+    r.shape = task_row()
+    r.svc.fresh_handoffs()
+    assert not r.launches and stale_words(handoff) in (shown(r.svc) or ''), shown(r.svc)
+
+
+@pytest.mark.parametrize('posted', [False, True])
+def test_without_its_report_no_start_and_no_refusal_whatever_the_row_says(rowed, posted):
+    """The seat's own attestation: it reports only once nothing is half done. With no report there is nothing counted
+    to lift, and the bare order is its preparation, not a refusal."""
+    r = rowed
+    r.source.begin('Synthetic preparing input', r.seat.spec.model, 'high')
+    if posted:
+        r.svc.store.new('order', 'worker', 'worker', 'Synthetic notes to carry in full', re=r.order.id)
+    r.source.end('Synthetic preparing reply')
+    r.shape = task_row()
+    r.svc.fresh_handoffs()
+    assert not r.launches and shown(r.svc) is None and told(r) == []
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'waiting'
+
+
+def test_a_seat_reporting_protected_work_open_has_no_counted_handoff_and_stays(rowed):
+    """The counted handoff is the seat's affirmative witness that its protected work is finished or handed on: a seat
+    that reports protected work open instead gives none, and nothing is lifted."""
+    r = rowed
+    r.source.begin('Synthetic preparing input', r.seat.spec.model, 'high')
+    r.svc.store.new('report', 'worker', post.SHIP, handoff_refresh.NOT_READY, re=r.order.id)
+    r.source.end('Synthetic preparing reply')
+    r.shape = task_row()
+    r.svc.fresh_handoffs()
+    assert not r.launches and shown(r.svc) is None and told(r) == []
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'waiting'
+
+
+def test_a_counted_handoff_with_a_ship_act_in_progress_for_the_seat_stays(rowed, monkeypatch):
+    """A structured act of the ship's own still holds a counted handoff over the task row: here a delivery to the seat
+    that is not settled."""
+    r = rowed
+    handoff = reported(r)
+    r.shape = task_row()
+    monkeypatch.setattr(fresh_handoff.pending, 'active', lambda seat: True)
+    r.svc.fresh_handoffs()
+    words = refused(handoff, 'a delivery to it is not settled')
+    assert not r.launches and words in (shown(r.svc) or ''), shown(r.svc)
+    [notice] = told(r)
+    assert notice.body.startswith(words)
+
+
+# -- the recheck itself, on a synthetic state: only the tool dimension is set aside --------------------------------
+
+
+@dataclass(frozen=True)
+class Held(State):
+    input_hold: str | None = None
+    error_hold: str | None = None
+
+
+def counted_state(**more):
+    at = post.now()
+    turn = Turn(1, at - timedelta(seconds=5), at, '', '', None, Tokens())
+    return Held(turn_open=False, last_input_at=at - timedelta(seconds=4), completed_turns=(turn,), **task_row(**more))
+
+
+def test_the_recheck_sets_aside_the_tools_alone():
+    assert fresh_handoff._unresolved_task(counted_state())
+    assert fresh_handoff._counted_tools(counted_state()) is None
+
+
+@pytest.mark.parametrize('more, dimension', [
+    (dict(input_hold='synthetic input of unknown standing'), 'input-unknown'),
+    (dict(error_hold='synthetic unmeasured error form'), 'error-unmeasured'),
+    (dict(turn_open=None), 'turn-unknown'),
+    (dict(completed_turns=()), 'completion'),
+])
+def test_every_other_dimension_holds_after_the_recheck(more, dimension):
+    state = replace(counted_state(), **more)
+    assert fresh_handoff._counted_tools(state).dimension == dimension
+
+
+@pytest.mark.parametrize('error', [None, 'unknown queue operation', GROUPED_HOLD, f'{ROW} + {GROUPED_HOLD}'])
+def test_only_the_records_unresolved_task_row_is_evidence(error):
+    assert not fresh_handoff._unresolved_task(replace(counted_state(), queue_error=error))
