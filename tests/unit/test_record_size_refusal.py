@@ -805,40 +805,40 @@ def test_a_later_request_from_no_systems_seat_is_not_one_to_give_way_to(staged):
     assert handoff_refresh.STALE_AGAIN in current_order(r).body, 'asked again instead'
 
 
-def answered(r, request, *, names=None):
-    """The seat answers REQUEST in one turn: its report to ship on REQUEST, in the one form's lines, naming a new
-    handoff of its own replying to REQUEST, or NAMES (an earlier handoff, whose parent is another request)."""
-    delivered(r, request)
-    r.source.begin('Synthetic answering input', r.seat.spec.model, 'high')
-    handoff = names or r.svc.store.new('order', 'worker', 'worker', 'Synthetic notes for the later request',
-                                       re=request.id)
-    r.svc.store.new('report', 'worker', post.SHIP, report_body(request, handoff.id), re=request.id)
-    r.source.end('Synthetic answering reply')
-    return handoff
-
-
 @pytest.mark.parametrize('stands', [True, False], ids=['its handoff stands', 'its handoff was closed'])
 def test_a_later_request_answered_with_a_handoff_that_still_stands_is_given_way_to(staged, stands):
-    """The stage's handoff went stale; the ship's later threshold request was answered with a valid handoff of the
-    seat's own, still open; the systems seat's request after it was reported naming that same handoff, whose parent is
-    the threshold request. Both later requests are closed by their reports. The stage gives way to the answered
-    threshold request and asks nothing again. With that handoff closed, nothing stands: it asks again instead."""
+    """Both later requests came before the seat's answer: the ship's threshold request and the systems seat's. In ONE
+    answering turn the seat closes its old stage handoff, posts a new handoff under the threshold request, reports on
+    the systems request naming it (the wrong parent) and then on the threshold request naming it. Both requests are
+    closed; the threshold's handoff stands, posted and reported in the seat's last turn. The stage gives way to the
+    threshold request, once across two passes, and asks nothing again. With that handoff closed in the same turn,
+    nothing stands: it asks again instead."""
+    from quarterdeck import idle as idle_module
     r = staged
-    reported(r)
-    later_turn(r)
+    old = reported(r)
     threshold = later_request(r, 'ship')
-    own = answered(r, threshold)
     systems = later_request(r, 'spock')
-    answered(r, systems, names=own)  # reported on the wrong parent: no answer to the systems request
+    delivered(r, threshold)
+    delivered(r, systems)
+    r.source.begin('Synthetic answering input', r.seat.spec.model, 'high')
+    r.svc.store.new('report', 'worker', post.SHIP, 'Synthetic: the earlier handoff is closed.', re=old.id)
+    own = r.svc.store.new('order', 'worker', 'worker', 'Synthetic notes for the threshold request', re=threshold.id)
+    systems_report = r.svc.store.new('report', 'worker', post.SHIP, report_body(systems, own.id), re=systems.id)
+    threshold_report = r.svc.store.new('report', 'worker', post.SHIP, report_body(threshold, own.id), re=threshold.id)
     if not stands:
-        close(r, own)
-    assert open_requests(r) == []
-    r.svc.fresh_handoffs()
+        r.svc.store.new('report', 'worker', post.SHIP, 'Synthetic: that handoff is closed too.', re=own.id)
+    r.source.end('Synthetic answering reply')
+    assert systems_report.at <= threshold_report.at and open_requests(r) == [], 'both later requests closed'
+    state = idle_module.reading(r.seat).state
+    assert compaction.posted_in_last_turn(state, own.at, threshold_report.at), 'the successor is no stale handoff'
+    for _ in range(2):
+        r.svc.fresh_handoffs()
     data = fresh_handoff.load(r.svc.runtime, 'worker')
     if stands:
         assert data['phase'] == 'superseded' and data['yielded_to'] == threshold.id and not r.launches
         assert current_order(r).id == r.order.id, 'nothing asked again'
         assert shown(r.svc) is None and gave_way(r, r.order) == []
+        assert [m for m in r.svc.store.for_seat('worker') if handoff_refresh.STALE_AGAIN in (m.body or '')] == []
     else:
         assert data['phase'] == 'waiting' and data.get('yielded_to') is None
         assert handoff_refresh.STALE_AGAIN in current_order(r).body
