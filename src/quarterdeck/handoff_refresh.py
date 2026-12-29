@@ -25,9 +25,10 @@ from .ship import ShipError
 SUBJECT = 'Prepare your handoff for a fresh start'
 # A refresh is taken at the service's first pause between duties after it is filed (the quick lane), or refused: one
 # that a pause passed over is never applied later. WAIT_SECONDS caps it whatever the pauses: a hung pass applies none
-# late. 90 s: on 1-2 Dec 2026 no pause came later than that after any moment of a pass (the longest work between two,
+# late. 180 s: two of the service's passes at their measured pace (60 to 70 s, 29 Dec 2026), with margin; at 90 s a
+# request filed early in one long stretch of work could miss its pause (on 1-2 Dec the longest work between two pauses,
 # status work, ran 63 s). Its asker waits for the act too, ASKER_SECONDS in all.
-WAIT_SECONDS = 90.0
+WAIT_SECONDS = 180.0
 # 'asked': the operator's own ask, given with a request alone; nothing starts a seat on it by itself.
 REASONS = {'compactions': 'reason given: two or more compactions', 'plan-spent': 'reason given: its plan is spent',
            'asked': 'reason given: its operator asked for it',
@@ -341,12 +342,16 @@ THRESHOLD_LEAD = 'Compaction threshold reached.'
 RECORD_SIZE_LEAD = 'Record size:'
 ASKED_AGAIN = ('You reported protected work open on the earlier request; this asks again, and only this request '
                'counts now.')
+# The record-size request asked again because the handoff the seat reported on it went stale (or it closed it): the
+# seat reported no protected work open, and is never told to renew on the request its words forbid.
+STALE_AGAIN = 'Your handoff on the earlier request went stale; this asks again, and only this request counts now.'
 
 
-def record_size_lead(reason, again=False) -> str:
-    """The record-size request's lead: its marker, its reason on one line, and ASKED_AGAIN when it asks again."""
+def record_size_lead(reason, again=False, *, stale=False) -> str:
+    """The record-size request's lead: its marker, its reason on one line, and when it asks again ASKED_AGAIN (after a
+    'Not ready') or STALE_AGAIN (after a handoff that went stale)."""
     reason = ' '.join(str(reason).split()).rstrip('.')
-    return f'{RECORD_SIZE_LEAD} {reason}.' + (f' {ASKED_AGAIN}' if again else '')
+    return f'{RECORD_SIZE_LEAD} {reason}.' + (f' {STALE_AGAIN if stale else ASKED_AGAIN}' if again else '')
 
 
 def ship_request(order) -> str | None:
@@ -362,7 +367,8 @@ def ship_request(order) -> str | None:
     fixed = request_text(False)
     if body in (request_text(False, THRESHOLD_LEAD), request_text(False, f'{THRESHOLD_LEAD} {ASKED_AGAIN}')):
         return 'threshold'
-    shape = (rf'{re.escape(RECORD_SIZE_LEAD)} [^\n]*[^\s.\n]\.(?: {re.escape(ASKED_AGAIN)})? {re.escape(fixed)}')
+    again = f'(?: (?:{re.escape(ASKED_AGAIN)}|{re.escape(STALE_AGAIN)}))?'
+    shape = rf'{re.escape(RECORD_SIZE_LEAD)} [^\n]*[^\s.\n]\.{again} {re.escape(fixed)}'
     return 'record-size' if re.fullmatch(shape, body) else None
 
 

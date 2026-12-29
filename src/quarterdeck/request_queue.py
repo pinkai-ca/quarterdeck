@@ -581,8 +581,9 @@ def _refresh_row(row):
     if row['claimed'] is True:
         return f'{head}; taken by the service; no result yet'
     if row['claimed'] is False:
-        return (f"{head}; not taken yet; it is taken at the service's next pause between duties and within 90 s, or "
-                'refused and never applied later')
+        from .handoff_refresh import WAIT_SECONDS
+        return (f"{head}; not taken yet; it is taken at the service's next pause between duties and within "
+                f"{WAIT_SECONDS:.0f} s, or refused and never applied later")
     return f'{head}; whether the service has taken it is not known'
 
 

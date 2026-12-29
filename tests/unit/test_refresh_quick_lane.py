@@ -15,7 +15,7 @@ BASE = datetime(2032, 4, 5, 6, 7, tzinfo=timezone.utc)
 SEAT = 'synthetic-seat'
 TAKEN = 'refused: synthetic: its act was reached within the window'
 ASKED = 'not started fresh on request ord-synthetic: '  # each refusal names its order (handoff_refresh.act)
-LATE = (f'refused: {SEAT}: {ASKED}the service did not take up this refresh within 90 s; it is never applied later; '
+LATE = (f'refused: {SEAT}: {ASKED}the service did not take up this refresh within 180 s; it is never applied later; '
         'nothing was ended')
 EARLIER = (f'refused: {SEAT}: {ASKED}an earlier request for it stood before this refresh, so the service did not take '
            'it; it is never applied later; nothing was ended')
@@ -101,7 +101,7 @@ def test_a_refresh_is_taken_at_the_next_boundary_between_duties(world, arrival, 
 
         def stuck():
             hung()
-            clock.now += 60.0  # 101 s in all: past the 90 s cap
+            clock.now += 150.0  # 191 s in all: past the 180 s cap
         stuck.__name__ = LONG
         setattr(svc, LONG, stuck)
     if arrival == 'in the rest before the pass':
@@ -201,14 +201,14 @@ def test_a_refresh_no_pause_saw_is_never_refused_as_passed_over(world):
     assert outcome(refresh) == TAKEN
 
 
-@pytest.mark.parametrize('kind, seconds', [('refresh', 125.0), ('stop', servicectl.ANSWER_SECONDS)])
+@pytest.mark.parametrize('kind, seconds', [('refresh', 215.0), ('stop', servicectl.ANSWER_SECONDS)])
 def test_the_asker_of_a_refresh_waits_for_its_window_and_its_act(drydock, monkeypatch, kind, seconds):
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(servicectl, 'time', SimpleNamespace(monotonic=lambda: clock.now,
                                                             sleep=lambda dt: setattr(clock, 'now', clock.now + dt)))
     monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
     assert handoff_refresh.ASKER_SECONDS == (handoff_refresh.WAIT_SECONDS + handoff_refresh.POST_LIMIT
-                                             + handoff_refresh.FINAL_RESERVE) == 125.0  # the 90 s window, unchanged
+                                             + handoff_refresh.FINAL_RESERVE) == 215.0  # the 180 s window
     servicectl.request(ship.load(drydock).runtime, kind, seat=SEAT, order='ord-synthetic', why='compactions')
     assert seconds <= clock.now <= seconds + 0.2
 

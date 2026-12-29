@@ -151,13 +151,14 @@ def _staged_body(reason, *, again=False):
     )
 
 
-def _request_form(reason, *, record, again=False):
+def _request_form(reason, *, record, again=False, stale=False):
     """(body, subject) of the ship's staged request. RECORD, the record-size request: the one form of a request for a
     crew seat's handoff (handoff_refresh.request_text after record_size_lead), asked again with ASKED_AGAIN in its lead.
     After a 'Not ready' the seat waits for a new request, as its fixed words say for a stale handoff, since qd refresh
     takes exactly one report on a request. Every other staged request keeps its own words (_staged_body)."""
     if record:
-        return handoff_refresh.request_text(False, handoff_refresh.record_size_lead(reason, again)), RECORD_SUBJECT
+        lead = handoff_refresh.record_size_lead(reason, again, stale=stale)
+        return handoff_refresh.request_text(False, lead), RECORD_SUBJECT
     return _staged_body(reason, again=again), SUBJECT
 
 
@@ -576,12 +577,22 @@ class Readiness:
     handoff_id: str | None = None
     why: str | None = None
     again: bool = False  # its newest word is 'Not ready' and it has rested after a later turn (_rested_since)
+    stale: bool = False  # its newest report's handoff went stale, or was closed after it was posted
+    renew: bool = False  # that stale or closed handoff, and the seat has rested after a later turn (_rested_since)
+    no_report: bool = False  # the seat has said nothing yet on this request: no current report to displace
 
 
 STALE = 'its handoff is stale: the seat took input after posting it, so a renewed handoff on the same request is needed'
+# The record-size request's words forbid a renewal on it: the ship asks again by itself instead (_tick).
+STALE_RECORD = 'its handoff is stale: the seat took input after posting it, and the ship asks again at its next proved rest'
 UNPROVED = 'its handoff is not proved posted from its last completed turn'
 NOT_OPEN = 'its newest handoff report names no open handoff of its own posted on this request'
 UNPINNED = 'the record its handoff was asked on was not pinned'
+
+
+def _not_ready_word(service, order) -> bool:
+    result = _reported_handoff(service.store, order)
+    return result is not None and result[1] is None and _not_ready(result[0])
 
 
 def _reporting_turn_running(state, report) -> bool:
@@ -612,29 +623,120 @@ def _rested_since(seat, report) -> bool:
                 and state.last_input_at is not None and last.started <= state.last_input_at <= last.ended)
 
 
-def _may_ask_again(service, seat, data) -> bool:
-    """Under the seat's post admission: the waiting request's newest word is 'Not ready', the launch is the one it
-    was asked on and its record is still the pinned one; a record-size request with no pin asks nothing, since no
-    handoff on it could count (UNPINNED). One request stands at a time: the order asked again replaces it, and until
-    the seat answers that one nothing asks again; a handoff reported on the replaced order never counts
-    (_reported_handoff reads the current order alone)."""
+def _askable(seat, data) -> bool:
+    """Under the seat's post admission: the request still waits, on the launch it was asked on, with its record still
+    the pinned one; a record-size request with no pin asks nothing, since no handoff on it could count (UNPINNED)."""
     if data is None or data['phase'] != 'waiting' or data['launch'] != compaction.launch_key(seat):
         return False
     if data['record'] is None and data.get('record_size'):
         return False
-    if data['record'] is not None and _current_record(seat) != data['record']:
+    return data['record'] is None or _current_record(seat) == data['record']
+
+
+def _may_ask_again(service, seat, data) -> bool:
+    """Under the seat's post admission: askable (_askable), and the waiting request's newest word is 'Not ready'. One
+    request stands at a time: the order asked again replaces it, and until the seat answers that one nothing asks
+    again; a handoff reported on the replaced order never counts (_reported_handoff reads the current order alone)."""
+    if not _askable(seat, data):
         return False
     result = _reported_handoff(service.store, compaction.decode(data['order']))
     return result is not None and result[1] is None and _not_ready(result[0])
 
 
-def _ask_again(service, seat, data, why):
-    """Ask the seat again for its handoff after its 'Not ready', under its post admission (the caller's): a new order
-    of the same request, saved before its immutable post as the first ask is, which replaces the closed one on the
-    waiting claim. Its pin, callers, pool and every other part of the claim stay as they are."""
+def _closed_own(store, order, report, named) -> bool:
+    """The handoff REPORT names is the seat's own order to itself on ORDER, posted between the two, and now closed: the
+    seat closed it after posting it (as it may once it went stale). Read only."""
+    if named is None:
+        return False
+    try:
+        handoff = store.get(named)
+    except ShipError:
+        return False
+    return ((handoff.kind, handoff.sender, handoff.to, handoff.re) == ('order', order.to, order.to, order.id)
+            and order.at <= handoff.at <= report.at and not store.is_open(handoff))
+
+
+def _answered_successor(store, seat, request) -> bool:
+    """REQUEST was answered by the seat with a handoff that still stands: its newest report to ship on it names, in the
+    one form's lines (handoff_refresh.crew_statement), the seat's own open order to itself replying to REQUEST, posted
+    between the two. A report naming a handoff whose parent is another request is no answer to this one. Read only."""
+    reports = [reply for reply in store.replies(request)
+               if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
+    if not reports:
+        return False
+    named = handoff_refresh.crew_statement(reports[-1].body)
+    if named is None:
+        return False
+    try:
+        handoff = store.get(named)
+    except ShipError:
+        return False
+    return ((handoff.kind, handoff.sender, handoff.to, handoff.re) == ('order', seat.name, seat.name, request.id)
+            and request.at <= handoff.at <= reports[-1].at and store.is_open(handoff))
+
+
+def _later_request(store, seat, order, launched):
+    """The newest request to the seat, on this launch and after ORDER, from the ship (a one-form threshold or
+    record-size request, handoff_refresh.ship_request) or from a seat the ship file names systems (the one form's
+    exact words), that still stands: open, or answered with a handoff of the seat's own that still stands on it
+    (_answered_successor). The request a stale record-size stage gives way to; None where there is none. Read only."""
+    from datetime import datetime
+    since = datetime.fromisoformat(launched.at) if launched is not None else None
+    found = []
+    for message in store.for_seat(seat.name):
+        if ((message.kind, message.to, message.subject, message.re) != ('order', seat.name, handoff_refresh.SUBJECT, None)
+                or message.id == order.id or message.at <= order.at or (since is not None and message.at < since)):
+            continue
+        if message.sender == post.SHIP:
+            valid = handoff_refresh.ship_request(message) is not None
+        else:
+            spec = seat.ship.seats.get(message.sender)
+            valid = spec is not None and spec.role == 'systems' and message.body == handoff_refresh.request_text(False)
+        if valid and (store.is_open(message) or _answered_successor(store, seat, message)):
+            found.append(message)
+    return max(found, key=lambda message: (message.at, message.id), default=None)
+
+
+def _publish_yield(store, data) -> None:
+    """The closing report a yielding stage prepared and saved before anything was posted, published once by its own id:
+    one already on file is only compared."""
+    raw = data.get('yield_notice')
+    if not isinstance(raw, str):
+        return
+    message = post.Message.from_json(raw)
+    target = store.dir / (message.id + '.json')
+    if post_dir.exists(target):
+        if post_dir.read_bytes(target, limit=LIMIT) != message.to_json().encode():
+            raise ShipError('conversation handoff yield report differs from its saved publication')
+        return
+    store._write(message)
+
+
+def _yield(service, seat, data, order, later) -> None:
+    """A record-size stage gives way to LATER, under the seat's lifecycle claim and post admission: settled as
+    superseded, with the request it yielded to, saved before anything is posted, so a restart keeps it and never
+    yields twice. Where its own request is still open (asked, never answered), it is closed by a report prepared in
+    that same save and published once by its id (_publish_yield), so that two requests never stand at once."""
+    runtime, name = seat.ship.runtime, seat.name
+    data.update(phase='superseded', yielded_to=later.id)
+    if service.store.is_open(order):
+        notice = service.store.prepare('report', name, post.SHIP,
+                                       f'{name}: this request gave way to the later request {later.id}, which is the one '
+                                       'to answer.', re=order.id)
+        data['yield_notice'] = notice.to_json()
+    save(runtime, name, data)
+    _publish_yield(service.store, data)
+    service.log('fresh-handoff', seat=name, yielded_to=later.id, order=order.id)
+
+
+def _ask_again(service, seat, data, why, *, stale=False):
+    """Ask the seat again for its handoff after its 'Not ready', or (STALE) after the handoff it reported went stale,
+    under its post admission (the caller's): a new order of the same request, saved before its immutable post as the
+    first ask is, which replaces the closed one on the waiting claim. Its pin, callers, pool and every other part of
+    the claim stay as they are. A stale ask never says the seat reported protected work open."""
     runtime, name = seat.ship.runtime, seat.name
     asked = compaction.decode(data['order'])  # asked again in the form it was first asked in
-    body, subject = _request_form(data['reason'], record=_one_form(asked), again=True)
+    body, subject = _request_form(data['reason'], record=_one_form(asked), again=True, stale=stale)
     order = service.store.prepare('order', post.SHIP, name, body, subject=subject)
     data['order'] = order.to_json()
     save(runtime, name, data)
@@ -655,6 +757,11 @@ def ask_again(service, seat, *, expected_launch):
         data = load(runtime, name)
         if (data is None or not record_size(data) or compaction.key_for(expected_launch) != data['launch']
                 or not _may_ask_again(service, seat, data)):
+            return None
+        order = compaction.decode(data['order'])
+        later = _later_request(service.store, seat, order, seat.launched())
+        if later is not None:  # the same rule as the pass (_tick): a later request counts, and the stage gives way
+            _yield(service, seat, data, order, later)
             return None
         return _ask_again(service, seat, data, 'record-size reading')
 
@@ -710,7 +817,7 @@ def _readiness(service, seat, data, order, launched) -> Readiness:
         return Readiness((True, None))
     result = _reported_handoff(service.store, order)
     if result is None:
-        return Readiness(None)
+        return Readiness(None, no_report=True)
     report, handoff = result
     if handoff is None and _not_ready(report):
         # Its own word that protected work is open: no counted handoff, and it stays as it is, until the ship asks
@@ -718,7 +825,8 @@ def _readiness(service, seat, data, order, launched) -> Readiness:
         return Readiness(None, again=_rested_since(seat, report))
     named = handoff.id if handoff is not None else _named(order, report)
     if handoff is None:
-        return Readiness(None, named, NOT_OPEN)
+        closed = _closed_own(service.store, order, report, named)  # it closed its own handoff, which then went stale
+        return Readiness(None, named, NOT_OPEN, stale=closed, renew=closed and _rested_since(seat, report))
     if (why := _statement_refusal(service.store, seat, order, report)) is not None:
         return Readiness(None, named, why)
     if stopped:  # a forecast never reopens a stopped seat
@@ -741,7 +849,10 @@ def _readiness(service, seat, data, order, launched) -> Readiness:
     # proof is checked again without that one dimension.
     counted = state is not None and compaction.posted_in_last_turn(state, handoff.at, report.at)
     if state is not None and not counted and not _reporting_turn_running(state, report):
-        return Readiness(None, named, STALE if _stale(state, handoff, report) else UNPROVED)
+        if _stale(state, handoff, report):
+            return Readiness(None, named, STALE_RECORD if record_size(data) else STALE, stale=True,
+                             renew=_rested_since(seat, report))
+        return Readiness(None, named, UNPROVED)
     if hold is not None and hold.dimension == 'queue-unrecorded':
         hold = None  # a fresh start on the seat's own handoff goes ahead whatever waits in its program (the orders)
     elif hold is not None and counted and hold.dimension in compaction.QUEUE_HOLDS:
@@ -806,6 +917,10 @@ def _tick(service, seat):
     if data is None:
         return
     if data['phase'] not in ('waiting', 'starting'):
+        if data['phase'] == 'superseded' and data.get('yield_notice'):
+            with seat._lifecycle(automatic=True), post.admission(runtime, name):
+                if load(runtime, name) == data:
+                    _publish_yield(service.store, data)  # a yield cut short after its save: published once, now
         if post_dir.exists(alarms.path(runtime, name, 'staged-move')):
             with seat._lifecycle(automatic=True):
                 if load(runtime, name) == data:
@@ -866,8 +981,22 @@ def _tick(service, seat):
             # Under admission, before a pool's precheck can end the pass: a refusal there is named here at once.
             found = _readiness(service, seat, data, order, launched)
             ready = found.ready
+            if record_size(data) and ready is None and (found.no_report or found.again or found.stale
+                                                        or (found.why is None and _not_ready_word(service, order))):
+                # No current report stands on its request (none, its 'Not ready', or a stale or closed handoff): a
+                # later request of the ship's or of its systems seat's to the same seat is the one that counts, and the
+                # stage gives way to it, so that two never stand and the stage never waits for a renewal its own
+                # words forbid. Read under this same admission, as every request to the seat is published.
+                if (later := _later_request(service.store, seat, order, launched)) is not None and _askable(seat, data):
+                    _yield(service, seat, data, order, later)
+                    return
             if found.again and _may_ask_again(service, seat, data):
                 _ask_again(service, seat, data, 'proved rest')
+                return
+            if found.renew and record_size(data) and _askable(seat, data):
+                # Its handoff went stale (or it closed it) and it has rested after a later turn: asked again once,
+                # under the same rule, replacing the closed request; nothing waits for a renewal on that request.
+                _ask_again(service, seat, data, 'stale handoff', stale=True)
                 return
             if found.why is not None:
                 refused = data.get('refused') if isinstance(data.get('refused'), dict) else {}

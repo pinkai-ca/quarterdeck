@@ -320,7 +320,7 @@ def rows(ship, claimed):
 
 
 @pytest.mark.parametrize('claimed, words', [
-    (False, "not taken yet; it is taken at the service's next pause between duties and within 90 s, or refused and "
+    (False, "not taken yet; it is taken at the service's next pause between duties and within 180 s, or refused and "
             'never applied later'),
     (True, 'taken by the service; no result yet'),
     (None, 'whether the service has taken it is not known')])

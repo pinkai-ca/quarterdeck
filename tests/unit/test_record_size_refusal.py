@@ -1,6 +1,7 @@
 """The ship's record-size start on a seat's own handoff (fresh_handoff): a refusal after its report is named at once on
 the status line and told once to the systems seat; a handoff that counts is not held at its queue row; one made stale
-by a later turn stays held whatever its queue says, until a renewed handoff on the same request replaces it; a restart
+by a later turn stays held whatever its queue says, until the seat rests after it, when the ship asks again or
+gives way to a later request that still stands; a restart
 or a pool move that joins the request keeps that same proof; the start carries exactly the handoff the newest report
 names, whatever self-order came after it; the down guard sees the record-size handoff as its launch's own
 (Seat.current_handoffs); and a manual qd fresh keeps its own proof of waiting input, whose refusal beside a counted
@@ -116,12 +117,21 @@ def renew(r, *, names=None):
     return handoff
 
 
-def stale_words(handoff):
-    return f'worker: its fresh start on handoff {handoff.id} is refused: {fresh_handoff.STALE}'
+def stale_words(handoff, why=fresh_handoff.STALE_RECORD):
+    """The refusal of a stale handoff: on the record-size request, words that never ask a renewal on it; on a
+    request a restart or a pool move joined, the renewal on the same request (fresh_handoff.STALE)."""
+    return f'worker: its fresh start on handoff {handoff.id} is refused: {why}'
 
 
-def test_a_stale_handoff_stays_held_when_its_queue_clears_and_a_renewal_starts_once(staged):
+def unrested(monkeypatch):
+    """The ship cannot prove the seat rested after its later turn: a stale handoff then stays held and named, and
+    nothing asks again (fresh_handoff._rested_since)."""
+    monkeypatch.setattr(fresh_handoff, '_rested_since', lambda seat, report: False)
+
+
+def test_a_stale_handoff_stays_held_when_its_queue_clears_and_a_renewal_starts_once(staged, monkeypatch):
     r = staged
+    unrested(monkeypatch)
     handoff = reported(r)
     later_turn(r)  # input after its report: the handoff is stale
     r.queue['unresolved'] = True
@@ -130,7 +140,8 @@ def test_a_stale_handoff_stays_held_when_its_queue_clears_and_a_renewal_starts_o
     assert words in shown(r.svc) and not r.launches, 'the first refusal names the stale handoff, not its queue row'
     [notice] = told(r)
     assert notice.body.startswith(words) and handoff.body not in notice.body
-    assert fresh_handoff.load(r.svc.runtime, 'worker')['refused'] == dict(handoff=handoff.id, why=fresh_handoff.STALE)
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['refused'] == dict(handoff=handoff.id,
+                                                                          why=fresh_handoff.STALE_RECORD)
     r.svc.fresh_handoffs()
     assert len(told(r)) == 1, 'told once'
     again = Service(r.seat.ship, r.seat.tmux)  # a restarted service
@@ -211,7 +222,7 @@ def test_a_join_on_a_stale_report_holds_on_the_same_proof_and_never_takes_anothe
     data = fresh_handoff.load(r.svc.runtime, 'worker')
     assert data['restart'] and data.get('pool') == JOINS[join].get('pool') and not fresh_handoff.record_size(data)
     r.svc.fresh_handoffs()  # a pool's precheck included: the refusal is named at once, under admission
-    words = stale_words(handoff)
+    words = stale_words(handoff, fresh_handoff.STALE)
     assert words in shown(r.svc) and not r.launches
     [notice] = told(r)
     assert notice.body.startswith(words)
@@ -291,8 +302,9 @@ def test_a_bare_order_with_no_report_is_no_refusal(staged):
 
 
 @pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
-def test_a_later_launch_supersedes_the_refused_handoff_and_clears_its_line(staged):
+def test_a_later_launch_supersedes_the_refused_handoff_and_clears_its_line(staged, monkeypatch):
     r = staged
+    unrested(monkeypatch)
     reported(r)
     later_turn(r)
     r.queue['unresolved'] = True
@@ -626,3 +638,230 @@ def test_a_seat_with_no_record_size_request_keeps_its_refusal_unchanged(running,
     words = refusing(r, monkeypatch)
     refusal, verdict = manual(r)
     assert refusal == words and verdict == words and not r.launches
+
+
+# -- a stale stage asks again at a proved rest, or gives way to a later request that still stands -------------------
+
+def current_order(r):
+    return compaction.decode(fresh_handoff.load(r.svc.runtime, 'worker')['order'])
+
+
+def open_requests(r):
+    """Every open request for the seat's handoff, from the ship or from a systems seat."""
+    return [m for m in r.svc.store.for_seat('worker') if (m.kind, m.to, m.subject) == ('order', 'worker',
+            handoff_refresh.SUBJECT) and m.sender != 'worker' and r.svc.store.is_open(m)]
+
+
+def delivered(r, order):
+    s = r.seat
+    r.svc.attempts.close(r.svc.attempts.open(order, s.name, s.launched().pane, s.launched().pid, s.launched().at),
+                         'delivered')
+
+
+def later_request(r, sender):
+    """A later request of the ship's (its compaction threshold, in the one form) or of the systems seat's."""
+    if sender == 'ship':
+        body = handoff_refresh.request_text(False, handoff_refresh.THRESHOLD_LEAD)
+        return r.svc.store.new('order', post.SHIP, 'worker', body, subject=handoff_refresh.SUBJECT)
+    return r.svc.store.new('order', sender, 'worker', handoff_refresh.request_text(False),
+                           subject=handoff_refresh.SUBJECT)
+
+
+def gave_way(r, order):
+    return [m for m in r.svc.store.replies(order) if m.kind == 'report' and 'gave way to the later request' in m.body]
+
+
+def test_a_stale_handoff_at_a_proved_rest_asks_again_once_and_the_answer_to_that_request_starts_once(staged):
+    r = staged
+    handoff = reported(r)
+    later_turn(r)  # input after its report, then a rest: stale, and its words forbid a renewal on that request
+    r.svc.fresh_handoffs()
+    asked = current_order(r)
+    assert asked.id != r.order.id and handoff_refresh.STALE_AGAIN in asked.body
+    assert handoff_refresh.ASKED_AGAIN not in asked.body, 'it never says the seat reported protected work open'
+    assert handoff_refresh.ship_request(asked) == 'record-size', 'the form is still the ship\'s record-size request'
+    assert open_requests(r) == [asked], 'the closed request replaced: one stands'
+    assert shown(r.svc) is None and told(r) == [] and not r.launches, 'asked, not refused'
+    r.svc.fresh_handoffs()
+    assert current_order(r).id == asked.id and len(open_requests(r)) == 1, 'asked once'
+    delivered(r, asked)
+    r.order = asked
+    renewed = renew(r)
+    r.svc.fresh_handoffs()
+    assert len(r.launches) == 1 and renewed.body in r.launches[-1][-1] and handoff.body not in r.launches[-1][-1]
+
+
+def test_an_older_handoff_closed_after_going_stale_asks_again_once(staged):
+    r = staged
+    handoff = reported(r)
+    later_turn(r)
+    close(r, handoff)  # the seat closed its own handoff once it went stale
+    r.svc.fresh_handoffs()
+    asked = current_order(r)
+    assert asked.id != r.order.id and open_requests(r) == [asked] and not r.launches
+    r.svc.fresh_handoffs()
+    assert current_order(r).id == asked.id
+
+
+@pytest.mark.parametrize('sender', ['ship', 'spock'])
+def test_a_stale_stage_gives_way_to_a_later_open_request_and_settles_once(staged, sender):
+    """The record-size stage's handoff went stale when the seat took input; the ship's later compaction request (or
+    the systems seat's) stood beside it. The stage settles in its favour, once, and holds the seat no longer."""
+    r = staged
+    reported(r)
+    later_turn(r, ended=False)  # stale, at no proved rest yet: the later request still decides
+    later = later_request(r, sender)
+    r.svc.fresh_handoffs()
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert data['phase'] == 'superseded' and data['yielded_to'] == later.id and 'yield_notice' not in data
+    assert open_requests(r) == [later], 'its own request was already answered: only the later one stands'
+    assert gave_way(r, r.order) == [] and shown(r.svc) is None and not r.launches
+    held = handoff_refresh.lifecycle_hold(r.seat) or ''
+    assert 'a conversation handoff of it is staged' not in held
+    again = Service(r.seat.ship, r.seat.tmux)  # a restarted service keeps the settlement and yields nothing twice
+    try:
+        again.fresh_handoffs()
+    finally:
+        again.ledger.close()
+    r.svc.fresh_handoffs()
+    assert fresh_handoff.load(r.svc.runtime, 'worker') == data and open_requests(r) == [later]
+
+
+def test_a_request_asked_again_and_unanswered_gives_way_to_a_later_one_and_is_closed_once(staged):
+    r = staged
+    reported(r)
+    later_turn(r)
+    r.svc.fresh_handoffs()
+    asked = current_order(r)
+    later = later_request(r, 'ship')
+    assert len(open_requests(r)) == 2  # the moment the later request is filed
+    r.svc.fresh_handoffs()
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['yielded_to'] == later.id
+    assert len(gave_way(r, asked)) == 1 and open_requests(r) == [later], 'never two requests standing after a pass'
+    r.svc.fresh_handoffs()
+    assert len(gave_way(r, asked)) == 1, 'closed once'
+
+
+def test_a_yield_cut_short_after_its_save_publishes_its_closing_report_once(staged, monkeypatch):
+    r = staged
+    reported(r)
+    later_turn(r)
+    r.svc.fresh_handoffs()
+    asked = current_order(r)
+    later_request(r, 'spock')
+    real, cut = fresh_handoff._publish_yield, []
+
+    def publish(store, data):
+        if not cut:
+            cut.append(1)
+            raise OSError('synthetic: cut short after the save')
+        return real(store, data)
+    monkeypatch.setattr(fresh_handoff, '_publish_yield', publish)
+    r.svc.fresh_handoffs()
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert data['phase'] == 'superseded' and data['yield_notice'] and gave_way(r, asked) == []
+    r.svc.fresh_handoffs()
+    r.svc.fresh_handoffs()
+    assert len(gave_way(r, asked)) == 1, 'published once, by its saved id'
+
+
+def test_an_ask_again_cut_short_after_its_save_publishes_the_saved_request_once(staged, monkeypatch):
+    r = staged
+    reported(r)
+    later_turn(r)
+    real, cut = fresh_handoff._publish_order, []
+
+    def publish(store, data):
+        if not cut and handoff_refresh.STALE_AGAIN in compaction.decode(data['order']).body:
+            cut.append(1)
+            raise OSError('synthetic: cut short after the save')
+        return real(store, data)
+    monkeypatch.setattr(fresh_handoff, '_publish_order', publish)
+    r.svc.fresh_handoffs()
+    saved = current_order(r)
+    assert saved.id != r.order.id and open_requests(r) == []
+    r.svc.fresh_handoffs()
+    r.svc.fresh_handoffs()
+    assert open_requests(r) == [saved] and current_order(r).id == saved.id, 'the saved request, once'
+
+
+def test_a_current_report_is_never_displaced_by_a_later_request(staged):
+    r = staged
+    reported(r)  # a handoff that counts
+    later_request(r, 'spock')
+    r.svc.fresh_handoffs()
+    assert fresh_handoff.load(r.svc.runtime, 'worker').get('yielded_to') is None
+
+
+def test_a_later_request_from_no_systems_seat_is_not_one_to_give_way_to(staged):
+    r = staged
+    reported(r)
+    later_turn(r)
+    r.svc.store.new('order', 'synthetic-other', 'worker', handoff_refresh.request_text(False),
+                    subject=handoff_refresh.SUBJECT)
+    r.svc.fresh_handoffs()
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert data['phase'] == 'waiting' and data.get('yielded_to') is None
+    assert handoff_refresh.STALE_AGAIN in current_order(r).body, 'asked again instead'
+
+
+def answered(r, request, *, names=None):
+    """The seat answers REQUEST in one turn: its report to ship on REQUEST, in the one form's lines, naming a new
+    handoff of its own replying to REQUEST, or NAMES (an earlier handoff, whose parent is another request)."""
+    delivered(r, request)
+    r.source.begin('Synthetic answering input', r.seat.spec.model, 'high')
+    handoff = names or r.svc.store.new('order', 'worker', 'worker', 'Synthetic notes for the later request',
+                                       re=request.id)
+    r.svc.store.new('report', 'worker', post.SHIP, report_body(request, handoff.id), re=request.id)
+    r.source.end('Synthetic answering reply')
+    return handoff
+
+
+@pytest.mark.parametrize('stands', [True, False], ids=['its handoff stands', 'its handoff was closed'])
+def test_a_later_request_answered_with_a_handoff_that_still_stands_is_given_way_to(staged, stands):
+    """The stage's handoff went stale; the ship's later threshold request was answered with a valid handoff of the
+    seat's own, still open; the systems seat's request after it was reported naming that same handoff, whose parent is
+    the threshold request. Both later requests are closed by their reports. The stage gives way to the answered
+    threshold request and asks nothing again. With that handoff closed, nothing stands: it asks again instead."""
+    r = staged
+    reported(r)
+    later_turn(r)
+    threshold = later_request(r, 'ship')
+    own = answered(r, threshold)
+    systems = later_request(r, 'spock')
+    answered(r, systems, names=own)  # reported on the wrong parent: no answer to the systems request
+    if not stands:
+        close(r, own)
+    assert open_requests(r) == []
+    r.svc.fresh_handoffs()
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    if stands:
+        assert data['phase'] == 'superseded' and data['yielded_to'] == threshold.id and not r.launches
+        assert current_order(r).id == r.order.id, 'nothing asked again'
+        assert shown(r.svc) is None and gave_way(r, r.order) == []
+    else:
+        assert data['phase'] == 'waiting' and data.get('yielded_to') is None
+        assert handoff_refresh.STALE_AGAIN in current_order(r).body
+
+
+def not_ready_then_rest(r):
+    delivered(r, r.order)
+    r.source.begin('Synthetic preparing input', r.seat.spec.model, 'high')
+    r.svc.store.new('report', 'worker', post.SHIP, handoff_refresh.NOT_READY, re=r.order.id)
+    r.source.end('Synthetic preparing reply')
+    later_turn(r)
+
+
+@pytest.mark.parametrize('later', [False, True])
+def test_the_record_size_readings_ask_again_gives_way_as_the_pass_does(staged, later):
+    r = staged
+    not_ready_then_rest(r)
+    if later:
+        request = later_request(r, 'spock')
+    asked = fresh_handoff.ask_again(r.svc, r.seat, expected_launch=r.seat.launched())
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    if later:
+        assert asked is None and data['phase'] == 'superseded' and data['yielded_to'] == request.id
+        assert len(gave_way(r, r.order)) == 0 and open_requests(r) == [request], 'no duplicate request published'
+    else:
+        assert asked is not None and handoff_refresh.ASKED_AGAIN in asked.body and open_requests(r) == [asked]

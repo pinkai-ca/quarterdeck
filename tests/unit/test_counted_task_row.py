@@ -28,7 +28,7 @@ from quarterdeck.harness.claude_admission import GROUPED_HOLD
 from quarterdeck.harness.types import Screen, State, Tokens, Turn
 
 from .test_cross_program_failover import running, usage  # noqa: F401
-from .test_record_size_refusal import in_the_gap, later_turn, reported, shown, staged, stale_words, told  # noqa: F401
+from .test_record_size_refusal import in_the_gap, later_turn, reported, shown, staged, stale_words, told, unrested  # noqa: F401,E501
 from .test_restart_resume_target import handoff_orders, report_handoff
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -143,8 +143,9 @@ def test_a_draft_in_the_box_still_holds_after_the_lift(rowed, monkeypatch):
         shown(r.svc)
 
 
-def test_a_turn_after_the_handoff_makes_it_stale_whatever_the_row_says(rowed):
+def test_a_turn_after_the_handoff_makes_it_stale_whatever_the_row_says(rowed, monkeypatch):
     r = rowed
+    unrested(monkeypatch)  # held and named, not yet asked again
     handoff = reported(r)
     later_turn(r)
     r.shape = task_row()

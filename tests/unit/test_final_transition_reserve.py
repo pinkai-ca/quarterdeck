@@ -141,8 +141,8 @@ def test_a_busy_or_interrupted_final_admission_leaves_nothing_armed(clock, failu
 
 
 def test_the_refresh_asker_waits_for_the_floor_too_and_the_request_window_is_unchanged():
-    assert handoff_refresh.WAIT_SECONDS == 90.0
-    assert handoff_refresh.ASKER_SECONDS == 90.0 + 30.0 + 5.0
+    assert handoff_refresh.WAIT_SECONDS == 180.0  # two measured passes of 60 to 70 s, with margin
+    assert handoff_refresh.ASKER_SECONDS == 180.0 + 30.0 + 5.0
 
 
 def test_the_floor_is_armed_only_around_the_two_starts():

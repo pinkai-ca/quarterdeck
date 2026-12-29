@@ -41,16 +41,16 @@ def no_absolute(text):
     assert not found, (found, text)
 
 
-def refused(order=ORDER, why='the service did not take up this refresh within 90 s'):
+def refused(order=ORDER, why='the service did not take up this refresh within 180 s'):
     """The act's own refusal of an expired or passed-over request: it names its order."""
     return f'refused: {SEAT}: not started fresh on request {order}: {why}; it is never applied later; nothing was ended'
 
 
 LATE = refused()
-# Synthetic relative timing: a submission reached past its 90 s window, and within its asker's 125 s wait.
-LATE_BY = 100.0
+# Synthetic relative timing: a submission reached past its 180 s window, and within its asker's 215 s wait.
+LATE_BY = 200.0
 assert handoff_refresh.WAIT_SECONDS < LATE_BY < handoff_refresh.ASKER_SECONDS
-SCOPED_LATE = f'{SCOPED}the service did not take up this refresh within 90 s.'  # the same refusal, this submission's
+SCOPED_LATE = f'{SCOPED}the service did not take up this refresh within 180 s.'  # the same refusal, this submission's
 EARLIER = refused(why='an earlier request for it stood before this refresh, so the service did not take it')
 PASSED = refused(why='the service passed this refresh over at a pause between duties')
 
@@ -136,7 +136,7 @@ def test_the_recorded_two_requests_one_start_and_no_false_refusal(lane):
     no_absolute(said)  # the whole answer: the order started
     assert TAKEN not in said
     assert handoff_refresh.kept_refusal(SEAT, said) == (f'refused: {SEAT}: the service did not take up this refresh '
-                                                        'within 90 s'), 'its accounting reads the refusal back'
+                                                        'within 180 s'), 'its accounting reads the refusal back'
     from quarterdeck import refused_fresh
     assert refused_fresh.classify(None, handoff_refresh.kept_refusal(SEAT, said)) == refused_fresh.classify(None, LATE)
     assert [kind for kind, _ in svc.answered] == ['refresh'], 'one answer, and no act reached for it'
@@ -144,10 +144,12 @@ def test_the_recorded_two_requests_one_start_and_no_false_refusal(lane):
 
 
 @pytest.mark.parametrize('age, recorded, expected', [
-    (90.0, False, TAKEN),          # at the window's own edge: taken, the act is reached
-    (90.0, True, TAKEN),           # taken: the act's own checks decide a used order (below, beside its refusal)
-    (90.5, False, LATE),           # just past it, nothing else on record: the genuine refusal, unchanged
-    (90.5, True, TAKEN_LINE),      # just past it, another request started it: said so
+    (90.5, False, TAKEN),          # just past the old 90 s window: taken now, the act is reached
+    (130.0, False, TAKEN),         # two passes at the service's measured pace (65 s each): taken
+    (180.0, False, TAKEN),         # at the window's own edge: taken, the act is reached
+    (180.0, True, TAKEN),          # taken: the act's own checks decide a used order (below, beside its refusal)
+    (180.5, False, LATE),          # just past it, nothing else on record: the genuine refusal, never applied late
+    (180.5, True, TAKEN_LINE),     # just past it, another request started it: said so
 ])
 def test_take_up_at_and_just_past_the_window(lane, age, recorded, expected):
     svc, clock = lane
@@ -464,7 +466,7 @@ def test_a_late_pre_use_refusal_is_read_back_by_its_own_request_never_from_absen
     (f'unknown: {SEAT}: the fresh start of {SEAT} on request {ORDER} is under way', 'unknown', True),
     (request_queue.RESTART_SETTLEMENT, 'settled', True),
     # an answer from before refusals named their order: whatever its first line, its result is unknown
-    (f'refused: {SEAT}: the service did not take up this refresh within 90 s; it is never applied later; nothing was '
+    (f'refused: {SEAT}: the service did not take up this refresh within 180 s; it is never applied later; nothing was '
      'ended', 'unbound', False),
     (f'failed: {SEAT}: synthetic', 'unbound', False),
     (refused('ord-20320405-0610-synthetic-systems-0d0e0x'), 'mismatched', False),
