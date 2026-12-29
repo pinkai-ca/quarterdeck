@@ -60,8 +60,8 @@ def machine(tmp_path, monkeypatch):
     site = dict(ship_runtime=str(runtime), landing_window=str(tmp_path / 'landing.window'),
                 comparison_lock=str(tmp_path / 'compare.lock'), signing_seats=['signer'],
                 render_marker=str(tmp_path / 'card.granted'), render_processes=['blender'])
-    state = SimpleNamespace(tmp=tmp_path, proc=proc, runtime=runtime, slot=slot, table=table, free=free, site=site,
-                            descriptors=descriptors, target=SimpleNamespace(project=project))
+    state = SimpleNamespace(tmp=tmp_path, proc=proc, runtime=runtime, root=root, slot=slot, table=table, free=free,
+                            site=site, descriptors=descriptors, target=SimpleNamespace(project=project))
 
     def peer(index, data):
         raw = data if isinstance(data, bytes) else json.dumps(data).encode()
@@ -142,8 +142,9 @@ def test_sync_refuses_while_an_install_holds_its_lock_whatever_proc_locks_shows(
     os.close(probe)
 
 
-def test_an_unreadable_installed_record_holds(machine):
-    (machine.runtime / 'installed.json').write_text('{')
+@pytest.mark.parametrize('raw', ['{', json.dumps({'commit': TIP}), json.dumps([TIP])])
+def test_an_unreadable_installed_record_or_one_without_its_pending_key_holds(machine, raw):
+    (machine.runtime / 'installed.json').write_text(raw)
     assert failing(machine) == {'sync': 'cannot be read'}
 
 
@@ -171,6 +172,14 @@ def test_a_missing_ledger_or_an_empty_log_holds(machine):
     ledger(machine.runtime, 0)
     (machine.runtime / 'log/service.jsonl').write_text('{"event": "pass"}\n')
     assert failing(machine) == {'catch-up': 'the service log shows no start or catch-up'}
+
+
+@pytest.mark.parametrize('newer', ['{"event": "sta\n', '{"at": "t3"}\n', '[]\n', '{"event": 3}\n',
+                                   '{"event": "start", "at": "t3"'])
+def test_a_newer_broken_service_line_does_not_uncover_an_older_catch_up(machine, newer):
+    with (machine.runtime / 'log/service.jsonl').open('a') as log:
+        log.write(newer)
+    assert failing(machine) == {'catch-up': 'cannot be read'}
 
 
 def test_the_log_is_read_backward_across_blocks(machine, monkeypatch):
@@ -244,12 +253,47 @@ def test_a_whole_run_counts_as_signing(machine):
     assert failing(machine) == {'signing run': 'a signing run holds a slot'}
 
 
-def test_a_note_without_its_lane_holds(machine):
+@pytest.mark.parametrize('lane', ['absent', None, '', 'nightly', 'map-measure', 3])
+def test_a_note_without_a_known_lane_holds_and_is_never_taken_for_a_builder(machine, lane):
     data = note(101)
-    del data['lane']
+    if lane == 'absent':
+        del data['lane']
+    else:
+        data['lane'] = lane
     machine.peer(2, data)
     machine.table.add(2)
     assert failing(machine) == {'signing run': 'a slot holder does not say whether it signs'}
+
+
+@pytest.mark.parametrize('first, second', [
+    (dict(lane='fast'), dict(lane='whole')), (dict(lane='whole'), dict(lane='fast')),
+    (dict(lane='fast'), dict(lane='fast', seat='signer')), (dict(lane='fast', seat='signer'), dict(lane='fast'))])
+def test_a_multi_slot_holder_whose_notes_disagree_cannot_hide_signing(machine, first, second):
+    machine.peer(2, note(101, **first))
+    machine.peer(3, note(101, **second))
+    machine.table.update({2, 3})
+    assert failing(machine) == {'signing run': 'a signing run holds a slot'}
+
+
+def test_a_multi_slot_holder_whose_builder_notes_disagree_is_unproved(machine):
+    machine.peer(2, note(101, lane='fast'))
+    machine.peer(3, note(101, lane='targets'))
+    machine.table.update({2, 3})
+    assert failing(machine) == {'signing run': checks.UNPROVED}
+
+
+def test_a_signer_first_taking_a_slot_during_the_catch_up_read_refuses(machine, monkeypatch):
+    """The slots are read last, after the slower readings, just before the decision."""
+    real = checks.catch_up
+
+    def slow(runtime):
+        machine.peer(2, note(101, seat='signer', run=None))
+        machine.table.add(2)
+        return real(runtime)
+    monkeypatch.setattr(checks, 'catch_up', slow)
+    results = checks.evaluate(machine.site, machine.slot, machine.target)
+    assert [name for name, _ in results] == list(checks.CHECKS)
+    assert {name: why for name, why in results if why} == {'signing run': 'a signing run holds a slot'}
 
 
 def test_a_peer_admitted_a_moment_ago_counts_before_it_names_its_run(machine):
@@ -310,7 +354,7 @@ def test_unreadable_proc_locks_holds(machine, monkeypatch):
 def test_our_own_slots_are_never_counted(machine):
     """Our own two slots (a fast run) are skipped by their open files."""
     machine.slot.release()
-    machine.slot.__init__(root_at(machine.tmp / 'root'))
+    machine.slot.__init__(machine.root)
     machine.slot.acquire({'verb': 'run', 'run': None, 'seat': 'me', 'lane': 'fast'}, count=2)
     machine.table.update({1, 2})
     machine.peer(3, note(101))

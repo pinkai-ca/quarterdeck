@@ -31,6 +31,8 @@ KEYS = ('ship_runtime', 'landing_window', 'comparison_lock', 'signing_seats', 'r
 LISTS = ('signing_seats', 'render_processes')
 CHECKS = ('sync', 'catch-up', 'landing window', 'comparison', 'signing run', 'builder runs', 'memory', 'render',
           'pressure', 'disk')
+SLOT_CHECKS = ('signing run', 'builder runs')
+BUILDER_LANES = ('fast', 'targets')  # the lanes a builder runs; 'whole' signs; any other lane, or none, is unknown
 UNREADABLE = 'cannot be read'
 UNPROVED = 'a slot holder cannot be proved'
 PROC = Path('/proc')
@@ -63,33 +65,37 @@ def admit(facts: dict, slot, target) -> None:
 
 
 def evaluate(facts: dict, slot, target) -> list[tuple[str, str | None]]:
-    """[(check, None when it passes, else its fixed words)], every check in CHECKS order."""
-    try:
-        found = slot_holders(slot)
-    except _Unproved:
-        found = UNPROVED
-    except Exception:  # noqa: BLE001 - required evidence that cannot be read holds
-        found = UNREADABLE
+    """[(check, None when it passes, else its fixed words)], every check in CHECKS order. The slot holders are read
+    last, just before the decision, so that a signer that takes a slot during the slower reads is still seen."""
     runtime = Path(facts['ship_runtime'])
     checks = {
         'sync': lambda: sync(runtime, target.project),
         'catch-up': lambda: catch_up(runtime),
         'landing window': lambda: present(facts['landing_window']) and 'a landing window is open',
         'comparison': lambda: locked(Path(facts['comparison_lock'])) and 'a comparison holds its lock',
-        'signing run': lambda: found if isinstance(found, str) else signing(found, facts['signing_seats']),
-        'builder runs': lambda: found if isinstance(found, str) else builders(found),
         'memory': memory,
         'render': lambda: render(facts['render_marker'], facts['render_processes']),
         'pressure': pressure,
         'disk': lambda: disk(target.project),
     }
-    results = []
-    for name in CHECKS:
-        try:
-            results.append((name, checks[name]() or None))
-        except Exception:  # noqa: BLE001 - required evidence that cannot be read holds
-            results.append((name, UNREADABLE))
-    return results
+    results = {name: _check(checks[name]) for name in CHECKS if name not in SLOT_CHECKS}
+    try:
+        found = slot_holders(slot)
+    except _Unproved:
+        found = UNPROVED
+    except Exception:  # noqa: BLE001 - required evidence that cannot be read holds
+        found = UNREADABLE
+    for name, decide in (('signing run', lambda: signing(found, facts['signing_seats'])),
+                         ('builder runs', lambda: builders(found))):
+        results[name] = found if isinstance(found, str) else _check(decide)
+    return [(name, results[name]) for name in CHECKS]
+
+
+def _check(reading) -> str | None:
+    try:
+        return reading() or None
+    except Exception:  # noqa: BLE001 - required evidence that cannot be read holds
+        return UNREADABLE
 
 
 # -- slots ------------------------------------------------------------------------------------------------------
@@ -98,8 +104,8 @@ class _Unproved(Exception):
     pass
 
 
-def slot_holders(slot) -> dict[int, dict]:
-    """Each other run holding a slot, by owner pid, with its seat and lane. This run's own slots are skipped by their
+def slot_holders(slot) -> dict[int, list[dict]]:
+    """Each other run holding a slot, by owner pid, with the seat and lane of each slot it holds. This run's own slots are skipped by their
     open files. A slot is held when /proc/locks or its noted owner's own descriptors show the flock; the kernel may
     skip a /proc/locks line (layout._proc_locks), so absence there alone clears nothing. A note on a slot that neither
     shows held is stale and holds nothing. A held slot whose holder cannot be proved raises _Unproved."""
@@ -128,7 +134,7 @@ def slot_holders(slot) -> dict[int, dict]:
             continue  # a stale note on a free slot
         if not live_owner(note):
             raise _Unproved()
-        holders.setdefault(note['pid'], {'seat': note.get('seat'), 'lane': note.get('lane')})
+        holders.setdefault(note['pid'], []).append({'seat': note.get('seat'), 'lane': note.get('lane')})
     return holders
 
 
@@ -150,10 +156,14 @@ def live_owner(note: dict) -> bool:
 
 
 def signing(found: dict, seats: list[str]) -> str | None:
-    if any(entry['seat'] in seats or entry['lane'] == 'whole' for entry in found.values()):
+    """Every slot's note is read, so a multi-slot holder whose notes disagree cannot hide a signing note."""
+    entries = [entry for notes in found.values() for entry in notes]
+    if any(entry['seat'] in seats or entry['lane'] == 'whole' for entry in entries):
         return 'a signing run holds a slot'
-    if any(entry['lane'] is None for entry in found.values()):
+    if any(entry['lane'] not in BUILDER_LANES for entry in entries):
         return 'a slot holder does not say whether it signs'
+    if any(any(entry != notes[0] for entry in notes) for notes in found.values()):
+        return UNPROVED  # one holder, notes that disagree
     return None
 
 
@@ -167,8 +177,8 @@ def sync(runtime: Path, project: Path) -> str | None:
     if locked(runtime / 'locks' / 'install.lock'):
         return 'an install holds its lock'
     installed = json.loads((runtime / 'installed.json').read_text())
-    if not isinstance(installed, dict):
-        raise ValueError('installed record')
+    if not isinstance(installed, dict) or 'pending' not in installed:
+        raise ValueError('installed record')  # the install always writes its pending key; without it, nothing is known
     if installed.get('pending') is not None:
         return 'an install is pending'
     tip = gitops.git(project, 'rev-parse', '--verify', 'refs/heads/main^{commit}').strip()
@@ -188,7 +198,8 @@ def catch_up(runtime: Path) -> str | None:
 
 
 def last_event(path: Path, events: tuple[str, ...]) -> str | None:
-    """The last of these events in a JSON-lines log, read backward in bounded blocks."""
+    """The last of these events in a JSON-lines log, read backward in bounded blocks. Every line newer than it must be
+    an event the service wrote whole: a broken one raises, so that it cannot uncover an older line."""
     with path.open('rb') as log:
         position = log.seek(0, os.SEEK_END)
         tail = b''
@@ -199,14 +210,13 @@ def last_event(path: Path, events: tuple[str, ...]) -> str | None:
             lines = (log.read(step) + tail).split(b'\n')
             tail = lines.pop(0) if position > 0 else b''
             for line in reversed(lines):
-                if b'"event"' not in line:
+                if not line.strip():
                     continue
-                try:
-                    found = json.loads(line).get('event')
-                except (ValueError, AttributeError):
-                    continue
-                if found in events:
-                    return found
+                entry = json.loads(line)  # ValueError on a broken line
+                if not isinstance(entry, dict) or not isinstance(entry.get('event'), str):
+                    raise ValueError('service event')
+                if entry['event'] in events:
+                    return entry['event']
     return None
 
 

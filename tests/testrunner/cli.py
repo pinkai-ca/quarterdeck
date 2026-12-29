@@ -57,10 +57,11 @@ def parser() -> argparse.ArgumentParser:
                    help='run the target\'s code inside bubblewrap, built by this copy of the tool: for a change '
                         'from outside the crew')
     p.add_argument('--builder-checks', dest='builder_checks', metavar='SITE',
-                   help='a builder\'s run: at admission refuse, naming the check, unless the machine is quiet enough '
-                        '(no sync, catch-up, landing window or comparison; no signing run and at most two builder runs '
-                        'in slots; 30 GiB memory, no render or rising pressure; 65 GiB disk). SITE is a JSON file of '
-                        'the site\'s facts; see tests/testrunner/builder_checks.py')
+                   help='a builder\'s run: refused at admission, naming each failing check, unless no sync, catch-up, '
+                        'landing window, comparison or signing run is in progress, at most two builder runs hold slots, '
+                        '30 GiB memory and 65 GiB disk are free and no render or rising memory pressure is seen. SITE '
+                        'is a JSON object of the site\'s facts, each required: ship_runtime, landing_window, '
+                        'comparison_lock, signing_seats, render_marker, render_processes')
     mapping = verbs.add_parser('map', help='compare separate non-signing runs and preview source usage')
     actions = mapping.add_subparsers(dest='action', required=True)
     for action in ('baseline', 'measure'):
