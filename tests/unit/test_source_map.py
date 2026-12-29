@@ -152,7 +152,7 @@ def test_preview_keeps_static_only_and_builder_evidence_separate(tmp_path, monke
     monkeypatch.setattr(review.selection_preview, 'revision', lambda side, value: value)
     monkeypatch.setattr(review.selection_preview, 'snapshot', lambda ref: dict.fromkeys(files, ref))
     monkeypatch.setattr(review.selection_preview, 'analyse', lambda base, tip:
-                        (files, {'tests/test_other.py', reader}, set(), {MODULE}, set(), {reader}))
+                        (files, {'tests/test_other.py', reader}, set(), {MODULE}, set(), {reader}, []))
     listing = tmp_path / 'files'
     listing.write_text('tests/test_added.py\ntests/test_other.py::test_method\n')
     args = SimpleNamespace(base='base', tip='tip', lists=[listing], out=tmp_path / 'preview')

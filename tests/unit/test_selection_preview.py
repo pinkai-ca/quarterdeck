@@ -325,7 +325,7 @@ def test_every_way_into_a_stamp_set_counts_and_nothing_else_does(project):
     outside = commit(project, {'src/quarterdeck/seat.py': 'x = 1', 'src/quarterdeck/other.py': 'x = 1'})
     result = preview(base, outside)
     assert result['stamped'] == [] and selection_inspect.STAMP_TEST not in result['required']
-    assert 'stamped' not in focused(project, outside, 'tests/unit/test_other.py')['inspected']
+    assert 'stamped' not in focused(project, outside, 'tests/unit/test_other.py').get('inspected', {})
     for path in ('src/quarterdeck/harness/muse.py', 'src/quarterdeck/order_attribution.py',
                  'src/quarterdeck/harness/__init__.py', STAMP):
         tip = commit(project, {path: open(path).read() + '\n# changed\n'})
