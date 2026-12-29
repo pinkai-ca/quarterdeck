@@ -625,16 +625,18 @@ class _StopProof(str):
 
 def stop(runtime: Path) -> str:
     """Signal the lock's owner; confirm its exit, ending its tree if it outlives the grace."""
-    from . import shutdown
+    from . import shutdown, stop_record
 
     previous = stop_barrier.read(runtime)
     told: set[int] = set()  # the tmux servers the line already names
     observations = []
+    record = stop_record.Record(runtime)
     try:
-        line, summary = _stop(runtime, previous, told, observations)
+        line, summary = _stop(runtime, previous, told, observations, record)
     finally:
         if observations:
             shutdown.log_released_owner(runtime, observations[0])
+        record.publish()
     words = stop_barrier.spared_words({pid: start for pid, start in (previous or {}).items() if pid not in told})
     proof = line + (f" · {words}" if words else "")
     if summary is None:
@@ -645,7 +647,7 @@ def stop(runtime: Path) -> str:
 
 
 def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
-          observations: list[dict]) -> tuple[str, str | None]:
+          observations: list[dict], record) -> tuple[str, str | None]:
     from . import service_processes, shutdown, write_bound
 
     def end_tree(known):
@@ -745,6 +747,21 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
 
     reread_processes()  # before the first signal, while the owner still proves its scope
     from . import relaunch_intent
+
+    def lock_held():
+        held = locked(runtime)
+        if held:
+            record.sample()
+        else:
+            record.free(lock_path(runtime), legacy_lock_path(runtime))
+        return held
+
+    def gone(process):
+        ended = shutdown.process_gone(process)
+        if ended and process == identity:
+            record.gone()
+        return ended
+
     term_started = time.monotonic()
     extended = shutdown.inflight(runtime, owner) is not None
     relaunching = bool(relaunch_intent.held_by(runtime, owner))
@@ -752,9 +769,14 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
         try:
             if sig == signal.SIGKILL:
                 reread_processes()
+                record.killing()
                 end_tree(known)
-            elif not shutdown.process_gone(identity):
-                os.kill(pid, sig)
+            else:
+                record.prepare(pid, start)
+                if not shutdown.process_gone(identity):
+                    record.term()
+                    os.kill(pid, sig)
+                    record.sent = True
         except ProcessLookupError:
             pass
         except OSError as error:
@@ -764,7 +786,7 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
             deadline = max(deadline, term_started + shutdown.DELIVERY_GRACE)
         if sig == signal.SIGTERM and relaunching:
             deadline = max(deadline, term_started + relaunch_intent.GRACE)
-        while time.monotonic() < deadline and locked(runtime):
+        while time.monotonic() < deadline and lock_held():
             if sig == signal.SIGTERM and shutdown.inflight(runtime, owner) is not None:
                 extended = True
                 deadline = max(deadline, term_started + shutdown.DELIVERY_GRACE)
@@ -772,27 +794,29 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
                 relaunching = True  # a relaunch section opened as the signal arrived: it is held as well
                 deadline = max(deadline, term_started + relaunch_intent.GRACE)
             time.sleep(0.05)
-        if not locked(runtime):
+        if not lock_held():
             # The lock frees as the process closes its files, a moment before the kernel marks it gone: wait for
             # that event itself, within the same bound, so a slow machine is not read as an owner still alive.
             gone_by = time.monotonic() + EXIT_SETTLE
-            while time.monotonic() < gone_by and not shutdown.process_gone(identity):
+            while time.monotonic() < gone_by and not gone(identity):
+                record.sample()
                 time.sleep(0.05)
             members = reread_processes()  # includes children born during SIGTERM even after their parent ended
-            released_alive = how == "stopped" and not shutdown.process_gone(identity)
-            remaining = any(not shutdown.process_gone(dict(pid=child, start=began))
+            released_alive = how == "stopped" and not gone(identity)
+            remaining = any(not gone(dict(pid=child, start=began))
                             for child, began in known.items())
             if remaining or released_alive:
                 if released_alive:
                     observations.append(shutdown.released_owner_row(pid, start, members))
+                    record.killing()
                 try:
                     end_tree(known)
                 except OSError as error:
                     raise ShipError(f"service {pid} tree could not be ended ({type(error).__name__}); exit cannot be confirmed") from None
             reread_processes()  # a new member after the kill holds the proof too
             unconfirmed = [child for child, began in known.items()
-                           if not shutdown.process_gone(dict(pid=child, start=began))]
-            if unconfirmed or not shutdown.process_gone(identity):
+                           if not gone(dict(pid=child, start=began))]
+            if unconfirmed or not gone(identity):
                 names = ', '.join(map(str, sorted(set(unconfirmed) | {pid})))
                 raise ShipError(f"service {pid} exit cannot be confirmed after ending its tree; processes {names}")
             stop_barrier.require_clear(runtime)

@@ -114,6 +114,30 @@ At a box-read timeout the same evidence holds the composer rows if readable, or 
 
 If the lock is free and its owner is still alive after the exit wait, the stopper samples the owner's live threads and the other verified members of its process scope just before ending the tree. It writes one `stop-owner-still-live` row through the bounded observation writer after the stop. The row carries the old PID and start, a count for each fixed thread or child kind, and whether each reading completed within the sample limits. Child kinds include `program`, `test_tool` and `reader_job`. `unknown` counts live entries whose kind could not be identified, including threads whose names are unavailable from the operating system. A partial count describes only the entries seen. If the owner's identity cannot be confirmed, both readings are marked incomplete. The row gives no raw names, paths or command line text and is used only for diagnosis.
 
+**The caller's stop record.** After sending TERM, the caller keeps one observation in
+`runtime/evidence/service-stops/<pid>-<stamp>.json`. It publishes a closed, whole file
+without replacing an earlier one, after the stop has succeeded or failed. A failed
+reading leaves an unknown field. A failed publication leaves the stop result alone.
+No record is due for an absent service or cleanup of an earlier tree alone.
+
+Times in whole milliseconds run from the caller's TERM send to its first free lock
+reading (`free_ms`), first confirmation that the original owner is gone (`gone_ms`)
+and decision to end its tree (`kill_ms`). These observations cannot date the exact
+unlock or death. A tree action can race with a natural exit. Ending only leftover
+children after confirmed owner exit does not count as killing the owner.
+
+`term_ticks`, `free_ticks` and `last_ticks` count user and system ticks of the same
+leader task before TERM, at the free reading and at the last successful live sample
+after TERM before exit or tree action. Compare differences using `ticks_per_second`
+and `last_ms`. A fast exit can leave both later counts unknown. The caller samples
+only at existing stop checks. A small difference can mean waiting or little CPU
+time scheduled. The service supplies no new information.
+
+`log_line` gives the device, inode and half-open byte range `[begin, end)` of the
+last line observed in `log/service.jsonl` before TERM. The caller reads at most
+64 KiB from the tail. An incomplete or oversized line leaves the reference unknown.
+Another append can race the signal. The record contains no log text.
+
 The service closes its writable ledger after the accounting driver, while it
 still owns the service lock. The `stop-unwound` row includes `ledger_close_ms`,
 the elapsed whole milliseconds of that close attempt, including a failed
