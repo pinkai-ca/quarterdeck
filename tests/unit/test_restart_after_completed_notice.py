@@ -23,13 +23,15 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import idle, service as servicemod
-from quarterdeck.harness import claude
+from quarterdeck.harness import claude, resume_target
 from quarterdeck.harness.types import Tokens
+from quarterdeck.seat import NoticeBinding, NoticeResumeHeld
 from tests.unit.test_claude_reaped_batch import measured, read as read_batch
 from tests.unit.test_claude_reaped_linked import case, chain, near_miss, ordinary_start, read
-from tests.unit.test_request_human_claude_validation import SEAT, Desk, T0
+from tests.unit.test_request_human_claude_validation import LAUNCH, SEAT, Desk, T0
 
 HARNESS = claude.ClaudeHarness()
+LAUNCH_AT = LAUNCH.at
 OTHER = 'captain-larch'
 
 
@@ -113,7 +115,29 @@ class Resting(Desk):
         self.seat.record = lambda: self.record_path
         self.seat.harness = SimpleNamespace(waiting_for_human=lambda state: False,
                                             completed_notice_turn=HARNESS.completed_notice_turn)
+        self.conversation = 'conv-larch'  # the conversation a resume of the joined record would continue
+        self.binding_error = None  # a seat whose binding cannot be proved, or that would not resume exactly
+        self.act_error = None  # the same found at the act, under the seat's own claim
+        self.events = []
+        self.acts = []
         resting = self
+
+        def notice_binding():
+            resting.events.append(('bind', resting.reads))
+            if resting.binding_error is not None:
+                raise resting.binding_error
+            launch, pane = resting.launch, resting.seat.pane()
+            return NoticeBinding(launch.at, pane.id, pane.pid, resting.record_path,
+                                 resume_target.Target(resting.conversation, resting.record_path))
+
+        def restart(**binding):
+            resting.acts.append(binding)
+            if resting.act_error is not None:
+                raise resting.act_error
+            resting.applied.append('restart')
+            return f'{SEAT} restarted (synthetic proof)'
+        self.seat.notice_binding = notice_binding
+        self.seat.restart = restart
 
         def reading(seat, *, explicit=False, relaunch=False):
             resting.reads += 1
@@ -147,6 +171,10 @@ def test_the_measured_chain_resumes_once_on_another_callers_request(resting):
     assert resting.applied == ['restart'] and 'restarted' in answer
     assert 'its own completed notice, with no input since' in answer
     assert resting.reads == 2, 'read once to decide and once more just before the act'
+    assert resting.events == [('bind', 1), ('bind', 2)], 'bound before the reading the act rests on, and after it'
+    (act,) = resting.acts
+    assert act['notice'] == NoticeBinding(LAUNCH_AT, '%71', resting.launch.pid, resting.record_path,
+                                          resume_target.Target('conv-larch', resting.record_path))
     resting.tick(2)
     assert resting.applied == ['restart'], 'exactly once'
 
@@ -263,13 +291,14 @@ def test_a_turn_that_is_no_completed_notice_keeps_its_ordinary_refusal(resting):
                                     'no deferred restart')
 
 
-@pytest.mark.parametrize('drift', ['later-input', 'later-turn', 'record', 'pane', 'launch'])
+@pytest.mark.parametrize('drift', ['later-input', 'later-turn', 'record', 'pane', 'launch', 'conversation'])
 def test_drift_before_the_act_refuses_at_once(resting, drift):
     """Each change happens at the witness's second reading, after the request was decided on the first."""
     later_launch = SimpleNamespace(pane='%79', pid=797979, at=T0.isoformat(), harness='claude')
     later_input = rest(last_input_at=T0 + timedelta(seconds=0.5))
     later_turn = rest(notice_turn(), notice_turn(started=-10, ended=-5, index=1))
     changes = {
+        'conversation': lambda: setattr(resting, 'conversation', 'conv-other'),
         'later-input': lambda: setattr(resting, 'second', (later_input, COMPLETION)),
         'later-turn': lambda: setattr(resting, 'second', (later_turn, COMPLETION)),
         'record': lambda: setattr(resting, 'record_path', resting.record_path.with_name('other.jsonl')),
@@ -280,3 +309,41 @@ def test_drift_before_the_act_refuses_at_once(resting, drift):
     path = resting.restart()
     assert resting.applied == []
     assert resting.answer(path) == f'refused: {SEAT} changed after its completed notice was read; no deferred restart'
+
+
+HELD = 'a restart after a completed notice never starts a new conversation'
+
+
+@pytest.mark.parametrize('dimension', ['binding', 'launch', 'record', 'continuity', 'fresh-only', 'fallback'])
+def test_a_binding_that_cannot_be_proved_refuses_before_any_act(resting, dimension):
+    """No positive binding (its launch, pane, record or conversation unread), or a restart that would start fresh
+    (a screened record, a walled pool's move to another choice, another program's included): refused, never acted."""
+    resting.binding_error = NoticeResumeHeld(dimension, f'{SEAT}: synthetic {dimension}; {HELD}')
+    path = resting.restart()
+    assert resting.applied == [] and resting.acts == []
+    assert resting.answer(path) == f'refused: {SEAT}: synthetic {dimension}; {HELD}; no deferred restart'
+    assert resting.reads == 1, 'refused before the reading the act would rest on'
+
+
+@pytest.mark.parametrize('dimension', ['changed', 'fallback', 'fresh-only', 'continuity'])
+def test_a_restart_the_seat_would_not_resume_exactly_at_the_act_refuses_and_ends_nothing(resting, dimension):
+    resting.act_error = NoticeResumeHeld(dimension, f'{SEAT}: synthetic {dimension} at the act; {HELD}')
+    path = resting.restart()
+    assert resting.applied == [] and len(resting.acts) == 1
+    assert resting.answer(path) == f'refused: {SEAT}: synthetic {dimension} at the act; {HELD}; nothing was ended'
+
+
+def test_another_conversation_in_the_reading_refuses(resting):
+    resting.state = rest(conversation='conv-other')
+    path = resting.restart()
+    assert resting.applied == [] and resting.acts == []
+    assert 'its conversation is not the bound one' in resting.answer(path)
+
+
+def test_a_launch_that_is_not_the_requests_refuses_before_binding(resting):
+    later_launch = SimpleNamespace(pane='%79', pid=797979, at=T0.isoformat(), harness='claude')
+    path = resting.ask(caller=OTHER, seconds=0, resume=True)
+    resting.launch = later_launch  # changed after filing: the request's launch is not the one it would act on
+    resting.tick(1)
+    assert resting.applied == [] and resting.acts == []
+    assert resting.answer(path).startswith('refused:')

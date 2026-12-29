@@ -3250,27 +3250,52 @@ class Service:
 
     def notice_restart(self, seat, asked, proved, origin) -> str | None:
         """Another caller's restart that keeps the conversation of a seat whose last turn was the program's own
-        completed notice (notice_rest), or None where that turn is not read and the ordinary path decides. The
-        witness is read twice, the second time just before the act, and the launch, the record, the pane and the
-        reading must be the same both times: any drift refuses at once and nothing is deferred."""
+        completed notice (notice_rest), or None where that turn is not read and the ordinary path decides.
+
+        The seat's launch, pane, joined record and the conversation a resume would continue are bound positively
+        (Seat.notice_binding) before the reading the act rests on, and bound again after it: the two must be equal,
+        that reading must prove the same rest on the same last turn as the one that brought the request here, and the
+        act carries the binding into the seat's own lifecycle claim, where the exact resume is proved again before
+        anything of the old launch ends (Seat.restart's notice). Any drift, an absent binding, another conversation or
+        a restart that would start fresh refuses at once, and nothing is deferred."""
         from . import request_queue
+        from .harness import resume_target
+        from .seat import NoticeBinding, NoticeResumeHeld
         why = self.notice_rest(seat, asked, proved)
         if why is NOTICE_NOT_READ:
             return None
         if why is not None:
             return f'refused: {seat.name} after its completed notice: {why}; no deferred restart'
-        state, _ = proved
-        pane, record = seat.pane(), seat.record()
+
+        def bind():
+            if origin is None or request_queue.launch_binding(seat) != origin:
+                return None
+            try:
+                return seat.notice_binding()
+            except (NoticeResumeHeld, resume_target.Unproved, resume_target.Refused) as error:
+                return str(error)
+
+        def last(reading):
+            turns = reading.state.completed_turns if reading.state is not None else ()
+            return (len(turns), turns[-1].index, turns[-1].started, turns[-1].ended) if turns else None
+
+        first = bind()
+        if not isinstance(first, NoticeBinding):
+            held = first or f'{seat.name}: its launch is not the bound one'
+            return f'refused: {held}; no deferred restart'
         again = idle.reading(seat, explicit=True, relaunch=True)
-        last = again.state.completed_turns[-1] if again.state is not None and again.state.completed_turns else None
-        if (self.notice_rest(seat, asked, again) is not None or request_queue.launch_binding(seat) != origin
-                or seat.record() != record or seat.pane() != pane or pane is None or pane.dead
-                or len(again.state.completed_turns) != len(state.completed_turns)
-                or (last.index, last.started, last.ended)
-                != (state.completed_turns[-1].index, state.completed_turns[-1].started,
-                    state.completed_turns[-1].ended)):
+        second = bind()
+        if (second != first or self.notice_rest(seat, asked, again) is not None or last(again) != last(proved)
+                or seat.pane() is None):
             return f'refused: {seat.name} changed after its completed notice was read; no deferred restart'
-        answer = self.relaunch(seat, True, reading=idle.Reading(again.state, None))
+        conversation = getattr(again.state, 'conversation', None)
+        if conversation is not None and conversation != first.target.id:
+            return (f'refused: {seat.name} after its completed notice: its conversation is not the bound one; '
+                    'no deferred restart')
+        try:
+            answer = self.relaunch(seat, True, reading=idle.Reading(again.state, None), notice=second)
+        except (NoticeResumeHeld, resume_target.Unproved, resume_target.Refused) as error:
+            return f'refused: {error}; nothing was ended'
         if answer is None:
             return (f'refused: {seat.name} waits for {(self.request_wait or (None, "idle proof unknown"))[1]}; '
                     f'human request not deferred')
@@ -3474,13 +3499,15 @@ class Service:
 
     @resting_failover.reading_pass()
     def relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, caller=None,
-                 strict=None, counted=None, counted_record=None, deadline=None) -> str | None:
+                 strict=None, counted=None, counted_record=None, deadline=None, notice=None) -> str | None:
         from . import fresh_handoff
         from .harness import resume_target
         from .seat import StrictResumeHeld
         try:
             if strict is not None:
                 return Service._relaunch(self, seat, resume, reading=reading, released=released, strict=strict)
+            if notice is not None:  # a restart after a completed notice: its exact resume, or nothing (notice_restart)
+                return Service._relaunch(self, seat, True, reading=reading, released=released, notice=notice)
             if counted is not None:
                 return Service._relaunch(self, seat, resume, reading=reading, released=released, counted=counted,
                                          counted_record=counted_record, deadline=deadline)
@@ -3504,7 +3531,7 @@ class Service:
                                                  service=self).proof
 
     def _relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, strict=None,
-                  counted=None, counted_record=None, deadline=None) -> str | None:
+                  counted=None, counted_record=None, deadline=None, notice=None) -> str | None:
         """Explicit recovery alone may interrupt a proven question-only wait. ``released`` is when the seat
         itself released what it has running, by its own proved request: it lifts a hold of the tool state alone,
         at the end of the turn it was given in."""
@@ -3608,7 +3635,8 @@ class Service:
                                       counted_successor=counted is not None and not resume),
               post.holder('other' if resume else 'fresh start')):
             if resume:
-                proof = seat.restart(strict=strict) if strict is not None else seat.restart()
+                proof = (seat.restart(strict=strict) if strict is not None
+                         else seat.restart(notice=notice) if notice is not None else seat.restart())
             elif counted is not None:
                 proof = seat.fresh(explicit=getattr(seat, 'withdrawn_pool', None) is not None, counted=counted,
                                    counted_record=counted_record, counted_act=acting)

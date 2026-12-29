@@ -169,6 +169,28 @@ class StrictResumeHeld(ShipError):
         self.dimension = dimension
 
 
+class NoticeResumeHeld(ShipError):
+    """A restart after a completed notice (Seat.notice_resume) that would not continue the bound conversation on the
+    bound launch's own program and pool, exactly: it ends nothing and starts nothing."""
+
+    def __init__(self, dimension: str, reason: str):
+        super().__init__(reason)
+        self.dimension = dimension
+
+
+@dataclass(frozen=True)
+class NoticeBinding:
+    """What another caller's restart after a completed notice is bound to, read positively before its proof and
+    again after it and under the act's claim (Seat.notice_binding): the launch by its time, pane and process, the
+    joined record, and the conversation a resume would continue (its resume target, None only while unread)."""
+
+    launch_at: str
+    pane: str
+    pid: int
+    record: Path
+    target: resume_target.Target | None = None
+
+
 @dataclass(frozen=True)
 class Launched:
     """What ``qd up`` wrote the moment a seat's program started."""
@@ -3592,7 +3614,7 @@ class Seat:
             return None
 
     @_transitional
-    def restart(self, *, strict: tuple[str, str] | None = None) -> str:
+    def restart(self, *, strict: tuple[str, str] | None = None, notice: NoticeBinding | None = None) -> str:
         """Relaunch with resume: the conversation continues in a new process.
 
         ``strict``, a (program, SHA-256) pair, is a pin rollout's restart: the conversation continues on that program,
@@ -3600,7 +3622,13 @@ class Seat:
         down or selection write, and refuses with StrictResumeHeld what an ordinary restart would do instead.
 
         What waits in the program is read before anything of it ends, and read again as the last step before its window
-        is closed (end_proof). Only the automatic recoveries that keep their own rules are outside it (end_proof.automatic)."""
+        is closed (end_proof). Only the automatic recoveries that keep their own rules are outside it
+        (end_proof.automatic).
+
+        ``notice``, a binding another caller's restart after a completed notice proved (NoticeBinding), continues that
+        conversation on the bound launch's own program and pool, exactly, or nothing happens (_notice_restart)."""
+        if strict is not None and notice is not None:
+            raise ShipError(f'{self.name}: a restart takes one binding, a pin or a completed notice, never both')
         with self._lifecycle(resting_clear=True):
             self._accept_pool()
             from .recovery import require_clear
@@ -3609,6 +3637,8 @@ class Seat:
             with self._input_proved('restart'):
                 if strict is not None:
                     return self._proved_line('restart', self._strict_restart(*strict))
+                if notice is not None:
+                    return self._proved_line('restart', self._notice_restart(notice))
                 hand = self._never_resumed()
                 if moved := self._relaunch_off_wall(resume=not hand):
                     return self._proved_line('restart', moved)
@@ -3852,6 +3882,75 @@ class Seat:
             source = f'one-launch choice {came_from} ended' if temporary else f'not on its walled {came_from}'
             proof = f"{self.name}: relaunched on {pool}, {source}\n" + proof
         return stopped + "\n" + proof
+
+    def notice_binding(self) -> NoticeBinding:
+        """This seat's binding for a restart after a completed notice, read now and read only (notice_resume); else
+        NoticeResumeHeld, naming why."""
+        launched = self.launched()
+        pane = self.pane()
+        record = self.record()
+        if launched is None or pane is None or pane.dead or record is None:
+            raise NoticeResumeHeld('binding', f'{self.name}: its launch, pane or joined record is not proved; '
+                                   'a restart after a completed notice never starts a new conversation')
+        unread = NoticeBinding(launched.at, launched.pane, launched.pid, Path(record))
+        return replace(unread, target=self.notice_resume(unread))
+
+    def notice_resume(self, binding: NoticeBinding) -> resume_target.Target:
+        """The resume target a restart after a completed notice continues, on the bound launch's own program and pool;
+        else NoticeResumeHeld, naming why. Read only. Where an ordinary restart would start a hand or a screened record
+        fresh, or move a walled pool to another choice (another program's included), this restart holds; the launch,
+        its pane and its joined record must be the bound ones, and the conversation the bound one where it is bound.
+        """
+        def held(dimension: str, reason: str):
+            raise NoticeResumeHeld(dimension, f'{self.name}: {reason}; a restart after a completed notice never starts '
+                                   'a new conversation')
+
+        if reason := self.fresh_only_reason():
+            held('fresh-only', reason)
+        if self._off_wall_destination() is not None:
+            held('fallback', 'its pool is walled or its one-launch choice has ended, so a restart would move it')
+        launched = self.launched()
+        if launched is None or (launched.at, launched.pane, launched.pid) != (binding.launch_at, binding.pane,
+                                                                              binding.pid):
+            held('launch', 'its launch is not the bound one')
+        pane = self.pane()
+        if pane is None or pane.dead or pane.id != binding.pane:
+            held('pane', 'its pane is not the bound one')
+        record = self.record()
+        if record is None or Path(record) != binding.record:
+            held('record', 'its joined record is not the bound one')
+        try:
+            target = self._require_resume(expected=binding.target)
+        except resume_target.Unproved as error:
+            held('continuity', f'its bound conversation is not proved resumable ({error.reason})')
+        except resume_target.Refused as error:
+            raise NoticeResumeHeld('refused' if error.proved else error.kind,
+                                   f'{error.reason}; a restart after a completed notice never starts a new '
+                                   'conversation') from None
+        if target.record != binding.record:
+            held('conversation', 'its conversation is not in its joined record')
+        return target
+
+    def _notice_restart(self, binding: NoticeBinding) -> str:
+        """The committing branch of a restart after a completed notice, under the caller's lifecycle claim: the exact
+        resume is proved on the bound launch, record and conversation (notice_resume), proved again at the last
+        boundary before the seat is retired, and must be unchanged; the destination recorded is its own pool with that
+        target and resume, so a finish cut short resumes it or leaves the seat down (_up_on_recorded_pool), and the
+        launch uses exactly that target (_start refuses a target it cannot resume). Nothing here decides anew."""
+        if binding.target is None:
+            raise NoticeResumeHeld('binding', f'{self.name}: its conversation is not bound; a restart after a '
+                                   'completed notice never starts a new conversation')
+        target = self.notice_resume(binding)
+        observation = self._observe_selection()
+        if self.notice_resume(binding) != target:  # the last boundary before retirement
+            raise NoticeResumeHeld('changed', f'{self.name}: its launch, record or conversation changed while the '
+                                   'restart was prepared; a restart after a completed notice never starts a new '
+                                   'conversation')
+        from . import relaunch_intent
+        relaunch_intent.record_destination(self, True, target=target)
+        with self._scoped_destination(resume=True):
+            stopped = self._relaunch_down()
+        return stopped + "\n" + self._up(resume=True, observation=observation, target=target)
 
     def strict_resume(self, program: str, sha256: str, *, release_move: bool = False) -> tuple[str | None, resume_target.Target]:
         """The pool (None: its own) and resume target a restart would continue this conversation with, on
