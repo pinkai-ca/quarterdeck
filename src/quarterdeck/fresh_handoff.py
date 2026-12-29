@@ -8,7 +8,7 @@ import re
 from . import alarms, compaction, idle, keyfile, lifecycle, pending, post, post_dir, program_holds, quota, recovery, relaunch_intent, resting_failover
 from .harness import resume_target
 from .ship import ShipError
-from .seat import BusyHeld, TransitionBusy
+from .seat import BusyHeld, FreshPreflight, TransitionBusy
 from .tmux import TmuxError
 
 
@@ -120,6 +120,26 @@ def resume_unproved(seat, error, *, caller=None, service=None, selected_pool=Non
                    service=service, restart=True, pool=pool, immediate=False, explicit=True, pool_once=pool_once)
 
 
+ASKED_AGAIN = 'You reported protected work open on the earlier request; this asks again.'
+
+
+def _request_body(reason, *, again=False):
+    """The ship's request for the seat's handoff: the first ask, or the ask again after its 'Not ready' (_ask_again)."""
+    from .handoff_refresh import NOT_READY
+    return (
+        f'{reason}. ' + (f'{ASKED_AGAIN} ' if again else '') + 'Update the notes needed to continue your work. '
+        'If protected work of yours is open and you can neither finish it nor hand it on in this '
+        'turn, post no handoff: report on this order to ship with the one line '
+        f"'{NOT_READY}', and end your turn; once it is finished or handed on, post your handoff "
+        'and report it on this same order, as below, in a later turn. '
+        'Otherwise post an open order to yourself replying to this order with your handoff '
+        'and subject "Conversation handoff". Leave the handoff open for the next conversation. '
+        'When no protected work of yours is left unfinished or not handed on, report on this '
+        'order to ship with this one line: Handoff: HANDOFF_ID. Use the ID of the '
+        'self-addressed order you just posted. End your turn without starting another task.'
+    )
+
+
 @resting_failover.reading_pass()
 def request(seat, *, reason, caller=None, expected_launch=None, service=None, restart=False,
             pool=None, enclosed=False, immediate=None, ready=None, return_from=None, explicit=None, pool_once=False,
@@ -195,20 +215,8 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                     data['callers'].append(who)
                 if not stopped and not immediate:
                     if not current:
-                        from .handoff_refresh import NOT_READY
-                        body = (
-                            f'{reason}. Update the notes needed to continue your work. '
-                            'If protected work of yours is open and you can neither finish it nor hand it on in this '
-                            'turn, post no handoff: report on this order to ship with the one line '
-                            f"'{NOT_READY}', and end your turn; once it is finished or handed on, post your handoff "
-                            'and report it on this same order, as below, in a later turn. '
-                            f'Otherwise post an open order to yourself replying to this order with your handoff '
-                            f'and subject "Conversation handoff". Leave the handoff open for the next conversation. '
-                            'When no protected work of yours is left unfinished or not handed on, report on this '
-                            'order to ship with this one line: Handoff: HANDOFF_ID. Use the ID of the '
-                            'self-addressed order you just posted. End your turn without starting another task.'
-                        )
-                        data['order'] = store.prepare('order', post.SHIP, name, body, subject=SUBJECT).to_json()
+                        data['order'] = store.prepare('order', post.SHIP, name, _request_body(reason),
+                                                      subject=SUBJECT).to_json()
                     if pool is not None:
                         data.update(pool=pool, explicit_act=explicit)
                         if return_from is not None:
@@ -451,6 +459,11 @@ def _start(service, seat, store, data, *, previous, unable=False, pool=None, enc
             if returning:
                 data.update(problem=f'return to {pool} held: new conversation launch outcome unknown',
                             failed_launch=compaction.launch_key(seat))
+            elif isinstance(error, FreshPreflight):
+                # Refused before anything ended (the write bound among them): a failed start of this launch, named on
+                # the status line in its own words on every pass (_tick) until another launch settles it.
+                data.update(problem=f'{name}: its fresh start failed: {error}',
+                            failed_launch=compaction.launch_key(seat))
             save(runtime, name, data)
             _notice(store, seat, data, f'{name}: its new conversation could not start. {error}')
             if returning:
@@ -513,6 +526,7 @@ class Readiness:
     ready: tuple | None
     handoff_id: str | None = None
     why: str | None = None
+    again: bool = False  # its newest word is 'Not ready' and it has rested after a later turn (_rested_since)
 
 
 STALE = 'its handoff is stale: the seat took input after posting it, so a renewed handoff on the same request is needed'
@@ -533,6 +547,61 @@ def _stale(state, handoff, report) -> bool:
     last = state.completed_turns[-1] if state.completed_turns else None
     return ((state.last_input_at is not None and state.last_input_at > handoff.at)
             or (last is not None and last.started is not None and last.started > report.at))
+
+
+def _rested_since(seat, report) -> bool:
+    """The seat's record proves a rest after a turn begun after REPORT (its 'Not ready'): its turn is closed, and its
+    last completed turn, timed, began after the report and holds its last input. The turn in which it reported is
+    never that turn, so an answer of 'Not ready' alone never asks again."""
+    try:
+        state = idle.reading(seat).state
+    except (OSError, ValueError, ShipError):
+        return False
+    last = state.completed_turns[-1] if state is not None and state.completed_turns else None
+    return bool(state is not None and state.turn_open is False and last is not None and last.timed
+                and last.started is not None and last.ended is not None and last.started > report.at
+                and state.last_input_at is not None and last.started <= state.last_input_at <= last.ended)
+
+
+def _may_ask_again(service, seat, data) -> bool:
+    """Under the seat's post admission: the waiting request's newest word is 'Not ready', the launch is the one it
+    was asked on and its record is still the pinned one. One request stands at a time: the order asked again replaces
+    it, and until the seat answers that one nothing asks again."""
+    if data is None or data['phase'] != 'waiting' or data['launch'] != compaction.launch_key(seat):
+        return False
+    if data['record'] is not None and _current_record(seat) != data['record']:
+        return False
+    result = _reported_handoff(service.store, compaction.decode(data['order']))
+    return result is not None and result[1] is None and _not_ready(result[0])
+
+
+def _ask_again(service, seat, data, why):
+    """Ask the seat again for its handoff after its 'Not ready', under its post admission (the caller's): a new order
+    of the same request, saved before its immutable post as the first ask is, which replaces the closed one on the
+    waiting claim. Its pin, callers, pool and every other part of the claim stay as they are."""
+    runtime, name = seat.ship.runtime, seat.name
+    order = service.store.prepare('order', post.SHIP, name, _request_body(data['reason'], again=True), subject=SUBJECT)
+    data['order'] = order.to_json()
+    save(runtime, name, data)
+    order = _publish_order(service.store, data)
+    service.log('fresh-handoff', seat=name, asked_again=order.id, why=why)
+    return order
+
+
+def ask_again(service, seat, *, expected_launch):
+    """The record-size reading's own ask again (record_growth): while the bound still approaches, a seat whose newest
+    word on its record-size request is 'Not ready' is asked again once per reading, on the launch the reading proved.
+    Nothing is read or taken beyond a cheap look unless a record-size request waits."""
+    runtime, name = service.runtime, seat.name
+    data = load(runtime, name)
+    if data is None or data['phase'] != 'waiting' or not record_size(data):
+        return None
+    with seat._lifecycle(automatic=True), post.admission(runtime, name):
+        data = load(runtime, name)
+        if (data is None or not record_size(data) or compaction.key_for(expected_launch) != data['launch']
+                or not _may_ask_again(service, seat, data)):
+            return None
+        return _ask_again(service, seat, data, 'record-size reading')
 
 
 REFUSED = 'its provider refused this conversation'
@@ -589,7 +658,9 @@ def _readiness(service, seat, data, order, launched) -> Readiness:
         return Readiness(None)
     report, handoff = result
     if handoff is None and _not_ready(report):
-        return Readiness(None)  # its own word that protected work is open: no counted handoff, and it stays as it is
+        # Its own word that protected work is open: no counted handoff, and it stays as it is, until the ship asks
+        # again (_ask_again) once it has rested after a later turn.
+        return Readiness(None, again=_rested_since(seat, report))
     named = handoff.id if handoff is not None else REPORT.fullmatch(report.body.strip())[1]
     if handoff is None:
         return Readiness(None, named, NOT_OPEN)
@@ -738,6 +809,9 @@ def _tick(service, seat):
             # Under admission, before a pool's precheck can end the pass: a refusal there is named here at once.
             found = _readiness(service, seat, data, order, launched)
             ready = found.ready
+            if found.again and _may_ask_again(service, seat, data):
+                _ask_again(service, seat, data, 'proved rest')
+                return
             if found.why is not None:
                 refused = data.get('refused') if isinstance(data.get('refused'), dict) else {}
                 if refused.get('handoff') != found.handoff_id:  # the first reason for this handoff is the one kept

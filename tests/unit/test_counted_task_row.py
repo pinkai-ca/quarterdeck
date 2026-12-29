@@ -7,7 +7,9 @@ seat's own affirmative witness that its protected work is finished or handed on,
 seat that reports protected work open has none and stays, its latest word standing even within one turn, and the
 ship's own acts for the seat still hold a counted one, each through the whole route: a delivery not settled, a
 conversation its provider refused, an earlier start cut short, a request it filed still open, its compaction hold, and
-the write bound at the start's preflight.
+the write bound at the start's preflight, a failed start named on the status line in its own words. A seat that
+answered 'Not ready' is asked again by the ship itself, at its next proved rest after a later turn or on the next
+record-size reading while the bound approaches, one request at a time, and the handoff it then reports starts it once.
 
 Generated stand-ins only (test_record_size_refusal's staged seat over a synthetic record): no live seat, program,
 account or tmux server is touched, and no message text of any seat is used.
@@ -20,13 +22,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import fresh_handoff, handoff_refresh, idle, post, post_dir, refusal, relaunch_intent, write_bound
+from quarterdeck import (compaction, fresh_handoff, handoff_refresh, idle, post, post_dir, record_growth, refusal,
+                         relaunch_intent, write_bound)
 from quarterdeck.harness.claude_admission import GROUPED_HOLD
 from quarterdeck.harness.types import Screen, State, Tokens, Turn
 
 from .test_cross_program_failover import running, usage  # noqa: F401
 from .test_record_size_refusal import in_the_gap, later_turn, reported, shown, staged, stale_words, told  # noqa: F401
-from .test_restart_resume_target import report_handoff
+from .test_restart_resume_target import handoff_orders, report_handoff
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -347,3 +350,84 @@ def test_the_write_bound_refuses_at_the_starts_preflight_in_its_own_words(counte
     r.svc.fresh_handoffs()
     assert not r.launches and r.live['pane'] is pane, 'refused before anything of the old launch ended'
     assert any(m.sender == post.SHIP and words in m.body for m in r.svc.store.for_seat('worker'))
+    assert words in (shown(r.svc) or ''), shown(r.svc)
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert data['phase'] == 'failed' and data['problem'] == f'worker: its fresh start failed: worker: {words}'
+    r.svc.fresh_handoffs()
+    assert not r.launches and f'its fresh start failed: worker: {words}' in (shown(r.svc) or ''), \
+        'a failed start of this launch stays named on the status line, in its own words, on every pass'
+
+
+# -- asked again after 'Not ready', by the ship itself --------------------------------------------------------------
+
+
+def asked(r):
+    return [m for m in handoff_orders(r) if m.sender == post.SHIP]
+
+
+def answered_not_ready(r):
+    r.source.begin('Synthetic preparing input', r.seat.spec.model, 'high')
+    not_ready(r)
+    r.source.end('Synthetic preparing reply')
+
+
+def test_not_ready_then_the_protected_work_ends_the_ship_asks_again_and_the_later_handoff_starts_once(rowed):
+    r = rowed
+    answered_not_ready(r)
+    r.svc.fresh_handoffs()
+    assert asked(r) == [r.order] and not r.launches, 'its answer alone asks nothing again'
+    r.source.begin('Synthetic later work that finishes the protected work', r.seat.spec.model, 'high')
+    r.source.end('Synthetic later work done')
+    r.svc.fresh_handoffs()  # its next proved rest after a later turn
+    [first, again] = asked(r)
+    assert first == r.order and fresh_handoff.ASKED_AGAIN in again.body and again.re is None
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert compaction.decode(data['order']).id == again.id and data['phase'] == 'waiting'
+    r.svc.fresh_handoffs()
+    assert len(asked(r)) == 2 and not r.launches, 'one request at a time, not one every pass'
+    handoff = report_handoff(r, again)
+    r.source.end('Synthetic final reply')
+    r.shape = task_row()
+    r.svc.fresh_handoffs()
+    started_once(r, handoff)
+    assert len(asked(r)) == 2
+
+
+def test_the_record_size_reading_asks_again_once_while_the_bound_approaches(rowed):
+    r = rowed
+    answered_not_ready(r)
+    launch = r.seat.launched()
+    record_growth._finish(r.svc, r.seat, None, dict(published=True, crew_accepted=True), (), None)
+    assert asked(r) == [r.order], 'no current forecast: nothing asked'
+    record_growth._finish(r.svc, r.seat, None, dict(published=True, crew_accepted=True), (), launch)
+    [_, again] = asked(r)
+    assert fresh_handoff.ASKED_AGAIN in again.body
+    record_growth._finish(r.svc, r.seat, None, dict(published=True, crew_accepted=True), (), launch)
+    assert len(asked(r)) == 2, 'its new request unanswered: nothing asked again'
+    handoff = reported_on(r, again)
+    r.svc.fresh_handoffs()
+    started_once(r, handoff)
+
+
+def reported_on(r, order):
+    handoff = report_handoff(r, order)
+    r.source.end('Synthetic final reply')
+    return handoff
+
+
+@pytest.mark.parametrize('case', ['handoff', 'other launch', 'record moved', 'no request'])
+def test_asking_again_keeps_the_latest_word_the_launch_and_the_pin(rowed, monkeypatch, case):
+    r = rowed
+    launch = r.seat.launched()
+    if case == 'handoff':
+        reported(r)  # its newest word is a handoff, not 'Not ready'
+    elif case != 'no request':
+        answered_not_ready(r)
+    if case == 'other launch':
+        launch = replace(launch, at='2000-01-01T00:00:00+00:00')
+    if case == 'record moved':
+        monkeypatch.setattr(fresh_handoff, '_current_record', lambda seat: 'synthetic-other-record')
+    if case == 'no request':
+        fresh_handoff.path(r.svc.runtime, 'worker').unlink()
+    assert fresh_handoff.ask_again(r.svc, r.seat, expected_launch=launch) is None
+    assert asked(r) == [r.order]

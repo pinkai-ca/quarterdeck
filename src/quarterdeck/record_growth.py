@@ -129,7 +129,13 @@ def _publish(service, path, data, recipients, slot='report', flag='published'):
 def _finish(service, seat, path, data, recipients, launch):
     if not data['published']:
         _publish(service, path, data, recipients)
-    if launch is None or data['crew_accepted']:
+    if launch is None:
+        return
+    if data['crew_accepted']:
+        # Staged already. While the bound still approaches (a current forecast on this launch), a seat that answered
+        # its request 'Not ready' is asked again on this reading (fresh_handoff.ask_again); anything else is left.
+        from . import fresh_handoff
+        fresh_handoff.ask_again(service, seat, expected_launch=launch)
         return
     message = post.Message.from_json(data['report'])
     reason = message.body.split('\n', 1)[0]
