@@ -392,3 +392,46 @@ def test_failed_reservation_launches_nothing_and_failed_settlement_rolls_back(wo
         world.tick(61)
     assert not book.pool_windows() and not book.db.in_transaction
     assert book.db.execute('SELECT error FROM usage_polls').fetchone() == (usage_poll.PENDING,)
+
+
+def test_active_failure_transitions_only_after_commit(world):
+    def attempt(seconds, error):
+        world.tick(seconds)
+        assert len(world.children) == seconds // 301 + 1
+        world.children[-1].finish(world.now, error=error)
+        world.tick(seconds + 1)
+        assert world.svc.ledger.db.execute(
+            'SELECT error FROM usage_polls WHERE pool=?', ('plan',)).fetchone() == (error,)
+
+    attempt(0, allowance.REFUSED)
+    attempt(301, allowance.REFUSED)
+    attempt(602, allowance.UNAVAILABLE)
+    attempt(903, allowance.UNAVAILABLE)
+    attempt(1204, None)
+    attempt(1505, None)
+    attempt(1806, allowance.REFUSED)
+    assert [fields for event, fields in world.logs if event == 'usage'] == [
+        dict(pool='plan', error=allowance.REFUSED, no_call=False),
+        dict(pool='plan', error=allowance.UNAVAILABLE, no_call=True),
+        dict(pool='plan', recovered=True, no_call=False),
+        dict(pool='plan', error=allowance.REFUSED, no_call=False),
+    ]
+
+
+def test_passive_recovery_is_independent_and_rollback_cannot_announce(world):
+    world.tick()
+    world.children[0].finish(error=allowance.FAILED)
+    world.tick(1)
+    world.events['plan'] = record(AT + timedelta(seconds=10))
+    world.tick(61)
+    assert world.svc.ledger.usage.rows('plan')[0].current(world.now)
+    world.tick(361)
+    world.children[1].finish(error=allowance.FAILED)
+    world.tick(362)
+    world.tick(662)
+    world.children[2].finish(world.now)
+    world.svc.ledger.db.execute("CREATE TRIGGER fail BEFORE UPDATE ON usage_polls BEGIN SELECT RAISE(ABORT,'fault'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        world.tick(663)
+    assert [fields for event, fields in world.logs if event == 'usage'] == [
+        dict(pool='plan', error=allowance.FAILED, no_call=False)]

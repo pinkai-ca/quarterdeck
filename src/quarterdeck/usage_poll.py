@@ -52,6 +52,9 @@ def _stop(job):
 
 
 def discard_removed(service):
+    logged = getattr(service, 'usage_poll_logged', {})
+    for name in logged.keys() - service.ship.pools.keys():
+        del logged[name]
     for name, job in list(getattr(service, 'usage_jobs', {}).items()):
         if service.ship.pools.get(name) != job.pool:
             _stop(job)
@@ -159,8 +162,18 @@ def _settle(service, name, started, now, result, rows, record=None, *, interrupt
     service.usage_poll_floor[name] = max(service.usage_poll_floor.get(name, 0) if interrupted_until else 0,
                                          time.monotonic() + delay)
     book._commit_usage_attempt(write)
+    # Passive record reads can clear quota's usage_logged between two identical
+    # failed status reads. Only committed active outcomes change this notice.
+    if not hasattr(service, 'usage_poll_logged'):
+        service.usage_poll_logged = {}
+    logged = service.usage_poll_logged
     if error:
-        service.log('usage', pool=name, error=error, no_call=not result.called)
+        if logged.get(name) != (error, result.called):
+            service.log('usage', pool=name, error=error, no_call=not result.called)
+            logged[name] = (error, result.called)
+    elif name in logged:
+        service.log('usage', pool=name, recovered=True, no_call=not result.called)
+        del logged[name]
 
 
 def refresh(service, pool, reader, now, records):
