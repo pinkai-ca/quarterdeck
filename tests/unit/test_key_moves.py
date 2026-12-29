@@ -204,7 +204,10 @@ def test_a_cross_provider_return_waits_for_a_new_handoff_on_the_key(key_return):
     assert cached == 2000 and written_cache == 200 and output == 53
     assert uncached == len(post.typed([order])) // 4 + 100
     assert cost_after - cost_before == pytest.approx(cost)
-    assert (uncached, cost) == (239, pytest.approx(0.003290))
+    # The return request's own words (fresh_handoff: its 'Not ready' rule and LATER) set its uncached reading; the cost
+    # is that reading at RETURN_RATES per million: 2000 cached at 1, 367 uncached at 2, 200 written at 3, 53 out at 4.
+    assert cost == pytest.approx((2000 * 1 + uncached * 2 + 200 * 3 + 53 * 4) / 1e6)
+    assert (uncached, cost) == (367, pytest.approx(0.003546))
 
     for _ in range(3):
         r.svc.fresh_handoffs()

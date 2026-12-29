@@ -68,8 +68,8 @@ def rowed(request, monkeypatch):
 
 def task_row(**more):
     """The refused seat's shape, structure only: an unresolved task row in the queue error, nothing queued, the
-    tools unknown."""
-    return dict(queue_error=ROW, queued=(), pending_tools=None, active_tools=(), **more)
+    tools unknown. MORE replaces any of these fields, or adds another."""
+    return {**dict(queue_error=ROW, queued=(), pending_tools=None, active_tools=()), **more}
 
 
 def refused(handoff, why):
