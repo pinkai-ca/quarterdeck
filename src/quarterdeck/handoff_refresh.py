@@ -351,15 +351,16 @@ def record_size_lead(reason, again=False) -> str:
 
 def ship_request(order) -> str | None:
     """Which of the ship's own requests for a crew seat's handoff in the one form ORDER is, by its sender, subject and
-    exact shape: 'threshold' (THRESHOLD_LEAD and the fixed crew words, nothing else) or 'record-size' (record_size_lead
-    and the same words); else None, whatever other words stand before the fixed ones. Each is an exact request of this
+    exact shape: 'threshold' (THRESHOLD_LEAD, then ASKED_AGAIN where it asks again, and the fixed crew words, nothing
+    else) or 'record-size' (record_size_lead and the same words); else None, whatever other words stand before the
+    fixed ones. Each is an exact request of this
     act; neither is the general refresh request that a manual fresh start selects (current_refresh_request), so a
     systems seat's request and the explicit selection read exactly what they read before the ship asked in this form."""
     if (order.kind, order.sender, order.subject, order.re) != ('order', post.SHIP, SUBJECT, None):
         return None
     body = order.body if isinstance(order.body, str) else ''
     fixed = request_text(False)
-    if body == request_text(False, THRESHOLD_LEAD):
+    if body in (request_text(False, THRESHOLD_LEAD), request_text(False, f'{THRESHOLD_LEAD} {ASKED_AGAIN}')):
         return 'threshold'
     shape = (rf'{re.escape(RECORD_SIZE_LEAD)} [^\n]*[^\s.\n]\.(?: {re.escape(ASKED_AGAIN)})? {re.escape(fixed)}')
     return 'record-size' if re.fullmatch(shape, body) else None

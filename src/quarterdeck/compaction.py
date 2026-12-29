@@ -576,17 +576,19 @@ ATTESTATION_BODY = ('Ready at a natural break for request {request}, open handof
                     'without starting another task.')
 
 
-def threshold_body() -> str:
-    """The words of the ship's threshold request in the one form: its fixed reason, then the fixed crew words."""
-    from .handoff_refresh import THRESHOLD_LEAD, request_text
-    return request_text(False, THRESHOLD_LEAD)
+def threshold_body(again=False) -> str:
+    """The words of the ship's threshold request in the one form: its fixed reason, then the fixed crew words; AGAIN,
+    the request that replaces one the seat answered 'Not ready' (renew_not_ready), says after its reason that only it
+    counts now (handoff_refresh.ASKED_AGAIN)."""
+    from .handoff_refresh import ASKED_AGAIN, THRESHOLD_LEAD, request_text
+    return request_text(False, f'{THRESHOLD_LEAD} {ASKED_AGAIN}' if again else THRESHOLD_LEAD)
 
 
 def threshold_form(message) -> bool:
     """Whether MESSAGE's subject and words are a threshold request's: the one form with its subject, or one of the
     two forms posted before it, with no subject. Who sent it and to whom are its callers' to check."""
     from .handoff_refresh import SUBJECT
-    return ((message.subject, message.body) == (SUBJECT, threshold_body())
+    return ((message.subject == SUBJECT and message.body in (threshold_body(), threshold_body(again=True)))
             or (message.subject is None and message.body in (THRESHOLD_BODY, LEGACY_THRESHOLD_BODY)))
 
 
@@ -902,15 +904,15 @@ def observe(seat, data, record, reading, launched):
                 source_launch=key or data['source_launch'], disabled=False, reading_unknown=False)
 
 
-def threshold(seat, data):
+def threshold(seat, data, *, again=False):
     runtime = seat.ship.runtime
     if data.get('request') is None:
         from .handoff_refresh import SUBJECT
-        message = post.Store(runtime).prepare('order', post.SHIP, seat.name, threshold_body(), subject=SUBJECT)
+        message = post.Store(runtime).prepare('order', post.SHIP, seat.name, threshold_body(again), subject=SUBJECT)
         data['request'] = message.to_json()
         data['protocol_requests'].append(message.id)
         data['intents'].append(message.to_json())
-        data['reason'] = 'threshold reached; waiting for open handoff/readiness'
+        data['reason'] = (ASKED_AGAIN_REASON if again else 'threshold reached; waiting for open handoff/readiness')
         save(runtime, seat.name, data)
     if decode(data['request']).id != data.get('displaced'):  # a displacing request is its systems seat's, already posted
         publish(runtime, data['request'], name=seat.name, data=data)
@@ -1552,6 +1554,54 @@ def refused_then_stale(seat, data, reading, store) -> None:
     if reading.state is not None and later_turn(reading.state, report.at):
         release(data, 'its refused clearance went stale; the ship asks it for a new handoff')
         retire_request(seat, data)
+
+
+ASKED_AGAIN_REASON = 'its Not ready was followed by a rest after a later turn; the ship asked again'
+
+
+def rested_after(state, at) -> bool:
+    """The record proves a rest after a turn begun after AT: its turn is closed, and its last completed turn, timed,
+    began after AT and holds its last input. The turn in which the seat answered at AT is never that turn, and an open
+    later turn is no rest (as fresh_handoff._rested_since reads a record-size request's 'Not ready')."""
+    last = state.completed_turns[-1] if state is not None and state.completed_turns else None
+    return bool(state is not None and state.turn_open is False and last is not None and last.timed
+                and last.started is not None and last.ended is not None and last.started > at
+                and state.last_input_at is not None and last.started <= state.last_input_at <= last.ended)
+
+
+def renew_not_ready(seat, data, reading, store) -> bool:
+    """A crew seat whose newest word on its own threshold request is 'Not ready': once its record proves a rest after
+    a later turn (rested_after), that closed request is replaced, once, by a new one in the same form that says only it
+    counts now (threshold, AGAIN), under the tick's own post admission and in the same save, so that one request stands
+    at a time and the newest alone counts. A handoff reserved on the replaced request is released with it, and a reply
+    to the replaced request never counts again: the journal owns the new request alone. Nothing is asked again where
+    the journal holds anything that could start the seat or publish its messages (a readiness, an attestation, a
+    transition, an error), where a systems seat's request displaced the ship's, where the seat's staged handoff
+    (fresh_handoff) stands, or where that state cannot be read. Returns whether it asked again. The caller holds the
+    seat's post and saves the journal."""
+    from . import fresh_handoff
+    from .handoff_refresh import NOT_READY
+    if (seat.session.human or seat.spec.role == 'hand' or data.get('disabled') or data.get('ready')
+            or data.get('attestation') is not None or data.get('transition') or data.get('error')):
+        return False
+    request = _request(seat.name, data)
+    if request is None or request.id == data.get('displaced'):
+        return False
+    try:
+        if fresh_handoff.active(seat.ship.runtime, seat.name):
+            return False  # the staged handoff stays authoritative over the seat's next start
+    except ShipError:
+        return False
+    words = [reply for reply in store.replies(request)
+             if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
+    if not words or words[-1].body.strip() != NOT_READY:
+        return False  # its newest word decides: a handoff reported after a 'Not ready' stands on its own routes
+    if not rested_after(reading.state, words[-1].at):
+        return False
+    release(data, ASKED_AGAIN_REASON)
+    data['request'] = None
+    threshold(seat, data, again=True)
+    return True
 
 
 def retire_request(seat, data) -> None:
@@ -2377,6 +2427,8 @@ def tick(seat, *, store=None):
             if data.pop('reask', False):
                 retire_request(seat, data)  # new incoming work released a clearance arm (admitting)
             if at_threshold and not automatic and not seat.session.human:
+                # Its 'Not ready' on the threshold request, then a rest after a later turn: asked again, once.
+                renew_not_ready(seat, data, reading, store or post.Store(runtime))
                 rearm_waiting(seat, data, record, reading)  # armed here, the gate below takes it on this pass
                 refused_then_stale(seat, data, reading, store or post.Store(runtime))
                 clearance_arm(seat, data, record, reading, store or post.Store(runtime))
