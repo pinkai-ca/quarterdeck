@@ -7,7 +7,9 @@ its slots are released as for any other refusal. Without the option nothing here
 SITE is a JSON object, read whole, naming the site's facts; every key is required and none may be empty:
   {"ship_runtime": DIR, "landing_window": FILE, "comparison_lock": FILE,
    "signing_seats": [SEAT, ...], "render_marker": FILE, "render_processes": [NAME, ...]}
-Evidence that is required and cannot be read holds the run.
+Evidence that is required and cannot be read holds the run. The installed copy may be behind main only where main has
+not changed the source since, proved from git and from the copy's own files (``behind``): a test-only landing needs no
+sync.
 
 During an admitted builder run, Watch reads free disk through the run's own step loop, at most once a WATCH_SECONDS.
 Under 57 GiB it says once that no new builder run is admitted (admission's 65 GiB floor already refuses one). Under
@@ -18,10 +20,12 @@ that stops itself records so in the tool's folder (MARK) before it lets go of it
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import time
@@ -57,6 +61,13 @@ UNRECORDED = 'testrun: builder disk: this run\'s stop could not be recorded'
 STOPPED = 'builder disk: under 53 GiB free; the newest builder run stopped itself'
 MARK = 'builder-disk-stop.json'  # in the tool's own folder: the last builder run that stopped itself for disk
 MARK_LIMIT = 4096  # bytes: a whole record is about 150
+NOT_INSTALLED = 'main is not installed'
+DRIFTED = 'the installed copy does not match its commit'
+SOURCE = 'src/quarterdeck'  # the package the install copies, and what it must still hold
+COPY_MARKER = '.quarterdeck-copy.json'  # the copy root's own identity, written by the install
+COMMIT = re.compile(r'[0-9a-f]{40}\Z')  # a full commit id; git blob ids here are SHA-1, so a SHA-256 commit proves nothing
+INSTANCE = re.compile(r'[0-9a-f]{32}\Z')
+DIGEST = re.compile(r'[0-9a-f]{64}\Z')
 
 
 def site(path: str) -> dict:
@@ -202,7 +213,73 @@ def sync(runtime: Path, project: Path) -> str | None:
     if installed.get('pending') is not None:
         return 'an install is pending'
     tip = gitops.git(project, 'rev-parse', '--verify', 'refs/heads/main^{commit}').strip()
-    return None if installed.get('commit') == tip else 'main is not installed'
+    if installed.get('commit') == tip:
+        return None
+    return behind(runtime, project, installed, tip)
+
+
+def behind(runtime: Path, project: Path, installed: dict, tip: str) -> str | None:
+    """An installed copy behind main still serves when main has not changed its source since: the installed commit is
+    a full commit and an ancestor of main, `git diff --quiet` finds no change under src between the two, and the copy's
+    own good proof, its marker and every file of its package agree with that commit. Anything not proved refuses."""
+    commit, fact = installed.get('commit'), installed.get('current')
+    if (installed.get('format') != 1 or installed.get('proof') == 'failed' or not isinstance(commit, str)
+            or not COMMIT.fullmatch(commit) or not isinstance(fact, dict) or fact.get('commit') != commit
+            or fact.get('proof') != 'good' or not isinstance(fact.get('instance'), str)
+            or not INSTANCE.fullmatch(fact['instance']) or not isinstance(fact.get('package_digest'), str)
+            or not DIGEST.fullmatch(fact['package_digest'])):
+        return NOT_INSTALLED
+    if not (gitops.ok(project, 'cat-file', '-e', commit + '^{commit}')
+            and gitops.ok(project, 'merge-base', '--is-ancestor', commit, tip)
+            and gitops.ok(project, 'diff', '--quiet', commit, tip, '--', 'src')):
+        return NOT_INSTALLED
+    copy = runtime / 'venv'
+    if json.loads((copy / COPY_MARKER).read_text()) != {'commit': commit, 'instance': fact['instance']}:
+        return DRIFTED
+    package = installed_package(copy)
+    if python_digest(package) != fact['package_digest']:
+        return DRIFTED
+    prefix = SOURCE + '/'
+    committed = {name[len(prefix):]: entry for name, entry in gitops.committed(project, tip).items()
+                 if name.startswith(prefix)}
+    if not committed or any(mode not in ('100644', '100755') for mode, _ in committed.values()):
+        return DRIFTED
+    return None if package_files(package) == {name: sha for name, (_, sha) in committed.items()} else DRIFTED
+
+
+def installed_package(copy: Path) -> Path:
+    """The copy's one package folder, a real directory inside a real copy root, found without importing it."""
+    if stat.S_ISLNK(copy.lstat().st_mode):
+        raise ValueError('copy root is a link')
+    found = list(copy.glob('lib/python*/site-packages/' + Path(SOURCE).name))
+    if len(found) != 1 or not stat.S_ISDIR(found[0].lstat().st_mode):
+        raise ValueError('installed package')
+    return found[0]
+
+
+def python_digest(package: Path) -> str:
+    """The digest the install records for the copy's package: every .py file's path and bytes, in sorted order."""
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob('*.py')):
+        digest.update(path.relative_to(package).as_posix().encode() + b'\0')
+        digest.update(path.read_bytes() + b'\0')
+    return digest.hexdigest()
+
+
+def package_files(package: Path) -> dict[str, str]:
+    """{path: git blob id} for every file of the package, Python's own caches aside. Anything but a regular file is
+    listed as unmatched, so it can never equal a committed blob."""
+    files = {}
+    for folder, dirs, names in os.walk(package):
+        dirs[:] = [name for name in dirs if name != '__pycache__']
+        for name in (*dirs, *names):
+            path = Path(folder, name)
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            key = path.relative_to(package).as_posix()
+            files[key] = gitops.blob_sha(path.read_bytes()) if stat.S_ISREG(info.st_mode) else 'not a file'
+    return files
 
 
 def catch_up(runtime: Path) -> str | None:

@@ -1,6 +1,7 @@
 """``run --builder-checks SITE``: each refusal, each boundary and the pass, on invented slots, a fake /proc, a fake
 ship runtime and invented capacity. Nothing reads the machine's own slots, processes, ship or disks."""
 import fcntl
+import hashlib
 import json
 import os
 import sqlite3
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.conftest import git
 from tests.testrunner import builder_checks as checks, cli, layout, run
 from tests.testrunner.layout import Refused
 from .test_run_slots_ordinary import root_at
@@ -15,6 +17,7 @@ from .test_testrun_slot_probe import setup_run  # noqa: F401 - the shared fixtur
 
 GIB = 1024 ** 3
 TIP = 'a' * 40
+REAL_GIT = checks.gitops.git  # the fixture's machine fakes git; the copy tests put a real one back
 OWNERS = {101: {'boot': 'b', 'start': '11', 'pidns': [1, 1]}, 102: {'boot': 'b', 'start': '12', 'pidns': [1, 1]},
           103: {'boot': 'b', 'start': '13', 'pidns': [1, 1]}}
 
@@ -148,6 +151,167 @@ def test_sync_refuses_while_an_install_holds_its_lock_whatever_proc_locks_shows(
 def test_an_unreadable_installed_record_or_one_without_its_pending_key_holds(machine, raw):
     (machine.runtime / 'installed.json').write_text(raw)
     assert failing(machine) == {'sync': 'cannot be read'}
+
+
+PACKAGE = {'src/quarterdeck/__init__.py': 'x = 1\n', 'src/quarterdeck/harness/engine.py': 'y = 2\n',
+           'src/quarterdeck/harness/responses.ts': 'export {}\n', 'src/quarterdeck/harness/LICENSE-tool': 'terms\n'}
+INSTANCE = 'c' * 32
+
+
+def commit_files(project, files):
+    for name, text in files.items():
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text(text)
+    git(project, 'add', '-A')
+    git(project, 'commit', '-qm', 'fixture')
+    return git(project, 'rev-parse', 'HEAD')
+
+
+def recorded_digest(package):
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob('*.py')):
+        digest.update(path.relative_to(package).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return digest.hexdigest()
+
+
+@pytest.fixture
+def copy(machine, monkeypatch):
+    """A real throwaway repository on main and an installed copy of its first commit, with Python's caches beside
+    the package and a good recorded proof. The tests move main or change the copy."""
+    project = machine.target.project
+    monkeypatch.setattr(checks.gitops, 'git', REAL_GIT)
+    git(project, 'init', '-q', '-b', 'main')
+    base = commit_files(project, {**PACKAGE, 'src/other/__init__.py': '', 'tests/unit/test_x.py': 'pass\n'})
+    venv = machine.runtime / 'venv'
+    package = venv / 'lib/python3.14/site-packages/quarterdeck'
+    for name, text in PACKAGE.items():
+        (package / name.removeprefix('src/quarterdeck/')).parent.mkdir(parents=True, exist_ok=True)
+        (package / name.removeprefix('src/quarterdeck/')).write_text(text)
+    for cache in ('__pycache__', 'harness/__pycache__'):
+        (package / cache).mkdir()
+        (package / cache / 'engine.cpython-314.pyc').write_bytes(b'\0cache')
+    state = SimpleNamespace(project=project, base=base, venv=venv, package=package)
+
+    def install(commit=base, instance=INSTANCE, **changes):
+        record = {'format': 1, 'pending': None, 'commit': commit, 'proof': 'good',
+                  'current': {'commit': commit, 'ref': commit, 'at': '2000-01-01T00:00:00+00:00', 'instance': instance,
+                              'proof': 'good', 'have_laws': True, 'package_digest': recorded_digest(package)}}
+        for key, value in changes.items():
+            target = record['current'] if key.startswith('current_') else record
+            target[key.removeprefix('current_')] = value
+        (machine.runtime / 'installed.json').write_text(json.dumps(record))
+        (venv / '.quarterdeck-copy.json').write_text(json.dumps({'commit': commit, 'instance': instance}))
+    state.install = install
+    install()
+    return state
+
+
+def test_a_copy_behind_main_by_tests_alone_is_admitted_and_its_caches_are_not_files_of_it(machine, copy):
+    assert failing(machine) == {}  # the exact tip, as before
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n', 'docs/note.md': 'n\n'})
+    assert failing(machine) == {}
+
+
+@pytest.mark.parametrize('name', ['src/quarterdeck/harness/engine.py', 'src/quarterdeck/harness/responses.ts',
+                                  'src/other/__init__.py'])
+def test_a_source_change_ahead_of_the_copy_refuses(machine, copy, name):
+    commit_files(copy.project, {name: 'changed = 1\n'})
+    assert failing(machine) == {'sync': 'main is not installed'}
+
+
+def test_an_installed_commit_that_is_not_main_s_ancestor_or_not_a_commit_refuses(machine, copy):
+    side = git(copy.project, 'commit-tree', copy.base + '^{tree}', '-p', copy.base, '-m', 'side')
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    copy.install(side)  # the same source, but main does not contain it
+    assert failing(machine) == {'sync': 'main is not installed'}
+    copy.install('d' * 40)
+    assert failing(machine) == {'sync': 'main is not installed'}
+
+
+@pytest.mark.parametrize('changes', [
+    dict(format=None), dict(proof='failed'), dict(current=None), dict(current_commit='e' * 40),
+    dict(current_proof=None), dict(current_instance='short'), dict(current_package_digest='f' * 63),
+])
+def test_malformed_or_stale_proof_of_the_copy_refuses(machine, copy, changes):
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    copy.install(**changes)
+    assert failing(machine) == {'sync': 'main is not installed'}
+
+
+def test_an_abbreviated_or_sha256_commit_proves_nothing(machine, copy):
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    copy.install(copy.base[:12])
+    assert failing(machine) == {'sync': 'main is not installed'}
+    copy.install('a' * 64)
+    assert failing(machine) == {'sync': 'main is not installed'}
+
+
+def test_a_copy_whose_marker_or_python_digest_disagrees_with_its_proof_refuses(machine, copy):
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    (copy.venv / '.quarterdeck-copy.json').write_text(json.dumps({'commit': copy.base, 'instance': 'b' * 32}))
+    assert failing(machine) == {'sync': 'the installed copy does not match its commit'}
+    copy.install()
+    (copy.package / 'harness/engine.py').write_text('y = 3\n')  # the recorded digest no longer holds
+    assert failing(machine) == {'sync': 'the installed copy does not match its commit'}
+    copy.install()  # a digest recorded over the drifted bytes still differs from the commit
+    assert failing(machine) == {'sync': 'the installed copy does not match its commit'}
+
+
+@pytest.mark.parametrize('drift', ['changed', 'extra', 'missing', 'link'])
+def test_a_drifted_non_python_file_refuses_though_the_python_digest_holds(machine, copy, drift):
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    ts = copy.package / 'harness/responses.ts'
+    if drift == 'changed':
+        ts.write_text('export const drifted = 1\n')
+    elif drift == 'extra':
+        (copy.package / 'harness/notes.txt').write_text('n\n')
+    elif drift == 'missing':
+        (copy.package / 'harness/LICENSE-tool').unlink()
+    else:
+        ts.unlink()
+        ts.symlink_to(copy.project / 'src/quarterdeck/harness/responses.ts')
+    assert recorded_digest(copy.package) == json.loads((machine.runtime / 'installed.json').read_text())[
+        'current']['package_digest']
+    assert failing(machine) == {'sync': 'the installed copy does not match its commit'}
+
+
+@pytest.mark.parametrize('damage', ['no marker', 'no package', 'two packages', 'linked root'])
+def test_a_copy_that_cannot_be_read_holds(machine, copy, damage, tmp_path):
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    if damage == 'no marker':
+        (copy.venv / '.quarterdeck-copy.json').unlink()
+    elif damage == 'no package':
+        copy.package.rename(copy.package.with_name('elsewhere'))
+    elif damage == 'two packages':
+        (copy.venv / 'lib/python3.15/site-packages/quarterdeck').mkdir(parents=True)
+    else:
+        copy.venv.rename(tmp_path / 'real-venv')
+        copy.venv.symlink_to(tmp_path / 'real-venv')
+    assert failing(machine) == {'sync': 'cannot be read'}
+
+
+def test_the_whole_package_is_compared_in_a_fixed_number_of_git_calls(machine, copy, monkeypatch):
+    calls = []
+    real_run = checks.gitops.subprocess.run
+    monkeypatch.setattr(checks.gitops.subprocess, 'run', lambda *a, **kw: calls.append(a) or real_run(*a, **kw))
+
+    def counted():
+        calls.clear()
+        assert failing(machine) == {}
+        return len(calls)
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    few = counted()
+    many = {f'src/quarterdeck/more/m{index}.py': f'v = {index}\n' for index in range(30)}
+    git(copy.project, 'checkout', '-q', copy.base)
+    added = commit_files(copy.project, many)
+    git(copy.project, 'branch', '-f', 'main', added)
+    git(copy.project, 'checkout', '-q', 'main')
+    for name, text in many.items():
+        (copy.package / name.removeprefix('src/quarterdeck/')).parent.mkdir(exist_ok=True)
+        (copy.package / name.removeprefix('src/quarterdeck/')).write_text(text)
+    copy.install(added)
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert 1\n'})
+    assert counted() == few
 
 
 def test_catch_up_refuses_after_a_start_with_no_catch_up_line(machine):
