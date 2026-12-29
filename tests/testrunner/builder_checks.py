@@ -12,7 +12,8 @@ Evidence that is required and cannot be read holds the run.
 During an admitted builder run, Watch reads free disk through the run's own step loop, at most once a WATCH_SECONDS.
 Under 57 GiB it says once that no new builder run is admitted (admission's 65 GiB floor already refuses one). Under
 53 GiB the newest builder run alone stops itself; every other run goes on, and no other run is ever signalled. Which
-run is newest is told by each builder's admission stamp, kept in its slot note through every re-description.
+run is newest is told by each builder's admission stamp, kept in its slot note through every re-description; a run
+that stops itself records so in the tool's folder (MARK) before it lets go of its slots.
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ import sqlite3
 import stat
 import time
 
-from . import gitops, headroom, layout
+from . import gitops, headroom, layout, procs
 from .layout import Refused
 
 GIB = 1024 ** 3
@@ -50,8 +51,11 @@ WATCH_SECONDS = 10.0
 LOW = 'testrun: builder disk: under 57 GiB free; no new builder run is admitted'
 SPACE_UNREADABLE = 'testrun: builder disk: free space cannot be read; this run goes on'
 NEWEST_UNPROVED = 'testrun: builder disk: under 53 GiB free; the newest builder run cannot be proved; this run goes on'
-NEWER = 'testrun: builder disk: under 53 GiB free; a newer builder run stops; this run goes on'
+NEWER_HOLDS = 'testrun: builder disk: under 53 GiB free; a newer builder run holds slots; this run waits for it'
+NEWER_STOPPED = 'testrun: builder disk: under 53 GiB free; a newer builder run stopped itself; this run goes on'
+UNRECORDED = 'testrun: builder disk: this run\'s stop could not be recorded'
 STOPPED = 'builder disk: under 53 GiB free; the newest builder run stopped itself'
+MARK = 'builder-disk-stop.json'  # in the tool's own folder: the last builder run that stopped itself for disk
 
 
 def site(path: str) -> dict:
@@ -330,20 +334,24 @@ def disk(project: Path) -> str | None:
 class Watch:
     """Free disk during an admitted builder run, read by the run's own step loop through check().
 
-    A crossing under STOP_GIB is decided once: this run stops itself only when no newer builder run has been seen
-    since free space last read NOTICE_GIB or more, that reading included. So a newer run that stops for the crossing,
-    and so leaves its slots, never makes an older run stop for the same crossing. The next crossing is armed only once
-    free space reads NOTICE_GIB or more again. When a slot holder cannot be proved, or a builder's stamp cannot be
-    read, this run does not stop for that crossing: it never stops a run that might not be the newest."""
+    Each reading under STOP_GIB, until the crossing is decided: while a newer stamped builder run holds slots, or a
+    holder cannot be proved, this run waits. Once none does, it goes on if a newer run recorded a stop for disk since
+    this episode began (free space last read NOTICE_GIB or more, or else since this run's admission), and otherwise it
+    records its own stop and stops itself. So a newer run that ends normally shields nobody, and a newer run that
+    stops for the crossing and leaves before this run looks never makes it stop too: its record is written before
+    its slots are released. The next crossing is armed only once free space reads NOTICE_GIB or more again."""
 
     def __init__(self, slot, admitted: int, project: Path, *, pid: int | None = None, clock=time.monotonic,
-                 say=print):
-        self.slot, self.project, self.clock, self.say = slot, project, clock, say
+                 ns=time.monotonic_ns, say=print):
+        self.slot, self.project, self.clock, self.ns, self.say = slot, project, clock, ns, say
         self.own = (admitted, os.getpid() if pid is None else pid)  # ties: the higher pid is the newer
+        try:
+            self.boot = procs.boot_id()
+        except OSError:
+            self.boot = None  # no record of another run can then be matched: this run waits rather than stop
+        self.episode = admitted
         self.next = None
         self.armed = True
-        self.newer: set[tuple[int, int]] = set()
-        self.unproved = False
         self.said: set[str] = set()
 
     def check(self) -> str | None:
@@ -357,35 +365,42 @@ class Watch:
         except OSError:
             self._once(SPACE_UNREADABLE)
             return None
-        newer = self._newer()
-        if free >= NOTICE_GIB * GIB:  # a new episode: what is seen now is what the next crossing is judged by
-            self.armed, self.said = True, set()
-            self.newer, self.unproved = set(newer or ()), newer is None
+        if free >= NOTICE_GIB * GIB:
+            self.armed, self.said, self.episode = True, set(), self.ns()
             return None
         self._once(LOW)
-        if newer is None:
-            self.unproved = True
-        else:
-            self.newer |= newer
         if free >= STOP_GIB * GIB or not self.armed:
             return None
-        self.armed = False
-        if self.unproved:
+        newer = self._newer_holds()  # read before the record: a newer run records its stop before it lets go
+        if newer is None:
             self._once(NEWEST_UNPROVED)
             return None
-        if self.newer:
-            self._once(NEWER)
+        if newer:
+            self._once(NEWER_HOLDS)
             return None
+        stopped = self._newer_stopped()
+        if stopped is None:
+            self._once(NEWEST_UNPROVED)
+            return None
+        self.armed = False
+        if stopped:
+            self._once(NEWER_STOPPED)
+            return None
+        try:
+            layout.write_json(self.slot.root.fd, MARK, {'admitted': self.own[0], 'pid': self.own[1],
+                                                        'boot': self.boot, 'at': self.ns()})
+        except OSError:
+            self._once(UNRECORDED)
         return STOPPED
 
-    def _newer(self) -> set[tuple[int, int]] | None:
-        """The stamps of builder runs in slots admitted after this one; None when that cannot be proved. A holder
-        with no stamp is not a watched builder run (a signing run, an ordinary run, a clean) and never counts."""
+    def _newer_holds(self) -> bool | None:
+        """Whether a builder run admitted after this one holds a slot; None when that cannot be proved. A holder with
+        no stamp is not a watched builder run (a signing run, an ordinary run, a clean) and never counts."""
         try:
             found = slot_holders(self.slot)
         except Exception:  # noqa: BLE001 - a holder that cannot be proved
             return None
-        newer = set()
+        newer = False
         for pid, notes in found.items():
             for entry in notes:
                 stamp = entry['admitted']
@@ -393,9 +408,30 @@ class Watch:
                     continue
                 if type(stamp) is not int:
                     return None
-                if (stamp, pid) > self.own:
-                    newer.add((stamp, pid))
+                newer = newer or (stamp, pid) > self.own
         return newer
+
+    def _newer_stopped(self) -> bool | None:
+        """Whether the record names a newer run's stop for disk in this episode, on this boot; None when it cannot be
+        read."""
+        try:
+            fd = os.open(MARK, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.slot.root.fd)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        try:
+            mark = json.loads(os.read(fd, 4096))
+        except (OSError, ValueError):
+            return None
+        finally:
+            os.close(fd)
+        if not isinstance(mark, dict) or not all(type(mark.get(key)) is int for key in ('admitted', 'pid', 'at')):
+            return None
+        if self.boot is None:
+            return None
+        return (mark.get('boot') == self.boot and mark['at'] >= self.episode
+                and (mark['admitted'], mark['pid']) > self.own)
 
     def _once(self, words: str) -> None:
         if words not in self.said:

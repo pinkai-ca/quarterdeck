@@ -408,25 +408,30 @@ def test_disk_boundary(machine, gib, low):
 # -- disk during the run ---------------------------------------------------------------------------------------
 
 OWN = 500  # this run's admission stamp; a peer stamped later is newer
+BOOT = 'this-boot'
 
 
 class Clock:
     def __init__(self):
-        self.now = 1000.0
+        self.now = 1000
 
     def __call__(self):
         return self.now
 
+    def ns(self):
+        return self.now * 10 ** 9
 
-def watching(machine, *, pid=102):
+
+def watching(machine, monkeypatch, *, pid=102):
     """This run as builder pid 102, stamped OWN, reading through an injected clock and printing into a list."""
     said, clock = [], Clock()
-    watch = checks.Watch(machine.slot, OWN, machine.target.project, pid=pid, clock=clock,
+    monkeypatch.setattr(checks.procs, 'boot_id', lambda: BOOT)
+    watch = checks.Watch(machine.slot, OWN, machine.target.project, pid=pid, clock=clock, ns=clock.ns,
                          say=lambda words, flush: said.append(words))
 
     def tick(gib):
         machine.free['bytes'] = int(gib * GIB)
-        clock.now += checks.WATCH_SECONDS
+        clock.now += int(checks.WATCH_SECONDS)
         return watch.check()
     return watch, tick, said, clock
 
@@ -436,134 +441,188 @@ def newer_peer(machine, *, index=2, pid=103, admitted=OWN + 1, **kw):
     machine.table.add(index)
 
 
-def free_slot(machine, index):
+def leaves(machine, index):
     machine.peer(index, b'')
     machine.table.discard(index)
 
 
+def recorded(machine, clock, *, pid=103, admitted=OWN + 1, boot=BOOT, at=None):
+    """A builder run's own record of its stop for disk, as Watch writes it before its slots are released."""
+    layout.write_json(machine.root.fd, checks.MARK, {'admitted': admitted, 'pid': pid, 'boot': boot,
+                                                     'at': clock.ns() if at is None else at})
+
+
+def mark(machine):
+    return json.loads((machine.tmp / 'root' / checks.MARK).read_text())
+
+
 @pytest.mark.parametrize('gib, low', [(57, False), (56.99, True)])
-def test_the_notice_threshold_says_once_and_stops_nothing(machine, gib, low):
-    watch, tick, said, _ = watching(machine)
+def test_the_notice_threshold_says_once_and_stops_nothing(machine, monkeypatch, gib, low):
+    watch, tick, said, _ = watching(machine, monkeypatch)
     assert tick(gib) is None and tick(gib) is None
     assert said == ([checks.LOW] if low else [])
 
 
 @pytest.mark.parametrize('gib, stops', [(53, False), (52.99, True)])
-def test_the_stop_threshold_stops_a_sole_builder_alone(machine, gib, stops):
-    watch, tick, said, _ = watching(machine)
+def test_the_stop_threshold_stops_a_sole_builder_and_records_it(machine, monkeypatch, gib, stops):
+    watch, tick, said, clock = watching(machine, monkeypatch)
     assert tick(60) is None
     assert tick(gib) == (checks.STOPPED if stops else None)
     assert said == [checks.LOW]
+    if stops:
+        assert {k: v for k, v in mark(machine).items() if k != 'format'} == {
+            'admitted': OWN, 'pid': 102, 'boot': BOOT, 'at': clock.ns()}
 
 
-def test_only_the_newest_stops_and_an_older_peer_is_never_signalled(machine):
-    machine.peer(3, note(101, admitted=OWN - 1))  # an older builder
+def test_with_an_older_peer_this_run_stops(machine, monkeypatch):
+    machine.peer(3, note(101, admitted=OWN - 1))
     machine.table.add(3)
-    watch, tick, said, _ = watching(machine)
+    watch, tick, said, _ = watching(machine, monkeypatch)
+    assert tick(60) is None and tick(50) == checks.STOPPED
+
+
+def test_a_newer_run_that_ends_normally_shields_nobody(machine, monkeypatch):
+    """Seen at 56 GiB, it finishes at 55 with no stop of its own: at 52 the remaining builder stops."""
+    newer_peer(machine)
+    watch, tick, said, _ = watching(machine, monkeypatch)
+    assert tick(60) is None and tick(56) is None
+    leaves(machine, 2)
+    assert tick(55) is None and tick(52) == checks.STOPPED
+
+
+def test_a_newer_run_that_stopped_and_left_before_this_run_looked_means_one_stop(machine, monkeypatch):
+    """It stopped at 52 and released its slots before this run read low disk: this run goes on."""
+    newer_peer(machine)
+    watch, tick, said, clock = watching(machine, monkeypatch)
     assert tick(60) is None
+    recorded(machine, clock)
+    leaves(machine, 2)
+    assert tick(52) is None and said == [checks.LOW, checks.NEWER_STOPPED]
+    assert tick(51) is None and tick(50) is None  # decided for this crossing
+
+
+def test_this_run_waits_while_a_newer_run_holds_slots_then_follows_how_it_left(machine, monkeypatch):
+    newer_peer(machine)
+    watch, tick, said, clock = watching(machine, monkeypatch)
+    assert tick(60) is None and tick(52) is None and tick(51) is None
+    assert said == [checks.LOW, checks.NEWER_HOLDS]
+    leaves(machine, 2)  # it ended normally: nothing recorded
+    assert tick(51) == checks.STOPPED
+
+
+def test_waiting_ends_in_going_on_when_the_newer_run_records_its_stop(machine, monkeypatch):
+    newer_peer(machine)
+    watch, tick, said, clock = watching(machine, monkeypatch)
+    assert tick(60) is None and tick(52) is None
+    recorded(machine, clock)
+    leaves(machine, 2)
+    assert tick(51) is None and said[-1] == checks.NEWER_STOPPED
+
+
+@pytest.mark.parametrize('record', [dict(at=0), dict(admitted=OWN - 1, pid=101), dict(boot='another-boot'),
+                                    dict(admitted=OWN, pid=101)])
+def test_a_stop_record_shields_only_a_newer_run_s_stop_in_this_episode_on_this_boot(machine, monkeypatch, record):
+    watch, tick, said, clock = watching(machine, monkeypatch)
+    assert tick(60) is None  # the episode starts at this reading; at=0 is an earlier episode's stop
+    recorded(machine, clock, **record)
     assert tick(50) == checks.STOPPED
 
 
-def test_an_older_run_goes_on_when_the_newer_one_stops_and_leaves_its_slot(machine):
-    newer_peer(machine)
-    watch, tick, said, _ = watching(machine)
-    assert tick(60) is None
-    assert tick(50) is None and said == [checks.LOW, checks.NEWER]
-    free_slot(machine, 2)  # the newer run stopped itself for this crossing
-    assert tick(49) is None and tick(48) is None
-
-
-def test_a_newer_run_seen_before_a_sudden_drop_still_counts_after_it_left(machine):
-    newer_peer(machine)
-    watch, tick, said, _ = watching(machine)
-    assert tick(60) is None
-    free_slot(machine, 2)  # it saw the crossing first and is gone by our next reading
-    assert tick(50) is None and said == [checks.LOW, checks.NEWER]
-
-
-def test_a_newer_run_that_ended_before_the_episode_does_not_count(machine):
-    newer_peer(machine)
-    watch, tick, said, _ = watching(machine)
-    assert tick(60) is None
-    free_slot(machine, 2)
-    assert tick(58) is None  # a reading at 57 GiB or more without it: a new episode
+def test_without_a_reading_at_57_the_episode_starts_at_admission(machine, monkeypatch):
+    watch, tick, said, clock = watching(machine, monkeypatch)
+    recorded(machine, clock, at=OWN - 1)  # before this run was admitted
     assert tick(50) == checks.STOPPED
+    watch, tick, said, clock = watching(machine, monkeypatch)
+    recorded(machine, clock, at=OWN + 1)
+    assert tick(50) is None and checks.NEWER_STOPPED in said
 
 
-def test_a_crossing_is_decided_once_and_armed_again_only_at_the_notice_level(machine):
-    newer_peer(machine)
-    watch, tick, said, _ = watching(machine)
-    assert tick(60) is None and tick(50) is None
-    free_slot(machine, 2)
-    assert tick(55) is None and tick(50) is None  # back above 53, not 57: still the same crossing
-    assert tick(57) is None and tick(50) == checks.STOPPED
+@pytest.mark.parametrize('raw', [b'{', b'[]', json.dumps({'admitted': 'x', 'pid': 1, 'at': 1}).encode()])
+def test_a_stop_record_that_cannot_be_read_stops_nothing(machine, monkeypatch, raw):
+    (machine.tmp / 'root' / checks.MARK).write_bytes(raw)
+    watch, tick, said, _ = watching(machine, monkeypatch)
+    assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED]
 
 
-def test_ties_in_the_stamp_go_to_the_higher_pid(machine):
+def test_a_crossing_is_decided_once_and_armed_again_only_at_the_notice_level(machine, monkeypatch):
+    watch, tick, said, clock = watching(machine, monkeypatch)
+    recorded(machine, clock)
+    assert tick(50) is None and checks.NEWER_STOPPED in said
+    assert tick(55) is None and tick(50) is None  # back above 53, not 57: the same crossing
+    assert tick(57) is None and tick(50) == checks.STOPPED  # a new episode: the old record is earlier
+
+
+def test_ties_in_the_stamp_go_to_the_higher_pid(machine, monkeypatch):
     machine.peer(2, note(101, admitted=OWN))
     machine.table.add(2)
-    watch, tick, _, _ = watching(machine, pid=102)
+    watch, tick, _, _ = watching(machine, monkeypatch, pid=102)
     assert tick(60) is None and tick(50) == checks.STOPPED  # 102 is newer than 101
     machine.peer(3, note(103, admitted=OWN))
     machine.table.add(3)
-    watch, tick, said, _ = watching(machine, pid=102)
-    assert tick(60) is None and tick(50) is None and checks.NEWER in said  # 103 is newer than 102
+    watch, tick, said, _ = watching(machine, monkeypatch, pid=102)
+    assert tick(60) is None and tick(50) is None and checks.NEWER_HOLDS in said  # 103 is newer than 102
 
 
-def test_a_multi_slot_newer_peer_counts_once_across_its_re_description(machine):
+def test_a_multi_slot_newer_peer_is_seen_across_its_re_description(machine, monkeypatch):
     machine.peer(2, note(103, lane='fast', run=None, admitted=OWN + 1))
     machine.peer(3, note(103, lane='fast', run=None, admitted=OWN + 1))
     machine.table.update({2, 3})
-    watch, tick, _, _ = watching(machine)
-    assert tick(60) is None and watch.newer == {(OWN + 1, 103)}
+    watch, tick, said, _ = watching(machine, monkeypatch)
+    assert tick(52) is None and said[-1] == checks.NEWER_HOLDS
     machine.peer(2, note(103, lane='fast', admitted=OWN + 1))  # its run id named: owner recorded, same stamp
     machine.peer(3, note(103, lane='fast', admitted=OWN + 1))
-    assert tick(56) is None and watch.newer == {(OWN + 1, 103)}
+    assert tick(51) is None and watch.armed
+    leaves(machine, 2)
+    leaves(machine, 3)
+    assert tick(51) == checks.STOPPED
 
 
-def test_a_signing_run_or_an_unstamped_run_never_counts_and_is_never_touched(machine):
+def test_a_signing_run_or_an_unstamped_run_never_counts_and_is_never_touched(machine, monkeypatch):
     machine.peer(2, note(101, seat='signer', lane='whole'))
     machine.peer(4, note(103, lane='targets'))  # an ordinary run, not a watched builder
     machine.table.update({2, 4})
     before = [os.pread(fd, 4096, 0) for fd in machine.slot.fds]
-    watch, tick, _, _ = watching(machine)
+    watch, tick, _, _ = watching(machine, monkeypatch)
     assert tick(60) is None and tick(50) == checks.STOPPED
     assert [os.pread(fd, 4096, 0) for fd in machine.slot.fds] == before
 
 
-@pytest.mark.parametrize('when', ['at the crossing', 'earlier in the episode'])
-def test_a_newest_that_cannot_be_proved_stops_nothing(machine, when):
-    watch, tick, said, _ = watching(machine)
-    machine.peer(2, b'{"verb": "ru')
-    machine.table.add(2)
-    if when == 'earlier in the episode':
-        assert tick(56) is None
-        free_slot(machine, 2)
-    assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED]
+@pytest.mark.parametrize('peer', [b'{"verb": "ru', 'unreadable stamp'])
+def test_a_newest_that_cannot_be_proved_waits(machine, monkeypatch, peer):
+    if peer == 'unreadable stamp':
+        newer_peer(machine, admitted='later')
+    else:
+        machine.peer(2, peer)
+        machine.table.add(2)
+    watch, tick, said, _ = watching(machine, monkeypatch)
+    assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED] and watch.armed
+    leaves(machine, 2)
+    assert tick(50) == checks.STOPPED
 
 
-def test_a_stamp_that_cannot_be_read_stops_nothing(machine):
-    newer_peer(machine, admitted='later')
-    watch, tick, said, _ = watching(machine)
-    assert tick(50) is None and checks.NEWEST_UNPROVED in said
+def test_a_stop_that_cannot_be_recorded_still_stops(machine, monkeypatch):
+    def unwritable(*args):
+        raise OSError(28, 'no space')
+    monkeypatch.setattr(checks.layout, 'write_json', unwritable)
+    watch, tick, said, _ = watching(machine, monkeypatch)
+    assert tick(50) == checks.STOPPED and said == [checks.LOW, checks.UNRECORDED]
 
 
 def test_free_space_that_cannot_be_read_says_so_once_and_stops_nothing(machine, monkeypatch):
     def unreadable(path):
         raise OSError(5, 'io')
+    watch, tick, said, clock = watching(machine, monkeypatch)
     monkeypatch.setattr(checks, 'free_bytes', unreadable)
-    watch, tick, said, clock = watching(machine)
-    clock.now += 1
     assert watch.check() is None
-    clock.now += checks.WATCH_SECONDS
+    clock.now += int(checks.WATCH_SECONDS)
     assert watch.check() is None and said == [checks.SPACE_UNREADABLE]
 
 
-def test_the_watch_reads_at_most_once_an_interval(machine):
-    watch, tick, said, clock = watching(machine)
+def test_the_watch_reads_at_most_once_an_interval(machine, monkeypatch):
+    watch, tick, said, clock = watching(machine, monkeypatch)
     assert tick(60) is None
     machine.free['bytes'] = 10 * GIB
-    clock.now += checks.WATCH_SECONDS - 1
+    clock.now += int(checks.WATCH_SECONDS) - 1
     assert watch.check() is None and said == []
     clock.now += 1
     assert watch.check() == checks.STOPPED
