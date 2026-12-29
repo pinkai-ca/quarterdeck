@@ -19,8 +19,10 @@ OWNERS = {101: {'boot': 'b', 'start': '11', 'pidns': [1, 1]}, 102: {'boot': 'b',
           103: {'boot': 'b', 'start': '13', 'pidns': [1, 1]}}
 
 
-def note(pid, *, seat='builder', lane='targets', run='20261229-150000-abcd', start=None):
+def note(pid, *, seat='builder', lane='targets', run='20261229-150000-abcd', start=None, admitted=None):
     data = {'verb': 'run', 'run': run, 'change': 'c', 'seat': seat, 'lane': lane, 'pid': pid}
+    if admitted is not None:
+        data['admitted'] = admitted
     if run is not None:
         data['owner'] = {'boot': 'b', 'start': start or (OWNERS[pid]['start'] if pid in OWNERS else '0'),
                          'pidns': [1, 1]}
@@ -403,6 +405,170 @@ def test_disk_boundary(machine, gib, low):
     assert failing(machine) == ({'disk': 'under 65 GiB free'} if low else {})
 
 
+# -- disk during the run ---------------------------------------------------------------------------------------
+
+OWN = 500  # this run's admission stamp; a peer stamped later is newer
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def watching(machine, *, pid=102):
+    """This run as builder pid 102, stamped OWN, reading through an injected clock and printing into a list."""
+    said, clock = [], Clock()
+    watch = checks.Watch(machine.slot, OWN, machine.target.project, pid=pid, clock=clock,
+                         say=lambda words, flush: said.append(words))
+
+    def tick(gib):
+        machine.free['bytes'] = int(gib * GIB)
+        clock.now += checks.WATCH_SECONDS
+        return watch.check()
+    return watch, tick, said, clock
+
+
+def newer_peer(machine, *, index=2, pid=103, admitted=OWN + 1, **kw):
+    machine.peer(index, note(pid, admitted=admitted, **kw))
+    machine.table.add(index)
+
+
+def free_slot(machine, index):
+    machine.peer(index, b'')
+    machine.table.discard(index)
+
+
+@pytest.mark.parametrize('gib, low', [(57, False), (56.99, True)])
+def test_the_notice_threshold_says_once_and_stops_nothing(machine, gib, low):
+    watch, tick, said, _ = watching(machine)
+    assert tick(gib) is None and tick(gib) is None
+    assert said == ([checks.LOW] if low else [])
+
+
+@pytest.mark.parametrize('gib, stops', [(53, False), (52.99, True)])
+def test_the_stop_threshold_stops_a_sole_builder_alone(machine, gib, stops):
+    watch, tick, said, _ = watching(machine)
+    assert tick(60) is None
+    assert tick(gib) == (checks.STOPPED if stops else None)
+    assert said == [checks.LOW]
+
+
+def test_only_the_newest_stops_and_an_older_peer_is_never_signalled(machine):
+    machine.peer(3, note(101, admitted=OWN - 1))  # an older builder
+    machine.table.add(3)
+    watch, tick, said, _ = watching(machine)
+    assert tick(60) is None
+    assert tick(50) == checks.STOPPED
+
+
+def test_an_older_run_goes_on_when_the_newer_one_stops_and_leaves_its_slot(machine):
+    newer_peer(machine)
+    watch, tick, said, _ = watching(machine)
+    assert tick(60) is None
+    assert tick(50) is None and said == [checks.LOW, checks.NEWER]
+    free_slot(machine, 2)  # the newer run stopped itself for this crossing
+    assert tick(49) is None and tick(48) is None
+
+
+def test_a_newer_run_seen_before_a_sudden_drop_still_counts_after_it_left(machine):
+    newer_peer(machine)
+    watch, tick, said, _ = watching(machine)
+    assert tick(60) is None
+    free_slot(machine, 2)  # it saw the crossing first and is gone by our next reading
+    assert tick(50) is None and said == [checks.LOW, checks.NEWER]
+
+
+def test_a_newer_run_that_ended_before_the_episode_does_not_count(machine):
+    newer_peer(machine)
+    watch, tick, said, _ = watching(machine)
+    assert tick(60) is None
+    free_slot(machine, 2)
+    assert tick(58) is None  # a reading at 57 GiB or more without it: a new episode
+    assert tick(50) == checks.STOPPED
+
+
+def test_a_crossing_is_decided_once_and_armed_again_only_at_the_notice_level(machine):
+    newer_peer(machine)
+    watch, tick, said, _ = watching(machine)
+    assert tick(60) is None and tick(50) is None
+    free_slot(machine, 2)
+    assert tick(55) is None and tick(50) is None  # back above 53, not 57: still the same crossing
+    assert tick(57) is None and tick(50) == checks.STOPPED
+
+
+def test_ties_in_the_stamp_go_to_the_higher_pid(machine):
+    machine.peer(2, note(101, admitted=OWN))
+    machine.table.add(2)
+    watch, tick, _, _ = watching(machine, pid=102)
+    assert tick(60) is None and tick(50) == checks.STOPPED  # 102 is newer than 101
+    machine.peer(3, note(103, admitted=OWN))
+    machine.table.add(3)
+    watch, tick, said, _ = watching(machine, pid=102)
+    assert tick(60) is None and tick(50) is None and checks.NEWER in said  # 103 is newer than 102
+
+
+def test_a_multi_slot_newer_peer_counts_once_across_its_re_description(machine):
+    machine.peer(2, note(103, lane='fast', run=None, admitted=OWN + 1))
+    machine.peer(3, note(103, lane='fast', run=None, admitted=OWN + 1))
+    machine.table.update({2, 3})
+    watch, tick, _, _ = watching(machine)
+    assert tick(60) is None and watch.newer == {(OWN + 1, 103)}
+    machine.peer(2, note(103, lane='fast', admitted=OWN + 1))  # its run id named: owner recorded, same stamp
+    machine.peer(3, note(103, lane='fast', admitted=OWN + 1))
+    assert tick(56) is None and watch.newer == {(OWN + 1, 103)}
+
+
+def test_a_signing_run_or_an_unstamped_run_never_counts_and_is_never_touched(machine):
+    machine.peer(2, note(101, seat='signer', lane='whole'))
+    machine.peer(4, note(103, lane='targets'))  # an ordinary run, not a watched builder
+    machine.table.update({2, 4})
+    before = [os.pread(fd, 4096, 0) for fd in machine.slot.fds]
+    watch, tick, _, _ = watching(machine)
+    assert tick(60) is None and tick(50) == checks.STOPPED
+    assert [os.pread(fd, 4096, 0) for fd in machine.slot.fds] == before
+
+
+@pytest.mark.parametrize('when', ['at the crossing', 'earlier in the episode'])
+def test_a_newest_that_cannot_be_proved_stops_nothing(machine, when):
+    watch, tick, said, _ = watching(machine)
+    machine.peer(2, b'{"verb": "ru')
+    machine.table.add(2)
+    if when == 'earlier in the episode':
+        assert tick(56) is None
+        free_slot(machine, 2)
+    assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED]
+
+
+def test_a_stamp_that_cannot_be_read_stops_nothing(machine):
+    newer_peer(machine, admitted='later')
+    watch, tick, said, _ = watching(machine)
+    assert tick(50) is None and checks.NEWEST_UNPROVED in said
+
+
+def test_free_space_that_cannot_be_read_says_so_once_and_stops_nothing(machine, monkeypatch):
+    def unreadable(path):
+        raise OSError(5, 'io')
+    monkeypatch.setattr(checks, 'free_bytes', unreadable)
+    watch, tick, said, clock = watching(machine)
+    clock.now += 1
+    assert watch.check() is None
+    clock.now += checks.WATCH_SECONDS
+    assert watch.check() is None and said == [checks.SPACE_UNREADABLE]
+
+
+def test_the_watch_reads_at_most_once_an_interval(machine):
+    watch, tick, said, clock = watching(machine)
+    assert tick(60) is None
+    machine.free['bytes'] = 10 * GIB
+    clock.now += checks.WATCH_SECONDS - 1
+    assert watch.check() is None and said == []
+    clock.now += 1
+    assert watch.check() == checks.STOPPED
+
+
 # -- the site file ----------------------------------------------------------------------------------------------
 
 def test_the_site_file_names_every_fact(machine, tmp_path):
@@ -439,6 +605,7 @@ def test_the_runner_checks_at_admission_and_a_refusal_releases_its_slots(setup_r
     with pytest.raises(Refused, match='builder checks: memory'):
         run.Runner(args, []).main()
     assert seen['held'] == 2 and seen['note']['lane'] == 'fast' and seen['note']['run'] is None
+    assert 'admitted' not in seen['note']  # stamped only once admitted
     assert results() == []
     root = layout.Root(tmp_path)
     try:
@@ -465,3 +632,34 @@ def test_the_command_line_refuses_an_unreadable_site_before_any_slot(tmp_path, c
     monkeypatch.setattr(run, 'Runner', lambda *args: pytest.fail('a run began'))
     assert cli.main(['run', '--builder-checks', str(tmp_path / 'none.json')], []) == 2
     assert capsys.readouterr().err == 'testrun: refused: builder checks: the site file cannot be read\n'
+
+
+def test_an_admitted_builder_is_stamped_and_keeps_its_stamp_when_it_names_its_run(setup_run, monkeypatch):  # noqa: F811
+    seen = {}
+    monkeypatch.setattr(run.builder_checks, 'admit', lambda facts, slot, target: None)
+    monkeypatch.setattr(run.time, 'monotonic_ns', lambda: 7)
+
+    def refuse(root, target, run_id):  # just after the run id is described in its slots
+        seen['notes'] = [json.loads(os.pread(fd, 4096, 0)) for fd in runner.slot.held]
+        raise Refused('synthetic registration refusal')
+    monkeypatch.setattr(run.clean, 'register', refuse)
+    args = cli.parser().parse_args(['run', '--builder-checks', 'site.json'])
+    args.builder_site = {'synthetic': True}
+    runner = run.Runner(args, [])
+    with pytest.raises(Refused, match='synthetic registration refusal'):
+        runner.main()
+    assert [(n['admitted'], n['lane'], n['slots'], type(n['run'])) for n in seen['notes']] == [(7, 'fast', 2, str)] * 2
+    assert runner.disk_watch.own == (7, os.getpid())
+
+
+def test_an_ordinary_run_has_no_watch_and_a_watch_stop_is_a_stopped_result(monkeypatch):
+    runner = run.Runner(cli.parser().parse_args(['run']), [])
+    assert runner.disk_watch is None
+    runner.check()  # nothing read
+    runner.disk_watch = SimpleNamespace(check=lambda: checks.STOPPED)
+    with pytest.raises(run.Stop, match='newest builder run stopped itself'):
+        runner.check()
+    assert runner.disk_stopped
+    found = dict(complete=False, expected=0, counts={})
+    assert run.decide(found, False, None, True) == 'stopped' and run.EXIT['stopped'] == 4
+    assert run.decide(found, False, None) == 'incomplete'

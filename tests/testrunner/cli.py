@@ -61,7 +61,8 @@ def parser() -> argparse.ArgumentParser:
                         'landing window, comparison or signing run is in progress, at most two builder runs hold slots, '
                         '30 GiB memory and 65 GiB disk are free and no render or rising memory pressure is seen. SITE '
                         'is a JSON object of the site\'s facts, each required: ship_runtime, landing_window, '
-                        'comparison_lock, signing_seats, render_marker, render_processes')
+                        'comparison_lock, signing_seats, render_marker, render_processes. During the run, under 57 GiB free it says '
+                        'so, and under 53 GiB the newest builder run stops itself')
     mapping = verbs.add_parser('map', help='compare separate non-signing runs and preview source usage')
     actions = mapping.add_subparsers(dest='action', required=True)
     for action in ('baseline', 'measure'):

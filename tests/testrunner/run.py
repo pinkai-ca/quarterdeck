@@ -31,8 +31,8 @@ SETUP_SECONDS = 600.0  # setup's own bound, the slot wait not counted; --timeout
 FINALIZATION_SECONDS = 60.0
 EMERGENCY_SECONDS = 5.0
 FINALIZATION_EXIT = 7
-EXIT = {'passed': 0, 'failed': 1, 'refused': 2, 'timeout': 3, 'interrupted': 4, 'incomplete': 5, 'abandoned': 5,
-        'no-tests': 5, 'held': 6}
+EXIT = {'passed': 0, 'failed': 1, 'refused': 2, 'timeout': 3, 'interrupted': 4, 'stopped': 4, 'incomplete': 5,
+        'abandoned': 5, 'no-tests': 5, 'held': 6}
 CLEANUP_HELD = EXIT['held']
 PREFLIGHT = r'''
 import importlib.util, json, sys, sysconfig
@@ -162,6 +162,8 @@ class Runner:
         self.trial = None
         self.monitor = None
         self.storage_refused = False
+        self.disk_watch = None  # a builder's run only (--builder-checks), from its admission
+        self.disk_stopped = False
         self.listed = None  # what the jail holds, once the run checkout exists
         self.pin = None  # recorded git directories for outer git after the first target-code step
         self.common_dir = None  # the project's git common directory, taken at worktree add
@@ -229,6 +231,9 @@ class Runner:
             except Refused:
                 self.storage_refused = True
                 raise
+        if self.disk_watch is not None and (stopped := self.disk_watch.check()):
+            self.disk_stopped = True
+            raise Stop(stopped)
         if self.signal is not None:
             raise Stop(f'signal {self.signal}')
         if self.deadline is not None and time.monotonic() > self.deadline:
@@ -429,6 +434,9 @@ class Runner:
                 if (facts := getattr(args, 'builder_site', None)) is not None:
                     builder_checks.admit(facts, slot, target)  # at admission, holding our slots; a refusal releases them
                     print('testrun: builder checks passed', flush=True)
+                    note['admitted'] = time.monotonic_ns()  # kept by every later description of this run's slots
+                    slot.describe(note)
+                    self.disk_watch = builder_checks.Watch(slot, note['admitted'], target.project)
                 for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                     signal.signal(number, self.on_signal)
                 for line in clean.recover(root, change):
@@ -568,7 +576,7 @@ class Runner:
                 note = self.trial.stop
         if note:
             found.update(complete=False, causes=[note, *found['causes']], counts=dict.fromkeys(evidence.CATEGORIES))
-        status = 'refused' if self.storage_refused else decide(found, self.timed_out, self.signal)
+        status = 'refused' if self.storage_refused else decide(found, self.timed_out, self.signal, self.disk_stopped)
         if self.monitor is not None:
             try:
                 self.monitor.check(force=True, final=True)
@@ -990,7 +998,9 @@ def ci_layout_problems(found: dict, checkout: Path, workers: int, temp: Path) ->
     return problems
 
 
-def decide(found: dict, timed_out: bool, signalled) -> str:
+def decide(found: dict, timed_out: bool, signalled, disk_stopped: bool = False) -> str:
+    if disk_stopped:
+        return 'stopped'
     if timed_out:
         return 'timeout'
     if signalled is not None:
