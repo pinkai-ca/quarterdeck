@@ -585,7 +585,8 @@ def render_table(data: dict) -> list[str]:
     from .headlines import details
     facts = data.get("facts")
     alerts = details(facts) if isinstance(facts, Facts) else []
-    recovery_lines = list(getattr(facts, "server_recovery", None) or [])
+    recovery_lines = list(getattr(facts, "render_details", ()))
+    recovery_lines += list(getattr(facts, "server_recovery", None) or [])
     if startup_delivery := getattr(facts, "startup_delivery", None):
         recovery_lines.append(startup_delivery)
     recovery_lines += list(getattr(facts, "leftover_seats", None) or [])
@@ -885,6 +886,8 @@ class Facts:
     retirement: str | None = None
     accounting: str | None = None
     operational_notices: list[str] = field(default_factory=list)
+    render_details: list[str] = field(default_factory=list)
+    render_alerts: list[str] = field(default_factory=list)
     local_engines: list[str] = field(default_factory=list)  # a declared local model unit that is stalled, down or only alerting
     ledger_recovery: list[str] = field(default_factory=list)
     check_failed: list[str] = field(default_factory=list)
@@ -1485,7 +1488,9 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
             if runtime is not None and (words := delivery_hold.line(runtime, store, name, now=post.now())):
                 ops.append(('delivery_holds', words, 'append'))  # law: nothing-waits-silently
             if pending and getattr(getattr(seat, 'spec', None), 'role', None) == 'hand':
-                from . import hand_door
+                from . import hand_door, render_lend
+                if runtime is not None and render_lend.held(runtime, name):
+                    return _Step(ops)  # counted together by render_lend.status
                 for message in pending:  # a hand's one order at a time: what its door holds is named
                     if held := hand_door.held(seat, store, attempts, message):
                         ops.append(('pending', f"{name}: {message.short} {held}", 'append'))  # law: nothing-waits-silently
@@ -1660,12 +1665,15 @@ def _post_fields(ship, store, attempts, post_held, records, latest, waiting, rea
     state = service_state(ship.runtime)
     resolved = {seat.name: seat for seat in reading.selected if not isinstance(seat, UnresolvedSeat)}
     fleet_reports = []
+    from . import render_lend
+    detail, alerts = render_lend.status(ship, waiting, now.timestamp())
     post_waits = fleet_post.status(ship, store, reports=fleet_reports)
     return dict(
         service=state,
         accounting=accounting_reading(ship.runtime, state),  # said by the service's state, read with it
         post_waits=post_waits + post.filing_waits(ship.runtime) + post.drop_waits(ship.runtime),
         fleet_reports=fleet_reports,
+        render_details=detail, render_alerts=alerts,
         waiting=len(waiting),
         oldest=int((now - oldest.at).total_seconds() // 60) if oldest else 0,
         oldest_waiting_seat=oldest.to if oldest else None,

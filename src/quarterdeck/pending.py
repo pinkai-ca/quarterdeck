@@ -887,7 +887,7 @@ def _reconcile_inventory(service, records):
             continue  # neither uncertainty nor receipt evidence is changed under a guessed selection
         from . import lifecycle
         try:
-            with lifecycle.claim(service.runtime, name):
+            with lifecycle.claim(service.runtime, name, receipts_only=True):
                 paths.update(_reconcile_claimed(service, seat, attempts, latest=latest))
         except (lifecycle.Busy, ship_locks.Busy):
             service_wait.defer(service)

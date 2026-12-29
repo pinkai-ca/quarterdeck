@@ -59,7 +59,7 @@ def lock_path(runtime: Path, name: str) -> Path:
 
 
 @contextmanager
-def claim(runtime: Path, name: str, *, wait: float = 0, retire: bool = False):
+def claim(runtime: Path, name: str, *, wait: float = 0, retire: bool = False, receipts_only: bool = False):
     """Claim the named inode; a completed temporary check may retire its empty lock."""
     path = lock_path(runtime, name)
     descriptor = None
@@ -91,6 +91,14 @@ def claim(runtime: Path, name: str, *, wait: float = 0, retire: bool = False):
                 raise ShipError(f'{name}: lifecycle check lock is not an empty owned file; retained')
         except OSError as error:
             raise ShipError(f'{name}: lifecycle coordination unavailable: {error}') from error
+        # A fresh launch carries work just as a delivery does. Check after flock,
+        # before either can act. A claim past here is in flight and the lender
+        # must cross this very lock before it can stop the engine.
+        from . import render_lend
+        # Reading and settling existing receipts opens no input. A render
+        # drain needs that settlement even for the last message already sent.
+        if not receipts_only and render_lend.held(runtime, name):
+            raise Busy(f'{name}: waiting for the render to return its model card')
         witness = _Claim(str(Path(runtime)), name)
         token = _CLAIMED.set(_CLAIMED.get() + (witness,))
         try:

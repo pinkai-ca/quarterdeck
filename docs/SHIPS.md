@@ -251,13 +251,93 @@ A local engine the ship watches is separate from that pool. Under `local_engines
 reader = "/opt/synthetic/media-reader.py"
 
 [local_media.cards]
-alpha = "GPU-11111111-1111-4111-8111-111111111111"
+alpha = "GPU-<lowercase-uuid>"
 
 [local_engines.model]
 unit = "model.service"
 endpoint = "http://127.0.0.1:8123"
 card = "alpha"
 ```
+
+#### Lend a local card to a render
+
+The engine above can lend its card when its pool has the same name and loopback
+origin. Use a distinct unit, endpoint and GPU for each engine. For example, the
+following pool would go with `local_engines.model` above.
+
+```toml
+[pools.model]
+provider = "local"
+endpoint = "http://127.0.0.1:8123/v1"
+start_gate = "/opt/synthetic/model-gate.json"
+start_gate_card = 1
+```
+
+The gate file shows the unit's startup delay. A transition always calls the
+declared `local_media.reader` for a fresh reading. The index must select the UUID
+mapped to the engine's card. The machine needs `nvidia-smi` with process reporting,
+a unified cgroup hierarchy, an enabled systemd user service and readable health
+and workload metrics. The running unit's control group must own the model's
+compute processes. A separate trial or any outside compute client, even one
+that also uses graphics (`C+G`), prevents the lend.
+
+Before the drain, start records the graphics-only (`G`) clients that already
+share the card from outside the unit. It identifies each by PID, boot ID and
+process start time. The display can stay up. At every later check, including
+just before stopping and starting the unit, only those same clients still
+reported as `G` may remain outside it. An empty card may still have these
+clients. A new client, a reused PID or a change to compute blocks the
+transition. Wait for the extra client to leave before retrying.
+
+A terminal or a seat with role `media`, `operations` or `systems` can run the
+command. A render script keeps its ordinary ship and seat environment. Give
+`--until` a future ISO time with a UTC offset. Each call gets a total wait in
+seconds, 1 to 86400, default 300. Both order checks share this deadline. A
+private process repeats the checks with fresh inventories, reusing validated
+files. If a post, record or pane read stalls, the command stops the reader
+and its clients and waits for the reader to exit before releasing the hold.
+
+```sh
+qd render-lend start model --until 2030-01-02T18:00:00+00:00 --wait 600
+# Run the render only after exit 0 and the free line. Wait for every worker to exit.
+qd render-lend end model --wait 600
+```
+
+Only one render can reserve a ship at once. Start records the hold under
+`runtime/render-lend.json` before waiting for current orders, deliveries and
+engine requests to finish. Seats declaring that pool wait, including at a
+fresh launch. Closing reports can still be filed. Start waits out media,
+stops the unit without disabling it and confirms an empty card. Exit 0 reports
+`free` on one line. A nonzero exit means do not render. End waits out media,
+starts the engine if necessary and releases ordinary delivery only after the
+engine owns the card and answers health checks. Exit 0 reports `restored`.
+For delivery the service treats each reserved seat as down. It leaves the pane
+and launch alone, so the current turn can finish and a seat already down stays
+down. The hold also defers a fresh start after a closing report. Once the hold
+clears, a hand that finished an order starts fresh and takes the oldest eligible
+order first. An idle hand with a clean conversation takes work through its usual
+door. A seat already down takes work at its next ordinary `qd up NAME --fresh`.
+Queued orders, including grading, keep their original identities.
+
+Check `qd status` for the card, phase and start time before any separate card
+trial. The status line groups held messages and alerts Operations after the
+expected end. The deadline never reloads a model. A service restart keeps the
+hold. If the ship file becomes unreadable, the status line warns Operations
+and the saved list of seats remains held. Other seats can still receive mail.
+Keep outside unit managers and jobs off the reserved card.
+
+If start times out during drain or the initial media check, the command drops
+its own preliminary hold. If a call is interrupted, the unit request is
+uncertain, or health fails, check `qd status`. Once the render and any new
+clients have stopped, run `end` for the same engine to recover any remaining
+hold. A cold model load can take longer than the default 300 seconds. If
+`end` times out in `starting`, repeat it with a longer wait, for example
+`qd render-lend end model --wait 1200`. It resumes from `starting`, checks
+outstanding jobs and waits for health if the engine is already loading.
+Delivery stays on hold until the engine is healthy.
+If the declaration changed, restore the original binding first. An unreadable
+hold needs Operations to restore a verified record. Never delete a hold to
+resume work or submit waiting orders again.
 
 Commit your edits:
 

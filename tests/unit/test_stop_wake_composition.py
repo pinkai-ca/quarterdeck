@@ -87,15 +87,17 @@ def test_post_exit_submitted_wake_preserves_submission_for_its_receipt(tmp_path,
     assert saved.data['attempts'] == []
 
 
-def test_one_wake_failure_is_named_and_later_crew_deliveries_continue(monkeypatch):
+def test_one_wake_failure_is_named_and_later_crew_deliveries_continue(monkeypatch, tmp_path):
     from quarterdeck import auth_failure, recovery, turn_failure
 
     human = SimpleNamespace(name='synthetic-human-zzzz', session=SimpleNamespace(human=True), is_up=True)
     crew = SimpleNamespace(name='synthetic-crew-zzzz', session=SimpleNamespace(human=False), is_up=True)
     message = SimpleNamespace(id='synthetic-order-zzzz')
     calls, logs, held = [], [], []
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
     service = Service.__new__(Service)
-    service.ship = SimpleNamespace(forward={})
+    service.ship = SimpleNamespace(forward={}, runtime=runtime)
     service.store = object()
     service.wake_errors = set()
     service.attempts = SimpleNamespace(latest=lambda: {}, undelivered=lambda *a, **kw: [message])

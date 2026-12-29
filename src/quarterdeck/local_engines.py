@@ -239,7 +239,9 @@ def status(ship) -> list[str]:
         return ['local engines unreadable']
     if len(data['lines']) > 32 or any(not isinstance(line, str) or not _PHRASE.fullmatch(line) for line in data['lines']):
         return ['local engines unreadable']
-    return list(data['lines'])
+    from . import render_lend
+    quiet = {e.name for e in getattr(ship, 'local_engines', ()) if render_lend.suspended(ship, e)}
+    return [line for line in data['lines'] if line.split()[0] not in quiet]
 
 
 def parse_show(stdout: str, returncode: int) -> dict | None:
@@ -758,16 +760,33 @@ def look(ship, *, show, fetch, media, restart, now, permit=None, log=None) -> li
         if log is not None:
             log('error', step='local-engines', error='unwritable')
         return ['local engines unreadable']
+    from . import render_lend
+    from .ship import ShipError
+
     lines = []
     for engine in engines:
+        if render_lend.suspended(ship, engine):
+            continue
+
+        def guarded_restart(unit):
+            # A lend may have begun during the last probe. Order the actual
+            # restart request against publication, across service restarts too.
+            try:
+                with render_lend.engine_gate(runtime):
+                    if render_lend.suspended(ship, engine) or not allows(engine):
+                        raise OSError('restart held')
+                    restart(unit)
+            except ShipError as error:
+                raise OSError('restart held') from error
+
         try:
-            line = _check(engine, folder, show=show, fetch=fetch, media=media, restart=restart,
+            line = _check(engine, folder, show=show, fetch=fetch, media=media, restart=guarded_restart,
                           now=_when(now), permit=allows)
         except Exception:
             line = f'{engine.name} unknown'
             if log is not None:
                 log('error', step='local-engines', error='check')
-        if line:
+        if line and not render_lend.suspended(ship, engine):
             lines.append(line)
     try:
         _save_status(folder / 'status.json', [line for line in lines if _PHRASE.fullmatch(line)])

@@ -366,7 +366,9 @@ def _run(service, seat) -> None:
                 return  # offered to this watch and not yet receipted
             post_dir.remove(offer_path(runtime, name))  # settled, or its watch is gone: open attempts stay to be judged
             service.log('watch-offer-retired', seat=name, open=len(pending))
-        if data is None or reading.armed is not True or reading.generation != data['generation']:
+        from . import render_lend
+        if (data is None or reading.armed is not True or reading.generation != data['generation']
+                or render_lend.held(runtime, name)):
             return
         replied = []
         with post.reading_pass(store=service.store, attempts=service.attempts, fresh=True):

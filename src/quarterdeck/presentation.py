@@ -580,7 +580,16 @@ def command_line(argv):
 
     try:
         ship = shipmod.load(shipmod.find(folder))
-    except shipmod.ShipError:
+    except (shipmod.ShipError, OSError, ValueError, TypeError, KeyError) as error:
+        # A declaration failure can prevent even the independent collector
+        # from reaching the render alert in watch.facts.
+        from . import render_lend
+        runtime = Path(folder).expanduser().resolve() / 'runtime'
+        if os.path.lexists(runtime / render_lend.FILE):
+            return collected_line(service_lead(runtime) + ' · status unknown', None,
+                                  notes=(headlines.note(render_lend.SHIP_WARNING, 'render ship unreadable'),))
+        if not isinstance(error, shipmod.ShipError):
+            raise
         return None  # keep the CLI's declaration errors and numeric exit
     selected = copy_state.select(ship.folder, mode=ship.code, mode_known=True)
     if selected.warning or (selected.qd is not None

@@ -1684,7 +1684,7 @@ class Service:
 
     @delivery_wait.walk  # the pass's delivery wait log, flushed after the outermost walk's last seat
     def deliveries(self, *, only=None) -> None:
-        from . import delivery_hold, program_rollout, seat_exit
+        from . import delivery_hold, program_rollout, render_lend, seat_exit
 
         with (post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers,
               contextlib.closing(post_notices.DeliveryPass(self.store)) as notices):
@@ -1760,16 +1760,21 @@ class Service:
                         with post.suspend_reading(), post.admission(self.runtime, seat.name):
                             pending = self.attempts.after_replies(self.store, seat.name, pending, replied)
                         observation = None  # a candidate with a visible reply cannot reuse a negative check
-                    up = bool(pending) and seat.is_up
-                    if up:
+                    # A render makes this a down seat for new work. Leave its
+                    # queue and launch alone, including any order finishing now.
+                    # The lifecycle claim repeats the check if a lend races us.
+                    lent = bool(pending) and render_lend.held(self.ship.runtime, seat.name)
+                    up = bool(pending) and not lent and seat.is_up
+                    if up or lent:
                         service_wait.defer(self)
+                    if up:
                         with notices.selected(observation, pending):
                             self.deliver(seat, pending)
                     elif getattr(self, 'batch_tried', None):
                         self.batch_tried.pop(seat.name, None)
                     if pending and not up:
                         for message in pending:
-                            delivery_wait.note(self, seat.name, message, 'seat down')
+                            delivery_wait.note(self, seat.name, message, 'delivery hold' if lent else 'seat down')
                     # This visit, into the pass's record in memory; the log is flushed after the walk (delivery_wait).
                     delivery_wait.visit(self, seat.name, aside, results, complete)
                     self.needs_human(seat, waiting=waiting)
@@ -2198,7 +2203,12 @@ class Service:
                 if post_notices.delivery_settled(self.store, seat.name, message, resend=resend):
                     waits('settled', end=True)
                     return f'{message.short} to {seat.name} · settled notice; not delivered'
-                from . import compaction, fresh_handoff
+                from . import compaction, fresh_handoff, render_lend
+                # A claim can span a batch. A render declared mid-batch holds
+                # the next message before any new attempt opens.
+                if render_lend.held(self.runtime, seat.name) and not pending_delivery.retyping(seat.name, message.id):
+                    waits('delivery hold')
+                    return f'{seat.name}: waiting for the render to return its model card'
                 if fresh_handoff.blocks_delivery(self.runtime, message):
                     waits('next conversation')
                     return f'{seat.name}: handoff waits for the next conversation'
@@ -3933,7 +3943,7 @@ class Service:
     @resting_failover.reading_pass()
     def fresh_after_order(self) -> None:
         """Read each fresh decision once; start fresh outside that read-only view."""
-        from . import program_rollout
+        from . import program_rollout, render_lend
 
         attempts = getattr(self, 'attempts', None)
         for seat in self.resolved_seats():
@@ -3947,6 +3957,11 @@ class Service:
                     ready = candidate or Service._fresh_after_order_ready(self, seat)
                 if not ready:
                     Service._clear_relaunch_retry(self, seat, 'after-order fresh start', keep_down=True)
+                    continue
+                # A fresh start can carry the next order itself. Keep the
+                # closing report as the trigger for the first pass after return.
+                if render_lend.held(self.ship.runtime, seat.name):
+                    service_wait.defer(self)
                     continue
                 action = (lambda: Service._fresh_closed_order(self, seat, candidate_ready)) if candidate else (
                     lambda: Service._fresh_closed_order(self, seat))

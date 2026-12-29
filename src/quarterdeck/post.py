@@ -3611,7 +3611,8 @@ def wait_batch(runtime: Path, seat: str, interval: float = 1.0, stop_after: floa
                     entered = True
                     if validate is not None:
                         validate()
-                    if maybe:
+                    from . import render_lend
+                    if maybe and not render_lend.held(runtime, seat):
                         # The deciding look reads under the admission, as before. It reuses only what its own stamps
                         # prove unchanged, so nothing the scan read is acted on. One reading pass per check: imports
                         # and forwarded are listed once, after the store is loaded, not walked three times for every

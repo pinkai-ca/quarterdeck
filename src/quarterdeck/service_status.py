@@ -67,6 +67,7 @@ SERVICE_WRITTEN = frozenset({'move-hold.json', WALL_MOVE, 'compaction.json', 'si
 RUNTIME_SOURCES = {
     'requests': StatusMetadataSource.HINT,
     'request-state': StatusMetadataSource.HINT,
+    'render-lend.json': StatusMetadataSource.HINT,
     'hwa': StatusMetadataSource.UNKNOWN,
     'pool-usage': StatusMetadataSource.HINT,
     'proven/check-outcomes': StatusMetadataSource.HINT,

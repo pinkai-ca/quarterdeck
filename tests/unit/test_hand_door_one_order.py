@@ -143,6 +143,48 @@ def test_a_hand_with_nothing_given_takes_its_order_in_hand_at_the_door(hand):
     assert typed(svc, first)
 
 
+@pytest.mark.parametrize('already_down', [True, False])
+def test_render_uses_the_down_queue_and_keeps_the_original_launch(setup, tmp_path, monkeypatch, already_down):  # noqa: F811
+    """Both arms of a lent card: a hand already down stays down, and one still up is queued, not relaunched."""
+    from quarterdeck.ship import ShipError
+    from .test_render_lend import World
+
+    service, seat, live, _ = setup
+    as_role(service, seat, 'hand')
+    if already_down:
+        (seat.trusted / 'launch.json').unlink()
+    before = seat.launched()
+    assert seat.is_up is (not already_down)
+    world = World(tmp_path)
+    world.ship.seats[seat.name] = replace(seat.spec, pools=('model',))
+    world.start()
+    order = service.store.new('order', 'judge', seat.name, 'grade one invented change')
+    with monkeypatch.context() as patch:
+        patch.setattr(service, 'deliver', lambda *_: pytest.fail('opened a door while down'))
+        service.deliveries(only=seat)
+        assert not service.attempts.for_message(order.id)
+        assert [m.id for m in service.attempts.undelivered(service.store, seat.name)] == [order.id]
+        assert seat.launched() == before
+        # Engine started, but health not yet confirmed. A new caller must
+        # recover from disk without starting either the engine or a hand twice.
+        world.health = False
+        with pytest.raises(ShipError, match='health'):
+            world.end(wait=1)
+        service.deliveries(only=seat)
+        assert not service.attempts.for_message(order.id)
+        world.health = True
+        world.end()
+    service.deliveries(only=seat)
+    service.deliveries(only=seat)
+    assert seat.launched() == before and world.actions == ['stop', 'start']
+    assert live['pasted'] == live['submitted'] == (0 if already_down else 1)
+    if already_down:
+        assert not service.attempts.for_message(order.id)
+        assert seat.carriage().text == post.typed([order])
+    else:
+        assert len(service.attempts.for_message(order.id)) == 1
+
+
 @pytest.mark.parametrize('role', ['worker', 'engineer', 'desk'])
 def test_every_other_role_is_unchanged(setup, role):  # noqa: F811
     svc, seat, live, _ = setup

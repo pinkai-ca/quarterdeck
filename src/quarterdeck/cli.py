@@ -314,6 +314,12 @@ def build_parser() -> argparse.ArgumentParser:
         return p
 
     from . import setup
+    p = verb("render-lend", cmd_render_lend, "lend a declared local model card to a render, or return it")
+    p.add_argument("action", choices=("start", "end"))
+    p.add_argument("engine")
+    p.add_argument("--until", help="expected end of the render, ISO date and time with UTC offset (start only)")
+    p.add_argument("--wait", type=int, default=300, help="total wait in seconds, 1 to 86400 (default 300)")
+
     p = verb("init", cmd_init, "create the project's office and bring up its desk alone")
     p.add_argument("--disposable", action="store_true",
                    help="mark this new project a throwaway: its subscription pools are staged inside it, each linked "
@@ -872,6 +878,15 @@ def cmd_ls(args: argparse.Namespace) -> Reading:
     if (folder := ship_selection.by_name(args.ship or from_ship)) is not None:
         return ship_inventory.reading(str(folder), None)
     return ship_inventory.reading(args.ship, from_ship)
+
+
+def cmd_render_lend(args: argparse.Namespace) -> str:
+    from . import caller_seat, render_lend
+
+    ship = load_ship(args)
+    caller = caller_seat.read(ship, [seat_of(ship, name) for name in ship.seats])
+    command = render_lend.Command(lambda: shipmod.load(ship.folder), caller)
+    return command.run(args.action, args.engine, args.until, args.wait)
 
 
 def cmd_restart(args: argparse.Namespace) -> str:
