@@ -4927,12 +4927,18 @@ class _Reader(JsonLinesReader):
                         self.background.delivered_to_child(
                             notice, enqueued_at, self.children.compacted_at,
                             carrier if self.binding.admits('child', carrier) else LINKED_VERSION)
+                elif notice.kind == 'killed' and evidence.follows and self.open is not None:
+                    # A later kill of a batch carried together (QueueDrain): the program answers the whole batch in
+                    # the one turn its first carrier opened, so this carrier joins that turn as its latest input.
+                    self.refresh_input(entry, at)
                 elif notice.kind == 'killed':
                     # The memory-pressure kill ended its task (TaskNoticeQueue.reaped_carrier). Its turn opens as a
                     # completion's does; a watch's kill delivers nothing, so it is never a watch turn.
                     self.start_notice_turn(at, refresh_input=entry)
                 elif notice.kind in ('failed-bash', 'monitor'):
                     self.start_notice_turn(at, task_callback=True, refresh_input=entry)
+                elif notice.kind == 'carrier' and evidence.follows and self.open is not None:
+                    pass  # a held later kill of a batch carried together: it joins the open turn and proves nothing
                 elif notice.kind == 'carrier':
                     opened = self.open is None
                     proved = self.task_queue.carrier_proved  # a turn opened on the old FIFO reading is no evidence

@@ -87,8 +87,9 @@ REAPED_VERSIONS = {  # the killed notice with REAPED, by its carrier
 # of exactly task-id, tool-use-id, output-file and status 'killed', this summary naming the call's own description,
 # then the note; an unversioned enqueue, the bare dequeue right after it and one recorded user task-notification of
 # the same text. Only the task-notice queue reads it, on that chain alone (TaskNoticeQueue.reaped_carrier), and never
-# on any other release, a binding's admitted one included. Three of the measured kills were queued together (three
-# enqueues, three dequeues, three carriers): that form is not read, and holds as before.
+# on any other release, a binding's admitted one included. Kills queued together (measured 28 Dec 2026: three
+# enqueues, three dequeues, three chained carriers in one turn) are read as one batch (QueueDrain), each item settled
+# or held on its own proof.
 REAPED_LINKED_VERSION = LINKED_VERSION
 REAPED_SUMMARY = 'was stopped because the system is running low on memory'
 
@@ -869,6 +870,13 @@ class PendingNotice:
     boundary: int | None = None  # the ordinal of the last compaction boundary before the enqueue
     end: tuple[str, datetime] | None = None  # the duration that closed the proved chain, with nothing since
     pair: 'PairedWatch | None' = None
+    # A batch of 2.1.331 memory-pressure kills queued together (QueueDrain): the kills enqueued right after this one,
+    # in order, each its own PendingNotice; how many of the batch's dequeues were read; and, once this one is carried,
+    # the carrier row the next must be parented to. Every item is settled or held on its own.
+    followers: list = field(default_factory=list)
+    drained: int = 0
+    dequeued_from: datetime | None = None  # the batch's latest dequeue so far
+    after: str | None = None
 
 
 @dataclass(frozen=True)
@@ -876,6 +884,7 @@ class TakenTaskNotice:
     notice: TaskNotice
     at: datetime
     watch: bool = False
+    follows: bool = False  # a later carrier of a batch of kills (QueueDrain): it joins the turn the first one opened
 
 
 @dataclass
@@ -1040,6 +1049,25 @@ class QueueSlot:
 
 
 @dataclass(eq=False)
+class QueueDrain:
+    """A run that takes a whole queue of 2.1.331 memory-pressure kills (REAPED_LINKED_VERSION) at once, measured on a
+    person's seat on 28 Dec 2026: N exact kill notices enqueued one after another into an empty queue, then N textless
+    dequeues one after another, which leave it empty, then N recorded notice rows, each its own prompt, each carrying
+    one item's text, in the order of the enqueues. A textless dequeue names no item, so none of them says which one it
+    took; but together they took all N, so each item left the queue by the last of them. Each item is placed there only
+    when its own carrier comes (QueueLedger._drain_carrier); one that never comes stays uncertain, never guessed."""
+    slots: tuple  # the N items, in enqueue order
+    dequeues: list  # (time, ordinal) of each dequeue taken so far
+    carried: int = 0  # carriers matched so far, in order
+    last: str | None = None  # the previous carrier's row, which the next one must be parented to
+    prompts: set = field(default_factory=set)  # the carriers' prompts: each its own
+
+    @property
+    def emptied(self):
+        return len(self.dequeues) == len(self.slots)
+
+
+@dataclass(eq=False)
 class QueueContest:
     """A textless dequeue taken while several exact items were queued: it names none of them."""
     prior: tuple  # (slot, its position before the dequeue), in queue order
@@ -1078,6 +1106,8 @@ class QueueLedger:
         self.current = None  # the slot of the enqueue row just observed
         self.line = None  # the physical line of the row just observed, None where the walk gave none
         self.contest = None  # an open QueueContest, until the next prompt row or queue operation
+        self.drain = None  # an open QueueDrain, until its last carrier or any other operation or row
+        self.version = None  # the nearest preceding explicit record version (queue rows carry none)
         self.launches = None  # this record's launches from the ship's own journal (claude_watch.record_launch_times)
         self.legacy_queue = []  # the old reader's FIFO of the same slots (_legacy_operation)
         self.transcript_prefix = deque(maxlen=5)  # transcript-only carrier prefix and paired watch opening
@@ -1183,12 +1213,16 @@ class QueueLedger:
         self.count += 1
         kind = row.get('type')
         origin = row.get('origin')
+        if 'version' in row:
+            self.version = row_version(row)
         if kind == 'user' and isinstance(origin, dict) and origin.get('kind') == 'task-notification':
             self._observe_transcript(row, at, line)
         if line is not None:
             self.transcript_prefix.append((line, row))
         if kind in ('derived-from', 'queue-operation') or kind == 'system' and row.get('subtype') == 'compact_boundary':
             self.contest = None  # unresolved: its candidates stay uncertain
+        if kind == 'derived-from' or kind == 'system' and row.get('subtype') == 'compact_boundary':
+            self.drain = None  # its items not yet carried stay uncertain
         if kind == 'derived-from':
             for slot in self.queue + self.following:
                 slot.crossed = True  # a resume: no consumption may span it
@@ -1220,6 +1254,13 @@ class QueueLedger:
         tool_result = root_tool_result(row)
         new_prompt = kind == 'user' and tool_result is None
         duration = kind == 'system' and row.get('subtype') == 'turn_duration'
+        if self.drain is not None:
+            # Only its own dequeues, then its own carriers, may come between its items and their last carrier: any other
+            # root row ends it, and its items not yet carried stay uncertain.
+            if self.drain.emptied and new_prompt:
+                self._drain_carrier(row, at if dated else None, uuid, parent)
+            else:
+                self.drain = None
         if new_prompt and self.contest is not None:
             self._settle_contest(row, at if dated else None)
         if new_prompt or duration:
@@ -1450,10 +1491,57 @@ class QueueLedger:
         for slot in self.queue:
             slot.position = 'uncertain'
 
+    def _drain_dequeue(self, row, at, dated):
+        """Open or continue a QueueDrain at a textless dequeue, before it pops the head; anything short of the measured
+        run ends it, and every item then stays uncertain as before."""
+        drain, exact = self.drain, dated and set(row) == self.QUEUE_KEYS
+        if drain is None:
+            slots = tuple(self.queue)
+            if (exact and len(slots) >= 2 and literal(self.version, (REAPED_LINKED_VERSION,))
+                    and slots[-1].index == self.count - 1
+                    and all(slot.exact and slot.position == 'queued' and slot.at is not None
+                            and slot.index == slots[0].index + number
+                            and queued_reaped_notice(slot.text) is not None
+                            and self.unique(slot.text) is slot for number, slot in enumerate(slots))
+                    and all(earlier.at < later.at for earlier, later in zip(slots, slots[1:]))
+                    and slots[-1].at < at):
+                self.drain = QueueDrain(slots, [(at, self.count)])
+            return
+        left = drain.slots[len(drain.dequeues):]
+        if (not drain.emptied and exact and drain.dequeues[-1][1] == self.count - 1 and drain.dequeues[-1][0] <= at
+                and len(self.queue) == len(left) and all(slot is item for slot, item in zip(self.queue, left))):
+            drain.dequeues.append((at, self.count))
+        else:
+            self.drain = None
+
+    def _drain_carrier(self, row, at, uuid, parent):
+        """Place the drain's next item at its last dequeue on its own carrier: the recorded notice row with that
+        item's exact text, its only enqueue, dated after that dequeue, a prompt of its own and, after the first, parented
+        to the carrier before it. Anything else ends the drain; the items not yet carried stay uncertain."""
+        drain = self.drain
+        slot = drain.slots[drain.carried]
+        text = recorded_task_notice_text(row) if 'queueTranscriptOnly' not in row else None
+        last_at, last_index = drain.dequeues[-1]
+        prompt = row.get('promptId')
+        if (text is None or text != slot.text or self.unique(text) is not slot or slot.position != 'uncertain'
+                or at is None or at <= last_at or not native_task_id(uuid) or not native_task_id(prompt)
+                or prompt in drain.prompts or drain.last is not None and parent != drain.last):
+            self.drain = None
+            return
+        slot.position, slot.moved_at, slot.moved_index = 'dequeued', last_at, last_index
+        drain.carried += 1
+        drain.last = uuid
+        drain.prompts.add(prompt)
+        if drain.carried == len(drain.slots):
+            self.drain = None
+
     def _operation(self, row, at):
         operation, text = row.get('operation'), row.get('content')
+        if self.drain is not None and (self.drain.emptied or operation != 'dequeue' or 'content' in row):
+            self.drain = None  # only its own dequeues may come between its items and their carriers
         if row.get('sessionId') != self.session or row.get('isSidechain'):
             self._uncertain()
+            self.drain = None
             return
         dated = dated_row(at, row) is not None
         resumed = stopped_resume_text(text) if operation == 'enqueue' else None
@@ -1484,7 +1572,9 @@ class QueueLedger:
             self.queue.append(QueueSlot(None, at if dated else None, self.count, False, self.open_turn))
         elif operation == 'dequeue' and 'content' not in row:
             if not self.queue:
+                self.drain = None
                 return
+            self._drain_dequeue(row, at, dated)
             prior = tuple((slot, slot.position) for slot in self.queue)
             if len(self.queue) > 1:
                 # Priority and filtered dequeues write the same row as a dequeue of the first item.
@@ -1705,6 +1795,8 @@ class TaskNoticeQueue:
             cause = 'failed-bash-queue-carrier-unproved'
         self.pending = None
         self.hold(cause, pending)
+        for follower in pending.followers if pending is not None else ():
+            self.hold(cause, follower)  # a batch's later kills are held each on its own: none is dropped
 
     def bind_snapshot(self, snapshot):
         self._snapshot = ref(snapshot.kept or snapshot)
@@ -1975,15 +2067,31 @@ class TaskNoticeQueue:
         (BackgroundBash.reaped_notice_task). It opens the notice's own turn, as a completion's carrier does, and is never
         a watch's delivery. Anything short of that holds as an unmatched carrier, as it did before this form was read."""
         task = self.background.reaped_notice_task(pending)
+        follows = pending.after is not None
         if (task is None or pending.notice.call in self.earlier_calls
+                or follows and row.get('parentUuid') != pending.after
                 or not self.ledger.dequeued_carrier(pending.slot, row.get('uuid'), at, pending.dequeued_index)):
+            # Held on its own: a batch's later kills are each still proved, or held, by their own carriers.
+            rest, pending.followers = pending.followers, []
             self._unknown('recorded-carrier-unmatched', pending)
-            return self.carrier_turn(row, at)
+            if rest:
+                following, *more = rest
+                following.followers, following.after = more, row.get('uuid')
+                self.pending = following
+            taken = self.carrier_turn(row, at)
+            if follows and taken[1] is not None:
+                taken = True, replace(taken[1], follows=True)  # it joins the batch's turn, lending nothing
+            return taken
         self.pending = None
+        if pending.followers:
+            # The batch's next kill is carried next, by its own row parented to this one (QueueDrain).
+            following, *rest = pending.followers
+            following.followers, following.after = rest, row.get('uuid')
+            self.pending = following
         self.rests_on('recorded-carrier-unmatched', task, pending)
         self.background.end(task, 'killed', pending.at)
         self.turn = RootTurn(row['promptId'], at)
-        return True, TakenTaskNotice(pending.notice, pending.at)
+        return True, TakenTaskNotice(pending.notice, pending.at, follows=follows)
 
     def notice_callback(self, row, at, pending):
         prompt, uuid = row['promptId'], row.get('uuid')
@@ -2330,9 +2438,40 @@ class TaskNoticeQueue:
             self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end, slot=self.ledger.current,
                                          version=self.version)
             return True, None
+        if (operation == 'enqueue' and pending is not None and pending.notice.kind == 'killed'
+                and pending.dequeued_at is None and pending.drained == 0 and pending.after is None
+                and pending.read == len(pending.followers) + 1 and literal(self.version, (REAPED_LINKED_VERSION,))
+                and pending.version == self.version and own and dated_row(at, entry) is not None
+                and set(entry) == keys | {'content'} and (notice := queued_reaped_notice(text)) is not None
+                and at > (pending.followers[-1].at if pending.followers else pending.at)
+                and all(text != item.text for item in (pending, *pending.followers))):
+            # A further kill enqueued right after the pending one, with nothing between (QueueDrain): it joins the
+            # batch, to be dequeued and carried with it, each item proved on its own.
+            pending.followers.append(PendingNotice(notice, text, at, previous_end=pending.previous_end,
+                                                   slot=self.ledger.current, version=self.version))
+            return True, None
         if pending is None:
             return False, None
         timed = own and dated_row(at, entry) is not None and at > pending.at
+        if pending.followers and pending.notice.kind == 'killed' and pending.after is None:
+            # A batch of kills: exactly as many textless dequeues as items, right after its last enqueue and one after
+            # another, which leave the queue empty. None names its item, so each item departs at the last of them.
+            items = (pending, *pending.followers)
+            if (operation == 'dequeue' and own and dated_row(at, entry) is not None and set(entry) == keys
+                    and pending.dequeued_at is None and pending.drained < len(items)
+                    and pending.read == len(items) + pending.drained and at > items[-1].at
+                    and (pending.drained == 0 or at >= pending.dequeued_from)):
+                pending.drained += 1
+                pending.dequeued_from = at
+                if pending.drained == len(items):
+                    if self.ledger.queue:
+                        self._unknown('queue-disposition-unproved')
+                        return True, None
+                    for item in items:
+                        item.dequeued_at, item.dequeued_index = at, self.ledger.count
+                return True, None
+            self._unknown('queue-disposition-unproved')
+            return False, None
         if (timed and operation == 'dequeue' and set(entry) == keys and pending.dequeued_at is None
                 and (pending.notice.kind not in ('failed-bash', 'monitor', 'killed') or pending.read == 1)):
             # 2.1.331 also delivers an own Bash notice this way (measured on person's seats): it settles only on
