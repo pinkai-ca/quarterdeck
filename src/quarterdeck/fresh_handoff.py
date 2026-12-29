@@ -120,7 +120,11 @@ def resume_unproved(seat, error, *, caller=None, service=None, selected_pool=Non
                    service=service, restart=True, pool=pool, immediate=False, explicit=True, pool_once=pool_once)
 
 
-ASKED_AGAIN = 'You reported protected work open on the earlier request; this asks again.'
+ASKED_AGAIN = ('You reported protected work open on the earlier request; this asks again, and only this request '
+               'counts now.')
+LATER = ('Once that work is finished or handed on, post your handoff and report it on this order, as below, in a '
+         'later turn; if the ship has asked you again by then, answer only its newest request, since a handoff '
+         'reported on an earlier request does not count.')
 
 
 def _request_body(reason, *, again=False):
@@ -130,8 +134,7 @@ def _request_body(reason, *, again=False):
         f'{reason}. ' + (f'{ASKED_AGAIN} ' if again else '') + 'Update the notes needed to continue your work. '
         'If protected work of yours is open and you can neither finish it nor hand it on in this '
         'turn, post no handoff: report on this order to ship with the one line '
-        f"'{NOT_READY}', and end your turn; once it is finished or handed on, post your handoff "
-        'and report it on this same order, as below, in a later turn. '
+        f"'{NOT_READY}', and end your turn. {LATER} "
         'Otherwise post an open order to yourself replying to this order with your handoff '
         'and subject "Conversation handoff". Leave the handoff open for the next conversation. '
         'When no protected work of yours is left unfinished or not handed on, report on this '
@@ -565,9 +568,13 @@ def _rested_since(seat, report) -> bool:
 
 def _may_ask_again(service, seat, data) -> bool:
     """Under the seat's post admission: the waiting request's newest word is 'Not ready', the launch is the one it
-    was asked on and its record is still the pinned one. One request stands at a time: the order asked again replaces
-    it, and until the seat answers that one nothing asks again."""
+    was asked on and its record is still the pinned one; a record-size request with no pin asks nothing, since no
+    handoff on it could count (UNPINNED). One request stands at a time: the order asked again replaces it, and until
+    the seat answers that one nothing asks again; a handoff reported on the replaced order never counts
+    (_reported_handoff reads the current order alone)."""
     if data is None or data['phase'] != 'waiting' or data['launch'] != compaction.launch_key(seat):
+        return False
+    if data['record'] is None and data.get('record_size'):
         return False
     if data['record'] is not None and _current_record(seat) != data['record']:
         return False

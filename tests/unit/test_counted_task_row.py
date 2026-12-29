@@ -240,6 +240,7 @@ def not_ready(r):
 def test_the_request_carries_the_protected_work_rule_and_its_not_ready_line(rowed):
     body = rowed.order.body
     assert f"'{handoff_refresh.NOT_READY}'" in body and 'protected work' in body and 'Handoff: HANDOFF_ID' in body
+    assert fresh_handoff.LATER in body and fresh_handoff.ASKED_AGAIN not in body
 
 
 def test_a_later_not_ready_in_the_same_turn_displaces_its_handoff(rowed):
@@ -381,6 +382,7 @@ def test_not_ready_then_the_protected_work_ends_the_ship_asks_again_and_the_late
     r.svc.fresh_handoffs()  # its next proved rest after a later turn
     [first, again] = asked(r)
     assert first == r.order and fresh_handoff.ASKED_AGAIN in again.body and again.re is None
+    assert fresh_handoff.LATER in again.body, 'the renewed request says that only the newest request counts'
     data = fresh_handoff.load(r.svc.runtime, 'worker')
     assert compaction.decode(data['order']).id == again.id and data['phase'] == 'waiting'
     r.svc.fresh_handoffs()
@@ -415,7 +417,23 @@ def reported_on(r, order):
     return handoff
 
 
-@pytest.mark.parametrize('case', ['handoff', 'other launch', 'record moved', 'no request'])
+def test_a_handoff_reported_on_the_replaced_request_never_counts_and_the_newest_one_does(rowed):
+    r = rowed
+    answered_not_ready(r)
+    r.source.begin('Synthetic later work', r.seat.spec.model, 'high')
+    r.source.end('Synthetic later work done')
+    r.svc.fresh_handoffs()
+    [_, again] = asked(r)
+    reported_on(r, r.order)  # its handoff on the replaced, closed request
+    r.shape = task_row()
+    r.svc.fresh_handoffs()
+    assert not r.launches and shown(r.svc) is None and told(r) == [] and len(asked(r)) == 2
+    handoff = reported_on(r, again)
+    r.svc.fresh_handoffs()
+    started_once(r, handoff)
+
+
+@pytest.mark.parametrize('case', ['handoff', 'other launch', 'record moved', 'no pin', 'no request'])
 def test_asking_again_keeps_the_latest_word_the_launch_and_the_pin(rowed, monkeypatch, case):
     r = rowed
     launch = r.seat.launched()
@@ -427,6 +445,9 @@ def test_asking_again_keeps_the_latest_word_the_launch_and_the_pin(rowed, monkey
         launch = replace(launch, at='2000-01-01T00:00:00+00:00')
     if case == 'record moved':
         monkeypatch.setattr(fresh_handoff, '_current_record', lambda seat: 'synthetic-other-record')
+    if case == 'no pin':
+        data = fresh_handoff.load(r.svc.runtime, 'worker')
+        fresh_handoff.save(r.svc.runtime, 'worker', {**data, 'record': None})
     if case == 'no request':
         fresh_handoff.path(r.svc.runtime, 'worker').unlink()
     assert fresh_handoff.ask_again(r.svc, r.seat, expected_launch=launch) is None
