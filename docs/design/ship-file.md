@@ -258,7 +258,10 @@ A passed receipt proves the exact candidate for an explicitly chosen throwaway
 launch. The declared pin stays in use until a reviewed declaration changes it.
 The operator entry uses a reviewed, one-use authorization. The code names each
 initial authorization by its exact official tag, target and published archive SHA-256.
-There are no active initial authorizations. The one for `rust-v0.177.1` on `x86_64-unknown-linux-musl`
+The sole initial entry is `rust-v0.180.0` on `x86_64-unknown-linux-musl` with archive
+`dcc97abc0a36f577c9705f9906e3fdfb041561389dacf1e1ed18e3f09f0128a1`.
+Both the entry and the disposable setup contribute to the fixed contract. The operator
+uses that contract through the ordinary one-use claim. The entry for `rust-v0.177.1` on `x86_64-unknown-linux-musl`
 was spent on 12 December 2026, and its row was then removed, so a lost runtime
 record can never allow a second take. Only initial entries permit downloads.
 From an operator shell, `qd release-qualify-authorized codex TAG ARCHIVE_SHA256`

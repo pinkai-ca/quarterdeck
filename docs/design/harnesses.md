@@ -801,6 +801,15 @@ twice with the same result; the subscription allowance shape; and the turn's
 attribution to its order. A case that does not hold stops the attempt, and the
 case stays reserved for review.
 
+For 0.180.0 the fixed check sets its private session to 318 columns by
+71 rows before the seat window opens and requests high effort. The longer
+disposable workspace and a variable title can wrap the status twice at 80
+columns. The measured crew layout already reads an unwrapped status of
+varying length. The probe checks the actual launch pane size before delivery.
+Quiet still requires the live record-first verdict and a separate composer
+at rest. An unknown tool state still needs the door's launch-bound evidence.
+The rehearsal and ordinary seats keep their own settings.
+
 The first failing case also saves `first-failure.json` beside the fixed
 campaign's state before the disposable is removed. It records the case,
 phase, fixed reason, exception class, named probe verdicts, and the final

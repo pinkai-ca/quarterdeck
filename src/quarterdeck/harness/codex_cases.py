@@ -124,14 +124,29 @@ def driver(ship, tmux, release, executable, env):
                 _require(like is not None, 'declared Codex seat')
                 run = secrets.token_hex(first_install.CHECK_RUN_BYTES)
                 seat_name = first_install.check_seat_names(PROGRAM, run)[0]
+                # The disposable path and title can wrap the status twice at 80 columns. Use the measured
+                # unwrapped crew setup for this version only. Leave the model, workspace and task alone.
+                size = (318, 71) if release.version == '0.180.0' else None
                 spec = SeatSpec(seat_name, f'qd-check-{PROGRAM}-{run}', 'worker', PROGRAM, (pool.name,),
-                                model=like.model, effort=like.effort, cwd=ship.workspace, sandbox=like.sandbox,
-                                model_mode=like.model_mode, effort_mode=like.effort_mode)
+                                model=like.model, effort='high' if size else like.effort, cwd=ship.workspace,
+                                sandbox=like.sandbox, model_mode=like.model_mode,
+                                effort_mode='named' if size else like.effort_mode)
                 seat = lifetime.enter_context(temporary_seat(ship, tmux, spec, orders, 'release qualification',
                                                              installed_version=release.version, check_inbox=True))
+                if size:
+                    # temporary_seat has opened the private session. The probe creates its seat window next.
+                    tmux.run('set-option', '-t', f'={spec.session}:', 'default-size', f'{size[0]}x{size[1]}')
+
+                def observe(phase, checks):
+                    evidence.observe(phase, checks)
+                    if size and phase == 'delivery':
+                        pane = seat.pane()
+                        _require(pane is not None and not pane.dead and not pane.in_mode
+                                 and (pane.width, pane.height) == size, 'check pane geometry')
+
                 seat._startup_input_bytes = LIMITS.opening_bytes
                 checks = check.probe(seat.ship, seat, orders, minimal=True, input_bytes=LIMITS.order_bytes,
-                                     patience=LIMITS.patience_seconds, observe=evidence.observe)
+                                     patience=LIMITS.patience_seconds, observe=observe)
                 evidence.checks = checks
                 evidence.rejected_probe()
                 _require(len(orders) == LIMITS.orders and checks and all(item.passed is True for item in checks),

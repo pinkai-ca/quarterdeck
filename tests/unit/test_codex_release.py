@@ -1580,8 +1580,9 @@ def test_the_operator_command_names_what_happened(monkeypatch, outcome, code, wo
         cli.cmd_release_qualify_authorized(args)
 
 
-def test_the_spent_authorization_is_removed_and_only_a_daily_second_remains(monkeypatch):
-    entry, = codex.AUTHORIZED
+def test_the_spent_authorization_is_removed_and_only_the_new_archive_has_an_initial_entry(monkeypatch):
+    entry, initial = codex.AUTHORIZED
+    assert initial == ('rust-v0.180.0', TARGET, 'dcc97abc0a36f577c9705f9906e3fdfb041561389dacf1e1ed18e3f09f0128a1')
     assert isinstance(entry, codex.DailySecond)
     assert (entry.tag, entry.target, entry.reason) == ('rust-v0.178.0', TARGET, 'delivery-unconfirmed')
     monkeypatch.setattr(codex, '_target', lambda: entry.target)

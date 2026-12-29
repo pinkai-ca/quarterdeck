@@ -1,7 +1,7 @@
 """How the ship keeps and verifies Codex releases. Published release folders are read-only (0500), and the check
 before each launch takes 0500 or 0700 folders and nothing else. A read-only tree is removed only by making each
 folder writable first. cosign verifies with no network at all, and without its frame it does not start. The spent
-one-use authorization is gone, and an empty list refuses every tag. An OS error's words reach the hold sanitized.
+one-use authorization is gone, and its tag stays refused. An OS error's words reach the hold sanitized.
 Generated files and a generated cosign only: no real release, key or network is used.
 """
 
@@ -261,8 +261,9 @@ def test_no_bwrap_means_no_start(tmp_path, programs):
 # ---- item 4: the spent authorization ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('tag', ['rust-v0.177.1', 'rust-v0.178.0', 'rust-v0.166.0', 'rust-v1.0.0'])
-def test_no_initial_or_operator_retry_authorization_remains(tag):
-    assert all(isinstance(row, codex.DailySecond) for row in codex.AUTHORIZED)
+def test_no_spent_or_unrelated_initial_or_operator_retry_authorization_remains(tag):
+    initial, = (row for row in codex.AUTHORIZED if not isinstance(row, codex.DailySecond))
+    assert initial[0] == 'rust-v0.180.0' and initial[0] != tag
     ship = SimpleNamespace(tended_by=None)
     archive = '1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587'
     with pytest.raises(codex.Refused, match='no reviewed authorization'):

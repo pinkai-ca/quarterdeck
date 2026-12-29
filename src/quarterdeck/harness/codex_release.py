@@ -722,7 +722,10 @@ QUIET_RELEASE = DailySecond('rust-v0.178.0', 'x86_64-unknown-linux-musl',
                             '3da0545a06abce845d6d4fa13d1ef39e305abf243d0906f046b37771980c70e8',
                             '327657f575331de9a92ec1e01741b1a7f8a5a1ff63cb962abea917a932c1cd58',
                             'delivery-unconfirmed')
-AUTHORIZED: tuple[tuple[str, str, str] | DailySecond, ...] = (QUIET_RELEASE,)
+AUTHORIZED: tuple[tuple[str, str, str] | DailySecond, ...] = (
+    QUIET_RELEASE,
+    ('rust-v0.180.0', 'x86_64-unknown-linux-musl', 'dcc97abc0a36f577c9705f9906e3fdfb041561389dacf1e1ed18e3f09f0128a1'),
+)
 AUTHORIZATIONS = 'authorized'
 REVIEWED_RETRY = ('rust-v0.177.1', 'x86_64-unknown-linux-musl')
 RETRY_CUTOFF = datetime(2026, 12, 12, 15, tzinfo=UTC)
