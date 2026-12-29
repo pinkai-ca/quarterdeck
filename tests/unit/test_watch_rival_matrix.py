@@ -13,18 +13,18 @@ Generated stand-ins only: no live seat, watch, record or service.
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import os
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import copy_state, handoff_refresh, human_wake, inbox_watch, install, post, trusted_files, watch
+from quarterdeck import copy_state, handoff_refresh, human_wake, idle, inbox_watch, install, post, trusted_files, watch
 from quarterdeck.harness import claude, claude_watch, json_record
 from quarterdeck.harness.claude_background import STOPPED_RESUME
-from tests.contract.test_claude_own_watch import (AT, CALL, NEW, TASK, record, resume_notice, row, stamp,
-                                                  started_watch, tool)
+from tests.contract.test_claude_own_watch import (AT, CALL, END, NEW, TASK, completed_notice, immediate, queue,
+                                                  record, resume_notice, row, stamp, started_watch, tool)
 from tests.contract.test_claude_watch_resume_binding import append, bind, current_seat, launch, register
 from tests.unit.test_human_wake_claude_validation import desk  # noqa: F401 (the desk fixture)
 from tests.unit.test_watch_rivals import OTHER_CALL, OTHER_TASK, watch_rows
@@ -32,16 +32,18 @@ from tests.unit.test_watch_rivals import OTHER_CALL, OTHER_TASK, watch_rows
 WRITERS = ('service', 'offer')
 
 
-def one_turn(acknowledged, *, tie=False):
-    """Two exact watch calls in one turn, as parallel calls are written: the typed prompt, each call's row, the two
-    acknowledgements in ACKNOWLEDGED order ('a-b' or 'b-a'), the turn's end. TIE: both calls at one moment."""
+def one_turn(acknowledged, *, called='a-b', tie=False):
+    """Two exact watch calls in one turn, as parallel calls are written (one row per call, each result parented to its
+    own call: claude._WatchTurn): the typed prompt, the two calls in CALLED order ('a-b' or 'b-a'), their two
+    acknowledgements in ACKNOWLEDGED order, the turn's end. TIE: both calls at one moment."""
     prompt, call_a, ack_a, end = watch_rows()
     _, call_b, ack_b, _ = watch_rows(OTHER_CALL, OTHER_TASK)
-    call_b['timestamp'] = stamp(1 if tie else 1.5)
+    calls = [call_a, call_b] if called == 'a-b' else [call_b, call_a]
+    calls[0]['timestamp'], calls[1]['timestamp'] = stamp(1), stamp(1 if tie else 1.5)
     acks = [ack_a, ack_b] if acknowledged == 'a-b' else [ack_b, ack_a]
     acks[0]['timestamp'], acks[1]['timestamp'] = stamp(2), stamp(2.5)
     end['timestamp'] = stamp(3)
-    return [prompt, call_a, call_b, *acks, end]
+    return [prompt, *calls, *acks, end]
 
 
 def sequential(first):
@@ -54,11 +56,13 @@ def sequential(first):
 SHAPES = {
     'a-then-b': (lambda: sequential('a'), 7.5),
     'b-then-a': (lambda: sequential('b'), 7.5),
-    'one turn, acks a-b': (lambda: one_turn('a-b'), 3.5),
-    'one turn, acks b-a': (lambda: one_turn('b-a'), 3.5),
-    'tie, acks a-b': (lambda: one_turn('a-b', tie=True), 3.5),
-    'tie, acks b-a': (lambda: one_turn('b-a', tie=True), 3.5),
+    **{f'one turn, calls {called}, acks {acks}': (lambda called=called, acks=acks: one_turn(acks, called=called), 3.5)
+       for called in ('a-b', 'b-a') for acks in ('a-b', 'b-a')},
+    **{f'tie, calls {called}, acks {acks}': (lambda called=called, acks=acks: one_turn(acks, called=called, tie=True),
+                                            3.5)
+       for called in ('a-b', 'b-a') for acks in ('a-b', 'b-a')},
 }
+ONE_TURN = [shape for shape in SHAPES if shape.startswith(('one turn', 'tie'))]
 
 
 def foreground(call, called, answered):
@@ -134,6 +138,18 @@ def test_two_calls_before_the_registration_are_left_unbound_by_either_writer(tmp
     write(w, writer)
     write(w, 'offer' if writer == 'service' else 'service')
     assert not w.saved.exists(), 'neither writer binds a registration two calls could own'
+
+
+@pytest.mark.parametrize('shape', ONE_TURN)
+def test_both_acknowledgements_in_one_turn_read_as_exact_in_every_order(tmp_path, shape):
+    """Each call's result is parented to its own call row, as the measured parallel form writes it: both read as the
+    exact acknowledgement of a pending watch, so the registration is left unbound by the rival rule, not by doubt."""
+    rows, _ = SHAPES[shape]
+    background = claude._Reader(record(tmp_path, rows())).background
+    for call, task in ((CALL, TASK), (OTHER_CALL, OTHER_TASK)):
+        found = background.tasks.get(call)
+        assert found is not None and found.task == task and found.phase == 'pending', (shape, call)
+        assert found.watch is not None and found.watch.exact_acknowledgement, (shape, call)
 
 
 @pytest.mark.parametrize('writer', WRITERS)
@@ -267,6 +283,84 @@ def test_the_newest_generation_alone_completes_as_before(tmp_path, monkeypatch):
     inbox_watch.retire(w.seat.ship.runtime, w.seat.name, w.registration)
     monkeypatch.setattr(inbox_watch, 'process', lambda pid: None)
     assert inbox_watch.completed(w.seat, AT + timedelta(seconds=9), inventory(w))
+
+
+def completed_watch(call, task, shift):
+    """The measured immediate completion of a watch (test_claude_own_watch.immediate): the watch turn's own answer and
+    end, the notice's enqueue and dequeue, and its callback turn, with identities and clock moved by SHIFT seconds."""
+    text = json.dumps(immediate())
+    for old, new in ((CALL, call), (TASK, task), (END, f'end-{call}')):
+        text = text.replace(old, new)
+    rows = json.loads(text)
+    for entry in rows:
+        if 'timestamp' in entry:
+            entry['timestamp'] = (datetime.fromisoformat(entry['timestamp']) + timedelta(seconds=shift)).isoformat()
+    return rows
+
+
+def drained(tmp_path, monkeypatch, *, overwritten):
+    """A arms and registers. OVERWRITTEN: B then arms, registers over it, completes and its waiter retires; A, still
+    running, then drains to its own completion, whose notice waits in the queue. Otherwise A alone, retired."""
+    w = world(tmp_path, monkeypatch, watch_rows(), 2.5)
+    if overwritten:
+        append(w.path, *watch_rows(OTHER_CALL, OTHER_TASK, second=4, prompt='prompt-second')[:-1],
+               *completed_watch(OTHER_CALL, OTHER_TASK, 4))
+        registration = register(w.seat, 6.6, monkeypatch)
+    else:
+        registration = w.registration
+    append(w.path, queue('enqueue', 11, content=completed_notice()))  # A's own terminal notice, waiting
+    monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=12))
+    inbox_watch.retire(w.seat.ship.runtime, w.seat.name, registration)
+    monkeypatch.setattr(inbox_watch, 'process', lambda pid: None)  # the newest generation's process is gone
+    json_record.release(w.path)
+    return w, registration
+
+
+@pytest.mark.parametrize('overwritten', [False, True], ids=['alone', 'overwritten'])
+def test_an_overwritten_watch_drains_to_its_own_completion_with_no_credit_to_the_newest(tmp_path, monkeypatch,
+                                                                                    overwritten):
+    """The receipt consumer (idle.own_watch_rest, over inbox_watch.completed): A's own completion, its notice waiting,
+    is credited to A's own generation alone; after B registered over it, never to B's."""
+    w, registration = drained(tmp_path, monkeypatch, overwritten=overwritten)
+    state = claude.state(w.path)
+    assert state.queue_error == idle.OWN_WATCH_NOTICE and state.own_watch_completion == AT + timedelta(seconds=1)
+    calls = {entry.call: entry for entry in state.watch_calls}
+    if overwritten:
+        registered = claude_watch._timestamp(registration['watch'].split()[1])
+        assert calls[OTHER_CALL].gone_at is not None and calls[OTHER_CALL].gone_at >= registered, (
+            'B ended after its registration: it could have made it')
+    rest = idle.own_watch_rest(w.seat, state, idle.check(state))
+    assert (rest is None) is overwritten, 'credited to its own generation alone'
+
+
+# -- the historical binding on a tie, at the resumed stop and at the completion ------------------------------------
+
+
+@pytest.mark.parametrize('tie', [False, True], ids=['alone', 'tie'])
+def test_a_historical_binding_on_a_tie_proves_neither_its_stop_nor_its_completion(tmp_path, monkeypatch, tie):
+    if tie:
+        w = historical_tie(tmp_path, monkeypatch)
+    else:
+        w = world(tmp_path, monkeypatch, watch_rows(OTHER_CALL, OTHER_TASK), 2.5)
+        bind(w.seat)
+    assert json.loads(w.saved.read_text())['call'] == OTHER_CALL
+    inbox_watch.retire(w.seat.ship.runtime, w.seat.name, w.registration)
+    monkeypatch.setattr(inbox_watch, 'process', lambda pid: None)
+    called_at = AT + timedelta(seconds=1)
+    # The completion consumer, on this launch: B's own completion is proved only with no rival.
+    assert inbox_watch.completed(w.seat, called_at, inventory(w)) is not tie
+    # The resumed stop path: B's stopped notice after the relaunch, settled on its saved binding only with no rival.
+    append(w.path, resume_notice(task=OTHER_TASK, call=OTHER_CALL))
+    w.current[0] = launch(w.path, 5, resume=True)
+    monkeypatch.setattr(claude_watch, '_watch_ended', lambda pid, start: True)
+    json_record.release(w.path)
+    reader = claude._Reader(w.path)
+    reader.state()
+    launched, history = claude_watch.joined_launches(w.path)
+    found = reader.background.watch_inventory(history[-1][0])
+    _, settled_calls = claude_watch.scoped_stops(w.path, reader.background, reader.task_queue.stopped, history,
+                                                 inventory=found)
+    assert (OTHER_CALL in settled_calls) is not tie
 
 
 # -- the service's first pass: from the record to the status line, and no wake -----------------------------------
