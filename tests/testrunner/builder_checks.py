@@ -56,6 +56,7 @@ NEWER_STOPPED = 'testrun: builder disk: under 53 GiB free; a newer builder run s
 UNRECORDED = 'testrun: builder disk: this run\'s stop could not be recorded'
 STOPPED = 'builder disk: under 53 GiB free; the newest builder run stopped itself'
 MARK = 'builder-disk-stop.json'  # in the tool's own folder: the last builder run that stopped itself for disk
+MARK_LIMIT = 4096  # bytes: a whole record is about 150
 
 
 def site(path: str) -> dict:
@@ -331,6 +332,10 @@ def disk(project: Path) -> str | None:
 
 # -- disk during the run ----------------------------------------------------------------------------------------
 
+def _positive(value) -> bool:
+    return type(value) is int and value > 0
+
+
 class Watch:
     """Free disk during an admitted builder run, read by the run's own step loop through check().
 
@@ -395,43 +400,41 @@ class Watch:
 
     def _newer_holds(self) -> bool | None:
         """Whether a builder run admitted after this one holds a slot; None when that cannot be proved. A holder with
-        no stamp is not a watched builder run (a signing run, an ordinary run, a clean) and never counts."""
+        no stamp on any of its slots is not a watched builder run (a signing run, an ordinary run, a clean) and never
+        counts; a stamp that is not a positive integer, or slots of one holder that disagree on it, cannot be proved."""
         try:
             found = slot_holders(self.slot)
         except Exception:  # noqa: BLE001 - a holder that cannot be proved
             return None
         newer = False
         for pid, notes in found.items():
-            for entry in notes:
-                stamp = entry['admitted']
-                if stamp is None:
-                    continue
-                if type(stamp) is not int:
-                    return None
-                newer = newer or (stamp, pid) > self.own
+            stamps = {entry['admitted'] for entry in notes}
+            if stamps == {None}:
+                continue
+            if len(stamps) != 1:
+                return None
+            stamp = stamps.pop()
+            if not _positive(stamp):
+                return None
+            newer = newer or (stamp, pid) > self.own
         return newer
 
     def _newer_stopped(self) -> bool | None:
         """Whether the record names a newer run's stop for disk in this episode, on this boot; None when it cannot be
-        read."""
-        try:
-            fd = os.open(MARK, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.slot.root.fd)
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return None
-        try:
-            mark = json.loads(os.read(fd, 4096))
-        except (OSError, ValueError):
-            return None
-        finally:
-            os.close(fd)
-        if not isinstance(mark, dict) or not all(type(mark.get(key)) is int for key in ('admitted', 'pid', 'at')):
-            return None
+        read or is not whole: read without blocking, bounded, as this user's regular file of the tool's format, with a
+        usable boot, a positive stamp and pid, and its stop no earlier than its own admission."""
         if self.boot is None:
             return None
-        return (mark.get('boot') == self.boot and mark['at'] >= self.episode
-                and (mark['admitted'], mark['pid']) > self.own)
+        try:
+            mark = layout.read_json(self.slot.root.fd, MARK, MARK, limit=MARK_LIMIT)
+        except (OSError, layout.Refused):
+            return None
+        if mark is None:
+            return False
+        boot, stamp, pid, at = (mark.get(key) for key in ('boot', 'admitted', 'pid', 'at'))
+        if not (_text(boot) and _positive(stamp) and _positive(pid) and type(at) is int and at >= stamp):
+            return None
+        return boot == self.boot and at >= self.episode and (stamp, pid) > self.own
 
     def _once(self, words: str) -> None:
         if words not in self.said:

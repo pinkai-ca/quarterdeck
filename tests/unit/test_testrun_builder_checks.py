@@ -519,29 +519,72 @@ def test_waiting_ends_in_going_on_when_the_newer_run_records_its_stop(machine, m
     assert tick(51) is None and said[-1] == checks.NEWER_STOPPED
 
 
-@pytest.mark.parametrize('record', [dict(at=0), dict(admitted=OWN - 1, pid=101), dict(boot='another-boot'),
+@pytest.mark.parametrize('record', [dict(at=OWN + 2), dict(admitted=OWN - 1, pid=101), dict(boot='another-boot'),
                                     dict(admitted=OWN, pid=101)])
 def test_a_stop_record_shields_only_a_newer_run_s_stop_in_this_episode_on_this_boot(machine, monkeypatch, record):
     watch, tick, said, clock = watching(machine, monkeypatch)
-    assert tick(60) is None  # the episode starts at this reading; at=0 is an earlier episode's stop
+    assert tick(60) is None  # the episode starts at this reading; at=OWN + 2 is an earlier episode's stop
     recorded(machine, clock, **record)
     assert tick(50) == checks.STOPPED
 
 
 def test_without_a_reading_at_57_the_episode_starts_at_admission(machine, monkeypatch):
-    watch, tick, said, clock = watching(machine, monkeypatch)
-    recorded(machine, clock, at=OWN - 1)  # before this run was admitted
-    assert tick(50) == checks.STOPPED
+    """A newer run's whole record is stopped no earlier than its own admission, so after this one's: it shields."""
     watch, tick, said, clock = watching(machine, monkeypatch)
     recorded(machine, clock, at=OWN + 1)
     assert tick(50) is None and checks.NEWER_STOPPED in said
 
 
-@pytest.mark.parametrize('raw', [b'{', b'[]', json.dumps({'admitted': 'x', 'pid': 1, 'at': 1}).encode()])
+WHOLE = {'format': layout.FORMAT, 'admitted': OWN + 1, 'pid': 103, 'boot': BOOT, 'at': OWN + 1}
+
+
+@pytest.mark.parametrize('raw', [
+    b'{', b'[]', json.dumps({**WHOLE, 'admitted': 'x'}).encode(),
+    json.dumps({key: value for key, value in WHOLE.items() if key != 'format'}).encode(),  # not the tool's format
+    json.dumps({**WHOLE, 'pad': 'x' * checks.MARK_LIMIT}).encode(),  # past the bound
+])
 def test_a_stop_record_that_cannot_be_read_stops_nothing(machine, monkeypatch, raw):
     (machine.tmp / 'root' / checks.MARK).write_bytes(raw)
     watch, tick, said, _ = watching(machine, monkeypatch)
+    assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED] and watch.armed
+
+
+@pytest.mark.parametrize('kind', ['fifo', 'directory', 'link'])
+def test_a_stop_record_that_is_not_a_regular_file_is_never_waited_on(machine, monkeypatch, kind):
+    """A writerless fifo would block an ordinary open for ever: the read is nonblocking and refuses it."""
+    path = machine.tmp / 'root' / checks.MARK
+    if kind == 'fifo':
+        os.mkfifo(path)
+    elif kind == 'directory':
+        path.mkdir()
+    else:
+        (machine.tmp / 'elsewhere.json').write_text(json.dumps(WHOLE))
+        path.symlink_to(machine.tmp / 'elsewhere.json')
+    watch, tick, said, _ = watching(machine, monkeypatch)
+    assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED] and watch.armed
+
+
+@pytest.mark.parametrize('record', [
+    dict(boot=None), dict(boot=''), dict(boot=7), dict(admitted=0), dict(admitted=-1), dict(admitted=True),
+    dict(pid=0), dict(pid=-5), dict(at=OWN), dict(at=None),  # at=OWN is before its own admission at OWN + 1
+])
+def test_a_record_without_a_usable_boot_positive_stamp_and_pid_or_a_stop_after_admission_is_unproved(
+        machine, monkeypatch, record):
+    watch, tick, said, clock = watching(machine, monkeypatch)
+    layout.write_json(machine.root.fd, checks.MARK, {**{k: v for k, v in WHOLE.items() if k != 'format'}, **record})
+    assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED] and watch.armed
+
+
+def test_a_record_missing_its_boot_is_unproved_not_another_boot(machine, monkeypatch):
+    watch, tick, said, clock = watching(machine, monkeypatch)
+    layout.write_json(machine.root.fd, checks.MARK, {k: v for k, v in WHOLE.items() if k not in ('format', 'boot')})
     assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED]
+
+
+def test_an_unreadable_own_boot_matches_no_record(machine, monkeypatch):
+    watch, tick, said, clock = watching(machine, monkeypatch)
+    watch.boot = None
+    assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED] and watch.armed
 
 
 def test_a_crossing_is_decided_once_and_armed_again_only_at_the_notice_level(machine, monkeypatch):
@@ -587,10 +630,30 @@ def test_a_signing_run_or_an_unstamped_run_never_counts_and_is_never_touched(mac
     assert [os.pread(fd, 4096, 0) for fd in machine.slot.fds] == before
 
 
-@pytest.mark.parametrize('peer', [b'{"verb": "ru', 'unreadable stamp'])
+@pytest.mark.parametrize('second', [dict(admitted=OWN + 2), dict(admitted=OWN - 1), dict()])
+def test_slots_of_one_holder_that_disagree_on_its_stamp_are_unproved(machine, monkeypatch, second):
+    """Two stamps, or a stamp on one slot and none on the other: neither ordinary nor a provable builder."""
+    machine.peer(2, note(103, lane='fast', admitted=OWN + 1))
+    machine.peer(3, note(103, lane='fast', **second))
+    machine.table.update({2, 3})
+    watch, tick, said, _ = watching(machine, monkeypatch)
+    assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED] and watch.armed
+
+
+def test_a_holder_with_no_stamp_on_any_slot_stays_ordinary(machine, monkeypatch):
+    machine.peer(2, note(103, lane='fast'))
+    machine.peer(3, note(103, lane='fast'))
+    machine.table.update({2, 3})
+    watch, tick, _, _ = watching(machine, monkeypatch)
+    assert tick(50) == checks.STOPPED
+
+
+@pytest.mark.parametrize('peer', [b'{"verb": "ru', 'unreadable stamp', 0, -1, True])
 def test_a_newest_that_cannot_be_proved_waits(machine, monkeypatch, peer):
     if peer == 'unreadable stamp':
         newer_peer(machine, admitted='later')
+    elif not isinstance(peer, bytes):
+        newer_peer(machine, admitted=peer)
     else:
         machine.peer(2, peer)
         machine.table.add(2)
