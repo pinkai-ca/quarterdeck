@@ -17,7 +17,7 @@ from .. import trusted_files
 from .claude_background import BackgroundBash, LINKED_VERSION, dated_row, linked_root, native_task_id
 from .claude_eligibility import UNBOUND
 from .claude_record import object_lines, parse
-from .json_record import when
+from .json_record import projection_scope, when
 from .types import ActiveTool
 
 VERSION = '2.1.325'
@@ -591,12 +591,14 @@ class Leaf:
         proved = False
         if completed is None:
             skipped = []
-            source = object_lines(path, lambda *item: skipped.append(item))
+            with projection_scope():
+                source = object_lines(path, lambda *item: skipped.append(item))
             if skipped:
                 self.known = False
         else:
             # Use the very same rows for both the narrow proof and the normal lifetime checks below.
-            snapshot = parse(path)
+            with projection_scope():
+                snapshot = parse(path)
             source = list(snapshot.rows)
             proved = (snapshot.ends_newline and not snapshot.skipped and len(source) == snapshot.line_count
                       and _completed_child(source, session, agent, completed, root_uuids))

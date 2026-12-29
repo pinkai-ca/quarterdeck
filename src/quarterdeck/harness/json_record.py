@@ -16,7 +16,7 @@ import json
 import os
 from pathlib import Path
 import time
-from threading import RLock
+from threading import RLock, local
 from contextvars import ContextVar
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -104,6 +104,28 @@ _KEPT_COUNT = 16
 _KEEP_ROWS = False
 _TIMESTAMP_TICK_NS = 2_000_000_000  # same conservative local metadata window as the post listing
 _read_lock = RLock()
+_projection = local()
+
+
+@contextmanager
+def projection_scope(observer=None):
+    """Only a measured parent sweep on this thread observes the cache. Nested work may suspend it."""
+    before = getattr(_projection, 'observer', None)
+    _projection.observer = observer
+    try:
+        yield
+    finally:
+        _projection.observer = before
+
+
+def projection_event(event, key, *facts):
+    observer = getattr(_projection, 'observer', None)
+    if observer is not None and not _KEEP_ROWS:
+        tick, name = observer
+        try:
+            tick.observe(name, event, key, *facts)
+        except Exception:
+            tick.failed = True  # diagnostic failure cannot change a read or interrupt eviction
 
 
 def keep_rows() -> None:
@@ -238,7 +260,10 @@ def _store(record: Path, entry: _Snapshot, member: bool) -> None:
     for path, size in sizes:
         if population <= count and total <= bound:
             break
-        _snapshots.pop(path)
+        removed = _snapshots.pop(path)
+        if projected:
+            projection_event('evictions', path, removed, population > count, total > bound)
+        del removed
         population -= 1
         total -= size
 

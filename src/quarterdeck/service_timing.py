@@ -8,6 +8,8 @@ from inspect import isroutine
 import json
 import time
 
+from . import service_projections
+
 INTERVAL = 60.0
 FIXED_NAMES = frozenset(('pass', 'sleep', 'status', 'status_post', 'status_metadata', 'status_checks',
                          'drain_drops', 'drain_accounting', 'drain_requests'))
@@ -167,6 +169,7 @@ class Timings:
         self.published_export_counts = {}
         self.inbox_store = None
         self.rows = {}
+        self.projections = service_projections.Window()
         self.status_checks = 0
         self.status_requests = {}
         self.status_work = {}  # the same buckets' work counts (record_work); published only when there is one
@@ -189,7 +192,8 @@ class Timings:
         wall, cpu = time.monotonic(), time.process_time()
         written = self.written()
         try:
-            yield
+            with self.projections.measure(name):
+                yield
         finally:
             elapsed, used = max(0.0, time.monotonic() - wall), max(0.0, time.process_time() - cpu)
             after = self.written()
@@ -301,6 +305,8 @@ class Timings:
             duties['accounting_waits'] = dict(calls=self.accounting_waits, wall=0.0, cpu=0.0,
                                               max_wall=0.0, max_cpu=0.0)
         extra = {} if self.parse_cache is None else {'parse_cache': self.parse_cache}
+        if self.projections.ticks:
+            extra['parent_projections'] = self.projections.summary()
         if self.inbox_store is not None:
             extra['inbox_store'] = self.inbox_store
         if self.status_requests:
@@ -320,6 +326,7 @@ class Timings:
         if exports is not None:
             self.published_export_counts = exports
         self.rows.clear()
+        self.projections.reset()
         self.inbox_store = None
         self.parse_cache = None
         self.status_checks = 0

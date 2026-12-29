@@ -1089,6 +1089,7 @@ def inspect_entries(record):
 def _parse(record, *, bound=None):
     key = Path(record)
     cached = json_record._snapshots.pop(key, None)
+    json_record.projection_event('lookups', key)
     if cached is not None and cached.raw_digest is None and not cached.claude_full:
         cached = None
     for attempt in range(3):
@@ -1108,9 +1109,12 @@ def _parse(record, *, bound=None):
             if (attempt == 0 and cached is not None and cached.stamp == stamp and cached.certified_at is not None
                     and cached.source == source and cached.certified_at <= started <= checked):
                 json_record._snapshots[key] = cached
+                json_record.projection_event('hits', key, cached)
                 if cached.claude_full and not json_record._KEEP_ROWS:
                     return json_record._view(source, cached, None, json_record._partial(cached), cached.row_count)
                 return cached
+            if attempt == 0:  # one cache decision, even if validating the read takes three attempts
+                json_record.projection_event('misses', key, cached, source, stamp)
             previous = (cached if cached is not None and not cached.claude_full
                         and cached.source == source and cached.stamp[:2] == stamp[:2] else None)
             failure = full = limit = None
@@ -1158,6 +1162,7 @@ def _parse(record, *, bound=None):
             elif reused.ends_newline and entry.ends_newline:
                 json_record._carry(reused, entry, entry.rows[reused.row_count:], entry.skipped[len(reused.skipped):])
         json_record._store(key, entry, cached is not None)
+        json_record.projection_event('scanned', key, entry)
         return entry
     raise record_file.RecordError('record changed while being read')
 

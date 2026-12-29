@@ -34,7 +34,7 @@ from . import post_notices, trusted_files
 from . import harness as harnesses
 from . import file_watch, service_status, service_timing, service_wait
 from . import shutdown, lifecycle, resting_failover, signed_out
-from .harness import admission_keys, held_reading
+from .harness import admission_keys, held_reading, json_record
 from . import pending as pending_delivery, delivery_record
 from . import accounting_health, credential, delivery_wait, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
 from .door import CONFIRM_SECONDS, PROVIDER_WAIT_ALARM, TURN_FAILURE_HOLD, Door
@@ -632,7 +632,6 @@ class Service:
     def log_parse_cache(self) -> None:
         """The record cache's size, read once a pass, so its bound is seen live (harness/json_record). It is written
         with the minute's service-timing line, not a line of its own: an idle pass writes nothing to the log."""
-        from .harness import json_record
         records, held = json_record.cache_size()
         self.timings().cache_reading(records, held)
 
@@ -717,7 +716,8 @@ class Service:
         The regular walk still handles earlier waits, changed screens, unobserved writes and recovery. A
         failed or busy seat cannot retain the front of this queue. No lock spans the turn boundary.
         """
-        with post.holder('delivery'):  # wherever it is entered: between duties, at a mail or an act checkpoint
+        # This turn belongs to delivery even when it interrupts a measured sweep.
+        with json_record.projection_scope(), post.holder('delivery'):
             if not self.delivery_ready or not getattr(self, 'filed_recipients', None):
                 post.finish_filed_reading()
                 return
@@ -753,7 +753,7 @@ class Service:
             return
         self.loop_stamp('drain')
         try:
-            with post.suspend_reading(), post.holder('other'):  # never the duty it interrupts; drains name their own
+            with json_record.projection_scope(), post.suspend_reading(), post.holder('other'):
                 self.heartbeat()
                 self.drain_drops()
                 self.drain_deliveries()
@@ -780,7 +780,7 @@ class Service:
         """
         if getattr(self, '_accounting_tick', False) is not True:
             return
-        with post.suspend_reading(), post.holder('other'):  # never the act it interrupts; drains name their own
+        with json_record.projection_scope(), post.suspend_reading(), post.holder('other'):
             for name in ('drain_drops', 'status_due', 'drain_deliveries'):
                 try:
                     if name == 'drain_deliveries':
@@ -1696,7 +1696,8 @@ class Service:
     def deliveries(self, *, only=None) -> None:
         from . import delivery_hold, program_rollout, render_lend, seat_exit
 
-        with (post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers,
+        with (json_record.projection_scope(),
+              post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers,
               contextlib.closing(post_notices.DeliveryPass(self.store)) as notices):
             candidates = readers.delivery_attempts
             select_results = candidates.results if candidates is not None else getattr(

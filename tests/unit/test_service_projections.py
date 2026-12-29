@@ -1,0 +1,251 @@
+"""Synthetic parent records, actual projection/cache paths and the service's ordinary timing publisher."""
+
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from datetime import timedelta
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import output_limit, person_quiet, service_projections, service_timing, stalled_turn
+from quarterdeck.harness import claude, claude_children, claude_record, json_record, record_file
+from quarterdeck.service import Service
+from tests.compaction_shapes import AT, Native
+
+
+@pytest.fixture
+def timing(monkeypatch):
+    monkeypatch.setattr(json_record, '_snapshots', OrderedDict())
+    monkeypatch.setattr(json_record, '_KEEP_ROWS', False)
+    # Old enough to certify, without waiting on filesystem time.
+    monkeypatch.setattr(claude_record, 'time', SimpleNamespace(time_ns=lambda: 10**20))
+    return service_timing.Timings()
+
+
+def record(tmp_path, name):
+    native = Native(tmp_path / (name + '.jsonl'), 'claude')
+    native.finish()
+    return native.path
+
+
+def publish(timing):
+    rows = []
+    timing.since -= service_timing.INTERVAL
+    timing.publish(lambda event, **row: rows.append((event, row)))
+    (event, row), = rows
+    assert event == 'service-timing'
+    return row
+
+
+def finished(timing):
+    summary = publish(timing)['parent_projections']
+    assert summary['omitted'] == 0
+    tick, = summary['ticks']
+    return tick
+
+
+@pytest.mark.parametrize('pressure', ['count', 'byte'])
+def test_real_projection_capacity_and_repeats_across_summary_boundary(timing, tmp_path, monkeypatch, pressure):
+    a, b = record(tmp_path, 'first'), record(tmp_path, 'second')
+    if pressure == 'count':
+        monkeypatch.setattr(json_record, '_CLAUDE_CACHE_COUNT', 1)
+    else:
+        costs = [claude_record.parse(path).retained_cost for path in (a, b)]
+        json_record._snapshots.clear()
+        monkeypatch.setattr(json_record, '_CLAUDE_CACHE_BYTES', max(costs))
+    with timing.measure('pass'):
+        with timing.measure('compactions'):
+            claude_record.parse(a)
+            claude_record.parse(a)
+        early = publish(timing)
+        assert early['passes'] == 0 and 'parent_projections' not in early
+        with timing.measure('output_limits'):
+            claude_record.parse(b)
+        with timing.measure('person_quiet'):
+            claude_record.parse(a)
+            claude_record.parse(a)
+        with timing.measure('authentications'):
+            claude_record.parse(a)
+    tick = finished(timing)
+    assert tick['complete'] == 1
+    assert tick['total'] == dict(lookups=6, hits=3, misses=3, absent=3, evictions=2, distinct=2,
+                                 count_pressure=2 if pressure == 'count' else 0,
+                                 byte_pressure=2 if pressure == 'byte' else 0, unresolved=0,
+                                 observed=6, unobserved=0, repeat=4, repeat_misses=1, after_eviction=1,
+                                 changed=0, recheck=0)
+    sweeps = tick['sweeps']
+    assert [row['distinct'] for row in sweeps.values()] == [1, 1, 1, 1]
+    assert [row['evictions'] for row in sweeps.values()] == [0, 1, 1, 0]
+    assert sweeps['person_quiet']['after_eviction'] == 1
+    assert list(json_record._snapshots) == [a]
+    with timing.measure('pass'), timing.measure('output_limits'):
+        claude_record.parse(a)
+    second = finished(timing)
+    assert second['complete'] == 0  # the other sweeps never ran
+    assert second['total']['hits'] == 1 and second['total']['repeat'] == 0
+    assert 'parent_projections' not in publish(timing)
+
+
+def test_recheck_change_retry_and_predecision_error(timing, tmp_path, monkeypatch):
+    path = record(tmp_path, 'changing')
+    check = claude_record._same_stamp
+    attempts = []
+
+    def once_unstable(*args):
+        attempts.append(True)
+        return len(attempts) > 1 and check(*args)
+
+    monkeypatch.setattr(claude_record, '_same_stamp', once_unstable)
+    with timing.measure('pass'), timing.measure('authentications'):
+        snapshot = claude_record.parse(path)
+        assert len(attempts) == 2
+        snapshot.certified_at = None
+        claude_record.parse(path)
+        with path.open('ab') as stream:
+            stream.write(b'{}\n')
+        claude_record.parse(path)
+        with pytest.raises(record_file.PastBound):
+            claude_record.parse(path, bound=1)
+        assert path in json_record._snapshots
+    tick = finished(timing)
+    counts = tick['total']
+    assert counts['lookups'] == 4 and counts['misses'] == 3 and counts['unresolved'] == 1
+    assert counts['recheck'] == counts['changed'] == counts['absent'] == counts['repeat_misses'] == 1
+    assert tick['complete'] == 0 and counts['evictions'] == 0
+
+
+def test_replacement_and_non_admission_are_separate_from_eviction(timing, tmp_path):
+    path = record(tmp_path, 'record')
+    copy = tmp_path / 'copy'
+    copy.write_bytes(path.read_bytes())
+    with timing.measure('pass'), timing.measure('output_limits'):
+        with json_record.passing():
+            claude_record.parse(path)
+        assert path not in json_record._snapshots
+        claude_record.parse(path)
+        copy.replace(path)
+        digest = claude_record.parse(path).raw_digest
+    tick = finished(timing)
+    counts = tick['total']
+    assert counts['absent'] == 2 and counts['changed'] == 1
+    assert counts['repeat_misses'] == 2 and counts['after_eviction'] == 0
+    assert counts['evictions'] == 0
+    assert digest and digest not in json.dumps(tick) and str(path) not in json.dumps(tick)
+
+
+def test_other_reads_and_interleaved_mail_cannot_charge_the_sweep(timing, tmp_path, monkeypatch):
+    root, other = record(tmp_path, 'parent'), record(tmp_path, 'outside')
+    child = tmp_path / 'agent-example.jsonl'
+    child.write_text('{}\n')
+    monkeypatch.setattr(json_record, '_CLAUDE_CACHE_COUNT', 1)
+    visits = []
+
+    def interrupt(*args, **kwargs):
+        visits.append(claude_record.parse(other).stamp)
+
+    svc = SimpleNamespace(_accounting_tick=True, next_mail_check=0, loop_stamp=lambda _: None,
+                          heartbeat=lambda: None, drain_drops=interrupt, drain_deliveries=interrupt,
+                          status_due=interrupt, status_reader=object())
+    with timing.measure('pass'):
+        with timing.measure('person_quiet'):
+            claude_record.parse(root)
+            claude_children.Leaf(child, 'example', (), None)
+            assert list(json_record._snapshots) == [child]
+            Service.mail_checkpoint(svc, 'person_quiet')
+            Service.act_checkpoint(svc, SimpleNamespace(name='example'))
+            with timing.measure('status'):
+                interrupt()
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                worker.submit(interrupt).result()
+            with monkeypatch.context() as other_process:
+                other_process.setattr(json_record, '_KEEP_ROWS', True)
+                interrupt()
+            claude_record.parse(root)
+        interrupt()
+    assert len(visits) == 10
+    counts = finished(timing)['total']
+    assert counts['lookups'] == counts['absent'] == 2 and counts['distinct'] == 1
+    assert counts['evictions'] == counts['repeat_misses'] == 1
+    assert counts['after_eviction'] == 0  # child's eviction was outside observation
+
+
+def test_limits_and_diagnostic_failure_cannot_change_reads(timing, tmp_path, monkeypatch):
+    a, b = record(tmp_path, 'private-a'), record(tmp_path, 'private-b')
+    monkeypatch.setattr(service_projections, 'MAX_RECORDS', 1)
+    monkeypatch.setattr(service_projections, 'LIMIT', 2)
+    with timing.measure('pass'), timing.measure('compactions'):
+        for path in (a, b, a):
+            claude_record.parse(path)
+        assert len(timing.projections.active.records) == 1
+    tick = finished(timing)
+    assert tick['overflow'] == 1 and tick['complete'] == 0
+    assert tick['total']['lookups'] == 2 and tick['total']['distinct'] == 1
+    assert timing.projections.active is None
+
+    def failed(*args):
+        raise ValueError('private-observer-error')
+
+    monkeypatch.setattr(service_projections.Tick, 'observe', failed)
+    monkeypatch.setattr(json_record, '_CLAUDE_CACHE_COUNT', 1)
+    with timing.measure('pass'), timing.measure('compactions'):
+        c = record(tmp_path, 'private-c')
+        assert claude_record.parse(c).rows
+        assert list(json_record._snapshots) == [c]
+    failed_tick = finished(timing)
+    assert failed_tick['error'] == 1 and failed_tick['complete'] == 0
+    assert 'private' not in json.dumps([tick, failed_tick])
+
+
+def test_exception_restores_observation_and_marks_missing_work(timing, tmp_path):
+    path = record(tmp_path, 'failed')
+    with timing.measure('pass'):
+        with pytest.raises(ValueError), timing.measure('person_quiet'):
+            claude_record.parse(path)
+            raise ValueError('private')
+        claude_record.parse(path)
+    tick = finished(timing)
+    assert tick['complete'] == tick['sweeps']['person_quiet']['completed'] == 0
+    assert tick['total']['lookups'] == 1
+
+
+def test_same_sweep_decisions_and_reads_with_and_without_counts(timing, tmp_path, monkeypatch):
+    path = record(tmp_path, 'private-record')
+    launched = SimpleNamespace(pane='example', pid=1, at=AT.isoformat(), harness='claude')
+    adapter = claude.ClaudeHarness()
+    seat = SimpleNamespace(record=lambda: path, launched=lambda: launched, harness=adapter,
+                           trusted=tmp_path, session=SimpleNamespace(human=False))
+    opened = []
+    original = record_file.open_record
+
+    def counted(source):
+        opened.append(source)
+        return original(source)
+
+    monkeypatch.setattr(record_file, 'open_record', counted)
+
+    def decisions(measure):
+        json_record._snapshots.clear()
+        opened.clear()
+        with measure('pass'):
+            with measure('compactions'):
+                history = adapter.compactions(path)
+            with measure('output_limits'):
+                stop, state = output_limit._stop(seat)
+            with measure('person_quiet'):
+                quiet = person_quiet.read(seat, AT + timedelta(hours=1), ())
+                stall = stalled_turn.read(seat, AT + timedelta(hours=1))
+            with measure('authentications'):
+                failure = adapter.state(path).failure
+        assert state.turn_open is False and stall['open'] is False and quiet['reason'] is None
+        return (history.count, history.reason, history.complete, stop, state.ended_at_limit,
+                quiet, stall, failure, tuple(opened), tuple(json_record._snapshots))
+
+    plain = decisions(lambda _: nullcontext())
+    assert decisions(timing.measure) == plain
+    tick = finished(timing)
+    assert tick['complete'] == 1 and tick['total']['distinct'] == 1
+    assert tick['sweeps']['person_quiet']['lookups'] == 2
+    assert tick['total']['lookups'] == 5 and tick['total']['hits'] == 4
+    assert 'private-record' not in json.dumps(tick)

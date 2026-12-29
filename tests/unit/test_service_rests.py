@@ -570,7 +570,11 @@ def test_numeric_timing_summaries_are_bounded_to_one_per_minute(monkeypatch):
     assert sum(row['passes'] for _, row in lines) == 120
     for event, row in lines:
         assert event == 'service-timing'
-        assert set(row) == {'seconds', 'passes', 'status_checks', 'duties'}
+        assert set(row) == {'seconds', 'passes', 'status_checks', 'duties', 'parent_projections'}
+        projections = row['parent_projections']
+        assert len(projections['ticks']) == 8
+        assert projections['omitted'] == row['passes'] - 8
+        assert all(tick['complete'] == 0 and tick['sweeps'] == {} for tick in projections['ticks'])
         assert row['status_checks'] == 0
         assert set(row['duties']) == {'pass', 'status'}
         assert row['duties']['status']['max_cpu'] == pytest.approx(0.1)
@@ -633,7 +637,12 @@ def test_every_pass_step_and_between_duty_drain_reaches_the_numeric_summary(monk
     assert len(lines) == 1
     event, summary = lines[0]
     assert event == 'service-timing'
-    assert set(summary) == {'seconds', 'passes', 'status_checks', 'duties'}
+    assert set(summary) == {'seconds', 'passes', 'status_checks', 'duties', 'parent_projections'}
+    projections = summary['parent_projections']
+    assert len(projections['ticks']) == 2 and projections['omitted'] == 0
+    for tick in projections['ticks']:
+        assert tick['complete'] == 1 and not any(tick['total'].values())
+        assert set(tick['sweeps']) == {'compactions', 'output_limits', 'person_quiet', 'authentications'}
     assert summary['seconds'] == 60.0 and summary['passes'] == 2
     assert summary['status_checks'] == 0
     assert set(summary['duties']) == {*names, *drains, 'pass'}

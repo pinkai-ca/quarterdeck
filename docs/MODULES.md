@@ -121,7 +121,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `failures.py` | a recorded error's bounded first words |
 | `held_reading.py` | until when a record's unknown turn state holds only for a time, as its reader says, so that the accounting pass reads the record again once it has passed; the service's alone, in no reader's stamp set |
 | `home.py` | building a seat's home: a pool's credential brought into it, a key pool's environment, and the ship's settings layered over a program's own |
-| `json_record.py` | JSON-lines records |
+| `json_record.py` | JSON-lines records, bounded caches and thread-local observation of projection evictions |
 | `model_adoption.py` | each harness's evidence for writing a running model as a launch identifier in `qd set --adopt` |
 | `remote_test.py` | remote control is the operator's own seats' alone: which seats are test seats (temporary, disposable or held in another ship's runtime), each launched with its link withheld and refused at its command line if the link still reaches it; the one agreed test, a typed approval post from the origin's desk or captain claimed once by one daily live invocation for one seat of its own throwaway, closed on every exit before its teardown, with the teardown recorded apart |
 | `remote_session.py` | which seat a commit of the ship folder came from, by the session trailer its program writes and the session that seat's home records; the service's alone, in no reader's stamp set |
@@ -296,8 +296,9 @@ The modules that the framework table does not list, the module of each part amon
 | `status_worker.py` | one isolated status collector and its bounded exchange with the service, which alone publishes current readings: a reading older than a publication may be is dropped and its warm collector kept for the next, and only one hung past a wider bound is closed |
 | `status_work.py` | one status reading's counted work, a fixed bounded vector of whole numbers (prepares, collections, steps, post refreshes, door seats, record requests, memo hits and kept and unkept loads as the service's memo sees them, export worklist deltas), returned with the reading and charged once to its request's bucket in the minute's summary, with the coalescing rules a post-only reading falls under; physical opens and bytes stay uncounted, since counting them would move every reader stamp |
 | `service_status.py` | cheap change hints and bounded comparison of quiet wake, failure and stall observations for status publication; the ship file sets unchanged refresh, thirty seconds by default; never delivery evidence |
+| `service_projections.py` | per-pass counts of parent projection cache decisions in four service sweeps, with bounded repeat and eviction evidence |
 | `service_sample.py` | `qd service --sample SECONDS` asks the running service for one bounded main-thread sample. The worker folds code locations into counted stacks and publishes one evidence file with revision, pass count and its own CPU cost. |
-| `service_timing.py` | one numeric summary per minute: pass count, duty totals/maxima, status modes, resting time, inbox Store replacements and body reads, and export worklist reuse and classification deltas by caller |
+| `service_timing.py` | one numeric summary per minute: pass count, duty totals/maxima, status modes, resting time, inbox Store replacements and body reads, export worklist reuse and classification deltas by caller, and finished projection counts |
 | `service_wait.py` | directory arrival notifications for service rest and drill settlement, a ten-second quiet pass floor, and ship-tick fallback while pending or watcher coverage is unproved |
 | `setup.py` | guided setup, which asks Git for a usable identity before it writes anything, with one replaceable boundary for every machine, account and live operation |
 | `setup_answers.py` | one answer resolver for setup's conversation, flags, file and summary edits |
@@ -346,7 +347,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `antigravity_baseline.py` | dormant tools that place a local Antigravity baseline, run by hand with `python3 -I -m` one ordered step at a time and never by qd, a schedule, a subprocess or the network: the installed file read through its own folder's descriptor, which is never listed, without following a link or touching its access time, streamed with its hash into a fresh private file, read back, made 0500 in a 0500 folder of its own and renamed without replacing anything, its identity and its folder's stat compared before and after; the comparisons before the proof and before the declaration, one bound reading each, recorded line by line, a held change passing only on an explanation of that very change; the proof records kept, counted only for the expected bytes at the member's own path after the latest first comparison, never on the operator's copy; and the receipt written last, read later against the records it cites |
 | `check_evidence.py` | bounded tool evidence from a check's own pinned record, never a receipt |
 | `claude_background.py` | Claude Code's Bash background tasks, private task notices and measured restart sequences |
-| `claude_children.py` | Claude Code's measured subagent records and task notices joined to their root Agent call |
+| `claude_children.py` | Claude Code's measured subagent records and task notices joined to their root Agent call, with child reads excluded from parent projection counts |
 | `claude_opening.py` | a measured Claude restart's opening as the launch journal keeps it (its digest and literal version, never its text), written only for a resume of the joined record's own session (`ClaudeHarness.restart_opening`) |
 | `claude_held_box.py` | Claude's exact-edge word-wrap rules for complete and held drafts |
 | `claude_prompt.py` | Claude's permission prompt read twice by the door: the one auto-block countdown row that may tick between the two reads |
@@ -358,7 +359,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `sign_in_readers.py` | which adapters read their pool's sign-in through a protected reading of their own file, and that reading |
 | `claude_screen_forms.py` | Claude Code's measured startup and transcript stops and empty retry hint for the door and launch check |
 | `claude_statusline.py` | Claude Code's default footer, run as a standalone standard-library script |
-| `claude_record.py` | guarded streaming Claude JSON lines, bounded retained native evidence and raw prefix proof |
+| `claude_record.py` | guarded streaming Claude JSON lines, bounded retained native evidence, raw prefix proof and projection lookup observations |
 | `claude_watch.py` | recorded watch output for attribution and the exact native task artifact for passive status |
 | `closed_record.py` | whether a payload is absent from a closed launch's record |
 | `codex_editor.py` | Codex's measured whole-composer wraps for the door: curly quotes on 0.166.0, and 0.177.1 compared first fit on its pinned line-break table |
