@@ -71,8 +71,10 @@ def test_real_projection_capacity_and_repeats_across_summary_boundary(timing, tm
     tick = finished(timing)
     assert tick['complete'] == 1
     assert tick['total'] == dict(lookups=6, hits=3, misses=3, absent=3, evictions=2, distinct=2,
-                                 count_pressure=2 if pressure == 'count' else 0,
-                                 byte_pressure=2 if pressure == 'byte' else 0, unresolved=0,
+                                 count_only=2 if pressure == 'count' else 0,
+                                 bytes_only=2 if pressure == 'byte' else 0, both=0, unresolved=0,
+                                 after_count_only=int(pressure == 'count'), after_bytes_only=int(pressure == 'byte'),
+                                 after_both=0,
                                  observed=6, unobserved=0, repeat=4, repeat_misses=1, after_eviction=1,
                                  changed=0, recheck=0)
     sweeps = tick['sweeps']
@@ -86,6 +88,37 @@ def test_real_projection_capacity_and_repeats_across_summary_boundary(timing, tm
     assert second['complete'] == 0  # the other sweeps never ran
     assert second['total']['hits'] == 1 and second['total']['repeat'] == 0
     assert 'parent_projections' not in publish(timing)
+
+
+def test_pressure_is_decided_for_each_victim_and_linked_to_the_next_scan(timing, tmp_path, monkeypatch):
+    a, b, large = (tmp_path / name for name in ('a.jsonl', 'b.jsonl', 'large.jsonl'))
+    for path, lines in ((a, 1), (b, 1), (large, 3)):
+        path.write_bytes(b'{}\n' * lines)
+    bound = claude_record.parse(large).retained_cost
+    json_record.release(large)
+    monkeypatch.setattr(json_record, '_CLAUDE_CACHE_COUNT', 2)
+    monkeypatch.setattr(json_record, '_CLAUDE_CACHE_BYTES', bound)
+    with timing.measure('pass'):
+        with timing.measure('compactions'):
+            claude_record.parse(a)
+            claude_record.parse(b)
+            assert list(json_record._snapshots) == [a, b]
+        with timing.measure('output_limits'):
+            claude_record.parse(large)
+            assert list(json_record._snapshots) == [large]
+        with timing.measure('person_quiet'):
+            claude_record.parse(a)
+        with timing.measure('authentications'):
+            claude_record.parse(b)
+    tick = finished(timing)
+    assert tick['complete'] == 1
+    sweeps = tick['sweeps']
+    insert = sweeps['output_limits']
+    assert (insert['evictions'], insert['both'], insert['bytes_only'], insert['count_only']) == (2, 1, 1, 0)
+    assert sweeps['person_quiet']['after_both'] == 1
+    assert sweeps['authentications']['after_bytes_only'] == 1
+    counts = tick['total']
+    assert counts['evictions'] == 3 and counts['after_eviction'] == 2 and counts['after_count_only'] == 0
 
 
 def test_recheck_change_retry_and_predecision_error(timing, tmp_path, monkeypatch):
@@ -102,18 +135,52 @@ def test_recheck_change_retry_and_predecision_error(timing, tmp_path, monkeypatc
         snapshot = claude_record.parse(path)
         assert len(attempts) == 2
         snapshot.certified_at = None
-        claude_record.parse(path)
+        assert claude_record.parse(path) is snapshot  # reinstalled by a scan, still a miss
+        assert json_record._snapshots[path] is snapshot
         with path.open('ab') as stream:
             stream.write(b'{}\n')
         claude_record.parse(path)
+        before = json_record._snapshots[path]
         with pytest.raises(record_file.PastBound):
             claude_record.parse(path, bound=1)
-        assert path in json_record._snapshots
+        assert json_record._snapshots[path] is before
     tick = finished(timing)
     counts = tick['total']
     assert counts['lookups'] == 4 and counts['misses'] == 3 and counts['unresolved'] == 1
+    assert counts['hits'] == 0 and counts['unobserved'] == 1
     assert counts['recheck'] == counts['changed'] == counts['absent'] == counts['repeat_misses'] == 1
     assert tick['complete'] == 0 and counts['evictions'] == 0
+
+
+@pytest.mark.parametrize('error', [OSError, ValueError])
+def test_compatibility_cleanup_preserves_the_failure_without_counting_an_eviction(timing, tmp_path, monkeypatch, error):
+    path = record(tmp_path, 'compatibility')
+    cached = claude_record.parse(path)
+    cached.certified_at = None
+    failure = error('synthetic failure')
+
+    def refused(*args):
+        raise claude_record.CompatibilityRefusal('synthetic refusal')
+
+    def failed(*args):
+        json_record._snapshots[path] = cached  # give the real cleanup a member to discard
+        raise failure
+
+    monkeypatch.setattr(claude_record, '_scan_layout', refused)
+    monkeypatch.setattr(json_record, '_parse_bytes', failed)
+    expected = OSError if error is OSError else claude_record.CompatibilityRefusal
+    with timing.measure('pass'), timing.measure('output_limits'):
+        with pytest.raises(expected) as caught:
+            claude_record.parse(path)
+        if error is OSError:
+            assert caught.value is failure
+        else:
+            assert str(caught.value) == 'synthetic refusal'
+        assert path not in json_record._snapshots
+    tick = finished(timing)
+    counts = tick['total']
+    assert counts['evictions'] == counts['hits'] == tick['complete'] == 0
+    assert counts['misses'] == counts['unobserved'] == counts['recheck'] == 1
 
 
 def test_replacement_and_non_admission_are_separate_from_eviction(timing, tmp_path):
@@ -208,6 +275,25 @@ def test_exception_restores_observation_and_marks_missing_work(timing, tmp_path)
     tick = finished(timing)
     assert tick['complete'] == tick['sweeps']['person_quiet']['completed'] == 0
     assert tick['total']['lookups'] == 1
+
+
+def test_diagnostics_cannot_replace_a_reader_or_pass_failure(timing, tmp_path, monkeypatch):
+    path = record(tmp_path, 'faults')
+    failure = OSError('private read error')
+
+    def broken(*args):
+        raise RuntimeError('observer failure')
+
+    def fail_open(*args):
+        raise failure
+
+    monkeypatch.setattr(service_projections.Tick, 'observe', broken)
+    monkeypatch.setattr(service_projections.Tick, 'finish', broken)
+    monkeypatch.setattr(record_file, 'open_record', fail_open)
+    with pytest.raises(OSError) as caught, timing.measure('pass'), timing.measure('person_quiet'):
+        claude_record.parse(path)
+    assert caught.value is failure and timing.projections.active is None
+    assert finished(timing) == dict(complete=0, error=1)
 
 
 def test_same_sweep_decisions_and_reads_with_and_without_counts(timing, tmp_path, monkeypatch):

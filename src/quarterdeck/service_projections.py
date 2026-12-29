@@ -11,14 +11,15 @@ MAX_TICKS = 8
 MAX_RECORDS = 128
 LIMIT = 65535
 COUNTERS = ('lookups', 'hits', 'misses', 'evictions', 'distinct', 'absent', 'changed', 'recheck',
-            'observed', 'repeat', 'repeat_misses', 'after_eviction', 'count_pressure', 'byte_pressure')
+            'observed', 'repeat', 'repeat_misses', 'after_eviction',
+            'count_only', 'bytes_only', 'both', 'after_count_only', 'after_bytes_only', 'after_both')
 
 
 @dataclass
 class Seen:
     sweeps: set = field(default_factory=set)
     previous: str | None = None
-    evicted: str | None = None
+    evicted: tuple[str, str] | None = None
     absent: bool = False
 
 
@@ -55,12 +56,11 @@ class Tick:
         if event == 'evictions':
             count, size = facts
             add(event)
-            if count:
-                add('count_pressure')
-            if size:
-                add('byte_pressure')
-            if seen is not None:
-                seen.evicted = entry.raw_digest
+            # The limits can change from both to one during a single insertion.
+            pressure = 'both' if count and size else 'count_only' if count else 'bytes_only'
+            add(pressure)
+            if seen is not None and entry.raw_digest is not None:
+                seen.evicted = entry.raw_digest, pressure
             return
         if event == 'misses':
             source, stamp = facts
@@ -84,8 +84,9 @@ class Tick:
                 add('repeat')
                 if event == 'scanned':
                     add('repeat_misses')
-                    if seen.absent and seen.evicted == entry.raw_digest:
+                    if seen.absent and seen.evicted is not None and seen.evicted[0] == entry.raw_digest:
                         add('after_eviction')
+                        add('after_' + seen.evicted[1])
         if seen is not None:
             seen.previous, seen.evicted = entry.raw_digest, None
 
@@ -132,7 +133,11 @@ class Window:
             finally:
                 self.active = None
                 if len(self.ticks) < MAX_TICKS:
-                    self.ticks.append(tick.finish(completed))
+                    try:
+                        row = tick.finish(completed)
+                    except Exception:  # a broken summary must never replace a pass exception
+                        row = dict(complete=0, error=1)
+                    self.ticks.append(row)
                 else:
                     self.omitted = min(LIMIT, self.omitted + 1)
                 tick.records.clear()
