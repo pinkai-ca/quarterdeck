@@ -344,6 +344,8 @@ class Service:
                         arrival_status.update(watch_status())
                     self.timings().publish(self.log)
         finally:
+            sample = getattr(self, 'service_sample', None)
+            sample_closed = sample is None or sample.close()
             try:
                 getattr(self.store, 'close', lambda: None)()
             except Exception:  # its watch's descriptor alone; the shutdown goes on
@@ -365,7 +367,7 @@ class Service:
             if (unwound := getattr(stop, 'unwound', None)) is not None:
                 observations_closed = unwound(ledger_close_ms=ledger_close_ms)
                 self.shutdown_complete = (
-                    observations_closed is True and accounting_closed and ledger_closed and status_closed
+                    observations_closed is True and accounting_closed and ledger_closed and status_closed and sample_closed
                     and shutdown.journals_clear(self.runtime))
 
     def _rest(self, arrivals, started, covered):
@@ -477,6 +479,12 @@ class Service:
     def tick(self) -> None:
         with self.status_readings.inventory.job(), self.timings().measure('pass'):
             self._tick()
+        if (sample := getattr(self, 'service_sample', None)) is not None:
+            if sample.thread.is_alive():
+                sample.pass_finished()
+            else:
+                self.last_sample_end = sample.finished
+                self.service_sample = None
         self.timings().publish(self.log)
 
     def _tick(self) -> None:
@@ -2784,6 +2792,9 @@ class Service:
         if kind == 'hold-program':
             from . import program_holds
             return program_holds.act(self, data)
+        if kind == 'service-sample':
+            from . import service_sample
+            return service_sample.ask(self, data.get('caller'), data.get('seconds'), data.get('issued_ns'))
         if kind == "profile-status":  # one full status collection of its own, profiled (status_profile)
             from . import status_profile
             return status_profile.ask(self, data.get("caller"))

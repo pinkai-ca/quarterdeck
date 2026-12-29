@@ -14,6 +14,7 @@ import shlex
 import signal
 import sqlite3
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -65,7 +66,8 @@ def _main(argv: list[str] | None, *, standalone: bool = False) -> int:
         return 2
     runs_itself = (args.run in (cmd_upgrade, cmd_service, cmd_setup, cmd_init, cmd_raise, cmd_default, cmd_ls)
                    and not (args.run is cmd_service and (getattr(args, 'settle_barrier', False)
-                            or getattr(args, 'settle_delivery', False))))  # an act, not the service
+                            or getattr(args, 'settle_delivery', False)
+                            or getattr(args, 'sample', None) is not None)))  # an act, not the service
     if not runs_itself and not (args.run is cmd_controls and getattr(args, "harness", None)):
         handoff(args, argv)
     if (refused := tended_admit(args)) is not None:
@@ -545,6 +547,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="once per record in approved order, count alone for an anonymous record")
     p = verb("service", cmd_service, "run the ship's service in the foreground (qd up starts it detached)")
     settle = p.add_mutually_exclusive_group()
+    settle.add_argument('--sample', type=int, metavar='SECONDS',
+                        help="ask the running service to sample its main thread for 1 to 300 seconds "
+                             "(a systems seat or the first officer)")
     settle.add_argument('--settle-barrier', action='store_true',
                         help="move an unreadable service stop barrier aside unchanged, once no service runs, nothing is "
                              "in this ship's service scope and nothing outside its tmux server carries its QD_SHIP; "
@@ -2490,6 +2495,13 @@ def cmd_inbox(args: argparse.Namespace) -> Reading | None:
 
 def cmd_service(args: argparse.Namespace) -> str | None:
     ship = load_ship(args)
+    if getattr(args, 'sample', None) is not None:
+        from . import service_sample
+        caller = os.environ.get('QD_SEAT')
+        if reason := service_sample.refusal(ship, caller, args.sample):
+            raise ShipError(reason)
+        return service.request(ship.runtime, 'service-sample', caller=caller, seconds=args.sample,
+                               issued_ns=time.monotonic_ns())
     if getattr(args, 'settle_barrier', False):
         from . import barrier_settle
         return barrier_settle.settle(ship, Tmux.for_ship(ship), os.environ.get('QD_SEAT') or None)
