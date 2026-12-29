@@ -115,8 +115,10 @@ def parser() -> argparse.ArgumentParser:
                                  'site-packages for pytest\'s -p qd_testrun_order, and reads both back. Nothing is '
                                  'fetched.')
     verbs.add_parser('reservations', help='list outstanding memory reservations and why each is held or releasable')
-    p = verbs.add_parser('clean', help='retire a registered change that is merged, or deliberately dropped')
-    p.add_argument('--change', required=True, help='the change: its branch name')
+    p = verbs.add_parser('clean', help='retire a registered change or a verified unregistered worktree')
+    p.add_argument('--change', required=True, help='branch name or direct work/ child name')
+    p.add_argument('--unregistered', metavar='HEAD', help='remove only the unregistered worktree at this full commit')
+    p.add_argument('--landed', nargs=2, metavar=('BASE', 'TIP'), help='exact landed range for a static branch')
     p.add_argument('--drop', action='store_true', help='discard the unmerged branch; needs --reason')
     p.add_argument('--reason', help='why the change is dropped')
     p.add_argument('--wait', type=float, default=0.0, help='seconds to wait for a busy slot')

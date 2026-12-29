@@ -1,12 +1,14 @@
 """Registration of a change, retirement of a run's scratch, same-change recovery of abandoned runs, ``clean``
 after a change is merged or deliberately dropped, ``keep`` and ``release``. Eligibility comes from
-registration and Git state. A retired worktree may hold ignored Python bytecode caches."""
+registration and Git state. Only registered worktrees may hold ignored Python bytecode caches."""
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import fcntl
+import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
@@ -758,12 +760,125 @@ def finish_abandoned(root: Root, run: str, state: dict, *, scratch_fd=None) -> N
 
 
 # -- clean ----------------------------------------------------------------------------------------------------
+def landed_patch(project: Path, head: str, main: str, landed) -> dict:
+    """Compare *all* net path, mode and blob changes, including binary files."""
+    if not landed or any(not re.fullmatch('[0-9a-f]{40}', oid) for oid in landed):
+        raise Refused('a static branch needs --landed BASE TIP with full commit ids')
+    before, after = landed
+    history = gitops.git(project, 'rev-list', '--first-parent', main).splitlines()
+    if before not in history or after not in history or history.index(before) <= history.index(after):
+        raise Refused('landed range is not in order on first-parent main')
+    base = gitops.git(project, 'merge-base', '--all', main, head).strip()
+    if base not in history or gitops.git(project, 'rev-list', '--merges', base + '..' + head):
+        raise Refused('static work needs a single linear range from main')
+
+    def delta(start, end):
+        return gitops.git(project, 'diff-tree', '-r', '--raw', '-z', '--no-abbrev', '--no-renames',
+                          '--ignore-submodules=none', start, end)
+
+    patch = delta(base, head)
+    if not patch or patch != delta(before, after):
+        raise Refused('empty patch or different from the landed change')
+    return {'base': base, 'landed': [before, after], 'raw_sha256': hashlib.sha256(os.fsencode(patch)).hexdigest()}
+
+
+def require_unregistered(root: Root, changes: int, path: Path, ident: list) -> None:
+    name = path.name
+    for file in os.listdir(changes):
+        data = read_json(changes, file, root.path / CHANGES / file, limit=16 << 20)
+        if not data or not isinstance(data.get('change'), str):
+            raise Refused('unknown change record')
+        if (file in (name + '.json', name + '.clean.json') or name in (data['change'], data.get('branch'))
+                or data.get('worktree') == str(path) or data.get('worktree_identity') == ident):
+            raise Refused('existing registration or journal for this worktree')
+        if file != change_file(data['change']) + '.clean.json' and not (
+                isinstance(data.get('worktree'), str) and isinstance(data.get('worktree_identity'), list)):
+            raise Refused('cannot exclude a registration')
+    # All slots are held, including for detached runs which never register.
+    runs = root.child(RUNS)
+    try:
+        if os.listdir(runs) or storage.pending(root, errors={}):
+            raise Refused('outstanding run scratch or reservation')
+    finally:
+        os.close(runs)
+
+
+def unregistered_plan(root: Root, changes: int, args) -> dict:
+    project, name, head = root.project, args.change, args.unregistered
+    if change_file(name) != name or name == 'main' or not re.fullmatch('[0-9a-f]{40}', head):
+        raise Refused('name one direct work/ child and its full commit id')
+    path = project / 'work' / name
+    if path.resolve() != path or Path.cwd() != project:
+        raise Refused('use the primary checkout and a plain worktree path')
+    target = gitops.resolve(path)
+    entry = gitops.worktrees(project).get(path, {})
+    if (target.project != project or target.top != path or target.head != head or entry.get('HEAD') != head
+            or 'locked' in entry or 'prunable' in entry):
+        raise Refused('worktree identity or head unproved')
+    ident = identity(path.lstat())
+    admin = Path(gitops.git(path, 'rev-parse', '--absolute-git-dir').strip())
+    if (admin.parent != project / '.git' / 'worktrees' or admin.resolve() != admin
+            or not points_to(admin, path) or not stat.S_ISREG((path / '.git').lstat().st_mode)
+            or any(os.path.lexists(admin / state) for state in (
+                'rebase-apply', 'rebase-merge', 'sequencer', 'MERGE_HEAD', 'CHERRY_PICK_HEAD',
+                'REVERT_HEAD', 'BISECT_START', 'index.lock', 'HEAD.lock'))):
+        raise Refused('worktree administration unproved or busy')
+    require_unregistered(root, changes, path, ident)
+    main = gitops.git(project, 'rev-parse', '--verify', gitops.MAIN).strip()
+    if target.branch is None:
+        if (args.landed or not entry.get('detached') or 'branch' in entry
+                or not gitops.ok(project, 'merge-base', '--is-ancestor', head, main)):
+            raise Refused('detached worktree must be an ancestor of main without --landed')
+        proof = {'ancestor': True}
+    else:
+        if target.branch != name or entry.get('branch') != 'refs/heads/' + name:
+            raise Refused('worktree must be on its own matching static branch')
+        proof = landed_patch(project, head, main, args.landed)
+    if (gitops.status(path, config=gitops.PINNED_CONFIG) or gitops.gitlinks(path, head)
+            or gitops.tracked_manifest(path, head)['differ']):
+        raise Refused('unregistered worktree must be clean, including ignored files')
+    if unused_worktree(path):
+        raise Refused('cannot inspect all process links')
+    return {'path': str(path), 'identity': ident, 'admin': str(admin), 'admin_identity': identity(admin.lstat()),
+            'head': head, 'tree': target.tree, 'branch': target.branch,
+            'main': main, 'proof': proof}
+
+
+def clean_unregistered(root: Root, changes: int, args) -> int:
+    """Under all test slots and the registration lock. Never drop a ref or recover scratch."""
+    if args.drop or args.reason is not None:
+        raise Refused('no drop or reason for an unregistered worktree')
+    try:
+        plan = unregistered_plan(root, changes, args)
+        journals = root.child(RETIREMENTS)
+        try:
+            name = f'worktree-{args.change}-{args.unregistered}-{time.time_ns()}.json'
+            intent = {'plan': plan, 'started': now(), 'seat': os.environ.get('QD_SEAT')}
+            write_json(journals, name, intent)
+            if unregistered_plan(root, changes, args) != plan:
+                raise Refused('worktree or landing changed during clean')
+            gitops.git(root.project, 'worktree', 'remove', plan['path'], config=gitops.PINNED_CONFIG)
+            if os.path.lexists(plan['path']) or Path(plan['path']) in gitops.worktrees(root.project):
+                raise Refused('worktree removal incomplete')
+            write_json(journals, name, {**intent, 'removed': now()})
+            print(f"removed worktree {plan['path']} at {plan['head']} · {root.path / RETIREMENTS / name}")
+        finally:
+            os.close(journals)
+    except OSError as error:
+        raise Refused(f'unregistered worktree retirement incomplete: {error}') from None
+    return 0
+
+
 def clean(args) -> int:
+    explicit = getattr(args, 'unregistered', None) is not None
+    if getattr(args, 'landed', None) and not explicit:
+        raise Refused('--landed needs --unregistered HEAD')
     project = gitops.resolve(Path.cwd()).project
     root = Root(project, create=False)
     slot = Slot(root)
-    slot.acquire({'verb': 'clean', 'change': args.change, 'seat': os.environ.get('QD_SEAT')}, args.wait)
     try:
+        slot.acquire({'verb': 'clean', 'change': args.change, 'seat': os.environ.get('QD_SEAT')}, args.wait,
+                     count=layout.SLOT_COUNT if explicit else 1)
         return clean_within(root, args)
     finally:
         slot.release()
@@ -776,6 +891,8 @@ def clean_within(root: Root, args) -> int:
     name = change_file(change)
     try:
         fcntl.flock(changes_fd, fcntl.LOCK_EX)  # exclude registration while this change is retired
+        if getattr(args, 'unregistered', None) is not None:
+            return clean_unregistered(root, changes_fd, args)
         data = read_json(changes_fd, name + '.json', root.path / CHANGES / (name + '.json'))
         if data is None:
             raise Refused(f'change {change} is not registered (no run of it was made by this tool); nothing touched')
