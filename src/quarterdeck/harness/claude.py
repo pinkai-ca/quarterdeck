@@ -2641,6 +2641,10 @@ DEFAULT_CACHE_SECONDS = 3600  # only when the lifetime split is absent
 class _ClaudeTurn(Turn):
     # A dataclass field survives replace() during completion checks and launch pricing.
     _claude_idle_rewrite: int | None = field(default=None, repr=False)
+    # The turn a proved 2.1.331 memory-pressure kill opened on its single measured chain
+    # (TaskNoticeQueue.reaped_carrier), with no other input joined to it: the program's own completed notice, never
+    # the person's (completed_notice_turn).
+    _claude_terminal_notice: bool = field(default=False, repr=False)
 
 
 def _cache_time(value):
@@ -5067,15 +5071,23 @@ class _Reader(JsonLinesReader):
                 elif notice.kind == 'killed' and evidence.follows and self.open is not None:
                     # A later kill of a batch carried together (QueueDrain): the program answers the whole batch in
                     # the one turn its first carrier opened, so this carrier joins that turn as its latest input.
+                    # The batch is not the single measured chain: its turn is no completed notice
+                    # (completed_notice_turn).
+                    self.open.pop('terminal_notice', None)
                     self.refresh_input(entry, at)
                 elif notice.kind == 'killed':
                     # The memory-pressure kill ended its task (TaskNoticeQueue.reaped_carrier). Its turn opens as a
                     # completion's does; a watch's kill delivers nothing, so it is never a watch turn.
+                    opened = self.open is None
                     self.start_notice_turn(at, refresh_input=entry)
+                    if opened:
+                        self.open['terminal_notice'] = True  # a turn already open stays as it was read
                 elif notice.kind in ('failed-bash', 'monitor'):
                     self.start_notice_turn(at, task_callback=True, refresh_input=entry)
                 elif notice.kind == 'carrier' and evidence.follows and self.open is not None:
-                    pass  # a held later kill of a batch carried together: it joins the open turn and proves nothing
+                    # A held later kill of a batch carried together: it joins the open turn and proves nothing, and
+                    # that turn is no completed notice either (completed_notice_turn).
+                    self.open.pop('terminal_notice', None)
                 elif notice.kind == 'carrier':
                     opened = self.open is None
                     proved = self.task_queue.carrier_proved  # a turn opened on the old FIFO reading is no evidence
@@ -6065,6 +6077,7 @@ class _Reader(JsonLinesReader):
             model=turn["model"],
             tokens=tokens,
             _claude_idle_rewrite=sum(amounts.values()) if amounts else None,
+            _claude_terminal_notice=bool(turn.get('terminal_notice')) and turn['input'] == '',
             tools=tuple(turn["tools"]),
             subagent_turns=self.subagent_turns - turn["subagents"],
             failure=failure or turn.get('auth_failure'),
@@ -6646,6 +6659,19 @@ class ClaudeHarness(Harness):
         if self._binder is None or record is None:
             return UNBOUND
         return self._binder(Path(record))
+
+    def completed_notice_turn(self, state: State | None):
+        """The last completed turn of STATE where the program's own completed notice opened it, or None: a proved
+        2.1.331 memory-pressure kill on its single measured chain (TaskNoticeQueue.reaped_carrier), with no input of
+        its own and nothing joined to it, timed from its carrier to its stated end. Only the service's restart for
+        another caller reads it (Service.notice_restart); it proves no person input and dates none."""
+        turns = state.completed_turns if state is not None else ()
+        turn = turns[-1] if turns else None
+        if (turn is None or not getattr(turn, '_claude_terminal_notice', False) or not turn.timed or turn.input != ''
+                or turn.started is None or turn.ended is None or turn.started.tzinfo is None
+                or turn.ended.tzinfo is None or turn.ended < turn.started):
+            return None
+        return turn
 
     @_Reading
     def read(cls, record, binding):

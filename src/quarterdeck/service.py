@@ -138,6 +138,7 @@ def person_only(reason: str) -> bool:
     return reason.startswith((*PERSON_ONLY, AUTHENTICATION)) or pending_delivery.uncertain_delivery(reason)
 BLIND_INTERVAL = 60.0  # how often the blind attempts are read against the records
 OWN_TURN_RULE = object()  # handoff_fresh does not decide: the asking turn's own rule does
+NOTICE_NOT_READ = object()  # notice_rest: the last turn is no completed notice, so the ordinary path decides
 # A person's seat's own fresh start, asked with no counted handoff, is decided at its first handling at or past this
 # many seconds after the request was filed (its created_at, written once): acted on before it, refused after it, and
 # never applied later. Each look reads the seat's record (10 to 20 s for a long one), and a request deferred without
@@ -3156,6 +3157,11 @@ class Service:
                     return Service.own_fresh_bound(self, seat, deadline)
                 return Service.own_fresh_act(self, seat, deadline, bool(data['resume']), reading=proved,
                                              released=released)
+        if (not own and data['resume'] and state is not None and state.last_input_at is None
+                and data.get('caller') not in (seat.name, data['seat'])):
+            noticed = self.notice_restart(seat, asked, proved, origin)
+            if noticed is not None:
+                return noticed
         if (state is None or state.last_input_at is None or asked.tzinfo is None
                 or state.last_input_at.tzinfo is None or state.last_input_at > asked or asked > post.now()):
             return f'refused: {seat.name} asking turn unknown or superseded by later input; no deferred restart'
@@ -3190,6 +3196,85 @@ class Service:
             return f'refused: {seat.name} exact asking-turn end not proved; no deferred restart'
         answer = Service.own_fresh_act(self, seat, deadline, bool(data['resume']), reading=proved, released=released)
         return answer if answer is not None else f'refused: {seat.name} asking turn ended with {(self.request_wait or (None, "idle proof unknown"))[1]}; request retired, never applied at a later turn'
+
+    def notice_rest(self, seat, asked, proved):
+        """Why a seat whose last turn was the program's own completed notice is not proved at rest for another
+        caller's restart that keeps its conversation, or None where it is. NOTICE_NOT_READ where its last turn is no
+        such notice (the adapter's completed_notice_turn): the request then takes the ordinary path, unchanged.
+
+        The notice turn holds no person input, so the record dates none (last_input_at stays None) and its completion
+        cannot be read against one. Only that completion hold and that absent time yield here, and only together with
+        everything else: the turn ended, timed, before the request, which is timely; no input since and none of
+        unknown time, by the record and by the person's own input times; nothing queued and no queue error; no
+        delivery unconfirmed; no tool pending, active or unknown; no named input or error hold; no question; and the
+        door reading the composer at rest, its box empty. Never a fresh start, and never the seat's own request."""
+        from .servicectl import ANSWER_SECONDS
+        state, hold = proved
+        finder = getattr(seat.harness, 'completed_notice_turn', None)
+        turn = finder(state) if callable(finder) else None
+        if turn is None:
+            return NOTICE_NOT_READ
+        if hold is not None and hold.dimension != 'completion':
+            return hold.reason
+        if (state.turn_open is not False or state.last_input_at is not None
+                or not state.completed_turns or state.completed_turns[-1] is not turn):
+            return 'its last completed notice is not its latest turn'
+        if (state.queued != () or state.queue_error or getattr(state, 'unrecorded_queued', 0)
+                or getattr(state, 'queue_holds', ())):
+            return 'its queue is not proved empty'
+        if (state.pending_tools != () or state.active_tools or state.open_tool is not None
+                or getattr(state, 'input_hold', None) or getattr(state, 'error_hold', None)):
+            return 'its tools or input are not proved at rest'
+        if seat.harness.waiting_for_human(state):
+            return 'it asks a question'
+        now = post.now()
+        if (asked.tzinfo is None or not turn.ended <= asked <= now
+                or (now - asked).total_seconds() > ANSWER_SECONDS):
+            return 'the notice turn did not end before a timely request'
+        person = self.relaunch_person_input(seat)
+        if person is None or (person.get('at') is None and person.get('reason') != 'no person input recorded'):
+            return "the person's input times cannot be read"
+        if person.get('at') is not None and datetime.fromisoformat(person['at']) > turn.started:
+            return "the person's input is later than the notice"
+        if any(result in (None, 'pending', 'blind', 'queued')
+               for result in Attempts(self.runtime).latest(seat.name).values()):
+            return 'a delivery to the seat is not confirmed'
+        from .tmux import TmuxError
+        try:
+            screen = Door(seat).screen()
+        except (OSError, TmuxError):
+            screen = None
+        if not idle.at_rest(screen):
+            return 'the box is not proved empty and idle'
+        return None
+
+    def notice_restart(self, seat, asked, proved, origin) -> str | None:
+        """Another caller's restart that keeps the conversation of a seat whose last turn was the program's own
+        completed notice (notice_rest), or None where that turn is not read and the ordinary path decides. The
+        witness is read twice, the second time just before the act, and the launch, the record, the pane and the
+        reading must be the same both times: any drift refuses at once and nothing is deferred."""
+        from . import request_queue
+        why = self.notice_rest(seat, asked, proved)
+        if why is NOTICE_NOT_READ:
+            return None
+        if why is not None:
+            return f'refused: {seat.name} after its completed notice: {why}; no deferred restart'
+        state, _ = proved
+        pane, record = seat.pane(), seat.record()
+        again = idle.reading(seat, explicit=True, relaunch=True)
+        last = again.state.completed_turns[-1] if again.state is not None and again.state.completed_turns else None
+        if (self.notice_rest(seat, asked, again) is not None or request_queue.launch_binding(seat) != origin
+                or seat.record() != record or seat.pane() != pane or pane is None or pane.dead
+                or len(again.state.completed_turns) != len(state.completed_turns)
+                or (last.index, last.started, last.ended)
+                != (state.completed_turns[-1].index, state.completed_turns[-1].started,
+                    state.completed_turns[-1].ended)):
+            return f'refused: {seat.name} changed after its completed notice was read; no deferred restart'
+        answer = self.relaunch(seat, True, reading=idle.Reading(again.state, None))
+        if answer is None:
+            return (f'refused: {seat.name} waits for {(self.request_wait or (None, "idle proof unknown"))[1]}; '
+                    f'human request not deferred')
+        return f'{answer}\nat rest by its record: its last turn was its own completed notice, with no input since'
 
     def relaunch_person_input(self, seat):
         """Classify the person's input, excluding whole known transports, never a matching prefix."""
