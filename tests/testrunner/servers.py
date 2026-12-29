@@ -445,6 +445,26 @@ def _bound_unix_paths() -> dict[str, set[int]]:
     return bound
 
 
+def complete_birth(key, birth) -> bool:
+    """Whether a stored installed drill birth is whole, as publish wrote it: its place, its namespace, lock, socket and
+    network namespace identities, the server's pid and start, the boot, the owner nonce, and the creator's pid and
+    start. Anything missing or malformed is no proof, and its container is held."""
+    if not isinstance(birth, dict):
+        return False
+    parts, creator, owner = birth.get('parts'), birth.get('creator'), birth.get('owner')
+    return (isinstance(parts, list) and len(parts) == 2 and '/'.join(map(str, parts)) == key
+            and _plain_name(parts[0]) and parts[0].startswith(NAMESPACE_PREFIX) and _endpoint_name(parts[1])
+            and isinstance(birth.get('directories'), list) and len(birth['directories']) == 1
+            and all(_identity3(item) for item in (birth['directories'][0], birth.get('lock'), birth.get('socket'),
+                                                  birth.get('netns')))
+            and isinstance(birth.get('pid'), int) and not isinstance(birth['pid'], bool) and birth['pid'] > 0
+            and str(birth.get('start', '')).isdigit()
+            and isinstance(birth.get('boot'), str) and bool(birth['boot'].strip())
+            and isinstance(owner, str) and len(owner) == 32 and all(c in '0123456789abcdef' for c in owner)
+            and isinstance(creator, dict) and isinstance(creator.get('pid'), int)
+            and not isinstance(creator['pid'], bool) and creator['pid'] > 0 and str(creator.get('start', '')).isdigit())
+
+
 def retire_marked(container, where, data, budget):
     """A marked installed drill container's namespaces, only when every one of its births proves all four facts, all
     checked before anything is unlinked: (1) no socket in the kernel, by the endpoint (absent or refusing) and by the
@@ -455,13 +475,9 @@ def retire_marked(container, where, data, budget):
     births = dict(data.get('servers', {}))
     namespaces: dict[str, list] = {}
     for key, birth in births.items():
-        parts = birth.get('parts', [])
-        if (len(parts) != 2 or '/'.join(parts) != key or not _plain_name(parts[0]) or not _endpoint_name(parts[1])
-                or not isinstance(birth.get('pid'), int) or not str(birth.get('start', '')).isdigit()
-                or not isinstance(birth.get('creator'), dict) or not _identity3(birth.get('netns'))
-                or not _identity3(birth.get('socket')) or not _identity3(birth.get('lock'))
-                or len(birth.get('directories', [])) != 1 or not _identity3(birth['directories'][0])):
+        if not complete_birth(key, birth):
             raise Refused(f'{where}: installed drill birth record is incomplete; held')
+        parts = birth['parts']
         if namespaces.setdefault(parts[0], birth['directories'][0]) != birth['directories'][0]:
             raise Refused(f'{where}: installed drill births disagree on a namespace; held')
     native = f'tmux-{os.getuid()}'

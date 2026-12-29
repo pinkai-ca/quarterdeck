@@ -643,14 +643,28 @@ class BirthReport:
         return (json.dumps(packet, sort_keys=True) + "\n").encode()
 
     def __call__(self, owned, held) -> None:
+        """Send the packet and read the one-line answer within one total deadline (BIRTH_CONFIRM_SECONDS, monotonic):
+        every partial send and every partial read takes only what is left of it, so a slow or stalled parent fails
+        the start at the deadline, never later."""
         from .tmux_socket import OwnershipError
-        data = self.packet(owned, held)
+        data = memoryview(self.packet(owned, held))
+        deadline = time.monotonic() + BIRTH_CONFIRM_SECONDS
         reply = b''
+
+        def remaining() -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError('birth confirmation deadline passed')
+            return left
+
         try:
-            self.channel.settimeout(BIRTH_CONFIRM_SECONDS)
-            self.channel.sendall(data)
+            while data:
+                self.channel.settimeout(remaining())
+                sent = self.channel.send(data)
+                data = data[sent:]
             while not reply.endswith(b"\n") and len(reply) <= BIRTH_REPLY_BYTES:
-                chunk = self.channel.recv(BIRTH_REPLY_BYTES)
+                self.channel.settimeout(remaining())
+                chunk = self.channel.recv(BIRTH_REPLY_BYTES + 1 - len(reply))
                 if not chunk:
                     break
                 reply += chunk

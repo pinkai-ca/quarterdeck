@@ -222,9 +222,9 @@ def _retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=Fa
     cleanup['services'] = stopped
     if landing is not None:
         landing.recheck()
-        cleanup['sessions'] = sessions.retire(root, run, budget=budget, before_remove=landing.recheck)
+        cleanup['sessions'] = sessions.retire(root, run, budget=budget, before_remove=landing.recheck, state=state)
     else:
-        cleanup['sessions'] = sessions.retire(root, run, budget=budget)
+        cleanup['sessions'] = sessions.retire(root, run, budget=budget, state=state)
     if cleanup['sessions']['outcome'] == 'held':
         cleanup['outcome'] = 'held'
     if admin and independent and cleanup['outcome'] == 'complete':

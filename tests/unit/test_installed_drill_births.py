@@ -51,6 +51,12 @@ def live_process(nonce=NONCE, pass_fds=()):
         process.wait()
 
 
+def ended_state(groups=()):
+    """A run's recorded state once it has ended: this boot, its runner gone, its step groups empty."""
+    pid, start = ended_process()
+    return {'boot': procs.boot_id(), 'pid': pid, 'pid_start': start, 'groups': [list(group) for group in groups]}
+
+
 def listing(path):
     return sorted((entry.name, entry.inode()) for entry in os.scandir(path))
 
@@ -119,7 +125,8 @@ def world(monkeypatch, short_test_folder, *, installed=True):
         try:
             yield SimpleNamespace(root=root, registry=registry, parent=parent, folder=folder, namespace=namespace,
                                   birth=birth, record=record, rewrite=rewrite, publish_births=publish_births,
-                                  retire=lambda: sessions.retire(root, RUN))
+                                  retire=lambda state='ended': sessions.retire(
+                                      root, RUN, state=ended_state() if state == 'ended' else state))
         finally:
             for listener in listeners:
                 listener.close()
@@ -226,11 +233,11 @@ def test_the_holder_scan_counts_unrelated_unreadable_processes_apart(tmp_path):
 
 # -- publication by the parent ------------------------------------------------------------------------------------
 
-def packet_for(w, path, server, *, creator=None):
+def packet_for(w, path, server, *, creator=None, nonce=NONCE):
     creator = creator or (os.getpid(), procs.start_time(os.getpid()))
     born = w.birth(path, server=server, creator=creator)
     return dict(version=1, creator={'pid': creator[0], 'start': creator[1]},
-                server={'pid': server[0], 'start': server[1]}, boot=born['boot'], owner=NONCE,
+                server={'pid': server[0], 'start': server[1]}, boot=born['boot'], owner=nonce,
                 parts=born['parts'], directories=born['directories'], lock=born['lock'], socket=born['socket'],
                 netns=born['netns'])
 
@@ -329,7 +336,7 @@ def fake_birth(tmp_path):
     return owned, SimpleNamespace(directory=directory), (directory, endpoint)
 
 
-@pytest.mark.parametrize('answer', ['confirmed', 'refused', 'silent'])
+@pytest.mark.parametrize('answer', ['confirmed', 'refused', 'silent', 'partial'])
 def test_the_drill_waits_for_its_parents_confirmation(tmp_path, monkeypatch, answer):
     owned, held_locks, descriptors = fake_birth(tmp_path)
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -342,6 +349,8 @@ def test_the_drill_waits_for_its_parents_confirmation(tmp_path, monkeypatch, ans
             parent.sendall(b'confirmed\n')
         elif answer == 'refused':
             parent.sendall(b'refused: synthetic reason\n')
+        elif answer == 'partial':
+            parent.sendall(b'confir')  # and then nothing: the total deadline ends the wait, partial reads included
 
     thread = threading.Thread(target=respond)
     thread.start()
@@ -405,3 +414,240 @@ def test_a_delegated_peer_reports_its_birth_as_its_creator_does(short_test_folde
             assert peer.birth_report is server.birth_report and reports == []
         finally:
             server.close()
+
+
+# -- the whole run ended, and complete births ---------------------------------------------------------------------
+
+@pytest.mark.parametrize('case', ['missing', 'runner-live', 'group-live', 'groups-unreadable'])
+def test_a_marked_container_waits_for_the_whole_run_to_end(monkeypatch, short_test_folder, case):
+    with world(monkeypatch, short_test_folder) as w, contextlib_exit() as later:
+        path = w.namespace()
+        w.publish_births(w.birth(path))
+        if case == 'missing':
+            state = None
+        elif case == 'runner-live':
+            pid, start = later.enter_context(live_process())
+            state = {'boot': procs.boot_id(), 'pid': pid, 'pid_start': start, 'groups': []}
+        elif case == 'group-live':
+            process = subprocess.Popen(['sleep', '60'], start_new_session=True)
+            later.callback(lambda: (process.kill(), process.wait()))
+            state = ended_state(groups=[(process.pid, procs.start_time(process.pid))])
+        else:
+            state = dict(ended_state(), groups=['not a group'])
+        before = tree(w.folder)
+        outcome = w.retire(state)
+        assert outcome['outcome'] == 'held' and tree(w.folder) == before, outcome
+
+
+def test_the_finalizing_runner_itself_and_a_reboot_are_no_veto(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w:
+        sessions.run_ended({'boot': 'synthetic-earlier-boot', 'pid': os.getpid(), 'pid_start': '1', 'groups': []},
+                           w.folder)
+        own = {'boot': procs.boot_id(), 'pid': os.getpid(), 'pid_start': procs.start_time(os.getpid()), 'groups': []}
+        sessions.run_ended(own, w.folder)  # the runner finalizing its own run
+        path = w.namespace()
+        w.publish_births(w.birth(path))
+        assert w.retire(own)['outcome'] == 'complete'
+
+
+def test_an_ordinary_record_is_retired_as_before_whatever_the_state(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder, installed=False) as w:
+        assert w.retire(None)['outcome'] == 'complete', 'an empty unmarked container needs no run evidence'
+
+
+@pytest.mark.parametrize('field', ['boot', 'creator', 'creator-start', 'owner', 'start', 'netns', 'directories',
+                                   'namespace-name'])
+def test_a_stored_birth_missing_any_identity_holds(monkeypatch, short_test_folder, field):
+    with world(monkeypatch, short_test_folder) as w:
+        path = w.namespace()
+        born = w.birth(path)
+        if field == 'boot':
+            born['boot'] = ''
+        elif field == 'creator':
+            born['creator'] = {'pid': 0, 'start': '1'}
+        elif field == 'creator-start':
+            born['creator'] = {'pid': born['creator']['pid'], 'start': 'later'}
+        elif field == 'owner':
+            born['owner'] = 'NOT-HEX'
+        elif field == 'start':
+            born['start'] = ''
+        elif field == 'netns':
+            born['netns'] = [1, 2]
+        elif field == 'directories':
+            born['directories'] = []
+        else:
+            born['parts'] = ['other-name', 's']
+        assert not servers.complete_birth('/'.join(map(str, born['parts'])), born)
+        w.publish_births(born)
+        before = tree(w.folder)
+        held(w.retire(), 'incomplete')
+        assert tree(w.folder) == before
+
+
+# -- interrupted and concurrent publication ---------------------------------------------------------------------
+
+def test_an_interrupted_publication_writes_nothing_and_its_residue_stays_held(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w, live_process() as server:
+        path = w.namespace(listen=True)
+        creator = (os.getpid(), procs.start_time(os.getpid()))
+        context = dict(registry=str(w.registry), run=RUN, name=w.folder.name)
+        before = w.record()
+
+        def interrupted(*args, **kwargs):
+            raise OSError('synthetic interruption before the record was replaced')
+        with monkeypatch.context() as patch:
+            patch.setattr(servers, 'write_json', interrupted)
+            with pytest.raises(OSError):
+                servers.publish(packet_for(w, path, server), creator, **context)
+        assert w.record() == before, 'nothing published, nothing confirmed'
+        # The records lock was released: the next publication goes through.
+        assert servers.publish(packet_for(w, path, server), creator, **context)['parts'] == [path.name, 's']
+
+
+def test_a_namespace_whose_birth_was_never_published_is_held(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w:
+        w.namespace()  # its drill was cut short before the parent published its birth
+        before = tree(w.folder)
+        held(w.retire(), 'not named by an installed drill birth')
+        assert tree(w.folder) == before
+
+
+def test_concurrent_publications_keep_one_another(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w, contextlib_exit() as later:
+        creator = (os.getpid(), procs.start_time(os.getpid()))
+        context = dict(registry=str(w.registry), run=RUN, name=w.folder.name)
+        packets = []
+        for name, nonce in (('qd-pt-alder', 'a' * 32), ('qd-pt-birch', 'b' * 32)):
+            server = later.enter_context(live_process(nonce=nonce))
+            packets.append(packet_for(w, w.namespace(name, listen=True), server, nonce=nonce))
+        barrier = threading.Barrier(len(packets))
+        results, errors = [], []
+
+        def publish(packet):
+            barrier.wait(5)
+            try:
+                results.append(servers.publish(packet, creator, **context))
+            except Exception as error:
+                errors.append(error)
+        threads = [threading.Thread(target=publish, args=(packet,)) for packet in packets]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        assert errors == [] and len(results) == 2
+        assert sorted(w.record()['servers']) == ['qd-pt-alder/s', 'qd-pt-birch/s']
+
+
+# -- the CI route -------------------------------------------------------------------------------------------------
+
+def test_ci_registers_and_publishes_through_its_trusted_copy_and_explicit_pair(monkeypatch, short_test_folder):
+    import sys
+    import types
+    with world(monkeypatch, short_test_folder) as w, live_process() as server:
+        support = types.ModuleType('_qd_testrun_ci_support')
+        support.servers, support.sessions = servers, sessions
+        monkeypatch.setitem(sys.modules, '_qd_testrun_ci_support', support)
+        context = {'registry': str(w.registry), 'run': RUN}
+        plugin = SimpleNamespace(ci_sessions=SimpleNamespace(context=context))
+        request = SimpleNamespace(config=SimpleNamespace(pluginmanager=SimpleNamespace(
+            get_plugin=lambda name: plugin if name == 'qd-testrun-evidence-recorder' else None)))
+        monkeypatch.delenv(sessions.RECORD_ENV)  # CI never reads the target's registry environment
+        registration = birthmod.Registration(request)
+        assert registration.context == context and registration.servers is servers
+        folder = w.parent / 'qd-drill-ci'
+        folder.mkdir(mode=0o700)
+        descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            token = registration.register(w.parent, folder, descriptor)
+            record = json.loads((w.registry / 'qd-drill-ci.json').read_text())
+            assert token and record['owner'] == token and record[servers.INSTALLED] is True
+            path = folder / 'qd-pt-larch'
+            path.mkdir(mode=0o700)
+            (path / servers.LOCK).write_bytes(NAMESPACE_HEADER)
+            (path / servers.LOCK).chmod(0o600)
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(str(path / 's'))
+            listener.listen(1)
+            try:
+                creator = (os.getpid(), procs.start_time(os.getpid()))
+                packet = dict(version=1, creator={'pid': creator[0], 'start': creator[1]},
+                              server={'pid': server[0], 'start': server[1]}, boot=procs.boot_id(), owner=NONCE,
+                              parts=[path.name, 's'], directories=[identity(path.lstat())],
+                              lock=identity((path / servers.LOCK).lstat()), socket=identity((path / 's').lstat()),
+                              netns=servers.netns())
+                birth = registration.publish(packet, creator, 'qd-drill-ci')
+                assert json.loads((w.registry / 'qd-drill-ci.json').read_text())['servers'] == {'qd-pt-larch/s': birth}
+            finally:
+                listener.close()
+                for name in ('s', servers.LOCK):
+                    (path / name).unlink()
+                path.rmdir()
+                sessions.unmark_empty(descriptor, token)
+        finally:
+            os.close(descriptor)
+            folder.rmdir()
+
+
+def test_without_a_registry_nothing_is_registered_and_no_channel_is_passed(monkeypatch, tmp_path):
+    monkeypatch.delenv(sessions.RECORD_ENV, raising=False)
+    with birthmod.container(tmp_path) as (folder, channel):
+        assert folder.is_dir() and channel is None
+    assert not folder.exists()
+
+
+# -- unreadable processes -----------------------------------------------------------------------------------------
+
+def unreadable(monkeypatch, pid):
+    original = os.listdir
+
+    def listdir(path='.'):
+        if path == f'/proc/{pid}/fd':
+            raise PermissionError(path)
+        return original(path)
+    monkeypatch.setattr(procs.os, 'listdir', listdir)
+
+
+def test_an_unrelated_unreadable_process_is_counted_apart_and_vetoes_nothing(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w, live_process() as (pid, _):
+        path = w.namespace()
+        w.publish_births(w.birth(path))
+        found = []
+        original = procs.holders
+        monkeypatch.setattr(procs, 'holders', lambda *args: found.append(original(*args)) or found[-1])
+        unreadable(monkeypatch, pid)
+        assert w.retire()['outcome'] == 'complete'
+        assert found and found[0]['unread'] >= 1 and found[0]['holders'] == []
+
+
+def test_a_recorded_drill_pid_that_cannot_be_read_holds(monkeypatch, short_test_folder):
+    """The creator's pid is now another process (a different start: the creator has ended), but its descriptors
+    cannot be read, so it cannot be cleared as a holder."""
+    with world(monkeypatch, short_test_folder) as w, live_process() as (pid, start):
+        path = w.namespace()
+        w.publish_births(w.birth(path, creator=(pid, str(int(start) - 1))))
+        unreadable(monkeypatch, pid)
+        before = tree(w.folder)
+        held(w.retire(), 'cannot be inspected')
+        assert tree(w.folder) == before
+
+
+# -- the parent's deadlines ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('case', ['partial-packet', 'idle'])
+def test_the_parent_ends_a_stalled_channel_at_its_deadline(monkeypatch, case):
+    monkeypatch.setattr(birthmod, 'PACKET_SECONDS', 0.3)
+    channel = birthmod.Channel(SimpleNamespace(publish=lambda *a: pytest.fail('nothing is published')),
+                               'qd-drill-larch', lifetime=0.6 if case == 'idle' else 30)
+    peer = socket.socket(fileno=os.dup(channel.child.fileno()))
+    try:
+        channel.started(SimpleNamespace(pid=os.getpid()))
+        if case == 'partial-packet':
+            peer.sendall(b'{"version": 1')  # and no end of line
+        channel.thread.join(5)
+        assert not channel.thread.is_alive(), 'the reader ended at its deadline'
+        assert channel.errors and 'deadline passed' in channel.errors[0]
+        assert (' inside a packet' in channel.errors[0]) is (case == 'partial-packet')
+        assert channel.births == []
+    finally:
+        peer.close()
+        channel.close()

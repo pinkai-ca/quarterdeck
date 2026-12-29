@@ -16,10 +16,14 @@ from pathlib import Path
 import socket
 import tempfile
 import threading
+import time
 
 CHANNEL_VARIABLE = 'QD_DRILL_BIRTH_CHANNEL'  # drill.BIRTH_CHANNEL_VARIABLE, named here apart from the wheel
 PACKET_BYTES = 64 * 1024
 REPLY_BYTES = 200
+PACKET_SECONDS = 30.0  # from a packet's first byte to its end of line, monotonic and total
+REPLY_SECONDS = 10.0  # to send one answer, every partial send included
+LIFETIME_SECONDS = 900.0  # the channel's whole life from the spawn, unless the caller bounds it otherwise
 
 
 class Registration:
@@ -49,8 +53,9 @@ class Registration:
 class Channel:
     """One installed drill's birth channel, from before its spawn to after its exit."""
 
-    def __init__(self, registration: Registration, name: str):
-        self.registration, self.name = registration, name
+    def __init__(self, registration: Registration, name: str, *, lifetime: float = LIFETIME_SECONDS):
+        self.registration, self.name, self.lifetime = registration, name, lifetime
+        self.deadline = None
         self.parent, self.child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.parent.set_inheritable(False)
         self.child.set_inheritable(True)
@@ -71,19 +76,37 @@ class Channel:
         self.child.close()
         self.child_open = False
         self.creator = (process.pid, procs.start_time(process.pid))
+        self.deadline = time.monotonic() + self.lifetime
         self.thread = threading.Thread(target=self.serve, name=f'drill-births-{process.pid}', daemon=True)
         self.thread.start()
 
     def serve(self) -> None:
+        """Read packets until the drill's end closes the channel. Each wait takes only what is left of the channel's
+        total deadline, and once a packet has begun, of that packet's own: a stalled or partial packet ends the
+        channel at its deadline and is kept as a failure, never answered."""
         buffer = b''
+        packet_deadline = None
         while True:
+            limit = self.deadline if packet_deadline is None else min(self.deadline, packet_deadline)
+            left = limit - time.monotonic()
+            if left <= 0:
+                self.errors.append('birth channel deadline passed' + (' inside a packet' if buffer else ''))
+                return
             try:
+                self.parent.settimeout(left)
                 chunk = self.parent.recv(PACKET_BYTES)
+            except TimeoutError:
+                self.errors.append('birth channel deadline passed' + (' inside a packet' if buffer else ''))
+                return
             except OSError as error:
                 self.errors.append(f'birth channel read failed ({type(error).__name__})')
                 return
             if not chunk:
+                if buffer:
+                    self.errors.append('birth channel closed inside a packet')
                 return
+            if not buffer:
+                packet_deadline = time.monotonic() + PACKET_SECONDS
             buffer += chunk
             if len(buffer) > PACKET_BYTES:
                 self.errors.append('birth packet over its bound; channel closed')
@@ -91,6 +114,7 @@ class Channel:
             while b'\n' in buffer:
                 line, _, buffer = buffer.partition(b'\n')
                 self.answer(line)
+                packet_deadline = time.monotonic() + PACKET_SECONDS if buffer else None
 
     def answer(self, line: bytes) -> None:
         try:
@@ -104,8 +128,15 @@ class Channel:
             reply = ('refused: ' + reason)[:REPLY_BYTES].replace('\n', ' ') + '\n'
         else:
             reply = 'confirmed\n'
+        data = memoryview(reply.encode())
+        deadline = time.monotonic() + REPLY_SECONDS
         try:
-            self.parent.sendall(reply.encode())
+            while data:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError('birth answer deadline passed')
+                self.parent.settimeout(left)
+                data = data[self.parent.send(data):]
         except OSError as error:
             self.errors.append(f'birth answer not sent ({type(error).__name__})')
 
@@ -113,6 +144,10 @@ class Channel:
         if self.child_open:
             self.child.close()
             self.child_open = False
+        try:
+            self.parent.shutdown(socket.SHUT_RDWR)  # wakes a reader still waiting, at once
+        except OSError:
+            pass
         if self.thread is not None:
             self.thread.join(seconds)
             if self.thread.is_alive():

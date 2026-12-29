@@ -137,11 +137,38 @@ def anchor_name(record: dict) -> str:
     return name
 
 
-def retire(root: Root, run: str, *, budget=None, before_remove=None) -> dict:
+def run_ended(state, where: Path) -> None:
+    """The whole run has ended, or Refused: a marked installed drill container is retired only then. The run's own
+    recorded evidence (its state.json, as clean's recovery reads it in require_gone): a reboot since the run, or its
+    recorded runner gone and every recorded step group with no live member. Only the current finalizing runner itself,
+    by its exact pid and start, is no veto; nothing else is excepted. Missing evidence holds."""
+    from . import procs
+    if not isinstance(state, dict) or not state.get('boot') or not isinstance(state.get('groups', []), list):
+        raise Refused(f'{where}: the run\'s ended state is not recorded; installed drill container held')
+    if state['boot'] != procs.boot_id():
+        return
+    pid, start = state.get('pid'), state.get('pid_start')
+    if not isinstance(pid, int) or pid <= 0 or not start:
+        raise Refused(f'{where}: the run\'s recorded runner is unknown; installed drill container held')
+    finalizing = pid == os.getpid() and procs.start_time(pid) == str(start)
+    actual = procs.start_time(pid)
+    if not finalizing and (actual == str(start) or actual is None and Path(f'/proc/{pid}').exists()):
+        raise Refused(f'{where}: the run\'s recorded runner is live or uninspectable; installed drill container held')
+    for group in state.get('groups', []):
+        if not isinstance(group, (list, tuple)) or not group or not isinstance(group[0], int):
+            raise Refused(f'{where}: a recorded step group is unreadable; installed drill container held')
+        members = [member for member in procs.group_members(group[0]) if member != os.getpid()]
+        if members or procs.session_groups(group[0]):
+            raise Refused(f'{where}: a recorded step group still has live processes; installed drill container held')
+
+
+def retire(root: Root, run: str, *, budget=None, before_remove=None, state=None) -> dict:
     """Use this run's records only; even reporting never walks a foreign session folder.
 
     ``before_remove``, when given, runs after that session's servers are retired and before its directory
-    is removed. A landing refusal leaves the session; an ordinary failure stays a held entry.
+    is removed. A landing refusal leaves the session; an ordinary failure stays a held entry. ``state``, the run's
+    own recorded state, is what a marked installed drill container's retirement proves the whole run ended by
+    (run_ended); every other record is retired as before, whatever it says.
     """
     entries = []
     budget = budget or owned.Budget()
@@ -188,7 +215,8 @@ def retire(root: Root, run: str, *, budget=None, before_remove=None) -> dict:
                     raise Refused(f'{where}: session filesystem differs; retained')
                 if record.get(servers.INSTALLED) is True:
                     # An installed drill's container: its births came over the drill's channel. No live query, no
-                    # signal and no adoption: retired on the four proved facts, or held.
+                    # signal and no adoption: retired, once the whole run has ended, on the four proved facts, or held.
+                    run_ended(state, where)
                     servers.retire_marked(descriptor, where, record, budget)
                 else:
                     births = servers.legacy(descriptor, where, record, run, budget)
