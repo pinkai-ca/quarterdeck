@@ -142,6 +142,11 @@ def declared_tender(ship: shipmod.Ship) -> shipmod.Ship | None:
         return None
 
 
+def declared_rest(ship: shipmod.Ship) -> bool:
+    """A stopped service can be reported at rest only on a proved direct relationship."""
+    return getattr(ship, 'at_rest', False) is True and declared_tender(ship) is not None
+
+
 def tended_ships(tender: shipmod.Ship) -> dict[str, shipmod.Ship]:
     """Current direct declarations under project/ships that name this tender, by fleet address."""
     project = project_of(tender)

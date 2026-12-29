@@ -298,12 +298,20 @@ def _peer_reading(ship):
     try:
         health_paths = (servicectl.lock_path(runtime), servicectl.legacy_lock_path(runtime),
                         servicectl.heartbeat_path(runtime), servicectl.pass_path(runtime))
+        # A proved ship deliberately left at rest need not have had a first start.
+        resting = getattr(ship, 'at_rest', False) is True
+        if resting:
+            try:
+                runtime.lstat()
+            except FileNotFoundError:
+                return dict(service='service at rest', alerts=[])
         if (runtime.resolve() != runtime or not runtime.is_dir()
                 or any(path.resolve() != path for path in health_paths)):
             raise OSError('unavailable service evidence')
         state = service_state(runtime)
         if state == 'down':
-            return dict(service='service down', alerts=[])
+            # fleet.tended_ships has already proved the direct relationship.
+            return dict(service='service at rest' if resting else 'service down', alerts=[])
         alerts = _peer_publication(ship, servicectl.read_heartbeat(runtime))
         alerts = ([alert for alert in alerts if alert != file_watch.WRITE_FAILURE]
                   if alerts is not None else ['alerts unavailable'])
@@ -354,6 +362,8 @@ def fleet_groups(reading, *, shared=frozenset()):
     if unavailable := reading.get('tended_ships_alert'):
         groups.append(headlines.note(unavailable, unavailable))
     for name, peer in reading.get('tended_ships', {}).items():
+        if peer['service'] == 'service at rest':
+            continue  # still visible in detailed status, including its installed copy reading
         if peer['service'] != 'service ok':
             text = f'{name}: {peer["service"]}'
             groups.append(headlines.note(text, text))
@@ -623,6 +633,12 @@ def service_lead(runtime):
     """Only the live lock and heartbeat establish the service heading."""
     try:
         if not servicectl.alive(runtime):
+            from . import fleet
+            try:
+                if fleet.declared_rest(shipmod.load(runtime.parent)):
+                    return 'service at rest'
+            except (shipmod.ShipError, OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
             return 'SERVICE DOWN'
         beat = servicectl.read_heartbeat(runtime)
         if beat is None or beat[1] < 0:

@@ -89,9 +89,14 @@ def checks(ship: Ship) -> list[Check]:
         fenced = (ship.runtime / ".git").is_dir()
         found.append(Check("runtime fence", fenced, "runtime/ is its own repository" if fenced else "runtime/ is not fenced; qd up fences it"))
         alive = servicectl.alive(ship.runtime)
-        found.append(Check("service", alive, "alive" if alive else "down; qd up starts it"))
+        if not alive and fleet.declared_rest(ship):
+            found.append(Check("service", True, "at rest"))
+        else:
+            found.append(Check("service", alive, "alive" if alive else "down; qd up starts it"))
         if not alive and (reason := shutdown.startup_diagnosis(ship.runtime)):
             found.append(Check("delivery startup", False, reason))
+    elif fleet.declared_rest(ship):
+        found.append(Check("service", True, "at rest"))
     found.append(native_record_check(ship.runtime, declared))
     found.append(accounting_completion_check(ship.runtime))
     if notice := ledger_notice.read(ship):
@@ -373,7 +378,8 @@ def framework_check(ship: Ship) -> Check:
         lines.append('service owns its lock; loaded commit unknown')
         identity_ok = False
     else:
-        lines.append('service down; no running commit observed')
+        state = 'at rest' if fleet.declared_rest(ship) else 'down'
+        lines.append(f'service {state}; no running commit observed')
     if fact and 'instance' in fact and observed is not None:
         identity_ok = observed == {key: fact.get(key) for key in ('commit', 'instance', 'package_digest')}
         if not identity_ok:

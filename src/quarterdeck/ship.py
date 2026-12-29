@@ -395,6 +395,7 @@ class Ship:
     release_verifier: object | None = None  # [release_verifier], the pinned signature verifier and trust root
     local_engines: tuple[LocalEngine, ...] = ()  # [local_engines], opt-in; absent means the watch stays idle
     local_media: LocalMedia | None = None  # [local_media], the reader and card ids; absent holds every restart
+    at_rest: bool = False  # [ship], explicitly expected to have no service while tended
 
     def artifact(self, program: str, digest: str) -> ProgramPin | None:
         for pin in (self.program_pins.get(program), self.program_candidates.get(program)):
@@ -682,6 +683,11 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
     post_index = head.get("post_index", False)
     if type(post_index) is not bool:
         raise ShipError("ship.post_index must be true or false")
+    at_rest = head.get("at_rest", False)
+    if type(at_rest) is not bool:
+        raise ShipError("ship.at_rest must be true or false")
+    if at_rest and "tended_by" not in head:
+        raise ShipError("ship.at_rest requires ship.tended_by")
     pins, candidates = _programs(data.get('programs', {}), folder)
     from .harness.claude_qualification import declaration as qualification_declaration
     from .harness.claude_worker_compaction_trial import declaration as trial_declaration
@@ -717,6 +723,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         local_media=_local_media(data.get("local_media")),
         resting_subscription_hold_unit=_resting_subscription_hold_unit(head.get("resting_subscription_hold_unit")),
         tended_by=_tender_name(head.get("tended_by"), folder),
+        at_rest=at_rest,
         public_title_withheld_terms=_public_title_withheld_terms(head.get("public_title_withheld_terms", [])),
     )
 

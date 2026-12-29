@@ -155,6 +155,23 @@ def test_private_short_line_keeps_independent_peer_health(published_pair, monkey
     assert expected in items and f'mission: {expected}' in items
 
 
+@pytest.mark.parametrize('stale', [False, True])
+def test_tender_publication_tracks_rest_and_its_removal(published_pair, monkeypatch, stale):
+    peer, tender, _, clock = published_pair
+    monkeypatch.setattr(servicectl, 'alive', lambda runtime: runtime != peer.runtime)
+    if stale:
+        clock.wall += 46_000_000_000
+        clock.monotonic += 46_000_000_000
+    argv = ['--ship', str(tender.folder), 'status', '--line']
+    assert 'mission: service down' in presentation.command_line(argv)
+    original = peer.file.read_text()
+    peer.file.write_text(ship.edit(original, 'ship', 'at_rest', True))
+    line = presentation.command_line(argv)
+    assert 'mission' not in line and DISK in line
+    peer.file.write_text(original)
+    assert 'mission: service down' in presentation.command_line(argv)
+
+
 def test_compacted_local_alert_does_not_hide_peer_detail(published_pair):
     _, tender, facts, _ = published_pair
     facts.disks.insert(0, ('x' * 105, 91))

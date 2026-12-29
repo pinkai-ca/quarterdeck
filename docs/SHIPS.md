@@ -174,7 +174,7 @@ The raise then starts the new ship's crew itself, through that ship's own instal
 
 Set `tended_by = "NAME"` in the tended ship's existing `[ship]` table. Use the tender's fleet folder name under the same project's `ships/`, or `office` for the project's real top-level office. Both declarations must be usable, and each folder and declaration must be real. Templates, links, aliases and self-tending are invalid. A disposable ship can form this relationship only with a ship bound to the same owned scratch and project.
 
-The declaration and the tender's availability are two different things. Loading, status and starting a ship check only its own line: a name in the right form, not the ship itself, and no template other than the project's office. They never open the tender's declaration, so a tended ship runs whatever state its tender is in. The routes that add or use the relationship prove it in full: `qd raise` and the declaration edit below refuse a tender they cannot prove before writing anything, and discovery of the ships a tender tends leaves out every relationship it cannot prove.
+The declaration and the tender's availability are two different things. Loading and starting a ship check its own line. A tended ship runs whatever state its tender is in. The routes that add or use the relationship prove it in full: `qd raise` and the declaration edit below refuse a tender they cannot prove before writing anything, and discovery of the ships a tender tends leaves out every relationship it cannot prove.
 
 Write and commit the line through Quarterdeck's own declaration edit, which proves the relationship before it writes, then commits only `ship.toml` in the ship's own repository. A bare `git commit` of a hand edit checks nothing. Run it with the Python of the installed copy that runs the ship, here for a ship at `ships/mine` tended by `office`:
 
@@ -183,6 +183,12 @@ ships/mine/runtime/venv/bin/python -I -c 'from pathlib import Path; from quarter
 ```
 
 Check the row afterwards with `qd --ship ships/mine ls`.
+
+### Mark a tended ship at rest
+
+On the operator's instruction the desk sets `at_rest = true` in the tended ship's `[ship]` table alongside `tended_by`. Use the same declaration edit as above with key `"at_rest"` and boolean value `True`. Clear it with `False` when normal service is expected again. The default is false.
+
+With a proved tender and a stopped service, status and doctor report `at rest`. The tender's alert line omits that ship. Detailed status still includes it. The service check passes during a tended sync. Other failures still count. A running service keeps its live reading. Changing this line neither starts nor stops anything. Stopping the service or disabling boot startup alone leaves the ordinary down alarm in place.
 
 ## Crew commands on a tended ship
 

@@ -362,7 +362,7 @@ def _preferred(group):
 def _short_lead(lead):
     if lead.startswith('service busy') and ': main loop stuck' in lead:
         return 'service busy: main loop stuck'
-    for state in ('SERVICE DOWN', 'service ok', 'service busy', 'service unknown'):
+    for state in ('SERVICE DOWN', 'service at rest', 'service ok', 'service busy', 'service unknown'):
         if lead == state or lead.startswith(state + ' '):
             return state
     return 'service unknown'

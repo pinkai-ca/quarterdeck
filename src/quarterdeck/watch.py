@@ -459,6 +459,13 @@ def service_state(runtime: Path, *, now=None) -> str:
     return f"busy {int(age)}s in {duty}" if age > service.BUSY_SECONDS else "ok"
 
 
+def reported_service(ship: Ship) -> str:
+    """Keep the raw lock and heartbeat reading independent of the display policy."""
+    from . import fleet
+    state = service_state(ship.runtime)
+    return 'at rest' if state == 'down' and fleet.declared_rest(ship) else state
+
+
 class _UnreadSeats:
     """Keep independent readings available when no seat rows can be enumerated."""
 
@@ -512,7 +519,7 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
                          if (paying := ship.pools.get(row.pool)) is not None and paying.paid_by_key
                          for pool in ship.seats[row.name].pools} - active_pools
     usage = [row for row in headline_readings(ship) if row['pool'] not in unused_alternates or row.get('complete')]
-    data = {"service": service_state(ship.runtime), "seats": seat_rows,
+    data = {"service": reported_service(ship), "seats": seat_rows,
             "programs": programs, "programs_error": program_error,
             "check_outcomes": outcomes[0], "check_outcome_errors": outcomes[1],
             "open_orders": [open_order(m) for m in store.all() if m.kind == "order" and store.is_open(m)],
@@ -637,6 +644,8 @@ def render_table(data: dict) -> list[str]:
         rows.append(f"  {detail['seat']}: {' · '.join(detail['holds'])}")
     for name, peer in data.get('tended_ships', {}).items():
         rows.append(f'  {name}: {peer["service"]}')
+        if peer['service'] == 'service at rest' and peer.get('copy'):
+            rows.append(f'    {peer["copy"]}')
         rows.extend(f'    {alert}' for alert in peer['alerts'])
     if relation := data.get('tender_alert'):
         rows.append(f'  {relation}')
@@ -833,7 +842,7 @@ def save_screen(seat: Seat) -> Path:
 
 @dataclass(frozen=True)
 class Facts:
-    service: str  # ok, busy <age>, or down
+    service: str  # ok, busy <age>, down or at rest
     waiting: int
     oldest: int
     blind: int
@@ -1678,7 +1687,7 @@ def _post_fields(ship, store, attempts, post_held, records, latest, waiting, rea
     now = post.now()
     oldest = min(waiting, key=lambda message: message.at, default=None)
     queued = [a for a in records if a.result == "queued" and latest.get(a.message) == 'queued']
-    state = service_state(ship.runtime)
+    state = reported_service(ship)
     resolved = {seat.name: seat for seat in reading.selected if not isinstance(seat, UnresolvedSeat)}
     fleet_reports = []
     from . import render_lend
@@ -1766,7 +1775,7 @@ def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False, curr
     values['grading_panel'] = grading_panel.alerts(reading.ship.runtime, post.now().timestamp())
     from . import tended_access
     values['tended_relations'] = tended_access.relation_alerts(ship)
-    if values['service'] == 'down':
+    if values['service'] in ('down', 'at rest'):
         values['startup_delivery'] = shutdown.startup_diagnosis(reading.ship.runtime)
     for name in _SEAT_LISTS:
         if name == 'overdue_waits':

@@ -2005,7 +2005,7 @@ def cmd_status(args: argparse.Namespace) -> Reading:
             from .ledger_recovery import malformed
             if not malformed(error):
                 raise
-            state = watch.service_state(ship.runtime)
+            state = watch.reported_service(ship)
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
             reason = 'ledger malformed; stop the service, then qd ledger --recover'
             return Reading(dict(service=state, facts=None, error=reason, **fleet,
@@ -2013,7 +2013,7 @@ def cmd_status(args: argparse.Namespace) -> Reading:
                            lambda _: collected_line(lead + ' · ' + reason, publication_age, notes=notes,
                                                     fleet=fleet, gates=gates))
         except (OSError, ValueError, TypeError, KeyError):
-            state = watch.service_state(ship.runtime)
+            state = watch.reported_service(ship)
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
             return Reading(dict(service=state, facts=None, error='status evidence unavailable',
                                 copy_warning=warning, **fleet, **({'file_watches': issues} if issues else {})),
