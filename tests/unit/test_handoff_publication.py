@@ -78,7 +78,8 @@ def test_confirmation_and_split_carriage(posting, marked, repeat):
         assert message.id != previous['handoff'] and current['until'] == previous['until']
     assert message.body == body and post.marked_handoff(w.svc.runtime, message) == marked
     assert w.request.id in result and 'same turn' in result and 'only if no protected work is open' in result
-    assert result.splitlines()[-2:] == [f'Handoff: {message.id}', 'Protected work: none open']
+    assert result.splitlines()[-3:] == [f'Handoff: {message.id}', 'Protected work: none open', 'Handed on: none']
+    assert 'exactly these three lines' in result, 'the clearance in its one-form request\'s own lines'
     assert not any(m.kind == 'report' for m in w.svc.store.replies(w.request))
     assert 'clear_report' not in evidence
     w.source[0].result()
@@ -276,7 +277,7 @@ def test_an_identical_reply_after_a_newer_body_needs_a_new_publication(posting):
     current = state(w)['publication']['handoff']
     assert current not in (original, renewed)
     assert original in again and 'no longer reserved' in again
-    assert again.endswith(f'Handoff: {current}\nProtected work: none open')
+    assert again.endswith(f'Handoff: {current}\nProtected work: none open\nHanded on: none')
     assert compaction.load(w.svc.runtime, w.seat.name)['reserved'] == current
     blocked = w.send('Synthetic original notes')
     assert current in blocked and original not in blocked and 'not posted again' in blocked
@@ -323,7 +324,7 @@ def test_refused_or_stale_copy_allows_one_identical_repost_with_its_own_proof(po
     current = proved[1]['drop']
     assert current != original and proved[1]['turn'] != proved[0]['turn']
     assert delivery_hold.publication(state(w), current)['turn'] == proved[1]['turn']
-    assert again.endswith(f'Handoff: {current}\nProtected work: none open')
+    assert again.endswith(f'Handoff: {current}\nProtected work: none open\nHanded on: none')
     if prior:
         assert state(w)['until'] == prior['until']
     blocked = w.send(body)
@@ -345,7 +346,7 @@ def test_identical_renewal_after_indexed_resume_uses_only_the_nested_publication
     assert prior['handoff'] in again and 'stale launch' in again
     assert renewed['kind'] == delivery_hold.RESUME_KIND and renewed['handoff'] != prior['handoff']
     assert hold['launch'] == prior['launch'] and hold['until'] == prior['until']
-    assert again.endswith(f"Handoff: {renewed['handoff']}\nProtected work: none open")
+    assert again.endswith(f"Handoff: {renewed['handoff']}\nProtected work: none open\nHanded on: none")
     blocked = w.send(body)
     assert renewed['handoff'] in blocked and prior['handoff'] not in blocked
     assert 'current publication' in blocked and 'Protected work' not in blocked and state(w) == hold

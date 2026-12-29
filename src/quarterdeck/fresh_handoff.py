@@ -5,14 +5,21 @@ from dataclasses import dataclass, replace
 import json
 import re
 
-from . import alarms, compaction, idle, keyfile, lifecycle, pending, post, post_dir, program_holds, quota, recovery, relaunch_intent, resting_failover
+from . import alarms, compaction, handoff_refresh, idle, keyfile, lifecycle, pending, post, post_dir, program_holds, quota, recovery, relaunch_intent, resting_failover
 from .harness import resume_target
 from .ship import ShipError
 from .seat import BusyHeld, FreshPreflight, TransitionBusy
 from .tmux import TmuxError
 
 
+# A staged request's subject. The record-size request is in the one form of a request for a crew seat's handoff
+# (handoff_refresh.request_text after record_size_lead, with RECORD_SUBJECT), so qd refresh takes it as its exact
+# request too, and its report is the one form's three lines. Every other staged request (a pool move, a return, a
+# restart that joins one) keeps SUBJECT and its words (_staged_body), and its report is the one line REPORT, as is a
+# record-size request posted before the one form.
 SUBJECT = 'Prepare a conversation handoff'
+RECORD_SUBJECT = handoff_refresh.SUBJECT
+SUBJECTS = (SUBJECT, RECORD_SUBJECT)
 LIMIT = 16 * 1024
 REPORT = re.compile(r'Handoff: (ord-[A-Za-z0-9-]+)')
 
@@ -51,7 +58,8 @@ def load(runtime, name):
         raise ShipError(f'{name}: conversation handoff state invalid')
     if data.get('order') is not None:
         order = compaction.decode(data['order'])
-        if (order.kind, order.sender, order.to, order.subject, order.re) != ('order', post.SHIP, name, SUBJECT, None):
+        if ((order.kind, order.sender, order.to, order.re) != ('order', post.SHIP, name, None)
+                or order.subject not in SUBJECTS):
             raise ShipError(f'{name}: conversation handoff order invalid')
     return data
 
@@ -120,15 +128,15 @@ def resume_unproved(seat, error, *, caller=None, service=None, selected_pool=Non
                    service=service, restart=True, pool=pool, immediate=False, explicit=True, pool_once=pool_once)
 
 
-ASKED_AGAIN = ('You reported protected work open on the earlier request; this asks again, and only this request '
-               'counts now.')
+ASKED_AGAIN = handoff_refresh.ASKED_AGAIN
 LATER = ('Once that work is finished or handed on, post your handoff and report it on this order, as below, in a '
          'later turn; if the ship has asked you again by then, answer only its newest request, since a handoff '
          'reported on an earlier request does not count.')
 
 
-def _request_body(reason, *, again=False):
-    """The ship's request for the seat's handoff: the first ask, or the ask again after its 'Not ready' (_ask_again)."""
+def _staged_body(reason, *, again=False):
+    """A staged request other than the record-size one (a pool move, a return, a restart that joins one): the first ask
+    or the ask again after its 'Not ready' (_ask_again), in its own words, with SUBJECT and the one line REPORT."""
     from .handoff_refresh import NOT_READY
     return (
         f'{reason}. ' + (f'{ASKED_AGAIN} ' if again else '') + 'Update the notes needed to continue your work. '
@@ -141,6 +149,41 @@ def _request_body(reason, *, again=False):
         'order to ship with this one line: Handoff: HANDOFF_ID. Use the ID of the '
         'self-addressed order you just posted. End your turn without starting another task.'
     )
+
+
+def _request_form(reason, *, record, again=False):
+    """(body, subject) of the ship's staged request. RECORD, the record-size request: the one form of a request for a
+    crew seat's handoff (handoff_refresh.request_text after record_size_lead), asked again with ASKED_AGAIN in its lead.
+    After a 'Not ready' the seat waits for a new request, as its fixed words say for a stale handoff, since qd refresh
+    takes exactly one report on a request. Every other staged request keeps its own words (_staged_body)."""
+    if record:
+        return handoff_refresh.request_text(False, handoff_refresh.record_size_lead(reason, again)), RECORD_SUBJECT
+    return _staged_body(reason, again=again), SUBJECT
+
+
+def _one_form(order) -> bool:
+    """The staged request is the record-size request in the one form (its subject), whose report is three lines."""
+    return order.subject == RECORD_SUBJECT
+
+
+def _named(order, report) -> str | None:
+    """The handoff id a handoff report on ORDER names, in ORDER's own form: the one form's three lines
+    (handoff_refresh.crew_statement) on a request in it, and only those; the one line REPORT on any other staged
+    request, as before; None for anything else, which is no handoff word at all."""
+    if _one_form(order):
+        return handoff_refresh.crew_statement(report.body)
+    found = REPORT.fullmatch(report.body.strip())
+    return found[1] if found is not None else None
+
+
+def _statement_refusal(store, seat, order, report) -> str | None:
+    """Why the newest report's statement on a request in the one form does not count, or None: it is read as qd
+    refresh reads it (handoff_refresh._statement: its protected work, and each order handed on open, from the seat to a
+    seat that acknowledged it and is up and settled). A request in another form has no statement to read."""
+    if not _one_form(order):
+        return None
+    _, why = handoff_refresh._statement(report, False, seat.ship, store, seat)
+    return None if why is None else f'its newest report on {order.short} does not count: {why}'
 
 
 @resting_failover.reading_pass()
@@ -218,8 +261,8 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                     data['callers'].append(who)
                 if not stopped and not immediate:
                     if not current:
-                        data['order'] = store.prepare('order', post.SHIP, name, _request_body(reason),
-                                                      subject=SUBJECT).to_json()
+                        body, subject = _request_form(reason, record=record_size)
+                        data['order'] = store.prepare('order', post.SHIP, name, body, subject=subject).to_json()
                     if pool is not None:
                         data.update(pool=pool, explicit_act=explicit)
                         if return_from is not None:
@@ -271,14 +314,14 @@ def _reported_handoff(store, order):
     displaces an earlier handoff, and no earlier report and no other self-order is ever taken in its place."""
     reports = [report for report in store.replies(order)
                if (report.kind, report.sender, report.to) == ('report', order.to, post.SHIP)
-               and (REPORT.fullmatch(report.body.strip()) is not None or _not_ready(report))]
+               and (_named(order, report) is not None or _not_ready(report))]
     if not reports:
         return None
     report = reports[-1]  # replies come oldest first
     if _not_ready(report):
         return report, None
     try:
-        handoff = store.get(REPORT.fullmatch(report.body.strip())[1])
+        handoff = store.get(_named(order, report))
     except ShipError:
         return report, None
     if ((handoff.kind, handoff.sender, handoff.to, handoff.re) == ('order', order.to, order.to, order.id)
@@ -302,8 +345,10 @@ def _proof_now(store, seat, data, order, *, pinned):
     if handoff is None and _not_ready(report):
         return None, None, f'its newest report on {order.short} says its protected work is open'
     if handoff is None:
-        return (None, REPORT.fullmatch(report.body.strip())[1],
+        return (None, _named(order, report),
                 f'the newest handoff report on {order.short} names no open handoff of its own on it')
+    if (why := _statement_refusal(store, seat, order, report)) is not None:
+        return None, handoff.id, why
     if data['record'] is None:
         if pinned:
             return None, handoff.id, f'the record handoff {handoff.short} was asked on was not pinned'
@@ -373,7 +418,8 @@ def _settle_superseded(store, seat, data):
         return
     try:
         order = compaction.decode(raw)
-        if (order.kind, order.sender, order.to, order.subject) != ('order', post.SHIP, seat.name, SUBJECT):
+        if ((order.kind, order.sender, order.to) != ('order', post.SHIP, seat.name)
+                or order.subject not in SUBJECTS):
             return
         if not store.is_open(order):
             return
@@ -587,7 +633,9 @@ def _ask_again(service, seat, data, why):
     of the same request, saved before its immutable post as the first ask is, which replaces the closed one on the
     waiting claim. Its pin, callers, pool and every other part of the claim stay as they are."""
     runtime, name = seat.ship.runtime, seat.name
-    order = service.store.prepare('order', post.SHIP, name, _request_body(data['reason'], again=True), subject=SUBJECT)
+    asked = compaction.decode(data['order'])  # asked again in the form it was first asked in
+    body, subject = _request_form(data['reason'], record=_one_form(asked), again=True)
+    order = service.store.prepare('order', post.SHIP, name, body, subject=subject)
     data['order'] = order.to_json()
     save(runtime, name, data)
     order = _publish_order(service.store, data)
@@ -668,9 +716,11 @@ def _readiness(service, seat, data, order, launched) -> Readiness:
         # Its own word that protected work is open: no counted handoff, and it stays as it is, until the ship asks
         # again (_ask_again) once it has rested after a later turn.
         return Readiness(None, again=_rested_since(seat, report))
-    named = handoff.id if handoff is not None else REPORT.fullmatch(report.body.strip())[1]
+    named = handoff.id if handoff is not None else _named(order, report)
     if handoff is None:
         return Readiness(None, named, NOT_OPEN)
+    if (why := _statement_refusal(service.store, seat, order, report)) is not None:
+        return Readiness(None, named, why)
     if stopped:  # a forecast never reopens a stopped seat
         return Readiness(None, named, 'its observed launch is no longer running')
     if pane is None:

@@ -564,9 +564,9 @@ def successor_only(runtime: Path, store, message: Message) -> bool:
         return True
     if (request.id, request.kind, request.sender, request.to) != (message.re, 'order', SHIP, message.to):
         return False
-    if request.body in (compaction.THRESHOLD_BODY, compaction.LEGACY_THRESHOLD_BODY):
+    if compaction.threshold_form(request):
         return True
-    if request.subject == fresh_handoff.SUBJECT and request.re is None:
+    if request.subject in fresh_handoff.SUBJECTS and request.re is None:
         return True
     try:
         data = compaction.load(runtime, message.to)

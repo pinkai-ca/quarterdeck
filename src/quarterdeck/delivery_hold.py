@@ -322,8 +322,10 @@ def proved(runtime, message, proof, *, clearance=False):
 # -- arming ----------------------------------------------------------------------------------------------------------
 
 def qualifying(runtime, store, message):
-    """(request, owner) for a seat's handoff answering an open order to it that the refresh rule (held_back) or the
-    compaction journal (its own threshold request) owns; else None."""
+    """(request, owner) for a seat's handoff answering an open order to it that the compaction journal (its own
+    threshold request) or the refresh rule (held_back) owns; else None. The journal's own request is read first: in
+    the one form it carries the refresh subject too, and its hold stays the compaction journal's. The ship's
+    record-size request arms no hold, as before it was in the one form: its own staged start keeps the handoff."""
     if message.kind != 'order' or message.sender != message.to or not message.re:
         return None
     try:
@@ -332,10 +334,14 @@ def qualifying(runtime, store, message):
         return None
     if request.kind != 'order' or request.to != message.to:
         return None
+    if _compaction_request(runtime, message.to) == request.id:
+        return request, 'compaction'
     from . import handoff_refresh
+    if handoff_refresh.ship_request(request):
+        return None  # the record-size request (the threshold request is the journal's, above)
     if handoff_refresh.held_back(runtime, store, message):
         return request, 'refresh'
-    return (request, 'compaction') if _compaction_request(runtime, message.to) == request.id else None
+    return None
 
 
 def _compaction_request(runtime, seat) -> str | None:

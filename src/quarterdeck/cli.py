@@ -2235,9 +2235,18 @@ def cmd_post(args: argparse.Namespace) -> str:
             # Only True is confirmation. FILING_PENDING is falsy and is not success.
             outcome = delivery_hold.confirmed(ship.runtime, message, proof)
             if outcome is True:
+                from . import handoff_refresh
+                # The clearance in the request's own form: the one form's three lines, or the two a request in the
+                # form before it asked for (compaction.clearance_handoff).
+                try:
+                    one_form = store.get(message.re).subject == handoff_refresh.SUBJECT
+                except ShipError:
+                    one_form = False
+                lines = (f'Handoff: {message.id}\nProtected work: none open'
+                         + ('\nHanded on: none' if one_form else ''))
                 return (note + f'Handoff {message.id} published. For an explicit fresh start, only if no protected work is open, '
-                        f'post a report to ship on {message.re} in this same turn with exactly these two lines\n'
-                        f'Handoff: {message.id}\nProtected work: none open')
+                        f'post a report to ship on {message.re} in this same turn with exactly these '
+                        f'{"three" if one_form else "two"} lines\n{lines}')
             if outcome is delivery_hold.FILING_PENDING:
                 return note + filing_pending(message)
             return note + publication_unproved(message)

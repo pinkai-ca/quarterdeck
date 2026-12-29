@@ -238,9 +238,12 @@ def not_ready(r):
 
 
 def test_the_request_carries_the_protected_work_rule_and_its_not_ready_line(rowed):
-    body = rowed.order.body
-    assert f"'{handoff_refresh.NOT_READY}'" in body and 'protected work' in body and 'Handoff: HANDOFF_ID' in body
-    assert fresh_handoff.LATER in body and fresh_handoff.ASKED_AGAIN not in body
+    order = rowed.order
+    body = order.body
+    assert (order.subject, handoff_refresh.ship_request(order)) == (handoff_refresh.SUBJECT, 'record-size')
+    assert f"'{handoff_refresh.NOT_READY}'" in body and 'protected work' in body
+    assert body.endswith(handoff_refresh.request_text(False)), 'the one form: the fixed words and their three lines'
+    assert fresh_handoff.LATER not in body and fresh_handoff.ASKED_AGAIN not in body
 
 
 def test_a_later_not_ready_in_the_same_turn_displaces_its_handoff(rowed):
@@ -382,7 +385,8 @@ def test_not_ready_then_the_protected_work_ends_the_ship_asks_again_and_the_late
     r.svc.fresh_handoffs()  # its next proved rest after a later turn
     [first, again] = asked(r)
     assert first == r.order and fresh_handoff.ASKED_AGAIN in again.body and again.re is None
-    assert fresh_handoff.LATER in again.body, 'the renewed request says that only the newest request counts'
+    assert fresh_handoff.LATER not in again.body and handoff_refresh.ship_request(again) == 'record-size'
+    assert again.body.endswith(handoff_refresh.request_text(False)), 'asked again in the same one form'
     data = fresh_handoff.load(r.svc.runtime, 'worker')
     assert compaction.decode(data['order']).id == again.id and data['phase'] == 'waiting'
     r.svc.fresh_handoffs()

@@ -306,8 +306,12 @@ def status(ship, seat_of) -> list[str]:
     return lines
 
 
-def request_text(person: bool) -> str:
-    """The fixed words of the request, posted with subject SUBJECT by whoever takes the step."""
+def request_text(person: bool, lead: str | None = None) -> str:
+    """The one form of a request for a seat's handoff, posted with subject SUBJECT by whoever asks: its fixed words,
+    the protected-work rule, the 'Not ready' answer and the reply lines for its kind. A systems seat's request is the
+    fixed words alone. The ship's own requests for a crew seat (its compaction threshold and its record size) put
+    LEAD, their reason and any ask-again sentence, before the same words, so that each is a request this act takes as
+    its exact request and its report the statement it reads (_statement)."""
     lines = ([f'{kind}: none open | finished' for kind in OFFICE] if person else
              ['Protected work: none open | finished',
               "Handed on: none (or one line 'Handed on: ORDER to SEAT' for each order another seat acknowledged)"])
@@ -320,13 +324,61 @@ def request_text(person: bool) -> str:
            'makes this handoff stale.' if person else '3. End your turn. A later turn makes this handoff stale.')
     end += (' If that happens, leave the handoff open. Do not post another handoff or report on this request. '
             'Wait for a new request, then close the old handoff as directed above.')
-    return ('You are to be started fresh, on a new conversation, once you have answered this and every check has '
+    text = ('You are to be started fresh, on a new conversation, once you have answered this and every check has '
             'passed. Do the three steps below in this same turn, as its last work, and start nothing else. First close '
             'any older handoff of yours with a report to ship, never to yourself: a message to yourself starts a new '
             f'turn. {protected} 1. Post your handoff as an open order to yourself, replying to this order: what you '
             'have in hand and the next steps. Put nothing private in it: no private message, page comment, draft, '
             'account detail or secret. 2. Then report on this order with --to ship with exactly these lines, choosing '
             'one value in each:\nHandoff: <the id of the order you just posted>\n' + '\n'.join(lines) + '\n' + end)
+    return f'{lead.strip()} {text}' if lead and lead.strip() else text
+
+
+# The ship's own requests for a crew seat's handoff put one of these leads before the one form's fixed words, and are
+# known by them exactly (ship_request): the compaction threshold request's fixed sentence, or the record-size request's
+# marker, its reason on one line and, asked again after a 'Not ready', ASKED_AGAIN.
+THRESHOLD_LEAD = 'Compaction threshold reached.'
+RECORD_SIZE_LEAD = 'Record size:'
+ASKED_AGAIN = ('You reported protected work open on the earlier request; this asks again, and only this request '
+               'counts now.')
+
+
+def record_size_lead(reason, again=False) -> str:
+    """The record-size request's lead: its marker, its reason on one line, and ASKED_AGAIN when it asks again."""
+    reason = ' '.join(str(reason).split()).rstrip('.')
+    return f'{RECORD_SIZE_LEAD} {reason}.' + (f' {ASKED_AGAIN}' if again else '')
+
+
+def ship_request(order) -> str | None:
+    """Which of the ship's own requests for a crew seat's handoff in the one form ORDER is, by its sender, subject and
+    exact shape: 'threshold' (THRESHOLD_LEAD and the fixed crew words, nothing else) or 'record-size' (record_size_lead
+    and the same words); else None, whatever other words stand before the fixed ones. Each is an exact request of this
+    act; neither is the general refresh request that a manual fresh start selects (current_refresh_request), so a
+    systems seat's request and the explicit selection read exactly what they read before the ship asked in this form."""
+    if (order.kind, order.sender, order.subject, order.re) != ('order', post.SHIP, SUBJECT, None):
+        return None
+    body = order.body if isinstance(order.body, str) else ''
+    fixed = request_text(False)
+    if body == request_text(False, THRESHOLD_LEAD):
+        return 'threshold'
+    shape = (rf'{re.escape(RECORD_SIZE_LEAD)} [^\n]*[^\s.\n]\.(?: {re.escape(ASKED_AGAIN)})? {re.escape(fixed)}')
+    return 'record-size' if re.fullmatch(shape, body) else None
+
+
+def crew_statement(body) -> str | None:
+    """The handoff id a crew report names in the one form's lines (request_text), read for their form alone: the Handoff
+    line, a Protected work line of none open or finished, and 'Handed on: none' or one or more Handed on lines in the
+    fixed form. Whether it counts is _statement's, which reads the ship's records; None where the form is not this."""
+    lines = [line.strip() for line in body.strip().split('\n')] if isinstance(body, str) else []
+    first = HANDOFF.fullmatch(lines[0]) if lines else None
+    if first is None or len(lines) < 3:
+        return None
+    if not lines[1].startswith('Protected work: ') or lines[1][16:] not in STATES:
+        return None
+    handed = lines[2:]
+    if handed != ['Handed on: none'] and not all(HANDED.fullmatch(line) for line in handed):
+        return None
+    return first[1]
 
 
 def names_handoff(body) -> bool:
@@ -630,13 +682,14 @@ def _handoff_origin(runtime, seat, launch, store, order, handoff, *, owner='refr
 
 
 def current_refresh_request(store, name, launched):
-    """The latest general refresh request to this launch, including one closed by the seat's report."""
+    """The latest general refresh request to this launch, including one closed by the seat's report; never one of the
+    ship's own threshold or record-size requests (ship_request), which their own journals own."""
     if launched is None:
         return None
     since = datetime.fromisoformat(launched.at)
     return max((order for order in store.for_seat(name)
                 if (order.kind, order.to, order.subject) == ('order', name, SUBJECT)
-                and order.sender != name and order.at >= since),
+                and order.sender != name and order.at >= since and not ship_request(order)),
                key=lambda order: (order.at, order.id), default=None)
 
 
@@ -1069,7 +1122,7 @@ def _reports_for_handoff(store, order, handoff, reports, *, threshold=False):
                 reference = None
         elif threshold:
             # The first line alone cannot separate a malformed or conflicting clearance.
-            reference = compaction.clear_report_handoff(report)
+            reference = compaction.clearance_handoff(report, order)
         elif match := HANDOFF.fullmatch(line):
             reference = match[1]
         else:
@@ -1101,7 +1154,7 @@ def _threshold_report(store, seat, order, handoff, held, reports):
     if len(reports) != 1 or (reports[0].sender, reports[0].to) != author:
         return None, 'its threshold request needs exactly one report from the seat to ship clearing protected work'
     report = reports[0]
-    reference = compaction.clear_report_handoff(report)
+    reference = compaction.clearance_handoff(report, order)
     try:
         named = store.get(reference) if reference else None
     except ShipError:

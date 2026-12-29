@@ -431,18 +431,27 @@ def test_human_refusal_requires_explicit_fresh_and_carries_open_handoff(running,
     assert handoff.body in r.launches[-1][-1] and seat.launched().resume is None
 
 
+def report_body(order, named):
+    """The seat's handoff report on a staged ORDER, in that order's own form: the one form's three lines on the
+    record-size request (fresh_handoff.RECORD_SUBJECT), the one line on every other staged request."""
+    if order.subject == fresh_handoff.RECORD_SUBJECT:
+        return f'Handoff: {named}\nProtected work: none open\nHanded on: none'
+    return f'Handoff: {named}'
+
+
 def report_handoff(r, order):
     s = r.seat
     r.svc.attempts.close(r.svc.attempts.open(order, s.name, s.launched().pane, s.launched().pid, s.launched().at),
                          'delivered')
     r.source.begin('Made-up handoff preparation', s.spec.model, 'high')
     handoff = r.svc.store.new('order', s.name, s.name, 'Made-up notes to carry in full', re=order.id)
-    r.svc.store.new('report', s.name, post.SHIP, f'Handoff: {handoff.id}', re=order.id)
+    r.svc.store.new('report', s.name, post.SHIP, report_body(order, handoff.id), re=order.id)
     return handoff
 
 
 def handoff_orders(r):
-    return [m for m in r.svc.store.for_seat(r.seat.name) if m.subject == fresh_handoff.SUBJECT]
+    return [m for m in r.svc.store.for_seat(r.seat.name)
+            if m.sender == post.SHIP and m.subject in fresh_handoff.SUBJECTS]
 
 
 def test_live_crew_handoff_is_durable_bound_and_waits_for_report_and_turn_end(running, monkeypatch):
@@ -470,7 +479,7 @@ def test_live_crew_handoff_is_durable_bound_and_waits_for_report_and_turn_end(ru
     assert result.disposition == 'already-staged'
     [order] = handoff_orders(r)
     unrelated = r.svc.store.new('order', s.name, s.name, 'Made-up unrelated handoff')
-    r.svc.store.new('report', s.name, post.SHIP, f'Handoff: {unrelated.id}', re=order.id)
+    r.svc.store.new('report', s.name, post.SHIP, report_body(order, unrelated.id), re=order.id)
     r.svc.fresh_handoffs()
     assert s.launched() == before
     handoff = report_handoff(r, order)
@@ -541,7 +550,7 @@ def report_shape(r, order, record):
     r.svc.attempts.close(r.svc.attempts.open(order, s.name, launched.pane, launched.pid, launched.at), 'delivered')
     record.begin('Made-up handoff preparation', s.spec.model, 'high')
     handoff = r.svc.store.new('order', s.name, s.name, 'Made-up notes to carry in full', re=order.id)
-    r.svc.store.new('report', s.name, post.SHIP, f'Handoff: {handoff.id}', re=order.id)
+    r.svc.store.new('report', s.name, post.SHIP, report_body(order, handoff.id), re=order.id)
     record.end('Made-up final response')
     return handoff
 
@@ -797,7 +806,7 @@ def test_staged_move_rechecks_after_an_unlocked_usage_read(running, monkeypatch,
             attempts.close(attempts.open(handoff, s.name, before.pane, before.pid, before.at), 'delivered')
             store.new('report', s.name, post.SHIP, 'Made-up notes superseded', re=handoff.id)
             replacement = store.new('order', s.name, s.name, 'Made-up replacement notes', re=order.id)
-            store.new('report', s.name, post.SHIP, f'Handoff: {replacement.id}', re=order.id)
+            store.new('report', s.name, post.SHIP, report_body(order, replacement.id), re=order.id)
             record.end('Made-up replacement is ready')
             return replacement
         if during == 'destination':

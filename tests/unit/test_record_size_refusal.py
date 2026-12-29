@@ -24,7 +24,7 @@ from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
 
 from .test_cross_program_failover import running, usage  # noqa: F401
-from .test_restart_resume_target import handoff_orders, report_handoff
+from .test_restart_resume_target import handoff_orders, report_body, report_handoff
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -111,7 +111,7 @@ def renew(r, *, names=None):
     that NAMES another order), then ends."""
     r.source.begin('Synthetic renewal input', r.seat.spec.model, 'high')
     handoff = r.svc.store.new('order', 'worker', 'worker', 'Synthetic renewed notes to carry in full', re=r.order.id)
-    r.svc.store.new('report', 'worker', post.SHIP, f'Handoff: {names or handoff.id}', re=r.order.id)
+    r.svc.store.new('report', 'worker', post.SHIP, report_body(r.order, names or handoff.id), re=r.order.id)
     r.source.end('Synthetic renewal reply')
     return handoff
 
@@ -451,7 +451,7 @@ GAP_REFUSALS = {
     'a later turn': lambda r, handoff: (later_turn(r), handoff.id,
                                         f'handoff {handoff.short} no longer counts: the seat took input after it'),
     'an invalid newest report': lambda r, handoff: (
-        r.svc.store.new('report', 'worker', post.SHIP, f'Handoff: {r.order.id}', re=r.order.id), r.order.id,
+        r.svc.store.new('report', 'worker', post.SHIP, report_body(r.order, r.order.id), re=r.order.id), r.order.id,
         f'the newest handoff report on {r.order.short} names no open handoff of its own on it'),
 }
 

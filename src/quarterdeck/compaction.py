@@ -567,9 +567,27 @@ THRESHOLD_BODY = (
     '"Protected work: none open" or "Protected work: finished". If protected work is still open or '
     'you cannot tell, do not give that clearance. End your turn and let the outside controller choose the break. '
     + THRESHOLD_READINESS)
+# The threshold request the ship posts now is the one form (handoff_refresh.request_text, with its subject) after its
+# fixed reason (handoff_refresh.THRESHOLD_LEAD), so that qd refresh takes it as its exact request and the seat's one
+# report as its statement. The two bodies above are the forms posted before it, with no subject, still read as the
+# ship's threshold requests (threshold_form), each with its two-line clearance (clearance_handoff).
 ATTESTATION_BODY = ('Ready at a natural break for request {request}, open handoff {handoff}. '
                     'I attest no review, signature or landing is half done; I will finish this turn '
                     'without starting another task.')
+
+
+def threshold_body() -> str:
+    """The words of the ship's threshold request in the one form: its fixed reason, then the fixed crew words."""
+    from .handoff_refresh import THRESHOLD_LEAD, request_text
+    return request_text(False, THRESHOLD_LEAD)
+
+
+def threshold_form(message) -> bool:
+    """Whether MESSAGE's subject and words are a threshold request's: the one form with its subject, or one of the
+    two forms posted before it, with no subject. Who sent it and to whom are its callers' to check."""
+    from .handoff_refresh import SUBJECT
+    return ((message.subject, message.body) == (SUBJECT, threshold_body())
+            or (message.subject is None and message.body in (THRESHOLD_BODY, LEGACY_THRESHOLD_BODY)))
 
 
 def _id_of(message) -> bool:
@@ -588,22 +606,46 @@ def _request(name, data):
             and _systems_form(name, request)):
         return request  # its systems seat's request, committed in place of a lapsed reservation (lapse_commit)
     if (request is None or request.kind != 'order' or request.sender != post.SHIP or request.to != name
-            or request.re is not None or request.body not in (THRESHOLD_BODY, LEGACY_THRESHOLD_BODY)
-            or not _id_of(request)
-            or (request.subject, request.due, request.speed) != (None, None, None)):
+            or request.re is not None or not threshold_form(request) or not _id_of(request)
+            or (request.due, request.speed) != (None, None)):
         return None
     return request
 
 
-def clear_report_handoff(message) -> str | None:
-    """The handoff named by a report in the manual threshold clearance form."""
-    if message.kind != 'report' or message.to != post.SHIP or not message.re:
-        return None
-    lines = message.body.strip().splitlines()
+def _cleared(lines) -> str | None:
+    """The handoff named by two clearance lines: 'Handoff: HANDOFF' and a Protected work line of none open or
+    finished."""
     if len(lines) != 2 or lines[1] not in ('Protected work: none open', 'Protected work: finished'):
         return None
     first = re.fullmatch(r'Handoff: (ord-[A-Za-z0-9-]+)', lines[0])
     return first[1] if first else None
+
+
+def clearance_handoff(message, request) -> str | None:
+    """The handoff a report clears on REQUEST, a threshold request, on the threshold's own routes (its clearance arm
+    and its explicit fresh start), or None. On a request in the one form (its subject): the one form's three lines with
+    'Handed on: none', or the two clearance lines these routes always took. On a request in a form posted before it:
+    those two lines alone, as before. A statement that names work handed on clears no threshold route, and qd refresh
+    reads none of this: it takes the one form's three lines alone, checking each order handed on
+    (handoff_refresh._statement)."""
+    from .handoff_refresh import SUBJECT
+    if request.subject == SUBJECT:
+        return clear_report_handoff(message)
+    if message.kind != 'report' or message.to != post.SHIP or not message.re:
+        return None
+    return _cleared(message.body.strip().splitlines())
+
+
+def clear_report_handoff(message) -> str | None:
+    """The handoff named by a report in either threshold clearance form, read without its request: the two clearance
+    lines, or the one form's three with 'Handed on: none'. The post path binds such reports to their posting turn
+    (delivery_hold); which clearance counts on a given request is clearance_handoff's."""
+    if message.kind != 'report' or message.to != post.SHIP or not message.re:
+        return None
+    lines = message.body.strip().splitlines()
+    if len(lines) == 3 and lines[2] == 'Handed on: none':
+        lines = lines[:2]
+    return _cleared(lines)
 
 
 def refusal(name, data, message) -> str | None:
@@ -863,7 +905,8 @@ def observe(seat, data, record, reading, launched):
 def threshold(seat, data):
     runtime = seat.ship.runtime
     if data.get('request') is None:
-        message = post.Store(runtime).prepare('order', post.SHIP, seat.name, THRESHOLD_BODY)
+        from .handoff_refresh import SUBJECT
+        message = post.Store(runtime).prepare('order', post.SHIP, seat.name, threshold_body(), subject=SUBJECT)
         data['request'] = message.to_json()
         data['protocol_requests'].append(message.id)
         data['intents'].append(message.to_json())
@@ -1480,7 +1523,7 @@ def clearance_still_proved(seat, data, record, reading) -> str | None:
         return POSTING_UNPROVED
     if request is None:
         return GATE_WORD
-    clean, filed = _clean_reports(store, seat.name, request, handoff, clear_report_handoff)
+    clean, filed = _clean_reports(store, seat.name, request, handoff, lambda report: clearance_handoff(report, request))
     if len(clean) != 1 or filed != 1:
         return DUPLICATE
     if clean[0] != report:
@@ -1542,7 +1585,7 @@ def unreadable_clearance(seat, data, store) -> None:
         return
     try:
         handoff = store.get(data['reserved'])
-        clean, filed = _clean_reports(store, seat.name, request, handoff, clear_report_handoff)
+        clean, filed = _clean_reports(store, seat.name, request, handoff, lambda report: clearance_handoff(report, request))
         evidence = delivery_hold.publication(delivery_hold.load(seat.ship.runtime, seat.name), handoff.id)
     except (ShipError, OSError):
         return
@@ -1577,7 +1620,7 @@ def clearance_arm(seat, data, record, reading, store) -> None:
         return
     if digest(handoff.to_json()) != data.get('handoff_digest') or not open_self_handoff(store, seat.name, handoff):
         return
-    clean, filed = _clean_reports(store, seat.name, request, handoff, clear_report_handoff)
+    clean, filed = _clean_reports(store, seat.name, request, handoff, lambda report: clearance_handoff(report, request))
     if not clean:
         return
     seen = data.get('clearance') if isinstance(data.get('clearance'), dict) else {}
@@ -1821,8 +1864,9 @@ def manual_ready_refusal(seat, data, store, selected, screen, *, read_only=False
         return 'threshold-not-reserved'
     report = decode(intent['report'])
     if intent.get('form') == 'clearance':
-        # Armed by the seat's own two-line clearance (clearance_arm): its words name this reserved handoff exactly.
-        if clear_report_handoff(report) not in (handoff.id, handoff.short) or handoff.id != data.get('reserved'):
+        # Armed by the seat's own clearance in its request's form (clearance_arm): its words name this reserved
+        # handoff exactly.
+        if clearance_handoff(report, order) not in (handoff.id, handoff.short) or handoff.id != data.get('reserved'):
             return 'report-refused'
     elif refusal(seat.name, data, report):
         return 'report-refused'
@@ -1913,11 +1957,11 @@ def _ending_launch(seat):
 
 
 def _compaction_requests(store, name, data):
-    """Every compaction threshold request this seat was asked: the journal's own, and the ship's by its exact body, of
-    this form or the legacy one."""
+    """Every compaction threshold request this seat was asked: the journal's own, and the ship's by its exact subject
+    and words, of the one form or a form posted before it (threshold_form)."""
     asked = set(data['protocol_requests']) if data else set()
     asked |= {m.id for m in store.all() if (m.kind, m.sender, m.to) == ('order', post.SHIP, name)
-              and m.body in (THRESHOLD_BODY, LEGACY_THRESHOLD_BODY)}
+              and threshold_form(m)}
     return asked
 
 

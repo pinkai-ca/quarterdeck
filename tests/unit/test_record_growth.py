@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import fresh_handoff, headlines, human_wake, post, record_growth, record_owner, server_recovery, trusted_files, watch
+from quarterdeck import fresh_handoff, handoff_refresh, headlines, human_wake, post, record_growth, record_owner, server_recovery, trusted_files, watch
 from quarterdeck.harness import get, record_file
 from quarterdeck.ship import ShipError
 
@@ -772,8 +772,9 @@ def test_warning_uses_the_real_service_handoff_entry(running, monkeypatch, live,
         assert orders == [] and episode is None and 'For information' in notice.body
     elif live:
         [order] = orders
-        assert order.kind == 'order' and order.subject == fresh_handoff.SUBJECT
-        assert 'Update the notes' in order.body and detail in order.body
+        assert order.kind == 'order' and order.subject == fresh_handoff.RECORD_SUBJECT
+        assert order.body.startswith(handoff_refresh.RECORD_SIZE_LEAD) and detail in order.body
+        assert handoff_refresh.ship_request(order) == 'record-size'
         assert episode['phase'] == 'waiting' and episode['launch']['at'] == launch.at
     else:
         assert orders == [] and episode is None
