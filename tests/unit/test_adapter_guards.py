@@ -235,11 +235,26 @@ def test_direct_interrupt_never_keys_a_human_session(editor, monkeypatch):
 
 
 def test_direct_interrupt_refuses_when_the_launch_changes_after_the_check(editor, monkeypatch):
+    """The launch changes at the event the test names: once the interrupt check has passed, before the key. Every read
+    before that event, however many the door makes (its capture witness reads the launch around each frame), sees the
+    checked launch; every read after it sees the new one."""
     door = guarded(editor, monkeypatch, WORKING)
-    launches = iter([editor.launch, SimpleNamespace(**{**vars(editor.launch), "pid": editor.launch.pid + 1})])
-    editor.seat.launched = lambda: next(launches)
+    later = SimpleNamespace(**{**vars(editor.launch), "pid": editor.launch.pid + 1})
+    current = {"launch": editor.launch, "checked": False}
+    editor.seat.launched = lambda: current["launch"]
+    check = door.harness.interrupt_obstruction
+
+    def checked(state, screen):
+        reason = check(state, screen)
+        if reason is None:  # the check passed: the launch changes now
+            current.update(launch=later, checked=True)
+        return reason
+
+    monkeypatch.setattr(door.harness, "interrupt_obstruction", checked)
     assert door.interrupt() == "launch changed before interrupt; no key sent"
     assert editor.terminal.submitted == []
+    checks = [seen for seen in door.harness.seen if seen[0] == "interrupt"]
+    assert current["checked"] and checks == [("interrupt", WORKING)]
 
 
 def test_direct_interrupt_rereads_and_ignores_an_older_working_frame(editor, monkeypatch):

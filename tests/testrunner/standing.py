@@ -210,6 +210,11 @@ CLAUDE_ONLY_GROUPS = {
         'tests/integration/test_pr_screen.py',
         'tests/integration/test_hand_screen_records.py',
     ),
+    # Claude-owned: the synthetic enforcement of the optional adapter guards, mandatory at every signature on Claude.
+    # It lies in tests/unit, so a fast lane's directory covers it, as it covers every unit file, and appends nothing.
+    'Adapter guards on Claude': (
+        'tests/unit/test_adapter_guards.py',
+    ),
 }
 CLAUDE_ONLY = tuple(path for group in CLAUDE_ONLY_GROUPS.values() for path in group)
 COVERAGE = ('selected', 'covered', 'partial', 'omitted', 'absent')

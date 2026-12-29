@@ -13,6 +13,7 @@ from tests.testrunner.layout import Refused
 
 TOP = Path(__file__).resolve().parents[2]
 OTHER = 'tests/unit/test_other.py'
+GUARDS = 'tests/unit/test_adapter_guards.py'  # the Claude-owned adapter guards, standing on Claude alone
 HELPER_OR_ALIAS = ('tests/integration/test_lock_first_busy_waits.py', 'tests/unit/test_delivery_store_append.py')
 
 
@@ -40,8 +41,8 @@ def test_every_direct_caller_is_standing_in_exactly_one_set():
     found = callers()
     assert len(found) == 43
     every = standing.FILES + standing.SERVICE_CHANGED + standing.CLAUDE_ONLY
-    assert found <= set(every) and len(set(every)) == len(every) == 79  # each in exactly one set
-    assert len(standing.FILES) == 71 and len(standing.SERVICE_CHANGED) == 3 and len(standing.CLAUDE_ONLY) == 5
+    assert found <= set(every) and len(set(every)) == len(every) == 80  # each in exactly one set
+    assert len(standing.FILES) == 71 and len(standing.SERVICE_CHANGED) == 3 and len(standing.CLAUDE_ONLY) == 6
     assert set(HELPER_OR_ALIAS) <= set(standing.FILES) | set(standing.SERVICE_CHANGED)  # ordinary, not Claude-only
     callers_group = standing.GROUPS['Delivery callers']
     assert list(standing.GROUPS)[-1] == 'Delivery callers' and len(callers_group) == 34
@@ -59,6 +60,20 @@ def test_the_audit_itself_is_ordinary_standing_and_leaves_the_three_laws_first()
     assert audit in select(OTHER)[0]['targets']
 
 
+def test_the_adapter_guards_stand_on_claude_alone_and_a_fast_lane_covers_them():
+    """The sixth Claude-only file: mandatory with --claude-standing on a named run, never added to an ordinary one,
+    and covered by a fast lane's own tests/unit directory, so neither appended there nor counted as ordinary."""
+    assert standing.CLAUDE_ONLY_GROUPS['Adapter guards on Claude'] == (GUARDS,) and standing.CLAUDE_ONLY[-1] == GUARDS
+    assert GUARDS not in standing.FILES + standing.SERVICE_CHANGED + standing.PENDING_CHANGED
+    selected, record = select(OTHER)
+    assert GUARDS not in selected['targets'] and GUARDS in record['omitted']
+    selected, record = select(OTHER, claude=True)
+    assert selected['targets'][-1] == GUARDS and GUARDS in record['selected']
+    for claude in (False, True):
+        fast, record = select(claude=claude, lane='fast')
+        assert GUARDS not in fast['targets'] and GUARDS in record['covered']
+
+
 def test_by_default_the_claude_only_files_are_never_added_and_are_recorded_as_omitted():
     selected, record = select(OTHER)
     assert selected['targets'] == [OTHER, *standing.ordinary(TOP)]
@@ -74,10 +89,13 @@ def test_the_switch_adds_them_last_and_records_them_selected():
     assert record['included'] is True and record['selected'] == list(standing.CLAUDE_ONLY)
     assert standing.claude_line(record) == ('Claude-only standing files: selected by --claude-standing: '
                                             + ', '.join(standing.CLAUDE_ONLY))
+    # A fast lane's directories already cover a Claude-only unit file: it is recorded covered and never appended.
     fast, record = select(claude=True, lane='fast')
-    assert fast['targets'][-len(standing.CLAUDE_ONLY):] == list(standing.CLAUDE_ONLY)
+    beyond = [p for p in standing.CLAUDE_ONLY if not any(p.startswith(d + '/') for d in standing.FAST_DIRS)]
+    within = [p for p in standing.CLAUDE_ONLY if p not in beyond]
+    assert fast['targets'][-len(beyond):] == beyond and not set(within) & set(fast['targets'])
     assert standing.fast_selectors(fast['targets'])
-    assert record['selected'] == list(standing.CLAUDE_ONLY)
+    assert record['selected'] == beyond and record['covered'] == within == [GUARDS]
 
 
 @pytest.mark.parametrize('item', ['tests/integration', 'tests', standing.CLAUDE_ONLY[0]])
@@ -249,8 +267,11 @@ def test_a_slow_caller_named_explicitly_is_selected_whatever_the_rule(project):
 def test_old_fast_receipts_and_the_slow_integration_caller_read():
     slow = [p for p in standing.SERVICE_CHANGED if p.startswith('tests/integration/')]
     usual = [p for p in standing.FILES if p.startswith('tests/integration/')]
+    claude = [p for p in standing.CLAUDE_ONLY if p.startswith('tests/integration/')]  # the five a receipt can name
     assert standing.fast_selectors([*standing.FAST_DIRS, *usual])
-    assert standing.fast_selectors([*standing.FAST_DIRS, *usual, *slow, *standing.CLAUDE_ONLY])
+    assert standing.fast_selectors([*standing.FAST_DIRS, *usual, *slow, *claude])
+    assert len(claude) == 5 and GUARDS not in claude  # a receipt from before the sixth still reads the same way
+    assert not standing.fast_selectors([*standing.FAST_DIRS, *usual, *slow, *claude, GUARDS])  # never appended
 
 
 # --- the queue settlement and look tests, by whether the target's pending.py may have changed --------------------------
