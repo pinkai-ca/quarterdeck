@@ -195,13 +195,18 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                     data['callers'].append(who)
                 if not stopped and not immediate:
                     if not current:
+                        from .handoff_refresh import NOT_READY
                         body = (
                             f'{reason}. Update the notes needed to continue your work. '
-                            f'Post an open order to yourself replying to this order with your handoff '
+                            'If protected work of yours is open and you can neither finish it nor hand it on in this '
+                            'turn, post no handoff: report on this order to ship with the one line '
+                            f"'{NOT_READY}', and end your turn; once it is finished or handed on, post your handoff "
+                            'and report it on this same order, as below, in a later turn. '
+                            f'Otherwise post an open order to yourself replying to this order with your handoff '
                             f'and subject "Conversation handoff". Leave the handoff open for the next conversation. '
-                            'When nothing is half done, report on this order to ship with this one line: '
-                            'Handoff: HANDOFF_ID. Use the ID of the self-addressed order you just posted. '
-                            'End your turn without starting another task.'
+                            'When no protected work of yours is left unfinished or not handed on, report on this '
+                            'order to ship with this one line: Handoff: HANDOFF_ID. Use the ID of the '
+                            'self-addressed order you just posted. End your turn without starting another task.'
                         )
                         data['order'] = store.prepare('order', post.SHIP, name, body, subject=SUBJECT).to_json()
                     if pool is not None:
@@ -241,17 +246,26 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
         return FreshHandoffResult('held', f'{name}: the conversation handoff is held. {error}')
 
 
+def _not_ready(report) -> bool:
+    """The report is the seat's own word that its protected work is open: the request's one line for it."""
+    from .handoff_refresh import NOT_READY
+    return report.body.strip() == NOT_READY
+
+
 def _reported_handoff(store, order):
-    """The seat's newest handoff report to ship on ORDER and the handoff it names: (report, handoff), or (report, None)
-    where that handoff is not the seat's own open order on ORDER posted between the two, or None before any report.
-    The newest report decides, on every staged route: a renewal replaces every earlier report, and no earlier report
-    and no other self-order is ever taken in its place."""
+    """The seat's newest word to ship on ORDER, a handoff report or its 'Not ready' line, and the handoff a handoff
+    report names: (report, handoff), or (report, None) where it names no open order of the seat's own on ORDER posted
+    between the two or where the newest word is 'Not ready' (_not_ready), or None before either. The newest word
+    decides, on every staged route, within one turn too: a renewal replaces every earlier report, a later 'Not ready'
+    displaces an earlier handoff, and no earlier report and no other self-order is ever taken in its place."""
     reports = [report for report in store.replies(order)
                if (report.kind, report.sender, report.to) == ('report', order.to, post.SHIP)
-               and REPORT.fullmatch(report.body.strip()) is not None]
+               and (REPORT.fullmatch(report.body.strip()) is not None or _not_ready(report))]
     if not reports:
         return None
     report = reports[-1]  # replies come oldest first
+    if _not_ready(report):
+        return report, None
     try:
         handoff = store.get(REPORT.fullmatch(report.body.strip())[1])
     except ShipError:
@@ -274,6 +288,8 @@ def _proof_now(store, seat, data, order, *, pinned):
     if result is None:
         return None, None, f'no handoff was reported on {order.short}'
     report, handoff = result
+    if handoff is None and _not_ready(report):
+        return None, None, f'its newest report on {order.short} says its protected work is open'
     if handoff is None:
         return (None, REPORT.fullmatch(report.body.strip())[1],
                 f'the newest handoff report on {order.short} names no open handoff of its own on it')
@@ -519,6 +535,29 @@ def _stale(state, handoff, report) -> bool:
             or (last is not None and last.started is not None and last.started > report.at))
 
 
+REFUSED = 'its provider refused this conversation'
+UNFINISHED = 'an earlier start of it is not finished'
+
+
+def _acts_hold(seat) -> str | None:
+    """The ship's own acts for the seat that hold a staged start whatever its handoff proves, in their own fixed words,
+    as the counted act's lifecycle hold reads them (handoff_refresh.lifecycle_hold): a conversation its provider
+    refused, whose own route (refusal) starts it without the refused message; an earlier start cut short, whose intent
+    a plain staged start's section would otherwise write over (relaunch_intent.section writes over it unless
+    automatic); a request the seat filed still open; and its compaction journal's hold. A journal that cannot be read
+    raises, and the service's seat guard holds. Recovery and a lifecycle request are held before this (_can_prepare),
+    and the write bound at the start's preflight (Seat._preflight_fresh), each in its own words."""
+    from . import handoff_refresh, refusal
+    runtime, name = seat.ship.runtime, seat.name
+    launch = refusal.launch_key(seat)
+    if launch is not None and launch in [event.get('launch')
+                                         for event in refusal.conversations(refusal.load(runtime, name))]:
+        return REFUSED
+    if relaunch_intent.pending(seat):
+        return UNFINISHED
+    return handoff_refresh.open_caller_request(runtime, name) or handoff_refresh.compaction_hold(runtime, name)
+
+
 def _unresolved_task(state) -> bool:
     """The record's own evidence of an unresolved task row: its queue error names the task notification queue left
     unresolved (idle.OWN_WATCH_NOTICE), and carries no marker that is not waiting input (idle.unlifted_queue_error).
@@ -549,6 +588,8 @@ def _readiness(service, seat, data, order, launched) -> Readiness:
     if result is None:
         return Readiness(None)
     report, handoff = result
+    if handoff is None and _not_ready(report):
+        return Readiness(None)  # its own word that protected work is open: no counted handoff, and it stays as it is
     named = handoff.id if handoff is not None else REPORT.fullmatch(report.body.strip())[1]
     if handoff is None:
         return Readiness(None, named, NOT_OPEN)
@@ -558,6 +599,8 @@ def _readiness(service, seat, data, order, launched) -> Readiness:
         return Readiness(None, named, 'its window cannot be identified')
     if pending.active(seat):
         return Readiness(None, named, 'a delivery to it is not settled')
+    if (acted := _acts_hold(seat)) is not None:
+        return Readiness(None, named, acted)
     if data['record'] is None and data.get('record_size'):
         return Readiness(None, named, UNPINNED)  # a record-size request's handoff needs its record pinned (_proof_now)
     if data['record'] is not None and _current_record(seat) != data['record']:

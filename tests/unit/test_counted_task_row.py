@@ -4,25 +4,29 @@ it with the row, as it lifts what waits in the program. Only that: the lift need
 record's own unresolved task evidence. An unlifted queue error, named work, an input of unknown standing, an error form,
 an unrecorded completion, the box, a stale handoff and a missing report each still hold. The counted handoff is the
 seat's own affirmative witness that its protected work is finished or handed on, so no open order's text is read: a
-seat that reports protected work open has none and stays, and a structured act of the ship's own for the seat (a
-delivery not settled) still holds a counted one.
+seat that reports protected work open has none and stays, its latest word standing even within one turn, and the
+ship's own acts for the seat still hold a counted one, each through the whole route: a delivery not settled, a
+conversation its provider refused, an earlier start cut short, a request it filed still open, its compaction hold, and
+the write bound at the start's preflight.
 
 Generated stand-ins only (test_record_size_refusal's staged seat over a synthetic record): no live seat, program,
 account or tmux server is touched, and no message text of any seat is used.
 """
 
 from dataclasses import dataclass, replace
+import json
 from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import fresh_handoff, handoff_refresh, idle, post
+from quarterdeck import fresh_handoff, handoff_refresh, idle, post, post_dir, refusal, relaunch_intent, write_bound
 from quarterdeck.harness.claude_admission import GROUPED_HOLD
 from quarterdeck.harness.types import Screen, State, Tokens, Turn
 
 from .test_cross_program_failover import running, usage  # noqa: F401
-from .test_record_size_refusal import later_turn, reported, shown, staged, stale_words, told  # noqa: F401
+from .test_record_size_refusal import in_the_gap, later_turn, reported, shown, staged, stale_words, told  # noqa: F401
+from .test_restart_resume_target import report_handoff
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -221,3 +225,125 @@ def test_every_other_dimension_holds_after_the_recheck(more, dimension):
 @pytest.mark.parametrize('error', [None, 'unknown queue operation', GROUPED_HOLD, f'{ROW} + {GROUPED_HOLD}'])
 def test_only_the_records_unresolved_task_row_is_evidence(error):
     assert not fresh_handoff._unresolved_task(replace(counted_state(), queue_error=error))
+
+
+# -- the request's protected-work rule and the seat's latest word ----------------------------------------------------
+
+
+def not_ready(r):
+    return r.svc.store.new('report', 'worker', post.SHIP, handoff_refresh.NOT_READY, re=r.order.id)
+
+
+def test_the_request_carries_the_protected_work_rule_and_its_not_ready_line(rowed):
+    body = rowed.order.body
+    assert f"'{handoff_refresh.NOT_READY}'" in body and 'protected work' in body and 'Handoff: HANDOFF_ID' in body
+
+
+def test_a_later_not_ready_in_the_same_turn_displaces_its_handoff(rowed):
+    r = rowed
+    report_handoff(r, r.order)  # its handoff and its report, then in the same turn its later word
+    not_ready(r)
+    r.source.end('Synthetic final reply')
+    r.shape = task_row()
+    r.svc.fresh_handoffs()
+    assert not r.launches and shown(r.svc) is None and told(r) == []
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'waiting'
+
+
+def test_after_not_ready_a_handoff_reported_on_the_request_in_a_later_turn_counts_and_starts_once(rowed):
+    r = rowed
+    r.source.begin('Synthetic preparing input', r.seat.spec.model, 'high')
+    not_ready(r)
+    r.source.end('Synthetic preparing reply')
+    r.svc.fresh_handoffs()
+    assert not r.launches
+    handoff = reported(r)  # asked again on the same request, in a later turn: its newest word now
+    r.shape = task_row()
+    r.svc.fresh_handoffs()
+    started_once(r, handoff)
+
+
+def test_a_not_ready_in_the_gap_is_refused_at_the_final_read(rowed, monkeypatch):
+    r = rowed
+    handoff = reported(r)
+    r.shape = task_row()
+    done = in_the_gap(r, monkeypatch, lambda: not_ready(r))
+    r.svc.fresh_handoffs()
+    assert done and not r.launches
+    words = refused(handoff, f'its newest report on {r.order.short} says its protected work is open')
+    assert words in (shown(r.svc) or ''), shown(r.svc)
+    [notice] = told(r)
+    assert notice.body.startswith(words)
+
+
+# -- the ship's own acts hold a counted handoff over the task row, through the whole route ---------------------------
+
+
+def held_by(r, why):
+    handoff = r.counted
+    words = refused(handoff, why)
+    assert not r.launches and words in (shown(r.svc) or ''), shown(r.svc)
+    [notice] = told(r)
+    assert notice.body.startswith(words)
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'waiting'
+
+
+@pytest.fixture
+def counted(rowed):
+    rowed.counted = reported(rowed)
+    rowed.shape = task_row()
+    return rowed
+
+
+def test_a_refused_conversation_holds_and_is_left_to_its_own_route(counted):
+    r = counted
+    refusal.save(r.svc.runtime, 'worker', [{'stage': 'held', 'launch': refusal.launch_key(r.seat), 'record': 'x',
+                                            'turn': None, 'code': None, 'words': '', 'quarantined': [],
+                                            'notices': [], 'reason': 'synthetic'}])
+    r.svc.fresh_handoffs()
+    held_by(r, fresh_handoff.REFUSED)
+
+
+def test_an_earlier_start_cut_short_holds_the_plain_staged_start_and_its_intent_is_left_as_it_was(counted):
+    r = counted
+    assert fresh_handoff.load(r.svc.runtime, 'worker').get('return_from') is None, 'the plain staged route'
+    post_dir.ensure_directory(relaunch_intent.folder(r.svc.runtime))
+    target = relaunch_intent.path(r.svc.runtime, 'worker')
+    owner = dict(version=1, pid=999999999, start='synthetic-start', token='synthetic-owner', device=1, inode=1)
+    target.write_text(json.dumps(dict(version=1, seat='worker', kind='relaunch', resume=False,
+                                      at=post.now().isoformat(), phase=relaunch_intent.RELAUNCHING, owner=owner,
+                                      before=r.seat.launched().at)) + '\n')  # what a start cut short leaves
+    before = target.read_bytes()
+    r.svc.fresh_handoffs()
+    held_by(r, fresh_handoff.UNFINISHED)
+    assert target.read_bytes() == before
+    r.svc.fresh_handoffs()
+    assert not r.launches and len(told(r)) == 1, 'held on every pass, told once, never started twice'
+
+
+@pytest.mark.parametrize('reader, why', [
+    ('open_caller_request', 'a request it filed is still open'),
+    ('compaction_hold', 'a compaction fresh start of it is claimed or unresolved'),
+])
+def test_an_open_requested_start_and_the_compaction_hold_each_hold(counted, monkeypatch, reader, why):
+    r = counted
+    asked = []
+
+    def holding(runtime, name, **kwargs):
+        asked.append(name)
+        return why
+
+    monkeypatch.setattr(handoff_refresh, reader, holding)
+    r.svc.fresh_handoffs()
+    assert asked == ['worker']
+    held_by(r, why)
+
+
+def test_the_write_bound_refuses_at_the_starts_preflight_in_its_own_words(counted, monkeypatch):
+    r = counted
+    words = 'stopped at its write bound (synthetic); held: qd up worker lifts it'
+    monkeypatch.setattr(write_bound, 'reason', lambda runtime, name: words if name == 'worker' else None)
+    pane = r.live['pane']
+    r.svc.fresh_handoffs()
+    assert not r.launches and r.live['pane'] is pane, 'refused before anything of the old launch ended'
+    assert any(m.sender == post.SHIP and words in m.body for m in r.svc.store.for_seat('worker'))
