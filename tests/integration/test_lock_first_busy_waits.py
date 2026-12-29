@@ -9,7 +9,6 @@ post, key or provider; every tmux server is the test's own.
 from __future__ import annotations
 
 from pathlib import Path
-import threading
 import time
 
 import pytest
@@ -18,7 +17,8 @@ from quarterdeck import cli, idle, post, quota, refusal, request_queue, ship_loc
 from quarterdeck import ship as shipmod
 from quarterdeck.seat import BusyHeld, TransitionBusy
 from quarterdeck.service import REQUEST_BUSY, Service
-from .test_lock_first_admission import BOUND, DIRECT, NOTHING_ENDED, Holder, fresh, ship_for, start_with_open_work
+from .lock_waits import BOUND, SHORT, Sender, busy_cli, on_contention
+from .test_lock_first_admission import DIRECT, NOTHING_ENDED, Holder, fresh, ship_for, start_with_open_work
 from .waiting import wait_for
 from tests.sender import at_terminal, seat_named
 
@@ -28,6 +28,12 @@ FRESH_HELD = ('its post is busy for the moment, so nothing was ended; the next p
               'is still due')
 RETURN_HELD = ('return to fake held: its post is busy for the moment, so nothing was ended; the next pass tries again '
                'if the return is still due')
+
+
+@pytest.fixture(autouse=True)
+def short_pass(monkeypatch):
+    assert post.PASS_WAIT == 1
+    monkeypatch.setattr(post, 'PASS_WAIT', SHORT)
 
 
 def _cli(monkeypatch, ship, tmux):
@@ -158,17 +164,22 @@ def test_a_group_post_with_one_busy_member_waits_that_hold_and_files_each_copy_o
     svc = _service(ship, tmux, monkeypatch)
     try:
         holder = Holder(ship.runtime, 'worker-1')
-        threading.Timer(5.0, holder.release).start()
-        out, took = _qd(capsys, 'post', 'order', '--from', 'desk', '--to', 'reviewers', 'Made-up group order')
-        assert out.startswith('Posted ') and took < 10
-        def both():
-            svc.file_drops()
-            svc.groups()
-        took = _pass(svc, both)  # the service's own copies: one deadline per save, the hold's length here
+        try:
+            out, took = _qd(capsys, 'post', 'order', '--from', 'desk', '--to', 'reviewers', 'Made-up group order')
+            assert out.startswith('Posted ') and took < 10
+
+            def both():
+                svc.file_drops()
+                svc.groups()
+
+            # A group's own save must wait beyond the service pass's ordinary share.
+            with on_contention(ship.runtime, 'worker-1', holder.release, after=post.PASS_WAIT):
+                took = _pass(svc, both)
+        finally:
+            holder.release()
         copies = _stored(ship, 'Made-up group order')
-        print(f'\nGROUP pass with one member held 5 s: {took:.1f} s')
         assert sorted(m.to for m in copies) == ['captain', 'worker-1'], [(m.id, m.to) for m in copies]
-        assert 4.0 < took < 5 + 2 * post.PASS_WAIT + 5, took
+        assert post.PASS_WAIT <= took < 10 + 2 * post.PASS_WAIT, took
         _pass(svc, both)
         assert len(_stored(ship, 'Made-up group order')) == 2, 'each copy is filed once'
         assert not list(post._hold_dir(ship.runtime).glob('*.json')), 'no hold names the busy post as a refusal'
@@ -186,30 +197,52 @@ def test_several_service_saves_in_one_pass_wait_one_hold_not_one_each(drydock, t
     ship = ship_for(drydock, 'crew')
     store = post.Store(ship.runtime)
     holder = Holder(ship.runtime, 'worker-1')
-    threading.Timer(5.0, holder.release).start()
-    began = time.monotonic()
-    with post.service_pass():
-        for n in range(3):
-            store.new('report', post.SHIP, 'worker-1', f'Made-up notice {n}')
-    took = time.monotonic() - began
-    print(f'\nTHREE service saves to a seat held 5 s, one pass: {took:.1f} s')
-    assert 4.0 < took < 10.0, took
+    try:
+        began = time.monotonic()
+        with post.service_pass(), on_contention(ship.runtime, 'worker-1', holder.release, after=post.PASS_WAIT):
+            for n in range(3):
+                store.new('report', post.SHIP, 'worker-1', f'Made-up notice {n}')
+        assert post.PASS_WAIT <= time.monotonic() - began < 10
+    finally:
+        holder.release()
     assert [len(_stored(ship, f'Made-up notice {n}')) for n in range(3)] == [1, 1, 1]
 
 
 def test_one_deadline_covers_every_party_of_a_save(drydock, tmux, monkeypatch):
-    monkeypatch.setattr(post, 'POST_WAIT', 3.0)
+    assert post.POST_WAIT == 90
+    monkeypatch.setattr(post, 'POST_WAIT', 3 * SHORT)
     ship = ship_for(drydock, 'crew')
+    store = post.Store(ship.runtime)
+    order = store.new('order', 'captain', 'worker-1', 'Made-up opening order')
     holders = [Holder(ship.runtime, 'worker-1'), Holder(ship.runtime, 'captain')]
     try:
         began = time.monotonic()
         with pytest.raises(ship_locks.Busy):
-            post.Store(ship.runtime).new('order', 'captain', 'worker-1', 'Made-up order between two held seats')
-        took = time.monotonic() - began
+            store.new('order', 'captain', 'worker-1', 'Made-up order between two held seats')
+        assert post.POST_WAIT <= time.monotonic() - began < 5
+
+        # An order takes only its recipient. A closing report really takes both parties. Spend part of
+        # its deadline on captain, then check the remaining budget at the still-held worker.
+        waits, held = [], ship_locks.held
+
+        def observe(lock, what, **kwargs):
+            if lock.parent.name == 'admission':
+                waits.append((what, kwargs['wait']))
+                if what == 'captain: post admission':
+                    # Release on entry to the first lock, before its own clock starts. Even a long
+                    # deschedule here must be charged to the shared deadline.
+                    holders[1].release()
+            return held(lock, what, **kwargs)
+
+        monkeypatch.setattr(ship_locks, 'held', observe)
+        with pytest.raises(ship_locks.Busy, match='worker-1: post admission'):
+            store.new('report', 'worker-1', 'captain', 'Made-up closing report', re=order.id)
+        assert [what for what, _ in waits] == ['captain: post admission', 'worker-1: post admission']
+        assert 0 <= waits[1][1] < waits[0][1] <= post.POST_WAIT
+        assert store.is_open(order) and not _stored(ship, 'Made-up closing report')
     finally:
         for holder in holders:
             holder.release()
-    assert 2.5 < took < 5.0, f'two held parties waited {took:.1f} s: one deadline, not one each'
     assert not _stored(ship, 'Made-up order between two held seats'), 'never called sent unless saved'
 
 
@@ -373,44 +406,49 @@ def test_inside_its_transition_a_route_waits_for_no_other_post(drydock, tmux, mo
 from .test_down_proves_end import lingering  # noqa: E402,F401  (the stand-in program that is slow to end)
 
 
-def test_a_post_during_a_slow_ending_restart_waits_out_the_hold_and_is_saved_once(lingering, monkeypatch):
-    """The old program takes about 3 s to end. A save to that seat from another process, begun once the restart
-    holds the post, waits until the new launch is recorded and is saved exactly once."""
-    import subprocess
-    import sys
+def test_a_post_during_a_slow_ending_restart_waits_out_the_hold_and_is_saved_once(lingering, monkeypatch, request):
+    """Keep the old program alive through the first observation. The sender waits for the new launch."""
     from quarterdeck import seat as seatmod
-    monkeypatch.setattr(seatmod, 'PROCESS_END_SECONDS', 0.3)
+    monkeypatch.setattr(seatmod, 'PROCESS_END_SECONDS', SHORT)
     monkeypatch.setattr(seatmod, 'RELAUNCH_END_SECONDS', 20.0)
     w = lingering
     old = w.start(conversation=True)
-    marks, real_admit, real_recorded = {}, seatmod.Seat._admit_transition, seatmod.Seat._launch_recorded
-    poster = []
+    real_admit, real_recorded = seatmod.Seat._admit_transition, seatmod.Seat._launch_recorded
+    real_wait = seatmod.wait_for_end
+    poster, events, launches = [], [], []
 
     def admit(self):
         real_admit(self)
-        if 'held' in marks:
-            return  # a nested call of the same transition: already owned
-        marks['held'] = time.monotonic()
-        poster.append(subprocess.Popen([sys.executable, '-c', (
-            'import sys, time; from pathlib import Path; from quarterdeck import post\n'
-            'began = time.monotonic()\n'
-            'm = post.Store(Path(sys.argv[1])).new("order", "desk", "captain", "Made-up order during a slow end")\n'
-            'print(m.id, round(time.monotonic() - began, 1), flush=True)'), str(w.ship.runtime)],
-            stdout=subprocess.PIPE, text=True))
-        threading.Timer(3.0, w.allow_exit).start()
+        if not poster:
+            poster.append(Sender(request, w.ship.runtime, 'desk', 'captain', 'Made-up order during a slow end'))
+            events.append('contended')
+
+    def wait(pid, start, seconds):
+        if pid == old.pid and seconds != SHORT:
+            assert events == ['contended', 'still alive']
+            wait_for(w.waiting.exists, BOUND)
+            assert poster[0].process.poll() is None
+            w.allow_exit()
+        ended = real_wait(pid, start, seconds)
+        if pid == old.pid:
+            events.append('ended' if ended else 'still alive')
+        return ended
 
     def recorded(self):
+        launches.append(time.monotonic())
+        events.append('launch recorded')
+        assert poster[0].process.poll() is None
         real_recorded(self)
-        marks.setdefault('released', time.monotonic())
+
     monkeypatch.setattr(seatmod.Seat, '_admit_transition', admit)
     monkeypatch.setattr(seatmod.Seat, '_launch_recorded', recorded)
+    monkeypatch.setattr(seatmod, 'wait_for_end', wait)
     w.seat.restart()
-    out = poster[0].communicate(timeout=BOUND)[0].split()
-    hold = marks['released'] - marks['held']
-    print(f'\nSLOW END: post held {hold:.1f} s; the other process waited {out[1]} s, then saved {out[0]}')
+    message_id, saved = poster[0].saved()
+    assert saved >= launches[0]
+    assert events == ['contended', 'still alive', 'ended', 'launch recorded']
     assert w.seat.is_up and w.seat.launched().pid != old.pid
-    assert hold > 2.5 and float(out[1]) > 2.0, (hold, out)
-    assert [m.id for m in _stored(w.ship, 'Made-up order during a slow end')] == [out[0]]
+    assert [m.id for m in _stored(w.ship, 'Made-up order during a slow end')] == [message_id]
 
 
 def test_the_hands_route_ends_nothing_on_a_busy_post_and_starts_fresh_once_it_is_free(drydock, tmux):
@@ -431,7 +469,7 @@ def test_the_hands_route_ends_nothing_on_a_busy_post_and_starts_fresh_once_it_is
     qd = [str(Path(sys.executable).parent / 'qd'), 'fresh', 'hand-1']
     holder = Holder(ship.runtime, 'hand-1')
     try:
-        busy = subprocess.run(qd, env=env, capture_output=True, text=True, timeout=BOUND)
+        busy = busy_cli(qd, env)
         after = fresh(ship, 'hand-1', tmux)
         assert after.launched() == old and after.is_up
     finally:
@@ -596,7 +634,7 @@ def test_qd_up_of_a_down_seat_with_a_kept_launch_ends_on_the_whole_direct_line(d
     qd = [str(Path(sys.executable).parent / 'qd'), 'up', 'worker-1']
     holder = Holder(ship.runtime, 'worker-1')
     try:
-        busy = subprocess.run(qd, env=env, capture_output=True, text=True, timeout=BOUND)
+        busy = busy_cli(qd, env)
         assert fresh(ship, 'worker-1', tmux).launched() == old, 'the kept launch is as it was'
     finally:
         holder.release()

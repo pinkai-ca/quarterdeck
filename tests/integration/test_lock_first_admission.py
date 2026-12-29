@@ -1,18 +1,19 @@
 """Lock first: a relaunch takes the seat's post admission before it ends anything, and a busy admission ends nothing.
 
-The same file runs on main and here. Each case is its own drydock copy on a private tmux server, with the stand-in
-program and a real process holding the seat's post admission before the route begins: on main, the route ends the
-old program and then refuses at its carriage, the seat left down; here, the route refuses first, with the old pane,
-program, launch and trusted files exactly as they were. Stand-ins only: no real seat, queue, post, key or provider.
+Each case has its own drydock and private tmux server. A separate process holds admission before the route
+begins. The old pane, program, launch and trusted files must survive refusal intact. All seats are synthetic.
 """
 
 from __future__ import annotations
 
+import ast
 from datetime import timedelta
 from pathlib import Path
 import hashlib
+import inspect
 import subprocess
 import sys
+from textwrap import dedent
 import threading
 import time
 
@@ -24,12 +25,12 @@ from quarterdeck import ship as shipmod
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
+from .lock_waits import BOUND, SHORT, Sender, busy_cli, on_contention
 from .test_launch_lifecycle import process_identity, windows
 from .waiting import wait_for
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
-BOUND = 120  # seconds for a command or an awaited event to happen at all; never a measure of speed
 HOLD = '''import sys
 from pathlib import Path
 from quarterdeck import post
@@ -129,7 +130,7 @@ def run_route(route, seat, ship, tmux, monkeypatch):
 
 @pytest.mark.parametrize('route', ROUTES)
 def test_a_busy_post_ends_nothing(drydock, tmux, monkeypatch, route):
-    monkeypatch.setattr(ship_locks, 'WAIT', 2.0)  # the bounded wait, shortened; one case below keeps the real 30 s
+    monkeypatch.setattr(ship_locks, 'WAIT', SHORT)
     ship = ship_for(drydock, 'failover' if route == 'service failover' else ('desk' if route == 'desk restart' else 'crew'))
     name = 'desk' if route == 'desk restart' else 'worker-1'
     seat = fresh(ship, name, tmux)
@@ -157,7 +158,55 @@ def test_a_busy_post_ends_nothing(drydock, tmux, monkeypatch, route):
         pass
 
 
-def test_the_real_bound_ends_nothing_for_the_whole_wait(drydock, tmux):
+def _production_bounds():
+    """Pin the unscaled defaults separately from the proof that the real caller waits out its bound."""
+    from quarterdeck import cli, credential, handoff_refresh, program_rollout
+
+    assert ship_locks.WAIT == inspect.signature(ship_locks.held).parameters['wait'].default == 30
+    assert post.HANDOFF_LOCK_WAIT == handoff_refresh.POST_LIMIT == lifecycle.WAIT_SECONDS == credential.DOWN_WAIT == 30
+    assert post.POST_WAIT == 90 and post.PASS_WAIT == 1
+    assert post._bounded('worker-1', None) == (30, None)
+    with lifecycle.explicit():
+        assert lifecycle.explicit_wait() == 30
+    for caller in (post.admission, post.own_admission, seatmod.Seat._own_transition_post):
+        assert inspect.signature(caller).parameters['wait'].default is None
+
+    # Audit the entire CLI, including commands outside the four subprocess examples. The lifecycle claim
+    # delegates to its owner. Waiting for a tended ship to be quiet is independent of admission.
+    tree = ast.parse(inspect.getsource(cli))
+    overrides = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = ast.unparse(node.func)
+            if func == 'post.admission':
+                assert len(node.args) == 2 and not node.keywords
+            for kw in node.keywords:
+                if kw.arg == 'wait':
+                    overrides.append((func, ast.unparse(kw.value)))
+            assert func not in ('post.shared_limit', 'ship_locks.held', 'post.own_admission')
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+            assert node.attr not in ('WAIT', 'WAIT_SECONDS', 'POST_LIMIT', 'POST_WAIT')
+    assert sorted(overrides) == [('lifecycle.claim', 'lifecycle.explicit_wait()'), ('tended_sync.run', 'args.wait')]
+
+    # Follow the two claims through their adapters. An omitted or locally chosen bound changes this list.
+    def waits(source, name):
+        body = ast.parse(dedent(source))
+        return [[ast.unparse(kw.value) for kw in call.keywords if kw.arg in ('wait', None)]
+                for call in ast.walk(body) if isinstance(call, ast.Call) and ast.unparse(call.func) == name]
+
+    assert waits(inspect.getsource(program_rollout.launch_scope), '_claim') == [['ship_locks.WAIT']]
+    assert waits(inspect.getsource(seatmod.Seat._admit_transition), 'self._own_transition_post') == [[]]
+    assert waits(inspect.getsource(seatmod.Seat._own_transition_post), 'post.own_admission') == [['wait']]
+    assert waits(inspect.getsource(post.Store.write), 'self._admitted') == [['POST_WAIT']]
+    assert waits(inspect.getsource(post.Store._admitted), 'admission') == [['left']]
+    assert waits(inspect.getsource(post._held), 'ship_locks.held') == [['seconds']]
+    attempts = waits(inspect.getsource(post.Attempts._locked), 'ship_locks.held')
+    assert attempts == [['ship_locks.WAIT if wait is None else wait']]
+
+
+def test_the_real_bound_ends_nothing_for_the_whole_wait(drydock, tmux, monkeypatch):
+    _production_bounds()
+    monkeypatch.setattr(ship_locks, 'WAIT', SHORT)
     ship = ship_for(drydock, 'crew')
     seat = fresh(ship, 'worker-1', tmux)
     start_with_open_work(seat)
@@ -182,8 +231,11 @@ def test_a_post_released_before_the_limit_lets_the_restart_go_on(drydock, tmux, 
     start_with_open_work(seat)
     old = seat.launched()
     holder = Holder(ship.runtime, 'worker-1')
-    threading.Timer(1.0, holder.release).start()
-    proof = fresh(ship, 'worker-1', tmux).restart()
+    try:
+        with on_contention(ship.runtime, 'worker-1', holder.release):
+            proof = fresh(ship, 'worker-1', tmux).restart()
+    finally:
+        holder.release()
     after = fresh(ship, 'worker-1', tmux)
     assert after.is_up and after.launched().pid != old.pid and 'resumed' in proof, proof
     after.down()
@@ -191,7 +243,7 @@ def test_a_post_released_before_the_limit_lets_the_restart_go_on(drydock, tmux, 
 
 def test_ownership_is_this_transition_alone(drydock, tmux, monkeypatch):
     """Another thread, another seat, or no lifecycle claim: no owner; the lock is taken (and waited for) as always."""
-    monkeypatch.setattr(ship_locks, 'WAIT', 0.5)
+    monkeypatch.setattr(ship_locks, 'WAIT', SHORT)
     ship = ship_for(drydock, 'crew')
     runtime = ship.runtime
     with lifecycle.claim(runtime, 'worker-1'):
@@ -219,10 +271,10 @@ def test_ownership_is_this_transition_alone(drydock, tmux, monkeypatch):
         seat._admit_transition()
 
 
-def test_a_post_sent_while_the_transition_holds_admission_is_saved_once(drydock, tmux, monkeypatch):
+def test_a_post_sent_while_the_transition_holds_admission_is_saved_once(drydock, tmux, monkeypatch, request):
     """A message posted to the seat while its relaunch holds admission waits, then is saved exactly once: carried in
     the new opening or left open for delivery, never lost and never twice."""
-    monkeypatch.setattr(ship_locks, 'WAIT', 30.0)
+    assert ship_locks.WAIT == 30
     ship = ship_for(drydock, 'crew')
     seat = fresh(ship, 'worker-1', tmux)
     start_with_open_work(seat)
@@ -230,20 +282,13 @@ def test_a_post_sent_while_the_transition_holds_admission_is_saved_once(drydock,
     posted = {}
 
     def up(self, *args, **kwargs):  # the new launch decision, admission held: another process posts now
-        done = subprocess.Popen([sys.executable, '-c', (
-            'import sys; from pathlib import Path; from quarterdeck import post\n'
-            'm = post.Store(Path(sys.argv[1])).new("order", "captain", "worker-1", "A made-up late order")\n'
-            'print(m.id, flush=True)'), str(ship.runtime)], stdout=subprocess.PIPE, text=True)
-        time.sleep(1.0)
-        posted['waiting'] = done.poll() is None
-        try:
-            return real_up(self, *args, **kwargs)
-        finally:
-            posted['process'] = done
+        posted['sender'] = Sender(request, ship.runtime, 'captain', 'worker-1', 'A made-up late order')
+        posted['launch'] = time.monotonic()
+        return real_up(self, *args, **kwargs)
     monkeypatch.setattr(seatmod.Seat, '_up', up)
     fresh(ship, 'worker-1', tmux).restart()
-    message_id = posted['process'].communicate(timeout=BOUND)[0].strip()
-    assert posted['waiting'], 'the post waited while the transition held admission'
+    message_id, saved = posted['sender'].saved()
+    assert saved >= posted['launch']
     stored = [m for m in post.Store(ship.runtime).all() if m.body == 'A made-up late order']
     assert len(stored) == 1 and stored[0].id == message_id, stored
     fresh(ship, 'worker-1', tmux).down()
@@ -318,7 +363,7 @@ def _locked(seat, call):
 
 @pytest.mark.parametrize('route', sorted(FURTHER))
 def test_each_further_route_ends_nothing_on_a_busy_post(drydock, tmux, monkeypatch, route):
-    monkeypatch.setattr(ship_locks, 'WAIT', 2.0)
+    monkeypatch.setattr(ship_locks, 'WAIT', SHORT)
     ship = ship_for(drydock, 'failover')
     seat = fresh(ship, 'worker-1', tmux)
     start_with_open_work(seat)
@@ -377,9 +422,12 @@ def test_an_admission_holder_that_dies_frees_the_post(drydock, tmux, monkeypatch
     seat = fresh(ship, 'worker-1', tmux)
     start_with_open_work(seat)
     holder = Holder(ship.runtime, 'worker-1')
-    threading.Timer(1.0, holder.process.kill).start()  # the holder ends without releasing anything itself
-    proof = fresh(ship, 'worker-1', tmux).restart()
-    holder.process.wait(timeout=BOUND)
+    try:
+        with on_contention(ship.runtime, 'worker-1', holder.process.kill):
+            proof = fresh(ship, 'worker-1', tmux).restart()
+        assert holder.process.wait(timeout=BOUND) < 0  # the holder died without releasing the lock
+    finally:
+        holder.release()
     assert 'resumed' in proof and fresh(ship, 'worker-1', tmux).is_up, proof
     fresh(ship, 'worker-1', tmux).down()
 
@@ -398,7 +446,7 @@ def test_the_cli_says_nothing_was_ended(drydock, tmux, command):
     env.update(QD_SHIP=str(ship.folder), QD_TMUX_SOCKET=tmux.socket)
     qd = Path(sys.executable).parent / 'qd'
     try:
-        done = subprocess.run([str(qd), command, 'worker-1'], env=env, capture_output=True, text=True, timeout=BOUND)
+        done = busy_cli([str(qd), command, 'worker-1'], env)
         after = snapshot(fresh(ship, 'worker-1', tmux), tmux)
     finally:
         holder.release()
@@ -451,6 +499,7 @@ def _service(ship, tmux, monkeypatch, spent=True):
 
 
 def test_a_service_pass_skips_a_held_seat_quickly_and_moves_it_on_the_next_pass(drydock, tmux, monkeypatch):
+    monkeypatch.setattr(post, 'PASS_WAIT', SHORT)
     ship = ship_for(drydock, 'failover')
     seat = fresh(ship, 'worker-1', tmux)
     start_with_open_work(seat)
@@ -479,21 +528,20 @@ def test_a_service_pass_skips_a_held_seat_quickly_and_moves_it_on_the_next_pass(
         fresh(ship, 'worker-1', tmux).down()
 
 
-def test_a_post_waits_through_a_long_hold_and_is_saved_once(drydock, tmux):
-    """A sender in its own process (qd post by a seat, a terminal or a timer) waits past 30 s while the addressee's
-    post is held, and its message is saved exactly once."""
+def test_a_post_waits_through_a_long_hold_and_is_saved_once(drydock, tmux, request):
+    """The sender still hits the held lock past the ordinary deadline and then saves exactly once."""
     ship = ship_for(drydock, 'crew')
     holder = Holder(ship.runtime, 'worker-1')
-    threading.Timer(35.0, holder.release).start()
-    began = time.monotonic()
-    done = subprocess.run([sys.executable, '-c', (
-        'import sys; from pathlib import Path; from quarterdeck import post\n'
-        'm = post.Store(Path(sys.argv[1])).new("order", "captain", "worker-1", "A made-up order after a long hold")\n'
-        'print(m.id, flush=True)'), str(ship.runtime)], capture_output=True, text=True, timeout=BOUND)
-    took = time.monotonic() - began
-    assert done.returncode == 0 and took >= 35.0, (done.returncode, took, done.stderr[-300:])
+    try:
+        sender = Sender(request, ship.runtime, 'captain', 'worker-1', 'A made-up order after a long hold',
+                        after=SHORT * 35 / 30)
+        releasing = time.monotonic()
+    finally:
+        holder.release()
+    message_id, saved = sender.saved()
+    assert saved >= releasing
     stored = [m for m in post.Store(ship.runtime).all() if m.body == 'A made-up order after a long hold']
-    assert [m.id for m in stored] == [done.stdout.strip()]
+    assert [m.id for m in stored] == [message_id]
 
 
 def test_ownership_does_not_outlive_its_scope(drydock, tmux):
