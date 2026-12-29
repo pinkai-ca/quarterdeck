@@ -80,6 +80,9 @@ def state(seat) -> str:
         return ARMED
     if watch.armed is None:
         return WATCH_UNKNOWN
+    from . import inbox_watch
+    if inbox_watch.conflict(seat):
+        return HELD  # a watch that cannot be told apart holds the wake; it is never unarmed
     return HELD if human_wake.held(seat, human_wake.status(seat)) else UNARMED
 
 

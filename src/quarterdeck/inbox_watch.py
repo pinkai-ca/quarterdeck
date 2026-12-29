@@ -369,7 +369,17 @@ def _rivalled(seat, watch_calls):
     judge = getattr(getattr(seat, 'harness', None), 'inbox_watch_rivalled', None)
     if not callable(judge):
         return lambda called_at, registered: False
-    return lambda called_at, registered: judge(watch_calls, called_at, registered)
+    return lambda called_at, registered: judge(watch_calls, called_at, registered, record=_record(seat))
+
+
+def _record(seat):
+    """The seat's joined record, for the ship's own proof that an old watch ended (inbox_watch_ended); None where
+    it cannot be read, so that the reading alone rules."""
+    lookup = getattr(seat, 'lookup_record', None)
+    try:
+        return lookup() if callable(lookup) else None
+    except (OSError, ValueError, TypeError, AttributeError, ShipError):
+        return None
 
 
 def alone(seat):
@@ -658,7 +668,10 @@ def observe_conflict(seat):
         inventory = inventory_of(record, launched)
         if inventory is None:
             return conflict(seat)
-        running = [entry for entry in inventory if entry.gone_at is None]
+        # A call whose saved watch the ship itself proves ended is not running (the adapter's inbox_watch_ended).
+        ended_of = getattr(seat.harness, 'inbox_watch_ended', None)
+        ended = ended_of(record) if callable(ended_of) else frozenset()
+        running = [entry for entry in inventory if entry.gone_at is None and entry.call not in ended]
         words = None
         if len(running) >= 2:
             words = RIVALS

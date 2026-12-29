@@ -483,7 +483,8 @@ def native_reply(tmp_path, monkeypatch, form, *, self_release=False, role=None):
     if form == 'companion':
         # Supply the registration. Let the ordinary check match the generated
         # call and acknowledgement itself before it asks whether the watch is alone.
-        registration = dict(watch=f'197 {moment(8.5).isoformat()}\n', previous=launch.at)
+        # It carries its generation, as every proved registration does; no binding of it is saved.
+        registration = dict(watch=f'197 {moment(8.5).isoformat()}\n', previous=launch.at, generation='c' * 32)
         monkeypatch.setattr(inbox_watch, 'unoffered_registration', lambda seat, launched: registration)
         original = handoff_refresh.check(SimpleNamespace(runtime=runtime, attempts=attempts),
                                          rig.seat, request.id, store)

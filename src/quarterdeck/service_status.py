@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import stat
 
-from . import pool_plan, alarms, compaction, human_wake, pending, post, stalled_turn, trusted_files, turn_failure
+from . import pool_plan, alarms, compaction, human_wake, inbox_watch, pending, post, stalled_turn, trusted_files, turn_failure
 from .seat import LOCAL_ENDPOINT_HELD
 from .harness.scratch import BINDINGS as SCRATCH_BINDINGS
 from .move_hold import WALL_MOVE
@@ -178,7 +178,8 @@ def split(ship, files):
 
 
 # Exact files with operational consumers in Watch's human wake and stalled-turn steps.
-ALERT_FILES = frozenset({trusted_files.HUMAN_WAKE, trusted_files.HUMAN_WAKE_STATUS, stalled_turn.FACT})
+ALERT_FILES = frozenset({trusted_files.HUMAN_WAKE, trusted_files.HUMAN_WAKE_STATUS, stalled_turn.FACT,
+                         inbox_watch.CONFLICT})
 
 
 def alert_change(ship, before, after):
@@ -253,6 +254,8 @@ def _quiet_watch(service, seat):
             return None
         proof = human_wake.load(seat)
     else:
+        if inbox_watch.conflict(seat):
+            return None  # a watch that cannot be told apart is no quiet absence
         checked, waiting, proof, reason = human_wake.metadata_context(seat)
         if (watch != checked or waiting or reason or not service.store.inventory_complete()
                 or not service.attempts.inventory_complete()):

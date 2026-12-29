@@ -102,7 +102,8 @@ def execution(seat, state: State) -> State:
         return state
     from . import inbox_watch
     index = candidates[0]
-    if not inbox_watch.current(seat, state.active_tools[index].inbox_watch_started):
+    if not inbox_watch.current(seat, state.active_tools[index].inbox_watch_started,
+                               getattr(state, 'watch_calls', None)):
         return state
     return replace(state,
                    pending_tools=state.pending_tools[:index] + state.pending_tools[index + 1:],
@@ -179,7 +180,7 @@ def own_watch_call(seat, state: State) -> bool:
     latest = max(tool.started for tool in tools)
     newest = [tool for tool in tools if tool.started == latest]
     return (len(newest) == 1 and newest[0].inbox_watch_started is not None
-            and inbox_watch.current(seat, newest[0].inbox_watch_started))
+            and inbox_watch.current(seat, newest[0].inbox_watch_started, getattr(state, 'watch_calls', None)))
 
 
 def _tell(observe, event, **fields):
@@ -316,6 +317,7 @@ class InboxProof:
     form: str
     extent: InboxExtent
     called: datetime | None
+    watch_calls: tuple | None = None  # the reading's inbox-watch calls the decision was made under (rivals)
 
 
 def inbox_extent(seat, record):
@@ -376,12 +378,12 @@ def same_inbox(seat, proof, screen):
     from . import inbox_watch
     launch = proof.extent.launch
     if proof.form in ('single inbox watch', 'registered watch'):
-        if seat.harness.extra_shells(screen) or not inbox_watch.current(seat, proof.called):
+        if seat.harness.extra_shells(screen) or not inbox_watch.current(seat, proof.called, proof.watch_calls):
             return False
     if proof.form == 'single inbox watch' and (
             seat.harness.background(screen, launch.version) != WATCH_ALONE or not inbox_watch.alone(seat)):
         return False
-    if proof.form == 'completed watch' and not inbox_watch.completed(seat, proof.called):
+    if proof.form == 'completed watch' and not inbox_watch.completed(seat, proof.called, proof.watch_calls):
         return False
     if proof.form == 'empty inbox tools' and not inbox_screen(seat, launch, screen):
         return False
@@ -504,7 +506,7 @@ def own_watch_rest(seat, state: State | None, hold: Hold) -> State | None:
     if check(rest) is not None:
         return None
     from . import inbox_watch
-    return rest if inbox_watch.completed(seat, called) else None
+    return rest if inbox_watch.completed(seat, called, getattr(state, 'watch_calls', None)) else None
 
 
 def at_rest(screen) -> bool:
@@ -587,7 +589,7 @@ def reading(seat, *, explicit=False, relaunch=False, observe=None, _inbox_move_r
                 state, hold = None, Hold('identity', REASONS['identity'])
             elif hold is None and result.witness != RECORD:
                 called = original.active_tools[0].inbox_watch_started if len(original.active_tools) == 1 else None
-                witness = InboxProof(result.witness, extent, called)
+                witness = InboxProof(result.witness, extent, called, getattr(original, 'watch_calls', None))
             published_hold = hold
         elif (_inbox_move_requested and not person and hold and hold.dimension in ('tools-unknown', 'queue-unknown')
               and getattr(seat.launched(), 'version', None) == seat.harness.inbox_version

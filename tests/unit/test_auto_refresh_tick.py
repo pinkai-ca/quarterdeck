@@ -152,7 +152,7 @@ def test_refusal_reask_counts_a_registered_own_watch_as_infrastructure(person, m
     state = replace(reading.state, pending_tools=('Bash',), active_tools=(ActiveTool('Bash', AT, AT),))
     reading = replace(reading, state=state)
     assert 'tools pending' in auto_refresh._reask_hold(person.seat, reading, person.store)
-    monkeypatch.setattr(inbox_watch, 'current', lambda seat, at: seat is person.seat and at == AT)
+    monkeypatch.setattr(inbox_watch, 'current', lambda seat, at, watch_calls=None: seat is person.seat and at == AT)
     assert auto_refresh._reask_hold(person.seat, reading, person.store) is None
 
 

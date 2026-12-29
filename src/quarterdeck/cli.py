@@ -2400,6 +2400,9 @@ def delivery_note(ship: shipmod.Ship, to: str) -> str:
         seat = seat_of(ship, to)
         if seat.session.human:
             armed = post.watch_armed(ship.runtime, to)
+            from . import inbox_watch
+            if conflict := inbox_watch.conflict(seat):
+                return f"{conflict} on {to}; waits in the inbox"
             return "watch armed, prints it" if armed else f"no watch armed on {to}; waits in the inbox"
         up = seat.is_up
     except TmuxError:

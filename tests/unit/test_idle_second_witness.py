@@ -89,7 +89,7 @@ class Case:
                     raise case.shown
                 return native.screen(case.shown) if case.shown is not None else None
 
-        def current(seat, called_at):
+        def current(seat, called_at, watch_calls=None):
             self.asked.append(called_at)
             return self.registered
 

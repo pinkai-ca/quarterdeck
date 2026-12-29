@@ -346,18 +346,52 @@ def retained_binding(record, marker):
     return None
 
 
-def binding_rivalled(reading, marker, inventory) -> bool:
+def binding_rivalled(reading, marker, inventory, ended=frozenset()) -> bool:
     """Whether a saved binding (READING, as retained_binding gives it, of MARKER's registration) may not be relied
     on now: INVENTORY (BackgroundBash.watch_inventory) is missing, or it holds another watch call that could own that
-    registration (claude_background.watch_rival). The file itself stands as it was written: preserving it is not
-    relying on it."""
+    registration (claude_background.watch_rival, with ENDED, the calls ship_ended proves). The file itself stands as
+    it was written: preserving it is not relying on it."""
     from .claude_background import watch_rival
 
     try:
         registered = _timestamp(marker['watch'].split()[1])
     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
         return True
-    return inventory is None or watch_rival(inventory, reading[0], registered)
+    return inventory is None or watch_rival(inventory, reading[0], registered, ended)
+
+
+def ship_ended(record) -> frozenset:
+    """The watch calls whose saved watch the ship itself proves ended: the one proof from outside the record that
+    excludes a rival (claude_background.watch_rival). A call counts only where every saved binding naming it is of a
+    generation recorded as retired, a newer registration having replaced it as the seat's canonical generation, and
+    the exact process that registered it, by the pid and start saved with that binding, is gone or that pid now
+    carries another start (_watch_ended). A binding of the current generation, one with no recorded identity, an
+    unreadable folder, generation or process, or any field out of form proves nothing: that call stays a rival."""
+    folder = bindings_path(record) if record is not None else None
+    if folder is None:
+        return frozenset()
+    try:
+        # runtime/trusted/<seat>/watch-bindings/<session>: the seat's canonical generation (inbox_watch.generation)
+        current = (folder.parents[3] / 'seats' / folder.parents[1].name / 'watch-generation').read_text().strip()
+    except (OSError, UnicodeError, IndexError):
+        return frozenset()
+    by_call = _saved_bindings(folder)
+    if by_call is None or re.fullmatch(r'[0-9a-f]{32}', current) is None:
+        return frozenset()
+    return frozenset(call for call, saved in by_call.items()
+                     if isinstance(call, str) and saved and all(_retired_and_gone(data, current) for data in saved))
+
+
+def _retired_and_gone(data, current) -> bool:
+    try:
+        generation, start, fields = data['generation'], data['process_start'], data['watch'].split()
+    except (KeyError, TypeError, AttributeError):
+        return False
+    if (not isinstance(generation, str) or re.fullmatch(r'[0-9a-f]{32}', generation) is None or generation == current
+            or not isinstance(start, str) or re.fullmatch(r'[0-9]+', start) is None or len(fields) != 2):
+        return False
+    pid = fields[0]
+    return pid.isascii() and pid.isdigit() and 0 < int(pid) <= 2**31 - 1 and _watch_ended(int(pid), start)
 
 
 def _watch_ended(pid, start):

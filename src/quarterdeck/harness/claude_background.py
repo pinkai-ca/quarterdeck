@@ -3108,22 +3108,25 @@ def _watch_excluded(entry, registered):
             and (entry.gone_at < registered or entry.inclusive and entry.gone_at <= registered))
 
 
-def watch_rival(inventory, call, registered) -> bool:
+def watch_rival(inventory, call, registered, ended=frozenset()) -> bool:
     """Whether a watch call of INVENTORY other than CALL could have made the registration at REGISTERED. Every
     other call is a rival unless it is proved later than the registration or gone before it: an unacknowledged,
     undated, unknown or repeated call, one of an earlier launch still read running, and one that ended at or after
-    the registration all count. No evidence excludes a call by what it does not show."""
-    return any((entry.call is None or entry.call != call) and not _watch_excluded(entry, registered)
-               for entry in inventory)
+    the registration all count. No evidence excludes a call by what it does not show. The one proof from outside the
+    record is ENDED, the calls whose saved watch the ship itself proves ended (claude_watch.ship_ended): none of
+    those is a rival. Without it, the record alone rules."""
+    return any((entry.call is None or entry.call != call) and entry.call not in ended
+               and not _watch_excluded(entry, registered) for entry in inventory)
 
 
-def watch_rivalled(inventory, called_at, registered) -> bool:
+def watch_rivalled(inventory, called_at, registered, ended=frozenset()) -> bool:
     """The same rule for a consumer that knows the watch by its call time alone: exactly one call of INVENTORY at
-    CALLED_AT, with no rival. A missing inventory, a shared call time or an unknown call proves nothing."""
+    CALLED_AT, with no rival (watch_rival, ENDED included). A missing inventory, a shared call time or an unknown call
+    proves nothing."""
     if inventory is None or called_at is None:
         return True
     own = [entry for entry in inventory if entry.called_at == called_at]
-    return len(own) != 1 or own[0].call is None or watch_rival(inventory, own[0].call, registered)
+    return len(own) != 1 or own[0].call is None or watch_rival(inventory, own[0].call, registered, ended)
 
 
 @dataclass
@@ -3978,7 +3981,7 @@ class BackgroundBash:
             else:
                 yield task
 
-    def watch_acknowledgement(self, launched_at, registered, previous):
+    def watch_acknowledgement(self, launched_at, registered, previous, ended=frozenset()):
         if not launched_at <= registered or self.unbound:
             return None
         calls = [(call, at) for call, at in self.bash_calls if at is None or at <= registered]
@@ -3993,7 +3996,7 @@ class BackgroundBash:
                 or not watch_registration_order(launched_at, at, registered, task.acknowledged_at, previous)
                 # Another watch call that could own the registration leaves it unbound: never the latest by time
                 # alone, and never an earlier call in its place.
-                or watch_rival(self.watch_inventory(launched_at), call, registered)):
+                or watch_rival(self.watch_inventory(launched_at), call, registered, ended)):
             return None
         return dict(call=call, task=task.task, called_at=at.isoformat(),
                     acknowledged_at=task.acknowledged_at.isoformat())

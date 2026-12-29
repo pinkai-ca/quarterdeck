@@ -246,7 +246,8 @@ def test_synthetic_rearmed_watch_can_rest_after_the_measured_same_version_resume
     assert reader.state().pending_tools == ('Bash',)
     assert idle.check(reader.state()).dimension == 'tools-pending'
     seat = SimpleNamespace()
-    monkeypatch.setattr(inbox_watch, 'current', lambda candidate, at: candidate is seat and at.isoformat() == stamp(11))
+    monkeypatch.setattr(inbox_watch, 'current',
+                        lambda candidate, at, watch_calls=None: candidate is seat and at.isoformat() == stamp(11))
     assert idle.check(reader.state(), seat) is None
 
 
@@ -331,7 +332,8 @@ def test_a_compaction_restoration_retains_the_acknowledged_watch_and_needs_live_
     assert state.pending_tools == ('Bash',) and state.active_tools[0].inbox_watch_started.isoformat() == stamp(1)
     assert idle.check(state).dimension == 'tools-pending'
     seat = SimpleNamespace()
-    monkeypatch.setattr(inbox_watch, 'current', lambda actual, started: actual is seat and started.isoformat() == stamp(1))
+    monkeypatch.setattr(inbox_watch, 'current',
+                        lambda actual, started, watch_calls=None: actual is seat and started.isoformat() == stamp(1))
     assert idle.check(state, seat) is None
 
 
@@ -350,7 +352,8 @@ def test_an_automatic_compaction_restores_the_acknowledged_watch_as_a_manual_one
     state = claude.state(path)
     assert state.pending_tools == ('Bash',) and state.active_tools[0].inbox_watch_started.isoformat() == stamp(1)
     seat = SimpleNamespace()
-    monkeypatch.setattr(inbox_watch, 'current', lambda actual, started: actual is seat and started.isoformat() == stamp(1))
+    monkeypatch.setattr(inbox_watch, 'current',
+                        lambda actual, started, watch_calls=None: actual is seat and started.isoformat() == stamp(1))
     assert idle.check(state, seat) is None
 
 
@@ -1451,5 +1454,6 @@ def test_a_remote_resume_allows_one_fixed_wake_receipt_and_watch_rearm(tmp_path,
     reader = claude._Reader(path)
     assert [task.phase for task in reader.background.task_states()] == ['ended-by-relaunch', 'pending']
     assert reader.state().pending_tools == ('Bash',)
-    monkeypatch.setattr(inbox_watch, 'current', lambda candidate, at: candidate is seat and at.isoformat() == stamp(11))
+    monkeypatch.setattr(inbox_watch, 'current',
+                        lambda candidate, at, watch_calls=None: candidate is seat and at.isoformat() == stamp(11))
     assert idle.check(reader.state(), seat) is None

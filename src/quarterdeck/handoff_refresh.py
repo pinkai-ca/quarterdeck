@@ -1088,15 +1088,29 @@ def published_keep(seat, handoff_id, found):
     return accepted_keep(seat, handoff_id)
 
 
-def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handoff_closed_at):
-    """Use the same armed watch as ordinary idle, bound to one native acknowledgement."""
+def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handoff_closed_at, record=None):
+    """Use the same armed watch as ordinary idle, bound to one native acknowledgement. Where the registration's
+    binding was saved, it must name this very call; a saved file in doubt refuses. The selection must agree as well,
+    and it is left unbound while any other watch call could own the registration."""
     from . import idle, inbox_watch
 
     registration = inbox_watch.unoffered_registration(seat, launch)
     if registration is None:
         return 'its post-report inbox watch has no proved unoffered registration on this launch'
+    binding_dir = getattr(seat.harness, 'inbox_watch_binding_dir', None)
+    if callable(binding_dir):
+        folder = binding_dir(record) if record is not None else None
+        found = ('doubt' if folder is None else
+                 seat.harness.inbox_watch_binding_state(folder / f"{registration['generation']}.json", registration)[0])
+        if found not in ('absent', 'proved'):
+            return "its post-report inbox watch's saved binding cannot be read as this call's"
+        if found == 'proved' and seat.harness.inbox_watch_retained(record, registration) != task.call:
+            return 'its post-report inbox watch cannot be told apart from another watch call'
     registered = datetime.fromisoformat(registration['watch'].split()[1])
-    binding = background.watch_acknowledgement(datetime.fromisoformat(launch.at), registered, registration['previous'])
+    ended_of = getattr(seat.harness, 'inbox_watch_ended', None)
+    ended = ended_of(record) if callable(ended_of) and record is not None else frozenset()
+    binding = background.watch_acknowledgement(datetime.fromisoformat(launch.at), registered, registration['previous'],
+                                               ended)
     if binding is None or binding['call'] != task.call:
         return "its post-report inbox watch does not have this launch's exact acknowledgement"
     if len(state.active_tools) != 1 or state.active_tools[0].inbox_watch_started != task.called_at:
@@ -1681,7 +1695,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                         return input_receipt.same_input(text, forms)
 
                 def watch_rest(background, task, proved_state, closed_at):
-                    return _refresh_watch_rest(seat, launched, proved_state, screen, background, task,
+                    return _refresh_watch_rest(seat, launched, proved_state, screen, background, task, record=record,
                                                handoff_closed_at=closed_at if acting is None else None)
 
                 options = {'counted_reply': True} if posted and hasattr(seat.harness, 'counted_background') else {}

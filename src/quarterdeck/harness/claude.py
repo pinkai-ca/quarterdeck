@@ -3437,9 +3437,10 @@ def _refresh_request_root(snapshot, record, since, handoff_at, matches_request, 
     inventory = reader.background.watch_inventory()
     # A saved binding stands as it was written; it is relied on only while the record shows no other watch call that
     # could own its registration (claude_background.watch_rival), a historical one or a late append included.
+    ended = claude_watch.ship_ended(record) if watched else frozenset()
     watch_tasks = [(lower, binding) for lower, marker in watched
                    if (binding := claude_watch.retained_binding(record, marker)) is not None
-                   and not claude_watch.binding_rivalled(binding, marker, inventory)]
+                   and not claude_watch.binding_rivalled(binding, marker, inventory, ended)]
 
     def delivered(task, enqueued_at):
         binding = task.call, task.task, task.called_at, task.acknowledged_at
@@ -7507,6 +7508,7 @@ class ClaudeHarness(Harness):
         if scope is None or any(scope[0][key] != getattr(launch, key)
                                 for key in ('at', 'pid', 'pane', 'pool', 'version')):
             return None
+        ended = claude_watch.ship_ended(record)  # read before the record: an end proved earlier still holds
         with json_record._read_lock:
             # BOUND, from an inbox waiter at its offer alone, caps this read (claude_record.parse); none: as ever.
             snapshot = claude_record.parse(record) if bound is None else claude_record.parse(record, bound=bound)
@@ -7515,13 +7517,18 @@ class ClaudeHarness(Harness):
             kept = snapshot.readers.get((_Reader, binding.key) if binding.key else _Reader)
             reader = (kept[0] if kept is not None and kept[1] == len(snapshot.rows)
                       else _Reader(record, snapshot, binding))
-            return reader.background.watch_acknowledgement(launch.when, registered, previous)
+            return reader.background.watch_acknowledgement(launch.when, registered, previous, ended)
 
-    def inbox_watch_rivalled(self, watch_calls, called_at, registered) -> bool:
+    def inbox_watch_rivalled(self, watch_calls, called_at, registered, record=None) -> bool:
         """Whether the watch called at CALLED_AT, known by that time alone, may not own the registration at
         REGISTERED: WATCH_CALLS (a reading's inbox-watch calls) is missing, holds no single call at that time, or holds
-        another call that could own it (claude_background.watch_rivalled)."""
-        return watch_rivalled(watch_calls, called_at, registered)
+        another call that could own it (claude_background.watch_rivalled). A call whose saved watch the ship proves
+        ended (inbox_watch_ended, of RECORD) is none; with no record, the reading alone rules."""
+        return watch_rivalled(watch_calls, called_at, registered, claude_watch.ship_ended(record))
+
+    def inbox_watch_ended(self, record) -> frozenset:
+        """The watch calls whose saved watch the ship itself proves ended (claude_watch.ship_ended)."""
+        return claude_watch.ship_ended(record)
 
     def inbox_watch_inventory(self, record, launch):
         """The record's inbox-watch calls for LAUNCH (BackgroundBash.watch_inventory), read as the acknowledgement

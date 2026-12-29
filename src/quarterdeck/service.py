@@ -1661,6 +1661,9 @@ class Service:
                         and post.watch_reading(self.runtime, seat.name).armed is True):
                     with post.admission(self.runtime, seat.name, wait=watch_broker.WAIT):
                         inbox_watch.retain_binding(seat)
+                # Before this pass's deliveries and its wake: a watch that cannot be told apart is kept as a fact the
+                # wake, the status line and the desk's hearing read at once (inbox_watch.conflict).
+                inbox_watch.observe_conflict(seat)
             except ship_locks.Busy as busy:
                 self.log('skipped', step='watch_broker', seat=seat.name, reason=str(busy))
             except Exception as error:
@@ -2871,6 +2874,9 @@ class Service:
                             return f'{message.short} to {seat.name} · {delivery_hold.HELD_DETAIL}'
                         self.attempts.close(self.attempts.open(message, seat.name, None, None, None), "resend",
                                             "re-offered to the watch")
+                    from . import inbox_watch
+                    if conflict := inbox_watch.conflict(seat):
+                        return f"{message.short} re-offered to {seat.name}'s watch; {conflict}"
                     return f"{message.short} re-offered to {seat.name}'s watch; " + ("it prints it now" if post.watch_armed(self.runtime, seat.name) else "no watch is armed yet")
                 if not seat.is_up:
                     return f"{message.short}: {seat.name} is down; it is delivered at qd up"
@@ -5262,7 +5268,8 @@ class Service:
                     return None, 'live background work'
                 if task.phase == 'unknown' and not task.held_only:
                     return None, 'a task invalidated by other evidence'
-                if task.phase == 'pending' and not inbox_watch.current(seat, task.called_at):
+                if task.phase == 'pending' and not inbox_watch.current(seat, task.called_at,
+                                                                       getattr(proof, 'watch_calls', None)):
                     return None, "a watch that is not this launch's registered one"
                 live = True
                 risk['background task'] += 1

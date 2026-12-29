@@ -52,7 +52,7 @@ def legacy(path, data, size):
 
 def current_seat(path, current):
     return SimpleNamespace(name='quill', ship=SimpleNamespace(runtime=path.parents[5]), launched=lambda: current[0],
-                           session=SimpleNamespace(human=True),
+                           session=SimpleNamespace(human=True), trusted=trusted_files.folder(path.parents[5], 'quill'),
                            harness=claude.ClaudeHarness(), lookup_record=lambda: path,
                            join=lambda: Join(path), pane=lambda: SimpleNamespace(
                                id=current[0].pane, pid=current[0].pid, dead=False, in_mode=False))

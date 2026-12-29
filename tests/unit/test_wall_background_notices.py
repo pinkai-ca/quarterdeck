@@ -91,7 +91,7 @@ def judged(monkeypatch, items=(), tasks=(), *, previous=PREVIOUS, refused=None, 
     monkeypatch.setattr(service, 'Door', lambda target: SimpleNamespace(screen=lambda: screen(box)))
     monkeypatch.setattr(process_tree, 'sole_watch', lambda target, launch: sole)
     monkeypatch.setattr(launch_teardown, 'proved', lambda trusted, at: teardown and at == previous)
-    monkeypatch.setattr(inbox_watch, 'current', lambda target, called_at: registered_watch)
+    monkeypatch.setattr(inbox_watch, 'current', lambda target, called_at, watch_calls=None: registered_watch)
     return Service._background_notices_proved(svc, seat)
 
 

@@ -1582,8 +1582,13 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
             if desk_hearing.is_desk(seat) and (words := desk_hearing.status_words(seat)):
                 ops.append(('pending', words, 'append'))  # law: nothing-waits-silently
         elif step == 'unarmed':
+            from . import inbox_watch
             watch = post.watch_reading(seat.ship.runtime, name)
-            if ctx.get('pending') and watch.armed is False:
+            conflict = inbox_watch.conflict(seat)  # the kept fact alone, never the record
+            if conflict == inbox_watch.RIVALS or conflict and ctx.get('pending') and watch.armed is False:
+                # Named at once, in fixed words; never 'no watch armed' (law: nothing-waits-silently).
+                ops.append(('seat_holds', f'{name}: {conflict}', 'append'))
+            elif ctx.get('pending') and watch.armed is False:
                 ops.append(('unarmed', name, 'append'))
         elif step == 'fresh-refused':
             from . import refused_fresh

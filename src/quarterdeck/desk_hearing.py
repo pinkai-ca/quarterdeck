@@ -122,6 +122,9 @@ def observe(seat, *, now: datetime | None = None) -> None:
         return
     if watch.armed is not False or not _generation(watch.generation):
         return  # unknown: neither starts nor ends an absence
+    from . import inbox_watch
+    if inbox_watch.conflict(seat):
+        return  # a watch that cannot be told apart is no absence: neither starts nor ends one
     try:
         data = _read(path)
     except Unproved:
@@ -139,6 +142,9 @@ def absent_since(seat) -> datetime:
         raise Unproved('its watch is armed')
     if watch.armed is not False or not _generation(watch.generation):
         raise Unproved('its watch state is unknown')
+    from . import inbox_watch
+    if words := inbox_watch.conflict(seat):
+        raise Unproved(f'it has {words}' if words == inbox_watch.RIVALS else f'its {words}')
     data = _read(absence_path(seat))
     if data is None:
         raise Unproved('no absence of its watch has been observed')

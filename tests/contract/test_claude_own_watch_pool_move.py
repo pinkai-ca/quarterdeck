@@ -184,7 +184,8 @@ def move(case, tmp_path, monkeypatch):
     def run(rows, entry, *, human=True, completed=True, registered=True):
         made = case(read(tmp_path, rows), text(NOTHING), human=human, version=NEW, registered=registered)
         asked = []
-        monkeypatch.setattr(inbox_watch, 'completed', lambda seat, called: asked.append(called) or completed)
+        monkeypatch.setattr(inbox_watch, 'completed',
+                            lambda seat, called, watch_calls=None: asked.append(called) or completed)
         svc = made.service(monkeypatch)
         seat = made.seat
         if entry == 'failover':
@@ -254,7 +255,7 @@ def test_an_armed_watch_whose_registration_is_not_current_still_holds(move, entr
 
 def test_every_other_reading_still_holds_on_the_completed_watch(case, tmp_path, monkeypatch):
     made = case(read(tmp_path, COMPLETED), text(NOTHING), human=True, version=NEW)
-    monkeypatch.setattr(inbox_watch, 'completed', lambda seat, called: True)
+    monkeypatch.setattr(inbox_watch, 'completed', lambda seat, called, watch_calls=None: True)
     assert idle.reading(made.seat).hold.dimension == 'queue-unknown', 'relaunch, compaction and the rest are unchanged'
     assert idle.move_reading(made.seat).hold is None
 
@@ -263,7 +264,7 @@ def test_the_move_leaves_the_ship_message_a_file_in_the_seats_inbox(case, tmp_pa
     """The completion's text is the program's own notice; what the watch printed stays the ship's post, open for the
     seat and read again by qd inbox and its index once it is moved."""
     made = case(read(tmp_path, COMPLETED), text(NOTHING), human=True, version=NEW)
-    monkeypatch.setattr(inbox_watch, 'completed', lambda seat, called: True)
+    monkeypatch.setattr(inbox_watch, 'completed', lambda seat, called, watch_calls=None: True)
     store = post.Store(made.seat.ship.runtime)
     message = store.new('order', 'pike', made.seat.name, 'Synthetic order for the moved seat.')
     before = sorted(path.name for path in (made.seat.ship.runtime / 'post').rglob('*') if path.is_file())
@@ -337,7 +338,8 @@ def test_inbox_move_proves_the_same_conversation_at_both_boundaries(tmp_path, ca
     path = forms.record(tmp_path, LINKED + rows)
     assert claude._Reader(path).remote_control_startup.linked
     made = inbox_case(case, path, bottom=SINGLE if form.endswith('armed') else NOTHING)
-    monkeypatch.setattr(inbox_watch, 'completed', lambda seat, called: called == forms.AT + timedelta(seconds=1))
+    monkeypatch.setattr(inbox_watch, 'completed',
+                        lambda seat, called, watch_calls=None: called == forms.AT + timedelta(seconds=1))
     if not form.startswith('known'):
         state = claude.state(path)
         assert state.pending_tools is None and len(state.active_tools) == int(form != 'empty')
@@ -464,7 +466,7 @@ def test_inbox_reread_names_independent_doubts_without_input_text(tmp_path, diff
 def test_changed_registration_during_completion_never_publishes_a_clear_move(tmp_path, case, monkeypatch):
     made = inbox_case(case, forms.record(tmp_path, COMPLETED))
 
-    def changed(seat, called):
+    def changed(seat, called, watch_calls=None):
         marker = inbox_watch.generation_path(seat.ship.runtime, seat.name)
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text('2' * 32)

@@ -218,6 +218,9 @@ def _standing(seat, now: datetime) -> datetime | None:
         return None  # a dead or replaced pane runs no turn, whatever launch file is kept
     if post.watch_reading(seat.ship.runtime, seat.name).armed is not False:
         return None  # a running watch, or one that cannot be read, is not "off"
+    from . import inbox_watch
+    if inbox_watch.conflict(seat):
+        return None  # a watch that cannot be told apart is not "off" either
     return since
 
 

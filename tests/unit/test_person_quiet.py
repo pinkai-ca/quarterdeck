@@ -399,7 +399,7 @@ def watching(w, *, other=False):
 def test_only_the_desks_own_proved_watch_is_let_through(desk, monkeypatch, proved):
     from quarterdeck import inbox_watch
     seen = []
-    monkeypatch.setattr(inbox_watch, 'current', lambda seat, at: seen.append(seat.name) or proved)
+    monkeypatch.setattr(inbox_watch, 'current', lambda seat, at, watch_calls=None: seen.append(seat.name) or proved)
     w = desk()
     watching(w)
     ready(w.seat)
@@ -410,7 +410,7 @@ def test_only_the_desks_own_proved_watch_is_let_through(desk, monkeypatch, prove
 
 def test_a_proved_watch_beside_another_tool_still_holds(desk, monkeypatch):
     from quarterdeck import inbox_watch
-    monkeypatch.setattr(inbox_watch, 'current', lambda seat, at: True)
+    monkeypatch.setattr(inbox_watch, 'current', lambda seat, at, watch_calls=None: True)
     w = desk()
     watching(w, other=True)
     ready(w.seat)

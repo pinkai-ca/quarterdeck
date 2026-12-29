@@ -386,6 +386,10 @@ def candidate_hold(seat, proof=None) -> str | None:
     watch, waiting, saved, reason = metadata_context(seat)
     if reason:
         return reason
+    from . import inbox_watch
+    if words := inbox_watch.conflict(seat):
+        # A watch that cannot be told apart is never read as no watch: no waking line, nothing asked of the seat.
+        return f'human wake held: {words}'
     if watch.armed is not False:
         return 'inbox watch is armed; its watch delivers'
     if not waiting:
