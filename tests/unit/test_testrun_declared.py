@@ -103,18 +103,144 @@ def test_success_requires_both_edges_for_every_role(tmp_path):
             declared.verify_roles(tmp_path, 2)
 
 
-def test_imported_package_from_an_unrelated_site_is_seen(tmp_path, monkeypatch):
-    import importlib
+def test_imported_package_from_an_unrelated_site_is_seen(tmp_path):
+    """Use a child so deliberately importing an outside module cannot taint the outer stage-one proof."""
+    import subprocess
     import sys
+    generated = r"""
+from pathlib import Path
+import importlib, runpy, sys, sysconfig
+api = runpy.run_path(sys.argv[1])
+roots = (Path.cwd() / 'checkout', Path(sysconfig.get_path('purelib')), Path(sysconfig.get_path('stdlib')))
+outside = Path.cwd() / 'outside'
+outside.mkdir()
+roots[0].mkdir()
+sys.path[:0] = [str(roots[0]), str(outside)]
+loader, reload_hook = importlib._bootstrap._load_unlocked, importlib._bootstrap._exec
 
-    site = tmp_path / 'outside'
-    site.mkdir()
-    (site / 'unlisted_test_module.py').write_text('VALUE = 42\n')
-    monkeypatch.syspath_prepend(str(site))
-    name = 'unlisted_test_module'
+def interval(case, act):
+    seen = api['Imports'](roots)
+    seen.start()
     try:
-        module = importlib.import_module(name)
-        assert declared_origins.borrowed({name: module}, tmp_path / 'checkout', tmp_path / 'lib',
-                                         tmp_path / 'standard') == [name]
+        act()
     finally:
-        sys.modules.pop(name, None)
+        try:
+            seen.stop()
+        except RuntimeError as exc:
+            assert case and case in str(exc), str(exc)
+        else:
+            assert not case, case
+        assert importlib._bootstrap._load_unlocked is loader and importlib._bootstrap._exec is reload_hook
+
+(outside / 'unlisted_test_module.py').write_text('VALUE = 42')
+def transient():
+    module = importlib.import_module('unlisted_test_module')
+    assert module.VALUE == 42
+    assert api['borrowed']({'unlisted_test_module': module}, *roots) == ['unlisted_test_module']
+    del sys.modules['unlisted_test_module']
+interval('unlisted_test_module', transient)
+
+(roots[0] / 'swapped.py').write_text('VALUE = 1')
+import swapped
+(outside / 'swapped.py').write_text('VALUE = 2')
+sys.path.insert(0, str(outside))
+def change():
+    assert importlib.reload(swapped) is swapped
+    assert swapped.VALUE == 2
+    del sys.modules['swapped']
+interval('swapped', change)
+
+(outside / 'temporary_namespace').mkdir()
+def namespace():
+    import temporary_namespace
+    assert temporary_namespace.__spec__.origin is None
+    del sys.modules['temporary_namespace']
+interval('temporary_namespace', namespace)
+
+package = roots[0] / 'inside'
+package.mkdir()
+(package / '__init__.py').write_text('from .part import VALUE')
+(package / 'part.py').write_text('VALUE = 3')
+(package / 'broken.py').write_text('raise ValueError(42)')
+def normal():
+    import inside
+    assert inside.VALUE == 3
+    try:
+        import inside.broken
+    except ValueError as exc:
+        assert exc.args == (42,)
+    else:
+        raise AssertionError('lost import exception')
+interval(None, normal)
+"""
+    subprocess.run([sys.executable, '-I', '-B', '-c', generated, str(Path(declared_origins.__file__).resolve())],
+                   cwd=tmp_path, check=True, timeout=60)
+
+
+def fake_bootstrap(monkeypatch):
+    def load(spec):
+        module = ModuleType(spec.name)
+        module.__spec__ = spec
+        return module
+    hooks = SimpleNamespace(_load_unlocked=load, _exec=lambda spec, module: module)
+    monkeypatch.setattr(declared_origins, 'importlib', SimpleNamespace(_bootstrap=hooks))
+    return hooks, (hooks._load_unlocked, hooks._exec)
+
+
+@pytest.mark.parametrize('worker', [None, 'gw0'])
+@pytest.mark.parametrize('fault', [None, 'load', 'reload', 'teardown', 'namespace', 'recursion'])
+def test_only_an_uninterrupted_interval_marks_finish(tmp_path, monkeypatch, worker, fault):
+    hooks, originals = fake_bootstrap(monkeypatch)
+    config = SimpleNamespace(rootpath=tmp_path / 'source')
+    if worker:
+        config.workerinput = {'workerid': worker}
+    callbacks = []
+    config.add_cleanup = callbacks.append
+    session = SimpleNamespace(config=config)
+    mark = tmp_path / ((worker or 'main') + '.origins')
+    monkeypatch.setattr(declared_origins, 'observe', lambda *_: mark)
+    declared_origins.pytest_configure(config)
+    declared_origins.pytest_sessionstart(session)
+    declared_origins.pytest_sessionfinish(session, 0)
+    assert mark.read_bytes() == b'start\n'
+    spec = ModuleSpec('unlisted', None, origin=str(tmp_path / 'unlisted.py'))
+    if fault == 'load':
+        hooks._load_unlocked = originals[0]
+    elif fault == 'reload':
+        hooks._exec = originals[1]
+    elif fault == 'teardown':
+        for _ in range(30):
+            hooks._load_unlocked(spec)
+    elif fault == 'namespace':
+        spec.origin = None
+        spec.submodule_search_locations = [str(tmp_path / 'other')]
+        hooks._load_unlocked(spec)
+    elif fault == 'recursion':
+        def paths():
+            hooks._load_unlocked(spec)
+            yield str(config.rootpath)
+        spec.origin = None
+        spec.submodule_search_locations = paths()
+        hooks._load_unlocked(spec)
+    close, = callbacks
+    if fault:
+        with pytest.raises(RuntimeError, match='declared import'):
+            close()
+        assert mark.read_bytes() == b'start\n'
+    else:
+        close()
+        assert mark.read_bytes() == b'start\nfinish\n'
+    assert (hooks._load_unlocked, hooks._exec) == originals
+
+
+@pytest.mark.parametrize('missing', ['interpreter', '_exec', '_load_unlocked'])
+def test_unavailable_import_observation_refuses_before_changing_hooks(monkeypatch, missing):
+    hooks, originals = fake_bootstrap(monkeypatch)
+    if missing == 'interpreter':
+        monkeypatch.setattr(declared_origins, 'sys', SimpleNamespace(implementation=SimpleNamespace(name='other')))
+    else:
+        delattr(hooks, missing)
+    before = vars(hooks).copy()
+    with pytest.raises(RuntimeError, match='CPython'):
+        declared_origins.Imports(()).start()
+    assert vars(hooks) == before
