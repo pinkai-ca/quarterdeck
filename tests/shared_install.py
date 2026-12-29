@@ -114,7 +114,8 @@ def shared_wheel(tmp_path_factory):
     source, build = folder / 'source', folder / 'build-env'
     archive(ref, source, RESOURCE_ROOTS)
     inputs = {p.relative_to(source).as_posix(): p.read_bytes() for p in source.rglob('*') if p.is_file()}
-    python = environment(build, env=env)
+    # The build calls setuptools directly. Only the separate wheel install needs private pip.
+    python = environment(build, env=env, bootstrap_pip=False)
     output = folder / 'wheels'
     output.mkdir()
     proof = command(python, '-I', '-c',

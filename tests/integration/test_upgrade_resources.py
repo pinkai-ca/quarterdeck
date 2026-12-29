@@ -72,10 +72,11 @@ def commit(repo, message):
     return git(repo, 'rev-parse', 'HEAD')
 
 
-def environment(folder, *, env=None, seed=None):
+def environment(folder, *, env=None, seed=None, bootstrap_pip=True):
     """Only the run's own child venv is written; available build tools stay read-only."""
     if seed is None:
-        run(sys.executable, '-m', 'venv', '--system-site-packages', folder, env=env)
+        options = () if bootstrap_pip else ('--without-pip',)
+        run(sys.executable, '-m', 'venv', '--system-site-packages', *options, folder, env=env)
     else:
         from tests.shared_install import copy_environment
         copy_environment(seed, folder)
@@ -84,7 +85,10 @@ def environment(folder, *, env=None, seed=None):
                                                      'include-system-site-packages = true'))
     site = folder / 'lib' / f'python{sys.version_info.major}.{sys.version_info.minor}' / 'site-packages'
     paths = set()
-    for name in ('setuptools', 'wheel'):
+    # A build-only environment can use the run's pip just like its other build
+    # tools. Installs still go into the child and never into the test interpreter.
+    tools = ('setuptools', 'wheel') if bootstrap_pip else ('setuptools', 'wheel', 'pip')
+    for name in tools:
         spec = importlib.util.find_spec(name)
         assert spec is not None and spec.origin, f'{name} must be available in the test tool environment'
         paths.add(str(Path(spec.origin).parent.parent))
@@ -173,14 +177,18 @@ class Revisions:
     failed_proof: str
 
 
-@pytest.fixture
-def revisions(tmp_path):
-    legacy = tmp_path / 'original'
+@pytest.fixture(scope='session')
+def revision_history(tmp_path_factory):
+    """Only Git inputs are reusable. Keep the synthetic ship out of the seed."""
+    from tests.shared_install import permissions
+
+    folder = tmp_path_factory.mktemp('resource-history')
+    legacy = folder / 'original'
     archive(PREDECESSOR, legacy, ('standing-orders', 'ships/drydock'))
     original = (legacy / 'src/quarterdeck/install.py').read_bytes()
     assert b'resources.plan' not in original
     assert installer_roots(PREDECESSOR) == ('standing-orders', 'ships/drydock')
-    repo = tmp_path / 'repo'
+    repo = folder / 'repo'
     shutil.copytree(legacy, repo)
     git(repo, 'init', '--quiet')
     (repo / '.git/info/exclude').write_text(
@@ -204,6 +212,22 @@ def revisions(tmp_path):
             shutil.rmtree(repo / name)
     archive('HEAD', repo, RESOURCE_ROOTS)
     target = commit(repo, 'Target resources for installation test')
+    permissions(folder, False)
+    try:
+        yield legacy, original, repo, target, old, unsupported, no_orders, failed_proof
+    finally:
+        permissions(folder, True)
+
+
+@pytest.fixture
+def revisions(tmp_path, revision_history):
+    legacy, original, seed, target, old, unsupported, no_orders, failed_proof = revision_history
+    repo = tmp_path / 'repo'
+    # Even the object store is private. A case can commit new descendants without
+    # sharing refs, the index, hardlinks or a process lock with any other case.
+    git(tmp_path, 'clone', '--quiet', '--no-hardlinks', seed, repo)
+    shutil.copyfile(seed / '.git/info/exclude', repo / '.git/info/exclude')
+    assert git(repo, 'rev-parse', 'HEAD') == target
     # Only upgrade-owned paths are involved; the synthetic ship has fake programs.
     ship = repo / 'ships/resource-test'
     shutil.copytree(repo / 'ships/drydock', ship)

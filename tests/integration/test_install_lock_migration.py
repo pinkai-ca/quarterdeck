@@ -55,8 +55,30 @@ def run(*argv, env, cwd, timeout=600):
                           timeout=timeout)
 
 
+@pytest.fixture(scope='session')
+def earlier_install(tmp_path_factory):
+    """Build only the external bootstrap command once per worker, before any ship exists."""
+    from tests.shared_install import child_environment, command, fingerprint, permissions
+
+    folder = tmp_path_factory.mktemp('earlier-install')
+    source, prefix = folder / 'source', folder / 'prefix'
+    archive(EARLIER, source, declared_roots(EARLIER))
+    env = child_environment(folder / 'child')
+    python = environment(prefix, env=env, bootstrap_pip=False)
+    command(python, '-m', 'pip', 'install', '--quiet', '--no-deps', '--no-build-isolation',
+            source, cwd=folder, env=env)
+    assert (prefix / 'bin/qd').is_file()
+    saved = fingerprint(prefix)
+    permissions(prefix, False)
+    try:
+        yield prefix
+        assert fingerprint(prefix) == saved
+    finally:
+        permissions(prefix, True)
+
+
 @pytest.fixture
-def earlier_ship(tmp_path: Path, tmux: Tmux):
+def earlier_ship(tmp_path: Path, tmux: Tmux, earlier_install):
     """A repository whose history is the earlier commit then this tree, and a ship in it whose installed copy is the
     earlier code, its service running."""
     earlier_commit = EARLIER
@@ -77,10 +99,8 @@ def earlier_ship(tmp_path: Path, tmux: Tmux):
     env.update(QD_TMUX_SOCKET=tmux.socket, PIP_NO_INDEX='1', PIP_DISABLE_PIP_VERSION_CHECK='1',
                DBUS_SESSION_BUS_ADDRESS=f'unix:path={tmp_path / "absent-bus"}')
     # The earlier code, installed outside the ship, makes the ship's first copy at the earlier commit.
-    source = tmp_path / 'earlier-source'
-    archive(earlier_commit, source, declared_roots(earlier_commit))
-    seed = environment(tmp_path / 'earlier-seed', env=env)
-    install(seed, source)
+    from tests.shared_install import copy_environment
+    seed = copy_environment(earlier_install, tmp_path / 'earlier-seed')
     first = run(seed.parent / 'qd', '--ship', ship, 'sync', earlier, env=env, cwd=repo)
     assert first.returncode == 0, (first.stdout, first.stderr)
     runtime = ship / 'runtime'
@@ -199,7 +219,7 @@ def proved_reader_ship(tmp_path: Path, tmux: Tmux):
                DBUS_SESSION_BUS_ADDRESS=f'unix:path={tmp_path / "absent-bus"}')
     source = tmp_path / 'reader-source'
     archive(PROVED_READER, source, declared_roots(PROVED_READER))
-    seed = environment(tmp_path / 'reader-seed', env=env)
+    seed = environment(tmp_path / 'reader-seed', env=env, bootstrap_pip=False)
     install(seed, source)
     first = run(seed.parent / 'qd', '--ship', ship, 'sync', PROVED_READER, env=env, cwd=repo)
     assert first.returncode == 0, (first.stdout, first.stderr)

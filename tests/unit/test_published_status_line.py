@@ -4,11 +4,39 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, headlines, output, presentation, watch
-from .test_status_presentation import live
+from quarterdeck import cli, headlines, output, presentation, servicectl, ship as shipmod, watch
+from quarterdeck.service import Service
+from tests.integration.waiting import wait_for
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
+@pytest.fixture
+def live(tmp_path):
+    """Publish from a fresh owner. The tick and its background driver have separate coverage."""
+    (tmp_path / 'ship.toml').write_text('[ship]\ncode="checkout"\nname="synthetic"\n')
+    ship = shipmod.load(tmp_path)
+    ship.runtime.mkdir(parents=True)
+    with servicectl.acquire_lock(ship.runtime) as lock:
+        svc = Service(ship, SimpleNamespace())
+        try:
+            # No seats or pools. Settle the real ledger synchronously, then require
+            # the same owner, health and freshness checks as the full tick fixture.
+            svc.account()
+            assert svc.accounting_health.checked and not svc.accounting_health.failures
+
+            def usable_snapshot():
+                svc.loop_stamp('pass')
+                svc.heartbeat()
+                if svc.publish_status():
+                    return presentation.cached_line(ship.folder)
+
+            wait_for(usable_snapshot, seconds=60)
+            assert (ship.runtime / presentation.NAME).exists()
+            yield ship, svc, lock
+        finally:
+            svc.ledger.close()
 
 
 def no_collection(*args, **kwargs):
