@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import fcntl
+import inspect
 import os
 from pathlib import Path
 import runpy
@@ -53,13 +54,29 @@ def busy_cli(argv, env):
                           text=True, timeout=BOUND)
 
 
-def _cli(argv):
-    # Only the post's ordinary admission depends on this injection. The default captured by held itself
-    # deliberately stays at 30: omitting the explicit forwarding from post._held must fail the test.
+def _check_source(name):
+    # The runner installs the checkout containing this helper editable. Do not import a missing
+    # module here: the console script itself must have loaded the CLI by the time we check it.
+    expected = Path(__file__).resolve().parents[2] / 'src' / 'quarterdeck' / (name + '.py')
+    assert Path(sys.modules['quarterdeck.' + name].__file__).resolve() == expected
+
+
+def _scaled_post():
+    _check_source('ship_locks')
     assert 'quarterdeck.cli' not in sys.modules and 'quarterdeck.post' not in sys.modules
     assert ship_locks.WAIT == 30
     ship_locks.WAIT = SHORT
     from quarterdeck import post
+    _check_source('post')
+    # held captured the original default. Only explicit forwarding can supply the short wait.
+    assert inspect.signature(ship_locks.held).parameters['wait'].default == 30
+    assert post.HANDOFF_LOCK_WAIT == ship_locks.WAIT == SHORT
+    assert post.POST_WAIT == 90
+    return post
+
+
+def _cli(argv):
+    post = _scaled_post()
     runtime = Path(os.environ['QD_SHIP']) / 'runtime'
     target = post._admission_lock(runtime, argv[-1])
     actual = ship_locks.held
@@ -84,6 +101,7 @@ def _cli(argv):
             runpy.run_path(argv[0], run_name='__main__')
         raise AssertionError('the console script did not exit')
     except SystemExit:
+        _check_source('cli')
         # Neither startup nor reporting time can pay for the wait. A local zero or 30 s override fails too.
         assert len(refusals) == 1, refusals
         wait, began, ended = refusals[0]
@@ -93,8 +111,7 @@ def _cli(argv):
 
 
 def _send(runtime, sender, recipient, body, after):
-    ship_locks.WAIT = SHORT
-    from quarterdeck import post
+    post = _scaled_post()
     # A save has its own longer deadline. Report a collision even if the parent is slow to run.
     with on_contention(runtime, recipient, lambda: print('blocked', flush=True), after=float(after)):
         message = post.Store(Path(runtime)).new('order', sender, recipient, body)
