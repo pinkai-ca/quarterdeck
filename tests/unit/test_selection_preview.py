@@ -326,14 +326,16 @@ def test_every_way_into_a_stamp_set_counts_and_nothing_else_does(project):
     result = preview(base, outside)
     assert result['stamped'] == [] and selection_inspect.STAMP_TEST not in result['required']
     assert 'stamped' not in focused(project, outside, 'tests/unit/test_other.py').get('inspected', {})
+    previous = outside
     for path in ('src/quarterdeck/harness/muse.py', 'src/quarterdeck/order_attribution.py',
                  'src/quarterdeck/harness/__init__.py', STAMP):
         tip = commit(project, {path: open(path).read() + '\n# changed\n'})
-        assert preview(outside, tip)['stamped'] == [path]
+        assert preview(previous, tip)['stamped'] == [path]
+        previous = tip
     # A file the tip takes out of a set still counts: the base's sets are read too.
     tip = commit(project, {STAMP: STAMP_MODULE.replace("'harness/codex.py',", ''),
                            'src/quarterdeck/harness/codex.py': 'x = 1'})
-    assert preview(outside, tip)['stamped'] == [STAMP, 'src/quarterdeck/harness/codex.py']
+    assert preview(previous, tip)['stamped'] == [STAMP, 'src/quarterdeck/harness/codex.py']
 
 
 def test_unreadable_sets_count_every_changed_package_file_and_no_stamp_test_requires_nothing(project):
