@@ -117,7 +117,7 @@ def invert(data, production, tests):
 def preview(args, report, data):
     base = selection_preview.revision('base', args.base)
     tip = selection_preview.revision('tip', args.tip)
-    tests, static, changed, production, warnings, readers = selection_preview.analyse(base, tip)
+    tests, static, changed, production, warnings, readers, _ = selection_preview.analyse(base, tip)
     whole, nodes = selection_preview.read_lists(args.lists)
     listed = whole | set(nodes)
     files, reasons = invert(data, production, tests)

@@ -387,6 +387,9 @@ class Runner:
                 if readers := self.selection.get('inspected'):
                     print(f"testrun: {len(readers['files'])} required source readers "
                           f"({readers['reason'] or readers['base']}), {len(readers['warnings'])} warnings", flush=True)
+                    if readers.get('stamped'):
+                        from .selection_inspect import stamp_line
+                        print('testrun: ' + stamp_line(readers['stamped']), flush=True)
                 if self.selection.get('standing_absent'):
                     print('testrun: standing files absent from target: ' +
                           ', '.join(self.selection['standing_absent']), flush=True)

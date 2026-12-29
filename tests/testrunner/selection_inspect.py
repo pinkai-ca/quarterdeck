@@ -115,3 +115,64 @@ def inspected(before, after, changed, blobs, *, all_readers=False):
                 if local & changed:
                     found.add(path)
     return found, warnings
+
+
+# The reader stamp test checks every import of a stamped module, and no getsource reader points at it: a change to any
+# file of a reader or attribution stamp set requires it by name.
+STAMP_SOURCE = 'src/quarterdeck/harness/reader_stamp.py'
+STAMP_TEST = 'tests/unit/test_reader_stamp.py'
+STAMP_PACKAGE = 'src/quarterdeck/'
+STAMP_SETS = ('MODULES', 'ATTRIBUTION')
+STAMP_REASON = 'the change touches a reader or attribution stamp set'
+
+
+def stamp_sets(data: bytes) -> set[str]:
+    """Every file of reader_stamp's MODULES and ATTRIBUTION, read without evaluating it: each string ending in .py in
+    those two assignments and in the module-level assignments they name, as repository paths. ValueError where either
+    set is missing."""
+    values = {}
+    for node in ast.parse(data.decode('utf-8-sig')).body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        for target in targets:
+            if isinstance(target, ast.Name) and node.value is not None:
+                values[target.id] = node.value
+    if missing := [name for name in STAMP_SETS if name not in values]:
+        raise ValueError('no ' + ' or '.join(missing))
+    found, seen, pending = set(), set(), list(STAMP_SETS)
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in values:
+            continue
+        seen.add(name)
+        for node in ast.walk(values[name]):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith('.py'):
+                found.add(STAMP_PACKAGE + node.value)
+            elif isinstance(node, ast.Name):
+                pending.append(node.id)
+    return found
+
+
+def stamp_touched(before, after, changed, read):
+    """The changed files of a stamp set on either side, sorted, and warnings; empty where the tip has no stamp test.
+    read(blob) gives a blob's bytes. Where a side's sets cannot be read, every changed package file counts."""
+    if STAMP_TEST not in after:
+        return [], set()
+    stamped, warnings = {STAMP_SOURCE}, set()
+    for side, entries in (('base', before), ('tip', after)):
+        if STAMP_SOURCE not in entries:
+            continue
+        mode, blob = entries[STAMP_SOURCE]
+        try:
+            if not mode.startswith('100'):
+                raise ValueError('not a regular file')
+            stamped |= stamp_sets(read(blob))
+        except (SyntaxError, UnicodeError, ValueError, RecursionError) as error:
+            warnings.add(f'{side} {STAMP_SOURCE}: stamp sets unreadable ({error.__class__.__name__}); '
+                         'every changed package file counts')
+            stamped |= {path for path in changed if path.startswith(STAMP_PACKAGE)}
+    return sorted(changed & stamped), warnings
+
+
+def stamp_line(touched, shown=5) -> str:
+    names = ', '.join(touched[:shown]) + (f' and {len(touched) - shown} more' if len(touched) > shown else '')
+    return f'{STAMP_TEST} required: {STAMP_REASON} ({names})'

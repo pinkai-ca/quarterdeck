@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 from . import gitops, standing
 from .layout import Refused, git_environment
 from .selection_imports import Graph, is_test, parse
-from .selection_inspect import inspected
+from .selection_inspect import STAMP_TEST, inspected, stamp_line, stamp_touched
 
 
 def git(*args: str, data: bytes | None = None, top: Path | None = None) -> bytes:
@@ -88,8 +88,14 @@ def focused_readers(top: Path, head: str):
     warnings, cache, candidates = set(), {}, {}
     for entries in (before, after):
         sources(entries, cache, warnings, candidates, focused=True, top=top)
-    found, issues = inspected(before, after, differences(before, after), candidates, all_readers=base is None)
-    return dict(files=sorted(found), base=base, reason=reason, warnings=sorted(warnings | issues))
+    changed = differences(before, after)
+    found, issues = inspected(before, after, changed, candidates, all_readers=base is None)
+    stamped, unread = stamp_touched(before, after, changed, lambda blob: git('cat-file', 'blob', blob, top=top))
+    result = dict(files=sorted(found | {STAMP_TEST} if stamped else found), base=base, reason=reason,
+                  warnings=sorted(warnings | issues | unread))
+    if stamped:
+        result['stamped'] = stamped
+    return result
 
 
 def analyse(base: str, tip: str):
@@ -109,7 +115,10 @@ def analyse(base: str, tip: str):
     for path in helpers:
         graph.warnings.add(f'changed Python helper reached only through dependencies: {path}')
     readers, issues = inspected(before, after, changed, candidates)
-    return tests, imported, changed & tests, production, graph.warnings | issues, readers & tests
+    stamped, unread = stamp_touched(before, after, changed, lambda blob: git('cat-file', 'blob', blob))
+    if stamped:
+        readers.add(STAMP_TEST)
+    return tests, imported, changed & tests, production, graph.warnings | issues | unread, readers & tests, stamped
 
 
 def read_lists(lists: list[Path]):
@@ -133,7 +142,7 @@ def read_lists(lists: list[Path]):
 def compare(args):
     base, tip = revision('base', args.base), revision('tip', args.tip)
     files, nodes = read_lists(args.lists)
-    tests, imported, changed, production, warnings, readers = analyse(base, tip)
+    tests, imported, changed, production, warnings, readers, stamped = analyse(base, tip)
     checks = tests.intersection(standing.FILES)
     required = imported | changed | checks | readers
     named = files | set(nodes)
@@ -159,6 +168,7 @@ def compare(args):
     summary = dict(name=args.name, base=base, tip=tip, lists=list(map(str, args.lists)),
                    measure='testrunner.selection_imports', tip_test_files=len(tests), counts=counts,
                    changed_prod=sorted(production), changed_tests=sorted(changed), standing=sorted(checks),
+                   stamped=stamped,
                    selection_sha256=hashlib.sha256('\n'.join(sorted(imported)).encode()).hexdigest(),
                    unresolved_coverage=sorted(warnings))
     return outputs, summary
@@ -189,6 +199,8 @@ def preview(args) -> int:
     print(f"Advisory selection {summary['base']}..{summary['tip']}")
     print(f"{counts['inspected']} required source readers, {counts['inspected_omitted']} omitted "
           f"({args.out / 'inspected-omitted.txt'})")
+    if summary['stamped']:
+        print(stamp_line(summary['stamped']))
     print(f"{counts['required']} required, {counts['covered']} covered, {counts['omitted']} omitted, "
           f"{counts['node_only']} node-only, {counts['additions']} additions, {counts['missing']} missing")
     print(f"{len(summary['unresolved_coverage'])} coverage warnings in {args.out / 'summary.json'}")

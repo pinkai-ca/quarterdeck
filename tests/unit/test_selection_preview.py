@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import git
-from tests.testrunner import cli, run, selection_check, standing
+from tests.testrunner import cli, run, selection_check, selection_inspect, standing
 
 
 @pytest.fixture
@@ -274,3 +274,81 @@ def test_relative_reader_removal_and_deleted_test(project):
     result = preview(base, tip)
     assert result['counts']['inspected'] == 1
     assert Path('preview/inspected.txt').read_text().splitlines() == ['tests/test_a.py']
+
+
+STAMP = selection_inspect.STAMP_SOURCE
+STAMP_MODULE = '''COMMON = ('harness/reader_stamp.py', 'harness/base.py')
+CODEX = ('harness/codex.py',)
+MODULES = {'codex': tuple(sorted({*COMMON, *CODEX})), 'muse': tuple(sorted({*COMMON, 'harness/muse.py'}))}
+ATTRIBUTION = ('order_attribution.py', 'harness/__init__.py')
+LAUNCH_ONLY = {'codex': (('seat.py', 'launch only'),)}
+'''
+
+
+def stamp_project(project, **extra):
+    files = {STAMP: STAMP_MODULE, selection_inspect.STAMP_TEST: 'def test_stamp(): pass',
+             'tests/unit/test_other.py': 'def test_other(): pass', **extra}
+    for name in ('harness/base.py', 'harness/codex.py', 'harness/muse.py', 'harness/__init__.py',
+                 'order_attribution.py', 'seat.py', 'other.py'):
+        files.setdefault('src/quarterdeck/' + name, '')
+    base = commit(project, files)
+    git(project, 'branch', '-M', 'main')
+    git(project, 'checkout', '-qb', 'change')
+    return base
+
+
+def test_the_stamp_sets_read_statically_are_the_live_sets():
+    from quarterdeck.harness import reader_stamp
+    live = {*reader_stamp.ATTRIBUTION, *(name for modules in reader_stamp.MODULES.values() for name in modules)}
+    data = (Path(__file__).parents[2] / STAMP).read_bytes()
+    assert selection_inspect.stamp_sets(data) == {'src/quarterdeck/' + name for name in live}
+
+
+def test_an_import_added_to_a_stamped_reader_requires_the_stamp_test(project, capsys):
+    base = stamp_project(project)
+    tip = commit(project, {'src/quarterdeck/harness/codex.py': 'import json\nfrom . import base\n'})
+    result = preview(base, tip, ['tests/unit/test_other.py'])
+    assert result['stamped'] == ['src/quarterdeck/harness/codex.py']
+    assert selection_inspect.STAMP_TEST in result['required'] and selection_inspect.STAMP_TEST in result['omitted']
+    assert Path('preview/inspected-omitted.txt').read_text().splitlines() == [selection_inspect.STAMP_TEST]
+    assert (f'{selection_inspect.STAMP_TEST} required: {selection_inspect.STAMP_REASON} '
+            '(src/quarterdeck/harness/codex.py)') in capsys.readouterr().out
+    selected = focused(project, tip, 'tests/unit/test_other.py')
+    assert selected['targets'] == ['tests/unit/test_other.py', selection_inspect.STAMP_TEST]
+    assert selected['inspected'] == dict(base=base, files=[selection_inspect.STAMP_TEST], warnings=[], reason=None,
+                                         stamped=['src/quarterdeck/harness/codex.py'])
+    assert focused(project, tip)['targets'] == ['tests/unit']  # the fast lane's directory already holds it
+
+
+def test_every_way_into_a_stamp_set_counts_and_nothing_else_does(project):
+    base = stamp_project(project)
+    outside = commit(project, {'src/quarterdeck/seat.py': 'x = 1', 'src/quarterdeck/other.py': 'x = 1'})
+    result = preview(base, outside)
+    assert result['stamped'] == [] and selection_inspect.STAMP_TEST not in result['required']
+    assert 'stamped' not in focused(project, outside, 'tests/unit/test_other.py')['inspected']
+    for path in ('src/quarterdeck/harness/muse.py', 'src/quarterdeck/order_attribution.py',
+                 'src/quarterdeck/harness/__init__.py', STAMP):
+        tip = commit(project, {path: open(path).read() + '\n# changed\n'})
+        assert preview(outside, tip)['stamped'] == [path]
+    # A file the tip takes out of a set still counts: the base's sets are read too.
+    tip = commit(project, {STAMP: STAMP_MODULE.replace("'harness/codex.py',", ''),
+                           'src/quarterdeck/harness/codex.py': 'x = 1'})
+    assert preview(outside, tip)['stamped'] == [STAMP, 'src/quarterdeck/harness/codex.py']
+
+
+def test_unreadable_sets_count_every_changed_package_file_and_no_stamp_test_requires_nothing(project):
+    base = stamp_project(project)
+    tip = commit(project, {STAMP: 'MODULES = (', 'src/quarterdeck/other.py': 'x = 1', 'readme': 'x'})
+    result = preview(base, tip)
+    assert result['stamped'] == [STAMP, 'src/quarterdeck/other.py']
+    assert any(w.startswith(f'tip {STAMP}: stamp sets unreadable (SyntaxError)') for w in result['unresolved_coverage'])
+    tip = commit(project, {STAMP: 'COMMON = ()', 'src/quarterdeck/harness/codex.py': 'x = 1'})
+    assert any('stamp sets unreadable (ValueError)' in w for w in preview(base, tip)['unresolved_coverage'])
+    tip = commit(project, {selection_inspect.STAMP_TEST: None, 'src/quarterdeck/harness/codex.py': 'x = 2'})
+    assert preview(base, tip)['stamped'] == []
+    assert 'inspected' not in focused(project, tip, 'tests/unit/test_other.py')
+
+
+def test_the_stamp_line_names_at_most_five_files():
+    names = [f'src/quarterdeck/m{n}.py' for n in range(7)]
+    assert selection_inspect.stamp_line(names).endswith('src/quarterdeck/m4.py and 2 more)')
