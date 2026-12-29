@@ -323,3 +323,7 @@ When the optional post index cannot use its store watch, thread and post-referen
 A failed fallback evidence update retains the previous publication, posts an operational notice and retries on the next pass. The notice clears after the evidence is current. Successful steady observations leave the evidence in place.
 
 During a current file-watch fallback, detailed private status opens the kernel file without following links and reads up to 32 bytes once. It shows the Linux inotify instance limit beside the fallback if the scalar is readable.
+
+The service also checks inotify headroom on the first pass due after three minutes and at most once every three minutes thereafter. It reads the instance limit and counts visible inotify descriptors of processes with the service user's real UID. Multiple descriptors can share an instance, so this estimate can warn early. Transfers between users can skew it in either direction. It measures neither kernel charges nor the number of watched paths. The service never changes the limit.
+
+Below 20 estimated free instances the service tells Systems once per episode and shows the observed descriptor count, limit and estimated free count in an operational notice. At 20 or more it clears and rearms. A missing limit or incomplete census, including a vanished entry or an exhausted scan budget, shows unknown and preserves the episode. Status uses the notice without scanning processes. The service renews a standing notice from memory after one minute on its ordinary pass, subject to the usual two-minute notice expiry.

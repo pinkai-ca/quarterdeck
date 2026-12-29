@@ -310,6 +310,8 @@ class Service:
         from . import local_engines
         # Its own cadence, off this pass. A ship that declares no local engine is not probed.
         engines = local_engines.Watch(self).start()
+        from . import inotify_pressure
+        self.inotify_monitor = inotify_pressure.Monitor()
         arrivals = service_wait.Arrivals(self.runtime)
         arrival_status = file_watch.Publication(self.runtime, file_watch.SERVICE)
         watch_status = getattr(arrivals, 'status', None)
@@ -691,9 +693,11 @@ class Service:
         self.loop_stamp('drain')
         self._drain_between_duties()
         follow_windows = (self.update_follow_windows,) if self.__dict__.get('follow_windows') is not None else ()
+        monitor = self.__dict__.get('inotify_monitor')
+        pressure = (self.inotify_headroom,) if monitor and monitor.due() else ()
         for step in (self.server_recovery, self.relaunch_intents, self.reconcile, self.file_drops, self.groups, self.fleet_post, self.inboxes, self.views, self.recoveries, self.refusals, self.set_asides, self.answers, self.looks, self.jailed_watches, self.write_bound_floor, self.launch_openings, self.deliveries, self.crew_exits, self.follow, self.requests, *follow_windows, self.fresh_handoffs, self.compactions, self.requested_starts, self.output_limits, self.person_quiet, self.fresh_after_order,
                      self.rebrief, self.push_reminders, self.credentials, self.authentications, self.model_differences, self.failover, self.retire_hand_transcripts, self.account, self.refresh_usage, self.pool_forecasts, self.record_growth, self.retire_post,
-                     self.retire_watch_markers, self.retire_scratch):
+                     self.retire_watch_markers, self.retire_scratch, *pressure):
             self.loop_stamp(step.__name__)  # a slow duty reads as busy, then stuck, never as ok; the beat thread
             self.heartbeat()  # proves only that the process is alive, never that this loop is moving
             try:
@@ -709,6 +713,9 @@ class Service:
             self.loop_stamp('status')
             self.status_due()
             self.timings().publish(self.log)
+
+    def inotify_headroom(self) -> None:
+        self.inotify_monitor.step(self)
 
     def update_follow_windows(self) -> None:
         if self.follow_windows.tick(self.ship, self.tmux, self.attempts):

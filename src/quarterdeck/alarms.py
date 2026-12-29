@@ -43,6 +43,8 @@ def aged(runtime, name, channel, key, seconds):
 
 
 def path(runtime, name, channel):
+    if channel == 'inotify':
+        return runtime / 'inotify-alert.json'  # one episode for the service user, independent of any seat
     if channel == 'exit-orders':
         return runtime / 'post' / 'exit-orders-alerts' / f'{name}.json'  # service-owned from its first version
     if channel == 'staged-move':
