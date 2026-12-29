@@ -724,6 +724,30 @@ def _settled(door, screen, *, countdown=False):
     return pane, again
 
 
+# A numbered menu row as a program draws it: its pointer or bullet, the number and its dot or bracket, one space, the
+# row's whole label (numbered_row).
+MENU_ROW = re.compile(r"[\s>❯›▶►*•-]*(?P<item>[0-9][.)] (?P<label>\S(?:.*\S)?))")
+
+
+def numbered_row(text: str, choice: str) -> str | None:
+    """Where a named choice shows more than once, the one numbered menu row that carries it as that row's whole label,
+    named as the screen shows it ('2. No'), or None. Only where exactly one row carries it so, and that numbered form
+    shows exactly once, reads its own key (OWN_LABEL) and has a measured place (choice_cell): a choice named by its
+    number already, two rows of the same label or a label that is only part of a row name nothing. It suggests the
+    press to make; it never presses."""
+    from .door import choice_cell
+    if OWN_LABEL.match(choice):
+        return None
+    items = [found['item'] for row in text.split("\n")
+             if (found := MENU_ROW.fullmatch(row.rstrip())) is not None and found['label'] == choice]
+    if len(items) != 1:
+        return None
+    item = items[0]
+    if text.count(item) != 1 or not OWN_LABEL.match(item) or choice_cell(text, item) is None:
+        return None
+    return item
+
+
 def label_key(text: str, choice: str) -> str | None:
     """The key the choice's own label names, read from its row on the screen, or from the choice as named."""
     own = OWN_LABEL.match(choice)
@@ -778,8 +802,10 @@ def press(service, seat, choice: str, caller: str | None, *, receipt=None, targe
                                  "nothing is pressed")
     cell = choice_cell(screen.text, choice)
     if count > 1:
-        return refuse('multiple', f"refused: {choice!r} shows {count} times on {seat.name}'s screen, not once; "
-                                  "nothing is pressed")
+        answer = f"refused: {choice!r} shows {count} times on {seat.name}'s screen, not once; nothing is pressed"
+        if (row := numbered_row(screen.text, choice)) is not None:  # named, never pressed: the caller presses it
+            answer += f"; its menu row {row!r} shows once: press {row!r}"
+        return refuse('multiple', answer)
     if cell is None:
         return refuse('position', f"refused: the place of {choice!r} on {seat.name}'s screen cannot be measured; "
                                   "nothing is pressed")
