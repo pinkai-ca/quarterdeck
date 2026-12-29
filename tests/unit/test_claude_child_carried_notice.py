@@ -136,21 +136,33 @@ def test_the_carrier_interval_is_the_measured_one_inclusive_at_both_ends(tmp_pat
 
 @pytest.mark.parametrize('second', [ENQUEUED + 0.001, None], ids=['enqueue-plus-1ms', 'uncarried'])
 def test_a_late_carrier_holds_once_in_the_seats_watch_as_an_uncarried_item_does(tmp_path, second):
-    """The hold a carrier 1 ms after the enqueue leaves is the item's own one hold, the very one an uncarried item
-    leaves (state.queue_holds), and the seat's watch shows it once (watch's own queue_display reading); at the enqueue
-    the same chain settles, and nothing shows."""
+    """The hold a carrier 1 ms after the enqueue leaves is the item's own one hold, exactly the one an uncarried item
+    leaves: one unresolved item, one task queue cause, one queue_holds line naming it, and that cause shown once in the
+    seat's watch (watch's own queue_display reading); at the enqueue the same chain settles, with no detail and
+    nothing shown."""
     from quarterdeck.harness import queue_display
+
+    def one_hold(state, queue_):
+        unresolved = [hold for hold in queue_.holds.values() if not queue_.discharged(hold)]
+        assert len(unresolved) == 1, unresolved
+        assert len(queue_.causes) == 1, queue_.causes
+        [cause] = queue_.causes
+        assert unresolved[0].cause == cause
+        assert state.queue_holds == (f'task queue: {cause}',), state.queue_holds
+        shown = queue_display.holds(state.queue_holds)
+        assert shown == (f'task queue: {cause}',), 'a fixed cause the watch names as it is'
+        full = queue_display.reason(state.queue_error, shown, full=True)
+        assert full is not None and full.count(cause) == 1, full
+        return cause, queue_display.reason(state.queue_error, shown)
+
     late = child() + ([carrier(second)] if second is not None else [])
-    _, state, _ = read(tmp_path / 'late', root(), late)
-    _, uncarried, _ = read(tmp_path / 'uncarried', root(), child())
-    _, control, _ = read(tmp_path / 'control', root(), child() + [carrier(ENQUEUED)])
-    shown = queue_display.reason(state.queue_error, queue_display.holds(getattr(state, 'queue_holds', ())))
-    assert state.queue_error and shown is not None
-    assert tuple(getattr(state, 'queue_holds', ())) == tuple(getattr(uncarried, 'queue_holds', ())), 'one hold, once'
-    assert len(set(getattr(state, 'queue_holds', ()))) == len(getattr(state, 'queue_holds', ()))
-    assert shown == queue_display.reason(uncarried.queue_error, queue_display.holds(getattr(uncarried, 'queue_holds', ())))
-    assert control.queue_error is None and queue_display.reason(
-        control.queue_error, queue_display.holds(getattr(control, 'queue_holds', ()))) is None, 'at the enqueue: settled'
+    _, state, queue_ = read(tmp_path / 'late', root(), late)
+    _, uncarried, uncarried_queue = read(tmp_path / 'uncarried', root(), child())
+    assert state.queue_error and uncarried.queue_error
+    assert one_hold(state, queue_) == one_hold(uncarried, uncarried_queue), 'the same one hold, once'
+    _, control, control_queue = read(tmp_path / 'control', root(), child() + [carrier(ENQUEUED)])
+    assert control.queue_error is None and control_queue.causes == set() and control_queue.hold_details() == []
+    assert queue_display.reason(control.queue_error, ()) is None, 'at the enqueue: settled, no detail and nothing shown'
 
 
 def near_miss(fault):
