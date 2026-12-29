@@ -3449,7 +3449,7 @@ def _refresh_notice_turn(notice, row, session, parent):
 
 
 def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_queue, attachments, *, allow_remote,
-                         taken=()):
+                         taken=(), self_release=False):
     """Prove one contiguous native response and its own dated closure, including parallel result links. TAKEN holds
     the notices the queue reader proved the seat's own and taken on this launch (_TakenNotice): their own rows alone
     may follow the report, each in its place."""
@@ -3509,7 +3509,9 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
                 deltas.append(row)
             continue
         if allow_remote and _refresh_remote_event(row, session):
-            if (deferred_floor or latest) <= handoff_at:
+            # A self request has its own exact posting and asking root.
+            # This measured event carries no clock, even amid those calls.
+            if (deferred_floor or latest) <= handoff_at and not (self_release and mixed_remote_input(row)):
                 return None, MIXED_REMOTE_INPUT
             remote_events.add(number)
             continue
@@ -6663,15 +6665,28 @@ class ClaudeHarness(Harness):
 
     @staticmethod
     def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest,
-                             ordinary_input_unknown=False, allow_remote=False, counted_reply=False):
+                             ordinary_input_unknown=False, allow_remote=False, counted_reply=False,
+                             self_turn=None, asked_at=None):
         """A human-owned seat's handoff and report must fall in its own linked native turn."""
         since = datetime.fromisoformat(launch.at)
-        if launch.version != LINKED_VERSION or not since <= order.at <= handoff.at < report.at:
+        report_at = report.at if self_turn is None else asked_at
+        if launch.version != LINKED_VERSION or not since <= order.at <= handoff.at < report_at:
             return 'its request and posts are not proved in order on the current launch', ()
         with json_record._read_lock:
             snapshot = claude_record.parse(record)
             reader = _Reader.for_snapshot(record, snapshot)
-            root = _refresh_request_root(snapshot, record, since, handoff.at, matches_request, delivery, reader)
+            if self_turn is None:
+                root = _refresh_request_root(snapshot, record, since, handoff.at, matches_request, delivery, reader)
+            else:
+                from .compactions import identity
+                at = datetime.fromisoformat(self_turn['input_at'])
+                matches = [i for i, (_, row) in enumerate(snapshot.rows)
+                           if row.get('type') == 'user' and _refresh_root_at(row, Path(record).stem) == at
+                           and (row.identity if isinstance(row, claude_record.ProjectedRow) else identity(row))
+                           == self_turn['turn']]
+                if not counted_reply or not since <= at <= handoff.at or len(matches) != 1:
+                    return 'the last turn is not proved to be the self handoff turn', ()
+                root = matches[0], None
             if root is None:
                 return 'the request is not proved taken on this launch before the handoff', ()
             index, absorbed = root
@@ -6679,8 +6694,8 @@ class ClaudeHarness(Harness):
             prior_queue, attachments = _refresh_prior_queue(snapshot, reader.task_queue.ledger, absorbed)
             taken = tuple(_TakenNotice(lines, slot) for lines, slot in reader.task_queue.proved_dequeued_notices(
                 snapshot, monitor_launch_scope(record)))
-            proof, why = _refresh_native_turn(snapshot, session, index, handoff.at, report.at, prior_queue, attachments,
-                                             allow_remote=allow_remote, taken=taken)
+            proof, why = _refresh_native_turn(snapshot, session, index, handoff.at, report_at, prior_queue, attachments,
+                                             allow_remote=allow_remote, taken=taken, self_release=self_turn is not None)
             if why is not None:
                 return (_COUNTED_ROW_REASONS.get(why, why) if counted_reply else why), ()
             results, after_handoff, closed_at = proof

@@ -1,14 +1,178 @@
-"""A posted general handoff on a human seat, bound to one filing.
+"""A posted refresh reply or standalone self handoff, bound to one filing.
 
 The publication proves the posting process. The caller's proof only says who
 may ask. Neither replaces the last-turn proof in handoff_refresh.check.
 """
 
 from datetime import datetime
+from hashlib import sha256
+import json
 from types import SimpleNamespace
 
-from . import counted_approval, delivery_hold, handoff_refresh, post, request_queue
+from . import counted_approval, delivery_hold, handoff_refresh, post, post_dir, request_queue
 from .ship import ShipError
+
+
+def _self_path(runtime, name):
+    return delivery_hold.proofs(runtime) / 'self' / f'{name}.json'
+
+
+def post_self(ship, message):
+    """Keep one proof per seat, outside the delivery holds. A drop alone never authorizes a start."""
+    try:
+        proof = delivery_hold.posting(ship, message)
+    except Exception:
+        proof = None  # an unproved post is still mail
+    post.write_drop(ship.runtime, message)  # law: can-post
+    if proof is not None:
+        try:
+            proof.update(at=post.now().isoformat(), boot=delivery_hold.boot(), owner='self')
+            path = _self_path(ship.runtime, message.sender)
+            post_dir.ensure_directory(path.parent)
+            post_dir.replace_bytes(path, json.dumps(proof, sort_keys=True).encode(), mode=0o600)
+        except (OSError, ShipError, ValueError, TypeError):
+            pass  # the drop succeeded, so never ask the caller to post it again
+
+
+def self_post(seat, *, asking=False):
+    """Both CLI processes must belong to this same pane process, birth and boot.
+
+    The caller checks the still-open posting turn. At dispatch the service
+    must also match the stored order and prove that very turn closed last.
+    """
+    try:
+        runtime = seat.ship.runtime
+        proof = json.loads(post_dir.read_text(_self_path(runtime, seat.name)))
+        origin = request_queue.launch_binding(seat)
+        turn = proof['turn']
+        posted = datetime.fromisoformat(proof['at'])
+        given = datetime.fromisoformat(turn['input_at'])
+        if (not origin or not origin.get('start') or proof['version'] != delivery_hold.VERSION
+                or proof['owner'] != 'self' or proof['seat'] != seat.name or proof['request'] is not None
+                or not proof['drop'] or not proof['digest'] or not proof['boot'] or proof['boot'] != delivery_hold.boot()
+                or not request_queue.proved_own(seat.name, dict(caller=seat.name, origin=proof['launch'],
+                                                              own=proof['own']), origin)
+                or not turn['turn'] or not turn['conversation'] or turn['start'] != origin['start']
+                or [turn['record'], *turn['file']] != handoff_refresh.joined_record(seat)
+                or not datetime.fromisoformat(origin['at']) <= given <= posted <= post.now()
+                or asking and turn != delivery_hold.open_turn(seat)):
+            return None
+        return proof
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, ShipError):
+        return None
+
+
+MISSING = 'the release request has no readiness lines'
+PARTIAL = 'the release request has incomplete readiness lines'
+MISMATCH = 'the readiness lines do not match the release request and its handoff'
+STALE = 'the self handoff is stale or its posting process and asking turn cannot be proved'
+UNFILED = 'the exact self handoff has not been filed'
+
+
+def readiness_problem(seat, store, lines, identifier):
+    """Only the request supplies the statement."""
+    if not lines:
+        return MISSING
+    if not isinstance(lines, list) or any(not isinstance(line, str) or '\n' in line or '\r' in line for line in lines):
+        return MISMATCH
+    human = seat.session.human
+    if len(lines) < (1 + len(handoff_refresh.OFFICE) if human else 3) or any(not line.strip() for line in lines):
+        return PARTIAL
+    named, why = handoff_refresh._statement(SimpleNamespace(body='\n'.join(lines)), human, seat.ship, store, seat)
+    if why or named not in (identifier, post.short_of(identifier)):
+        return MISMATCH
+    return None
+
+
+def prepare_self(seat, lines):
+    """Choose the standalone route before ordinary recovery can change a hold."""
+    proof = self_post(seat, asking=True)
+    if proof is None and lines is None and self_post(seat) is None:
+        return None
+    if not proof or not seat.ship.seat(seat.name).up:
+        raise ShipError(STALE)
+    identifier = proof['drop']
+    if why := readiness_problem(seat, post.Store(seat.ship.runtime), lines, identifier):
+        raise ShipError(why)
+    origin = proof['launch']
+    turn = proof['turn']
+    record = [turn['record'], *turn['file']]
+    target = dict(seat=seat.name, origin=origin, record=record, order=identifier, handoff=identifier,
+                  publication=proof, human=seat.session.human)
+    binding = dict(target=target, caller=seat.name, source=origin, readiness=lines)
+    return dict(caller=seat.name, origin=origin, expected_handoff=identifier, counted_request=identifier,
+                counted_record=record, posted_reply=binding)
+
+
+def _seal(bound):
+    return sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
+
+
+def bind_self(runtime, context, data, name, born):
+    """Under filing admission, bind the journal to the immutable queue payload."""
+    bound = context['posted_reply']
+    seat = delivery_hold._seat_at(runtime, data['seat'])
+    prepared = prepare_self(seat, bound['readiness'])
+    if (not prepared or data.get('release') is not True or data.get('resume') is not False
+            or prepared['posted_reply']['target'] != bound['target'] or context.get('own') != bound['proof']
+            or not datetime.fromisoformat(bound['target']['publication']['at']) < datetime.fromisoformat(born)):
+        raise ShipError(STALE)
+    bound.update(attempt=name, created_at=born)
+    return _seal(bound)
+
+
+def self_candidate(seat, store, expected, acting):
+    """Read the original request again at each decision, including the admitted stop.
+    The handoff keys the use record. The ask is the queue attempt.
+    """
+    from . import ship as shipmod
+    from .seat import process_start
+    try:
+        if post.now() >= acting.deadline:
+            return None, 'the time for this self release has passed'
+        path = acting.request
+        meta = request_queue.metadata(path)
+        data = request_queue.load(path)
+        bound = meta['posted_reply']
+        target = bound['target']
+        proof = target['publication']
+        if why := readiness_problem(seat, store, bound.get('readiness'), expected):
+            return None, why
+        if (bound != acting.metadata['posted_reply'] or data.get('self_release') != _seal(bound)
+                or data.get('release') is not True or data.get('seat') != seat.name
+                or data.get('resume') is not False or data.get('bound_reply') is not True
+                or path.stem != bound['attempt'] or meta['attempt'] != path.stem
+                or meta['created_at'] != bound['created_at'] or meta['attempt_release'] is not True
+                or meta['expected_handoff'] != expected or meta['counted_request'] != expected
+                or meta['counted_record'] != target['record'] or meta['own'] != bound['proof']):
+            return None, MISMATCH
+        ship = shipmod.load(seat.ship.runtime.parent)
+        spec = ship.seat(seat.name)
+        origin = request_queue.launch_binding(seat)
+        filed = datetime.fromisoformat(bound['created_at'])
+        desks = [s.name for s in ship.seats.values() if s.role == 'desk']
+        if (spec != seat.ship.seat(seat.name) or not spec.up or ship.session_of(spec).human != target['human']
+                or desks != [s.name for s in seat.ship.seats.values() if s.role == 'desk']
+                or seat.session.human != target['human'] or bound['caller'] != seat.name
+                or not request_queue.proved_own(seat.name, meta, origin) or bound['source'] != origin
+                or process_start(origin['pid']) != origin['start'] or self_post(seat) != proof
+                or proof['drop'] != expected or not datetime.fromisoformat(proof['at']) < filed <= post.now()):
+            return None, STALE
+        try:
+            handoff = store.get(expected)
+        except ShipError:
+            return None, UNFILED
+        reference = handoff_refresh.HANDOFF.fullmatch(bound['readiness'][0].strip())[1]
+        if store.get(reference).id != expected:
+            return None, MISMATCH
+        given = datetime.fromisoformat(proof['turn']['input_at'])
+        if (handoff.id != expected or handoff.sender != seat.name or handoff.re is not None
+                or not post.marked_handoff(ship.runtime, handoff) or delivery_hold.digest(handoff) != proof['digest']
+                or not given <= handoff.at <= datetime.fromisoformat(proof['at'])):
+            return None, STALE
+        return (handoff, handoff, proof), None
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, ShipError):
+        return None, STALE
 
 
 def _identity(seat, store, candidate):
@@ -81,7 +245,10 @@ def filing(binding, caller):
     if caller is not None and not request_queue.proved_own(
             caller, dict(caller=caller, origin=binding['source'], own=proof), binding['source']):
         raise ShipError('Counted handoff caller cannot be proved. Nothing filed.')
-    return dict(target=binding['target'], caller=caller, source=binding['source'], proof=proof)
+    result = dict(target=binding['target'], caller=caller, source=binding['source'], proof=proof)
+    if 'readiness' in binding:
+        result['readiness'] = binding['readiness']
+    return result
 
 
 def current(seat, store, candidate, metadata):

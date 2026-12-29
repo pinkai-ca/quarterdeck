@@ -411,6 +411,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--release', action='store_true',
                    help="the seat's own word, for its own request alone: apply at the end of this turn without "
                         "waiting for what the seat has running, which is lost")
+    p.add_argument('--readiness', action='append', metavar='LINE',
+                   help='with --release, repeat for the Handoff line and each ordinary readiness line')
     p.add_argument('--approval-form', action='store_true',
                    help='print the counted fresh-start approval form for the sole systems seat; post nothing')
     p.add_argument('--approval',
@@ -1198,6 +1200,9 @@ def cmd_refresh(args: argparse.Namespace) -> str:
 
 
 def cmd_fresh(args: argparse.Namespace) -> str:
+    readiness = getattr(args, 'readiness', None)
+    if readiness is not None and (not args.release or args.cancel is not None):
+        raise ShipError('--readiness requires an own fresh --release request')
     if getattr(args, 'outcome', None) is not None:
         if (getattr(args, 'cancel', None) is not None or getattr(args, 'release', False)
                 or getattr(args, 'approval_form', False) or getattr(args, 'approval', None) is not None):
@@ -1207,7 +1212,7 @@ def cmd_fresh(args: argparse.Namespace) -> str:
         return refresh_attempts.render(ship.runtime, this_seat(ship, args.seat), args.outcome or None)
     return relaunch(load_ship(args), args.seat, resume=False, cancel=getattr(args, 'cancel', None),
                     release=getattr(args, 'release', False), approval_form=bool(getattr(args, 'approval_form', False)),
-                    approval=getattr(args, 'approval', None))
+                    approval=getattr(args, 'approval', None), readiness=readiness)
 
 
 def cmd_cancel(args: argparse.Namespace) -> str:
@@ -1248,7 +1253,7 @@ def direct_contract(seat) -> bool:
 
 @lifecycle.explicit()
 def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, release=False, *,
-             approval_form=False, approval=None) -> str:
+             approval_form=False, approval=None, readiness=None) -> str:
     """Retain known-idle manual recovery; working seats use the service's queued proof. ``release`` is the
     seat's own word that what it has running may be lost: only the seat itself can give it, for itself."""
     from . import counted_approval, request_queue, tended_access
@@ -1290,6 +1295,20 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
     from . import handoff_refresh, write_bound
     # Working seats must be able to queue while the claim is held. The transition checks again under its claim.
     resting_failover.require_clear(seat)
+    if release and not resume and tended_access.actor() is None:
+        from . import counted_reply
+        context = counted_reply.prepare_self(seat, readiness)
+        if context is not None:
+            if seat.session.human:
+                from . import caller_seat
+                caller = caller_seat.read(ship, [seat_of(ship, key) for key in ship.seats])
+                if caller.kind != 'seat' or caller.name != seat.name:
+                    raise ShipError(counted_reply.STALE)
+            # Waiting here would keep the very turn the service must see end open.
+            return service.request_counted(ship.runtime, dict(seat=seat.name, resume=False, release=True),
+                                           context, wait=0)
+    if readiness is not None:
+        raise ShipError('only the posting seat may give its own readiness lines')
     if tended_access.actor() is None and getattr(getattr(seat, 'session', None), 'human', False):
         # Chosen before anything below changes a file: a seat's process asking about a person's seat goes to the
         # service's person rules, whatever the target's activity reads; only an ordinary terminal keeps the rest.
@@ -2286,7 +2305,11 @@ def cmd_post(args: argparse.Namespace) -> str:
     if message.sender == seat_here and message.re:
         from . import delivery_hold
         delivery_hold.prove(ship, message)  # before the drop exists: bind a handoff or threshold clearance
-    post.write_drop(ship.runtime, message)  # law: can-post
+    if handoff and message.re is None:
+        from . import counted_reply
+        counted_reply.post_self(ship, message)
+    else:
+        post.write_drop(ship.runtime, message)  # law: can-post
     if message.kind == "ack":
         return posted(message, to, f"claims {post.short_of(message.re) if message.re else 'nothing'} for the ledger; an ack wakes nobody")
     if handoff:

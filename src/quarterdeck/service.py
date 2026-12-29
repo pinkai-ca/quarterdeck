@@ -2996,15 +2996,20 @@ class Service:
         # The payload route and the metadata route are compared before either is merged over the other. A marked
         # route is this counted start or a refusal, before require_clear and pin_restart, and never an ordinary
         # relaunch when the ready branch is gone.
-        if 'bound_reply' in data or 'posted_reply' in meta:
+        if 'bound_reply' in data or 'posted_reply' in meta or 'self_release' in data:
             # A different seat can ask only on an already published reply. Never
             # put a failed selection back on the ordinary immediate-break path.
             from . import refresh_attempts
             bound = meta.get('posted_reply')
             target = bound.get('target') if isinstance(bound, dict) else None
+            standalone = 'self_release' in data
+            fields = {'kind', 'seat', 'resume', 'bound_reply'}
+            if standalone:
+                fields.update(('release', 'self_release'))
             if (data.get('bound_reply') is not True or not isinstance(target, dict)
+                    or standalone != ('publication' in target)
                     or counted_approval.marked(data, meta) or not refresh_attempts.counted(meta)
-                    or data.get('resume') is not False or data.keys() - {'kind', 'seat', 'resume', 'bound_reply'}
+                    or data.get('resume') is not False or data.keys() - fields
                     or bound.get('caller') != meta.get('caller')
                     or (target.get('seat'), target.get('origin'), target.get('record'),
                         target.get('order'), target.get('handoff')) != (
@@ -3012,12 +3017,24 @@ class Service:
                         meta.get('counted_request'), meta.get('expected_handoff'))):
                 return 'refused: the counted handoff filing cannot be proved'
             seat = self.seat(data['seat'])
+            options = {}
+            if standalone:
+                own = request_queue.proved_own(seat.name, meta, request_queue.launch_binding(seat))
+                deadline = Service.own_fresh_deadline(meta, own)
+                if data.get('release') is not True or deadline is None:
+                    return 'refused: the self release request cannot be proved'
+                self.request_own = True
+                if post.now() >= deadline:
+                    return Service.own_fresh_bound(self, seat, deadline)
+                options['deadline'] = deadline
             try:
                 answer = self.relaunch(seat, False, counted=meta['expected_handoff'],
-                                       counted_record=meta['counted_record'])
+                                       counted_record=meta['counted_record'], **options)
             except TransitionBusy:
                 return f'refused: {seat.name}: its counted fresh start is busy; nothing was ended'
             if answer is None:
+                if standalone and self.request_wait and self.request_wait[0] in ('turn-open', 'filing'):
+                    return Service.own_fresh_bound(self, seat, deadline)
                 reason = (self.request_wait or (None, 'its counted turn is unproved'))[1]
                 self.request_wait = None
                 return f'refused: {seat.name}: {reason}; no deferred fresh start'
@@ -3302,7 +3319,7 @@ class Service:
 
     @staticmethod
     def own_fresh_deadline(data, own):
-        """When a person's seat's own fresh start request, asked with no counted handoff, is decided at the latest:
+        """When an own fresh start (including a self release with a counted handoff) must be decided:
         OWN_FRESH_SECONDS after its created_at, the time written once when it was filed, so that no claim, pass or
         restart moves it. None for any other request, and where that time cannot be read (its own refusal decides).
         relaunch_request reads it first in the person's branch: a dispatch at or past it is refused at once, before
@@ -3381,7 +3398,7 @@ class Service:
                 return Service._relaunch(self, seat, resume, reading=reading, released=released, strict=strict)
             if counted is not None:
                 return Service._relaunch(self, seat, resume, reading=reading, released=released, counted=counted,
-                                         counted_record=counted_record)
+                                         counted_record=counted_record, deadline=deadline)
             if deadline is not None:
                 return Service._relaunch(self, seat, resume, reading=reading, released=released, deadline=deadline)
             return Service._relaunch(self, seat, resume, reading=reading, released=released)
@@ -3418,7 +3435,20 @@ class Service:
             from . import approval_words, counted_approval, handoff_refresh
             metadata = getattr(self, 'request_metadata', None)
             approved = isinstance(metadata, dict) and metadata.get('route') == counted_approval.ROUTE
-            candidate, why = handoff_refresh.explicit_handoff(seat, expected=counted)
+            acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=counted,
+                                     counted_record=counted_record, metadata=metadata,
+                                     posted_reply=isinstance(metadata, dict) and 'posted_reply' in metadata,
+                                     explicit_fresh=resume is False and not approved and strict is None)
+            acting.self_release = deadline is not None and acting.posted_reply
+            acting.deadline = deadline
+            if acting.self_release:
+                from . import counted_reply
+                candidate, why = handoff_refresh.explicit_handoff(seat, expected=counted, acting=acting)
+                if why == counted_reply.UNFILED:
+                    self.request_wait = ('filing', why)
+                    return None
+            else:
+                candidate, why = handoff_refresh.explicit_handoff(seat, expected=counted)
             if candidate is None:
                 if approved:
                     why = approval_words.words(approval_words.handoff_reason(why))
@@ -3426,10 +3456,6 @@ class Service:
             if counted_record is not None and handoff_refresh.joined_record(seat) != counted_record:
                 why = approval_words.words('source-record') if approved else 'its joined record changed'
                 return f'refused: {seat.name}: {why}; no deferred fresh start'
-            acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=counted,
-                                     counted_record=counted_record, metadata=metadata,
-                                     posted_reply=isinstance(metadata, dict) and 'posted_reply' in metadata,
-                                     explicit_fresh=resume is False and not approved and strict is None)
             if approved and isinstance(metadata.get('approval'), str) and metadata['approval']:
                 acting.approval = metadata['approval']
         if pane is not None and not pane.dead:

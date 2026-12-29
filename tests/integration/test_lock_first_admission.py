@@ -172,7 +172,8 @@ def _production_bounds():
         assert inspect.signature(caller).parameters['wait'].default is None
 
     # Audit the entire CLI, including commands outside the four subprocess examples. The lifecycle claim
-    # delegates to its owner. Waiting for a tended ship to be quiet is independent of admission.
+    # delegates to its owner. Waiting for a tended ship to be quiet is independent of admission. A counted
+    # self-release asks the service and does not wait for its answer, which is independent of admission.
     tree = ast.parse(inspect.getsource(cli))
     overrides = []
     for node in ast.walk(tree):
@@ -186,7 +187,8 @@ def _production_bounds():
             assert func not in ('post.shared_limit', 'ship_locks.held', 'post.own_admission')
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
             assert node.attr not in ('WAIT', 'WAIT_SECONDS', 'POST_LIMIT', 'POST_WAIT')
-    assert sorted(overrides) == [('lifecycle.claim', 'lifecycle.explicit_wait()'), ('tended_sync.run', 'args.wait')]
+    assert sorted(overrides) == [('lifecycle.claim', 'lifecycle.explicit_wait()'), ('service.request_counted', '0'),
+                                 ('tended_sync.run', 'args.wait')]
 
     # Follow the two claims through their adapters. An omitted or locally chosen bound changes this list.
     def waits(source, name):

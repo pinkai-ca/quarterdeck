@@ -997,6 +997,8 @@ def enqueue(runtime, kind, data, *, name=None):
     folder = runtime / 'requests'
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f'{name}.json'
+    if kind == 'relaunch' and 'readiness' in context.get('posted_reply', {}):
+        data['self_release'] = counted_reply.bind_self(runtime, context, data, name, born)
     if context:
         save_metadata(path, dict(version=1, created_at=born, **context))
     payload = json.dumps(dict(kind=kind, **data)) + '\n'

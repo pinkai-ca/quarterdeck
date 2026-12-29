@@ -226,6 +226,19 @@ def open_turn(seat) -> dict | None:
         return None
 
 
+def posting(ship, message):
+    """Snapshot the posting process and its open turn before the drop is written."""
+    from . import request_queue
+    seat = _seat(ship, message.sender)
+    origin = request_queue.launch_binding(seat)
+    own = request_queue.own_proof(seat.name, origin)
+    turn = open_turn(seat)
+    if turn is None:
+        return None
+    return dict(version=VERSION, drop=message.id, digest=digest(message), seat=seat.name, request=message.re,
+                launch=origin, own=own, turn=turn)
+
+
 def prove(ship, message) -> Path | None:
     """Bind a handoff or explicit threshold clearance to its posting process and open turn before writing the drop.
 
@@ -237,15 +250,9 @@ def prove(ship, message) -> Path | None:
         return None
     target = None
     try:
-        from . import request_queue
-        seat = _seat(ship, message.sender)
-        origin = request_queue.launch_binding(seat)
-        own = request_queue.own_proof(seat.name, origin)
-        turn = open_turn(seat)
-        if turn is None:
+        data = posting(ship, message)
+        if data is None:
             return None
-        data = dict(version=VERSION, drop=message.id, digest=digest(message), seat=seat.name, request=message.re,
-                    launch=origin, own=own, turn=turn)
         target = proofs(ship.runtime) / f'{message.id}.json'
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         durable.replace_file(target, json.dumps(data, sort_keys=True) + '\n')

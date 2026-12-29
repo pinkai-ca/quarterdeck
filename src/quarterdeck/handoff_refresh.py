@@ -839,6 +839,13 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
         proved = released and released_authority and _reply_proved_before_disarm(seat, expected)
         if released and not proved:
             return None, 'its counted handoff has already been used or released'
+        if getattr(acting, 'self_release', False):
+            from . import counted_reply
+            if (not expected or not getattr(acting, 'posted_reply', False)
+                    or held and held['state'] in ('holding', 'taken')
+                    or data and data.get('reserved')):
+                return None, COUNTED_UNSETTLED
+            return counted_reply.self_candidate(seat, store, expected, acting)
         candidates = []
         if data is not None and data['reserved'] is not None:
             order = compaction._request(seat.name, data)
@@ -1351,7 +1358,8 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
             matching = [item for item in inventory if item.get('order') == own]
             if matching != [getattr(acting, 'starting_use', None)]:
                 return None, 'its counted fresh start record changed'
-        if not counted_reply.current(seat, store, selected, acting.metadata):
+        # A self release has just reread both its filing and its posting in self_candidate.
+        if selected[2]['owner'] != 'self' and not counted_reply.current(seat, store, selected, acting.metadata):
             return None, 'its counted posting, record or permission changed since filing'
     if why is None:
         found, why = _check(service, seat, order_id, store, own=own, acting=acting, evidence=evidence, requested=requested,
@@ -1371,7 +1379,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     _section('request')
     use_records = inventory  # attempts reuse the name later; the admission keeps this exact reading
     threshold = selected is not None and selected[2]['owner'] == 'compaction'
-    if not threshold and not seat.spec.refresh:
+    standalone = selected is not None and selected[2]['owner'] == 'self'
+    if not threshold and not standalone and not seat.spec.refresh:
         return None, 'its declaration does not set refresh = true'
     approved = getattr(acting, 'approval', None)
     if approved:
@@ -1391,19 +1400,20 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         order = store.get(order_id)
     except ShipError:
         return None, f'request {order_id} does not exist'
-    if not threshold and ((order.kind, order.to, order.subject) != ('order', seat.name, SUBJECT)
-                          or order.sender == seat.name):
+    if (not threshold and not standalone
+            and ((order.kind, order.to, order.subject) != ('order', seat.name, SUBJECT) or order.sender == seat.name)):
         return None, f'{order_id} is not a request to {seat.name} with the subject "{SUBJECT}"'
     if any(use.get('order') == order_id for use in uses):
         return None, f'request {order_id} was already used'
     if any(use.get('seat') == seat.name and _open_use(use, seat, acting) for use in uses):
         return None, f'an earlier fresh start of {seat.name} failed or is unsettled'
-    reports = [reply for reply in store.replies(order) if reply.kind == 'report']
-    if explicit is not None:
-        reports = _reports_for_handoff(store, order, selected[1], reports, threshold=threshold)
-    if threshold:
+    if not standalone:
+        reports = [reply for reply in store.replies(order) if reply.kind == 'report']
+        if explicit is not None:
+            reports = _reports_for_handoff(store, order, selected[1], reports, threshold=threshold)
+    if standalone or threshold:
         handoff = selected[1]
-        report = None  # first prove that the posting turn ended
+        report = None  # self_candidate checked the filing, threshold checks its report after the turn
     else:
         if len(reports) != 1 or (reports[0].sender, reports[0].to) != (seat.name, post.SHIP):
             return None, f'{order_id} has {len(reports)} reports; exactly one, from {seat.name} to ship, counts'
@@ -1419,7 +1429,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     from . import override_stop
     if not override_stop.counts(service.runtime, seat.name, handoff):
         return None, f'{handoff_id} was voided when a systems seat stopped {seat.name} over it; a new handoff counts'
-    if ((handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', seat.name, seat.name, order.id)
+    parent = None if standalone else order.id
+    if ((handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', seat.name, seat.name, parent)
             or order.at > handoff.at or report is not None and handoff.at > report.at or not store.is_open(handoff)
             or explicit is not None and handoff_id != explicit):
         return None, f'{handoff_id} is not its open handoff posted in answer to {order_id}'
@@ -1431,8 +1442,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     if any(use.get('handoff') == handoff_id for use in uses):
         return None, f'handoff {handoff_id} was already used'
     _section('decision')
-    if not threshold and (why := _systems_decision(seat, store, order, handoff, own, requested, projected,
-                                                   use_records)):
+    if not threshold and not standalone and (why := _systems_decision(
+            seat, store, order, handoff, own, requested, projected, use_records)):
         return None, why
     # The counted turn: an explicit handoff, or the ship's own requested act filed for exactly this answer when that
     # answer is the compaction journal's committed displacement of a lapsed reservation. Only these lift waiting input.
@@ -1497,13 +1508,15 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
             return None, why
         if report.at < handoff.at:
             return None, 'its protected-work report predates the handoff'
-    report_at = report.at
+    report_at = datetime.fromisoformat(acting.metadata['created_at']) if standalone else report.at
+    earliest = launch_at if standalone else order.at
     if explicit is not None:
         report_at = max(report_at, datetime.fromisoformat(selected[2]['at']))
     closed_for_refresh = getattr(seat.harness, 'closed_for_refresh', None)
     close = closed_for_refresh(state, launched.version) if closed_for_refresh is not None else NotImplemented
     prove_turn = getattr(seat.harness, 'refresh_handoff_turn', None)
-    measured_human = not threshold and seat.session.human and close is not NotImplemented and prove_turn is not None
+    measured_human = (not threshold and (seat.session.human or standalone)
+                      and close is not NotImplemented and prove_turn is not None)
     if tool_doubt and not (measured_human and hasattr(seat.harness, 'counted_background')):
         return None, tool_doubt
     ordinary_refusal = None
@@ -1514,7 +1527,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
             return None, f'its last turn ended with a {state.failure.kind}'
         if close is None:
             ordinary_refusal = f'its last turn is not proved complete: {UNPROVED_END}'
-        elif not (order.at <= close.turn.started <= close.input_at <= handoff.at <= report_at <= close.turn.ended):
+        elif not (earliest <= close.turn.started <= close.input_at <= handoff.at <= report_at <= close.turn.ended):
             return None, STALE_HANDOFF
         elif explicit is not None and (not turns or (turns[-1].index, turns[-1].started, turns[-1].ended) !=
                                        (close.turn.index, close.turn.started, close.turn.ended)):
@@ -1619,7 +1632,11 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         try:
             ordinary_input_unknown = False
             direct = []
-            if tool_doubt:
+            if standalone and (tool_doubt or ordinary_refusal):
+                if why := _later_input(seat, launched, record, handoff.at, store, current, **waiting):
+                    return None, why
+                ordinary_refusal = ordinary_refusal or tool_doubt
+            elif tool_doubt:
                 # The native proof below independently binds this one request to
                 # its receiving root. No other delivery gets that substitution.
                 direct = [item for item in current if item.message == order.id
@@ -1645,24 +1662,31 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                 if any(one.result in ('watch', 'delivered', 'queued', 'launch') and one.when > handoff.at
                        for one in current):
                     return None, 'its handoff is stale: the ship delivered or queued input after the handoff'
-                delivery = _request_delivery(seat, launched, store, order, handoff.at, inventory)
-                if direct and delivery[1]:
-                    return None, 'its request has both direct and watch delivery evidence'
-                if why := _handoff_origin(service.runtime, seat, launched, store, order, handoff):
-                    return None, _fallback_refusal(ordinary_refusal, why)
-                if not any(delivery):
-                    return None, _fallback_refusal(ordinary_refusal,
-                                                   'the request is not proved taken on this launch before the handoff')
-                forms = post.delivered_forms(order)
+                if standalone:
+                    # There is no incoming order. The exact prompt was recorded
+                    # at both posting and filing, and just proved closed last.
+                    delivery = matches_request = None
+                else:
+                    delivery = _request_delivery(seat, launched, store, order, handoff.at, inventory)
+                    if direct and delivery[1]:
+                        return None, 'its request has both direct and watch delivery evidence'
+                    if why := _handoff_origin(service.runtime, seat, launched, store, order, handoff):
+                        return None, _fallback_refusal(ordinary_refusal, why)
+                    if not any(delivery):
+                        return None, _fallback_refusal(ordinary_refusal,
+                                                       'the request is not proved taken on this launch before the handoff')
+                    forms = post.delivered_forms(order)
 
-                def matches_request(text):
-                    return input_receipt.same_input(text, forms)
+                    def matches_request(text):
+                        return input_receipt.same_input(text, forms)
 
                 def watch_rest(background, task, proved_state, closed_at):
                     return _refresh_watch_rest(seat, launched, proved_state, screen, background, task,
                                                handoff_closed_at=closed_at if acting is None else None)
 
                 options = {'counted_reply': True} if posted and hasattr(seat.harness, 'counted_background') else {}
+                if standalone:
+                    options.update(self_turn=selected[2]['turn'], asked_at=report_at)
                 why, remote_events = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
                                                 delivery=delivery, state=state, watch_rest=watch_rest,
                                                 ordinary_input_unknown=ordinary_input_unknown,
@@ -1671,7 +1695,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     return None, _fallback_refusal(ordinary_refusal, why)
                 if ordinary_input_unknown and not any(remote_events):
                     return None, INPUT_UNPROVED
-                if why := _handoff_origin(service.runtime, seat, launched, store, order, handoff):
+                if not standalone and (why := _handoff_origin(service.runtime, seat, launched, store, order, handoff)):
                     return None, _fallback_refusal(ordinary_refusal, why)
             if seat.launched() != launched or seat.record() != record or _identity(record) != before:
                 return None, 'its launch or record changed while its later input was read'
@@ -1730,6 +1754,8 @@ def remote_input_line(positions) -> str:
     """The fixed warning for the observed positions, without record details."""
     if not isinstance(positions, (list, tuple)):
         return ''
+    if 'untimed' in positions:
+        return ' The record shows untimed Remote Control activity.' + REMOTE_LOSS
     before = REMOTE_BEFORE if 'before' in positions else ''
     after = REMOTE_AFTER if 'after' in positions else ''
     return before + after + (REMOTE_LOSS if before or after else '')
@@ -2697,7 +2723,10 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         remote_input = []
         if evidence:
             earlier, later = evidence[0][-1]
-            remote_input = [position for position, rows in (('before', earlier), ('after', later)) if rows]
+            if getattr(acting, 'self_release', False):
+                remote_input = ['untimed']
+            else:
+                remote_input = [position for position, rows in (('before', earlier), ('after', later)) if rows]
         use = dict(version=1, seat=name, order=order_id, handoff=handoff.id, phase='starting',
                    at=start.isoformat(), launch=launch, why=reason, count=count,
                    notices=[before_line(name, handoff.id, at=start, order_id=order_id, count=count,
