@@ -20,7 +20,7 @@ from quarterdeck import human_wake
 pytest_plugins = ("tests.shared_install",)
 
 from tests.integration.test_upgrade_resources import RESOURCE_ROOTS, ROOT, archive, environment, git
-from tests.testrunner import layout
+from tests.testrunner import births, layout
 
 
 DRILL_TIMEOUT = 720  # three 180-second settlement guards, plus startup, the two rounds and teardown
@@ -37,6 +37,29 @@ def command(*argv, cwd, env, timeout=180):
         print(done.stderr, end='', file=sys.stderr, flush=True)
     assert done.returncode == 0, (argv, done.returncode, done.stdout, done.stderr)
     return done.stdout
+
+
+def drill_command(qd, *, cwd, env, channel, timeout):
+    """The installed drill, on its own container: with a run registry, its birth channel's child end is inherited and
+    named, and each private server birth it reports is published before it is confirmed (births.Channel)."""
+    if channel is None:
+        return command(qd, 'drill', cwd=cwd, env=env, timeout=timeout)
+    process = subprocess.Popen([str(qd), 'drill'], cwd=cwd, env={**env, **channel.environment()},
+                               pass_fds=channel.pass_fds(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    channel.started(process)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        stdout, stderr = process.communicate()
+        raise AssertionError(('installed drill timed out', stdout, stderr)) from None
+    if process.returncode != 0:
+        print('command stdout:', flush=True)
+        print(stdout, end='', flush=True)
+        print('command stderr:', file=sys.stderr, flush=True)
+        print(stderr, end='', file=sys.stderr, flush=True)
+    assert process.returncode == 0, (process.returncode, stdout, stderr, channel.errors)
+    return stdout
 
 
 def child_environment(folder, socket_root):
@@ -110,7 +133,7 @@ def scratch(request, tmp_path):
         yield folder
 
 
-def test_wheel_installed_laws_and_fake_drydock(scratch, private_socket_root, capsys, shared_wheel):
+def test_wheel_installed_laws_and_fake_drydock(scratch, private_socket_root, capsys, shared_wheel, request):
     # HEAD is the tested target, including future fixes, never a pinned historical product.
     ref = shared_wheel.ref
     source = shared_wheel.source
@@ -184,7 +207,15 @@ def test_wheel_installed_laws_and_fake_drydock(scratch, private_socket_root, cap
                for law in laws['laws'] for carrier in law['carriers'])
     assert all(identity in laws_text for identity in expected_laws)
 
-    drill_text = command(qd, 'drill', cwd=outside, env=env, timeout=DRILL_TIMEOUT)
+    # Its own container on the run's anchor, marked as an installed drill's, so an interrupted drill's server is
+    # retired on its published birth alone (servers.retire_marked); a missing or refused confirmation fails here.
+    with births.container(private_socket_root.parent, request) as (drill_container, channel):
+        drill_text = drill_command(qd, cwd=outside, env={**env, 'TMUX_TMPDIR': str(drill_container)},
+                                   channel=channel, timeout=DRILL_TIMEOUT)
+        assert not list(drill_container.glob('qd-pt-*')), 'its own drill left no namespace'
+        if channel is not None:
+            channel.close()
+            assert channel.errors == [] and channel.births, (channel.errors, channel.births)
     lines = drill_text.strip().splitlines()
     assert lines and lines[-1] == f'all passed of {len(lines) - 1} checks', drill_text
     assert all(line.startswith('PASS  ') for line in lines[:-1]), drill_text

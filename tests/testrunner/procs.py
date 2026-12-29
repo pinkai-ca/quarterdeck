@@ -232,3 +232,46 @@ def held_members(sid: int) -> dict[int, int]:
             continue
         held[pid] = handle
     return held
+
+
+def holders(files: set[tuple[int, int]], folder: Path, participants: set, budget) -> dict:
+    """Which visible processes hold any of ``files`` (device, inode) open, by any descriptor, a plain or O_PATH open
+    included, or a descriptor whose link names a path in ``folder`` (a deleted entry of it included). This process's
+    own descriptors are its inspection handles and are left out. A process whose descriptors cannot be read is counted
+    apart, and holds nothing, unless it is one of ``participants`` (a recorded drill pid): then it is named as unread.
+    A process that vanishes mid-scan is skipped. ``budget.check`` bounds the walk and raises when it is spent."""
+    prefix = str(folder.resolve() if folder.exists() else folder)
+    found, unread, unread_participants = [], 0, []
+    for name in os.listdir('/proc'):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        pid = int(name)
+        budget.check(Path('/proc') / name)
+        try:
+            descriptors = os.listdir(f'/proc/{pid}/fd')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            if pid in participants:
+                unread_participants.append(pid)
+            else:
+                unread += 1
+            continue
+        for descriptor in descriptors:
+            link = f'/proc/{pid}/fd/{descriptor}'
+            try:
+                info = os.stat(link)
+                target = os.readlink(link)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                if pid in participants:
+                    unread_participants.append(pid)
+                continue
+            except OSError:
+                continue  # a descriptor that names nothing stat can reach (an anonymous object) holds no file
+            path = target.removesuffix(' (deleted)')
+            if (info.st_dev, info.st_ino) in files or path == prefix or path.startswith(prefix + '/'):
+                found.append(pid)
+                break
+    return {'holders': found, 'unread': unread, 'unread_participants': sorted(set(unread_participants))}

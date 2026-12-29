@@ -66,7 +66,12 @@ def retired_anchor(root: Root, parent: Path) -> int:
     raise Refused(f'{parent}: not a recorded session anchor for this project; held')
 
 
-def register(parent: Path, folder: Path, descriptor: int, *, registry=None, run=None) -> str | None:
+def register(parent: Path, folder: Path, descriptor: int, *, registry=None, run=None,
+             installed_drill: bool = False) -> str | None:
+    """Record this container for the run, with its identity and a fresh owner token, or None where no run registry
+    applies. ``installed_drill`` marks it, in its first record, as one installed drill's container alone: its births
+    come from the drill's channel (servers.publish), and it is retired only on four proved facts
+    (servers.retire_marked)."""
     registry = os.environ.get(RECORD_ENV) if registry is None else registry
     if not registry:
         return None
@@ -86,6 +91,8 @@ def register(parent: Path, folder: Path, descriptor: int, *, registry=None, run=
                     raise Refused('session socket anchor changed during registration')
             finally:
                 os.close(anchor)
+        if installed_drill:
+            extra[servers.INSTALLED] = True
         fd = root.child(RESULTS, run, 'sessions', create=False)
         try:
             token = owned.mark(descriptor)
@@ -179,11 +186,16 @@ def retire(root: Root, run: str, *, budget=None, before_remove=None) -> dict:
                 descriptor = owned._open_exact(anchor, name, record['identity'], where, record['owner'])
                 if os.fstat(descriptor).st_dev != os.fstat(anchor).st_dev:
                     raise Refused(f'{where}: session filesystem differs; retained')
-                births = servers.legacy(descriptor, where, record, run, budget)
-                if births != record.get('servers', {}):
-                    record['servers'] = births
-                    write_json(records, filename, record)  # persist every legacy proof before sending a signal
-                servers.retire(descriptor, where, record, budget)
+                if record.get(servers.INSTALLED) is True:
+                    # An installed drill's container: its births came over the drill's channel. No live query, no
+                    # signal and no adoption: retired on the four proved facts, or held.
+                    servers.retire_marked(descriptor, where, record, budget)
+                else:
+                    births = servers.legacy(descriptor, where, record, run, budget)
+                    if births != record.get('servers', {}):
+                        record['servers'] = births
+                        write_json(records, filename, record)  # persist every legacy proof before sending a signal
+                    servers.retire(descriptor, where, record, budget)
                 # servers.retire can wait out a private server. Read again before this session is removed.
                 if before_remove is not None:
                     before_remove()

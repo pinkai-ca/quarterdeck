@@ -303,3 +303,258 @@ def retire(container, where, data, budget):
                     os.close(parent)
         finally:
             os.close(descriptor)
+
+
+# -- installed drills: births reported over an inherited channel, retired only on four proved facts ------------------
+
+INSTALLED = 'installed_drill'  # a session record's mark: a container made for one installed drill's command alone
+PUBLISH_SECONDS = 10.0  # the bound on the records lock when publishing one reported birth
+NAMESPACE_PREFIX = 'qd-pt-'
+
+
+def _identity3(value) -> bool:
+    return (isinstance(value, list) and len(value) == 3
+            and all(isinstance(item, int) and not isinstance(item, bool) for item in value))
+
+
+def _plain_name(name) -> bool:
+    return isinstance(name, str) and name not in ('', '.', '..') and '/' not in name and '\0' not in name
+
+
+def _endpoint_name(name) -> bool:
+    return _plain_name(name) and (name == 's' or (name.startswith('s-') and len(name) > 2 and all(
+        c in '-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' for c in name[2:])))
+
+
+def netns() -> list:
+    return identity(os.stat('/proc/self/ns/net'))
+
+
+def _flock_bounded(descriptor: int, seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise Refused('session records lock busy; birth not published') from None
+            time.sleep(.01)
+
+
+def birth_of(packet, creator) -> dict:
+    """The birth a reported packet states, or Refused. ``creator`` is the (pid, start) the parent spawned: the packet's
+    creator must be exactly that process, still live, on this boot and in this network namespace."""
+    if not isinstance(packet, dict) or packet.get('version') != 1:
+        raise Refused('installed drill birth packet unrecognized; not published')
+    parts, server, origin = packet.get('parts'), packet.get('server'), packet.get('creator')
+    if (not isinstance(parts, list) or len(parts) != 2 or not _plain_name(parts[0])
+            or not parts[0].startswith(NAMESPACE_PREFIX) or not _endpoint_name(parts[1])
+            or not isinstance(packet.get('directories'), list) or len(packet['directories']) != 1
+            or not all(_identity3(item) for item in (*packet['directories'], packet.get('lock'),
+                                                      packet.get('socket'), packet.get('netns')))
+            or not isinstance(server, dict) or not isinstance(origin, dict)
+            or not isinstance(server.get('pid'), int) or server['pid'] <= 0
+            or not str(server.get('start', '')).isdigit()
+            or not isinstance(packet.get('owner'), str) or len(packet['owner']) != 32
+            or any(c not in '0123456789abcdef' for c in packet['owner'])):
+        raise Refused('installed drill birth packet incomplete; not published')
+    pid, start = creator
+    if (origin.get('pid') != pid or str(origin.get('start')) != str(start)
+            or procs.alive({pid: str(start)}) != {pid: str(start)}):
+        raise Refused('installed drill birth reported by another process than the spawned drill; not published')
+    if packet.get('boot') != procs.boot_id() or packet['netns'] != netns():
+        raise Refused('installed drill birth from another boot or network namespace; not published')
+    return {'parts': list(parts), 'directories': [list(packet['directories'][0])], 'socket': list(packet['socket']),
+            'lock': list(packet['lock']), 'pid': server['pid'], 'start': str(server['start']),
+            'boot': packet['boot'], 'owner': packet['owner'], 'creator': {'pid': pid, 'start': str(start)},
+            'netns': list(packet['netns'])}
+
+
+def publish(packet, creator, *, registry, run, name) -> dict:
+    """Check one installed drill's reported birth against the run's record of its marked container and the live
+    processes, then merge it into that record under the records lock: the parent's half of the drill's channel.
+    Raises Refused; the caller confirms only after this returns. Identical retries are accepted, a conflicting birth for
+    the same endpoint is held."""
+    birth = birth_of(packet, creator)
+    registry = Path(registry)
+    if registry.name != 'sessions' or registry.parent.name != run or registry.parent.parent.name != RESULTS:
+        raise Refused('server registry does not name this run')
+    root = Root(registry.parents[3], create=False)
+    records = anchor = container = namespace = None
+    filename = name + '.json'
+    try:
+        records = root.child(RESULTS, run, 'sessions', create=False)
+        data = read_json(records, filename, registry / filename)
+        if not data or data.get(INSTALLED) is not True or data.get('name') != name:
+            raise Refused('installed drill container is not marked in this run; not published')
+        from .sessions import anchor_path, open_anchor
+        folder = anchor_path(root, data) / name
+        anchor = open_anchor(root, data)
+        container = owned._open_exact(anchor, name, data['identity'], folder, data['owner'])
+        namespace = owned._open_exact(container, birth['parts'][0], birth['directories'][0],
+                                      folder / birth['parts'][0])
+        lock = os.open(LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=namespace)
+        try:
+            info = os.fstat(lock)
+            if (not stat.S_ISREG(info.st_mode) or identity(info) != birth['lock']
+                    or stat.S_IMODE(info.st_mode) != 0o600 or os.read(lock, len(HEADER) + 1) != HEADER):
+                raise Refused('installed drill namespace lock is not the reported one; not published')
+        finally:
+            os.close(lock)
+        endpoint = os.stat(birth['parts'][1], dir_fd=namespace, follow_symlinks=False)
+        if not stat.S_ISSOCK(endpoint.st_mode) or identity(endpoint) != birth['socket']:
+            raise Refused('installed drill endpoint is not the reported socket; not published')
+        fields = procs.stat_fields(birth['pid'])
+        try:
+            environment = Path(f"/proc/{birth['pid']}/environ").read_bytes().split(b'\0')
+        except OSError:
+            environment = []
+        if (not fields or len(fields) <= 19 or fields[0] in procs.EXITED or fields[19] != birth['start']
+                or f"{OWNER}={birth['owner']}".encode() not in environment):
+            raise Refused('installed drill server is not the reported live process; not published')
+        _flock_bounded(records, PUBLISH_SECONDS)
+        try:
+            current = read_json(records, filename, registry / filename)
+            if (not current or current.get('owner') != data['owner'] or current.get('identity') != data['identity']
+                    or current.get(INSTALLED) is not True):
+                raise Refused('session record changed while publishing a birth; not published')
+            key = '/'.join(birth['parts'])
+            known = current.setdefault('servers', {}).get(key)
+            if known is not None and known != birth:
+                raise Refused('a different birth is already published for this endpoint; held')
+            current['servers'][key] = birth
+            write_json(records, filename, current)
+        finally:
+            fcntl.flock(records, fcntl.LOCK_UN)
+        return birth
+    finally:
+        for descriptor in (namespace, container, anchor, records):
+            if descriptor is not None:
+                os.close(descriptor)
+        root.close()
+
+
+def _bound_unix_paths() -> dict[str, set[int]]:
+    """Bound Unix socket paths of this network namespace and their kernel socket inodes. Raises OSError."""
+    bound: dict[str, set[int]] = {}
+    for line in Path('/proc/net/unix').read_text().splitlines()[1:]:
+        fields = line.split(None, 7)
+        if len(fields) == 8 and fields[7].startswith('/'):
+            bound.setdefault(fields[7], set()).add(int(fields[6]))
+    return bound
+
+
+def retire_marked(container, where, data, budget):
+    """A marked installed drill container's namespaces, only when every one of its births proves all four facts, all
+    checked before anything is unlinked: (1) no socket in the kernel, by the endpoint (absent or refusing) and by the
+    namespace's bound paths, in the birth's network namespace; (2) no lock held, by the locks table and by taking both
+    exclusive flocks, kept through removal; (3) the creator and the server ended, by boot, pid and start; (4) no
+    process holds any of its files, by every visible process's descriptors (procs.holders). Unknown entries, a socket
+    with no birth, any mismatch or anything unread holds. No signal, no adoption, no recursive removal."""
+    births = dict(data.get('servers', {}))
+    namespaces: dict[str, list] = {}
+    for key, birth in births.items():
+        parts = birth.get('parts', [])
+        if (len(parts) != 2 or '/'.join(parts) != key or not _plain_name(parts[0]) or not _endpoint_name(parts[1])
+                or not isinstance(birth.get('pid'), int) or not str(birth.get('start', '')).isdigit()
+                or not isinstance(birth.get('creator'), dict) or not _identity3(birth.get('netns'))
+                or not _identity3(birth.get('socket')) or not _identity3(birth.get('lock'))
+                or len(birth.get('directories', [])) != 1 or not _identity3(birth['directories'][0])):
+            raise Refused(f'{where}: installed drill birth record is incomplete; held')
+        if namespaces.setdefault(parts[0], birth['directories'][0]) != birth['directories'][0]:
+            raise Refused(f'{where}: installed drill births disagree on a namespace; held')
+    native = f'tmux-{os.getuid()}'
+    for entry in os.listdir(container):
+        budget.check(where / entry)
+        if entry not in namespaces and entry not in (owned.MARKER, native):
+            raise Refused(f'{where / entry}: not named by an installed drill birth; held')
+    held: list[int] = []
+    removals = []
+    try:
+        for name, expected in namespaces.items():
+            path = where / name
+            directory = owned._open_exact(container, name, expected, path)
+            held.append(directory)
+            mine = {birth['parts'][1]: birth for birth in births.values() if birth['parts'][0] == name}
+            locks = {tuple(birth['lock']) for birth in mine.values()}
+            if len(locks) != 1:
+                raise Refused(f'{path}: installed drill births disagree on the namespace lock; held')
+            for entry in os.listdir(directory):
+                budget.check(path / entry)
+                if entry != LOCK and entry not in mine:
+                    raise Refused(f'{path / entry}: an entry with no installed drill birth; held')
+            lock = os.open(LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            held.append(lock)
+            info = os.fstat(lock)
+            if (not stat.S_ISREG(info.st_mode) or [*locks][0] != tuple(identity(info))
+                    or stat.S_IMODE(info.st_mode) != 0o600 or os.read(lock, len(HEADER) + 1) != HEADER):
+                raise Refused(f'{path}: installed drill namespace lock changed; held')
+            removals.append((name, directory, lock, mine))
+        # (3) every creator and server ended.
+        for birth in births.values():
+            creator = birth['creator']
+            if (birth.get('boot') == procs.boot_id()
+                    and (not ended(birth) or procs.alive({creator.get('pid'): str(creator.get('start'))}))):
+                raise Refused(f'{where}: an installed drill creator or server still runs; held')
+        # (1) no socket in the kernel, in the birth's own network namespace.
+        try:
+            bound = _bound_unix_paths()
+        except OSError:
+            raise Refused(f'{where}: the kernel socket table cannot be read; held') from None
+        for name, directory, _, mine in removals:
+            for endpoint_name, birth in mine.items():
+                if birth['netns'] != netns():
+                    raise Refused(f'{where}: an installed drill birth from another network namespace; held')
+                path = where / name / endpoint_name
+                if str(path) in bound:  # a bound socket, its name unlinked or not: a veto, never ownership
+                    raise Refused(f'{path}: a kernel socket is still bound at this endpoint; held')
+                if endpoint(directory, endpoint_name, birth):
+                    with socket.socket(socket.AF_UNIX) as probe:
+                        probe.settimeout(.1)
+                        code = probe.connect_ex(str(path))
+                    if code != errno.ECONNREFUSED:
+                        raise Refused(f'{path}: the endpoint accepts or its state is uncertain ({code}); held')
+        # (2) no lock held: none in the locks table, then both exclusive flocks taken and kept through removal.
+        from .layout import _flock_files
+        try:
+            flocked = _flock_files()
+        except OSError:
+            raise Refused(f'{where}: the locks table cannot be read; held') from None
+        for name, directory, lock, mine in removals:
+            for descriptor in (directory, lock):
+                info = os.fstat(descriptor)
+                if (info.st_dev, info.st_ino) in flocked:
+                    raise Refused(f'{where / name}: its namespace lock is held; held')
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise Refused(f'{where / name}: its namespace lock is busy; held') from None
+        # (4) no process holds any of its files.
+        files = {tuple(identity(os.fstat(container))[:2])}
+        for name, directory, lock, mine in removals:
+            files |= {tuple(identity(os.fstat(directory))[:2]), tuple(identity(os.fstat(lock))[:2])}
+            files |= {tuple(birth['socket'][:2]) for birth in mine.values()}
+        participants = {birth['pid'] for birth in births.values()} | {
+            birth['creator'].get('pid') for birth in births.values()}
+        found = procs.holders(files, where, participants, budget)
+        if found['holders']:
+            raise Refused(f"{where}: process {found['holders'][0]} holds a file of the installed drill container; held")
+        if found['unread_participants']:
+            raise Refused(f'{where}: a recorded drill process cannot be inspected; held')
+        # Revalidated just before descriptor-relative removal of proved entries alone.
+        for name, directory, lock, mine in removals:
+            if identity(os.stat(name, dir_fd=container, follow_symlinks=False)) != namespaces[name]:
+                raise Refused(f'{where / name}: namespace replaced; held')
+            for endpoint_name, birth in mine.items():
+                if endpoint(directory, endpoint_name, birth):
+                    os.unlink(endpoint_name, dir_fd=directory)
+            if identity(os.stat(LOCK, dir_fd=directory, follow_symlinks=False)) != identity(os.fstat(lock)):
+                raise Refused(f'{where / name}: namespace lock replaced; held')
+            os.unlink(LOCK, dir_fd=directory)
+            if os.listdir(directory):
+                raise Refused(f'{where / name}: nonempty installed drill namespace; held')
+            os.rmdir(name, dir_fd=container)
+    finally:
+        for descriptor in held:
+            os.close(descriptor)

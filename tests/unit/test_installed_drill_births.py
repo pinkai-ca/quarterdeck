@@ -1,0 +1,407 @@
+"""An installed drill's private server births, reported over its inherited channel and retired on four proved facts.
+
+The drill (a fresh interpreter from the installed wheel) reports each verified birth of its private tmux server to the
+test parent that started it, on one inherited Unix socket end (drill.BirthReport), and waits for the confirmation the
+parent gives only after publishing the birth to the run's record of the drill's marked container (servers.publish). The
+test tool's release retires such a container's leftovers only when every birth proves all four facts: no socket in the
+kernel, no lock held, the creator and the server ended, and no process holding any of its files
+(servers.retire_marked). Anything short of that holds, and the tree is left exactly as it was. Trees, sockets and
+processes here are generated; no real drill path is opened.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import drill
+from quarterdeck.ship import ShipError
+from quarterdeck.tmux_socket import HEADER as NAMESPACE_HEADER, OWNER, OwnershipError
+from tests.testrunner import births as birthmod, procs, servers, sessions
+from tests.testrunner.layout import RESULTS, RUN_SOCKETS, Root, identity
+
+RUN = '20260101-010101-c3e5'
+NONCE = '0123456789abcdef0123456789abcdef'
+
+
+def ended_process():
+    """A process that ran and ended: its pid and start, as a birth records them."""
+    process = subprocess.Popen(['sleep', '0.2'])
+    start = procs.start_time(process.pid)
+    process.wait()
+    assert start is not None
+    return process.pid, start
+
+
+@contextmanager
+def live_process(nonce=NONCE, pass_fds=()):
+    process = subprocess.Popen(['sleep', '60'], env={**os.environ, OWNER: nonce}, pass_fds=pass_fds)
+    try:
+        yield process.pid, procs.start_time(process.pid)
+    finally:
+        process.kill()
+        process.wait()
+
+
+def listing(path):
+    return sorted((entry.name, entry.inode()) for entry in os.scandir(path))
+
+
+def tree(path):
+    return {str(p.relative_to(path)): p.lstat().st_ino for p in sorted(path.rglob('*'))}
+
+
+@contextmanager
+def world(monkeypatch, short_test_folder, *, installed=True):
+    """A synthetic project with one run and one marked installed drill container."""
+    with short_test_folder() as temporary:
+        project = Path(temporary)
+        subprocess.run(['git', 'init', '-q', str(project)], check=True)
+        (project / '.gitignore').write_text('.testruns/\n')
+        root = Root(project)
+        registry = root.path / RESULTS / RUN / 'sessions'
+        for parts in ((RESULTS, RUN, 'sessions'), (RUN_SOCKETS,)):
+            os.close(root.child(*parts))
+        parent = root.path / RUN_SOCKETS
+        folder = parent / 'qd-drill-larch'
+        folder.mkdir(mode=0o700)
+        descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        monkeypatch.setenv(sessions.RECORD_ENV, str(registry))
+        monkeypatch.setenv('TESTRUNS_RUN', RUN)
+        sessions.register(parent, folder, descriptor, installed_drill=installed)
+        listeners = []
+
+        def namespace(name='qd-pt-larch', endpoint='s', *, listen=False):
+            """A namespace as Namespace makes it, with a real socket bound at its endpoint: kept listening, or closed
+            (its file left behind, refusing connections, as a dead server's)."""
+            path = folder / name
+            if not path.exists():
+                path.mkdir(mode=0o700)
+                lock = path / servers.LOCK
+                lock.write_bytes(NAMESPACE_HEADER)
+                lock.chmod(0o600)
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(str(path / endpoint))
+            if listen:
+                listener.listen(1)
+                listeners.append(listener)
+            else:
+                listener.close()
+            return path
+
+        def birth(path, endpoint='s', *, server=None, creator=None):
+            server = server or ended_process()
+            creator = creator or ended_process()
+            return {'parts': [path.name, endpoint], 'directories': [identity(path.lstat())],
+                    'socket': identity((path / endpoint).lstat()), 'lock': identity((path / servers.LOCK).lstat()),
+                    'pid': server[0], 'start': server[1], 'boot': procs.boot_id(), 'owner': NONCE,
+                    'creator': {'pid': creator[0], 'start': creator[1]}, 'netns': servers.netns()}
+
+        def record():
+            return json.loads((registry / (folder.name + '.json')).read_text())
+
+        def rewrite(**changes):
+            data = record()
+            data.update(changes)
+            (registry / (folder.name + '.json')).write_text(json.dumps(data))
+
+        def publish_births(*found):
+            rewrite(servers={'/'.join(b['parts']): b for b in found})
+
+        try:
+            yield SimpleNamespace(root=root, registry=registry, parent=parent, folder=folder, namespace=namespace,
+                                  birth=birth, record=record, rewrite=rewrite, publish_births=publish_births,
+                                  retire=lambda: sessions.retire(root, RUN))
+        finally:
+            for listener in listeners:
+                listener.close()
+            os.close(descriptor)
+            root.close()
+
+
+def held(outcome, reason):
+    entries = [entry for entry in outcome.get('entries', []) if entry.get('outcome') == 'held']
+    assert outcome['outcome'] != 'complete' and entries, outcome
+    assert any(reason in entry.get('reason', '') for entry in entries), outcome
+
+
+# -- retirement on four proved facts --------------------------------------------------------------------------------
+
+def test_a_dead_drill_server_with_its_published_birth_is_retired_whole(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w:
+        path = w.namespace()
+        w.publish_births(w.birth(path))
+        outcome = w.retire()
+        assert outcome['outcome'] == 'complete', outcome
+        assert not w.folder.exists(), 'socket, lock, namespace, owner mark and container all removed'
+
+
+@pytest.mark.parametrize('case', ['listening', 'flocked', 'server-live', 'creator-live', 'socket-replaced',
+                                  'lock-replaced', 'unborn-socket', 'unnamed-sibling', 'token', 'holder',
+                                  'other-netns', 'incomplete'])
+def test_anything_short_of_the_four_facts_holds_and_changes_nothing(monkeypatch, short_test_folder, case):
+    with world(monkeypatch, short_test_folder) as w, contextlib_exit() as later:
+        path = w.namespace(listen=case == 'listening')
+        if case == 'server-live':
+            server = later.enter_context(live_process())
+            born = w.birth(path, server=server)
+        elif case == 'creator-live':
+            born = w.birth(path, creator=(os.getpid(), procs.start_time(os.getpid())))
+        else:
+            born = w.birth(path)
+        if case == 'other-netns':
+            born['netns'] = [0, 0, os.getuid()]
+        if case == 'incomplete':
+            born.pop('creator')
+        w.publish_births(born)
+        if case == 'flocked':
+            lock = os.open(path / servers.LOCK, os.O_RDONLY)
+            later.callback(os.close, lock)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        elif case == 'socket-replaced':
+            (path / 's').unlink()
+            w.namespace()  # a new socket inode at the same name
+        elif case == 'lock-replaced':
+            (path / servers.LOCK).unlink()
+            (path / servers.LOCK).write_bytes(NAMESPACE_HEADER)
+            (path / servers.LOCK).chmod(0o600)
+        elif case == 'unborn-socket':
+            w.namespace(endpoint='s-unborn')
+        elif case == 'unnamed-sibling':
+            (w.folder / 'qd-pt-sibling').mkdir(mode=0o700)
+        elif case == 'token':
+            w.rewrite(owner='f' * 32)
+        elif case == 'holder':
+            lock = os.open(path / servers.LOCK, os.O_RDONLY)
+            later.enter_context(live_process(pass_fds=(lock,)))  # a plain open, inherited and held by another process
+            os.close(lock)
+        before = tree(w.folder)
+        outcome = w.retire()
+        assert outcome['outcome'] == 'held', outcome
+        assert tree(w.folder) == before, 'left byte for byte'
+
+
+@contextmanager
+def contextlib_exit():
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        yield stack
+
+
+def test_an_unmarked_container_keeps_the_legacy_route(monkeypatch, short_test_folder):
+    """A record that is not marked as an installed drill's is never retired by the four facts: its leftover socket with
+    no birth stays held by the legacy proof, as before."""
+    with world(monkeypatch, short_test_folder, installed=False) as w:
+        w.namespace()
+        before = tree(w.folder)
+        held(w.retire(), 'legacy server process/run ownership unproved')
+        assert tree(w.folder) == before
+
+
+def test_the_holder_scan_counts_unrelated_unreadable_processes_apart(tmp_path):
+    folder = tmp_path / 'scan'
+    folder.mkdir()
+    target = folder / 'held'
+    target.write_text('x')
+    info = target.stat()
+    files = {(info.st_dev, info.st_ino)}
+    budget = SimpleNamespace(check=lambda where: None)
+    assert procs.holders(files, folder, set(), budget)['holders'] == []
+    descriptor = os.open(target, os.O_RDONLY)
+    try:
+        with live_process(pass_fds=(descriptor,)) as (pid, _):
+            found = procs.holders(files, folder, set(), budget)
+            assert pid in found['holders'] and found['unread_participants'] == []
+    finally:
+        os.close(descriptor)
+
+
+# -- publication by the parent ------------------------------------------------------------------------------------
+
+def packet_for(w, path, server, *, creator=None):
+    creator = creator or (os.getpid(), procs.start_time(os.getpid()))
+    born = w.birth(path, server=server, creator=creator)
+    return dict(version=1, creator={'pid': creator[0], 'start': creator[1]},
+                server={'pid': server[0], 'start': server[1]}, boot=born['boot'], owner=NONCE,
+                parts=born['parts'], directories=born['directories'], lock=born['lock'], socket=born['socket'],
+                netns=born['netns'])
+
+
+def test_a_reported_birth_is_published_once_and_a_retry_is_the_same(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w, live_process() as server:
+        path = w.namespace(listen=True)
+        creator = (os.getpid(), procs.start_time(os.getpid()))
+        packet = packet_for(w, path, server)
+        context = dict(registry=str(w.registry), run=RUN, name=w.folder.name)
+        birth = servers.publish(packet, creator, **context)
+        assert w.record()['servers'] == {f'{path.name}/s': birth}
+        assert birth['creator'] == {'pid': creator[0], 'start': creator[1]} and birth['owner'] == NONCE
+        assert servers.publish(packet, creator, **context) == birth, 'an identical retry is accepted'
+        assert w.record()['servers'] == {f'{path.name}/s': birth}
+
+
+@pytest.mark.parametrize('case', ['other-creator', 'unmarked', 'socket-differs', 'lock-differs', 'no-nonce',
+                                  'other-boot', 'conflict', 'bad-parts'])
+def test_a_birth_that_does_not_prove_itself_is_not_published(monkeypatch, short_test_folder, case):
+    with world(monkeypatch, short_test_folder, installed=case != 'unmarked') as w, \
+            live_process(nonce=NONCE if case != 'no-nonce' else 'f' * 32) as server:
+        path = w.namespace(listen=True)
+        creator = (os.getpid(), procs.start_time(os.getpid()))
+        packet = packet_for(w, path, server)
+        if case == 'other-creator':
+            creator = ended_process()
+        elif case == 'socket-differs':
+            packet['socket'] = [packet['socket'][0], packet['socket'][1] + 1, packet['socket'][2]]
+        elif case == 'lock-differs':
+            packet['lock'] = [packet['lock'][0], packet['lock'][1] + 1, packet['lock'][2]]
+        elif case == 'other-boot':
+            packet['boot'] = 'synthetic-other-boot'
+        elif case == 'bad-parts':
+            packet['parts'] = ['..', 's']
+        context = dict(registry=str(w.registry), run=RUN, name=w.folder.name)
+        if case == 'conflict':
+            servers.publish(packet, creator, **context)
+            packet['owner'] = NONCE[::-1]
+        before = w.record()
+        with pytest.raises(servers.Refused):
+            servers.publish(packet, creator, **context)
+        assert w.record() == before, 'nothing written'
+
+
+# -- the drill's half of the channel ------------------------------------------------------------------------------
+
+def test_the_channel_is_popped_and_must_be_a_connected_unix_stream(monkeypatch):
+    monkeypatch.delenv(drill.BIRTH_CHANNEL_VARIABLE, raising=False)
+    assert drill.birth_channel() is None
+    for value in ('x', '1', '999999'):
+        monkeypatch.setenv(drill.BIRTH_CHANNEL_VARIABLE, value)
+        with pytest.raises(ShipError):
+            drill.birth_channel()
+        assert drill.BIRTH_CHANNEL_VARIABLE not in os.environ, 'popped, so no child inherits its name'
+    read, write = os.pipe()
+    try:
+        monkeypatch.setenv(drill.BIRTH_CHANNEL_VARIABLE, str(read))
+        with pytest.raises(ShipError):
+            drill.birth_channel()
+    finally:
+        os.close(read)
+        os.close(write)
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        monkeypatch.setenv(drill.BIRTH_CHANNEL_VARIABLE, str(child.detach()))
+        report = drill.birth_channel()
+        assert isinstance(report, drill.BirthReport) and not os.get_inheritable(report.channel.fileno())
+        report.close()
+    finally:
+        parent.close()
+
+
+def test_a_channel_outside_the_temporary_drydock_starts_nothing(monkeypatch):
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        monkeypatch.setenv(drill.BIRTH_CHANNEL_VARIABLE, str(child.detach()))
+        monkeypatch.setattr(drill, 'temporary_copy', lambda ship: pytest.fail('nothing of a ship is copied'))
+        with pytest.raises(ShipError, match='temporary drydock alone'):
+            drill.run(SimpleNamespace())
+    finally:
+        parent.close()
+
+
+def fake_birth(tmp_path):
+    folder = tmp_path / 'qd-pt-larch'
+    folder.mkdir(mode=0o700)
+    (folder / servers.LOCK).write_bytes(NAMESPACE_HEADER)
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(folder / 's'))
+    listener.close()
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    endpoint = os.open(folder / 's', os.O_PATH | os.O_NOFOLLOW)
+    owned = SimpleNamespace(pid=os.getpid(), start=procs.start_time(os.getpid()), nonce=NONCE, name='s',
+                            namespace=SimpleNamespace(folder=folder), socket_fd=endpoint)
+    return owned, SimpleNamespace(directory=directory), (directory, endpoint)
+
+
+@pytest.mark.parametrize('answer', ['confirmed', 'refused', 'silent'])
+def test_the_drill_waits_for_its_parents_confirmation(tmp_path, monkeypatch, answer):
+    owned, held_locks, descriptors = fake_birth(tmp_path)
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    monkeypatch.setattr(drill, 'BIRTH_CONFIRM_SECONDS', 0.5)
+    received = []
+
+    def respond():
+        received.append(parent.recv(65536))
+        if answer == 'confirmed':
+            parent.sendall(b'confirmed\n')
+        elif answer == 'refused':
+            parent.sendall(b'refused: synthetic reason\n')
+
+    thread = threading.Thread(target=respond)
+    thread.start()
+    report = drill.BirthReport(child)
+    try:
+        if answer == 'confirmed':
+            report(owned, held_locks)
+        else:
+            with pytest.raises(OwnershipError, match='not confirmed'):
+                report(owned, held_locks)
+    finally:
+        thread.join(5)
+        report.close()
+        parent.close()
+        for descriptor in descriptors:
+            os.close(descriptor)
+    packet = json.loads(received[0])
+    assert packet['parts'] == ['qd-pt-larch', 's'] and packet['owner'] == NONCE
+    assert packet['creator']['pid'] == os.getpid() and packet['server']['pid'] == os.getpid()
+    assert packet['socket'] == identity((tmp_path / 'qd-pt-larch' / 's').lstat())
+    assert packet['lock'] == identity((tmp_path / 'qd-pt-larch' / servers.LOCK).lstat())
+
+
+def test_the_parent_answers_every_packet_and_keeps_each_refusal():
+    published = []
+
+    class Registration:
+        def publish(self, packet, creator, name):
+            if packet.get('bad'):
+                raise servers.Refused('synthetic refusal')
+            published.append((packet, creator, name))
+            return {'parts': ['qd-pt-larch', 's']}
+
+    channel = birthmod.Channel(Registration(), 'qd-drill-larch')
+    channel.creator = (os.getpid(), procs.start_time(os.getpid()))
+    peer = socket.socket(fileno=os.dup(channel.child.fileno()))
+    try:
+        channel.answer(b'{"version": 1}')
+        assert peer.recv(200) == b'confirmed\n' and published and channel.errors == []
+        channel.answer(b'{"bad": true}')
+        assert peer.recv(200).startswith(b'refused: Refused: synthetic refusal')
+        channel.answer(b'not json')
+        assert peer.recv(200).startswith(b'refused: ')
+        assert len(channel.errors) == 2 and channel.births == [{'parts': ['qd-pt-larch', 's']}]
+    finally:
+        peer.close()
+        channel.close()
+
+
+# -- the creator's hook -------------------------------------------------------------------------------------------
+
+def test_a_delegated_peer_reports_its_birth_as_its_creator_does(short_test_folder):
+    from quarterdeck.tmux import Tmux
+    with short_test_folder() as temporary:
+        server = Tmux.private(Path(temporary), use_environment=False)
+        try:
+            assert server.birth_report is None, 'no report unless a temporary drydock sets one'
+            reports = []
+            server.birth_report = lambda owned, held: reports.append(owned.nonce)
+            peer = server.private_peer()
+            assert peer.birth_report is server.birth_report and reports == []
+        finally:
+            server.close()
