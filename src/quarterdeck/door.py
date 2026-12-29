@@ -190,6 +190,7 @@ class Door:
     unread = False  # a delivery's own state, set at its start; the default holds for a door built without one
     unseen = False  # likewise: this delivery was admitted on an empty box after a closed turn, activity not seen
     unseen_witness = None  # and the witness of the capture that admitted it so, pinned at the last check before paste
+    unseen_lost = False  # and its paste's wait saw a frame without that evidence: held, never evaluated again
     refused = False  # this delivery refused a list of choices: never twice, never typed unread after
     refusal_failed: str | None = None
 
@@ -217,6 +218,7 @@ class Door:
         self.unseen = False
         self.unseen_witness = None  # the witness of the capture that admitted this delivery unseen, pinned before paste
         self.unseen_label = ''  # and the fixed words of the class it was admitted under, kept through the Enter
+        self.unseen_lost = False  # its paste's wait saw a frame that lost that evidence: this paste is held
         self.refused = False  # this delivery has refused a list of choices: never twice, never typed unread after
         self.refusal_failed = None  # this delivery was admitted on a screen the door cannot read (law: one-door)
         self.human_wake = False
@@ -1059,6 +1061,7 @@ class Door:
         self.unseen = False
         self.unseen_witness = None
         self.unseen_label = ''
+        self.unseen_lost = False
         self.refused = False
         self.refusal_failed = None
         self.since = datetime.now(timezone.utc)
@@ -1159,6 +1162,7 @@ class Door:
         if proof:
             proof.save(phase="pasting")
         self.paste_started = True
+        self.unseen_lost = False
         self.tmux.paste(pane.id, text)
         self._box_wait_timed_out = False
         box = self.harness.box(text)
@@ -1176,7 +1180,9 @@ class Door:
                 proof.save(paste_screen=evidence)
             except (OSError, ValueError, TypeError):
                 pass
-        if self.unseen and not self.still_unseen(shown):
+        # A frame that lost the evidence in the paste's wait holds this paste: that frame is never evaluated again, so a
+        # second reading of it that happens to pass cannot reach the Enter.
+        if self.unseen and (self.unseen_lost or not self.still_unseen(shown)):
             return Delivery("blind", UNSEEN_CHANGED.format(when="after the paste") + "; not submitted or cleared")
         activity_unknown = shown is None or (shown.working is None and not self.unseen)
         self._comparison_pane = None
@@ -1197,7 +1203,7 @@ class Door:
                 proof.save(unread=True)
         elif self.unseen and proof:
             proof.save(unseen=True, unseen_label=self.unseen_label)  # the journal keeps how it was admitted
-        if not still_unread and (activity_unknown or not self.matches(box, shown)):  # law: one-door
+        if not still_unread and (activity_unknown or not self.shown_matches(box, shown)):  # law: one-door
             current = self.captured_pane
             diagnostic = self.short_pane_reason(text, current)
             if (diagnostic and proof and current and current.id == pane.id and current.pid == pane.pid
@@ -1368,9 +1374,22 @@ class Door:
         return self._match_at(box, screen, pane, getattr(self.seat, 'launched', lambda: None),
                               same_capture=pane == self.captured_pane)
 
-    def _match_at(self, box, screen, pane, read_launch, *, same_capture):
+    def shown_matches(self, box, screen: Screen) -> bool:
+        """The delivery's own comparison of the box after its paste: the ordinary one (matches), except for a delivery
+        admitted with its activity unseen on a frame whose activity is still unknown. There the activity is checked
+        separately, on this very frame, by still_unseen (its class, pane, record and pinned witness), and only the
+        content is compared here, by the ordinary rules; a wrong or changed box still does not match. Every other
+        caller (held_matches, acts, the paste comparison) keeps rejecting unknown activity."""
+        if not self.unseen or screen.working is not None:
+            return self.matches(box, screen)
+        pane = self.seat.pane()
+        self._comparison_pane = pane
+        return self._match_at(box, screen, pane, getattr(self.seat, 'launched', lambda: None),
+                              same_capture=pane == self.captured_pane, activity_checked=True)
+
+    def _match_at(self, box, screen, pane, read_launch, *, same_capture, activity_checked=False):
         columns = self.harness.box_columns_for_screen(pane.width, screen) if pane else None
-        if screen.working is None:
+        if screen.working is None and not activity_checked:
             return False
         if (evidence := getattr(screen, "draft_evidence", None)) is not None:
             return evidence.matches(box, columns, self.harness.wrap_slack, getattr(pane, 'height', None))
@@ -1468,7 +1487,14 @@ class Door:
             if screen is not None and self.adapter_obstruction(screen):
                 outcome = "adapter obstruction"
                 break
-            if screen is not None and self.matches(box, screen):
+            if self.unseen and not self.still_unseen(screen):
+                # A delivery admitted unseen never waits through a frame that loses its evidence (its class, pane,
+                # record or pinned witness): the loss is latched for the caller, which holds this paste on it. A box
+                # still drawing waits.
+                self.unseen_lost = True
+                outcome = "unseen evidence changed"
+                break
+            if screen is not None and self.shown_matches(box, screen):
                 outcome = "shown"
                 break
             if (self.unread and screen is not None and screen.box is None and screen.interruption is None
@@ -1505,7 +1531,9 @@ class Door:
 
     def submit(self, pane_id: str, *, before_enter=None) -> str | None:
         """Enter, or a raw carriage return when the pane is in copy mode, which swallows keys."""
-        current = self.activity_screen()
+        # A delivery admitted unseen takes the frame just before the Enter once, never waiting for a known activity its
+        # class never shows: a change on that frame holds, and no later frame stands in for it.
+        current = self.activity_screen(seconds=0) if self.unseen else self.activity_screen()
         self.submit_frame = current
         if reason := self.adapter_obstruction(current):
             return reason

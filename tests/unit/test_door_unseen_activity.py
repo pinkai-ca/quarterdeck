@@ -21,6 +21,8 @@ from quarterdeck.ship import Session
 from quarterdeck.tmux import Pane
 from .test_pending_delivery import input_row, setup  # noqa: F401 -- a synthetic Codex seat on a stand-in pane
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')  # as the stand-in's own file: disk room is not the subject
+
 WIDTH, HEIGHT, PROMPT = 318, 71, 67
 STATUS = '  test high · /work'
 PROSE = '  The generated notes quote esc to interrupt as a phrase of the program.'
@@ -57,11 +59,15 @@ def crew(setup, monkeypatch):
         stream.write(row('event_msg', {'type': 'task_complete'}, earlier + timedelta(seconds=30)))
 
     def capture(*a, **k):
-        text = '\n'.join(rows_of(live)) + '\n'
+        frame = dict(live)
+        if live.get('frames'):
+            frame.update(live['frames'].pop(0))  # one capture's own rows or box, then the frame as it stands
+        text = '\n'.join(rows_of(frame)) + '\n'
         if during := live.pop('during', None):
             during()  # something that happens while this one frame is captured
         return text
     svc.tmux.capture = capture
+    svc.tmux.live = live  # the stand-in's state, where send keeps the delivery's result
     assert seat.record() is not None  # the record joined and retained, as the service joins it
     monkeypatch.setattr(doormod, 'BOX_SECONDS', 0.0)  # an unknown activity never settles: no wait for it to
     return svc, seat, live, record
@@ -69,8 +75,26 @@ def crew(setup, monkeypatch):
 
 def send(svc, seat, body='a generated order\nsecond line'):
     message = svc.store.new('order', 'generated', seat.name, body)
-    svc.deliver(seat, [message])
+    seat_live(svc)['result'] = svc.deliver(seat, [message])
     return message
+
+
+def seat_live(svc):
+    return svc.tmux.live
+
+
+HELD = {'after the paste': doormod.UNSEEN_CHANGED.format(when='after the paste') + '; not submitted or cleared',
+        'before the Enter': (doormod.UNSEEN_CHANGED.format(when='before the Enter')
+                             + '; no key sent; draft not submitted or cleared; needs a human')}
+
+
+def held(live, svc, message, when):
+    """Pasted once, never submitted or cleared, held blind for a change of its evidence at the named check: the result
+    line exactly as svc.deliver returns it."""
+    assert live['pasted'] == 1 and live['submitted'] == 0
+    assert svc.attempts.latest()[message.id] == 'blind'
+    assert f'{message.short} to {message.to} · blind: {HELD[when]}' in live['result'].splitlines(), live['result']
+    assert live['box'], 'the pasted message is left in the box, never cleared'
 
 
 def open_turn(record):
@@ -353,8 +377,7 @@ def test_the_class_admitted_is_kept_through_both_later_checks(crew, monkeypatch,
             return real(self, *args, **kwargs)
         monkeypatch.setattr(Door, 'activity_screen', activity_screen)
     message = send(svc, seat)
-    assert live['pasted'] == 1 and live['submitted'] == 0
-    assert svc.attempts.latest()[message.id] == 'blind'
+    held(live, svc, message, 'after the paste' if after == 'paste' else 'before the Enter')
 
 
 def test_a_live_row_drawn_after_the_paste_is_never_submitted(crew):
@@ -366,8 +389,7 @@ def test_a_live_row_drawn_after_the_paste_is_never_submitted(crew):
         live['rows'] = {28: PROSE, 63: WORKING}  # the program shows it works as the message lands
     svc.tmux.paste = paste
     message = send(svc, seat)
-    assert live['pasted'] == 1 and live['submitted'] == 0
-    assert svc.attempts.latest()[message.id] == 'blind'
+    held(live, svc, message, 'after the paste')
 
 
 def test_a_turn_the_record_opens_after_the_paste_is_never_submitted(crew):
@@ -379,8 +401,7 @@ def test_a_turn_the_record_opens_after_the_paste_is_never_submitted(crew):
         open_turn(record)
     svc.tmux.paste = paste
     message = send(svc, seat)
-    assert live['pasted'] == 1 and live['submitted'] == 0
-    assert svc.attempts.latest()[message.id] == 'blind'
+    held(live, svc, message, 'after the paste')
 
 
 def test_a_box_that_shows_something_else_after_the_paste_is_not_submitted(crew):
@@ -394,6 +415,9 @@ def test_a_box_that_shows_something_else_after_the_paste_is_not_submitted(crew):
     message = send(svc, seat)
     assert live['pasted'] == 1 and live['submitted'] == 0
     assert svc.attempts.latest()[message.id] == 'blind'
+    # the evidence still stands, so the content decides: not the message, never submitted or cleared
+    assert "box showed 'other text', not the message; not submitted or cleared" in live['result'], live['result']
+    assert live['box'] == 'other text'
 
 
 def test_every_other_program_holds_as_before(crew, monkeypatch):
@@ -442,8 +466,7 @@ def test_a_change_after_the_paste_holds_without_the_enter(crew, change):
         change(live, record)
     svc.tmux.paste = paste
     message = send(svc, seat)
-    assert live['pasted'] == 1 and live['submitted'] == 0
-    assert svc.attempts.latest()[message.id] == 'blind'
+    held(live, svc, message, 'after the paste')
 
 
 @pytest.mark.parametrize('change', TRANSITIONS, ids=lambda change: change.__name__)
@@ -456,8 +479,7 @@ def test_a_change_before_the_enter_holds_without_the_enter(crew, change, monkeyp
         return real(self, *args, **kwargs)
     monkeypatch.setattr(Door, 'activity_screen', activity_screen)
     message = send(svc, seat)
-    assert live['pasted'] == 1 and live['submitted'] == 0
-    assert svc.attempts.latest()[message.id] == 'blind'
+    held(live, svc, message, 'before the Enter')
     assert not (seat.trusted / UNREAD_NOTE).exists()
 
 
@@ -536,8 +558,7 @@ def test_a_change_across_the_capture_after_the_paste_holds_without_the_enter(cre
         live['during'] = across(name, seat, record)
     svc.tmux.paste = paste
     message = send(svc, seat)
-    assert live['pasted'] == 1 and live['submitted'] == 0
-    assert svc.attempts.latest()[message.id] == 'blind'
+    held(live, svc, message, 'after the paste')
 
 
 @pytest.mark.parametrize('name', ACROSS)
@@ -550,8 +571,7 @@ def test_a_change_across_the_capture_before_the_enter_holds_without_the_enter(cr
         return real(self, *args, **kwargs)
     monkeypatch.setattr(Door, 'activity_screen', activity_screen)
     message = send(svc, seat)
-    assert live['pasted'] == 1 and live['submitted'] == 0
-    assert svc.attempts.latest()[message.id] == 'blind'
+    held(live, svc, message, 'before the Enter')
 
 
 def test_the_witness_is_taken_only_where_an_unseen_reading_could_admit(crew, monkeypatch):
@@ -575,8 +595,7 @@ def test_a_change_between_the_admitting_capture_and_the_paste_s_holds_without_th
         across(name, seat, record)()  # now, between captures, never during one
     svc.tmux.paste = paste
     message = send(svc, seat)
-    assert live['pasted'] == 1 and live['submitted'] == 0
-    assert svc.attempts.latest()[message.id] == 'blind'
+    held(live, svc, message, 'after the paste')
 
 
 @pytest.mark.parametrize('name', ACROSS)
@@ -591,8 +610,7 @@ def test_a_change_between_the_paste_s_capture_and_the_enter_s_holds_without_the_
         return real(self, *args, **kwargs)
     monkeypatch.setattr(Door, 'activity_screen', activity_screen)
     message = send(svc, seat)
-    assert live['pasted'] == 1 and live['submitted'] == 0
-    assert svc.attempts.latest()[message.id] == 'blind'
+    held(live, svc, message, 'before the Enter')
 
 
 def test_the_admitting_witness_is_pinned_and_unchanged_through_the_enter(crew, monkeypatch):
@@ -605,6 +623,104 @@ def test_the_admitting_witness_is_pinned_and_unchanged_through_the_enter(crew, m
         return real(self, screen)
     monkeypatch.setattr(Door, 'still_unseen', still_unseen)
     send(svc, seat)
-    assert live['submitted'] == 1 and len(seen) == 2
+    # the paste's wait (one frame: the box shows it at once), the read after the paste, the read before the Enter
+    assert live['submitted'] == 1 and len(seen) == 3
     pinned = seen[0][0]
     assert pinned is not None and all(both == (pinned, pinned) for both in seen)
+
+
+NEAREST = {28: PROSE, 64: '  generated last line naming esc to interrupt'}  # a marker nearest the composer: a hold
+
+
+def test_only_the_unseen_delivery_compares_the_box_on_a_frame_of_unknown_activity(crew):
+    """The same frame after a paste, its activity unknown and its box the message: the ordinary comparison rejects it
+    for its activity, as before, and so does the delivery's own comparison for any delivery not admitted unseen. Only a
+    delivery admitted unseen, whose activity still_unseen checks apart, compares the content, by the ordinary rules."""
+    svc, seat, live, record = crew
+    text = 'qd > a generated message\nsecond line\n'
+    door = Door(seat)
+    assert door.reading().unseen and not door.unseen  # read so; not yet a delivery admitted so
+    live['box'] = text.rstrip('\n')
+    screen = door.screen()
+    box = door.harness.box(text)
+    assert screen.working is None and screen.box
+    held_before = door.held_matches(box, screen)
+    assert not door.matches(box, screen) and not door.shown_matches(box, screen)
+    door.unseen = True
+    assert door.shown_matches(box, screen)
+    assert not door.matches(box, screen), 'the ordinary comparison keeps rejecting unknown activity'
+    assert door.held_matches(box, screen) == held_before, 'held_matches is not touched'
+    assert not door.shown_matches(door.harness.box('other text\n'), screen), 'a wrong box never matches'
+    live['box'] = 'qd > a generated message'
+    assert not door.shown_matches(box, door.screen()), 'a box still drawing is not yet the message'
+    live['box'], live['rows'] = text.rstrip('\n'), {28: '', 64: WORKING}  # a known working (live_working)
+    working = door.screen()
+    assert working.working is True and door.shown_matches(box, working) == door.matches(box, working)
+
+
+def test_the_frame_before_the_enter_is_taken_once_and_a_passing_change_holds(crew, monkeypatch):
+    """At the normal bound, a frame just before the Enter that has lost its class holds, though the next frame would
+    read as admitted: the frame is taken once, and no later frame stands in for it."""
+    svc, seat, live, record = crew
+    monkeypatch.setattr(doormod, 'BOX_SECONDS', 2.0)
+    monkeypatch.setattr(doormod, '_sleep', lambda seconds: None)
+    real = Door.activity_screen
+    asked = []
+
+    def activity_screen(self, *args, **kwargs):
+        asked.append(kwargs.get('seconds', args[0] if args else None))
+        live['frames'] = [{'rows': NEAREST}]  # one changed frame, then the frame as admitted
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(Door, 'activity_screen', activity_screen)
+    message = send(svc, seat)
+    held(live, svc, message, 'before the Enter')
+    assert asked == [0] and live['frames'] == []
+
+
+def test_the_paste_s_wait_never_waits_through_a_change_of_class(crew, monkeypatch):
+    """While the paste draws, a frame that has lost its class holds at once, though the next frame shows the whole
+    message as admitted."""
+    svc, seat, live, record = crew
+    monkeypatch.setattr(doormod, '_sleep', lambda seconds: None)
+    real_paste = svc.tmux.paste
+
+    def paste(*args):
+        real_paste(*args)
+        live['frames'] = [{'box': live['box'].split('\n')[0], 'rows': NEAREST}]  # drawing, and a marker nearest
+    svc.tmux.paste = paste
+    message = send(svc, seat)
+    held(live, svc, message, 'after the paste')
+    assert live['frames'] == []
+
+
+def test_a_box_still_drawing_is_waited_for_and_delivered_once(crew, monkeypatch):
+    """A box that has not yet drawn the whole message, on frames that keep the evidence, is waited for as before."""
+    svc, seat, live, record = crew
+    monkeypatch.setattr(doormod, '_sleep', lambda seconds: None)
+    real_paste = svc.tmux.paste
+
+    def paste(*args):
+        real_paste(*args)
+        rows = live['box'].split('\n')
+        live['frames'] = [{'box': rows[0]}, {'box': '\n'.join(rows[:2])}]
+    svc.tmux.paste = paste
+    message = send(svc, seat)
+    assert live['pasted'] == live['submitted'] == 1 and live['frames'] == []
+    assert svc.attempts.latest()[message.id] == 'pending'
+
+
+def test_evidence_lost_in_the_paste_s_wait_holds_though_the_same_frame_would_pass_again(crew, monkeypatch):
+    """The whole message shown at once, on a frame whose first evidence check fails (a read that refuses once): the
+    paste is held after the paste, never submitted or cleared, though that same frame passes when evaluated."""
+    svc, seat, live, record = crew
+    real = Door.still_unseen
+    checked = []
+
+    def still_unseen(self, screen):
+        passes = real(self, screen)
+        checked.append((screen.box if screen is not None else None, passes))
+        return False if len(checked) == 1 else passes  # refused once, then as the frame reads
+    monkeypatch.setattr(Door, 'still_unseen', still_unseen)
+    message = send(svc, seat)
+    held(live, svc, message, 'after the paste')
+    assert checked == [(live['box'], True)], 'the frame would pass, and is never evaluated again'
