@@ -630,11 +630,23 @@ def test_a_signing_run_or_an_unstamped_run_never_counts_and_is_never_touched(mac
     assert [os.pread(fd, 4096, 0) for fd in machine.slot.fds] == before
 
 
-@pytest.mark.parametrize('second', [dict(admitted=OWN + 2), dict(admitted=OWN - 1), dict()])
-def test_slots_of_one_holder_that_disagree_on_its_stamp_are_unproved(machine, monkeypatch, second):
-    """Two stamps, or a stamp on one slot and none on the other: neither ordinary nor a provable builder."""
-    machine.peer(2, note(103, lane='fast', admitted=OWN + 1))
-    machine.peer(3, note(103, lane='fast', **second))
+ABSENT = object()  # the note carries no stamp at all
+
+
+@pytest.mark.parametrize('first, second', [
+    (pair[0], pair[1]) for one, other in [
+        (OWN + 1, OWN + 2), (OWN + 1, OWN - 1), (OWN + 1, ABSENT),  # two stamps, or one beside none
+        (1, True), (1, 1.0), (OWN + 1, [OWN + 1]), (OWN + 1, {'at': OWN + 1}),  # equal to 1, or unhashable
+        (ABSENT, [1]), (ABSENT, 0), (ABSENT, 'later'),
+    ] for pair in ((one, other), (other, one))  # both orderings of the holder's slots
+])
+def test_slots_of_one_holder_that_disagree_or_carry_an_invalid_stamp_are_unproved(machine, monkeypatch, first, second):
+    """Neither ordinary nor a provable builder, and never an exception: each stamp is checked before any is compared."""
+    for index, stamp in ((2, first), (3, second)):
+        data = note(103, lane='fast')
+        if stamp is not ABSENT:
+            data['admitted'] = stamp
+        machine.peer(index, data)
     machine.table.update({2, 3})
     watch, tick, said, _ = watching(machine, monkeypatch)
     assert tick(50) is None and said == [checks.LOW, checks.NEWEST_UNPROVED] and watch.armed

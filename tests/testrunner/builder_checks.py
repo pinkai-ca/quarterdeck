@@ -344,7 +344,11 @@ class Watch:
     this episode began (free space last read NOTICE_GIB or more, or else since this run's admission), and otherwise it
     records its own stop and stops itself. So a newer run that ends normally shields nobody, and a newer run that
     stops for the crossing and leaves before this run looks never makes it stop too: its record is written before
-    its slots are released. The next crossing is armed only once free space reads NOTICE_GIB or more again."""
+    its slots are released. The next crossing is armed only once free space reads NOTICE_GIB or more again.
+
+    One double stop is known and accepted: a stopping run whose record cannot be written says UNRECORDED and still
+    stops, and if it releases its slots before an older run looks, that run finds no record and stops as well. It
+    takes a failed write of that small record, and costs one extra stopped builder run."""
 
     def __init__(self, slot, admitted: int, project: Path, *, pid: int | None = None, clock=time.monotonic,
                  ns=time.monotonic_ns, say=print):
@@ -408,15 +412,14 @@ class Watch:
             return None
         newer = False
         for pid, notes in found.items():
-            stamps = {entry['admitted'] for entry in notes}
-            if stamps == {None}:
+            stamps = [entry['admitted'] for entry in notes]
+            if all(stamp is None for stamp in stamps):
                 continue
-            if len(stamps) != 1:
+            if not all(_positive(stamp) for stamp in stamps):
+                return None  # absent beside present, or not a positive integer (true, 1.0, a list): checked first
+            if len(set(stamps)) != 1:
                 return None
-            stamp = stamps.pop()
-            if not _positive(stamp):
-                return None
-            newer = newer or (stamp, pid) > self.own
+            newer = newer or (stamps[0], pid) > self.own
         return newer
 
     def _newer_stopped(self) -> bool | None:
