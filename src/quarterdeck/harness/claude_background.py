@@ -7,12 +7,13 @@ Each evidence form trusts only the exact versions measured to record it the same
 an unmeasured version, including any later one, stays unknown.
 """
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 import hashlib
 import re
+from typing import NamedTuple
 from weakref import ref
 
 from .claude_record import BACKGROUND_HEADER, file_history_checkpoint
@@ -3087,6 +3088,44 @@ def watch_registration_order(launch, called, registered, acknowledged, previous)
     return launch <= before < called  # a late registration can still be the first for this call
 
 
+class WatchCall(NamedTuple):
+    """One exact inbox-watch call the record holds (BackgroundBash.watch_inventory), plain data: its call id (None
+    where the id is repeated or the call is otherwise unknown, so that it stands for no call and is never the
+    candidate), its call time (None where undated), and the moment by which its process is proved gone: GONE_AT,
+    strictly before it, or at or before it where INCLUSIVE (an end by a relaunch, proved only as before that launch);
+    GONE_AT None where no end is proved."""
+    call: str | None
+    called_at: datetime | None
+    gone_at: datetime | None
+    inclusive: bool
+
+
+def _watch_excluded(entry, registered):
+    """Only a call proved later than the registration, or proved gone strictly before it, cannot have made it. A
+    repeated or unknown call stands for no call, so no end excludes it: only its time can."""
+    return (entry.called_at is not None and entry.called_at > registered
+            or entry.call is not None and entry.gone_at is not None
+            and (entry.gone_at < registered or entry.inclusive and entry.gone_at <= registered))
+
+
+def watch_rival(inventory, call, registered) -> bool:
+    """Whether a watch call of INVENTORY other than CALL could have made the registration at REGISTERED. Every
+    other call is a rival unless it is proved later than the registration or gone before it: an unacknowledged,
+    undated, unknown or repeated call, one of an earlier launch still read running, and one that ended at or after
+    the registration all count. No evidence excludes a call by what it does not show."""
+    return any((entry.call is None or entry.call != call) and not _watch_excluded(entry, registered)
+               for entry in inventory)
+
+
+def watch_rivalled(inventory, called_at, registered) -> bool:
+    """The same rule for a consumer that knows the watch by its call time alone: exactly one call of INVENTORY at
+    CALLED_AT, with no rival. A missing inventory, a shared call time or an unknown call proves nothing."""
+    if inventory is None or called_at is None:
+        return True
+    own = [entry for entry in inventory if entry.called_at == called_at]
+    return len(own) != 1 or own[0].call is None or watch_rival(inventory, own[0].call, registered)
+
+
 @dataclass
 class MonitorStart:
     """A 2.1.331 root Monitor call and its one acknowledgement, which names only the task."""
@@ -3113,6 +3152,10 @@ class BackgroundBash:
         self.ordinal = None  # the task ledger's ordinal of the row being read, set by the reader; None where none
         self.call_ordinals = {}  # call -> the ordinal of its row (the wall move's placement alone)
         self.bash_calls = []
+        # Every exact inbox-watch call, (call, at) in file order, whatever became of it, and the result time of each
+        # that ran in the foreground or failed to start: its process proved gone then (watch_inventory).
+        self.watch_calls = []
+        self.watch_gone = {}
         self.named_by_command = set()  # Bash calls with no description, named by their escaped command
         self.tasks = {}  # includes terminal identities so later duplicate carriers can be joined
         # A task's own native terminal chain, for the projected tool state alone (native_ended): bounded per call id
@@ -3200,6 +3243,8 @@ class BackgroundBash:
         watch = name == 'Bash' and isinstance(command, str) and command in self.watch_commands
         if name == 'Bash':
             self.bash_calls.append((call, at))
+        if watch:
+            self.watch_calls.append((call, at))
         description = arguments.get('description')
         if watch and version == LINKED_VERSION and 'description' not in arguments and command.startswith('/'):
             # Measured on 2.1.331: a shell called with no description is named by its own command, in the notice's
@@ -3250,10 +3295,12 @@ class BackgroundBash:
                     and block.get('is_error') is True and isinstance(result, str)
                     and isinstance(block.get('content'), str)
                     and at is not None and called_at is not None and at >= called_at):
+                self._watch_ended(call, watch, called_at, at)
                 return  # the invocation failed; no background handle/task was created
             task = result.get('backgroundTaskId') if isinstance(result, dict) else None
             advertised = isinstance(result, dict) and 'backgroundTaskId' in result
             if not advertised and not wanted:
+                self._watch_ended(call, watch, called_at, at)
                 return  # ordinary foreground completion remains the ordinary reader's evidence
             timeout_ack = None
             if (version == LINKED_VERSION and self.session is not None and own_call and supported
@@ -3334,6 +3381,40 @@ class BackgroundBash:
             self.invalidate(task, 'unmeasured-or-conflicting-task-stop')
             return
         self.end(task, 'task-stop', at)
+
+    def _watch_ended(self, call, watch, called_at, at):
+        """A watch call whose own result ends it, in the foreground or as a failed start: gone by that result's time,
+        where both times are read and in order."""
+        if watch and at is not None and called_at is not None and at >= called_at:
+            self.watch_gone[call] = at
+
+    def watch_inventory(self, launched_at=None) -> tuple:
+        """Every exact inbox-watch call of the record, in file order, each a WatchCall: what a registration's rivals
+        are judged from (watch_rival). A call is proved gone by its own result (a foreground run or a failed start),
+        by its task's own end, or by a relaunch the launch-scoped task states prove (task_states, for LAUNCHED_AT);
+        nothing else proves it gone. A repeated or unknown call stands for no call at all."""
+        states = {task.call: task for task in self.task_states(launched_at)}
+        counts = Counter(call for call, _ in self.watch_calls)
+        found = []
+        for call, at in self.watch_calls:
+            known = counts[call] == 1 and call not in self.unknown_calls
+            gone = self._watch_gone_at(call, states.get(call), launched_at) if known else None
+            found.append(WatchCall(call if known else None, at, *(gone or (None, False))))
+        return tuple(found)
+
+    def _watch_gone_at(self, call, task, launched_at):
+        if call in self.watch_gone:
+            return self.watch_gone[call], False
+        if task is None or task.undated_evidence:
+            return None  # unacknowledged, or a row about it that may be from any time
+        if task.phase == 'ended' and not task.invalid:
+            return task.latest, False
+        if task.phase in ('ended-by-relaunch', 'ended-by-relaunch-after-unreadable-evidence'):
+            if launched_at is not None and task.called_at is not None and task.called_at < launched_at:
+                return launched_at, True  # gone before this launch began: proved only as at or before it
+            if task.phase == 'ended-by-relaunch' and not task.invalid:
+                return task.latest, False
+        return None
 
     def monitor_result(self, start, entry, block, at, linked):
         """The measured acknowledgement: exactly persistent, taskId and timeoutMs, linked to the call's own row."""
@@ -3909,7 +3990,10 @@ class BackgroundBash:
                 or task.watch is None or not task.watch.exact_acknowledgement or task.phase != 'pending'
                 or not launched_at <= at == task.called_at <= registered
                 or sum(when == at for _, when in calls) != 1
-                or not watch_registration_order(launched_at, at, registered, task.acknowledged_at, previous)):
+                or not watch_registration_order(launched_at, at, registered, task.acknowledged_at, previous)
+                # Another watch call that could own the registration leaves it unbound: never the latest by time
+                # alone, and never an earlier call in its place.
+                or watch_rival(self.watch_inventory(launched_at), call, registered)):
             return None
         return dict(call=call, task=task.task, called_at=at.isoformat(),
                     acknowledged_at=task.acknowledged_at.isoformat())

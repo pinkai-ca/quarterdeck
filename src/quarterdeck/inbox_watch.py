@@ -23,6 +23,11 @@ from .ship import ShipError
 
 PRINT_BOUND = 1 << 20
 EVIDENCE_BOUND = 4096
+# The fixed words for a person's seat whose inbox watch cannot be told apart (observe_conflict), and the kept fact
+# under runtime/trusted/<seat> that carries them; named here, outside the readers' stamp sets.
+RIVALS = 'more than one inbox watch'
+UNCERTAIN = 'inbox watch uncertain'
+CONFLICT = 'watch-conflict.json'
 
 
 def batch_digest(names):
@@ -348,11 +353,23 @@ def children(pid):
         return None
 
 
-def current(seat, called_at):
-    """Both native candidate and this seat's unchanged live generation must be proved."""
+def current(seat, called_at, watch_calls=None):
+    """Both native candidate and this seat's unchanged live generation must be proved. Where the adapter judges
+    rival watch calls (inbox_watch_rivalled), the candidate must also be the one call of WATCH_CALLS, the reading's
+    inbox-watch calls, that could own the live registration: a rival, a shared call time or a missing inventory
+    proves nothing. An adapter that judges none keeps the time rule alone."""
     if called_at is None or called_at.tzinfo is None:
         return False
-    return _live(seat, lambda launched, registered: launched <= called_at <= registered)
+    rivalled = _rivalled(seat, watch_calls)
+    return _live(seat, lambda launched, registered: launched <= called_at <= registered
+                 and not rivalled(called_at, registered))
+
+
+def _rivalled(seat, watch_calls):
+    judge = getattr(getattr(seat, 'harness', None), 'inbox_watch_rivalled', None)
+    if not callable(judge):
+        return lambda called_at, registered: False
+    return lambda called_at, registered: judge(watch_calls, called_at, registered)
 
 
 def alone(seat):
@@ -390,14 +407,17 @@ def unoffered_registration(seat, launched):
     return None
 
 
-def completed(seat, called_at):
+def completed(seat, called_at, watch_calls=None):
     """This seat's latest watch generation was registered by the call made at ``called_at`` in its current launch,
     and has since ended and retired cleanly: the watch reads not armed, with no retirement warning, and the process
     that registered it is gone. Proved from the generation's own registration marker, bound to this launch by its
     hash and identity, and read twice unchanged. A generation of an earlier launch, a newer arm, a watch still
-    running, a warning or any unreadable evidence proves nothing."""
+    running, a warning or any unreadable evidence proves nothing. Where the adapter judges rival watch calls, another
+    call of WATCH_CALLS that could own that registration proves nothing either (current): so the job of an
+    overwritten registration is never credited to the latest one."""
     if called_at is None or called_at.tzinfo is None:
         return False
+    rivalled = _rivalled(seat, watch_calls)
     runtime, name = seat.ship.runtime, seat.name
     try:
         reading = post.watch_reading(runtime, name)
@@ -412,7 +432,8 @@ def completed(seat, called_at):
                 or len(fields) != 2):
             return False
         pid, registered = int(fields[0]), datetime.fromisoformat(fields[1])
-        if registered.tzinfo is None or not source[1] <= called_at <= registered <= post.now():
+        if (registered.tzinfo is None or not source[1] <= called_at <= registered <= post.now()
+                or rivalled(called_at, registered)):
             return False
         observed = process(pid)
         if observed is not None and observed[1] == marker['process_start']:
@@ -601,6 +622,93 @@ def retain_offered(seat, registration):
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ShipError):
         return
     retain_binding(seat, waiter=(os.getpid(), own[1], registration['generation']))
+
+
+def observe_conflict(seat):
+    """On the service's pass for a person's seat, before its deliveries (Service.jailed_watches): keep, or remove,
+    the fact that its inbox watch cannot be told apart, from its record's inbox-watch calls (the adapter's
+    inbox_watch_inventory), its newest registration and that generation's saved binding (inbox_watch_retained).
+
+    - RIVALS: two or more of the record's watch calls with no proved end, whatever the registration reads: an
+      overwritten watch still running after the newest retired is one of them, and an unacknowledged, unknown or
+      earlier launch's call counts.
+    - UNCERTAIN: one such call while no watch reads armed, where the newest generation's saved binding does not name
+      it, or there is no generation at all. No count is claimed.
+    - Otherwise none: one watch alone, armed or ending as its binding names, or none running, reads as before.
+
+    Written only where it changes; bound to the launch and the watch generation it was judged under (conflict). An
+    adapter that keeps no watch bindings, a seat with no launch or record, or a watch whose reading is unknown keeps
+    no fact. A reading that cannot be made, a record not read whole included, leaves the fact as it was: bound to its
+    launch and generation, it lapses by itself when either changes. Returns the words kept, or None."""
+    path = seat.trusted / CONFLICT
+    inventory_of = getattr(seat.harness, 'inbox_watch_inventory', None)
+    retained = getattr(seat.harness, 'inbox_watch_retained', None)
+    try:
+        runtime, name = seat.ship.runtime, seat.name
+        launched, record, source = seat.launched(), seat.lookup_record(), launch(runtime, name)
+        reading = post.watch_reading(runtime, name)
+        if (not callable(inventory_of) or not callable(retained) or launched is None or record is None
+                or source is None or reading.armed is None):
+            path.unlink(missing_ok=True)
+            return None
+        try:
+            token = generation(runtime, name)
+        except FileNotFoundError:
+            token = None
+        inventory = inventory_of(record, launched)
+        if inventory is None:
+            return conflict(seat)
+        running = [entry for entry in inventory if entry.gone_at is None]
+        words = None
+        if len(running) >= 2:
+            words = RIVALS
+        elif len(running) == 1 and reading.armed is False:
+            bound = retained(record, _attempt_marker(runtime, token)) if token is not None else None
+            words = None if bound is not None and bound == running[0].call else UNCERTAIN
+        if words is None:
+            path.unlink(missing_ok=True)
+            return None
+        text = json.dumps(dict(format=1, words=words, launch=source[2], generation=token), sort_keys=True) + '\n'
+        try:
+            if path.read_text() == text:
+                return words
+        except (FileNotFoundError, UnicodeDecodeError):
+            pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        durable.replace_file(path, text)
+        return words
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, UnicodeError, RecursionError,
+            ShipError):
+        return None
+
+
+def conflict(seat) -> str | None:
+    """The kept fact's fixed words (RIVALS or UNCERTAIN) where it stands for this seat's current launch and watch
+    generation; None where there is none, or it was judged under another launch or generation (the service's next
+    pass judges again). A fact that cannot be read is UNCERTAIN: it holds, and claims no count. Metadata only: no
+    record is read here, so the status line, the door's own check and the post may ask it."""
+    runtime, name = seat.ship.runtime, seat.name
+    try:
+        raw = (seat.trusted / CONFLICT).read_text()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, AttributeError, ShipError):
+        return UNCERTAIN
+    try:
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or type(data.get('format')) is not int or data['format'] != 1
+                or data.get('words') not in (RIVALS, UNCERTAIN)):
+            return UNCERTAIN
+        source = launch(runtime, name)
+        try:
+            token = generation(runtime, name)
+        except FileNotFoundError:
+            token = None
+        if source is None or data.get('launch') != source[2] or data.get('generation') != token:
+            return None
+        return data['words']
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, ShipError):
+        return UNCERTAIN
 
 
 def registered_watch(seat, launched):

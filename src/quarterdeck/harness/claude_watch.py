@@ -346,6 +346,20 @@ def retained_binding(record, marker):
     return None
 
 
+def binding_rivalled(reading, marker, inventory) -> bool:
+    """Whether a saved binding (READING, as retained_binding gives it, of MARKER's registration) may not be relied
+    on now: INVENTORY (BackgroundBash.watch_inventory) is missing, or it holds another watch call that could own that
+    registration (claude_background.watch_rival). The file itself stands as it was written: preserving it is not
+    relying on it."""
+    from .claude_background import watch_rival
+
+    try:
+        registered = _timestamp(marker['watch'].split()[1])
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return True
+    return inventory is None or watch_rival(inventory, reading[0], registered)
+
+
 def _watch_ended(pid, start):
     """Disappearance, exit or PID reuse proves this saved process cannot print again."""
     try:
@@ -392,10 +406,11 @@ def _saved_bindings(folder):
     return by_call
 
 
-def _bound_watch(folder, data, task, identity, launches, successors):
+def _bound_watch(folder, data, task, identity, launches, successors, inventory):
     """The launch DATA, the one saved binding of TASK, registered TASK's watch in and never offered, or None. Raises
-    on a field out of form: the caller holds."""
-    from .claude_background import watch_registration_order
+    on a field out of form: the caller holds. A binding whose registration another watch call of INVENTORY could own
+    (claude_background.watch_rival), or with no inventory, proves nothing."""
+    from .claude_background import watch_registration_order, watch_rival
 
     origin = _timestamp(data['launch_at'])
     registered = _timestamp(data['watch'].split()[1])
@@ -412,13 +427,15 @@ def _bound_watch(folder, data, task, identity, launches, successors):
             or not watch_registration_order(origin, task.called_at, registered, task.acknowledged_at,
                                            data['previous'])
             or task.latest >= successor and task.phase == 'pending'
+            or inventory is None or watch_rival(inventory, data['call'], registered)
             or not _no_offer(folder, data)):
         return None
     return origin, successor
 
 
-def scoped_stops(record, background, notices, history):
-    """Return the individual stopped notices and native calls proved to have had no delivery."""
+def scoped_stops(record, background, notices, history, *, inventory=None):
+    """Return the individual stopped notices and native calls proved to have had no delivery. INVENTORY is the
+    record's inbox-watch calls (BackgroundBash.watch_inventory): none proves nothing."""
     folder = bindings_path(record)
     if not notices or folder is None:
         return set(), set()
@@ -438,7 +455,7 @@ def scoped_stops(record, background, notices, history):
         if len(by_call[call]) != 1:
             continue
         try:
-            bound = _bound_watch(folder, by_call[call][0], task, identity, launches, successors)
+            bound = _bound_watch(folder, by_call[call][0], task, identity, launches, successors, inventory)
             if bound is None:
                 continue
             _, successor = bound
@@ -508,7 +525,7 @@ def grouped_proof(facts, version, previous, boundary, ended) -> frozenset:
     return frozenset(proved)
 
 
-def restart_watches(record, facts, launch, history):
+def restart_watches(record, facts, launch, history, *, inventory=None):
     """The calls of FACTS (BashRelaunchQueue.restart_facts: watch exits whose measured restart sequence the record
     completed) proved, each again at this reading, to be the previous launch's exact registered watch, stopped by a
     restart qd recorded. Measured on 2.1.331 alone; anything not proved stays held by its caller.
@@ -517,8 +534,9 @@ def restart_watches(record, facts, launch, history):
     compared again after this. For each call: the joined launch resumes this record's session and is the newest of two
     or more; the binding's launch is the one just before it, and the current launch the one after; the kill was
     dequeued before the current launch began and the stop and its carrier written at or after it; the task's one saved
-    binding matches as scoped_stops requires (exact acknowledgement, registration order, its watch process ended and
-    never offered); and qd's own teardown record names that previous launch, with the binding's pid.
+    binding matches as scoped_stops requires (exact acknowledgement, registration order, no rival in INVENTORY, the
+    record's inbox-watch calls, its watch process ended and never offered); and qd's own teardown record names that
+    previous launch, with the binding's pid.
 
     The limit of a later restart: qd keeps one teardown record per seat, of its latest ended launch alone, and the
     binding's launch must be the one just before the current one. So once the seat is restarted again, an earlier
@@ -552,7 +570,7 @@ def restart_watches(record, facts, launch, history):
             continue
         data = by_call[fact.call][0]
         try:
-            bound = _bound_watch(folder, data, fact, fact.task, launches, successors)
+            bound = _bound_watch(folder, data, fact, fact.task, launches, successors, inventory)
             if bound != (previous, boundary) or launch_teardown.ended_pid(trusted, previous) != data['launch_pid']:
                 continue
         except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError):

@@ -39,6 +39,7 @@ from .types import (AUTHENTICATION, ActiveTool, Inputs, State, TurnFailure, Cont
                     ControlInterruption)
 from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejected_limit_info
 from .claude_background import FINISHED_QUEUE_VERSIONS, deferred_tools_record, queued_task_notice
+from .claude_background import watch_rivalled
 from .claude_admission import GROUPED_HOLD as GROUPED_UNREAD, GROUPED_VERSION
 from .claude_background import (notification as background_notification, BackgroundBash, BRIDGE_EVENT_ID, LINKED_VERSION,
                                 BRIDGE_VERSIONS, DEQUEUE_VERSIONS, MANUAL_COMPACT_VERSIONS, TYPED_PROMPT_VERSIONS,
@@ -2105,6 +2106,7 @@ class _ClaudeInputs(Inputs):
         self.monitor = None  # (launch hold, open callback, evidence, expiry spans, finished child spans, causes)
         self.paired = ()  # watch and human input absorbed together, launch checked by inputs()
         self.restart = ()  # restart watch facts, when only they wait: proved again by inputs(), never by this walk
+        self.watch_inventory = None  # the record's inbox-watch calls beside them, for the restart proof's rivals
         self.grouped = ()  # 2.1.351 grouped stops the record completed: proved again by inputs(), never by this walk
         self.grouped_unsettled = False  # a grouped join open or failed: held, under its own cause
         self.ordinary_pending = False  # a later versioned row can judge waiting owner and route rows
@@ -2376,6 +2378,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
             # The record alone never credits a restart watch, nor this cached walk: inputs() proves it again beside
             # the record at every reading, beside and independently of the Monitor and expiry checks below.
             found.restart = bash_relaunch.restart_facts()
+            found.watch_inventory = background.watch_inventory()
         else:
             other, monitor_only = True, False  # held with every other cause, as before
     if monitor_only:
@@ -2555,7 +2558,7 @@ def inputs(record: Path, binding=UNBOUND) -> list[Input]:
                 found.skip(0, 'queue-operation', 'task notification queue unresolved')
             found.queue_holds = (*found.queue_holds, *_hold_lines((('grouped restart', causes),)))
     if found.restart:  # independent of the Monitor and expiry checks above: either holds, and both holds stand
-        proved = restart_watches_proved(record, found.restart, binding)
+        proved = restart_watches_proved(record, found.restart, binding, inventory=found.watch_inventory)
         held = sorted({'restart-watch unproved' for fact in found.restart if fact.call not in proved})
         if held:
             if not found.queue_holds:
@@ -2579,16 +2582,17 @@ def grouped_restarts_proved(record: Path, facts, binding=UNBOUND) -> frozenset:
     return proved if joined() == scope else frozenset()
 
 
-def restart_watches_proved(record: Path, facts, binding=UNBOUND) -> set:
+def restart_watches_proved(record: Path, facts, binding=UNBOUND, *, inventory=None) -> set:
     """The restart watches of FACTS proved against the joined launch, only where two reads of it agree around the
-    proof (claude_watch.restart_watches), read as the reader's own state() reads it."""
+    proof (claude_watch.restart_watches), read as the reader's own state() reads it. INVENTORY is the record's
+    inbox-watch calls (BackgroundBash.watch_inventory): none proves nothing."""
     def joined():
         return (claude_watch.joined_launches(record, binding, 'bash-restart') if binding.key
                 else claude_watch.joined_launches(record))
     scope = joined() if facts else None
     if scope is None:
         return set()
-    proved = claude_watch.restart_watches(record, facts, *scope)
+    proved = claude_watch.restart_watches(record, facts, *scope, inventory=inventory)
     return proved if joined() == scope else set()
 
 
@@ -3369,6 +3373,7 @@ class BackgroundNotices:
     tasks: tuple[BackgroundTask, ...]
     previous: datetime | None
     reason: str
+    watch_calls: tuple | None = None  # the record's inbox-watch calls, for a pending watch's registration check
 
 
 @dataclass(frozen=True)
@@ -3429,8 +3434,12 @@ def _refresh_request_root(snapshot, record, since, handoff_at, matches_request, 
     """Bind the response root to a direct receipt or the accepted watch's exact native task."""
     session = Path(record).stem
     direct, watched = delivery
+    inventory = reader.background.watch_inventory()
+    # A saved binding stands as it was written; it is relied on only while the record shows no other watch call that
+    # could own its registration (claude_background.watch_rival), a historical one or a late append included.
     watch_tasks = [(lower, binding) for lower, marker in watched
-                   if (binding := claude_watch.retained_binding(record, marker)) is not None]
+                   if (binding := claude_watch.retained_binding(record, marker)) is not None
+                   and not claude_watch.binding_rivalled(binding, marker, inventory)]
 
     def delivered(task, enqueued_at):
         binding = task.call, task.task, task.called_at, task.acknowledged_at
@@ -3990,6 +3999,10 @@ class _ClaudeState(State):
     # Usage the record holds outside any turn this reader opened, or an unreadable line there, as unattributed ledger
     # turns (_Reader.unassigned_turns): negative indexes, never a turn of the conversation, never charged to an order.
     unassigned_usage: tuple[Turn, ...] = ()
+    # The record's inbox-watch calls (BackgroundBash.watch_inventory, WatchCall tuples) for this launch, carried only
+    # where an inbox watch is an active tool or its completion is read: the registration's time-only checks
+    # (inbox_watch.current and completed) read rivals from it, and hold where it is missing.
+    watch_calls: tuple | None = None
 
 
 # The rows whose own change of the turn's progress is a measured step: the main thread's user, assistant, system and
@@ -4397,15 +4410,18 @@ class _Reader(JsonLinesReader):
                     else claude_watch.joined_launches(self.record))
         scope = joined() if notices or self.bash_relaunch.unknown else None
         grouped = self.grouped_causes()
+        inventory = self.background.watch_inventory(launched_at)
         boundary, settled, settled_calls, restarts = None, set(), set(), set()
         if scope is not None:
             launch, history = scope
             if launch['resume'] == self.record.stem and len(history) >= 2:
                 boundary = history[-1][0]
-                settled, settled_calls = claude_watch.scoped_stops(self.record, self.background, notices, history)
+                settled, settled_calls = claude_watch.scoped_stops(self.record, self.background, notices, history,
+                                                                   inventory=inventory)
                 # Each reading proves a restart watch again beside the record; the cached walk holds facts alone.
                 facts = self.bash_relaunch.restart_facts()
-                restarts = claude_watch.restart_watches(self.record, facts, launch, history) if facts else set()
+                restarts = (claude_watch.restart_watches(self.record, facts, launch, history, inventory=inventory)
+                            if facts else set())
                 if joined() != scope:
                     boundary, settled, settled_calls, restarts = None, set(), set(), set()
         unsettled_stops = len(notices) - len(settled)
@@ -4536,14 +4552,16 @@ class _Reader(JsonLinesReader):
             state = replace(state, active_tools=native.active_tools,
                             pending_tools=state.pending_tools if tools_held or state.pending_tools != base_pending
                             else native.pending_tools)
+        watched = own_completion is not None or any(tool.inbox_watch_started is not None for tool in state.active_tools)
         if (self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold or unrecorded
-                or self.unassigned):
+                or self.unassigned or watched):
             state = _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
                                  input_hold=held, queue_holds=queue_holds, error_hold=error_hold,
                                  own_watch_completion=own_completion,
                                  unrecorded_hold=unrecorded,
                                  unrecorded_queued=(state.queued or ()).count(UNRECORDED) if unrecorded else 0,
-                                 unassigned_usage=self.unassigned_turns())
+                                 unassigned_usage=self.unassigned_turns(),
+                                 watch_calls=inventory if watched else None)
         if (closed is not None and state.turn_open is False and state.queued == () and error_hold is None
                 and held is None and absorbed is None and own_completion is None
                 and state.queue_error == closed.reason
@@ -4690,6 +4708,7 @@ class _Reader(JsonLinesReader):
         launch, history = scope if scope is not None else (None, ())
         joined = launch is not None and launch.get('resume') == self.record.stem and len(history) >= 2
         previous, start = (history[-2][0], history[-1][0]) if joined else (None, None)
+        inventory = bg.watch_inventory(start)
         tasks = tuple(BackgroundTask(
             (placed(task.call_index) or (None,))[0], (placed(task.ack_index) or (None,))[0],
             task.watch is not None, task.phase, task.called_at,
@@ -4700,7 +4719,7 @@ class _Reader(JsonLinesReader):
             and task.resume_stopped_at is None) for task in active)
         if not _tools_are_tasks(base, tasks):
             return 'another active tool'  # a child's work or a foreground call beside the background tasks
-        return tasks, previous, active
+        return tasks, previous, active, inventory
 
     def background_notices(self, state, base, settled, settled_calls, scope, boundary,
                            restarts=frozenset()) -> BackgroundNotices | str:
@@ -4754,8 +4773,8 @@ class _Reader(JsonLinesReader):
         found = self._wall_tasks(base, settled_calls, scope, placed)
         if isinstance(found, str):
             return found
-        tasks, previous, _ = found
-        return BackgroundNotices(tuple(items), tasks, previous, state.queue_error)
+        tasks, previous, _, inventory = found
+        return BackgroundNotices(tuple(items), tasks, previous, state.queue_error, inventory)
 
     def discharged_notices(self, state, base, settled_calls, scope) -> BackgroundNotices | str:
         """A reading whose queue is certain and whose tools are unknown only by background Bash of unknown phase, each
@@ -4772,7 +4791,7 @@ class _Reader(JsonLinesReader):
         found = self._wall_tasks(base, settled_calls, scope, placed)
         if isinstance(found, str):
             return found
-        tasks, previous, active = found
+        tasks, previous, active, inventory = found
         unknown = {task.call for task in active if task.phase == 'unknown'}
         if not unknown:
             return 'no background task of unknown phase'
@@ -4793,7 +4812,7 @@ class _Reader(JsonLinesReader):
         if not all(item.proved for call in unknown for item in named[call]):
             return 'a notice not uniquely placed'
         return BackgroundNotices(tuple(item for call in sorted(unknown) for item in named[call]), tasks, previous,
-                                 None)
+                                 None, inventory)
 
     def absorbed_bash_calls(self, scope):
         """Native tool projection only. The queue still records the break and proves consumption independently."""
@@ -7497,6 +7516,39 @@ class ClaudeHarness(Harness):
             reader = (kept[0] if kept is not None and kept[1] == len(snapshot.rows)
                       else _Reader(record, snapshot, binding))
             return reader.background.watch_acknowledgement(launch.when, registered, previous)
+
+    def inbox_watch_rivalled(self, watch_calls, called_at, registered) -> bool:
+        """Whether the watch called at CALLED_AT, known by that time alone, may not own the registration at
+        REGISTERED: WATCH_CALLS (a reading's inbox-watch calls) is missing, holds no single call at that time, or holds
+        another call that could own it (claude_background.watch_rivalled)."""
+        return watch_rivalled(watch_calls, called_at, registered)
+
+    def inbox_watch_inventory(self, record, launch):
+        """The record's inbox-watch calls for LAUNCH (BackgroundBash.watch_inventory), read as the acknowledgement
+        is (inbox_watch_acknowledgement): None where the launch is not the record's joined one on the measured release
+        or the record is not read whole."""
+        binding = self.binding(record)
+        if binding.measured('watch', launch.version) != LINKED_VERSION:
+            return None
+        scope = (claude_watch.joined_launches(record, binding, 'watch') if binding.key
+                 else claude_watch.joined_launches(record))
+        if scope is None or any(scope[0][key] != getattr(launch, key)
+                                for key in ('at', 'pid', 'pane', 'pool', 'version')):
+            return None
+        with json_record._read_lock:
+            snapshot = claude_record.parse(record)
+            if not snapshot.ends_newline or snapshot.skipped:
+                return None
+            kept = snapshot.readers.get((_Reader, binding.key) if binding.key else _Reader)
+            reader = (kept[0] if kept is not None and kept[1] == len(snapshot.rows)
+                      else _Reader(record, snapshot, binding))
+            return reader.background.watch_inventory(launch.when)
+
+    def inbox_watch_retained(self, record, marker) -> str | None:
+        """The call the saved binding of MARKER's generation names, where one is proved (claude_watch
+        .retained_binding); None otherwise."""
+        reading = claude_watch.retained_binding(record, marker)
+        return reading[0] if reading is not None else None
 
     def inbox_watch_absorption(self, record, cwd, launch, state, proof, attempted_at):
         from .claude_watch import artifact_matches
