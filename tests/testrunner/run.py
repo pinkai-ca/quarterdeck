@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 
-from . import builder_checks, clean, environment, evidence, gitops, jail, owned, procs, quiet, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, standing, usersite
+from . import builder_checks, clean, declared, environment, evidence, gitops, jail, owned, procs, quiet, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, standing, usersite
 from .layout import PLAIN_TEMP, RESULTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, Slot, git_environment, identity, remove_empty_run, reserve_run_id, write_json
 
 GRACE = 15.0
@@ -149,6 +149,9 @@ class Runner:
     def __init__(self, args, runner_files: list[Path]):
         self.args = args
         self.ci_layout = getattr(args, 'ci_layout', False)
+        self.declared = getattr(args, 'declared_packages', False)
+        if self.declared and (args.verb != 'run' or args.jail or self.ci_layout or args.quiet_machine):
+            raise Refused('--declared-packages requires an ordinary run')
         self.selection = None  # resolve only once the run's target project is known
         self.claude_standing = None  # the Claude-only standing files' record, with the selection
         self.runner_files = runner_files
@@ -523,6 +526,8 @@ class Runner:
                 build_options = {'ci_layout': True} if self.ci_layout else {}
                 env, settings = environment.build(scratch, run, self.user['base'] if self.user['exists'] else None,
                                                   **build_options)
+                if self.declared:
+                    env['PIP_CONFIG_FILE'] = settings['fixed']['PIP_CONFIG_FILE'] = os.devnull
                 registry = str(root.path / RESULTS / run / 'sessions')
                 env[services.RECORD_ENV] = str(root.path / RESULTS / run / 'services')  # each ship service a test starts
                 if self.ci_layout:
@@ -803,7 +808,14 @@ class Runner:
             raise Refused('run checkout HEAD/tree differs from the exact target')
         python = self.python
         venv = checkout / '.venv' if self.ci_layout else scratch / 'venv'
-        if self.execute([python, '-m', 'venv', '--system-site-packages', '--without-pip', venv],
+        if self.declared:
+            declared.declaration(checkout)
+            folder = declared.stage(self.root, scratch)
+            result['declared_packages'] = {'pins': declared.WHEELS, 'verified_roles': []}
+            for title, command in declared.steps(python, venv, checkout, folder):
+                if self.execute(command, env=env, cwd=scratch, title=title) != 0:
+                    raise Refused(f'declared setup failed during {title}, see the console')
+        elif self.execute([python, '-m', 'venv', '--system-site-packages', '--without-pip', venv],
                         env=env, cwd=scratch, title='venv', jailed=True) != 0:
             raise Refused('making the run venv failed; see the console')
         vpython = venv / 'bin' / 'python'
@@ -812,14 +824,15 @@ class Runner:
             env['VIRTUAL_ENV'] = str(venv)
             result['environment']['PATH'] = env['PATH']
             result['environment']['fixed']['VIRTUAL_ENV'] = str(venv)
-        if self.execute([vpython, '-I', '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', '--no-index',
-                         '-q', '-e', checkout], env=env, cwd=scratch, title='install', jailed=True) != 0:
+        install = [vpython, '-I', '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', '--no-index',
+                   '-q', '-e', checkout]
+        if not self.declared and self.execute(install, env=env, cwd=scratch, title='install', jailed=True) != 0:
             raise Refused('editable install of the run checkout failed (it needs pip and setuptools in the system '
                           'site-packages); see the console')
         user = dict(self.user, path_line=None)
         result['tools']['ordinary_python3'] = {'path': python, 'resolved': str(Path(python).resolve())}
         result['tools']['user_site'] = user
-        if user['exists']:
+        if user['exists'] and not self.declared:
             purelib = Path(json.loads(subprocess.run(self.jailed(
                 [vpython, '-I', '-c', 'import json, sysconfig; print(json.dumps(sysconfig.get_path("purelib")))'],
                 scratch), capture_output=True, text=True, timeout=60, env=env, check=True).stdout))
@@ -869,6 +882,13 @@ class Runner:
         purelib = Path(found['purelib'])
         if not purelib.resolve().is_relative_to(venv):
             raise Refused(f'the run venv\'s own site-packages {purelib} lies outside the run venv')
+        if self.declared:
+            for name in ('pytest', 'xdist', 'execnet', 'pip', 'setuptools'):
+                if (found.get(name) or {}).get('origin') != 'run venv':
+                    raise Refused(f'declared package {name} missing or borrowed')
+            audit = Path(__file__).with_name('declared_origins.py')
+            shutil.copyfile(audit, purelib / 'qd_declared_origins.py')
+            result['declared_packages']['plugin'] = gitops.blob_sha(audit.read_bytes())
         plugin = Path(__file__).with_name('evidence_plugin.py')
         shutil.copyfile(plugin, purelib / 'qd_testrun_evidence.py')
         result['tools']['evidence_plugin'] = {'source': str(plugin), 'blob': gitops.blob_sha(plugin.read_bytes())}
@@ -918,12 +938,18 @@ class Runner:
             # Charge the reservation recheck to setup, even on a late fallback.
             self.user_before = usersite.stamps(user['site']) if user['exists'] else None
             argv = self.trial_argv(result, vpython, scratch, targets)
+        if self.declared:
+            argv[3:3] = ['--disable-plugin-autoload', '-p', 'xdist.plugin', '-p', 'qd_declared_origins']
+            result['argv'] = [str(part) for part in argv]
         self.state['stage'] = 'pytest'
         write_json(self.scratch_fd, 'state.json', self.state)
         self.bound(self.args.timeout, f'time limit of {self.args.timeout} s')  # pytest's own, from its start
         if self.trial is None:
             self.user_before = usersite.stamps(user['site']) if user['exists'] else None
-        return self.execute(argv, env=env, cwd=checkout, title='pytest', jailed=True)
+        code = self.execute(argv, env=env, cwd=checkout, title='pytest', jailed=True)
+        if self.declared and code == 0:
+            result['declared_packages']['verified_roles'] = declared.verify_roles(scratch / 'evidence', self.args.workers)
+        return code
 
     def trial_argv(self, result, vpython, scratch, targets):
         self.trial.prelaunch(self.slot, self.slot_note, self.args, result)

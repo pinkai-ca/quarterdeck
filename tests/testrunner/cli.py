@@ -34,6 +34,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--quiet-machine', action='store_true',
                    help='non-signing ordinary --whole only, without -n, in a confirmed quiet reservation through '
                         'cleanup. Request 24 workers in four slots together, falling back to eight in one slot')
+    p.add_argument('--declared-packages', action='store_true',
+                   help='ordinary runs only, offline dev venv from reviewed .testruns/wheels with import checks')
     p.add_argument('--case-timing', action='store_true',
                    help='also keep a bounded summary of case timing (setup, call, teardown: the longest cases and '
                         'every count) in result.json evidence.timing.cases (opt in; never for signing)')
