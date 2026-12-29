@@ -4678,7 +4678,10 @@ class Service:
                         spans[record] = error.size, error.bound, None, None
                     prior = errors.get(record)
                     if prior is None or prior[:2] != (evidence, message):
-                        notices.append(("error", dict(step="account", seat=seat.name, record=record.name, error=message)))
+                        notices.append(("error", dict(step="account", seat=seat.name, record=record.name, error=message,
+                                                      error_type=accounting_health.error_type(
+                                                          error, accounting_health.record_failure_types(),
+                                                          accounting_health.OTHER_RECORD_FAILURE))))
                     errors[record] = evidence, message, time.monotonic() + ACCOUNT_RETRY
                     reads.append((record, pool, stamp, None, (), message, owned.reader, None))
                     continue

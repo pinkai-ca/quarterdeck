@@ -114,6 +114,33 @@ def cause(error):
     return 'accounting exception'
 
 
+def failure_types() -> tuple[type, ...]:
+    """The exact exception types an accounting failure's onset is named by (report_failure)."""
+    from .harness import record_file
+    from .ledger import UsageCommitUnproved, UsageCommitRolledBack
+    return (sqlite3.Error, sqlite3.InterfaceError, sqlite3.DatabaseError, sqlite3.DataError, sqlite3.OperationalError,
+            sqlite3.IntegrityError, sqlite3.InternalError, sqlite3.ProgrammingError, sqlite3.NotSupportedError,
+            OSError, FileNotFoundError, PermissionError, RuntimeError, ValueError, TypeError, KeyError,
+            record_file.PastBound, record_file.Refused, UsageCommitUnproved, UsageCommitRolledBack)
+
+
+def record_failure_types() -> tuple[type, ...]:
+    """The exact exception types a record that could not be read for accounting is named by (Service.account's
+    per-record notice): the record file's own errors and the operating system's."""
+    from .harness import record_file
+    return (record_file.RecordError, record_file.PastBound, record_file.Refused, FileNotFoundError, PermissionError,
+            OSError)
+
+
+OTHER_RECORD_FAILURE = 'other'  # the one fixed word for any other subclass in the per-record notice
+
+
+def error_type(error: BaseException, known: tuple[type, ...], other: str = 'Exception') -> str:
+    """ERROR's type as a fixed word: the name of its exact type where KNOWN holds it, else OTHER. Never a subclass's
+    own name, never its text: an exact match alone names it."""
+    return next((cls.__name__ for cls in known if type(error) is cls), other)
+
+
 def report_failure(service, error, at, *, health=None):
     """Log one onset with a known exception type and a fixed, bounded message."""
     reason = cause(error)
@@ -121,13 +148,7 @@ def report_failure(service, error, at, *, health=None):
         health = service.accounting_health
     if not health.failed(reason, at):
         return
-    from .harness import record_file
-    from .ledger import UsageCommitUnproved, UsageCommitRolledBack
-    known = (sqlite3.Error, sqlite3.InterfaceError, sqlite3.DatabaseError, sqlite3.DataError, sqlite3.OperationalError,
-             sqlite3.IntegrityError, sqlite3.InternalError, sqlite3.ProgrammingError, sqlite3.NotSupportedError,
-             OSError, FileNotFoundError, PermissionError, RuntimeError, ValueError, TypeError, KeyError,
-             record_file.PastBound, record_file.Refused, UsageCommitUnproved, UsageCommitRolledBack)
-    kind = next((cls.__name__ for cls in known if type(error) is cls), 'Exception')
+    kind = error_type(error, failure_types())
     diagnostic = None
     if isinstance(error, sqlite3.Error):
         _, diagnostic = sql_diagnostic(error)
