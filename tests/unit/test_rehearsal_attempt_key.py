@@ -248,6 +248,17 @@ def test_every_covered_module_alone_moves_the_key(program):
     assert key not in keys.values() and len(set(keys.values())) == len(keys)
 
 
+def test_the_door_moves_both_keys_and_the_service_neither():
+    """The key's limit: the door stands by name in every rehearsed program's own set, so a mend to it moves every key;
+    the service is outside the key, so a mend there reopens no release by itself."""
+    files = {**source_files(), 'service.py': b'outside'}
+    for program in PROGRAMS:
+        assert 'door.py' in release_sources.REHEARSAL_VERDICT[program]
+        assert 'service.py' not in rr.attempt_modules(program)
+        assert rr.attempt_key(program, changed(files, 'door.py')) != rr.attempt_key(program, files)
+        assert rr.attempt_key(program, changed(files, 'service.py')) == rr.attempt_key(program, files)
+
+
 def test_a_program_with_no_set_has_no_key():
     with pytest.raises(rr.Refused, match=rr.INSTALLED_UNVERIFIED):
         rr.attempt_modules('pi')

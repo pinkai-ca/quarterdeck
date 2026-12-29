@@ -831,6 +831,10 @@ VERDICT_COMMON = ('release_rehearsal.py', 'idle.py', 'harness/release_sources.py
 # reader_stamp.MODULES. The sets this code uses are its own, so these bytes must be the installed copy's, or a checkout
 # could change a key on an unchanged copy.
 MEMBERSHIP = ('release_rehearsal.py', 'harness/release_sources.py', 'harness/reader_stamp.py')
+# The key's limit, by the captain's ruling: the key is what reads a release and decides its verdict, so a mend outside
+# it, in the service for one, does not by itself reopen a release; where one ever should, its retest is a change of
+# its own. door.py stands by name in every rehearsed program's own set, so a mend to the door moves every key;
+# service.py stands in none.
 _RUNNING = Path(__file__).resolve().parent  # the package this code was loaded from
 
 
