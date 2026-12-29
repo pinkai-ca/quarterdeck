@@ -335,7 +335,7 @@ def test_every_way_into_a_stamp_set_counts_and_nothing_else_does(project):
     # A file the tip takes out of a set still counts: the base's sets are read too.
     tip = commit(project, {STAMP: STAMP_MODULE.replace("'harness/codex.py',", ''),
                            'src/quarterdeck/harness/codex.py': 'x = 1'})
-    assert preview(previous, tip)['stamped'] == [STAMP, 'src/quarterdeck/harness/codex.py']
+    assert preview(previous, tip)['stamped'] == ['src/quarterdeck/harness/codex.py', STAMP]
 
 
 def test_unreadable_sets_count_every_changed_package_file_and_no_stamp_test_requires_nothing(project):
