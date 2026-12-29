@@ -1,4 +1,5 @@
 """Whole test files included in every focused run, in selection order."""
+import os
 from pathlib import Path
 
 from .layout import Refused
@@ -219,6 +220,28 @@ CLAUDE_ONLY_GROUPS = {
 CLAUDE_ONLY = tuple(path for group in CLAUDE_ONLY_GROUPS.values() for path in group)
 COVERAGE = ('selected', 'covered', 'partial', 'omitted', 'absent')
 FAST_DIRS = ('tests/unit', 'tests/contract')
+CLAUDE_ONLY_NAMED = 'runs on Claude alone; a run on any other program never collects it'
+
+
+def on_claude(environ=None) -> bool:
+    """Whether this run is made from a Claude seat: Claude Code marks every process it runs with CLAUDECODE=1. Any
+    other program, a person's shell and a hand included, is not, and its runs never collect a Claude-only standing
+    file, whatever their selectors (claude_only_excluded)."""
+    return (os.environ if environ is None else environ).get('CLAUDECODE') == '1'
+
+
+def claude_only_excluded(top: Path, targets: list[str], *, claude: bool) -> list[str]:
+    """One rule for all the Claude-only standing files on a run made from any program but Claude: never
+    --claude-standing, never a named file or node of one (refused), and every one present in the target ignored under
+    any directory, the fast lane's and a whole run's included (pytest's --ignore, before the selectors). Empty on
+    Claude."""
+    if claude:
+        return []
+    for item in targets:
+        path, _ = split_target(item)
+        if str(path) in CLAUDE_ONLY:
+            raise Refused(f'{item}: a Claude-only standing file {CLAUDE_ONLY_NAMED}')
+    return [name for name in CLAUDE_ONLY if (top / name).is_file()]
 
 # These cases check the literal pytest arguments even when their directory
 # already covers collection. Never synthesize a node name to opt them in.
@@ -301,16 +324,20 @@ def fast_selectors(targets: list[str], inspected=None) -> bool:
     return False
 
 
-def claude_coverage(top: Path, requested: list[str], *, included: bool, whole: bool = False) -> dict:
+def claude_coverage(top: Path, requested: list[str], *, included: bool, whole: bool = False,
+                    excluded=()) -> dict:
     """Each Claude-only standing file by what the run's own selectors do with it, paths only: absent from the target;
     covered by the selectors as given (the whole project, a named directory or its whole path); selected by
-    --claude-standing; partial where only nodes of it were named; omitted otherwise. Nothing unscheduled is claimed."""
+    --claude-standing; partial where only nodes of it were named; omitted otherwise, and always on a run from any
+    program but Claude, which ignores every one present (EXCLUDED). Nothing unscheduled is claimed."""
     given = [split_target(item) for item in requested]
     found = {kind: [] for kind in COVERAGE}
     for name in CLAUDE_ONLY:
         path = Path(name)
         if not (top / name).is_file():
             kind = 'absent'
+        elif name in excluded:
+            kind = 'omitted'  # ignored on a run from any program but Claude, whatever covered it
         elif whole or any(not node and (named == path or named in path.parents) for named, node in given):
             kind = 'covered'
         elif included:

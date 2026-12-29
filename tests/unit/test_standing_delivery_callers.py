@@ -31,8 +31,9 @@ def callers(top=TOP):
     return found
 
 
-def select(*items, top=TOP, lane=None, claude=False):
-    args = SimpleNamespace(targets=items, lane=lane, workers=1, claude_standing=claude)
+def select(*items, top=TOP, lane=None, claude=False, seat=None):
+    args = SimpleNamespace(targets=items, lane=lane, workers=1, claude_standing=claude,
+                           **({} if seat is None else {'claude_seat': seat}))
     selected = run.selection(args, top)
     return selected, run.claude_standing(args, top, selected)
 
@@ -72,6 +73,65 @@ def test_the_adapter_guards_stand_on_claude_alone_and_a_fast_lane_covers_them():
     for claude in (False, True):
         fast, record = select(claude=claude, lane='fast')
         assert GUARDS not in fast['targets'] and GUARDS in record['covered']
+
+
+# --- a run from any program but Claude never collects a Claude-only standing file -------------------------------------
+
+def test_only_a_process_that_claude_code_runs_reads_as_on_claude():
+    assert standing.on_claude({'CLAUDECODE': '1'})
+    assert not standing.on_claude({}) and not standing.on_claude({'CLAUDECODE': '0'})
+
+
+@pytest.mark.parametrize('lane, items', [('fast', ()), ('whole', ()), (None, ('tests',)),
+                                         (None, ('tests/integration',)), (None, ('tests/unit', OTHER))])
+def test_a_run_from_another_program_ignores_every_claude_only_file_under_any_directory(lane, items):
+    """One rule for all six: the fast lane, a whole run and any named directory alike, each ignored before the
+    selectors, and recorded omitted, never covered or selected."""
+    selected, record = select(*items, lane=lane, seat=False)
+    assert selected['excluded'] == list(standing.CLAUDE_ONLY) and len(standing.CLAUDE_ONLY) == 6
+    assert not set(standing.CLAUDE_ONLY) & set(selected['targets'])
+    argv = [str(part) for part in run.pytest_argv(Path('python'), Path('scratch'), 1, selected['targets'],
+                                                  excluded=selected['excluded'])]
+    ignores = [f'--ignore={name}' for name in standing.CLAUDE_ONLY]
+    assert argv[len(argv) - len(selected['targets']) - len(ignores):] == ignores + selected['targets']
+    assert record['omitted'] == list(standing.CLAUDE_ONLY) and record['covered'] == record['selected'] == []
+
+
+@pytest.mark.parametrize('name', standing.CLAUDE_ONLY)
+def test_a_run_from_another_program_refuses_a_named_claude_only_file_or_node(name):
+    for item in (name, name + '::test_synthetic'):
+        with pytest.raises(Refused, match='runs on Claude alone'):
+            select(item, seat=False)
+
+
+def test_a_run_from_another_program_refuses_the_claude_switch():
+    with pytest.raises(Refused, match='--claude-standing runs on Claude alone'):
+        select(OTHER, claude=True, seat=False)
+
+
+def test_a_claude_run_keeps_every_claude_only_route():
+    for seat in (None, True):  # a caller that names no program reads as Claude, as before
+        assert 'excluded' not in select(lane='fast', seat=seat)[0] and 'excluded' not in select(OTHER, seat=seat)[0]
+        selected, record = select(OTHER, claude=True, seat=seat)
+        assert selected['targets'][-len(standing.CLAUDE_ONLY):] == list(standing.CLAUDE_ONLY)
+        assert record['selected'] == list(standing.CLAUDE_ONLY)
+        assert select(lane='whole', seat=seat)[1]['covered'] == list(standing.CLAUDE_ONLY)
+
+
+@pytest.mark.parametrize('value, claude', [('1', True), (None, False)])
+def test_the_runner_reads_its_program_from_the_environment(monkeypatch, value, claude):
+    if value is None:
+        monkeypatch.delenv('CLAUDECODE', raising=False)
+    else:
+        monkeypatch.setenv('CLAUDECODE', value)
+    monkeypatch.setattr(run.resources, 'apply_open_files', lambda: None)
+    monkeypatch.setattr(run.gitops, 'resolve', lambda path: SimpleNamespace(top=TOP))
+    monkeypatch.setattr(run.gitops, 'dirty', lambda path: [])
+    args = SimpleNamespace(target=None, targets=['tests', OTHER], workers=1, timeout=1)
+    runner = run.Runner(args, [])
+    with pytest.raises(Refused, match='does not exist'):
+        runner.main()
+    assert args.claude_seat is claude and ('excluded' in runner.selection) is not claude
 
 
 def test_by_default_the_claude_only_files_are_never_added_and_are_recorded_as_omitted():

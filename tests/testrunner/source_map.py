@@ -182,7 +182,8 @@ def verify_pair(baseline, measured, first, second):
         require(selection['name'] == lane and selection['targets'] == ['tests'] and selection['slots'] == 1,
                 'only the two explicit comparison lanes form a pair')
         argv = result['argv']
-        expected = pytest_argv(argv[0], Path(result['cleanup']['scratch']), selection['workers'], ['tests'])
+        expected = pytest_argv(argv[0], Path(result['cleanup']['scratch']), selection['workers'], ['tests'],
+                               excluded=selection.get('excluded', ()))  # a run from another program ignores them
         if lane == 'map-measure':
             expected[3:3] = ['-p', PROBE]
         require(argv == expected, 'unexpected instrumentation or target')

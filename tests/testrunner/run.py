@@ -83,6 +83,9 @@ def selection(args, top: Path, *, head: str | None = None) -> dict:
     targets = list(args.targets)
     lane = getattr(args, 'lane', None)
     claude = bool(getattr(args, 'claude_standing', False))
+    seat = getattr(args, 'claude_seat', True)  # the Runner reads it from the environment (standing.on_claude)
+    if claude and not seat:
+        raise Refused(f'--claude-standing {standing.CLAUDE_ONLY_NAMED}')
     if lane is not None and targets:
         raise Refused('--fast and --whole cannot be combined with named targets')
     name = 'targets' if targets else (lane or 'fast')
@@ -114,6 +117,8 @@ def selection(args, top: Path, *, head: str | None = None) -> dict:
             raise Refused('a source comparison needs an explicit whole run')
         name = 'map-' + args.action
     selected = {'name': name, 'targets': targets, 'workers': workers, 'slots': 2 if name == 'fast' else 1}
+    if excluded := standing.claude_only_excluded(top, targets, claude=seat):
+        selected['excluded'] = excluded  # ignored by pytest_argv: never collected on a run from another program
     if absent:
         selected['standing_absent'] = absent
     if inspected and (inspected['files'] or inspected['warnings']):
@@ -135,7 +140,8 @@ def claude_standing(args, top: Path, selected: dict) -> dict | None:
     else:
         requested = []
     return standing.claude_coverage(top, requested, included=bool(getattr(args, 'claude_standing', False)),
-                                    whole=selected['name'] in ('whole', 'map-baseline', 'map-measure'))
+                                    whole=selected['name'] in ('whole', 'map-baseline', 'map-measure'),
+                                    excluded=selected.get('excluded', ()))
 
 
 class Runner:
@@ -360,6 +366,8 @@ class Runner:
         try:
             with self.time_limit():
                 target = gitops.resolve(Path(args.target) if args.target else Path.cwd())
+                if getattr(args, 'claude_seat', None) is None:
+                    args.claude_seat = standing.on_claude()  # a run from another program never collects Claude-only
                 self.selection = selection(args, target.top, head=getattr(target, 'head', None))
                 self.claude_standing = claude_standing(args, target.top, self.selection)
                 args.workers = self.selection['workers']
@@ -850,7 +858,8 @@ class Runner:
         tracked, extra = self.read_checkout_manifest(checkout, target.head)
         self.checkout_before = {'tracked': tracked, 'extra': extra}
         if self.trial is None:
-            argv = pytest_argv(vpython, scratch, self.args.workers, targets, ci_layout=self.ci_layout)
+            argv = pytest_argv(vpython, scratch, self.args.workers, targets, ci_layout=self.ci_layout,
+                               excluded=(self.selection or {}).get('excluded', ()))
             if (self.selection or {}).get('name') == 'map-measure':
                 argv[3:3] = ['-p', 'qd_testrun_source_map']
             result['argv'] = [str(part) for part in argv]
@@ -877,7 +886,8 @@ class Runner:
 
     def trial_argv(self, result, vpython, scratch, targets):
         self.trial.prelaunch(self.slot, self.slot_note, self.args, result)
-        argv = pytest_argv(vpython, scratch, self.args.workers, targets)
+        argv = pytest_argv(vpython, scratch, self.args.workers, targets,
+                           excluded=(self.selection or {}).get('excluded', ()))
         result['argv'] = [str(part) for part in argv]
         if self.trial.requested:
             print('testrun: ' + report.selection_label(self.selection), flush=True)
@@ -924,10 +934,12 @@ class Runner:
                 index.unlink()
 
 
-def pytest_argv(vpython: Path, scratch: Path, workers: int, targets: list[str], *, ci_layout: bool = False) -> list:
+def pytest_argv(vpython: Path, scratch: Path, workers: int, targets: list[str], *, ci_layout: bool = False,
+                excluded=()) -> list:
     """The runner owns pytest's scheduling and forwards each selected target unchanged, in its order. With workers,
     both layouts hand out the tests from the shared queue; the CI layout's command is ci.yml's own, plus the
-    evidence plugin and the targets (tests/unit/test_ci_workflow_command.py holds the two together)."""
+    evidence plugin and the targets (tests/unit/test_ci_workflow_command.py holds the two together). On a run from any
+    program but Claude, each Claude-only standing file present is ignored, before the selectors (EXCLUDED)."""
     if ci_layout:
         argv = [vpython, '-m', 'pytest', '-q', '-rs', '-p', 'qd_testrun_evidence']
     else:
@@ -935,7 +947,7 @@ def pytest_argv(vpython: Path, scratch: Path, workers: int, targets: list[str], 
                 f'--basetemp={scratch / "tmp" / "b"}']
     if workers:
         argv += ['-n', str(workers), *schedule.ARGS]
-    return argv + targets
+    return argv + [f'--ignore={name}' for name in excluded] + targets
 
 
 def origin(file: str, venv: Path, user: dict) -> str:
