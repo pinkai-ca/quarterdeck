@@ -92,6 +92,10 @@ REAPED_VERSIONS = {  # the killed notice with REAPED, by its carrier
 # or held on its own proof.
 REAPED_LINKED_VERSION = LINKED_VERSION
 REAPED_BATCH = 3  # the one measured count of kills queued together (QueueDrain); any other count stays held
+# A child's queued_command carrier of a root queue item: of the 31 measured, 29 were dated at the root enqueue and two
+# 1 ms before it, never earlier or later. TaskNoticeQueue.child_delivery_span accepts that measured interval alone,
+# from the enqueue less this skew through the enqueue, both inclusive; a later carrier holds until it is measured.
+CHILD_CARRIER_SKEW = timedelta(milliseconds=1)
 REAPED_SUMMARY = 'was stopped because the system is running low on memory'
 
 
@@ -1043,6 +1047,9 @@ class QueueSlot:
     legacy_moved_at: datetime | None = None
     end_index: int | None = None  # ledger position of the linked duration
     paired_version: str | None = None  # a human command joined to the notice immediately before it
+    # Its own exact absorbed_mid_turn removal on literal 2.1.331, whatever turn was open at its enqueue: (command id,
+    # delivery id, time). Read only with a carrier in a child record (TaskNoticeQueue.child_delivery_span).
+    handoff: tuple | None = None
 
     @property
     def first(self):
@@ -1606,6 +1613,13 @@ class QueueLedger:
                 return
             slot = self.queue.pop(match)
             if (operation == 'remove' and set(row) == self.REMOVE_KEYS and row['reason'] == 'absorbed_mid_turn'
+                    and dated and slot.at is not None and at > slot.at and slot.position in ('queued', 'uncertain')
+                    and native_task_id(command) and native_task_id(delivery) and command != delivery
+                    and literal(self.version, (LINKED_VERSION,))):
+                # The item is named by its own text, never by its place; whether a child carried it is read beside
+                # the record (TaskNoticeQueue.child_delivery_span).
+                slot.handoff = command, delivery, at
+            if (operation == 'remove' and set(row) == self.REMOVE_KEYS and row['reason'] == 'absorbed_mid_turn'
                     and dated and slot.at is not None and at > slot.at and slot.position == 'queued'
                     and slot.turn is not None and native_task_id(command) and native_task_id(delivery)
                     and command != delivery):
@@ -1766,6 +1780,9 @@ class TaskNoticeQueue:
         self.carrier_proved = False  # whether that carrier's dequeue is the strict reading's (refresh evidence)
         self.provisional = []  # every slot whose held carrier opened such a turn, in both walks
         self.provisional_owners = {}  # (cause, notice slot) -> carrier slot: a settlement resting on that turn
+        # The child records' deliveries, read beside the record at each reading (claude_children.child_deliveries):
+        # None where they are not read, or not read stably.
+        self.child_deliveries = None
         background.carrier_of = self.carrier_of_row
         self.stopped = []  # (carrier time, call id, native task id), preserved across launch views
         self.stopped_rows = []  # each stopped notice's row, by its ordinal (QueueLedger.count): the wall move alone
@@ -1922,8 +1939,69 @@ class TaskNoticeQueue:
                 span = self.ledger.transcript_span(hold.slot)
                 if span is not None:
                     return span
+            span = self.child_delivery_span(hold.slot)
+            if span is not None:
+                return span
             return self.ledger.consumption_span(hold.slot, queue_only=True)
         return None
+
+    def child_delivery_span(self, slot):
+        """The consumption of a root queue item that a child of this record carried, measured on 2.1.331 on two
+        person's seats (27 Dec 2026, 31 items): a subagent's own background Bash call completes; its exact completion
+        notice is enqueued in the root queue; the root removes it, named by its own text, as absorbed_mid_turn with a
+        command id and a delivery id; and the subagent's record holds one queued_command attachment of that very text in
+        task-notification mode, with that delivery id and with the removal's command id as its source. Of the 31
+        carriers measured, 29 were dated at the root enqueue and two 1 ms before it (CHILD_CARRIER_SKEW).
+
+        The carrier is accepted in that measured interval alone: from the enqueue less the skew through the enqueue,
+        both inclusive, and so before the removal, and strictly after the call's own result. A carrier dated after the
+        enqueue, even 1 ms, holds until it is measured.
+
+        Proved item by item, from stably and wholly read child records alone (self.child_deliveries):
+        - the owner is the one call the notice names, made once, in one child record and nowhere else (never the root,
+          never a sibling), as a background Bash call (explicit, or timed out into the background, as measured) whose
+          one result acknowledged the notice's own task;
+        - the departure is the item's own removal (QueueSlot.handoff), its ids each used once in the root queue and in
+          no root attachment;
+        - the terminal carrier is the one queued_command attachment of that delivery id in any child record and any
+          mode, the one of that source and the one of that prompt, in task-notification mode, in the owner's own record,
+          parented to an earlier row of it;
+        - the order is the call, its result, then the carrier, in the child record's rows and in time, and the result
+          before the root enqueue.
+        Nothing is inferred from text alone, adjacency, a sibling, a repeated call or a launch's end: uncertain
+        ownership, incomplete evidence or an unproved order holds. Returns (enqueue, removal) or None."""
+        found = self.child_deliveries
+        if found is None or slot is None or slot.handoff is None or not slot.exact or slot.at is None:
+            return None
+        notice = queued_task_notice(slot.text)
+        if notice is None or notice.kind != 'bash' or len(self.ledger.by_text[slot.text]) != 1:
+            return None
+        command, delivery, removed = slot.handoff
+        if self.ledger.removal_ids[command] != 1 or self.ledger.removal_ids[delivery] != 1:
+            return None
+        if self.background.attachment_ids.get(command) or self.background.attachment_ids.get(delivery):
+            return None  # the root itself carried an attachment of those ids: not the child's alone
+        root = (notice.call in self.background.tasks or notice.call in self.background.unknown_calls
+                or notice.call in self.background.unread_calls  # a root call met out of turn is still the root's
+                or any(notice.call == call for call, _ in self.background.bash_calls)
+                or any(notice.call in calls for calls in self.ledger.calls.values()))
+        carriers = found.deliveries.get(delivery, ())
+        calls, results = found.calls.get(notice.call, ()), found.results.get(notice.call, ())
+        if (root or len(carriers) != 1 or len(calls) != 1 or len(results) != 1
+                or found.sources.get(command, ()) != carriers or found.prompts.get(slot.text, ()) != carriers):
+            return None
+        carrier, call, result = carriers[0], calls[0], results[0]
+        if (carrier.child != call.child or result.child != call.child or carrier.prompt != slot.text
+                or carrier.mode != 'task-notification' or carrier.source != command or not carrier.stamped
+                or not carrier.parented or carrier.version != LINKED_VERSION or carrier.sidechain is not True
+                or call.name != 'Bash' or not (call.background is True or call.background is None and result.timed)
+                or result.task != notice.task or result.error
+                or not call.index < result.index < carrier.index
+                or None in (call.at, result.at, carrier.at) or not call.at < result.at < slot.at
+                or not result.at < carrier.at
+                or not slot.at - CHILD_CARRIER_SKEW <= carrier.at <= slot.at or not carrier.at < removed):
+            return None
+        return ConsumptionSpan(slot.at, removed)
 
     @property
     def causes(self):
@@ -3051,6 +3129,7 @@ class BackgroundBash:
         self.unknown_calls = set()
         self.unmeasured_monitors = set()  # Monitor calls read on a version where no Monitor form is measured
         self.unread_monitor_calls = []  # Monitor calls the reader met but never handed to this walk (out of turn)
+        self.unread_calls = set()  # every call id met out of turn and never walked (unread_call)
         self.stop_holds = {}  # task -> why a linked Monitor's measured stop was not settled (UNREAD_MONITOR_CALL)
         self.unbound = False
         self.monitor_calls = set()
@@ -3279,6 +3358,8 @@ class BackgroundBash:
     def unread_call(self, call, name) -> None:
         """A tool call the reader met in the record but never handed to this walk (out of turn): only a Monitor's is
         kept, since it may own a task this walk cannot see, so no linked stop may settle while it stands."""
+        if isinstance(call, str):
+            self.unread_calls.add(call)  # never the walk's, but still the record's: a child's proof of it holds
         if name == 'Monitor':
             self.unread_monitor_calls.append(call)
 

@@ -101,6 +101,123 @@ def fingerprint(record):
     return tuple(part for path in paths for part in record_fingerprint(path))
 
 
+@dataclass(frozen=True)
+class ChildCarrier:
+    """A queued_command attachment in a child record, in whatever mode (child_deliveries): the root queue reads only one
+    in task-notification mode, and any other of the same delivery, source or prompt makes it ambiguous."""
+    child: str
+    index: int  # its row's place in its child record
+    prompt: object
+    source: object
+    mode: object
+    at: datetime | None
+    stamped: bool  # its attachment's own time is the row's
+    parented: bool  # its parent is an earlier row of the same child record
+    version: object
+    sidechain: object
+
+
+@dataclass(frozen=True)
+class ChildCall:
+    child: str
+    index: int
+    name: object
+    background: object  # the call's run_in_background argument as written
+    at: datetime | None
+
+
+@dataclass(frozen=True)
+class ChildResult:
+    child: str
+    index: int
+    task: object  # the background task id its result acknowledged, if any
+    at: datetime | None
+    error: bool
+    timed: bool  # its result says the call timed out into the background (timedOutAfterMs)
+
+
+@dataclass(frozen=True)
+class ChildDeliveries:
+    """Every child record's queued_command attachments by delivery id, by source and by prompt, and its tool calls and
+    results by call id, from one stable reading of all of them (child_deliveries). Plain values: the root queue judges
+    each item."""
+    deliveries: dict
+    sources: dict
+    prompts: dict
+    calls: dict
+    results: dict
+
+
+# The last stable reading of each record's children, by the fingerprint of every child file it read: a state reading
+# that finds the same files reads none of them again. Bounded; any change of a file, or of the set of files, reads anew.
+_READINGS: dict = {}
+_READINGS_BOUND = 64
+
+
+def child_deliveries(record):
+    """The child records of RECORD, read whole and stably: their files are the same before and after the reading, every
+    line is complete (an unfinished tail row, in any child, may hold anything, so nothing is proved while one is being
+    written) and every line is a JSON object; otherwise None, and nothing is proved from them. Read beside the record at
+    each reading, for the root queue's child-carried items (TaskNoticeQueue.child_delivery_span); a reading of files
+    whose fingerprints are all unchanged since the last stable one is that reading."""
+    from .base import record_fingerprint
+    try:
+        paths = child_paths(record)
+        before = (tuple(str(path) for path in paths),
+                  tuple(part for path in paths for part in record_fingerprint(path)))
+        kept = _READINGS.get(str(record))
+        if kept is not None and kept[0] == before:
+            return kept[1]
+        deliveries, sources, prompts, calls, results = {}, {}, {}, {}, {}
+        for path in paths:
+            child = path.stem.removeprefix('agent-')
+            rows = []
+            with path.open('rb') as stream:
+                for line in stream:
+                    if not line.endswith(b'\n'):
+                        return None  # an unfinished tail row: this child's evidence is not complete
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        return None
+                    rows.append(row)
+            earlier = set()  # the uuids of the rows before this one: a parent is never a later row
+            for index, row in enumerate(rows):
+                at = when(row.get('timestamp')) if isinstance(row.get('timestamp'), str) else None
+                attachment = row.get('attachment')
+                if (row.get('type') == 'attachment' and isinstance(attachment, dict)
+                        and attachment.get('type') == 'queued_command'):
+                    found = ChildCarrier(
+                        child, index, attachment.get('prompt'), attachment.get('source_uuid'),
+                        attachment.get('commandMode'), at, attachment.get('timestamp') == row.get('timestamp'),
+                        row.get('parentUuid') in earlier, row.get('version'), row.get('isSidechain'))
+                    deliveries.setdefault(attachment.get('delivery_id'), []).append(found)
+                    sources.setdefault(attachment.get('source_uuid'), []).append(found)
+                    if isinstance(attachment.get('prompt'), str):
+                        prompts.setdefault(attachment['prompt'], []).append(found)
+                for block in blocks(row, 'tool_use'):
+                    arguments = block.get('input') if isinstance(block.get('input'), dict) else {}
+                    calls.setdefault(block.get('id'), []).append(ChildCall(
+                        child, index, block.get('name'), arguments.get('run_in_background'), at))
+                for block in blocks(row, 'tool_result'):
+                    value = row.get('toolUseResult')
+                    results.setdefault(block.get('tool_use_id'), []).append(ChildResult(
+                        child, index, value.get('backgroundTaskId') if isinstance(value, dict) else None, at,
+                        block.get('is_error', False) is not False,
+                        isinstance(value, dict) and type(value.get('timedOutAfterMs')) is int))
+                if isinstance(row.get('uuid'), str):
+                    earlier.add(row['uuid'])
+        after = child_paths(record)
+        if (tuple(str(path) for path in after), tuple(part for path in after for part in record_fingerprint(path))) != before:
+            return None
+        reading = ChildDeliveries(deliveries, sources, prompts, calls, results)
+        if len(_READINGS) >= _READINGS_BOUND:
+            _READINGS.pop(next(iter(_READINGS)))
+        _READINGS[str(record)] = before, reading
+        return reading
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def blocks(row, kind):
     content = row.get('message', {}).get('content')
     return [block for block in content if isinstance(block, dict) and block.get('type') == kind] if isinstance(content, list) else []

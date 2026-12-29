@@ -52,7 +52,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
                                 shell_notice_text, stopped_transcript_text, valid_request_hash, BRIDGE_KEYS)
-from .claude_children import Children, fingerprint as children_fingerprint
+from .claude_children import Children, child_deliveries, fingerprint as children_fingerprint
 
 from .. import durable, seat_files
 from ..ship import Pool, ProgramPin, SeatSpec, ShipError
@@ -4081,6 +4081,11 @@ class _Reader(JsonLinesReader):
         return _grouped_causes(grouped.pending or grouped.failures, grouped.completed, proved)
 
     def _state(self, *, launched_at=None, read_history_note=False):
+        # A root queue item a child carried is proved from the child records, read stably beside the record at each
+        # reading and only where a held item was removed so (TaskNoticeQueue.child_delivery_span).
+        self.task_queue.child_deliveries = (
+            child_deliveries(self.record) if any(hold.slot is not None and hold.slot.handoff is not None
+                                                 for hold in self.task_queue.holds.values()) else None)
         notices = self.task_queue.stopped
         def joined():
             return (claude_watch.joined_launches(self.record, self.binding, 'bash-restart') if self.binding.key
