@@ -137,6 +137,7 @@ PENDING_CHANGED = (
     'tests/unit/test_cross_program_failover.py',
     'tests/unit/test_delivery_boundary_settle.py',
     'tests/unit/test_door_box_waits.py',
+    'tests/unit/test_door_carries_its_proof.py',
     'tests/unit/test_door_one_look.py',
     'tests/unit/test_door_unread_screen.py',  # also a slow service caller (SERVICE_CHANGED)
     'tests/unit/test_door_unseen_activity.py',
