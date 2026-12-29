@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 
-from . import clean, environment, evidence, gitops, jail, owned, procs, quiet, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, standing, usersite
+from . import builder_checks, clean, environment, evidence, gitops, jail, owned, procs, quiet, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, standing, usersite
 from .layout import PLAIN_TEMP, RESULTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, Slot, git_environment, identity, remove_empty_run, reserve_run_id, write_json
 
 GRACE = 15.0
@@ -415,7 +415,8 @@ class Runner:
                 slot = self.slot = Slot(root)
                 self.run = None
             waiting = time.monotonic()  # the wait for a slot is governed by --wait alone, outside both bounds
-            note = {'verb': 'run', 'run': self.run, 'change': change, 'seat': os.environ.get('QD_SEAT')}
+            note = {'verb': 'run', 'run': self.run, 'change': change, 'seat': os.environ.get('QD_SEAT'),
+                    'lane': self.selection['name']}
             if self.trial is not None:
                 self.slot_note = note
                 self.trial.acquire(slot, note, args, self.selection, waiting)
@@ -425,6 +426,9 @@ class Runner:
                 slot.acquire(note, args.wait, count=self.selection['slots'])
             self.deadline += time.monotonic() - waiting
             with self.time_limit():
+                if (facts := getattr(args, 'builder_site', None)) is not None:
+                    builder_checks.admit(facts, slot, target)  # at admission, holding our slots; a refusal releases them
+                    print('testrun: builder checks passed', flush=True)
                 for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                     signal.signal(number, self.on_signal)
                 for line in clean.recover(root, change):

@@ -1,0 +1,300 @@
+"""``run --builder-checks SITE``: a builder's run starts only on a quiet enough machine.
+
+Opt in, and checked once, at admission: after the run holds its own slots (and after any ``--wait``), before it
+recovers, reserves a run id or makes anything. A failing check refuses the run in fixed words naming the check, and
+its slots are released as for any other refusal. Without the option nothing here is read.
+
+SITE is a JSON object, read whole, naming the site's facts; every key is required and none may be empty:
+  {"ship_runtime": DIR, "landing_window": FILE, "comparison_lock": FILE,
+   "signing_seats": [SEAT, ...], "render_marker": FILE, "render_processes": [NAME, ...]}
+Evidence that is required and cannot be read holds the run.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+import stat
+
+from . import gitops, headroom, layout
+from .layout import Refused
+
+GIB = 1024 ** 3
+MEMORY_GIB = 30
+DISK_GIB = 65
+MAX_BUILDERS = 2
+RISING_FLOOR = 0.5
+KEYS = ('ship_runtime', 'landing_window', 'comparison_lock', 'signing_seats', 'render_marker', 'render_processes')
+LISTS = ('signing_seats', 'render_processes')
+CHECKS = ('sync', 'catch-up', 'landing window', 'comparison', 'signing run', 'builder runs', 'memory', 'render',
+          'pressure', 'disk')
+UNREADABLE = 'cannot be read'
+UNPROVED = 'a slot holder cannot be proved'
+PROC = Path('/proc')
+LOG_CHUNK = 1 << 20
+LEDGER_TIMEOUT = 2.0
+
+
+def site(path: str) -> dict:
+    """The site's facts. Refused whole when the file cannot be read or any key is missing, extra or empty."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        raise Refused('builder checks: the site file cannot be read') from None
+    if (not isinstance(data, dict) or set(data) != set(KEYS)
+            or not all(_text(data[key]) for key in KEYS if key not in LISTS)
+            or not all(isinstance(data[key], list) and data[key] and all(map(_text, data[key])) for key in LISTS)):
+        raise Refused('builder checks: the site file must name every site fact: ' + ', '.join(KEYS))
+    return data
+
+
+def _text(value) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def admit(facts: dict, slot, target) -> None:
+    """Refuse unless every check passes. Called while this run holds its slots."""
+    failed = [f'{name}: {why}' for name, why in evaluate(facts, slot, target) if why]
+    if failed:
+        raise Refused('builder checks: ' + '; '.join(failed))
+
+
+def evaluate(facts: dict, slot, target) -> list[tuple[str, str | None]]:
+    """[(check, None when it passes, else its fixed words)], every check in CHECKS order."""
+    try:
+        found = slot_holders(slot)
+    except _Unproved:
+        found = UNPROVED
+    except Exception:  # noqa: BLE001 - required evidence that cannot be read holds
+        found = UNREADABLE
+    runtime = Path(facts['ship_runtime'])
+    checks = {
+        'sync': lambda: sync(runtime, target.project),
+        'catch-up': lambda: catch_up(runtime),
+        'landing window': lambda: present(facts['landing_window']) and 'a landing window is open',
+        'comparison': lambda: locked(Path(facts['comparison_lock'])) and 'a comparison holds its lock',
+        'signing run': lambda: found if isinstance(found, str) else signing(found, facts['signing_seats']),
+        'builder runs': lambda: found if isinstance(found, str) else builders(found),
+        'memory': memory,
+        'render': lambda: render(facts['render_marker'], facts['render_processes']),
+        'pressure': pressure,
+        'disk': lambda: disk(target.project),
+    }
+    results = []
+    for name in CHECKS:
+        try:
+            results.append((name, checks[name]() or None))
+        except Exception:  # noqa: BLE001 - required evidence that cannot be read holds
+            results.append((name, UNREADABLE))
+    return results
+
+
+# -- slots ------------------------------------------------------------------------------------------------------
+
+class _Unproved(Exception):
+    pass
+
+
+def slot_holders(slot) -> dict[int, dict]:
+    """Each other run holding a slot, by owner pid, with its seat and lane. This run's own slots are skipped by their
+    open files. A slot is held when /proc/locks or its noted owner's own descriptors show the flock; the kernel may
+    skip a /proc/locks line (layout._proc_locks), so absence there alone clears nothing. A note on a slot that neither
+    shows held is stale and holds nothing. A held slot whose holder cannot be proved raises _Unproved."""
+    own = {_key(fd) for fd in slot.held}
+    table = layout._flock_files()
+    holders = {}
+    for fd in slot.fds:
+        key = _key(fd)
+        if key in own:
+            continue
+        raw = os.pread(fd, 4096, 0)
+        try:
+            note = json.loads(raw) if raw.strip() else None
+        except ValueError:
+            raise _Unproved() from None  # possibly a holder writing its note
+        if note is None:
+            if key in table:
+                raise _Unproved()
+            continue
+        if not isinstance(note, dict) or type(note.get('pid')) is not int:
+            raise _Unproved()
+        held = True if key in table else layout._owner_flock(note, key)
+        if held is None and layout._slot_owner(note['pid']) is not None:
+            raise _Unproved()  # a running process that might hold it, and its descriptors cannot say
+        if not held:
+            continue  # a stale note on a free slot
+        if not live_owner(note):
+            raise _Unproved()
+        holders.setdefault(note['pid'], {'seat': note.get('seat'), 'lane': note.get('lane')})
+    return holders
+
+
+def _key(fd: int) -> tuple[int, int]:
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+def live_owner(note: dict) -> bool:
+    """The note's pid runs now, in this pid namespace, as the process the note recorded where it recorded one; a run
+    just admitted records its owner only once it has a run id."""
+    now = layout._slot_owner(note['pid'])
+    if now is None:
+        return False
+    recorded = note.get('owner')
+    if recorded is None:
+        return 'run' in note and note['run'] is None
+    return isinstance(recorded, dict) and all(recorded.get(key) == now[key] for key in ('boot', 'start'))
+
+
+def signing(found: dict, seats: list[str]) -> str | None:
+    if any(entry['seat'] in seats or entry['lane'] == 'whole' for entry in found.values()):
+        return 'a signing run holds a slot'
+    if any(entry['lane'] is None for entry in found.values()):
+        return 'a slot holder does not say whether it signs'
+    return None
+
+
+def builders(found: dict) -> str | None:
+    return 'more than two builder runs would hold slots' if len(found) + 1 > MAX_BUILDERS else None
+
+
+# -- the ship ---------------------------------------------------------------------------------------------------
+
+def sync(runtime: Path, project: Path) -> str | None:
+    if locked(runtime / 'locks' / 'install.lock'):
+        return 'an install holds its lock'
+    installed = json.loads((runtime / 'installed.json').read_text())
+    if not isinstance(installed, dict):
+        raise ValueError('installed record')
+    if installed.get('pending') is not None:
+        return 'an install is pending'
+    tip = gitops.git(project, 'rev-parse', '--verify', 'refs/heads/main^{commit}').strip()
+    return None if installed.get('commit') == tip else 'main is not installed'
+
+
+def catch_up(runtime: Path) -> str | None:
+    event = last_event(runtime / 'log' / 'service.jsonl', ('start', 'accounting-caught-up'))
+    if event is None:
+        return 'the service log shows no start or catch-up'
+    if event != 'accounting-caught-up':
+        return 'accounting has not caught up since the service started'
+    flag = pending(runtime / 'ledger.sqlite')  # a catch-up can begin again with no new start line
+    if flag is None:
+        return 'the ledger\'s pending flag is unknown'
+    return 'the ledger shows a catch-up pending' if flag else None
+
+
+def last_event(path: Path, events: tuple[str, ...]) -> str | None:
+    """The last of these events in a JSON-lines log, read backward in bounded blocks."""
+    with path.open('rb') as log:
+        position = log.seek(0, os.SEEK_END)
+        tail = b''
+        while position > 0:
+            step = min(LOG_CHUNK, position)
+            position -= step
+            log.seek(position)
+            lines = (log.read(step) + tail).split(b'\n')
+            tail = lines.pop(0) if position > 0 else b''
+            for line in reversed(lines):
+                if b'"event"' not in line:
+                    continue
+                try:
+                    found = json.loads(line).get('event')
+                except (ValueError, AttributeError):
+                    continue
+                if found in events:
+                    return found
+    return None
+
+
+def pending(path: Path) -> bool | None:
+    """The ledger's accounting_progress.pending, literally: True for 1, False for 0, None for no table, no row or any
+    other value. Opened read-only with a short busy timeout; a ledger that cannot be opened raises."""
+    if not path.is_file():
+        raise FileNotFoundError(path.name)
+    db = sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=LEDGER_TIMEOUT)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounting_progress'").fetchone():
+            return None
+        row = db.execute('SELECT pending FROM accounting_progress WHERE singleton=1').fetchone()
+    finally:
+        db.close()
+    value = row[0] if row is not None else None
+    return value == 1 if type(value) is int and value in (0, 1) else None
+
+
+# -- files, locks and processes ---------------------------------------------------------------------------------
+
+def present(path: str) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def locked(path: Path) -> bool:
+    """Whether another holds an exclusive flock on this file: a brief nonblocking shared flock on a separate read-only
+    descriptor, released at once. A missing file is not held."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('not a regular file')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def render(marker: str, names: list[str]) -> str | None:
+    if present(marker):
+        return 'a graphics card is lent for a render'
+    wanted = [name.lower() for name in names]
+    for entry in os.scandir(PROC):
+        if not entry.name.isdecimal():
+            continue
+        try:
+            comm = (PROC / entry.name / 'comm').read_text().strip().lower()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # ended while being read
+        if comm.startswith(tuple(wanted)):
+            return 'a render program is running'
+    return None
+
+
+# -- capacity ---------------------------------------------------------------------------------------------------
+
+def memory() -> str | None:
+    amount, unit = headroom.field(headroom.read(PROC / 'meminfo'), 'MemAvailable:')
+    if unit != 'kB':
+        raise ValueError('MemAvailable unit')
+    return 'under 30 GiB available' if headroom.number(amount) * 1024 < MEMORY_GIB * GIB else None
+
+
+def pressure() -> str | None:
+    some, = [line.split()[1:] for line in headroom.read(PROC / 'pressure' / 'memory').splitlines()
+             if line.split()[:1] == ['some']]
+    values = dict(pair.split('=', 1) for pair in some)
+    avg10, avg60 = float(values['avg10']), float(values['avg60'])
+    if not all(math.isfinite(value) and value >= 0 for value in (avg10, avg60)):
+        raise ValueError('pressure average')
+    return 'memory pressure is rising' if avg10 > avg60 and avg10 >= RISING_FLOOR else None
+
+
+def free_bytes(path: Path) -> int:
+    info = os.statvfs(path)
+    return info.f_bavail * info.f_frsize
+
+
+def disk(project: Path) -> str | None:
+    return 'under 65 GiB free' if free_bytes(project) < DISK_GIB * GIB else None

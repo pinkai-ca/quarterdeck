@@ -1,0 +1,423 @@
+"""``run --builder-checks SITE``: each refusal, each boundary and the pass, on invented slots, a fake /proc, a fake
+ship runtime and invented capacity. Nothing reads the machine's own slots, processes, ship or disks."""
+import fcntl
+import json
+import os
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from tests.testrunner import builder_checks as checks, cli, layout, run
+from tests.testrunner.layout import Refused
+from .test_run_slots_ordinary import root_at
+from .test_testrun_slot_probe import setup_run  # noqa: F401 - the shared fixture
+
+GIB = 1024 ** 3
+TIP = 'a' * 40
+OWNERS = {101: {'boot': 'b', 'start': '11', 'pidns': [1, 1]}, 102: {'boot': 'b', 'start': '12', 'pidns': [1, 1]},
+          103: {'boot': 'b', 'start': '13', 'pidns': [1, 1]}}
+
+
+def note(pid, *, seat='builder', lane='targets', run='20261229-150000-abcd', start=None):
+    data = {'verb': 'run', 'run': run, 'change': 'c', 'seat': seat, 'lane': lane, 'pid': pid}
+    if run is not None:
+        data['owner'] = {'boot': 'b', 'start': start or (OWNERS[pid]['start'] if pid in OWNERS else '0'),
+                         'pidns': [1, 1]}
+    return data
+
+
+@pytest.fixture
+def machine(tmp_path, monkeypatch):
+    """A quiet machine: a passing site and readings, one own slot, the others free. Tests change one fact each."""
+    proc = tmp_path / 'proc'
+    (proc / 'pressure').mkdir(parents=True)
+    (proc / 'meminfo').write_text(f'MemTotal: {128 * GIB // 1024} kB\nMemAvailable: {40 * GIB // 1024} kB\n')
+    write_pressure(proc, 0.1, 0.2)
+    (proc / '77').mkdir()
+    (proc / '77/comm').write_text('python3\n')
+    monkeypatch.setattr(checks, 'PROC', proc)
+    runtime = tmp_path / 'runtime'
+    (runtime / 'log').mkdir(parents=True)
+    (runtime / 'locks').mkdir()
+    (runtime / 'installed.json').write_text(json.dumps({'commit': TIP, 'pending': None}))
+    (runtime / 'log/service.jsonl').write_text('{"event": "start", "at": "t1"}\n{"event": "pass"}\n'
+                                               '{"event": "accounting-caught-up", "at": "t2"}\n{"event": "pass"}\n')
+    ledger(runtime, 0)
+    project = tmp_path / 'project'
+    project.mkdir()
+    monkeypatch.setattr(checks.gitops, 'git', lambda cwd, *args, **kw: TIP + '\n')
+    free = {'bytes': 100 * GIB}
+    monkeypatch.setattr(checks, 'free_bytes', lambda path: free['bytes'])
+    root = root_at(tmp_path / 'root')
+    slot = layout.Slot(root)
+    slot.acquire({'verb': 'run', 'run': None, 'seat': 'me', 'lane': 'targets'})
+    keys = [(os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in slot.fds]
+    table, descriptors = set(), {}
+    monkeypatch.setattr(layout, '_flock_files', lambda: {keys[i - 1] for i in table} | {keys[0]})
+    monkeypatch.setattr(layout, '_owner_flock', lambda data, key: descriptors.get(data.get('pid'), False))
+    monkeypatch.setattr(layout, '_slot_owner', lambda pid: OWNERS.get(pid))
+    site = dict(ship_runtime=str(runtime), landing_window=str(tmp_path / 'landing.window'),
+                comparison_lock=str(tmp_path / 'compare.lock'), signing_seats=['signer'],
+                render_marker=str(tmp_path / 'card.granted'), render_processes=['blender'])
+    state = SimpleNamespace(tmp=tmp_path, proc=proc, runtime=runtime, slot=slot, table=table, free=free, site=site,
+                            descriptors=descriptors, target=SimpleNamespace(project=project))
+
+    def peer(index, data):
+        raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+        os.ftruncate(slot.fds[index - 1], 0)
+        os.pwrite(slot.fds[index - 1], raw, 0)
+    state.peer = peer
+    yield state
+    slot.release()
+    os.close(root.fd)
+
+
+def write_pressure(proc, avg10, avg60):
+    (proc / 'pressure/memory').write_text(f'some avg10={avg10} avg60={avg60} avg300=0.10 total=1\n'
+                                          'full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
+
+
+def ledger(runtime, value, *, table=True, row=True):
+    path = runtime / 'ledger.sqlite'
+    path.unlink(missing_ok=True)
+    db = sqlite3.connect(path)
+    if table:
+        db.execute('CREATE TABLE accounting_progress (singleton INTEGER PRIMARY KEY CHECK(singleton=1), '
+                   'epoch TEXT NOT NULL, pending INTEGER NOT NULL)')
+        if row:
+            db.execute('INSERT INTO accounting_progress VALUES (1, ?, ?)', ('e', value))
+    db.commit()
+    db.close()
+
+
+def failing(machine):
+    return {name: why for name, why in checks.evaluate(machine.site, machine.slot, machine.target) if why}
+
+
+def holding(path):
+    """Another open file description holding an exclusive flock on path, as an install or comparison does."""
+    path.write_text('')
+    fd = os.open(path, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def test_a_quiet_machine_passes_every_check_in_order(machine):
+    results = checks.evaluate(machine.site, machine.slot, machine.target)
+    assert [name for name, _ in results] == list(checks.CHECKS)
+    assert all(why is None for _, why in results)
+    checks.admit(machine.site, machine.slot, machine.target)
+
+
+def test_a_refusal_names_each_failing_check_in_fixed_words(machine):
+    (machine.tmp / 'landing.window').write_text(str(machine.tmp))
+    (machine.proc / 'meminfo').write_text(f'MemAvailable: {10 * GIB // 1024} kB\n')
+    with pytest.raises(Refused) as refused:
+        checks.admit(machine.site, machine.slot, machine.target)
+    assert str(refused.value) == ('builder checks: landing window: a landing window is open; '
+                                  'memory: under 30 GiB available')
+
+
+# -- sync and catch-up ------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('installed, words', [
+    ({'commit': 'b' * 40, 'pending': None}, 'main is not installed'),
+    ({'commit': TIP, 'pending': {'phase': 'copy'}}, 'an install is pending'),
+])
+def test_sync_refuses_an_unsynced_or_pending_install(machine, installed, words):
+    (machine.runtime / 'installed.json').write_text(json.dumps(installed))
+    assert failing(machine) == {'sync': words}
+
+
+def test_sync_refuses_while_an_install_holds_its_lock_whatever_proc_locks_shows(machine):
+    fd = holding(machine.runtime / 'locks/install.lock')  # the fixture's /proc/locks shows no line for it
+    try:
+        assert failing(machine) == {'sync': 'an install holds its lock'}
+    finally:
+        os.close(fd)
+    assert failing(machine) == {}  # released, and the probe left no lock of its own behind
+    probe = os.open(machine.runtime / 'locks/install.lock', os.O_RDONLY)
+    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.close(probe)
+
+
+def test_an_unreadable_installed_record_holds(machine):
+    (machine.runtime / 'installed.json').write_text('{')
+    assert failing(machine) == {'sync': 'cannot be read'}
+
+
+def test_catch_up_refuses_after_a_start_with_no_catch_up_line(machine):
+    with (machine.runtime / 'log/service.jsonl').open('a') as log:
+        log.write('{"event": "start", "at": "t3"}\n{"event": "pass"}\n')
+    assert failing(machine) == {'catch-up': 'accounting has not caught up since the service started'}
+
+
+def test_an_earlier_catch_up_with_the_ledger_pending_again_holds(machine):
+    """A catch-up can begin again without a new start line: the log's last word is still caught up."""
+    ledger(machine.runtime, 1)
+    assert failing(machine) == {'catch-up': 'the ledger shows a catch-up pending'}
+
+
+@pytest.mark.parametrize('form', [dict(table=False), dict(row=False), dict(value=2)])
+def test_an_unknown_pending_flag_holds(machine, form):
+    ledger(machine.runtime, form.pop('value', 0), **form)
+    assert failing(machine) == {'catch-up': "the ledger's pending flag is unknown"}
+
+
+def test_a_missing_ledger_or_an_empty_log_holds(machine):
+    (machine.runtime / 'ledger.sqlite').unlink()
+    assert failing(machine) == {'catch-up': 'cannot be read'}
+    ledger(machine.runtime, 0)
+    (machine.runtime / 'log/service.jsonl').write_text('{"event": "pass"}\n')
+    assert failing(machine) == {'catch-up': 'the service log shows no start or catch-up'}
+
+
+def test_the_log_is_read_backward_across_blocks(machine, monkeypatch):
+    monkeypatch.setattr(checks, 'LOG_CHUNK', 7)
+    assert failing(machine) == {}
+    with (machine.runtime / 'log/service.jsonl').open('a') as log:
+        log.write('{"event": "start", "at": "t3"}\n' + '{"event": "pass", "pad": "%s"}\n' % ('x' * 40))
+    assert set(failing(machine)) == {'catch-up'}
+
+
+# -- landing window and comparison ------------------------------------------------------------------------------
+
+def test_a_landing_window_holds_even_as_a_dangling_link(machine):
+    (machine.tmp / 'landing.window').symlink_to(machine.tmp / 'nowhere')
+    assert failing(machine) == {'landing window': 'a landing window is open'}
+
+
+def test_a_landing_window_that_cannot_be_looked_at_holds(machine, monkeypatch):
+    real = os.lstat
+
+    def denied(path, *args, **kwargs):
+        if str(path).endswith('landing.window'):
+            raise PermissionError(13, 'denied')
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(checks.os, 'lstat', denied)
+    assert failing(machine) == {'landing window': 'cannot be read'}
+
+
+def test_a_held_comparison_lock_holds_and_a_free_or_absent_one_does_not(machine):
+    lock = machine.tmp / 'compare.lock'
+    assert failing(machine) == {}
+    lock.write_text('')
+    assert failing(machine) == {}
+    fd = holding(lock)
+    try:
+        assert failing(machine) == {'comparison': 'a comparison holds its lock'}
+    finally:
+        os.close(fd)
+
+
+def test_a_comparison_lock_that_is_not_a_file_holds(machine):
+    (machine.tmp / 'compare.lock').mkdir()
+    assert failing(machine) == {'comparison': 'cannot be read'}
+
+
+# -- slots ------------------------------------------------------------------------------------------------------
+
+def test_one_peer_builder_passes_and_a_multi_slot_peer_counts_once(machine):
+    machine.peer(2, note(101, lane='fast'))
+    machine.peer(3, note(101, lane='fast'))
+    machine.table.update({2, 3})
+    assert failing(machine) == {}
+
+
+def test_a_third_builder_refuses(machine):
+    machine.peer(2, note(101))
+    machine.peer(3, note(102))
+    machine.table.update({2, 3})
+    assert failing(machine) == {'builder runs': 'more than two builder runs would hold slots'}
+
+
+def test_a_signer_by_its_seat_refuses_without_whole(machine):
+    machine.peer(2, note(101, seat='signer', lane='targets'))
+    machine.table.add(2)
+    assert failing(machine) == {'signing run': 'a signing run holds a slot'}
+
+
+def test_a_whole_run_counts_as_signing(machine):
+    machine.peer(4, note(103, seat='anyone', lane='whole'))
+    machine.table.add(4)
+    assert failing(machine) == {'signing run': 'a signing run holds a slot'}
+
+
+def test_a_note_without_its_lane_holds(machine):
+    data = note(101)
+    del data['lane']
+    machine.peer(2, data)
+    machine.table.add(2)
+    assert failing(machine) == {'signing run': 'a slot holder does not say whether it signs'}
+
+
+def test_a_peer_admitted_a_moment_ago_counts_before_it_names_its_run(machine):
+    """Describe first writes run None and no owner; a third builder starting then is still refused."""
+    machine.peer(2, note(101))
+    machine.peer(3, note(102, run=None))
+    machine.table.update({2, 3})
+    assert failing(machine) == {'builder runs': 'more than two builder runs would hold slots'}
+
+
+def test_a_signer_admitted_between_our_wait_and_our_check_refuses(machine):
+    machine.peer(3, note(102, seat='signer', run=None))
+    machine.descriptors[102] = True  # its own descriptors show the flock; /proc/locks skipped the line
+    assert failing(machine) == {'signing run': 'a signing run holds a slot'}
+
+
+def test_a_holder_missing_from_proc_locks_is_proved_by_its_own_descriptors(machine):
+    machine.peer(2, note(101))
+    machine.peer(3, note(102))
+    machine.descriptors.update({101: True, 102: True})
+    assert failing(machine) == {'builder runs': 'more than two builder runs would hold slots'}
+
+
+def test_a_running_owner_whose_descriptors_cannot_be_read_holds(machine):
+    machine.peer(2, note(101))
+    machine.descriptors[101] = None
+    assert failing(machine) == {'signing run': checks.UNPROVED, 'builder runs': checks.UNPROVED}
+
+
+@pytest.mark.parametrize('raw', [b'', b'{"verb": "ru', json.dumps(note(999)).encode()])
+def test_a_slot_in_proc_locks_with_an_unprovable_holder_holds(machine, raw):
+    machine.peer(2, raw)
+    machine.table.add(2)
+    assert failing(machine) == {'signing run': checks.UNPROVED, 'builder runs': checks.UNPROVED}
+
+
+def test_a_reused_pid_on_a_held_slot_holds(machine):
+    machine.peer(2, note(101, start='99'))
+    machine.table.add(2)
+    assert failing(machine) == {'signing run': checks.UNPROVED, 'builder runs': checks.UNPROVED}
+
+
+def test_a_stale_note_on_a_free_slot_holds_nothing_even_while_its_pid_runs(machine):
+    machine.peer(2, note(999))  # its process is gone, so its descriptors cannot be read
+    machine.descriptors[999] = None
+    machine.peer(3, note(101))  # its process runs, but neither /proc/locks nor its descriptors show the flock
+    machine.peer(4, b'')
+    assert failing(machine) == {}
+
+
+def test_unreadable_proc_locks_holds(machine, monkeypatch):
+    def unreadable():
+        raise PermissionError(13, 'denied')
+    monkeypatch.setattr(layout, '_flock_files', unreadable)
+    assert failing(machine) == {'signing run': 'cannot be read', 'builder runs': 'cannot be read'}
+
+
+def test_our_own_slots_are_never_counted(machine):
+    """Our own two slots (a fast run) are skipped by their open files."""
+    machine.slot.release()
+    machine.slot.__init__(root_at(machine.tmp / 'root'))
+    machine.slot.acquire({'verb': 'run', 'run': None, 'seat': 'me', 'lane': 'fast'}, count=2)
+    machine.table.update({1, 2})
+    machine.peer(3, note(101))
+    machine.table.add(3)
+    assert failing(machine) == {}
+
+
+# -- memory, render, pressure and disk --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('gib, refused', [(30, False), (29.999, True)])
+def test_memory_boundary(machine, gib, refused):
+    (machine.proc / 'meminfo').write_text(f'MemAvailable: {int(gib * GIB) // 1024} kB\n')
+    assert failing(machine) == ({'memory': 'under 30 GiB available'} if refused else {})
+
+
+def test_unreadable_memory_holds(machine):
+    (machine.proc / 'meminfo').write_text('MemFree: 1 kB\n')
+    assert failing(machine) == {'memory': 'cannot be read'}
+
+
+def test_a_lent_card_or_a_render_program_holds(machine):
+    (machine.tmp / 'card.granted').write_text('')
+    assert failing(machine) == {'render': 'a graphics card is lent for a render'}
+    (machine.tmp / 'card.granted').unlink()
+    (machine.proc / '88').mkdir()
+    (machine.proc / '88/comm').write_text('Blender\n')
+    assert failing(machine) == {'render': 'a render program is running'}
+
+
+@pytest.mark.parametrize('avg10, avg60, rising', [
+    (0.6, 0.2, True), (0.5, 0.2, True), (0.49, 0.2, False), (3.0, 3.0, False), (2.0, 3.0, False)])
+def test_pressure_rising_boundary(machine, avg10, avg60, rising):
+    write_pressure(machine.proc, avg10, avg60)
+    assert failing(machine) == ({'pressure': 'memory pressure is rising'} if rising else {})
+
+
+@pytest.mark.parametrize('avg10, avg60', [('nan', '0.2'), ('inf', '0.2'), ('0.6', 'nan'), ('-1', '0.2'), ('x', '0')])
+def test_invalid_pressure_readings_hold(machine, avg10, avg60):
+    write_pressure(machine.proc, avg10, avg60)
+    assert failing(machine) == {'pressure': 'cannot be read'}
+
+
+@pytest.mark.parametrize('gib, low', [(65, False), (64.99, True)])
+def test_disk_boundary(machine, gib, low):
+    machine.free['bytes'] = int(gib * GIB)
+    assert failing(machine) == ({'disk': 'under 65 GiB free'} if low else {})
+
+
+# -- the site file ----------------------------------------------------------------------------------------------
+
+def test_the_site_file_names_every_fact(machine, tmp_path):
+    path = tmp_path / 'site.json'
+    path.write_text(json.dumps(machine.site))
+    assert checks.site(str(path)) == machine.site
+    whole = 'builder checks: the site file must name every site fact'
+    for broken in [{k: v for k, v in machine.site.items() if k != 'signing_seats'}, {**machine.site, 'extra': 1},
+                   {**machine.site, 'ship_runtime': None}, {**machine.site, 'landing_window': ''},
+                   {**machine.site, 'signing_seats': []}, {**machine.site, 'render_processes': ['']},
+                   {**machine.site, 'render_marker': ['x']}, []]:
+        path.write_text(json.dumps(broken))
+        with pytest.raises(Refused, match=whole):
+            checks.site(str(path))
+    with pytest.raises(Refused) as refused:
+        checks.site(str(tmp_path / 'none.json'))
+    assert str(refused.value) == 'builder checks: the site file cannot be read'
+
+
+# -- in the runner ----------------------------------------------------------------------------------------------
+
+def test_the_runner_checks_at_admission_and_a_refusal_releases_its_slots(setup_run, monkeypatch):  # noqa: F811
+    tmp_path, results = setup_run
+    seen = {}
+
+    def admit(facts, slot, target):
+        seen['held'] = len(slot.held)
+        seen['note'] = json.loads(os.pread(slot.held[0], 4096, 0))
+        raise Refused('builder checks: memory: under 30 GiB available')
+    monkeypatch.setattr(run.builder_checks, 'admit', admit)
+    monkeypatch.setattr(run.clean, 'recover', lambda *args: pytest.fail('recovered before the builder checks'))
+    args = cli.parser().parse_args(['run', '--builder-checks', 'site.json', '--wait', '1'])
+    args.builder_site = {'synthetic': True}
+    with pytest.raises(Refused, match='builder checks: memory'):
+        run.Runner(args, []).main()
+    assert seen['held'] == 2 and seen['note']['lane'] == 'fast' and seen['note']['run'] is None
+    assert results() == []
+    root = layout.Root(tmp_path)
+    try:
+        free = layout.Slot(root)
+        free.acquire({'verb': 'probe'}, count=layout.SLOT_COUNT)  # every slot was released
+        free.release()
+    finally:
+        root.close()
+
+
+def test_an_ordinary_run_never_reads_the_builder_checks(setup_run, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(run.builder_checks, 'admit', lambda *args: pytest.fail('checked an ordinary run'))
+
+    def refuse(root, target, run_id):
+        raise Refused('synthetic registration refusal')
+    monkeypatch.setattr(run.clean, 'register', refuse)
+    args = cli.parser().parse_args(['run'])
+    assert args.builder_checks is None
+    with pytest.raises(Refused, match='synthetic registration refusal'):
+        run.Runner(args, []).main()
+
+
+def test_the_command_line_refuses_an_unreadable_site_before_any_slot(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(run, 'Runner', lambda *args: pytest.fail('a run began'))
+    assert cli.main(['run', '--builder-checks', str(tmp_path / 'none.json')], []) == 2
+    assert capsys.readouterr().err == 'testrun: refused: builder checks: the site file cannot be read\n'

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sys
 
-from . import clean, gitops, resources, run, schedule, selection_check, socket_roots
+from . import builder_checks, clean, gitops, resources, run, schedule, selection_check, socket_roots
 from .layout import Refused, Root
 
 
@@ -56,6 +56,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--jail', action='store_true',
                    help='run the target\'s code inside bubblewrap, built by this copy of the tool: for a change '
                         'from outside the crew')
+    p.add_argument('--builder-checks', dest='builder_checks', metavar='SITE',
+                   help='a builder\'s run: at admission refuse, naming the check, unless the machine is quiet enough '
+                        '(no sync, catch-up, landing window or comparison; no signing run and at most two builder runs '
+                        'in slots; 30 GiB memory, no render or rising pressure; 65 GiB disk). SITE is a JSON file of '
+                        'the site\'s facts; see tests/testrunner/builder_checks.py')
     mapping = verbs.add_parser('map', help='compare separate non-signing runs and preview source usage')
     actions = mapping.add_subparsers(dest='action', required=True)
     for action in ('baseline', 'measure'):
@@ -146,6 +151,7 @@ def main(argv: list[str] | None, runner_files: list[Path]) -> int:
                 raise Refused('choose either --jail or --ci-layout. Jailed runs lack the markers needed to verify the CI layout')
             if not math.isfinite(args.timeout) or args.timeout <= 0:
                 raise Refused('--timeout must be finite and greater than zero')
+            args.builder_site = None if args.builder_checks is None else builder_checks.site(args.builder_checks)
             return run.Runner(args, runner_files).main()
         if args.verb == 'catalogue':
             return schedule.write(args.run, args.output)
