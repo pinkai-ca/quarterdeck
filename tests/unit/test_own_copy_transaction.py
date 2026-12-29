@@ -1,13 +1,14 @@
 """Synthetic functional transactions; proof and process internals are separate gates."""
 
 import json
+from datetime import datetime
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import copy_state, install
+from quarterdeck import copy_state, doctor, install
 from quarterdeck.ship import ShipError
 from tests.unit.own_copy_synthetic import (
     NEW, OLD, OLDER, fact, snapshot, transaction, unexpected, vessel,
@@ -101,6 +102,31 @@ def test_failed_first_install_leaves_no_half_copy_or_service(transaction, failur
     assert tx.named('start') == tx.named('stop') == []
     assert tx.read()['current'] is None and tx.read()['pending'] is None
     assert tx.read()['last_failure'] is not None
+
+
+def test_successful_retry_preserves_the_failure_and_doctor_dates_it(transaction, monkeypatch):
+    tx = transaction
+    tx.seed()
+    now = '2002-02-03T04:05:06+00:00'
+    monkeypatch.setattr(install, 'datetime', SimpleNamespace(now=lambda zone: datetime.fromisoformat(now)))
+    monkeypatch.setattr(install.servicectl, 'service_identity', lambda runtime: None)
+    tx.failure = 'proof'
+    with pytest.raises(ShipError, match='recovery completed'):
+        install.upgrade(tx.ship)
+    failure = tx.read()['last_failure']
+    assert failure['at'] == now
+    assert f'last copy failure {now}: proving' in doctor.framework_check(tx.ship).detail
+
+    now = '2002-02-03T04:05:07+00:00'
+    tx.failure = None
+    install.upgrade(tx.ship)
+    record = tx.read()
+    assert record['current']['at'] == now and record['current']['proof'] == 'good'
+    assert record['last_failure'] == failure
+    result = doctor.framework_check(tx.ship)
+    assert result.passed
+    assert f"last copy failure {failure['at']} (past, superseded by the selected copy): proving" in result.detail
+    assert tx.read() == record
 
 
 def test_failed_backup_keeps_current_and_restarts_it(transaction):

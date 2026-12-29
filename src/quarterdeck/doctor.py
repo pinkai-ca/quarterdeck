@@ -274,6 +274,27 @@ def seat_readiness(ship: Ship, *, versions: dict[str, str | None] | None = None)
     return found
 
 
+def _copy_failure_label(failure: dict, selected: copy_state.Selection) -> str:
+    """Only a usable, proved copy strictly later than the failure settles its date."""
+    label = 'last copy failure'
+    raw = failure.get('at')
+    if not isinstance(raw, str) or len(raw) > 32:
+        return label
+    try:
+        failed = datetime.fromisoformat(raw)
+    except ValueError:
+        return label
+    if failed.tzinfo is None:
+        return label
+    # Render parsed fields only. Never echo a separator or other text from the record.
+    label += ' ' + failed.isoformat()
+    fact = selected.fact
+    if (selected.qd is not None and fact and fact.get('proof') == 'good'
+            and datetime.fromisoformat(fact['at']) > failed):
+        label += ' (past, superseded by the selected copy)'
+    return label
+
+
 def framework_check(ship: Ship) -> Check:
     """Selected copy and observed service identity are distinct read-only evidence.
 
@@ -329,7 +350,8 @@ def framework_check(ship: Ship) -> Check:
                      'resources', 'swapping', 'proving', 'target_ready', 'activated', 'cleanup',
                      'recovering', 'removing_failed_live', 'removing_failed_first_install', 'restored',
                      'discarding_failed_previous', 'status lines', 'rebrief'}
-            lines.append('last copy failure: ' + (phase if isinstance(phase, str) and phase in known else 'phase unknown'))
+            label = _copy_failure_label(failure, selected)
+            lines.append(label + ': ' + (phase if isinstance(phase, str) and phase in known else 'phase unknown'))
             reason = failure.get('reason')
             reasons = {'copy operation did not complete', 'status-line update pending', 'rebrief confirmation pending',
                        'origin proof did not complete', '--version proof did not complete',

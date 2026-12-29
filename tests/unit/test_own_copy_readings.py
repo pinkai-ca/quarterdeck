@@ -4,6 +4,8 @@ from dataclasses import dataclass, replace
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from quarterdeck import cli, copy_state, doctor, install, output, presentation
 from tests.unit.own_copy_synthetic import (
     OLD, OLDER, STAMP, fact, inert_copy, snapshot, state, unexpected, vessel,
@@ -65,6 +67,35 @@ def test_doctor_names_selected_since_previous_and_observed_service(vessel, monke
     assert f'selected copy {OLD[:7]} since {STAMP[:16]}' in result.detail
     assert f'previous {OLDER[:7]} · qd sync --back returns to it' in result.detail
     assert f'observed service commit {OLD[:7]}' in result.detail
+    assert snapshot(vessel.folder) == before
+
+
+@pytest.mark.parametrize('at, pending, shown, past', [
+    ('2001-02-03T05:05:05+01:00', None, '2001-02-03T05:05:05+01:00', True),
+    (STAMP, None, STAMP, False),
+    ('2001-02-03T03:05:07-01:00', None, '2001-02-03T03:05:07-01:00', False),
+    ('2000-01-01T00:00:00Z', {}, '2000-01-01T00:00:00+00:00', False),
+    ('private text', None, None, False),
+    ('2001-02-03T04:00:00', None, None, False),
+    ([], None, None, False),
+])
+def test_doctor_dates_failure_only_a_later_usable_copy_supersedes(vessel, monkeypatch, at, pending, shown, past):
+    inert_copy(vessel.runtime / 'venv', 'installed')
+    data = state(vessel, fact())
+    data.update(last_failure=dict(at=at, phase='stopping', reason='service could not be stopped',
+                                  step='stopping'), pending=pending)
+    (vessel.runtime / 'installed.json').write_text(json.dumps(data))
+    monkeypatch.setattr(install.servicectl, 'service_identity', lambda runtime: None)
+    monkeypatch.setattr(install.servicectl, 'alive', lambda runtime: False)
+    before = snapshot(vessel.folder)
+    result = doctor.framework_check(vessel)
+    assert result.passed == (pending is None)
+    label = 'last copy failure' + (f' {shown}' if shown else '')
+    assert ('superseded' in result.detail) == past
+    if past:
+        label += ' (past, superseded by the selected copy)'
+    assert label + ': stopping · service could not be stopped at stopping' in result.detail
+    assert 'private text' not in result.detail
     assert snapshot(vessel.folder) == before
 
 
