@@ -815,7 +815,27 @@ campaign's state before the disposable is removed. It records the case,
 phase, fixed reason, exception class, named probe verdicts, and the final
 screen's recognized footer, box presence and bounded length, activity, and
 prompt class. The turn-end wait has its own phase alongside the first
-record join. The diagnostic contains only these structural observations.
+record join. This file stays structural.
+
+Only Codex supplies this final observation. OpenCode shares the fixed
+campaign writer and supplies no failure observer. For an unclassified
+final screen at a launch held waiting for the composer, Codex also keeps
+one private `first-composer-screen.json` per campaign. Its source label
+`final-door-read` refers to the diagnostic read before teardown, which
+may differ from the earlier hold. There is no extra screen read or input.
+Classified or unavailable screens add no file.
+
+The rendering preserves the captured line endings, spaces and cell widths.
+Only complete, fixed interface labels and drawing characters survive.
+Every other field is masked by cell, including ordinary names, numbers
+and wrapped values. A partial frame, uncertain width, unsupported character
+or excess size leaves only a withheld marker with the fixed source and phase.
+Limits are 512 columns, 128 rows, 32 KiB of UTF-8 input and 64 KiB of
+serialized output. The file is mode 0600 inside the mode 0700 campaign.
+It never enters a verdict, receipt, log, post or status. Under the campaign
+lock a complete private staging file is renamed into place. Reopening the
+campaign can finish that rename without another observation. A failure
+before staging can leave no capture. Storage failure changes no decision.
 
 For the quiet and tool cases it also keeps `detail`: every sub-condition of the
 ship's own idle verdict, as that verdict's own path decided it. idle.reading and

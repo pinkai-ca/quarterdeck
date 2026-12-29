@@ -385,7 +385,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `claude_rehearsal_launch.py` | one fresh local launch inside a leased copy, verified private pin, empty composer, open door and bounded check for unexpected records |
 | `codex_rehearsal.py` | the Codex adapter of the uncounted release rehearsal: the fleet's geometry, the account-free start under the offline frame, the fixed tool turn (whose probe starts the seat once and passes the live gate before its paste) and one plain turn, every fixed case on its own, the record and screen read into structure, and the observations, unknown where their evidence is not whole on both versions |
 | `rehearsal_jail.py` | the offline frame every rehearsal adapter's account-free start runs in (bwrap: no network, its own process and session, read-only system and program, only its own place writable; a missing bwrap holds, never a fallback), and what such a start ran, by path, device and inode |
-| `codex_qualification_diagnostics.py` | bounded probe and screen observations from the first failing Codex qualification case |
+| `codex_qualification_diagnostics.py` | bounded structural observations and private masked final frame for an unclassified Codex qualification hold |
 | `codex_rollout.py` | the manual Codex release pair, native move and return evidence, and owned rollout continuity |
 | `opencode_cases.py` | fixed ordinary OpenCode qualification cases and the input limits bound to their contract |
 | `opencode_digest.py` | dormant OpenCode 1 comparison of two platform archives, generated two-route handoff and exact-version watch with injected storage and publication callbacks |

@@ -100,9 +100,9 @@ def _require(proved, case):
 @contextmanager
 def driver(ship, tmux, release, executable, env):
     """One adapter-owned check seat and at most one bounded ordinary order per disposable."""
-    evidence = codex_qualification_diagnostics.Observation()
     orders = []
     selected = seat = record = state = turn = None
+    evidence = codex_qualification_diagnostics.Observation(lambda: seat)
     with ExitStack() as lifetime:
         def prepare(name, copied, server, qd, environment):
             nonlocal selected
@@ -171,7 +171,7 @@ def driver(ship, tmux, release, executable, env):
             _case(name, seat, selected, record, state, turn, orders[0], release, observe=evidence.detail)
             return json.dumps({'case': name, 'observation': 'ordinary-subscription-task'}, sort_keys=True).encode()
 
-        yield prepare, measure, lambda case, error: evidence.failure(case, error, seat)
+        yield prepare, measure, evidence
 
 
 def _task_turns(harness, record, turns, order, since):

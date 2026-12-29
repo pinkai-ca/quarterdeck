@@ -285,6 +285,45 @@ def _batch_claim(day, consume=None):
     return claim
 
 
+_SCREEN = 'first-composer-screen.json'
+_SCREEN_LIMIT = 64 * 1024
+
+
+def _publish_screen(folder, projection=None):
+    """Under the campaign lock. A complete staged observation survives interrupted publication."""
+    final = folder / _SCREEN
+    ready = folder / ('.' + _SCREEN + '.ready')
+    try:
+        if os.path.lexists(final):
+            return
+        if not os.path.lexists(ready):
+            if projection is None:
+                return
+            fields = dict(format=1, source='final-door-read', phase='composer-wait', **projection)
+            if len(json.dumps(fields)) + 1 > _SCREEN_LIMIT:
+                fields = dict(format=1, source='final-door-read', phase='composer-wait', withheld=True)
+            discovery.write_record(folder, ready.name, fields)
+        with os.fdopen(discovery.owned_file(ready, os.O_RDONLY), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not 0 < info.st_size <= _SCREEN_LIMIT or info.st_nlink != 1:
+                return
+        ready.rename(final)
+    except Exception:
+        pass  # no retry of the probe or change to the verdict on a storage fault
+
+
+def _save_failure(folder, diagnostic, observer, name, error, *, codex):
+    if os.path.lexists(folder / diagnostic):
+        return
+    try:
+        fields = observer(name, error)
+        if codex:
+            _publish_screen(folder, getattr(observer, 'private_screen', None))
+        discovery.write_record(folder, diagnostic, fields)
+    except (OSError, ValueError, TypeError):
+        pass  # diagnostic storage cannot replace the case failure or change its hold
+
+
 def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None, pool=None,
          claimed_day=None, discovered=None, consume=None, initial_only=False, reviewed_attempt=None, publish=None):
     if getattr(origin, 'local_engines', ()):
@@ -304,6 +343,8 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
         with discovery.poll_lock(folder.path / 'poll.lock') as owned:
             if not owned:
                 return 'busy'
+            if fixed and release.program == 'codex':
+                _publish_screen(folder.path)  # finish an interrupted rename without another seat read
             state = _read(folder, release, names, measurement_contract, pool_route=route, optional=initial_only,
                           name=state_name)
             if initial_only and (state is not None or reviewed_attempt is None and
@@ -378,11 +419,9 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                                     save(replace(state, result='held', reason=state.reason or reason))
                                 else:
                                     note(PREPARATION)
-                                if fixed and diagnostics and not os.path.lexists(folder.path / diagnostic):
-                                    try:
-                                        discovery.write_record(folder.path, diagnostic, diagnostics[0](name, error))
-                                    except (OSError, ValueError, TypeError):
-                                        pass  # diagnostic storage cannot replace the case failure or change its hold
+                                if fixed and diagnostics:
+                                    _save_failure(folder.path, diagnostic, diagnostics[0], name, error,
+                                                  codex=release.program == 'codex')
                                 raise
                             save(replace(state, reserved=None, cases={**state.cases, name: observed}))
                 except BaseException:
