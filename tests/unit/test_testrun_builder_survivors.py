@@ -1,0 +1,347 @@
+"""After retirement, with invented process, service and slot observations and private result files."""
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from tests.testrunner import builder_checks, clean, layout, procs, run, scratch
+from .test_run_slots_ordinary import root_at
+
+
+RUN = '20300101-010101-abcd'
+PEER = '20300101-010101-1234'
+OWNER = dict(boot='boot', start='100', pidns=[1, 2])
+OTHER = dict(OWNER, start='120')
+ADMITTED = 123456
+
+
+@pytest.fixture
+def end(tmp_path, monkeypatch):
+    root = root_at(tmp_path / 'private')
+    guard = layout.RunGuard(root, RUN, create=True)
+    guard.acquire()
+    slot = layout.Slot(root)
+    me = os.getpid()
+    owners = {me: OWNER}
+    locks = set()
+    live = {}
+    proc = tmp_path / 'processes'
+    proc.mkdir()
+    monkeypatch.setattr(builder_checks, 'PROC', proc)
+    monkeypatch.setattr(layout, '_slot_owner', owners.get)
+    monkeypatch.setattr(layout, '_owner_flock', lambda note, key: key in locks)
+    monkeypatch.setattr(layout, '_flock_files', lambda: locks)
+    monkeypatch.setattr(layout, '_process_lifetime', live.get)
+    monkeypatch.setattr(procs, '_ours', lambda: [me, *live])
+    slot.acquire(dict(verb='run', run=RUN, admitted=ADMITTED, seat='ours', lane='fast'), count=2)
+    locks.update(map(builder_checks._key, slot.held))
+    state = dict(run=RUN, pid=me, pid_start='100', boot='boot')
+    path = str(root.path / layout.RUNS / RUN)
+    result = dict(run=RUN, working_storage=dict(kind='disk', path=path),
+                  outcome=dict(status='passed', wrapper_exit=0, group_survivors_stopped=0),
+                  cleanup=dict(outcome='complete', scratch=path, services=dict(entries=[], servers=[])))
+    watch = SimpleNamespace(own=(ADMITTED, me))
+    runner = SimpleNamespace(run=RUN, run_guard=guard, root=root, state=state, slot=slot, disk_watch=watch)
+    where = root.path / layout.RESULTS / RUN
+    layout.write_json(guard.fd, 'ownership.json', state)
+    discarded, receipts = [], []
+    discard_records = clean.discard_records
+
+    def discard(*args):
+        discarded.append(args[1])
+        if (where / scratch.RECORD).exists():
+            receipts.append(json.loads((where / scratch.RELEASE).read_bytes()))
+        return discard_records(*args)
+    monkeypatch.setattr(clean, 'discard_records', discard)
+
+    def finish():
+        layout.write_json(guard.fd, 'result.json', result)
+        run.Runner.finish_builder(runner, result, ['signer'])
+        audit = result['cleanup']['builder_survivors']
+        if audit['verdict'] == 'held':
+            assert not discarded and (where / 'ownership.json').exists()
+            assert result['outcome']['wrapper_exit'] != 0
+        return audit
+
+    def process(pid, *, start=101, args=b'', cwd='/'):
+        live[pid] = ('S', start, 0)
+        folder = proc / str(pid)
+        folder.mkdir()
+        (folder / 'cmdline').write_bytes(args)
+        (folder / 'cwd').symlink_to(cwd)
+
+    def change_slot(index, **changes):
+        fd = slot.fds[index - 1]
+        note = json.loads(os.pread(fd, 4096, 0))
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps({**note, **changes}).encode(), 0)
+
+    def peer(index=3, pid=200001, **changes):
+        owners[pid] = OTHER
+        note = dict(pid=pid, owner=OTHER, run=PEER, verb='run', lane='targets', seat='other',
+                    admitted=ADMITTED + 1, slot=index, slots=1)
+        fd = slot.fds[index - 1]
+        os.pwrite(fd, json.dumps({**note, **changes}).encode(), 0)
+        locks.add(builder_checks._key(fd))
+
+    def memory():
+        data = dict(run=RUN, pid=me, pid_start='100', pidns=[1, 2], boot='boot', kind='tmpfs',
+                    base=str(tmp_path), root='memory', identity=[1, 2, 3], bound_bytes=scratch.BOUND)
+        layout.write_json(guard.fd, scratch.RECORD, data)
+        path = str(scratch.path(root, RUN))
+        result.update(working_storage=dict(data, path=path))
+        result['cleanup']['scratch'] = path
+        return scratch.record(root, RUN)
+
+    try:
+        yield SimpleNamespace(finish=finish, memory=memory, process=process, peer=peer, live=live, me=me,
+                              guard=guard, slot=slot, root=root, where=where, state=state, result=result,
+                              discarded=discarded, proc=proc, receipts=receipts, change_slot=change_slot, watch=watch)
+    finally:
+        slot.release()
+        guard.release()
+        root.close()
+
+
+def test_clean_with_controller_and_both_own_slots(end):
+    audit = end.finish()
+    assert audit['verdict'] == 'clear' and end.discarded == [RUN]
+    assert audit['controller'] == dict(OWNER, pid=end.me, run=RUN, admitted=ADMITTED)
+    assert end.result['outcome']['wrapper_exit'] == 0
+
+
+@pytest.mark.parametrize('source', ['args', 'cwd', 'server', 'service', 'scratch', 'group', 'admin'])
+def test_survivor_holds_and_retains_the_records(end, source):
+    cleanup = end.result['cleanup']
+    path = cleanup['scratch']
+    if source == 'args':
+        end.process(101, args=b'private text\0' + path.encode() + b'/checkout\0')
+    elif source == 'cwd':
+        end.process(101, cwd=path + ' (deleted)')
+    elif source in ('server', 'service'):
+        end.process(101)
+        cleanup['services']['servers' if source == 'server' else 'entries'].append(
+            dict(pid=101, start='101', outcome='ended'))
+    elif source == 'scratch':
+        (end.root.path / layout.RUNS / RUN).mkdir(parents=True)
+    elif source == 'group':
+        end.result['outcome']['group_survivors_stopped'] = 1
+    else:
+        cleanup['git_admin'] = dict(removed=False)
+    audit = end.finish()
+    assert audit['verdict'] == cleanup['outcome'] == 'held'
+    assert end.result['outcome']['wrapper_exit'] == run.CLEANUP_HELD
+    assert 'private text' not in json.dumps(end.result)
+    if source in ('args', 'cwd', 'server', 'service', 'scratch'):
+        assert audit['survivors']
+
+
+def test_only_the_exact_peer_counts_and_own_evidence_wins(end):
+    end.peer()
+    end.process(200001, start=120)
+    end.process(102, cwd='/runs/' + PEER + '/checkout')
+    end.process(103, args=b'/runs/' + PEER.encode() + b'extra')
+    end.process(104, args=b'/runs/' + RUN.encode() + b'extra')
+    audit = end.finish()
+    assert audit['verdict'] == 'clear' and audit['peer_processes_exempt'] == 2
+    assert audit['peer'] == dict(OTHER, pid=200001, run=PEER, admitted=ADMITTED + 1)
+
+
+def test_peer_mark_never_clears_a_process_naming_both(end):
+    end.peer()
+    end.process(105, cwd='/runs/' + PEER, args=b'/runs/' + RUN.encode())
+    assert end.finish()['survivors'] == ['pid 105 names this run']
+
+
+@pytest.mark.parametrize('bad', [dict(owner=OWNER), dict(owner=dict(OTHER, pidns=[3, 4])),
+                                 dict(run=RUN), dict(run=None), dict(seat='signer'),
+                                 dict(admitted=None), dict(admitted=0), dict(admitted=-1), dict(admitted=True),
+                                 dict(slots=2), dict(lane='unknown')])
+def test_unproved_peer_holds(end, bad):
+    end.peer(**bad)
+    assert 'slot owners unproved' in end.finish()['failures']
+
+
+def test_two_slots_of_one_peer_are_one_exemption(end):
+    end.peer(index=3, slots=2, lane='fast')
+    end.peer(index=4, slots=2, lane='fast')
+    end.process(200001, start=120)
+    audit = end.finish()
+    assert audit['verdict'] == 'clear' and audit['peer_processes_exempt'] == 1
+
+
+@pytest.mark.parametrize('index', [1, 3])
+@pytest.mark.parametrize('change', [dict(seat='different'), dict(lane='targets'), dict(slots=1),
+                                    dict(admitted=ADMITTED + 2)])
+def test_each_holder_needs_agreement_on_every_slot(end, index, change):
+    end.peer(index=3, slots=2, lane='fast')
+    end.peer(index=4, slots=2, lane='fast')
+    end.change_slot(index, **change)
+    assert end.finish()['verdict'] == 'held'
+
+
+def test_agreeing_own_slots_still_need_the_watch_stamp(end):
+    end.watch.own = (ADMITTED + 1, end.me)
+    assert end.finish()['verdict'] == 'held'
+
+
+def test_stamp_before_run_id_does_not_exempt_a_process(end):
+    end.peer(run=None, owner=None)
+    end.process(200001, start=120)
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['peer_processes_exempt'] == 0
+
+
+def test_no_second_peer(end):
+    end.peer()
+    end.peer(index=4, pid=200002, run='20300101-010101-ef01')
+    assert end.finish()['verdict'] == 'held'
+
+
+@pytest.mark.parametrize('change', [dict(pid_start='99'), dict(boot='old'), dict(run=PEER)])
+def test_controller_identity_must_match(end, change):
+    end.state.update(change)
+    assert end.finish()['verdict'] == 'held'
+
+
+@pytest.mark.parametrize('now, expected', [(None, 'clear'), (101, 'held')])
+def test_vanished_unknown_reported_only_when_gone(end, now, expected):
+    folder = end.where / 'services'
+    folder.mkdir()
+    (folder / 'late.json').write_text(json.dumps(dict(pid=106, start=None)))
+    if now:
+        end.process(106, start=now)
+    audit = end.finish()
+    assert audit['verdict'] == expected
+    if not now:
+        assert audit['notes'] == ['service pid 106 vanished with identity unknown']
+
+
+def test_reused_and_exited_pids_are_not_the_recorded_servers(end):
+    end.process(107, start=202)
+    end.live[108] = ('Z', 201, 0)
+    end.result['cleanup']['services']['servers'] = [dict(pid=pid, start='201') for pid in (107, 108)]
+    assert end.finish()['verdict'] == 'clear'
+
+
+@pytest.mark.parametrize('start, expected', [(99, 'clear'), (100, 'held'), (101, 'held')])
+def test_only_proven_earlier_permission_denials_are_counted_as_preexisting(end, monkeypatch, start, expected):
+    end.process(109, start=start)
+    original = os.readlink
+
+    def denied(path, *args, **kwargs):
+        if path == os.fsencode(end.proc / '109/cwd'):
+            raise PermissionError('private text')
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(os, 'readlink', denied)
+    audit = end.finish()
+    assert audit['verdict'] == expected
+    assert audit['preexisting_unreadable'] == int(start < 100)
+    assert 'private text' not in json.dumps(audit)
+
+
+def test_scan_error_does_not_replace_failure_or_extend_the_alarm(end, monkeypatch):
+    end.result['outcome'].update(status='failed', wrapper_exit=1)
+    monkeypatch.setattr(procs, '_ours', lambda: 1 / 0)
+    assert end.finish()['verdict'] == 'held'
+    assert end.result['outcome']['wrapper_exit'] == 1
+
+
+def test_finalization_timeout_escapes(end, monkeypatch):
+    def expired():
+        raise run.FinalizationTimeout
+    monkeypatch.setattr(procs, '_ours', expired)
+    with pytest.raises(run.FinalizationTimeout):
+        end.finish()
+    assert not end.discarded
+
+
+def test_active_promise_ends_only_after_clean_retirement(end):
+    record = end.memory()
+    assert end.finish()['verdict'] == 'clear'
+    assert end.receipts == [dict(format=layout.FORMAT, storage=record, reason='builder scratch retired')]
+    assert not (end.where / scratch.RECORD).exists()
+    assert not (end.where / scratch.RELEASE).exists()
+
+
+@pytest.mark.parametrize('left', [scratch.RECORD, scratch.RELEASE])
+def test_incomplete_discard_cannot_report_clear(end, monkeypatch, left):
+    end.memory()
+
+    def partial(root, run_id, state, cleanup):
+        other = scratch.RECORD if left == scratch.RELEASE else scratch.RELEASE
+        (end.where / other).unlink()
+        return cleanup
+    monkeypatch.setattr(clean, 'discard_records', partial)
+    assert end.finish()['verdict'] == 'held'
+    assert (end.where / left).exists()
+
+
+def test_process_hold_preserves_a_live_reservation(end):
+    record = end.memory()
+    end.process(111, cwd=end.result['cleanup']['scratch'])
+    assert end.finish()['verdict'] == 'held'
+    assert scratch.record(end.root, RUN) == record and not (end.where / scratch.RELEASE).exists()
+
+
+@pytest.mark.parametrize('problem', ['different', 'no reason', 'wrong owner', 'not ended', 'held', 'leftover'])
+def test_unproved_reservation_or_retirement_retains_records(end, monkeypatch, problem):
+    record = end.memory()
+    if problem in ('different', 'no reason'):
+        layout.write_json(end.guard.fd, scratch.RELEASE,
+                          dict(storage=record if problem == 'no reason' else {}, reason='' if problem == 'no reason' else 'done'))
+    elif problem == 'wrong owner':
+        end.result['working_storage']['pid_start'] = '42'
+    elif problem == 'not ended':
+        monkeypatch.setattr(scratch, 'end_reservation', lambda *args: None)
+    elif problem == 'held':
+        end.result['cleanup']['outcome'] = 'held'
+    else:
+        (end.root.path / layout.RUNS / RUN).mkdir(parents=True)
+    assert end.finish()['verdict'] == 'held'
+    assert scratch.record(end.root, RUN) == record
+    if problem not in ('different', 'no reason'):
+        assert not scratch.released(end.root, record)
+
+
+@pytest.mark.parametrize('builder, stopped', [(False, False), (True, False), (True, True)])
+def test_final_result_records_the_builder_hold_only_after_retirement(end, monkeypatch, builder, stopped):
+    site = dict(signing_seats=['signer']) if builder else None
+    runner = run.Runner(SimpleNamespace(builder_site=site), [])
+    runner.root, runner.run, runner.run_guard, runner.slot, runner.state = end.root, RUN, end.guard, end.slot, end.state
+    runner.disk_watch = end.watch if builder else None
+    runner.disk_stopped = stopped
+    runner.console = (end.where / 'console.txt').open('w')
+    runner.survivors = 0
+    runner.disk_before = runner.io_before = None
+    runner.lock, runner.scratch_fd = os.dup(end.guard.fd), os.dup(end.guard.fd)
+    found = dict(failures=[], complete=True, expected=1, counts=dict(passed=1, failed=0, error=0))
+    monkeypatch.setattr(run.evidence, 'analyse', lambda *args, **kwargs: found)
+    monkeypatch.setattr(run.socket_roots, 'sweep', lambda: {})
+    monkeypatch.setattr(scratch, 'writes_since', lambda *args: {})
+    writes = []
+
+    def write(fd, result, *args):
+        layout.write_json(fd, 'result.json', result)
+        writes.append(json.loads((end.where / 'result.json').read_bytes()))
+
+    def retire(*args):
+        assert writes[-1]['cleanup']['outcome'] == 'pending'
+        end.process(110, cwd='/runs/' + RUN)
+        return dict(outcome='complete', scratch=end.result['working_storage']['path'])
+
+    monkeypatch.setattr(run.report, 'write', write)
+    monkeypatch.setattr(clean, 'retire_run', retire)
+    target = SimpleNamespace(head='a' * 40, tree='b' * 40)
+    code = runner.finalize(end.root, target, None, None, end.where, end.result,
+                           os.dup(end.guard.fd), os.dup(end.guard.fd), 0, None)
+    assert writes[-1]['outcome']['status'] == ('stopped' if stopped else 'passed')
+    if builder:
+        assert writes[-2]['cleanup']['builder_survivors']['verdict'] == 'pending'
+        assert writes[-1]['cleanup']['builder_survivors']['verdict'] == 'held'
+        assert writes[-1]['cleanup']['builder_survivors']['survivors'] == ['pid 110 names this run']
+        assert code == (4 if stopped else run.CLEANUP_HELD) and not end.discarded
+    else:
+        assert 'builder_survivors' not in writes[-1]['cleanup']
+        assert code == 0 and end.discarded == [RUN]

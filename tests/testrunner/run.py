@@ -627,16 +627,22 @@ class Runner:
         cleanup['socket_entries_left'] = [entry['path'] for entry in cleanup.get('sessions', {}).get('entries', [])
                                           if entry['outcome'] == 'held']
         result['cleanup'] = cleanup
+        builder = getattr(self.args, 'builder_site', None)
+        if builder is not None:
+            cleanup['builder_survivors'] = {'verdict': 'pending'}
         if cleanup['outcome'] == 'held' and status == 'passed':
             result['outcome']['wrapper_exit'] = CLEANUP_HELD
         report.write(results_fd, result, console, found['failures'])
-        cleanup = clean.discard_records(root, run, self.state, cleanup)
+        if builder is None:
+            cleanup = clean.discard_records(root, run, self.state, cleanup)
         try:
             cleanup['orphan_socket_roots'] = socket_roots.sweep()
         except (OSError, Refused) as error:
             cleanup['orphan_socket_roots'] = {'outcome': 'held',
                                               'reason': f'{type(error).__name__}: {error}'}
             cleanup['outcome'] = 'held'
+        if builder is not None:
+            self.finish_builder(result, builder['signing_seats'])
         result['drive_writes'] = storage.writes_since(root.project, self.disk_before, self.io_before)
         if cleanup['outcome'] == 'held' and status == 'passed':
             result['outcome']['wrapper_exit'] = CLEANUP_HELD
@@ -652,6 +658,21 @@ class Runner:
               f'removed) · target {target.head[:12]} tree {target.tree[:12]} · {where / "result.json"} · '
               f'{where / "report.md"}' + (f' · {len(result["failures"])} failure file(s)' if result['failures'] else ''))
         return result['outcome']['wrapper_exit']
+
+    def finish_builder(self, result, signing_seats):
+        from . import builder_survivors
+
+        builder_survivors.check(self.run_guard, self.slot, self.state, result, signing_seats, self.disk_watch)
+        cleanup = result['cleanup']
+        audit = cleanup['builder_survivors']
+        if audit['verdict'] == 'clear':
+            clean.discard_records(self.root, self.run, self.state, cleanup)
+            if cleanup['outcome'] != 'complete' or not builder_survivors.discarded(self.run_guard):
+                cleanup['outcome'] = 'held'
+                audit['failures'].append('recovery record removal unproved')
+                audit['verdict'] = 'held'
+        if audit['verdict'] == 'held' and result['outcome']['status'] == 'passed':
+            result['outcome']['wrapper_exit'] = CLEANUP_HELD
 
     def emergency(self, root, scratch, result, results_fd, runs_fd):
         """Do not overwrite a first result, or attempt another cleanup after its budget expired."""
