@@ -161,9 +161,9 @@ NUMBERS_PER_BLOCK = 2 ** 21
 
 
 def busy_fixture(argument, blocks, gates=None):
-    """Time only identical arithmetic. Charge the rendezvous to the sampled pass."""
+    """Measure arithmetic and the test's lock operations separately on the owner."""
     private_local = 'synthetic-private-local'
-    used = result = 0
+    used = sync_cpu = result = 0
     for _ in range(blocks):
         start = time.thread_time_ns()
         for number in range(NUMBERS_PER_BLOCK):
@@ -171,12 +171,14 @@ def busy_fixture(argument, blocks, gates=None):
         used += time.thread_time_ns() - start
         if gates is not None:
             # Primitive locks keep this frame innermost during the real stack walk.
+            start = time.thread_time_ns()
             ready, captured = gates
             ready.release()
             if not captured.acquire(timeout=10):
                 pytest.fail('sampler did not observe the busy pass')
+            sync_cpu += time.thread_time_ns() - start
     assert argument != private_local
-    return result, used
+    return result, used, sync_cpu
 
 
 def test_busy_pass_folded_stacks_and_two_percent_cpu_budget(svc, monkeypatch):
@@ -187,16 +189,21 @@ def test_busy_pass_folded_stacks_and_two_percent_cpu_budget(svc, monkeypatch):
     ready, captured = threading.Lock(), threading.Lock()
     ready.acquire()
     captured.acquire()
-    observed = 0
+    observed = sampler_sync = 0
     real_stack = service_sample._stack
 
     def observe(ident, locations, modules):
-        nonlocal observed
+        nonlocal observed, sampler_sync
+        # Exclude only this test's handshake, leaving the entire real walk charged.
+        waiting = time.thread_time_ns()
         if not ready.acquire(timeout=10):
             raise RuntimeError('busy pass did not reach the next block')
+        walking = time.thread_time_ns()
         result = real_stack(ident, locations, modules)
+        signaling = time.thread_time_ns()
         observed += 1
         captured.release()
+        sampler_sync += (walking - waiting) + (time.thread_time_ns() - signaling)
         return result
 
     # Each capture makes the next one due. Hold time at the last observation
@@ -225,16 +232,18 @@ def test_busy_pass_folded_stacks_and_two_percent_cpu_budget(svc, monkeypatch):
     report = read(sample)
     assert report['stopped'] and report['passes'] == 1
     assert report['samples'] == observed == blocks
-    assert 0 < report['sampler_cpu_ns'] <= sample.total_cpu_ns
-    (plain_result, plain_cpu), (sampled_result, sampled_cpu) = work
+    assert 0 <= sampler_sync < report['sampler_cpu_ns'] <= sample.total_cpu_ns
+    (plain_result, plain_cpu, plain_sync), (sampled_result, sampled_cpu, owner_sync) = work
+    assert plain_sync == 0 and owner_sync >= 0
     assert plain_result == sampled_result == blocks * (NUMBERS_PER_BLOCK // 8) * sum(range(8))
     # Include dispatch, start, tick bookkeeping and close on the owner, and
     # aggregation, encoding and publication on the sampler. No other threads.
     baseline = min(plain_cpu, sampled_cpu)
-    overhead = owner_cost - sampled_cpu
-    assert overhead > 0
-    extra = overhead + sample.total_cpu_ns
-    assert 0 < extra * 50 < baseline, (overhead, sample.total_cpu_ns, baseline, observed)
+    owner_extra = owner_cost - sampled_cpu - owner_sync
+    sampler_extra = sample.total_cpu_ns - sampler_sync
+    assert owner_extra > 0 and sampler_extra > 0
+    extra = owner_extra + sampler_extra
+    assert 0 < extra * 50 < baseline, (owner_extra, sampler_extra, baseline, observed, owner_sync, sampler_sync)
     assert 'synthetic-private' not in sample.path.read_text()
     assert str(svc.runtime.parent) not in sample.path.read_text()
     frames = report['locations']
