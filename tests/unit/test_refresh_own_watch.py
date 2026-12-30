@@ -33,17 +33,21 @@ def receipt(name, at, parent, *, tool='Bash', prompt='prompt-refresh'):
 
 
 @pytest.fixture
-def refresh(tmp_path, monkeypatch):
+def refresh(tmp_path, monkeypatch, request):
+    # Indirectly, 'ship': the ship's own fixed request to the person's seat (auto_refresh), not a person's.
+    sender = post.SHIP if getattr(request, 'param', None) == 'ship' else 'operator'
     runtime = tmp_path / 'runtime'
     store, attempts = post.Store(runtime), post.Attempts(runtime)
     here = forms.AT
     name = 'quill'
-    launch = SimpleNamespace(version=forms.NEW, pane='%3456', pid=3456, at=forms.stamp(-5), pool='synthetic')
+    # The ship's own request is the automatic route, whose census reads the program by its process start too.
+    started = {'start': '733'} if sender == post.SHIP else {}
+    launch = SimpleNamespace(version=forms.NEW, pane='%3456', pid=3456, at=forms.stamp(-5), pool='synthetic', **started)
     trusted = trusted_files.path(runtime, name, trusted_files.LAUNCH)
     trusted.parent.mkdir(parents=True)
     trusted.write_text(json.dumps(dict(vars(launch), harness='claude')))
     monkeypatch.setattr(post, 'now', lambda: here - timedelta(seconds=1))
-    order = store.new('order', 'operator', name, handoff_refresh.request_text(True), subject=handoff_refresh.SUBJECT)
+    order = store.new('order', sender, name, handoff_refresh.request_text(True), subject=handoff_refresh.SUBJECT)
     monkeypatch.setattr(post, 'now', lambda: here - timedelta(milliseconds=500))
     attempt = attempts.open(order, name, launch.pane, launch.pid, launch.at)
     attempts.close(attempt, 'delivered')
@@ -87,7 +91,7 @@ def refresh(tmp_path, monkeypatch):
             unknown_tools=False, footer=' · 1 shell · ↓ to manage', alone=True, request_bound=True, held=False,
             watched_request=False, wrong_binding=False, advertised=True, wrong_origin=False, unknown_waiting=False,
             ordinary=False, evidence=None, act_as=None, before_recheck=None, acting=None,
-            missing_ordinary_completion=False):
+            missing_ordinary_completion=False, reason='asked', count=None, automatic=False):
         if not ordinary:
             monkeypatch.setattr(seat.harness, 'closed_for_refresh', lambda *_: None)
         if advertised:
@@ -195,7 +199,7 @@ def refresh(tmp_path, monkeypatch):
                     return sent
 
                 monkeypatch.setattr(store, 'new', notice)
-            answer = handoff_refresh._claimed(service, seat, store, act_as, name, order.id, 'asked')
+            answer = handoff_refresh._claimed(service, seat, store, act_as, name, order.id, reason, count=count)
             use, = handoff_refresh.records(runtime)
             status = handoff_refresh.status(seat.ship, lambda _: seat)
             if staged:
@@ -205,8 +209,10 @@ def refresh(tmp_path, monkeypatch):
             confirmed = handoff_refresh.status(seat.ship, lambda _: seat)
             notices = [message.body for message in store.all() if message.to == act_as]
             return answer, use, staged, status, confirmed, notices
-        return handoff_refresh.check(service, seat, order.id, store, evidence=evidence, acting=acting), handoff
+        counted = {'automatic': True} if automatic else {}
+        return handoff_refresh.check(service, seat, order.id, store, evidence=evidence, acting=acting, **counted), handoff
 
+    run.seat, run.launch, run.record, run.order = seat, launch, record, order
     return run
 
 

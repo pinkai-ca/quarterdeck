@@ -1,0 +1,360 @@
+"""Under the automatic counted decision alone: the proof that lets a seat's earlier launches' own unfinished
+background work be set aside.
+
+A seat restarted with its conversation kept carries, in its record, tools of earlier launches that the record never
+proves ended: background shells, watch calls, agents. Once its counted handoff stands, the seat's own unfinished
+background work may be lost, ended or not. The record's reader decides which of those tools are positively the seat's
+own (the Claude adapter's counted projection); this module proves the rest, and claims nothing ended:
+
+1. Order. The seat's trusted launch history (record-launches.jsonl), read whole and in form, is strictly increasing in
+   time, holds the current launch as its latest and joined to this very record (named by its whole path), and every
+   earlier launch of the same record gives a window, from its start to the next launch's start.
+2. The launch before. Where there is one, qd's own teardown record (launch_teardown, ended-launch.json) names it in
+   the format whose teardown checked every observed process (launch_teardown.STRENGTHENED), and the program it records,
+   by pid and process start, no longer runs. That launch's window is the one an unresolved shell exit may be mapped to.
+3. One live watch. A census of every process of this user, whatever its scope, taken twice and read the same:
+   - every process's arguments are read whole (watch_target): a qd inbox watch, by its interpreter, its entry (an
+     absolute .../qd or -m quarterdeck), qd's global options (--ship FOLDER, --json) and its own (a seat, --wait, --all,
+     --json); a qd or Python process whose arguments cannot be read whole, run past their bound, or take a form not
+     classified here holds;
+   - every watch carries both seat keys (keys), and its actual target (its --ship and seat, where given) agrees with
+     them; its ancestry reaches its own seat's current launched program, as that ship's trusted launch record names it
+     by pid and start, and that program's own environment is readable and carries the same two labels; a watch with
+     no label, the ship's label alone, a partial or unreadable one holds;
+   - this seat's current program carries both of its labels and is found by pid and start, and the one watch labelled
+     as this seat is exactly the registered one, found by pid and start, inside that program's tree;
+   - a process with a partial label (QD_SEAT without QD_SHIP, or either out of form) holds wherever it is; the ship's
+     label alone is its own service and tmux session (servicectl, Seat._open_window) and holds only as a watch; an
+     environment that cannot be read is allowed only for a process that runs no watch and stands outside this seat's
+     program tree (an agent that will not show it, a person's program).
+
+What this cannot see, and the counted rule accepts losing: a descendant that cleared or replaced its own environment is
+invisible to the label census, and a job moved out of the ship's tree (started through systemd-run, say) is not seen;
+neither is claimed ended. Each pane of the ship's tmux server runs in a scope of its own, so no scope names an ended
+pane as this ship's: the census reads no scope. Anything unreadable, out of form or changed holds. Nothing is removed
+from any reading: a caller sets work aside for its own counted decision alone.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+
+from . import inventory_processes, launch_teardown, trusted_files
+
+HISTORY_BOUND = launch_teardown.JOURNAL_BOUND
+ANCESTRY = 64  # hops from a process up to its launched program: far deeper than any shell, wrapper or tool chain
+KEYS = (b'QD_SHIP=', b'QD_SEAT=')
+NONE, SHIP_ONLY, PARTIAL, UNREADABLE = 'none', 'ship only', 'partial', 'unreadable'
+ARGUMENTS_BOUND = 4 * inventory_processes.MAX_ARGV  # a whole command line, read at once; more holds
+INTERPRETER_FLAGS = frozenset({b'-I', b'-E', b'-s', b'-S', b'-u', b'-B', b'-P', b'-O', b'-OO'})
+INBOX_FLAGS = frozenset({b'--wait', b'--all', b'--json'})
+
+
+@dataclass(frozen=True)
+class Proof:
+    """What proved() proved: WINDOWS, each earlier launch of this record as (its start, the next launch's start), in
+    order; ENDED, the window of the launch the teardown record names in its strengthened format, where that launch
+    joined this record, else None."""
+    windows: tuple
+    ended: tuple | None
+
+
+def _history(trusted: Path) -> list[tuple[datetime, str]] | None:
+    """Every launch of the seat's trusted launch history, (time, record), in its order; None wherever any line is
+    out of form or the times are not strictly increasing."""
+    try:
+        with open(trusted / trusted_files.LAUNCHES, 'rb') as stream:
+            raw = stream.read(HISTORY_BOUND + 1)
+        if len(raw) > HISTORY_BOUND:
+            return None
+        found = []
+        for line in raw.decode('utf-8').splitlines():
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            at = datetime.fromisoformat(entry['at'])
+            if at.utcoffset() is None or not isinstance(entry.get('record'), str) or not entry['record']:
+                return None
+            if found and not found[-1][0] < at:
+                return None  # two launches at one time, or out of order: the order is not proved
+            found.append((at, entry['record']))
+        return found
+    except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, AttributeError):
+        return None
+
+
+def keys(stream):
+    """The two seat keys of one environment, projected while it is read: (folder, name) where both are present and in
+    form; NONE where neither is; (folder, SHIP_ONLY) where QD_SHIP alone is, as the ship's own service and its tmux
+    session carry it (servicectl, Seat._open_window); PARTIAL where QD_SEAT alone is, or either appears twice or out
+    of form; UNREADABLE where the environment is over its bound or ends inside an entry. No other entry's value is
+    kept."""
+    found, pending, keep, size = {}, b'', None, 0
+    while chunk := stream.read(8192):
+        size += len(chunk)
+        if size > inventory_processes.MAX_ENVIRONMENT:
+            return UNREADABLE
+        start = 0
+        while True:
+            end = chunk.find(b'\0', start)
+            piece = chunk[start:] if end < 0 else chunk[start:end]
+            if keep is not False:
+                pending += piece
+                if keep is None:
+                    if any(pending.startswith(key) for key in KEYS):
+                        keep = True
+                    elif not any(key.startswith(pending) for key in KEYS):
+                        keep, pending = False, b''  # another entry: nothing of it is kept
+                if keep and len(pending) > inventory_processes.MAX_MARKER + len(KEYS[0]):
+                    return PARTIAL
+            if end < 0:
+                break
+            if keep:
+                key = next(key for key in KEYS if pending.startswith(key))
+                if key in found:
+                    return PARTIAL
+                found[key] = pending[len(key):]
+            pending, keep = b'', None
+            start = end + 1
+    if pending or keep:
+        return UNREADABLE
+    if not found:
+        return NONE
+    folder = inventory_processes.path_marker(os.fsdecode(found[KEYS[0]])) if KEYS[0] in found else None
+    if KEYS[1] not in found:
+        return (folder, SHIP_ONLY) if folder is not None else PARTIAL
+    if len(found) != 2:
+        return PARTIAL
+    name = os.fsdecode(found[KEYS[1]])
+    if folder is None or not inventory_processes.seat_name(name):
+        return PARTIAL
+    return folder, name
+
+
+def target(arguments: bytes):
+    """What one whole command line (ARGUMENTS, NUL-separated as the kernel gives it) runs: False where it is no qd inbox
+    watch; (ship folder or None, seat or None) for a watch, its --ship and its seat as given; None where it cannot be
+    told: a Python or qd command line cut short or past its bound, or a qd one in a form not classified here.
+
+    A command line that does not end in NUL was cut short or rewritten in place: a program that names itself so (a
+    title) is no watch unless its first word is a Python interpreter, which then holds."""
+    if not arguments:
+        return False  # a kernel thread or a process that has exited: no arguments, no watch
+    over = len(arguments) > ARGUMENTS_BOUND
+    whole = not over and arguments.endswith(b'\0')
+    words = arguments[:ARGUMENTS_BOUND].split(b'\0')
+    if whole:
+        words.pop()
+    first = words[0] if whole else words[0].split(b' ', 1)[0]
+    if not inventory_processes.PYTHON.fullmatch(Path(os.fsdecode(first)).name):
+        return False
+    if not whole:
+        return None
+    index = 1
+    while index < len(words) and words[index] in INTERPRETER_FLAGS:
+        index += 1
+    if index < len(words) and words[index] == b'-m':
+        if words[index + 1:index + 2] != [b'quarterdeck']:
+            return False  # another module
+        index += 2
+    elif index < len(words) and Path(os.fsdecode(words[index])).is_absolute() and Path(os.fsdecode(words[index])).name == 'qd':
+        index += 1
+    else:
+        return False  # Python running something that is not qd
+    folder = None
+    while index < len(words) and words[index].startswith(b'-'):
+        word = words[index]
+        if word == b'--json':
+            index += 1
+        elif word == b'--ship' or word.startswith(b'--ship='):
+            value = word[len(b'--ship='):] if word != b'--ship' else (words[index + 1] if index + 1 < len(words) else None)
+            folder = inventory_processes.path_marker(os.fsdecode(value)) if value else None
+            if folder is None:
+                return None  # a ship by name, or none: its target cannot be told from the command line
+            index += 1 if word != b'--ship' else 2
+        else:
+            return None  # a global option this reading does not classify
+    if index >= len(words) or words[index] != b'inbox':
+        return False  # another verb, or none
+    seat = None
+    for word in words[index + 1:]:
+        if word in INBOX_FLAGS:
+            continue
+        name = os.fsdecode(word)
+        if seat is None and not word.startswith(b'-') and inventory_processes.seat_name(name):
+            seat = name
+            continue
+        return None  # a second seat or an option this reading does not classify
+    return folder, seat
+
+
+def _arguments(directory: Path):
+    """The process's whole command line, bounded; raises FileNotFoundError where it is gone."""
+    with (directory / 'cmdline').open('rb') as stream:
+        return stream.read(ARGUMENTS_BOUND + 1)
+
+
+def _read(directory: Path, uid: int):
+    """One live process of this user, all four of its ids this user's: (pid, start, parent, seat keys, watch target),
+    its keys UNREADABLE or PARTIAL and its target None where they cannot be read or told; None where it is another
+    user's (a setuid helper among them), has exited or is gone. Raises ValueError where its identity changes while it
+    is read."""
+    before = inventory_processes._identity(directory, uid)
+    if before is None:
+        return None  # another user's, a process whose ids are not all this user's, an exited one, or gone
+    try:
+        with (directory / 'environ').open('rb') as stream:
+            seat = keys(stream)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        seat = UNREADABLE  # a process that will not show its environment (one not dumpable, as an agent keeps itself)
+    try:
+        watch = target(_arguments(directory))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        watch = None
+    after = inventory_processes._identity(directory, uid)
+    if after is None and not directory.exists():
+        return None
+    if after != before:
+        raise ValueError('a process of this user changed while it was read')
+    return int(directory.name), str(before[0]), before[1], seat, watch
+
+
+def _table():
+    proc, uid = inventory_processes.PROC, os.getuid()
+    table = {}
+    for directory in proc.iterdir():
+        if directory.name.isascii() and directory.name.isdecimal():
+            item = _read(directory, uid)
+            if item is not None:
+                table[item[0]] = item
+    return table
+
+
+def _chain(table, item, roots) -> tuple | None:
+    """ITEM's ancestry, followed whole through TABLE up to one of ROOTS (pid, start): each hop's (pid, start), or None
+    where it reaches none of them."""
+    hop, chain = item, []
+    for _ in range(ANCESTRY):
+        chain.append((hop[0], hop[1]))
+        if (hop[0], hop[1]) in roots:
+            return tuple(chain)
+        if chain.count(chain[-1]) > 1 or hop[2] not in table:
+            return None
+        hop = table[hop[2]]
+    return None
+
+
+def _root(runtime: Path, name: str) -> tuple[int, str] | None:
+    """The seat NAME's current launched program of the ship at RUNTIME, by pid and start, from its trusted launch
+    record; None where it is missing or out of form."""
+    try:
+        data = json.loads(trusted_files.path(runtime, name, trusted_files.LAUNCH).read_text())
+        if type(data.get('pid')) is int and data['pid'] > 0 and isinstance(data.get('start'), str) and data['start'].isdigit():
+            return data['pid'], data['start']
+    except (OSError, ValueError, UnicodeError, AttributeError):
+        pass
+    return None
+
+
+def census(runtime: Path, name: str, root: tuple[int, str], registered: tuple[int, str] | None):
+    """One reading for the seat NAME of the ship at RUNTIME: every live qd inbox watch of this user, each
+    (pid, start, ship folder, seat, ancestry), where each is proved as the module says, this seat's program is ROOT and
+    its one watch is exactly REGISTERED (pid, start), or it has none where REGISTERED is None; None where any part is
+    not proved."""
+    try:
+        table = _table()
+    except (OSError, ValueError):
+        return None
+    label = (runtime.parent, name)
+    program = table.get(root[0])
+    if _root(runtime, name) != root or program is None or program[1] != root[1] or program[3] != label:
+        return None  # the current program, found by pid and start and carrying both of this seat's labels
+    own = {root}
+    watches = set()
+    for item in table.values():
+        if item[4] is None or item[3] == PARTIAL:
+            return None  # a command line that cannot be told, or a partial seat label, anywhere
+        if item[4] is False:
+            if item[3] == UNREADABLE and _chain(table, item, own) is not None:
+                return None  # inside this seat's program tree, an environment that will not show cannot be excluded
+            continue
+        if not isinstance(item[3], tuple) or item[3][1] == SHIP_ONLY:
+            return None  # a watch whose seat cannot be told: no label, the ship's alone or unreadable
+        folder, seat = item[3]
+        given_folder, given_seat = item[4]
+        if given_folder not in (None, folder) or given_seat not in (None, seat):
+            return None  # a watch whose actual target is not the seat its labels name
+        its_root = root if (folder, seat) == label else _root(folder / 'runtime', seat)
+        program_of = table.get(its_root[0]) if its_root is not None else None
+        if program_of is None or program_of[1] != its_root[1] or program_of[3] != (folder, seat):
+            return None  # its own seat's program, found by pid and start, readable and carrying the same two labels
+        chain = _chain(table, item, {its_root})
+        if chain is None:
+            return None  # a watch outside its own seat's current program tree: an orphan, or of unknown origin
+        watches.add((item[0], item[1], folder, seat, chain))
+    mine = {(pid, start) for pid, start, folder, seat, _ in watches if (folder, seat) == label}
+    if mine != ({registered} if registered else set()):
+        return None  # this seat's one live watch is exactly the registered one, or it has none
+    return frozenset(watches)
+
+
+def proved(seat, launched, registered: tuple[int, str] | None) -> Proof | None:
+    """The Proof where the three parts above hold, possibly with no earlier window; None wherever any part is not
+    proved. REGISTERED is the seat's registered watch (pid, start), or None."""
+    from .seat import process_alive
+    try:
+        runtime, name = seat.ship.runtime, seat.name
+        trusted = trusted_files.folder(runtime, name)
+        at = datetime.fromisoformat(launched.at)
+        if type(launched.pid) is not int or launched.pid <= 0 or not str(getattr(launched, 'start', '')).isdigit():
+            return None
+        root = (launched.pid, str(launched.start))
+        record = str(seat.record())  # the trusted launch history names each launch's record by its whole path
+        history = _history(trusted)
+        if not history or history[-1] != (at, record):
+            return None  # the current launch is the latest, joined to this very record
+        ended = None
+        if len(history) > 1:
+            with open(trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
+                raw = stream.read(launch_teardown.BOUND + 1)
+            identity = launch_teardown.ended_identity(raw, history[-2][0], launch_teardown.STRENGTHENED)
+            if identity is None or process_alive(*identity):
+                return None
+            if history[-2][1] == record:
+                ended = (history[-2][0], at)
+        first = census(runtime, name, root, registered)
+        if first is None or not process_alive(*root):
+            return None
+        if census(runtime, name, root, registered) != first or _history(trusted) != history:
+            return None  # read again: the same watches and ancestries, the same order of launches
+        windows = tuple((when, history[index + 1][0]) for index, (when, joined) in enumerate(history[:-1])
+                        if joined == record)
+        return Proof(windows, ended)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def window(at, windows) -> tuple | None:
+    """The one window of WINDOWS that holds the time AT, or None where none does or AT is unknown."""
+    if at is None:
+        return None
+    found = [pair for pair in windows if pair[0] <= at < pair[1]]
+    return found[0] if len(found) == 1 else None
+
+
+def calls_set_aside(inventory, proof) -> frozenset:
+    """The watch calls of INVENTORY (BackgroundBash.watch_inventory) made, by a known call time, within exactly one of
+    this record's earlier launches (PROOF's windows): no rival for the counted decision's binding
+    (claude_background.watch_rival), the census having proved no second live watch of this seat."""
+    if proof is None or not proof.windows or inventory is None:
+        return frozenset()
+    return frozenset(entry.call for entry in inventory
+                     if entry.call is not None and window(entry.called_at, proof.windows) is not None)

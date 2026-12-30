@@ -1192,10 +1192,17 @@ def published_keep(seat, handoff_id, found):
     return accepted_keep(seat, handoff_id)
 
 
-def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handoff_closed_at, record=None):
+def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handoff_closed_at, record=None,
+                        earlier=None, counted=None):
     """Use the same armed watch as ordinary idle, bound to one native acknowledgement. Where the registration's
     binding was saved, it must name this very call; a saved file in doubt refuses. The selection must agree as well,
-    and it is left unbound while any other watch call could own the registration."""
+    and it is left unbound while any other watch call could own the registration.
+
+    ``earlier``, given by the automatic counted decision alone (earlier_launches.Proof), sets aside, for this decision
+    only, the watch calls of this record's earlier launches as rivals, and the tools the adapter's counted projection
+    (``counted``) proved the seat's own unfinished background work: of its earlier launches, and this launch's own
+    shells that run no watch. Nothing is claimed ended, no watch of this launch is set aside, and nothing else is
+    lifted. Without that projection the tools stay as they are."""
     from . import idle, inbox_watch
 
     registration = inbox_watch.unoffered_registration(seat, launch)
@@ -1213,10 +1220,28 @@ def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handof
     registered = datetime.fromisoformat(registration['watch'].split()[1])
     ended_of = getattr(seat.harness, 'inbox_watch_ended', None)
     ended = ended_of(record) if callable(ended_of) and record is not None else frozenset()
+    aside = frozenset()
+    if earlier is not None:
+        from . import earlier_launches
+        aside = earlier_launches.calls_set_aside(background.watch_inventory(), earlier)
+        ended = ended | aside
     binding = background.watch_acknowledgement(datetime.fromisoformat(launch.at), registered, registration['previous'],
                                                ended)
     if binding is None or binding['call'] != task.call:
         return "its post-report inbox watch does not have this launch's exact acknowledgement"
+    if earlier is not None and len(state.active_tools) != 1:
+        set_aside = getattr(seat.harness, 'counted_set_aside', None)
+        if not callable(set_aside):
+            return 'its post-report inbox watch is not proved to be the only armed tool'
+        state, why = set_aside(state, counted, task.called_at)
+        if why is not None:
+            return why
+    calls = getattr(state, 'watch_calls', None)
+    if calls is not None and aside:
+        # The watch calls set aside as rivals above are set aside wherever the registration's rivals are read again
+        # (inbox_watch.current, from idle.execution and idle.own_watch_call), the sole registered watch's included,
+        # and nowhere else.
+        state = replace(state, watch_calls=tuple(entry for entry in calls if entry.call not in aside))
     if len(state.active_tools) != 1 or state.active_tools[0].inbox_watch_started != task.called_at:
         return 'its post-report inbox watch is not proved to be the only armed tool'
     rest = idle.execution(seat, state)
@@ -1441,11 +1466,14 @@ def _displaced_act(seat, order_id, handoff_id, requested) -> bool:
                                                                        handoff_id)
 
 
-def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None, requested=None, projected=False):
+def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None, requested=None, projected=False,
+          automatic=False):
     """(handoff, why) for this request: why is None only when every check passes. ``own`` is this act's own saved
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
     whose own relaunch intent and request (lifecycle_hold) do not count against it. The act's evidence list
-    receives the exact Remote Control rows if this check used that permission."""
+    receives the exact Remote Control rows if this check used that permission. ``automatic`` is set by the ship's own
+    refresh act alone, on the count it asked for by itself (_claimed_act): only there may a person's seat's earlier
+    launches' own unfinished background work be set aside (earlier_launches)."""
     _section('intent')  # the timed sections of this check (_Steps.INNER): a monotonic read each, nothing else
     if acting is not None:
         from . import relaunch_intent
@@ -1481,7 +1509,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
             return None, 'its counted posting, record or permission changed since filing'
     if why is None:
         found, why = _check(service, seat, order_id, store, own=own, acting=acting, evidence=evidence, requested=requested,
-                            projected=projected,
+                            projected=projected, automatic=automatic,
                             explicit=explicit, selected=selected, inventory=inventory)
     if why is not None and getattr(acting, 'approval', None):
         from .approval_words import checked
@@ -1511,7 +1539,7 @@ def _counted_end(seat, record, selected, earliest, handoff, report_at) -> bool:
 
 
 def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None,
-           projected=False):
+           projected=False, automatic=False):
     from . import idle, pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
@@ -1833,11 +1861,28 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     def matches_request(text):
                         return input_receipt.same_input(text, forms)
 
-                def watch_rest(background, task, proved_state, closed_at):
+                earlier = None
+                if (automatic and acting is None and requested is None and explicit is None and not standalone
+                        and not threshold and measured_human and seat.session.human and report is not None
+                        and report.to == post.SHIP and order.re is None
+                        and (order.sender, order.body) == (post.SHIP, request_text(True))):
+                    # The automatic counted decision alone, on the ship's own request to a person's seat and the count
+                    # it asked for by itself: the earlier launches' own unfinished background work may be set aside,
+                    # ended or not, where the order of launches and one live watch are proved (earlier_launches).
+                    from . import earlier_launches, inbox_watch
+                    registration = inbox_watch.unoffered_registration(seat, launched)
+                    registered = (None if registration is None else
+                                  (int(registration['watch'].split()[0]), str(registration['process_start'])))
+                    earlier = earlier_launches.proved(seat, launched, registered)
+
+                def watch_rest(background, task, proved_state, closed_at, counted=None):
                     return _refresh_watch_rest(seat, launched, proved_state, screen, background, task, record=record,
-                                               handoff_closed_at=closed_at if acting is None else None)
+                                               handoff_closed_at=closed_at if acting is None else None,
+                                               earlier=earlier, counted=counted)
 
                 options = {'counted_reply': True} if posted and hasattr(seat.harness, 'counted_background') else {}
+                if earlier is not None:
+                    options['earlier'] = earlier
                 if standalone:
                     options.update(self_turn=selected[2]['turn'], asked_at=report_at)
                 why, remote_events = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
@@ -2651,11 +2696,14 @@ def _disarm_unless_held(seat) -> str | None:
     return None
 
 
-def first_check(service, seat, name, order_id, store, *, acting=None, evidence=None, requested=None, projected=False):
+def first_check(service, seat, name, order_id, store, *, acting=None, evidence=None, requested=None, projected=False,
+                automatic=False):
     """(handoff, None), or (None, the act's refusal in its own words): the counted act's first check, before its use
     is saved, so no use of its own is excluded. A crew seat's refused down quotes it (Seat._fresh_verdict)."""
     try:
         options = {'acting': acting} if acting is not None else {}
+        if automatic:
+            options['automatic'] = True
         handoff, why = check(service, seat, order_id, store, evidence=[] if evidence is None else evidence,
                              requested=requested, projected=projected, **options)
     except Exception as error:
@@ -2863,8 +2911,11 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     evidence = []
     options = {'acting': acting} if acting is not None else {}  # the recheck below takes the same act
     _begin('first_check')
+    # The ship's own act on the count it asked for by itself, with no other act or systems request: the one route on
+    # which a person's seat's earlier launches' own unfinished background work may be set aside (check).
+    counted_options = {'automatic': True} if automatic and acting is None and requested is None else {}
     handoff, refused = first_check(service, seat, name, order_id, store, acting=acting, evidence=evidence,
-                                   requested=requested)
+                                   requested=requested, **counted_options)
     _end('first_check')
     if refused is not None:
         return refused
@@ -2975,7 +3026,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     _begin('recheck')
     rechecked = []
     try:
-        _, why = check(service, seat, order_id, store, own=order_id, evidence=rechecked, requested=requested, **options)
+        _, why = check(service, seat, order_id, store, own=order_id, evidence=rechecked, requested=requested, **options,
+                       **counted_options)
     except Exception as error:
         why = approval_words.failure(error, 'unknown') if approved_act else f'a check could not be made ({error})'
     _end('recheck')

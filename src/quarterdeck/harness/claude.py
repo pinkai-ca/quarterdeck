@@ -3649,14 +3649,19 @@ def _refresh_blocks(row, role):
     return ()
 
 
-def _refresh_request_root(snapshot, record, since, handoff_at, matches_request, delivery, reader):
-    """Bind the response root to a direct receipt or the accepted watch's exact native task."""
+def _refresh_request_root(snapshot, record, since, handoff_at, matches_request, delivery, reader, earlier=None):
+    """Bind the response root to a direct receipt or the accepted watch's exact native task. ``earlier``, from the
+    automatic counted decision alone (earlier_launches.proved), sets aside the watch calls of this record's earlier
+    launches as rivals: the ship's census proved one live watch."""
     session = Path(record).stem
     direct, watched = delivery
     inventory = reader.background.watch_inventory()
     # A saved binding stands as it was written; it is relied on only while the record shows no other watch call that
     # could own its registration (claude_background.watch_rival), a historical one or a late append included.
     ended = claude_watch.ship_ended(record) if watched else frozenset()
+    if watched and earlier is not None:
+        from .. import earlier_launches
+        ended = ended | earlier_launches.calls_set_aside(inventory, earlier)
     watch_tasks = [(lower, binding) for lower, marker in watched
                    if (binding := claude_watch.retained_binding(record, marker)) is not None
                    and not claude_watch.binding_rivalled(binding, marker, inventory, ended)]
@@ -4177,6 +4182,26 @@ _COUNTED_ROW_REASONS = {
 }
 
 
+def _counted_projection(record, snapshot, reader, state, earlier, since):
+    """For the automatic counted decision alone (refresh_handoff_turn with EARLIER, earlier_launches.Proof): the
+    reader's own background projection recomputed on SNAPSHOT, the disposable one whose placed Remote Control rows the
+    turn's proof replaced (or the record's own where it placed none), on a reading of its own that is never kept or
+    shown, with the earlier launches' own unfinished work positively proved (_Reader._counted_owned). Returns
+    (the tools it projects, those set aside) where that reading proves them and agrees with the check's own STATE on
+    the turn, its tools, its queue and its last input; None otherwise."""
+    view = _Reader(record, snapshot, reader.binding)
+    observed = view.state(read_history_note=True, counted=(earlier, since))
+    mark = getattr(observed, '_counted_background', None)
+    if (mark is None or not view.tools_known or observed.turn_open is not False or observed.open_tool is not None
+            or state.turn_open is not False or state.open_tool is not None
+            or observed.active_tools != state.active_tools or mark[0] != state.active_tools
+            or observed.last_input_at != state.last_input_at or observed.queued != state.queued
+            or observed.queue_error != state.queue_error or observed.failure or getattr(observed, 'error_hold', None)
+            or getattr(observed, 'input_hold', None)):
+        return None
+    return mark
+
+
 def _counted_execution_refusal(view, snapshot, state, launch):
     """Explain the first failed check on the separate reading of the posting turn."""
     observed = view.state(read_history_note=True)
@@ -4580,20 +4605,22 @@ class _Reader(JsonLinesReader):
         self.refresh_suffix = duration, snapshot.line_count
         return True
 
-    def state(self, *, launched_at=None, read_history_note=False):
+    def state(self, *, launched_at=None, read_history_note=False, counted=None):
         """The state, where an event held for a restart opening's proof reads as unknown tools unless its launch
         window proves it the opening's own (restart_opening_verdicts), read fresh at each reading. Where ordinary
-        bookkeeping stands unproved (OrdinaryBookkeeping), the tools read as unknown too."""
+        bookkeeping stands unproved (OrdinaryBookkeeping), the tools read as unknown too. COUNTED is for the automatic
+        counted decision's own disposable reading alone (_counted_owned)."""
         held = self.tools_known and bool(self.opening_events)
         if held:
             found = SimpleNamespace(opening=(tuple(self.opening.candidates), tuple(self.opening.activity), ()))
             held = not self.opening_events <= restart_opening_lines(self.record, found, self.binding)
         held = held or self.tools_known and bool(self.ordinary.held())
         if not held:
-            return self.with_progress(self._state(launched_at=launched_at, read_history_note=read_history_note))
+            return self.with_progress(self._state(launched_at=launched_at, read_history_note=read_history_note,
+                                                  counted=counted))
         self.tools_known = False
         try:
-            state = self._state(launched_at=launched_at, read_history_note=read_history_note)
+            state = self._state(launched_at=launched_at, read_history_note=read_history_note, counted=counted)
         finally:
             self.tools_known = True
         return self.with_progress(state)
@@ -4618,7 +4645,7 @@ class _Reader(JsonLinesReader):
                   else frozenset())
         return _grouped_causes(grouped.pending or grouped.failures, grouped.completed, proved)
 
-    def _state(self, *, launched_at=None, read_history_note=False):
+    def _state(self, *, launched_at=None, read_history_note=False, counted=None):
         # A root queue item a child carried is proved from the child records, read stably beside the record at each
         # reading and only where a held item was removed so (TaskNoticeQueue.child_delivery_span).
         self.task_queue.child_deliveries = (
@@ -4665,10 +4692,11 @@ class _Reader(JsonLinesReader):
         if absorbed_calls or any(self.background.native_ended(task) for task in self.background.tasks.values()):
             base, native = self.children.project(root, self.background, INPUT_IGNORED, ai_title,
                                                  launched_at=launched_at, settled_watches=settled_calls, pair=True,
-                                                 absorbed_calls=absorbed_calls)
+                                                 absorbed_calls=absorbed_calls, sources=counted is not None)
         else:
             base, native = self.children.project(root, self.background, INPUT_IGNORED, ai_title,
-                                                 launched_at=launched_at, settled_watches=settled_calls), None
+                                                 launched_at=launched_at, settled_watches=settled_calls,
+                                                 sources=counted is not None), None
         child_doubt = self.children.added_doubt  # this projection's own, before any other projection runs
         state = replace(base, walls=tuple(self.walls), input_id=self.watch_input_id)
         base_pending, tools_held = state.pending_tools, False
@@ -4817,12 +4845,95 @@ class _Reader(JsonLinesReader):
                 and self.task_queue.callback is None and not self.unproved_turns
                 and self.unterminated is None and base.pending_tools is not None and not bash_unknown):
             object.__setattr__(state, '_refresh_background', state.active_tools)
+        if counted is not None:
+            # The automatic counted decision's own disposable reading alone: the same projection, where the
+            # earlier launches' own unfinished work is positively proved (_counted_owned). Never on a shared reading.
+            found = self._counted_owned(counted, state, child_doubt, bash_unknown, boundary, settled_calls, restarts)
+            owned, mapped = found if found is not None else (None, ())
+            if (owned is not None and (state.active_tools or state.pending_tools is None or held)
+                    and not tools_other and not root.active_tools and root.open_tool is None and not self.live_tools
+                    and not self.pending and self.ends_newline and not monitor_held and not owner_failed
+                    and not self.background.calls and not self.background.unbound and not self.background.early
+                    and not self.background.unknown_calls and not grouped and not unread and self.tools_known
+                    and self.task_queue.callback is None and not self.unproved_turns and self.unterminated is None
+                    and (base.pending_tools is not None or self._counted_pending_known(root, mapped))):
+                object.__setattr__(state, '_counted_background', (state.active_tools, owned))
         if (unread and state.queue_error == GROUPED_UNREAD and not tools_other and not child_doubt
                 and not unrecorded and not held and not error_hold and not absorbed and not own_completion
                 and self._only_unread_stop(state, unread[0])):
             earliest = min(self.background.tasks[k[1]].called_at for k in unread[0].kills)
             object.__setattr__(state, '_unread_restart', (unread[0], earliest))
         return state
+
+    def _counted_pending_known(self, root, mapped):
+        """Whether the base reading's unknown pending tools come from nothing but the tasks of the unresolved exits the
+        counted projection mapped (MAPPED, their calls): a task whose exit is unresolved reads as unknown, and that
+        exit is exactly what the projection proved. Any other cause, the root's own tools, an unbound, early or
+        unknown call, or a child projection in any doubt, keeps them unknown."""
+        found = self.children.extra_sources
+        if (root.pending_tools is None or self.background.unbound or self.background.early
+                or self.background.unknown_calls or found is None or found[0]):
+            return False
+        unknown = [task for task in self.background.task_states() if task.phase == 'unknown']
+        return bool(unknown) and all(task.call in mapped for task in unknown)
+
+    def _counted_owned(self, counted, state, child_doubt, bash_unknown, boundary, settled_calls, restarts):
+        """For the automatic counted decision's own disposable reading alone: (the active tools of STATE that are
+        positively the seat's own unfinished background work, set aside by that decision alone, the calls of the
+        unresolved exits it mapped), or None where any doubt stands. COUNTED is the ship's proof
+        (earlier_launches.Proof) with the current launch's start (launched).
+
+        - A root background shell of an earlier launch of this record: one acknowledged task, of a known call, dated
+          and valid, called inside exactly one earlier window (a watch call among them: never this launch's watch).
+        - A root background shell of this launch that runs no watch: the seat's own (its wrappers among them).
+        - An Agent of an earlier launch, positively owned (Children.owned_agents); any other child doubt holds.
+        - An unresolved shell exit is admitted only where it maps exactly to such an acknowledged root call inside the
+          window of the launch the teardown record names (Proof.ended), with every time of it dated and inside it;
+          any other exit, a restart watch's or an undated one, holds. Its task's own unknown phase is that exit's
+          (_counted_pending_known).
+        Every other active tool stays, judged as before."""
+        from .. import earlier_launches
+        proof, launched = counted
+        windows = proof.windows
+        agents, mapped = (), set()
+        if child_doubt:
+            agents = self.children.owned_agents(windows, self.record.stem)
+            if agents is None:
+                return None
+        if bash_unknown:
+            if self.grouped.unknown or proof.ended is None:
+                return None
+            lower, upper = proof.ended
+            failed = [failure for failure, _ in self.bash_relaunch.failures]
+            for exit, at in self.bash_relaunch.unresolved_exits(boundary, settled_calls, restarts):
+                task = exit.task
+                if (not any(exit is failure for failure in failed) or self.background.tasks.get(task.call) is not task
+                        or task.invalid or task.undated_evidence or task.call in self.background.unknown_calls
+                        or task.acknowledged_at is None or task.kind != 'Bash'
+                        or any(when is None or not lower <= when < upper
+                               for when in (at, exit.at, task.called_at, task.started, task.acknowledged_at))
+                        or any(when is not None and not lower <= when < upper
+                               for when in (task.latest, task.other_evidence_at))):
+                    return None
+                mapped.add(task.call)
+        owned = list(agents)
+        for task in self.background.task_states():
+            if task.phase in ('ended', 'ended-by-relaunch', 'ended-by-relaunch-after-unreadable-evidence'):
+                continue
+            tool = ActiveTool('Bash', task.started, task.inbox_watch_started)
+            if tool not in state.active_tools:
+                continue
+            sound = (self.background.tasks.get(task.call) is task and task.kind == 'Bash' and not task.invalid
+                     and not task.undated_evidence and task.call not in self.background.unknown_calls
+                     and task.acknowledged_at is not None and task.called_at is not None)
+            earlier = earlier_launches.window(task.called_at, windows) if sound else None
+            if (earlier is not None and earlier_launches.window(task.started, windows) == earlier
+                    and earlier_launches.window(task.acknowledged_at, windows) == earlier):
+                owned.append(tool)
+            elif (sound and task.inbox_watch_started is None and launched <= task.called_at
+                  and launched <= task.started):
+                owned.append(tool)
+        return tuple(owned), frozenset(mapped)
 
     def _only_unread_stop(self, state, stop):
         """Private evidence for a counted crew handoff. Keep the public tools and queue unknown."""
@@ -7207,6 +7318,25 @@ class ClaudeHarness(Harness):
                    for tool in state.active_tools)
 
     @staticmethod
+    def counted_set_aside(state, counted, registered_call_at):
+        """For the automatic counted decision alone: STATE with the tools its counted projection (_counted_projection,
+        COUNTED) proved the seat's own unfinished background work set aside, its pending tools then the rest's names;
+        (state, None), or (state, why not). The watch whose call is REGISTERED_CALL_AT is never set aside. A tool of
+        one form both owned and not (two shells of one start) is ambiguous and holds."""
+        from collections import Counter
+        if counted is None:
+            return state, "its remaining tools are not proved to be this seat's own background work"
+        projected, owned = counted
+        if projected != state.active_tools or state.open_tool is not None:
+            return state, 'its tools changed between the two readings'
+        have, set_aside = Counter(state.active_tools), Counter(owned)
+        if any(tool.inbox_watch_started == registered_call_at and tool.inbox_watch_started is not None
+               for tool in set_aside) or any(count != have[tool] for tool, count in set_aside.items()):
+            return state, "its remaining tools cannot be told apart from this seat's own background work"
+        kept = tuple(tool for tool in state.active_tools if tool not in set_aside)
+        return replace(state, active_tools=kept, pending_tools=tuple(tool.name for tool in kept)), None
+
+    @staticmethod
     def closed_for_refresh(state: State, version: str | None):
         """The measured writer requires independent proof. Older writers keep the ordinary check."""
         if version != LINKED_VERSION and (version is None or getattr(state, '_refresh_version', None) != version):
@@ -7259,7 +7389,7 @@ class ClaudeHarness(Harness):
     @staticmethod
     def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest,
                              ordinary_input_unknown=False, allow_remote=False, counted_reply=False,
-                             self_turn=None, asked_at=None):
+                             self_turn=None, asked_at=None, earlier=None):
         """A human-owned seat's handoff and report must fall in its own linked native turn."""
         since = datetime.fromisoformat(launch.at)
         report_at = report.at if self_turn is None else asked_at
@@ -7269,7 +7399,8 @@ class ClaudeHarness(Harness):
             snapshot = claude_record.parse(record)
             reader = _Reader.for_snapshot(record, snapshot)
             if self_turn is None:
-                root = _refresh_request_root(snapshot, record, since, handoff.at, matches_request, delivery, reader)
+                root = _refresh_request_root(snapshot, record, since, handoff.at, matches_request, delivery, reader,
+                                             earlier=earlier)
             else:
                 from .compactions import identity
                 at = datetime.fromisoformat(self_turn['input_at'])
@@ -7333,7 +7464,11 @@ class ClaudeHarness(Harness):
                               and task.called_at >= report.at and task.watch is not None
                               and task.watch.exact_acknowledgement]
                 if len(candidates) == 1:
-                    why = watch_rest(reader.background, candidates[0], state, closed_at)
+                    options = {}
+                    if earlier is not None:
+                        options['counted'] = _counted_projection(record, projected or snapshot, reader, state, earlier,
+                                                                 since)
+                    why = watch_rest(reader.background, candidates[0], state, closed_at, **options)
                     return why, ((), ()) if why is not None else positions
             if (state.open_tool is not None or state.active_tools or state.pending_tools != ()
                     and not ClaudeHarness.refresh_tools_at_rest(record, launch, snapshot=projected)):

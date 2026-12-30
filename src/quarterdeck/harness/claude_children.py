@@ -697,6 +697,10 @@ class Children:
         self.unknown = False
         self.tasks = {}  # the last projected task phases, including ended-by-relaunch
         self.added_doubt = True  # whether the last projection added doubt or work of its own (project); unread: True
+        # What the last projection added and why, kept only where the automatic counted decision's own disposable
+        # reading asks (project's SOURCES; owned_agents): each extra tool with its source, its children's records and
+        # whether the projection read anything in doubt. Every other reading keeps None.
+        self.extra_sources = None
 
     def observe(self, row):
         # Retain identities alone. A later duplicate can revoke an earlier pairing on a cached append.
@@ -798,17 +802,20 @@ class Children:
         agent.finished_at = at if notice.kind == 'finished' else None
 
     def project(self, state, background, ignored, title_valid, *, launched_at=None, settled_watches=(), native=False,
-                pair=False, absorbed_calls=()):
+                pair=False, absorbed_calls=(), sources=False):
         """A fresh view: never mutate the root reader's cached tasks or buffered notices.
 
         ``pair``: both tool views from this one reading of the children, (as before, 'ended-native'), so the two
         can never differ in their child paths, leaves, launch, errors or extra work.
+
+        ``sources``: only for the automatic counted decision's own disposable reading, keep what owned_agents reads.
 
         ``added_doubt`` says afterwards whether this projection itself added any doubt or work beside the root's own
         background: True unless it read no child at all, or read every child known with no task, agent work or live
         call of its own. It changes no view, and fails closed."""
         self.tasks = {}
         self.added_doubt = True
+        self.extra_sources = None
         flags = (False, True) if pair else (native,)
 
         def views(source, finish=lambda found: found):
@@ -823,6 +830,8 @@ class Children:
             if not paths and not self.agents and not self.unknown:
                 found = views(background)
                 self.added_doubt = False
+                if sources:
+                    self.extra_sources = (False, (), {})
                 return found
             if self.sessions != {self.record.stem}:
                 return views(background, lambda found: replace(found, pending_tools=None))
@@ -879,6 +888,7 @@ class Children:
                     task.phase, task.terminal, task.latest = 'ended-by-relaunch', 'relaunch', relaunched
         self.tasks = view.tasks
         extra = []
+        origins = [] if sources else None
         associated = set()
         for call, agent in self.agents.items():
             if agent.invalid:
@@ -903,15 +913,57 @@ class Children:
                 settled = settled and (not terminal_times or leaf.ended_at >= max(terminal_times))
             if not settled:
                 extra.append(ActiveTool(agent.name, agent.started))
+                if sources:
+                    origins.append(('agent', call))
         for identity, leaf in leaves.items():
             extra.extend(leaf.live.values())
+            if sources:
+                origins.extend(('live', identity) for _ in leaf.live)
             if (completed or self.binding.measured('child', leaf.version) == LINKED_VERSION) and identity not in associated:
                 unknown = True
             if identity not in associated and (leaf.open is not False or leaf.queued):
                 extra.append(ActiveTool('Agent', leaf.started))
+                if sources:
+                    origins.append(('unassociated', identity))
         found = views(view, lambda projected: replace(
             projected, pending_tools=None if projected.pending_tools is None or unknown else
             projected.pending_tools + tuple(tool.name for tool in extra),
             active_tools=projected.active_tools + tuple(extra)))
         self.added_doubt = bool(unknown or extra or ownership)
+        if sources:
+            self.extra_sources = (bool(unknown or ownership), tuple(zip(extra, origins, strict=True)), leaves)
         return found
+
+    def owned_agents(self, windows, session) -> tuple | None:
+        """For the automatic counted decision alone: the extra tools of the last projection (project), every one an
+        Agent positively owned as the seat's own unfinished background work of one of WINDOWS (an earlier launch of
+        this record, earlier_launches.Proof.windows); None where any extra is not, or the projection read any doubt.
+
+        Owned: its call is an exact root Agent call of SESSION (the main thread's own row, alone in its message), seen
+        once, returned once, with one acknowledged asynchronous launch result naming a child no other call names, both
+        inside the same one window; its child's record is read, known, closed, with no live call, nothing queued and no
+        background task of its own; and no extra comes from anything else. Nothing is claimed ended."""
+        from .. import earlier_launches
+        if self.extra_sources is None or self.sessions != {session}:
+            return None
+        doubt, extras, leaves = self.extra_sources
+        if doubt:
+            return None
+        owned = []
+        for tool, (kind, call) in extras:
+            agent = self.agents.get(call) if kind == 'agent' else None
+            if agent is None or agent.invalid or agent.compacted or agent.fetches is not None:
+                return None  # a live child call, an unassociated child, or an agent in any doubt
+            child = agent.child
+            span = earlier_launches.window(agent.started, windows)
+            leaf = leaves.get(child) if child is not None else None
+            if (agent.call_uuid is None or self.uuids[agent.call_uuid] != 1 or self.calls[call] != 1
+                    or self.returns[call] != 1 or child is None or self.claims[child] != 1
+                    or sum(other.child == child for other in self.agents.values()) != 1
+                    or agent.output is None or agent.acknowledged is None or span is None
+                    or earlier_launches.window(agent.acknowledged, windows) != span
+                    or leaf is None or not leaf.known or leaf.open is not False or leaf.live or leaf.queued
+                    or tool != ActiveTool(agent.name, agent.started)):
+                return None
+            owned.append(tool)
+        return tuple(owned)
