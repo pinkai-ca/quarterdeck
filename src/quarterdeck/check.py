@@ -56,9 +56,13 @@ class UsageCheck(ProbeCheck):
     stage: str
 
 
-class CleanupNotice(Check):
+class Notice(Check):
     def __str__(self) -> str:
         return f'NOTE  {self.name} · {self.detail}'
+
+
+class CleanupNotice(Notice):
+    """A retained cleanup notice beside the check's proof."""
 
 
 def account_question(door: Door) -> str | None:
@@ -124,6 +128,8 @@ def check(ship: Ship, name: str, tmux: Tmux, *, model: str | None = None,
     disposable_lease.admit(ship, "qd check")
     runtime = ship.runtime / 'minimal-checks' if minimal else ship.runtime
     harness = harnesses.get(name)
+    if lent(ship, harness):
+        return [Notice(name, True, LENT)]  # no attempt, so leave the previous outcome alone
     check_outcome.publish(runtime, name, check_outcome.event('unknown', reason='incomplete'))
     version = None
     cleanup_notices: list[str] = []
@@ -139,6 +145,8 @@ def check(ship: Ship, name: str, tmux: Tmux, *, model: str | None = None,
         check_outcome.publish(runtime, name, check_outcome.event('unknown', version, reason),
                               classification=None if interrupted else 'exception')
         raise
+    if any(isinstance(c, Notice) and c.detail == LENT for c in checks):
+        return checks  # neither a version proof nor a failed check
     failures = [c for c in checks if c.passed is False]  # a step not applicable is no failure
     if not checks:
         observed = check_outcome.event('unknown', version, 'unclassified')
@@ -165,8 +173,11 @@ def check(ship: Ship, name: str, tmux: Tmux, *, model: str | None = None,
     return checks
 
 
-def check_pool(ship: Ship, harness) -> tuple[Pool | None, str | None]:
-    """The first compatible subscription or keyless loopback pool, using declaration metadata alone."""
+LENT = 'not checked: its local model is lent to a render'
+
+
+def eligible_pools(ship: Ship, harness):
+    """Compatible subscriptions and keyless loopback pools in declaration order."""
     for pool in ship.pools.values():
         if getattr(pool, 'paid_by_key', None) is not False:
             continue
@@ -176,7 +187,37 @@ def check_pool(ship: Ship, harness) -> tuple[Pool | None, str | None]:
                                            and shipmod.loopback_endpoint(endpoint)):
             continue
         if keyfile.accepts(harness, pool) is None:
-            return pool, None
+            yield pool
+
+
+def lent(ship, harness):
+    """A readable lend of the sole eligible engine. Never infer it from a seat hold."""
+    if not getattr(ship, 'local_engines', ()):
+        return None
+    from . import render_lend
+    try:
+        hold = render_lend.read(ship.runtime)
+    except ShipError:
+        return None
+    if hold is not None:
+        pools = eligible_pools(ship, harness)
+        pool = next(pools, None)
+        if (pool and pool.kind == 'endpoint' and pool.name == hold.binding.name
+                and next(pools, None) is None and any(
+                    e.name == pool.name and e.endpoint == hold.binding.endpoint
+                    and pool.endpoint.rstrip('/') in (e.endpoint, e.endpoint + '/v1')
+                    for e in ship.local_engines)):
+            return hold
+    return None
+
+
+def check_pool(ship: Ship, harness) -> tuple[Pool | None, str | None]:
+    """Do not substitute another pool for a model lent to a render."""
+    if lent(ship, harness):
+        return None, LENT
+    pool = next(eligible_pools(ship, harness), None)
+    if pool is not None:
+        return pool, None
     return None, f'no compatible subscription or local pool is declared for {harness.name}'
 
 
@@ -207,7 +248,9 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
         if model is not None and model != check_model:
             return [ProbeCheck('check model', False, f'{name} checks require {check_model}; no launch', 'model')], None
         model = check_model
-    pool, _ = check_pool(ship, harness)
+    pool, reason = check_pool(ship, harness)
+    if reason == LENT:
+        return [Notice(name, True, LENT)], None
     if pool is None:
         pool, refused = _declared_check_pool(ship, harness)
         if pool is None:

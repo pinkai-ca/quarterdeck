@@ -833,6 +833,14 @@ class Watch:
         def media(card):
             return read_media(current, card, subprocess.run)
 
+        # Once at startup, recover a healthy return interrupted before its check was claimed.
+        from . import daily_render
+        try:
+            origin = current()
+            if origin and origin.local_engines:
+                daily_render.wake(origin)
+        except Exception as error:
+            self.service.log('error', step='daily-render', error=type(error).__name__)
         while not self.stopping.is_set():
             started = self.clock()
             try:

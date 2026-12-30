@@ -287,6 +287,11 @@ def _batch_claim(day, consume=None):
 
 def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None, pool=None,
          claimed_day=None, discovered=None, consume=None, initial_only=False, reviewed_attempt=None, publish=None):
+    if getattr(origin, 'local_engines', ()):
+        from . import check, harness
+        scope = origin if pool is None else replace(origin, pools={pool: origin.pool(pool)})
+        if check.lent(scope, harness.get(release.program)):
+            raise Held(check.LENT)  # before the campaign, day claim or one-use authorization
     names = _cases(cases)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     fixed = measurement_contract is not None

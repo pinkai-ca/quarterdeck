@@ -318,7 +318,8 @@ class Schedule(discovery.Schedule):
 
 
 def _local_contract(ship, release):
-    pool, _ = check.check_pool(ship, OpenCodeHarness())
+    # A temporary lend does not invalidate a receipt or change the declared route.
+    pool = next(check.eligible_pools(ship, OpenCodeHarness()), None)
     if (pool is None or pool.kind != 'endpoint' or pool.paid_by_key
             or release.program != PROGRAM or release.publisher != PUBLISHER or release.route != ROUTE
             or not VERSION.fullmatch(release.version) or release.contract != _contract()

@@ -335,6 +335,10 @@ hold. A cold model load can take longer than the default 300 seconds. If
 `qd render-lend end model --wait 1200`. It resumes from `starting`, checks
 outstanding jobs and waits for health if the engine is already loading.
 Delivery stays on hold until the engine is healthy.
+
+If a program can use only that engine for its nightly check, the report says the model is lent to a
+render. Once the engine returns healthy, the ship tries that check once and sends the desk a separate
+result. A direct `qd check` gives the same note while the card is lent. Only the nightly job queues a check.
 If the declaration changed, restore the original binding first. An unreadable
 hold needs Operations to restore a verified record. Never delete a hold to
 resume work or submit waiting orders again.

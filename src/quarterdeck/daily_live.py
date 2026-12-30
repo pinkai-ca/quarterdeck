@@ -184,8 +184,10 @@ def wall_reason(ship: Ship, program: str, now: datetime) -> str | None:
     from .ledger import Ledger
     from .quota import reset_text
     from .usage_cache import parse
-    from .check import check_pool
-    pool, _ = check_pool(ship, harnesses.get(program))
+    from .check import LENT, check_pool
+    pool, reason = check_pool(ship, harnesses.get(program))
+    if reason == LENT:
+        return reason
     if pool is None:
         return _no_pool_reason(program)
     try:
@@ -531,6 +533,10 @@ def week_used(program: str, runtime: Path) -> str | None:
             f"the turn, {round(after * 100)}% after; whole percents as the program reports them)")
 
 
+class _LentDuringSetup(Exception):
+    """A lend began while making the copy, before any exercise started."""
+
+
 def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
            exercise=None, after_teardown=None, artifact=None, pool_name=None, discovered=False,
            remote_test: str | None = None, remote_test_name: str | None = None, stopped_at=None) -> CheckRun:
@@ -552,7 +558,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     ``stopped_at`` is told the first failure once, before the teardown, as (STAGES code, FAILURE_CLASSES code), so a
     caller's teardown callback can keep it through a cut; the result carries the same pair.
     """
-    from .check import check_pool
+    from .check import LENT, check_pool
 
     adapter = harnesses.get(program)
     def scoped(ship):
@@ -565,7 +571,9 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     if discovered and (exercise is None or artifact is None or pool_name is not None
                        or origin.program_pins.get(program) is None or origin.artifact(program, artifact.sha256)):
         raise ShipError('a discovered candidate needs a fixed exercise, the declared stable pin and its own digest')
-    pool, _ = check_pool(scoped(origin), adapter)
+    pool, reason = check_pool(scoped(origin), adapter)
+    if reason == LENT:
+        return CheckRun(program, 0, '', not_tested=LENT)
     if pool is None:
         return CheckRun(program, None, '', not_tested=_no_pool_reason(program), stopped='no-pool')
     parent = root / f"qd-daily-live-{secrets.token_hex(8)}"
@@ -598,7 +606,10 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         copied = shipmod.load(folder)
         declaration = copied.file.read_text()
         original_layout = shipmod._from_text(declaration, origin.folder)
-        if check_pool(scoped(original_layout), adapter)[0] != pool:
+        confirmed, reason = check_pool(scoped(original_layout), adapter)
+        if reason == LENT:
+            raise _LentDuringSetup
+        if confirmed != pool:
             not_tested = 'the declared check pool changed'
             stage = 'pool-changed'
             raise ShipError(not_tested)
@@ -686,6 +697,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
             if 'not private' in home.values():  # judged before anything runs: nothing runs outside its roots
                 stage = 'home'
                 raise ShipError('its private home was not in place before the check; nothing was run')
+        if getattr(origin, 'local_engines', ()) and check_pool(scoped(origin), adapter)[1] == LENT:
+            raise _LentDuringSetup
         stage = 'check' if exercise is None else 'exercise'
         if exercise is None:
             completed = subprocess.run(
@@ -708,6 +721,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
                 stopped = ('exercise', failure_class(error))
             else:
                 code = 0
+    except _LentDuringSetup:
+        code, not_tested = 0, LENT
     except (OSError, TmuxError, ShipError) as error:
         code = None
         output = _bounded(f"check did not finish: {error}")
@@ -767,6 +782,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
 
 def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRun],
                 history_error: str | None) -> str:
+    from .check import LENT
     lines = [f"Daily live test for {day.date().isoformat()}.", ""]
     if history_error:
         lines.append(f"Readings: {history_error}")
@@ -785,7 +801,8 @@ def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRu
         run = results[choice.program]
         if run.not_tested:
             when = ' tonight' if run.not_tested_tonight else ''
-            lines.append(f'{choice.program}: not tested{when}: {run.not_tested}')
+            note = LENT if run.not_tested == LENT else f'not tested{when}: {run.not_tested}'
+            lines.append(f'{choice.program}: {note}')
             if run.retained:
                 lines.append(f'  retained: {run.retained}')
             continue
@@ -847,32 +864,45 @@ def _checks(ship, moment, now, readings, history_error, runner, scratch, qd):
         readings, history_error = program_use.collect(ship, seats(ship, Tmux.for_ship(ship), False))
         readings = pooled(ship, readings)  # a program no seat runs is read from its pool, not from a seat
     choices = plan(readings, history_error=history_error, day=moment)
-    check = runner or invoke
-    results = {}
-    for choice in choices:
-        if choice.action != "check":
-            continue
-        try:
-            reason = wall_reason(ship, choice.program, now if now is not None else current_time())
-            if reason:
-                results[choice.program] = CheckRun(choice.program, None, '', not_tested=reason)
-                continue
-            with check_capacity.reserve(ship) as reason:
-                if reason:
-                    results[choice.program] = CheckRun(choice.program, None, '', not_tested=reason)
-                    continue
-                # Finding the common repository can take a few seconds. A wall
-                # newly recorded during that work still precedes any launch.
-                reason = wall_reason(ship, choice.program, now if now is not None else current_time())
-                if reason:
-                    results[choice.program] = CheckRun(choice.program, None, '', not_tested=reason)
-                    continue
-                root = ship_root(scratch)
-                results[choice.program] = check(ship, choice.program, root, qd)
-        except Exception as error:  # a stand-in or a copy that raises still has to be reported
-            results[choice.program] = CheckRun(choice.program, None, _bounded(f"check did not finish: {error}"))
+    results = {choice.program: one(ship, choice.program, moment.date(), now=now, runner=runner,
+                                   scratch=scratch, qd=qd)
+               for choice in choices if choice.action == "check"}
     failed = any((item.exit_code != 0 or item.retained) and not item.not_tested for item in results.values())
     return report_body(moment, choices, results, history_error), failed
+
+
+def one(ship, program, day, *, now=None, runner=None, scratch=None, qd=None):
+    """One nightly check, including the same preflights on a deferred attempt."""
+    from . import daily_render
+    from .check import LENT
+
+    def preflight():
+        reason = wall_reason(ship, program, now if now is not None else current_time())
+        if reason == LENT:
+            if daily_render.defer(ship, program, day):
+                return CheckRun(program, 0, '', not_tested=LENT)
+            # A healthy return won the lock. There is no outstanding check to wake.
+            reason = wall_reason(ship, program, now if now is not None else current_time())
+        return CheckRun(program, None, '', not_tested=reason) if reason else None
+
+    try:
+        if skipped := preflight():
+            return skipped
+        with check_capacity.reserve(ship) as reason:
+            if reason:
+                return CheckRun(program, None, '', not_tested=reason)
+            # Finding the common repository can take a few seconds.
+            if skipped := preflight():
+                return skipped
+            run = (runner or invoke)(ship, program, ship_root(scratch), qd)
+            if run.not_tested == LENT and not run.retained and not daily_render.defer(ship, program, day):
+                # The first invocation never started. The lend ended before it could be queued.
+                if skipped := preflight():
+                    return skipped
+                return (runner or invoke)(ship, program, ship_root(scratch), qd)
+            return run
+    except Exception as error:  # a stand-in or a copy that raises still has to be reported
+        return CheckRun(program, None, _bounded(f"check did not finish: {error}"))
 
 
 def installed_qd(ship: Ship) -> str:

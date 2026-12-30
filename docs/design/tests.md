@@ -77,6 +77,20 @@ Before delegating a check, the daily job starts its creator-owned private server
 
 Before making a throwaway or private server, the nightly command chooses the first compatible declared subscription or keyless local pool and consults the originating Ledger for that pool. A direct `qd check` can use a key when the program has no compatible subscription or keyless local pool. A recorded wall defers that program, names the pool and known reset in the desk report, and never falls through to a different paid pool. Unreadable limit evidence also defers without spending. A missing book establishes no recorded wall. These are preflight readings, with no native usage refresh.
 
+When the only eligible pool is a local engine on loan to a render, the nightly report says
+`not checked: its local model is lent to a render`. The check exits successfully without proving a version.
+Only a readable lend on the original ship counts. A missing or unreadable record leaves ordinary selection
+in force. An explicit check gives the same note. Release qualification holds before claiming an attempt
+and keeps its own schedule. Neither picks a substitute pool.
+
+The nightly job records one pending check per program and lend in `runtime/daily-render.json`.
+A healthy return marks it ready before removing the hold. The return command and the engine watch at
+service startup can each wake a separate process. It checks that the hold has cleared and durably removes
+each ready entry under the same lock used for registration and return, before any launch. An interruption
+after this claim can lose that attempt. It cannot spend it again. The check verifies the original pool and
+endpoint, repeats the ordinary wall and capacity checks and sends a separate result to the desk. The day's
+filing and closures stay unchanged. An abandoned initial drain drops its pending entries.
+
 An eligible check reserves one of the test tool's four existing lock files with one nonblocking pass. The lock remains held through the check and cleanup, and every exit closes it. The shared folder comes from the framework repository's Git common directory, including when executing from a linked worktree or an installed copy. No separate budget is created and the framework never imports the test tool. A busy or unavailable budget is reported as not tested, with no waiting, retry, check outcome or broken-program status alarm. Wall and capacity deferrals exit successfully after the desk report; no persistent skip changes next night's ordinary selection. Tests hold all four locks of the real test-tool protocol in a private folder and prove that no runner, copy, scratch or private server is created.
 
 Short-pane geometry, retained unread-paste screens and other runtime delivery diagnostics belong to the [door](door.md), rather than test acceptance claims. Native behavior outside measured fixtures stays unmeasured even when invented geometry frames exercise a diagnostic.

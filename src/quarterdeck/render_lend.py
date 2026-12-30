@@ -383,8 +383,9 @@ class Command:
         self.hold = hold
 
     def release(self):
+        from . import daily_render
         self.current()
-        (self.runtime / FILE).unlink()
+        daily_render.release(self.runtime, self.hold, healthy=True)
 
     def wait(self, stage, ready):
         self.stage = stage
@@ -461,7 +462,8 @@ class Command:
         finally:
             # Only this generation, and only before a stop could have escaped.
             if self.hold.phase == 'draining' and read(self.runtime) == self.hold:
-                (self.runtime / FILE).unlink()
+                from . import daily_render
+                daily_render.release(self.runtime, self.hold, healthy=False)
         self.request('stop', owner)
         self.wait('unit stop and empty card', lambda: self.settled(lambda unit: unit.empty))
         self.save(replace(self.hold, phase='lent'))
@@ -515,7 +517,14 @@ class Command:
                     return self.stop()
                 if not self.hold or self.hold.binding != self.b:
                     raise ShipError('no matching render hold')
-                return self.restore()
+                result = self.restore()
+            from . import daily_render
+            try:
+                daily_render.wake(ship)
+            except (OSError, ShipError, subprocess.SubprocessError):
+                # The engine has already been released. The entry remains ready for service startup.
+                return result + ', deferred daily check could not start'
+            return result
         except ship_locks.Busy:
             raise ShipError('another engine transition is in progress') from None
         except (OSError, ValueError, TypeError, KeyError, TmuxError, subprocess.SubprocessError) as error:
