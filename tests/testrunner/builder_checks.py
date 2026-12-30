@@ -161,40 +161,70 @@ class _Unproved(Exception):
         self.slots = list(slots)
 
 
+class _Unread(Exception):
+    """The first failing slot could not be read at all: admission still calls this unreadable, not unproved. Every
+    failing slot is named, as for _Unproved."""
+
+    def __init__(self, *slots: dict):
+        super().__init__()
+        self.slots = list(slots)
+
+
 def slot_holders(slot) -> dict[int, list[dict]]:
     """Each other run holding a slot, by owner pid, with the seat and lane of each slot it holds. This run's own slots are skipped by their
     open files. A slot is held when /proc/locks or its noted owner's own descriptors show the flock; the kernel may
     skip a /proc/locks line (layout._proc_locks), so absence there alone clears nothing. A note on a slot that neither
-    shows held is stale and holds nothing. A held slot whose holder cannot be proved raises _Unproved."""
+    shows held is stale and holds nothing. Every slot is read; each that fails is named. The first failure decides
+    what is raised: _Unproved for a held slot whose holder cannot be proved, _Unread for a slot that could not be read
+    at all, so that admission judges it as it did when the first failure stopped the read."""
     own = {_key(fd) for fd in slot.held}
     table = layout._flock_files()
     holders = {}
+    failed, first = [], None
     for index, fd in enumerate(slot.fds, 1):
-        key = _key(fd)
-        if key in own:
-            continue
-        raw = os.pread(fd, 4096, 0)
         try:
-            note = json.loads(raw) if raw.strip() else None
-        except ValueError:
-            raise _Unproved(unproved_slot(index, 'unreadable')) from None  # possibly a holder writing its note
-        if note is None:
-            if key in table:
-                raise _Unproved(unproved_slot(index, 'unreadable'))
+            found = _holder(index, fd, own, table)
+        except _Unproved as error:
+            failed += error.slots
+            first = first or _Unproved
             continue
-        if not isinstance(note, dict) or type(note.get('pid')) is not int:
-            raise _Unproved(unproved_slot(index, 'unreadable', note))
-        held = True if key in table else layout._owner_flock(note, key)
-        if held is None and layout._slot_owner(note['pid']) is not None:
-            # a running process that might hold it, and its descriptors cannot say
-            raise _Unproved(unproved_slot(index, 'owner', note))
-        if not held:
-            continue  # a stale note on a free slot
-        if not live_owner(note):
-            raise _Unproved(unproved_slot(index, 'owner', note))
-        holders.setdefault(note['pid'], []).append({'seat': note.get('seat'), 'lane': note.get('lane'),
-                                                    'admitted': note.get('admitted')})
+        except Exception:  # noqa: BLE001 - named by its index alone; the first failure keeps its kind
+            failed.append(unproved_slot(index, 'unreadable'))
+            first = first or _Unread
+            continue
+        if found:
+            pid, entry = found
+            holders.setdefault(pid, []).append(entry)
+    if failed:
+        raise first(*failed)
     return holders
+
+
+def _holder(index, fd, own, table):
+    """One slot: None when it is ours, empty and free, or a stale note on a free slot; else (pid, entry)."""
+    key = _key(fd)
+    if key in own:
+        return None
+    raw = os.pread(fd, 4096, 0)
+    try:
+        note = json.loads(raw) if raw.strip() else None
+    except ValueError:
+        raise _Unproved(unproved_slot(index, 'unreadable')) from None  # possibly a holder writing its note
+    if note is None:
+        if key in table:
+            raise _Unproved(unproved_slot(index, 'unreadable'))
+        return None
+    if not isinstance(note, dict) or type(note.get('pid')) is not int:
+        raise _Unproved(unproved_slot(index, 'unreadable', note))
+    held = True if key in table else layout._owner_flock(note, key)
+    if held is None and layout._slot_owner(note['pid']) is not None:
+        # a running process that might hold it, and its descriptors cannot say
+        raise _Unproved(unproved_slot(index, 'owner', note))
+    if not held:
+        return None  # a stale note on a free slot
+    if not live_owner(note):
+        raise _Unproved(unproved_slot(index, 'owner', note))
+    return note['pid'], {'seat': note.get('seat'), 'lane': note.get('lane'), 'admitted': note.get('admitted')}
 
 
 def _key(fd: int) -> tuple[int, int]:

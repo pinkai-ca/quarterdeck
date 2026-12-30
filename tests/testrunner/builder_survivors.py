@@ -123,8 +123,10 @@ def peer(slot, own, signing_seats):
     fails raises Unproved, which names every such slot with the first condition it fails."""
     try:
         expected = builder_checks.slot_holders(slot)
-    except builder_checks._Unproved as error:
+    except (builder_checks._Unproved, builder_checks._Unread) as error:
         raise Unproved(error.slots) from None
+    except Exception:  # noqa: BLE001 - the lock table or this run's own slots, which no one slot names
+        raise Unproved([builder_checks.unproved_slot(None, 'unreadable')]) from None
     if not slot.held:
         raise Unproved([builder_checks.unproved_slot(None, 'slot count')])
     failed, holders, entries = [], {}, []

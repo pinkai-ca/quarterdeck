@@ -248,6 +248,61 @@ def test_an_unreadable_peer_slot_is_named_without_its_text(end, raw):
     assert 'secret' not in json.dumps(end.result)
 
 
+class FailingRead:
+    """builder_checks' own os, with pread failing on the named descriptors only."""
+
+    def __init__(self, *fds):
+        self.fds = set(fds)
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def pread(self, fd, *args):
+        if fd in self.fds:
+            raise OSError(5, 'synthetic read failure')
+        return os.pread(fd, *args)
+
+
+def broken(end, index, raw=b'{"pid": 2'):
+    fd = end.slot.fds[index - 1]
+    os.pwrite(fd, raw, 0)
+    end.locks.add(builder_checks._key(fd))
+
+
+@pytest.mark.parametrize('failing', [(), (3,), (4,), (3, 4)])
+def test_every_unreadable_first_pass_slot_is_named(end, monkeypatch, failing):
+    """Two first-pass failures are both named, by their own indices, whether the note is broken or the read fails."""
+    for index in (3, 4):
+        broken(end, index)
+    monkeypatch.setattr(builder_checks, 'os', FailingRead(*(end.slot.fds[index - 1] for index in failing)))
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['failures'] == ['slot owners unproved']
+    assert audit['unproved_slots'] == slots((3, 'unreadable', None, None), (4, 'unreadable', None, None))
+    assert 'synthetic' not in json.dumps(end.result)
+
+
+@pytest.mark.parametrize('failing, kind', [((), builder_checks._Unproved), ((4,), builder_checks._Unproved),
+                                           ((3,), builder_checks._Unread), ((3, 4), builder_checks._Unread)])
+def test_admission_judges_the_first_failing_slot_as_before(end, monkeypatch, failing, kind):
+    """Admission reads _Unproved as unproved and anything else as unreadable: the first failing slot decides, as when
+    it stopped the read, and every failing slot is still named."""
+    for index in (3, 4):
+        broken(end, index)
+    monkeypatch.setattr(builder_checks, 'os', FailingRead(*(end.slot.fds[index - 1] for index in failing)))
+    with pytest.raises((builder_checks._Unproved, builder_checks._Unread)) as raised:
+        builder_checks.slot_holders(end.slot)
+    assert type(raised.value) is kind and not issubclass(builder_checks._Unread, builder_checks._Unproved)
+    assert raised.value.slots == slots((3, 'unreadable', None, None), (4, 'unreadable', None, None))
+
+
+def test_a_proved_holder_beside_an_unreadable_slot_still_holds(end, monkeypatch):
+    end.peer(index=3)
+    broken(end, 4)
+    monkeypatch.setattr(builder_checks, 'os', FailingRead(end.slot.fds[3]))
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['unproved_slots'] == slots((4, 'unreadable', None, None))
+
+
 def test_an_empty_held_peer_slot_is_unreadable(end):
     end.locks.add(builder_checks._key(end.slot.fds[3]))
     audit = end.finish()
