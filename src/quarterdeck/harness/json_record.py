@@ -103,6 +103,7 @@ _PASSING = ContextVar('json_record_passing', default=False)
 # record's bytes there.
 _KEPT_BYTES = 128 * 1024 * 1024
 _KEPT_COUNT = 16
+_KEPT_CLAUDE_COUNT = 16  # accounting retains its original, separate projected working set
 _KEEP_ROWS = False
 _TIMESTAMP_TICK_NS = 2_000_000_000  # same conservative local metadata window as the post listing
 _read_lock = RLock()
@@ -249,7 +250,8 @@ def _store(record: Path, entry: _Snapshot, member: bool) -> None:
         return
     projected = entry.retained_cost is not None
     if projected:
-        bound, count = _CLAUDE_CACHE_BYTES, _CLAUDE_CACHE_COUNT
+        bound = _CLAUDE_CACHE_BYTES
+        count = _KEPT_CLAUDE_COUNT if _KEEP_ROWS else _CLAUDE_CACHE_COUNT
     else:
         bound = _KEPT_BYTES if _KEEP_ROWS else _CACHE_BYTES
         count = _KEPT_COUNT if _KEEP_ROWS else _CACHE_COUNT

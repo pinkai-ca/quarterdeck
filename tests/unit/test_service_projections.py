@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import output_limit, person_quiet, service_projections, service_timing, stalled_turn
+from quarterdeck import compaction, output_limit, person_quiet, service_projections, service_timing, stalled_turn
 from quarterdeck.harness import claude, claude_children, claude_record, json_record, record_file
 from quarterdeck.service import Service
 from tests.compaction_shapes import AT, Native
@@ -203,6 +203,102 @@ def test_projection_working_set_survives_passes_until_the_65th_entry(timing, tmp
     assert tick['complete'] == 1
     assert tick['total']['evictions'] == tick['total']['count_only'] == 1
     assert tick['total']['bytes_only'] == tick['total']['both'] == 0
+
+
+def test_accounting_keeps_sixteen_projections_without_sweep_observations(timing, tmp_path):
+    paths = [record(tmp_path, str(i)) for i in range(17)]
+    json_record.keep_rows()
+    assert json_record._CLAUDE_CACHE_BYTES == 1536 * 1024 * 1024
+    assert json_record._KEPT_BYTES == 128 * 1024 * 1024 and json_record._KEPT_COUNT == 16
+    with timing.measure('pass'):
+        with timing.measure('compactions'):
+            for path in paths[:16]:
+                assert claude_record.parse(path).retained_cost is not None
+            assert list(json_record._snapshots) == paths[:16]
+        with timing.measure('output_limits'):
+            assert claude_record.parse(paths[16]).retained_cost is not None
+            assert list(json_record._snapshots) == paths[1:]
+            retained = json_record._snapshots[paths[1]]
+        with timing.measure('person_quiet'):
+            assert claude_record.parse(paths[1]) is retained
+        with timing.measure('authentications'):
+            claude_record.parse(paths[0])
+    assert list(json_record._snapshots) == paths[3:] + [paths[1], paths[0]]
+    tick = finished(timing)
+    assert tick['complete'] == 1 and not any(tick['total'].values())
+    assert all(row['completed'] == 1 and not any(row[k] for k in service_projections.COUNTERS)
+               for row in tick['sweeps'].values())
+
+
+def test_parent_capacity_changes_reuse_but_preserves_decisions_and_publications(timing, tmp_path, monkeypatch):
+    # Two groups larger than the old cache. Both take part in compactions, then their own duties.
+    paths = []
+    for index in range(34):
+        name = f'synthetic-{index}'
+        native = Native(tmp_path / (name + '.jsonl'), 'claude', name)
+        if index % 3 == 0:
+            native.compact()
+        native.finish()
+        paths.append(native.path)
+    now = AT + timedelta(hours=1)
+    launched = SimpleNamespace(pane='example', pid=1, at=AT.isoformat(), harness='claude',
+                               resume=None, records_before=(), when=AT)
+
+    def run(capacity):
+        monkeypatch.setattr(json_record, '_CLAUDE_CACHE_COUNT', capacity)
+        json_record._snapshots.clear()
+        runtime = tmp_path / str(capacity)
+        seats = [SimpleNamespace(name=p.stem, record=lambda p=p: p, launched=lambda: launched,
+                                 harness=claude.ClaudeHarness(), spec=SimpleNamespace(harness='claude'),
+                                 trusted=runtime / 'trusted' / p.stem, session=SimpleNamespace(human=i >= 17))
+                 for i, p in enumerate(paths)]
+        crew, people = seats[:17], seats[17:]
+        history, stops, quiet = [], [], []
+        with timing.measure('pass'):
+            with timing.measure('compactions'):
+                for i, seat in enumerate(seats):
+                    reading = seat.harness.compactions(seat.record())
+                    assert reading.reason is None and reading.count == int(i % 3 == 0)
+                    data = dict(compaction.new(), generation=seat.name)
+                    compaction.observe(seat, data, seat.record(), reading, launched)
+                    compaction.save(runtime, seat.name, data)
+                    assert compaction.load(runtime, seat.name) == data
+                    history.append((reading.count, reading.complete, reading.digest, reading.frontier))
+            with timing.measure('output_limits'):
+                for seat in crew:
+                    stop, state = output_limit._stop(seat)
+                    stops.append((stop, state.turn_open, state.ended_at_limit))
+            with timing.measure('person_quiet'):
+                for seat in people:
+                    fact = person_quiet.observe(seat, now)
+                    stall = stalled_turn.observe(seat, now)
+                    assert fact['reason'] is None and stall['open'] is False
+                    assert person_quiet.fact(seat) == fact
+                    assert json.loads((seat.trusted / stalled_turn.FACT).read_text()) == stall
+                    quiet.append((fact, stall))
+            with timing.measure('authentications'):
+                failures = [seat.harness.state(seat.record()).failure for seat in crew]
+        facts = {p.relative_to(runtime): p.read_bytes() for p in runtime.rglob('*') if p.is_file()}
+        assert len(facts) == len(seats) + 2 * len(people)
+        row = publish(timing)
+        projections = row.pop('parent_projections')
+        assert projections['omitted'] == 0 and row['passes'] == 1
+        tick, = projections['ticks']
+        assert tick['complete'] == 1 and tick['total']['distinct'] == len(paths)
+        del row['seconds']
+        for duty in row['duties'].values():
+            for key in ('wall', 'cpu', 'max_wall', 'max_cpu'):
+                del duty[key]
+        return (history, stops, quiet, failures, facts, row), tick['total']
+
+    assert not json_record._KEEP_ROWS and json_record._CLAUDE_CACHE_COUNT == 64
+    old, small = run(16)
+    new, large = run(64)
+    assert old == new
+    assert small['lookups'] == large['lookups'] == 102
+    assert small['evictions'] == small['count_only'] > 0 and large['evictions'] == 0
+    assert small['hits'] < large['hits'] and small['repeat_misses'] > large['repeat_misses'] == 0
+    assert large['misses'] == len(paths)
 
 
 @pytest.mark.parametrize('pressure', ['count', 'byte'])
