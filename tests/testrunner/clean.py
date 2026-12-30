@@ -1,6 +1,7 @@
 """Registration of a change, retirement of a run's scratch, same-change recovery of abandoned runs, ``clean``
 after a change is merged or deliberately dropped, ``keep`` and ``release``. Eligibility comes from
-registration and Git state. Only registered worktrees may hold ignored Python bytecode caches."""
+registration and Git state. Both clean paths may remove ignored Python bytecode caches only when
+``worktree_bytecode`` has recorded them and they are unchanged at removal."""
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
@@ -909,12 +910,15 @@ def unregistered_plan(root: Root, changes: int, args) -> dict:
         if target.branch != name or entry.get('branch') != 'refs/heads/' + name:
             raise Refused('worktree must be on its own matching static branch')
         proof = landed_patch(project, head, main, args.landed)
-    if (gitops.status(path, config=gitops.PINNED_CONFIG) or gitops.gitlinks(path, head)
-            or gitops.tracked_manifest(path, head)['differ']):
+    # Same bytecode record as the registered path, status still on the pinned configuration.
+    # A submodule, a tracked difference, an empty ignored work directory, or any other Git-visible
+    # material still refuses.
+    caches = worktree_bytecode(path, ident, config=gitops.PINNED_CONFIG)
+    if gitops.gitlinks(path, head) or gitops.tracked_manifest(path, head)['differ']:
         raise Refused('unregistered worktree must be clean, including ignored files')
     return {'path': str(path), 'identity': ident, 'admin': str(admin), 'admin_identity': identity(admin.lstat()),
             'head': head, 'tree': target.tree, 'branch': target.branch,
-            'main': main, 'proof': proof}
+            'main': main, 'proof': proof, 'bytecode': caches}
 
 
 def clean_unregistered(root: Root, changes: int, args) -> int:
@@ -932,6 +936,8 @@ def clean_unregistered(root: Root, changes: int, args) -> int:
             if unregistered_plan(root, changes, args) != plan:
                 raise Refused('worktree or landing changed during clean')
             final_count = unused_worktree(Path(plan['path']))
+            require_recorded_bytecode(Path(plan['path']), plan['identity'], plan['bytecode'],
+                                      config=gitops.PINNED_CONFIG)
             gitops.git(root.project, 'worktree', 'remove', plan['path'], config=gitops.PINNED_CONFIG)
             if os.path.lexists(plan['path']) or Path(plan['path']) in gitops.worktrees(root.project):
                 raise Refused('worktree removal incomplete')
@@ -1060,14 +1066,14 @@ def cache_contents(worktree_fd: int, path: Path) -> dict[str, list]:
         return entries
 
 
-def worktree_bytecode(worktree: Path, expected: list) -> dict[str, list]:
+def worktree_bytecode(worktree: Path, expected: list, *, config: tuple = ()) -> dict[str, list]:
     """Record the exact ignored bytecode entries and refuse other Git-visible material."""
     try:
         with open_directories(worktree) as fd:
             if identity(os.fstat(fd)) != expected:
                 raise Refused(f'{worktree} is not the registered worktree (replaced or a link); nothing touched')
             caches, refused = {}, []
-            for code, name in gitops.status(worktree):
+            for code, name in gitops.status(worktree, config=config):
                 path = Path(name)
                 if (code != '!!' or not name.endswith('/') or path.name != '__pycache__'
                         or path.is_absolute() or '..' in path.parts):
@@ -1090,6 +1096,15 @@ def worktree_bytecode(worktree: Path, expected: list) -> dict[str, list]:
     except OSError as error:
         raise Refused(f'{worktree} cannot be opened as the registered worktree ({error.strerror}); '
                       'nothing touched') from None
+
+
+def require_recorded_bytecode(worktree: Path, expected: list, planned: dict, *, config: tuple = ()) -> None:
+    """Recheck the worktree identity and bytecode metadata immediately before removal."""
+    current = worktree_bytecode(worktree, expected, config=config)
+    if current != planned:
+        changed = next(path for path in sorted(current.keys() | planned.keys())
+                       if current.get(path) != planned.get(path))
+        raise Refused(f'{worktree / changed}: ignored bytecode cache changed during clean; nothing touched')
 
 
 def unused_worktree(worktree: Path) -> int:
@@ -1127,12 +1142,7 @@ def perform(project: Path, step: dict, drop: dict | None) -> dict:
     if step['kind'] == 'worktree':
         worktree = Path(step['path'])
         unused_worktree(worktree)
-        planned = step['bytecode']
-        current = worktree_bytecode(worktree, step['identity'])
-        if current != planned:
-            changed = next(path for path in sorted(current.keys() | planned.keys())
-                           if current.get(path) != planned.get(path))
-            raise Refused(f'{worktree / changed}: ignored bytecode cache changed during clean; nothing touched')
+        require_recorded_bytecode(worktree, step['identity'], step['bytecode'])
         # Git removes the validated caches with the worktree and still checks tracked and untracked changes.
         gitops.git(project, 'worktree', 'remove', step['path'])
         if os.path.lexists(step['path']):

@@ -106,14 +106,93 @@ def test_detached_unique_commit(project, capsys):
     refuse(work, command(work), capsys, 'ancestor')
 
 
-@pytest.mark.parametrize('name', ['.gitignore', 'extra', '__pycache__/file.pyc'])
+@pytest.mark.parametrize('name', ['.gitignore', 'extra'])
 def test_all_local_files_hold(project, name, capsys):
     work = linked(project)
     file = work / name
     file.parent.mkdir(exist_ok=True)
     file.write_bytes(b'local')
-    refuse(work, command(work), capsys, 'including ignored')
+    refuse(work, command(work), capsys, 'holds material')
     assert file.read_bytes() == b'local'
+
+
+def cache_file(parent):
+    cache = parent / '__pycache__'
+    cache.mkdir(parents=True)
+    bytecode = cache / 'a.cpython-314.pyc'
+    bytecode.write_bytes(b'synthetic bytecode')
+    return bytecode
+
+
+def test_verified_bytecode_caches_are_retired(project, capsys, monkeypatch):
+    work = linked(project)
+    root_bytecode = cache_file(work)
+    nested_bytecode = cache_file(work / 'src' / 'pkg')
+    seen = []
+    real = clean.gitops.status
+
+    def status(top, *args, **kwargs):
+        seen.append(kwargs.get('config', ()))
+        return real(top, *args, **kwargs)
+
+    monkeypatch.setattr(clean.gitops, 'status', status)
+    assert cli.main(command(work), []) == 0
+    assert 'removed worktree' in capsys.readouterr().out
+    assert not work.exists() and work not in gitops.worktrees(project)
+    assert seen and all(item == gitops.PINNED_CONFIG for item in seen)
+    journal, = (project / '.testruns/retirements').glob('worktree-*.json')
+    record = json.loads(journal.read_text())
+    recorded = {
+        str(root_bytecode.parent.relative_to(work)),
+        str(root_bytecode.relative_to(work)),
+        str(nested_bytecode.parent.relative_to(work)),
+        str(nested_bytecode.relative_to(work)),
+    }
+    assert record['removed'] and set(record['plan']['bytecode']) == recorded
+
+
+def test_a_cache_link_still_refuses(project, capsys):
+    work = linked(project)
+    outside = project / 'keep.txt'
+    outside.write_text('outside')
+    cache = work / '__pycache__'
+    cache.mkdir()
+    (cache / 'a.pyc').symlink_to(outside)
+    refuse(work, command(work), capsys, 'without links')
+    assert outside.read_text() == 'outside' and (cache / 'a.pyc').is_symlink()
+
+
+def test_a_non_pyc_in_a_cache_still_refuses(project, capsys):
+    work = linked(project)
+    bytecode = cache_file(work / 'src' / 'pkg')
+    other = bytecode.with_name('notes.txt')
+    other.write_bytes(b'not bytecode')
+    refuse(work, command(work), capsys, 'notes.txt')
+    assert other.read_bytes() == b'not bytecode' and bytecode.read_bytes() == b'synthetic bytecode'
+
+
+def test_empty_ignored_work_still_refuses(project, capsys):
+    work = linked(project)
+    folder = work / 'work'
+    folder.mkdir()
+    refuse(work, command(work), capsys, '!! work/')
+    assert folder.is_dir() and not any(folder.iterdir())
+
+
+def test_bytecode_changed_between_checks_refuses(project, monkeypatch, capsys):
+    work = linked(project)
+    bytecode = cache_file(work / 'src' / 'pkg')
+    calls = {'n': 0}
+
+    def users(path):
+        calls['n'] += 1
+        if calls['n'] == 2:
+            bytecode.write_bytes(b'changed between checks')
+        return ([], 0)
+
+    monkeypatch.setattr(clean.procs, 'users_of', users)
+    refuse(work, command(work), capsys, 'ignored bytecode cache changed during clean')
+    assert calls['n'] == 2 and bytecode.read_bytes() == b'changed between checks'
 
 
 def test_registration_under_another_name(project, capsys):
