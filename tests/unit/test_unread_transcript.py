@@ -1,10 +1,13 @@
 """A seat's own output on a Codex screen the door cannot read is no sign; a dialog still is (ord-086934). Every frame
 here is generated in the shape Codex draws (history cells above a whole bottom pane); none is a captured screen, and
 no runtime data is kept. The four incidents of 30 December 2026 are each modelled by its shape alone:
-- 09:46, an undo or restore read in the output (its frame was never saved; the later journal frame of 09:47:49 was);
-- 09:56, the paste journal's frame: a sign-in read in the output, under a composer holding the paste;
-- 09:57, the later saved screen of the same pane;
-- 11:07, a numbered list in the output read as a list of choices, with an empty box.
+- first, 09:46: an undo or restore read in the output. Its frame was never saved; the evidence is indirect, the
+  later journal frame of 09:47:49;
+- second, 09:56: a sign-in read in the output, under a composer holding the paste: the paste journal's frame, and the
+  same pane's later save of 09:57;
+- third, 10:47: a sign-in read in the output, under a message the seat was given, with nested items and an empty box.
+  Its frame was not saved; the later save of 10:50:18 shows its shape;
+- fourth, 11:07: a numbered list in the output read as a list of choices, with an empty box.
 """
 
 from __future__ import annotations
@@ -42,11 +45,27 @@ def frame(history, *, composer='› ', draft=(), status=STATUS, footer=FOOTERS[0
     return '\n'.join([*history, '', ACTIVITY, '', composer, *draft, '', status, footer]) + '\n'
 
 
+GIVEN = ['• I ran the generated check.',
+         '    ▸ ran 1 commands',
+         '',
+         '› qd > report from generated-seat · rep-generated · re ord-generated',
+         '  status: the generated fresh start failed twice, and each try asked for a sign-in again.',
+         '',
+         '  Notes:',
+         '',
+         '  • a log in prompt did not appear; the api key was never read',
+         '  • the generated parser guidance says to authenticate only once',
+         '',
+         '    ▸ ran 2 commands']
+PLACEHOLDER = '› Ask Codex to do anything'
+
 CASES = {
-    'undo at 09:46': frame(UNDO),
-    'sign-in at 09:56 under the paste': frame(SIGN_IN, composer=PASTED),
-    'sign-in at 09:57, the later screen': frame(SIGN_IN, composer=PASTED, footer=FOOTERS[0]),
-    'numbered list at 11:07, empty box': frame(LIST, footer=FOOTERS[1]),
+    'first, 09:46 undo (indirect: the 09:47:49 journal shape)': frame(UNDO),
+    'second, 09:56 sign-in under the paste (journal frame)': frame(SIGN_IN, composer=PASTED),
+    'second, 09:57 later save of the same pane': frame(SIGN_IN, composer=PASTED, footer=FOOTERS[0]),
+    'third, 10:47 sign-in under a given message (10:50:18 later save)': frame(GIVEN, composer=PLACEHOLDER,
+                                                                              footer=FOOTERS[1]),
+    'fourth, 11:07 numbered list, empty box': frame(LIST, footer=FOOTERS[1]),
 }
 
 
@@ -79,9 +98,13 @@ def test_a_list_of_choices_in_the_bottom_pane_still_holds():
     assert unread_screen.sign('codex', approval) == 'choices'
 
 
+def test_a_message_the_seat_was_given_is_its_transcript_too():
+    assert unread_screen.sign('codex', frame(['› Sign in to continue', '  and log in again later', *LIST])) is None
+
+
 @pytest.mark.parametrize('where', ['at column 0 above the composer', 'above the first cell on the frame',
                                    'below the composer', 'in a draft the status row does not close',
-                                   'in a user message', 'with no status row'])
+                                   'with no status row'])
 def test_a_row_whose_place_is_not_proved_is_read_as_before(where):
     sign = 'Sign in to continue'
     if where == 'at column 0 above the composer':
@@ -92,8 +115,6 @@ def test_a_row_whose_place_is_not_proved_is_read_as_before(where):
         text = frame(LIST, footer='  ' + sign)
     elif where == 'in a draft the status row does not close':
         text = frame(SIGN_IN, draft=['  more draft'], status='  an unmeasured row', footer=FOOTERS[0])
-    elif where == 'in a user message':
-        text = frame(['› ' + sign, *LIST])
     else:
         text = '\n'.join([*SIGN_IN, '', ACTIVITY, '', '› ', '', '  an unmeasured row']) + '\n'
     assert unread_screen.sign('codex', text) == 'sign-in'
@@ -109,7 +130,7 @@ def test_only_codex_has_measured_transcript_rows():
 
 
 def test_the_choice_rows_of_a_list_in_the_output_leave_no_list_mark():
-    assert unread_screen.list_mark('codex', CASES['numbered list at 11:07, empty box']) is None
+    assert unread_screen.list_mark('codex', CASES['fourth, 11:07 numbered list, empty box']) is None
 
 
 # -- at the door: the check comes before any paste, on the same reading -----------------------------------------------

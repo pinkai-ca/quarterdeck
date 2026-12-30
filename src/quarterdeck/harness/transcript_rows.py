@@ -15,10 +15,12 @@ the morning of 30 December 2026):
   (capabilities.own_rows). An approval, a list
   of choices, a sign-in or any other view the bottom pane shows in the composer's place breaks this: no row is then
   confirmed.
-- Above the composer, a history cell starts at column 0 with '• ': an agent message, a command it ran, its working
-  row. Its later rows, wrapped text, a list, a command and its output, are indented by at least two spaces. A row
-  that starts at column 0 with anything else, a user's message among them, ends the cell and is not confirmed, and
-  neither is any row above the first cell on the frame, whose cell may have begun off the screen.
+- Above the composer, a history cell starts at column 0 with '• ' (an agent message, a command it ran, its working
+  row) or with '› ' (a message the seat was given, drawn as its own cell above the composer: since a view in the
+  composer's place breaks the proof above, every such row above a proven composer is history). Its later rows,
+  wrapped text, a list and its nested items, a command and its output, are indented by at least two spaces. A row
+  that starts at column 0 with anything else ends the cell and is not confirmed, and neither is any row above the
+  first cell on the frame, whose cell may have begun off the screen.
 
 Only those cell rows are confirmed. The composer row itself and every row below it are read as before.
 """
@@ -55,8 +57,8 @@ def codex_rows(lines: list[str], own: set[int]) -> set[int]:
     rows, open_cell = set(), False
     for index in range(composer):
         line = lines[index]
-        if line.startswith(BULLET):
-            open_cell = True
+        if line.startswith(BULLET) or _composer(line):
+            open_cell = True  # an agent's cell, or a message the seat was given, above the proven composer
         elif not line.strip():
             continue  # a blank row inside or between cells holds no sign
         elif not line.startswith(INDENT):
