@@ -1,0 +1,336 @@
+"""``clean``, ``keep`` and ``release`` hold for the marker named by ``work/builder-site.json``.
+
+The site in these fixtures is a local symlink, as a project links its private config. Nothing here touches a
+real project site. A missing site is a standalone project. ``clean --signing`` is the only way through, and
+only for a seat the site names.
+"""
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from tests.testrunner import clean, cli, gitops, layout, owned, procs
+
+RUN = '20000101-000000-aaaa'
+
+
+def commit(top, name, content):
+    (top / name).write_bytes(content)
+    gitops.git(top, 'add', name)
+    gitops.git(top, '-c', 'user.name=fixture', '-c', 'user.email=test@example.org', 'commit', '-m', name)
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    gitops.git(tmp_path, 'init', '-b', 'main')
+    commit(tmp_path, '.gitignore', b'work/\n.testruns/\n__pycache__/\n')
+    layout.Root(tmp_path).close()
+    monkeypatch.setattr(clean.procs, 'users_of', lambda folder: ([], 0))
+    return tmp_path
+
+
+def worktree(project, detached=True):
+    work = project / 'work' / 'fixture'
+    gitops.git(project, 'worktree', 'add', *(['--detach'] if detached else ['-b', 'fixture']), str(work))
+    return work
+
+
+def unregistered(work):
+    return ['clean', '--change', work.name, '--unregistered', gitops.resolve(work).head]
+
+
+def site_text(marker: Path, seats=('signer',)) -> bytes:
+    facts = {'ship_runtime': str(marker.parent / 'runtime'), 'landing_window': str(marker),
+             'comparison_lock': str(marker.parent / 'compare.lock'), 'signing_seats': list(seats),
+             'render_marker': str(marker.parent / 'render'), 'render_processes': ['render']}
+    return (json.dumps(facts) + '\n').encode()
+
+
+def link_site(project, raw: bytes) -> Path:
+    """A relative symlink at the automatic site path, followed to this project's own file."""
+    target = project / 'site.json'
+    target.write_bytes(raw)
+    link = project / 'work' / 'builder-site.json'
+    link.parent.mkdir(exist_ok=True)
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(Path('..') / 'site.json')
+    return target
+
+
+def refuse(argv, capsys, reason):
+    assert cli.main(argv, []) == 2
+    err = capsys.readouterr().err
+    assert reason in err
+    return err
+
+
+def plant(monkeypatch, action):
+    """Run ``action`` at the start of the under-lock recheck, then read the window again."""
+    original = clean.LandingHold.recheck
+
+    def wrapped(self):
+        action()
+        return original(self)
+
+    monkeypatch.setattr(clean.LandingHold, 'recheck', wrapped)
+
+
+def register(project, work, change='fixture'):
+    root = layout.Root(project)
+    try:
+        fd = root.child(layout.CHANGES)
+        try:
+            layout.write_json(fd, change + '.json', {
+                'change': change, 'branch': change, 'worktree': str(work),
+                'worktree_identity': list(layout.identity(work.lstat())),
+                'runs': [], 'drop': None, 'retired': None})
+        finally:
+            os.close(fd)
+    finally:
+        root.close()
+
+
+def recorded(project, run, change):
+    root = layout.Root(project)
+    try:
+        fd = root.child(layout.RUNS, run)
+        try:
+            state = {'run': run, 'change': change, 'scratch': layout.identity(os.fstat(fd)),
+                     'owner': owned.mark(fd), 'boot': procs.boot_id(), 'groups': []}
+            layout.write_json(fd, 'state.json', state)
+        finally:
+            os.close(fd)
+        results = root.child(layout.RESULTS, run)
+        try:
+            layout.write_json(results, 'result.json', {'run': run, 'outcome': {'status': 'passed'}})
+        finally:
+            os.close(results)
+        return root.path / layout.RUNS / run
+    finally:
+        root.close()
+
+
+def kept_note(project, run):
+    return project / '.testruns' / layout.KEEPS / f'{run}.json'
+
+
+def test_a_missing_site_does_not_consult_a_decoy_marker(project, capsys):
+    work = worktree(project)
+    decoy = project / 'landing.window'
+    decoy.write_text('open\n')
+    assert cli.main(unregistered(work), []) == 0
+    assert not work.exists() and decoy.read_text() == 'open\n'
+    assert 'landing window' not in capsys.readouterr().err
+
+
+def test_a_closed_window_still_cleans(project, capsys):
+    work = worktree(project)
+    link_site(project, site_text(project / 'landing.window'))
+    assert cli.main(unregistered(work), []) == 0
+    assert not work.exists()
+    assert 'landing window' not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('raw,reason', [
+    (None, 'landing site cannot be read'),
+    (b'{', 'landing site cannot be read'),
+    (b'{}', 'must name every site fact'),
+])
+def test_a_present_but_unusable_site_refuses_and_removes_nothing(project, capsys, raw, reason):
+    work = worktree(project)
+    if raw is None:
+        link = project / 'work' / 'builder-site.json'
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(Path('..') / 'missing-site.json')
+    else:
+        link_site(project, raw)
+    refuse(unregistered(work), capsys, reason)
+    assert work.is_dir() and work in gitops.worktrees(project)
+
+
+def test_an_unreadable_site_refuses(project, capsys):
+    work = worktree(project)
+    target = link_site(project, site_text(project / 'landing.window'))
+    target.chmod(0)
+    try:
+        refuse(unregistered(work), capsys, f'{project / "work" / "builder-site.json"}: landing site cannot be read')
+        assert work.is_dir()
+    finally:
+        target.chmod(0o644)
+
+
+def test_an_unreadable_marker_refuses(project, capsys):
+    work = worktree(project)
+    sealed = project / 'sealed'
+    sealed.mkdir()
+    marker = sealed / 'landing.window'
+    marker.write_text('open\n')
+    link_site(project, site_text(marker))
+    sealed.chmod(0)
+    try:
+        refuse(unregistered(work), capsys, f'{marker}: landing window cannot be read')
+        assert work.is_dir()
+    finally:
+        sealed.chmod(0o700)
+
+
+def test_a_marker_at_entry_refuses_clean_and_names_it(project, capsys):
+    work = worktree(project)
+    marker = project / 'landing.window'
+    marker.write_text('open\n')
+    link_site(project, site_text(marker))
+    refuse(unregistered(work), capsys, f'{marker}: a landing window is open')
+    assert work.is_dir() and work in gitops.worktrees(project)
+    assert not list((project / '.testruns' / 'retirements').glob('worktree-*.json'))
+
+
+def test_a_marker_appearing_under_the_lock_removes_nothing(project, monkeypatch, capsys):
+    work = worktree(project)
+    marker = project / 'landing.window'
+    link_site(project, site_text(marker))
+    plant(monkeypatch, lambda: marker.write_text('open\n'))
+    refuse(unregistered(work), capsys, f'{marker}: a landing window is open')
+    assert work.is_dir() and work in gitops.worktrees(project)
+
+
+def test_a_site_that_appears_under_the_lock_removes_nothing(project, monkeypatch, capsys):
+    work = worktree(project)
+    plant(monkeypatch, lambda: link_site(project, site_text(project / 'landing.window')))
+    refuse(unregistered(work), capsys, 'landing site changed since entry')
+    assert work.is_dir()
+
+
+def test_a_site_changed_under_the_lock_removes_nothing(project, monkeypatch, capsys):
+    work = worktree(project)
+    target = link_site(project, site_text(project / 'landing.window'))
+    plant(monkeypatch, lambda: target.write_bytes(target.read_bytes().replace(b'signer', b'otherx')))
+    refuse(unregistered(work), capsys, f'{project / "work" / "builder-site.json"}: landing site changed since entry')
+    assert work.is_dir() and target.read_bytes().count(b'otherx') == 1
+
+
+def test_abandoned_scratch_is_left_when_the_marker_appears_under_the_lock(project, monkeypatch, capsys):
+    work = worktree(project, detached=False)
+    register(project, work)
+    scratch = recorded(project, RUN, 'fixture')
+    marker = project / 'landing.window'
+    link_site(project, site_text(marker))
+    plant(monkeypatch, lambda: marker.write_text('open\n'))
+    refuse(['clean', '--change', 'fixture'], capsys, f'{marker}: a landing window is open')
+    assert scratch.is_dir() and work.is_dir()
+    assert gitops.git(project, 'rev-parse', '--verify', 'refs/heads/fixture')
+
+
+def test_a_marker_that_appears_before_the_branch_delete_leaves_the_branch(project, monkeypatch, capsys):
+    work = worktree(project, detached=False)
+    register(project, work)
+    marker = project / 'landing.window'
+    link_site(project, site_text(marker))
+    seen = {'n': 0}
+
+    def on_second():
+        seen['n'] += 1
+        if seen['n'] == 2:
+            marker.write_text('open\n')
+
+    plant(monkeypatch, on_second)
+    refuse(['clean', '--change', 'fixture'], capsys, f'{marker}: a landing window is open')
+    assert not work.exists()
+    assert gitops.git(project, 'rev-parse', '--verify', 'refs/heads/fixture')
+    record = json.loads((project / '.testruns' / 'changes' / 'fixture.json').read_text())
+    assert record['retired'] is None
+
+
+def test_keep_and_release_refuse_a_marker_at_entry(project, capsys):
+    scratch = recorded(project, RUN, 'fixture')
+    assert cli.main(['keep', RUN, '--reason', 'synthetic'], []) == 0
+    marker = project / 'landing.window'
+    marker.write_text('open\n')
+    link_site(project, site_text(marker))
+    refuse(['release', RUN], capsys, f'{marker}: a landing window is open')
+    assert scratch.is_dir() and kept_note(project, RUN).is_file()
+    other = recorded(project, '20000101-000000-bbbb', 'fixture')
+    refuse(['keep', '20000101-000000-bbbb', '--reason', 'synthetic'], capsys, f'{marker}: a landing window is open')
+    assert other.is_dir() and not kept_note(project, '20000101-000000-bbbb').exists()
+
+
+def test_keep_and_release_leave_scratch_when_the_marker_appears_under_the_lock(project, monkeypatch, capsys):
+    scratch = recorded(project, RUN, 'fixture')
+    assert cli.main(['keep', RUN, '--reason', 'synthetic'], []) == 0
+    marker = project / 'landing.window'
+    link_site(project, site_text(marker))
+    plant(monkeypatch, lambda: marker.write_text('open\n'))
+    refuse(['release', RUN], capsys, f'{marker}: a landing window is open')
+    assert scratch.is_dir() and kept_note(project, RUN).is_file()
+    marker.unlink()
+    other = '20000101-000000-bbbb'
+    other_scratch = recorded(project, other, 'fixture')
+    refuse(['keep', other, '--reason', 'synthetic'], capsys, f'{marker}: a landing window is open')
+    assert other_scratch.is_dir() and not kept_note(project, other).exists()
+
+
+@pytest.mark.parametrize('open_window', [False, True])
+def test_a_named_signing_seat_may_clean(project, monkeypatch, capsys, open_window):
+    work = worktree(project)
+    marker = project / 'landing.window'
+    if open_window:
+        marker.write_text('open\n')
+    link_site(project, site_text(marker))
+    monkeypatch.setenv('QD_SEAT', 'signer')
+    assert cli.main([*unregistered(work), '--signing'], []) == 0
+    assert not work.exists()
+    assert 'landing window' not in capsys.readouterr().err
+
+
+def test_signing_refuses_when_the_marker_changes_under_the_lock(project, monkeypatch, capsys):
+    work = worktree(project)
+    marker = project / 'landing.window'
+    marker.write_text('open\n')
+    link_site(project, site_text(marker))
+    monkeypatch.setenv('QD_SEAT', 'signer')
+    plant(monkeypatch, marker.unlink)
+    refuse([*unregistered(work), '--signing'], capsys, f'{marker}: landing window changed since entry')
+    assert work.is_dir()
+
+
+@pytest.mark.parametrize('seat', [None, 'stranger'])
+def test_signing_refuses_an_unconfigured_seat_with_the_window_closed(project, monkeypatch, capsys, seat):
+    work = worktree(project)
+    link_site(project, site_text(project / 'landing.window'))
+    if seat is None:
+        monkeypatch.delenv('QD_SEAT', raising=False)
+    else:
+        monkeypatch.setenv('QD_SEAT', seat)
+    refuse([*unregistered(work), '--signing'], capsys, 'clean --signing is only for a seat named by the landing site')
+    assert work.is_dir()
+
+
+def test_signing_refuses_a_standalone_project_with_the_window_closed(project, monkeypatch, capsys):
+    work = worktree(project)
+    monkeypatch.setenv('QD_SEAT', 'signer')
+    refuse([*unregistered(work), '--signing'], capsys,
+           f'{project / "work" / "builder-site.json"}: clean --signing needs the landing site')
+    assert work.is_dir()
+
+
+@pytest.mark.parametrize('argv', [
+    ['keep', RUN, '--reason', 'synthetic', '--signing'],
+    ['release', RUN, '--signing'],
+    ['retire', RUN, '--signing'],
+])
+def test_keep_release_and_retire_reject_the_signing_flag(project, argv):
+    with pytest.raises(SystemExit) as raised:
+        cli.main(argv, [])
+    assert raised.value.code == 2
+
+
+def test_retire_is_not_held_by_an_open_window(project, capsys):
+    scratch = recorded(project, RUN, 'fixture')
+    marker = project / 'landing.window'
+    marker.write_text('open\n')
+    link_site(project, site_text(marker))
+    assert cli.main(['retire', RUN], []) == 0
+    assert not scratch.exists()
+    assert 'landing window' not in capsys.readouterr().err

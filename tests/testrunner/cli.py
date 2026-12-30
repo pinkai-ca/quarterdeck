@@ -122,6 +122,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--drop', action='store_true', help='discard the unmerged branch; needs --reason')
     p.add_argument('--reason', help='why the change is dropped')
     p.add_argument('--wait', type=float, default=0.0, help='seconds to wait for a busy slot')
+    p.add_argument('--signing', action='store_true',
+                   help='clean during an open landing window when QD_SEAT is named by the landing site')
     p = verbs.add_parser('keep', help='keep one run\'s scratch past its end and its change\'s clean')
     p.add_argument('run', help='the run id')
     p.add_argument('--reason', required=True, help='why it is kept')

@@ -1,12 +1,19 @@
 """Registration of a change, retirement of a run's scratch, same-change recovery of abandoned runs, ``clean``
 after a change is merged or deliberately dropped, ``keep`` and ``release``. Eligibility comes from
 registration and Git state. Both clean paths may remove ignored Python bytecode caches only when
-``worktree_bytecode`` has recorded them and they are unchanged at removal."""
+``worktree_bytecode`` has recorded them and they are unchanged at removal.
+
+``clean``, ``keep`` and ``release`` refuse while the marker named by the project's landing site is present.
+The site is ``work/builder-site.json``: absent means a standalone project, and present but broken, invalid or
+unreadable refuses. The same facts are read again under the lock immediately before a removal or a keep note.
+``clean --signing`` is the only way through a window, and only when ``QD_SEAT`` is named by that site. The
+signing run's own recovery is unchanged, and ``retire`` does not consult the window."""
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -15,7 +22,8 @@ import stat
 import sys
 import time
 
-from . import evidence, gitops, layout, owned, procs, report, resources, services, sessions, scratch as storage
+from . import (builder_checks, evidence, gitops, layout, owned, procs, report, resources, services, sessions,
+               scratch as storage)
 from .layout import (CHANGES, DIRECTORY, KEEPS, RESULTS, RETIREMENTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, RunBusy, Slot, change_file,
                      identity, read_json, run_active, run_name, write_json)
 
@@ -279,6 +287,9 @@ def retire(args, *, releasing=False) -> int:
         raise Refused(str(error)) from error
     run = run_name(args.run)
     project = gitops.resolve(Path.cwd()).project
+    # Release consults the landing window before it takes a slot. Retire does not: it is not one of the
+    # three verbs the window holds, and a crashed run's own cleanup must stay available.
+    landing = LandingHold.enter(project, signing=False) if releasing else None
     root = Root(project, create=False)
     slot = Slot(root)
     acquired = False
@@ -291,7 +302,7 @@ def retire(args, *, releasing=False) -> int:
         with timer.alarm(FINALIZATION_SECONDS, timer.on_finalization_timeout):
             if not releasing:
                 reservations(root, release=True, exclude=run)
-            return retire_within(root, run, releasing=releasing)
+            return retire_within(root, run, releasing=releasing, landing=landing)
     except FinalizationTimeout:
         where = root.path / RESULTS / run
         try:
@@ -313,13 +324,15 @@ def retire(args, *, releasing=False) -> int:
         root.close()
 
 
-def retire_within(root: Root, run: str, *, releasing=False) -> int:
+def retire_within(root: Root, run: str, *, releasing=False, landing: 'LandingHold | None' = None) -> int:
     try:
         guard = RunGuard(root, run)
     except FileNotFoundError:
         raise Refused(f'run {run}: no recorded result directory; nothing removed') from None
     try:
         guard.acquire()
+        if landing is not None:
+            landing.recheck()
         try:
             if line := reconcile(root, guard, release=True):
                 print(line)
@@ -333,12 +346,12 @@ def retire_within(root: Root, run: str, *, releasing=False) -> int:
         except OSError as error:
             raise Refused(f'run {run}: reservation held ({error})') from None
         # A refusal of the paths themselves keeps its own words, as retirement refused them before.
-        return _retire_within(root, run, releasing=releasing)
+        return _retire_within(root, run, releasing=releasing, landing=landing)
     finally:
         guard.release()
 
 
-def _retire_within(root: Root, run: str, *, releasing=False) -> int:
+def _retire_within(root: Root, run: str, *, releasing=False, landing: 'LandingHold | None' = None) -> int:
     where = storage.path(root, run)
     results = runs = scratch = lock = keeps_fd = None
     try:
@@ -396,6 +409,8 @@ def _retire_within(root: Root, run: str, *, releasing=False) -> int:
                         else:
                             raise Refused(f'{name}: recovery metadata remains without ownership; held')
                     if releasing:
+                        if landing is not None:
+                            landing.recheck()
                         owned.unlink_file(keeps_fd, run + '.json', root.path / KEEPS / (run + '.json'))
                     print(f'run {run}: already retired; first result/report/failures retained')
                     return 0
@@ -422,6 +437,8 @@ def _retire_within(root: Root, run: str, *, releasing=False) -> int:
             if lock is None:
                 raise Refused(f'{where}: run lock is held; nothing removed')
         require_gone(state, where)
+        if releasing and landing is not None:
+            landing.recheck()
         record(root, run, state)
         finish_abandoned(root, run, state, scratch_fd=scratch)
         cleanup = retire_run(root, runs, run, state, releasing=releasing)
@@ -430,6 +447,8 @@ def _retire_within(root: Root, run: str, *, releasing=False) -> int:
         if releasing and cleanup['outcome'] == 'complete':
             # Completion precedes releasing the keep. A partial cleanup retains its note and
             # ownership proof so that the same explicit command can retry it.
+            if landing is not None:
+                landing.recheck()
             owned.unlink_file(keeps_fd, run + '.json', root.path / KEEPS / (run + '.json'))
         retirement_result(root, run, cleanup)
         action = 'release' if releasing else 'retirement'
@@ -616,7 +635,7 @@ def reservations(root, *, release=False, exclude=None):
             print(f'run {run}: reservation held ({error})')
 
 
-def recover(root: Root, change: str | None) -> list[str]:
+def recover(root: Root, change: str | None, *, landing: 'LandingHold | None' = None) -> list[str]:
     """Reconcile promises for all runs. Only this change's abandoned runs can have scratch removed."""
     lines = []
     runs_fd = root.child(RUNS)
@@ -640,6 +659,8 @@ def recover(root: Root, change: str | None) -> list[str]:
                     continue
                 if name in pending:
                     try:
+                        if landing is not None:
+                            landing.recheck()
                         if line := reconcile(root, guard, release=True):
                             lines.append(line)
                     except ReservationLive as error:
@@ -652,6 +673,8 @@ def recover(root: Root, change: str | None) -> list[str]:
                         lines.append(f'runs/{name}: left alone (reservation held: {error})')
                         continue
                     except Refused as error:
+                        if isinstance(error, LandingRefused):
+                            raise
                         lines.append(f'runs/{name}: left alone ({error})')  # the paths themselves, as before
                         continue
                 try:
@@ -675,6 +698,8 @@ def recover(root: Root, change: str | None) -> list[str]:
                         except Refused as refused:
                             lines.append(f'run {name}: left alone ({refused})')
                             continue
+                        if landing is not None:
+                            landing.recheck()
                         finish_abandoned(root, name, state)
                         cleanup = retire_run(root, runs_fd, name, state)
                         retirement_result(root, name, cleanup)
@@ -685,6 +710,8 @@ def recover(root: Root, change: str | None) -> list[str]:
                         lines.append(f"run {name}: no scratch or ownership record; locator left alone")
                     continue
                 except Refused as refused:
+                    if isinstance(refused, LandingRefused):
+                        raise
                     lines.append(f'runs/{name}: left alone ({refused})')
                     continue
                 try:
@@ -710,6 +737,8 @@ def recover(root: Root, change: str | None) -> list[str]:
                         except Refused as refused:
                             lines.append(f'run {name}: left alone ({refused})')
                             continue
+                        if landing is not None:
+                            landing.recheck()
                         lines.append(f'recovering abandoned run {name} of change {change}: removing '
                                      f'{storage.path(root, name)} {state["scratch"]} and Git admin {state.get("admin")}')
                         finish_abandoned(root, name, state)
@@ -921,7 +950,130 @@ def unregistered_plan(root: Root, changes: int, args) -> dict:
             'main': main, 'proof': proof, 'bytecode': caches}
 
 
-def clean_unregistered(root: Root, changes: int, args) -> int:
+LANDING_SITE = Path('work') / 'builder-site.json'
+
+
+class LandingRefused(Refused):
+    """A landing-window refusal. It aborts the command; recovery must not record it as one run left alone."""
+
+
+def _stamp(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _plain(value) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _site_facts(path: Path, raw: bytes) -> dict:
+    """The same shape as ``builder_checks.site``, named as this command's landing site rather than a builder admission."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise LandingRefused(f'{path}: landing site cannot be read') from None
+    keys, lists = builder_checks.KEYS, builder_checks.LISTS
+    if (not isinstance(data, dict) or set(data) != set(keys)
+            or not all(_plain(data[key]) for key in keys if key not in lists)
+            or not all(isinstance(data[key], list) and data[key] and all(map(_plain, data[key])) for key in lists)):
+        raise LandingRefused(f'{path}: landing site must name every site fact: ' + ', '.join(keys))
+    return data
+
+
+def read_landing(project: Path):
+    """One read of the project's landing site. ``None`` when the path is absent (a standalone project)."""
+    path = project / LANDING_SITE
+    try:
+        link = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise LandingRefused(f'{path}: landing site cannot be read ({error.strerror})') from None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError as error:
+        raise LandingRefused(f'{path}: landing site cannot be read ({error.strerror})') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise LandingRefused(f'{path}: landing site cannot be read')
+        raw = bytearray()
+        while block := os.read(fd, 65536):
+            raw += block
+    finally:
+        os.close(fd)
+    return _stamp(link), _stamp(info), bytes(raw), _site_facts(path, bytes(raw))
+
+
+def _marker(path: str) -> tuple[str, tuple | None]:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return path, None
+    except OSError as error:
+        raise LandingRefused(f'{path}: landing window cannot be read ({error.strerror})') from None
+    return path, _stamp(info)
+
+
+class LandingHold:
+    """The landing site and marker as ``clean``, ``keep`` or ``release`` saw them at entry.
+
+    Checked again under the slot and the verb's lock immediately before a removal or a keep note. A missing
+    site stays a standalone project only while it is still missing. ``clean --signing`` may remove while the
+    marker it saw is still the same file; keep and release have no such route.
+    """
+
+    def __init__(self, project: Path, observed, *, allowed: bool):
+        self.project = project
+        self.observed = observed
+        self.allowed = allowed
+
+    @classmethod
+    def enter(cls, project: Path, *, signing: bool) -> 'LandingHold':
+        path = project / LANDING_SITE
+        observed = read_landing(project)
+        if observed is None:
+            if signing:
+                raise LandingRefused(f'{path}: clean --signing needs the landing site')
+            return cls(project, None, allowed=False)
+        _link, _followed, _raw, facts = observed
+        allowed = False
+        if signing:
+            seat = os.environ.get('QD_SEAT')
+            if not isinstance(seat, str) or not seat or seat not in facts['signing_seats']:
+                raise LandingRefused(f'{path}: clean --signing is only for a seat named by the landing site')
+            allowed = True
+        marker, stamp = _marker(facts['landing_window'])
+        if stamp is not None and not allowed:
+            raise LandingRefused(f'{marker}: a landing window is open')
+        return cls(project, (*observed[:3], marker, stamp), allowed=allowed)
+
+    def recheck(self) -> None:
+        path = self.project / LANDING_SITE
+        observed = read_landing(self.project)
+        if self.observed is None:
+            if observed is not None:
+                raise LandingRefused(f'{path}: landing site changed since entry')
+            return
+        if observed is None:
+            raise LandingRefused(f'{path}: landing site changed since entry')
+        link, followed, raw, facts = observed
+        old_link, old_followed, old_raw, old_marker, old_stamp = self.observed
+        if (link, followed, raw) != (old_link, old_followed, old_raw):
+            raise LandingRefused(f'{path}: landing site changed since entry')
+        marker, stamp = _marker(facts['landing_window'])
+        if marker != old_marker:
+            raise LandingRefused(f'{path}: landing site changed since entry')
+        if stamp == old_stamp:
+            # A window already open at entry stays open only for the signing clean that was allowed through it.
+            if stamp is not None and not self.allowed:
+                raise LandingRefused(f'{marker}: a landing window is open')
+            return
+        if stamp is not None and old_stamp is None:
+            raise LandingRefused(f'{marker}: a landing window is open')
+        raise LandingRefused(f'{marker}: landing window changed since entry')
+
+
+def clean_unregistered(root: Root, changes: int, args, landing: LandingHold) -> int:
     """Under all test slots and the registration lock. Never drop a ref or recover scratch."""
     if args.drop or args.reason is not None:
         raise Refused('no drop or reason for an unregistered worktree')
@@ -938,6 +1090,7 @@ def clean_unregistered(root: Root, changes: int, args) -> int:
             final_count = unused_worktree(Path(plan['path']))
             require_recorded_bytecode(Path(plan['path']), plan['identity'], plan['bytecode'],
                                       config=gitops.PINNED_CONFIG)
+            landing.recheck()
             gitops.git(root.project, 'worktree', 'remove', plan['path'], config=gitops.PINNED_CONFIG)
             if os.path.lexists(plan['path']) or Path(plan['path']) in gitops.worktrees(root.project):
                 raise Refused('worktree removal incomplete')
@@ -956,36 +1109,38 @@ def clean(args) -> int:
     if getattr(args, 'landed', None) and not explicit:
         raise Refused('--landed needs --unregistered HEAD')
     project = gitops.resolve(Path.cwd()).project
+    landing = LandingHold.enter(project, signing=bool(getattr(args, 'signing', False)))
     root = Root(project, create=False)
     slot = Slot(root)
     try:
         slot.acquire({'verb': 'clean', 'change': args.change, 'seat': os.environ.get('QD_SEAT')}, args.wait,
                      count=layout.SLOT_COUNT if explicit else 1)
-        return clean_within(root, args)
+        return clean_within(root, args, landing)
     finally:
         slot.release()
         root.close()
 
 
-def clean_within(root: Root, args) -> int:
+def clean_within(root: Root, args, landing: LandingHold) -> int:
     change, project = args.change, root.project
     changes_fd = root.child(CHANGES)
     name = change_file(change)
     try:
         fcntl.flock(changes_fd, fcntl.LOCK_EX)  # exclude registration while this change is retired
         if getattr(args, 'unregistered', None) is not None:
-            return clean_unregistered(root, changes_fd, args)
+            return clean_unregistered(root, changes_fd, args, landing)
         data = read_json(changes_fd, name + '.json', root.path / CHANGES / (name + '.json'))
         if data is None:
             raise Refused(f'change {change} is not registered (no run of it was made by this tool); nothing touched')
         if data.get('retired'):
+            landing.recheck()
             reservations(root, release=True)
             print(f'change {change} was already retired {data["retired"]["at"]}; nothing to do')
             return 0
         branch, worktree = data['branch'], Path(data['worktree'])
         if branch == 'main' or worktree == project:
             raise Refused('main and the project checkout are never cleaned')
-        for line in recover(root, change):
+        for line in recover(root, change, landing=landing):
             print(line)
         leftover = [run['run'] for run in data['runs'] if run_active(root, run['run']) or ((storage.path(root, run['run'])).exists()
                     and not kept(root, run['run']))]
@@ -1016,7 +1171,7 @@ def clean_within(root: Root, args) -> int:
               f'cleaning {change}: worktree and branch already gone')
         done = []
         for step in plan:
-            done.append(perform(project, step, drop))
+            done.append(perform(project, step, drop, landing=landing))
             write_json(changes_fd, journal, {'change': change, 'started': now(), 'plan': plan, 'drop': drop,
                                              'merged': merged, 'done': done})
         data['retired'] = {'at': now(), 'merged': merged, 'dropped': bool(drop), 'removed': done}
@@ -1138,11 +1293,13 @@ def eligible(project: Path, worktree: Path, data: dict, branch: str, tip: str | 
     return plan
 
 
-def perform(project: Path, step: dict, drop: dict | None) -> dict:
+def perform(project: Path, step: dict, drop: dict | None, *, landing: LandingHold | None = None) -> dict:
     if step['kind'] == 'worktree':
         worktree = Path(step['path'])
         unused_worktree(worktree)
         require_recorded_bytecode(worktree, step['identity'], step['bytecode'])
+        if landing is not None:
+            landing.recheck()
         # Git removes the validated caches with the worktree and still checks tracked and untracked changes.
         gitops.git(project, 'worktree', 'remove', step['path'])
         if os.path.lexists(step['path']):
@@ -1154,9 +1311,13 @@ def perform(project: Path, step: dict, drop: dict | None) -> dict:
     if drop:
         if drop['tip'] != tip:
             raise Refused(f'branch {step["branch"]} is not at the recorded drop tip {drop["tip"]}; left alone')
+        if landing is not None:
+            landing.recheck()
         gitops.git(project, 'branch', '-D', step['branch'])
         return {'what': step['what'], 'counts': f'dropped; restore with `git branch {step["branch"]} {tip}` '
                                                  'while the commit exists'}
+    if landing is not None:
+        landing.recheck()
     gitops.git(project, 'branch', '-d', step['branch'])
     return {'what': step['what'], 'counts': 'merged'}
 
@@ -1167,6 +1328,7 @@ def keep(args) -> int:
     if not args.reason or not args.reason.strip():
         raise Refused('keep needs --reason TEXT')
     project = gitops.resolve(Path.cwd()).project
+    landing = LandingHold.enter(project, signing=False)
     root = Root(project, create=False)
     keeps_fd = None
     try:
@@ -1185,6 +1347,7 @@ def keep(args) -> int:
                 raise Refused(f'run {run}: scratch identity unrecorded or changed; nothing kept')
         finally:
             os.close(fd)
+        landing.recheck()
         write_json(keeps_fd, run + '.json', {'run': run, 'change': state.get('change'), 'reason': args.reason,
                                          'at': now(), 'seat': os.environ.get('QD_SEAT'),
                                          'scratch': state['scratch']})

@@ -169,9 +169,9 @@ def test_cache_replaced_after_planning_refuses_before_git_removes_the_tree(tmp_p
     new_inode = replacement.stat().st_ino
     perform = clean.perform
 
-    def replace_then_perform(project, step, drop):
+    def replace_then_perform(project, step, drop, *, landing=None):
         replacement.replace(bytecode)
-        return perform(project, step, drop)
+        return perform(project, step, drop, landing=landing)
 
     monkeypatch.chdir(project)
     monkeypatch.setattr(clean, 'perform', replace_then_perform)
