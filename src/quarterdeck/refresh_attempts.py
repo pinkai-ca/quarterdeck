@@ -15,8 +15,10 @@ authorizes reuse. At most BOUND records per seat are kept; only settled ones are
 
 A refused attempt also keeps its first refusing check as one label of REASON_WORDS (reason), and, where that check
 carried one of the ship's own fixed reasons, that reason's label too (cause): read from the refusal's fixed forms
-alone (refusal_reason), never its text, so nothing of a record, a screen or an error is kept. A form this version does
-not know reads OTHER. A record written before these fields stays valid without them.
+alone (refusal_reason), never its text, so nothing of a record, a screen or an error is kept. A refusal at the stop's
+own last check, which the act carries in end_proof's words inside its own and the service records under its one
+wrapper, names its fixed reason the same way (one form, _final_form). A form this version does not know reads OTHER. A record written before these fields stays valid
+without them.
 
 The seat is told the refusal of its own request by one report from the ship, in those fixed words and ids alone. The
 report is prepared and saved with the outcome, in the same write (notice, notice_published false), then posted in its
@@ -27,6 +29,7 @@ the store already holds under that id is only marked, so a replay never tells tw
 never posted. The refusal itself is decided before any of this, unchanged."""
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -336,39 +339,47 @@ _BY_OUTCOME = {'refused-unsettled': 'unsettled', 'refused-publication': 'publica
                'refused-launch-changed': 'launch-changed', 'refused-record-changed': 'record-changed'}
 
 
+@functools.cache
+def _exact() -> dict:
+    """The ship's own fixed reasons matched whole, each with its label."""
+    from . import counted_reply
+    from .handoff_refresh import STALE_HANDOFF, TAIL_UNPROVED
+    return {counted_reply.BACKGROUND_UNPROVED: 'background-unproved',
+            'its turn or a foreground tool has not proved its end': 'foreground-open',
+            'its counted handoff does not match the joined record and posting turn': 'posting-mismatch',
+            'its handoff may be stale because the ship cannot prove it was posted in the last closed turn':
+                'posting-turn-unproved',
+            'its counted posting, record or permission changed since filing': 'posting-changed',
+            TAIL_UNPROVED: 'tail-unproved',
+            'its grouped restart reading changed': 'grouped-restart',
+            'its grouped restart reading changed at the stop': 'grouped-restart',
+            'grouped restart unread and its explicit recovery is unproved': 'grouped-restart',
+            'its protected-work report predates the handoff': 'report-predates',
+            'its counted fresh start record changed': 'attempt-record',
+            'a fresh start record cannot be read': 'attempt-record',
+            'a delivery to it is in progress or not confirmed': 'delivery-unconfirmed',
+            counted_reply.MISSING: 'readiness-missing', counted_reply.PARTIAL: 'readiness-partial',
+            counted_reply.MISMATCH: 'readiness-mismatch', counted_reply.STALE: 'self-handoff-stale',
+            counted_reply.UNFILED: 'self-handoff-unfiled',
+            'the time for this self release has passed': 'release-expired',
+            'its counted handoff turn has not ended': 'turn-open',
+            'its turn is open or its record cannot be read': 'turn-unproved',
+            'its counted handoff is stale or its latest turn is unproved': 'turn-unproved',
+            STALE_HANDOFF: 'handoff-stale',
+            'order already used': 'used',
+            'its joined record changed': 'record-changed', 'its record changed while it was read': 'record-changed',
+            'its record is not joined to this launch': 'record-unjoined',
+            'the request is not addressed to the launch that runs now': 'launch-changed',
+            'its delivery attempts cannot all be read': 'delivery-unconfirmed',
+            'its screen cannot be read, or shows a turn': 'screen',
+            'its program is starting or stopped at a question': 'question',
+            'its declaration does not set refresh = true': 'not-enabled'}
+
+
 def _cause(text: str) -> str | None:
     """The label of one of the ship's own fixed reasons that a refusal carried, or None where it carried another."""
-    from . import counted_reply
-    from .handoff_refresh import STALE_HANDOFF, TAIL_UNPROVED, UNPROVED_END
-    exact = {counted_reply.BACKGROUND_UNPROVED: 'background-unproved',
-             'its turn or a foreground tool has not proved its end': 'foreground-open',
-             'its counted handoff does not match the joined record and posting turn': 'posting-mismatch',
-             'its handoff may be stale because the ship cannot prove it was posted in the last closed turn':
-                 'posting-turn-unproved',
-             'its counted posting, record or permission changed since filing': 'posting-changed',
-             TAIL_UNPROVED: 'tail-unproved',
-             'its grouped restart reading changed': 'grouped-restart',
-             'grouped restart unread and its explicit recovery is unproved': 'grouped-restart',
-             'its protected-work report predates the handoff': 'report-predates',
-             'its counted fresh start record changed': 'attempt-record',
-             'a fresh start record cannot be read': 'attempt-record',
-             'a delivery to it is in progress or not confirmed': 'delivery-unconfirmed',
-             counted_reply.MISSING: 'readiness-missing', counted_reply.PARTIAL: 'readiness-partial',
-             counted_reply.MISMATCH: 'readiness-mismatch', counted_reply.STALE: 'self-handoff-stale',
-             counted_reply.UNFILED: 'self-handoff-unfiled',
-             'the time for this self release has passed': 'release-expired',
-             'its counted handoff turn has not ended': 'turn-open',
-             'its turn is open or its record cannot be read': 'turn-unproved',
-             'its counted handoff is stale or its latest turn is unproved': 'turn-unproved',
-             STALE_HANDOFF: 'handoff-stale',
-             'order already used': 'used',
-             'its joined record changed': 'record-changed', 'its record changed while it was read': 'record-changed',
-             'its record is not joined to this launch': 'record-unjoined',
-             'the request is not addressed to the launch that runs now': 'launch-changed',
-             'its delivery attempts cannot all be read': 'delivery-unconfirmed',
-             'its screen cannot be read, or shows a turn': 'screen',
-             'its program is starting or stopped at a question': 'question',
-             'its declaration does not set refresh = true': 'not-enabled'}
+    from .handoff_refresh import UNPROVED_END
+    exact = _exact()
     if text in exact:
         return exact[text]
     if text in _READER_CAUSES:
@@ -396,6 +407,30 @@ def _cause(text: str) -> str | None:
     return None
 
 
+# Service.requests answers a ShipError as f'refused: {error}'. The counted act's refusal at the stop reaches it as
+# one: Seat._fresh_with_counted_handoff raises end_proof.Held with the act's own 'refused: ...' line, unchanged, so the
+# outcome the service settles carries exactly this one wrapper before the act's line.
+SERVICE_REFUSED = 'refused: '
+
+
+@functools.cache
+def _final_form() -> re.Pattern:
+    """The service's answer to a counted start refused at the stop's own last check (Seat._require_counted_handoff),
+    the launch intact: its one wrapper (SERVICE_REFUSED) around the act's refusal, which carries that check's fixed
+    reason in end_proof's words, 'refused: refused: <seat>: not started fresh on request <id>: its start was refused
+    before the stop (<seat>: not started fresh; ... <reason>.); nothing was ended...'. Composed from those sources, so
+    it follows their words; exactly one wrapper, never a search or a repeated strip. The seat's name is bound once,
+    outer and inner alike; the reason is read only for its fixed label."""
+    from types import SimpleNamespace
+    from . import end_proof
+    from .compaction import PREFLIGHT_REFUSED
+    head, tail = end_proof.words(SimpleNamespace(name='\0'), 'fresh', '\1', look=False).split('\1')
+    before, after = head.split('\0')
+    return re.compile(re.escape(SERVICE_REFUSED) + r'refused: (?P<seat>.+?): not started fresh on request \S+: '
+                      + re.escape(PREFLIGHT_REFUSED) + r' \(' + re.escape(before) + r'(?P=seat)' + re.escape(after)
+                      + r'(?P<why>.*?)' + re.escape(tail) + r'\); nothing was ended(?:; .*)?')
+
+
 def refusal_reason(proof: str, outcome: str) -> tuple[str, str | None]:
     """(reason, cause) of a refused attempt: its first refusing check, by the fixed form of the service's or the act's
     refusal, and the fixed reason that check carried where it is one of the ship's own. Labels of REASON_WORDS and
@@ -416,6 +451,8 @@ def refusal_reason(proof: str, outcome: str) -> tuple[str, str | None]:
         return 'busy', None
     if outcome in _DECIDED:
         return _DECIDED[outcome], None
+    if (found := _final_form().fullmatch(first)) is not None:  # the stop's last check, its reason in its own words
+        return 'act-check', _cause(found.group('why')) or _OUTCOME_CAUSE.get(outcome)
     if (found := _ACT.match(first)) is not None:
         return 'act-check', _cause(found.group(1)) or _OUTCOME_CAUSE.get(outcome)
     if (found := _HELD.fullmatch(first)) is not None:

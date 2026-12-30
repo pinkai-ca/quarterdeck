@@ -14,8 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import (approval_words, counted_reply, handoff_refresh, output, post, refresh_attempts, request_queue,
-                         service)
+from quarterdeck import (approval_words, compaction, counted_reply, end_proof, handoff_refresh, output, post,
+                         refresh_attempts, request_queue, service)
 from quarterdeck.harness.types import State
 from quarterdeck.ship import ShipError
 from tests.unit.test_counted_client_fresh import (  # noqa: F401 (the runtime fixture)
@@ -51,12 +51,53 @@ def bound(wait):
     return service.Service.own_fresh_bound(SimpleNamespace(request_wait=wait), SimpleNamespace(name=SEAT), past)
 
 
-def act_line(monkeypatch, why):
+def act_line(monkeypatch, why, name=SEAT):
     """The counted act's first check refusing with WHY (handoff_refresh.first_check), its words composed by it."""
     monkeypatch.setattr(handoff_refresh, 'check', lambda *args, **kwargs: (None, why))
-    handoff, line = handoff_refresh.first_check(None, None, SEAT, ORDER, None)
+    handoff, line = handoff_refresh.first_check(None, None, name, ORDER, None)
     assert handoff is None
     return line
+
+
+def served(line, wrappers=1):
+    """The act's refusal as the service records it: Seat._fresh_with_counted_handoff raises end_proof.Held(line) and
+    Service.requests answers the ShipError as f'refused: {error}' (both pinned word for word below). WRAPPERS other than
+    1 compose the forms no path produces: the act's bare line, or a wrapper too many."""
+    for _ in range(wrappers):
+        line = f'refused: {end_proof.Held(line)}'
+    return line
+
+
+def final_line(monkeypatch, why, name=SEAT, *, inner=None, look=False, tail=False, wrappers=1):
+    """The service's answer to a start refused at the stop's own last check, the launch intact: the check's reason
+    WHY in end_proof's words (Seat._require_counted_handoff), inside the act's own refusal (handoff_refresh._claimed),
+    under the service's one wrapper (served). INNER names another seat inside; TAIL adds the act's further words after
+    'nothing was ended', as _claimed does."""
+    words = end_proof.words(SimpleNamespace(name=inner or name), 'fresh', why, look=look)
+    line = act_line(monkeypatch, f'{compaction.PREFLIGHT_REFUSED} ({words})', name)
+    line += '; handoff synthetic-handoff was not used. Earlier steps may have taken effect.' if tail else ''
+    return served(line, wrappers)
+
+
+NO_FORM = 'synthetic words of no fixed form'
+# Every fixed reason the ship names, as the stop's last check would carry it (handoff_refresh.check, and the grouped
+# reading changed at the stop), with its label: those matched whole, those a reader composes, those matched by head.
+FINAL = [
+    *refresh_attempts._exact().items(),
+    *refresh_attempts._READER_CAUSES.items(),
+    (f'its last turn is not proved complete: {handoff_refresh.UNPROVED_END}', 'end-unproved'),
+    ('its last turn is not proved complete: a foreground tool is still open', 'foreground-open'),
+    (f'its last turn is not proved complete: {PRIVATE}', 'turn-unproved'),
+    (f'its tools are open or cannot all be read: {PRIVATE}', 'tools-unclassified'),
+    (f'its handoff is stale: {PRIVATE}', 'handoff-stale'),
+    (f'a delivery to it {PRIVATE}', 'delivery-unconfirmed'),
+    (f'its last turn ended with {PRIVATE}', 'failure'),
+    (f'it is held: {PRIVATE}', 'held'),
+    (f'its provider refused the turn {PRIVATE}', 'provider-refused'),
+    (f'a check could not be made ({PRIVATE})', 'check-failed'),
+    (f'an earlier fresh start of {SEAT} failed or is unsettled', 'unsettled'),
+    (f'handoff {PRIVATE} was already used', 'used'),
+]
 
 
 def crashed_check(monkeypatch):
@@ -114,6 +155,19 @@ CASES = [
     (lambda m: act_line(m, handoff_refresh.STALE_HANDOFF), 'act-check', 'handoff-stale'),
     (lambda m: act_line(m, f'an earlier fresh start of {SEAT} failed or is unsettled'), 'act-check', 'unsettled'),
     (lambda m: crashed_check(m), 'act-check', 'check-failed'),
+    # The stop's last check: each fixed reason it carries, read inside the act's refusal, with and without its tail.
+    *[(lambda m, why=why: final_line(m, why), 'act-check', label) for why, label in FINAL],
+    *[(lambda m, why=why: final_line(m, why, tail=True), 'act-check', label) for why, label in FINAL[:3]],
+    # In form with a reason of no fixed form: the stop's check, its cause unknown.
+    (lambda m: final_line(m, NO_FORM), 'act-check', None),
+    # Out of form, each read as before this form existed: another seat inside, the words that ask a person to look and
+    # an unrelated detail, under the service's wrapper, fall to the outcome; the act's bare line reads as its own
+    # refusal (_ACT), its reason no fixed one; a wrapper too many falls to the outcome.
+    (lambda m: final_line(m, counted_reply.NOT_ENABLED, inner='other'), 'other', None),
+    (lambda m: final_line(m, counted_reply.NOT_ENABLED, look=True), 'other', None),
+    (lambda m: served(act_line(m, f'{compaction.PREFLIGHT_REFUSED} ({NO_FORM})')), 'other', None),
+    (lambda m: final_line(m, counted_reply.NOT_ENABLED, wrappers=0), 'act-check', None),
+    (lambda m: final_line(m, counted_reply.NOT_ENABLED, wrappers=2), 'other', None),
     (lambda m: held(approval_words.words('publication')), 'held', 'approval-publication'),
     (lambda m: held(counted_reply.MISMATCH), 'held', 'readiness-mismatch'),
     (lambda m: held(f'its counted handoff is stale: {PRIVATE}'), 'held', 'handoff-stale'),  # by the outcome word
@@ -164,12 +218,65 @@ def test_each_refusing_check_names_itself_in_both_outcomes_and_the_one_notice(ru
     ('its protected-work report predates the handoff', 'handoff_refresh.py'),
     ('its turn or a foreground tool has not proved its end', 'counted_reply.py'),
     ('its counted handoff turn has not ended', 'service.py'),
+    ('its grouped restart reading changed at the stop', 'seat.py'),
+    ("raise end_proof.Held(end_proof.words(self, 'fresh', why, look=False))", 'seat.py'),
+    ("if proof.startswith('refused:'):\n            raise end_proof.Held(proof)", 'seat.py'),
+    ('answer = f"refused: {error}"  # a refusal is an answer: its asker reads why', 'service.py'),
+    (f"not_started(f'{compaction.PREFLIGHT_REFUSED} ({{detail}})', earlier=True)", 'handoff_refresh.py'),
 ])
 def test_each_fixed_reason_matched_by_its_words_is_still_composed_word_for_word_where_it_is_made(text, module):
     """A reason matched by its words is kept in step with the code that composes it: a change there fails here."""
     from pathlib import Path
     source = (Path(inspect.getfile(refresh_attempts)).parent / module).read_text()
     assert repr(text)[1:-1] in source or text in source
+
+
+@pytest.mark.parametrize('name', [SEAT, 'a seat with spaces', 'a: seat'])
+@pytest.mark.parametrize('tail', [False, True])
+def test_the_stop_last_check_is_read_for_its_cause_whatever_the_seat_is_named(monkeypatch, name, tail):
+    """One form for one fact: the seat's name is bound once, outer and inner, so a name with spaces or a colon reads the
+    same; a name that differs inside is not credited with the reason."""
+    for why, label in ((counted_reply.NOT_ENABLED, 'not-enabled'), ('its grouped restart reading changed at the stop',
+                                                                    'grouped-restart')):
+        line = final_line(monkeypatch, why, name, tail=tail)
+        assert line.startswith(f'refused: refused: {name}: not started fresh on request {ORDER}: ')
+        assert refresh_attempts._final_form().fullmatch(line).group('seat', 'why') == (name, why)
+        assert refresh_attempts.refusal_reason(line, 'refused') == ('act-check', label)
+        other = final_line(monkeypatch, why, name, inner=f'{name} other', tail=tail)
+        assert refresh_attempts._final_form().fullmatch(other) is None
+
+
+@pytest.mark.parametrize('variant', ['bare', 'two wrappers', 'three wrappers', 'text before the wrapper',
+                                     'text between the wrappers', 'text after the end', 'another wrapper word'])
+def test_only_the_services_one_wrapper_around_the_acts_own_line_is_the_final_form(monkeypatch, variant):
+    """Exactly one service wrapper, never a search or a repeated strip: every other shape is not this form, and reads
+    as it did before the form existed (the act's bare line by _ACT; the rest by the outcome)."""
+    why = counted_reply.NOT_ENABLED
+    act = final_line(monkeypatch, why, wrappers=0)
+    line = {'bare': act, 'two wrappers': served(act, 2), 'three wrappers': served(act, 3),
+            'text before the wrapper': f'note: {served(act)}', 'text between the wrappers': f'refused: x {act}',
+            'text after the end': served(act).replace('; nothing was ended', '; nothing was ended!'),
+            'another wrapper word': f'failed: {act}'}[variant]
+    assert refresh_attempts._final_form().fullmatch(line) is None
+    _, outcome = refresh_attempts.classify(line, seat=SEAT, counted_request=ORDER, was_started=False)
+    expected = (('act-check', refresh_attempts._cause(refresh_attempts._ACT.match(line).group(1))
+                 or refresh_attempts._OUTCOME_CAUSE.get(outcome)) if variant == 'bare'
+                else (refresh_attempts._BY_OUTCOME.get(outcome, refresh_attempts.OTHER), None))
+    assert refresh_attempts.refusal_reason(line, outcome) == expected
+    assert expected[1] != 'not-enabled', 'no shape but the one form is credited with the reason'
+
+
+def test_an_approved_acts_refusal_at_the_stop_reads_as_it_did(monkeypatch):
+    """The approved act keeps its fixed reason bare through the last check (approval_words.failure): never end_proof's
+    words, so the final form does not take it, and the service's answer reads exactly as it did before this form: no
+    earlier form takes the wrapped line, so the outcome decides."""
+    error = end_proof.Held(approval_words.words('publication'))
+    line = served(act_line(monkeypatch, f"{compaction.PREFLIGHT_REFUSED} ({approval_words.failure(error, 'preflight')})"))
+    assert refresh_attempts._final_form().fullmatch(line) is None
+    assert refresh_attempts._ACT.match(line) is None and refresh_attempts._HELD.fullmatch(line) is None
+    _, outcome = refresh_attempts.classify(line, seat=SEAT, counted_request=ORDER, was_started=False)
+    assert refresh_attempts.refusal_reason(line, outcome) == (
+        refresh_attempts._BY_OUTCOME.get(outcome, refresh_attempts.OTHER), None)
 
 
 def test_the_desks_shape_a_client_that_stopped_waiting_then_a_refusal_unspent(runtime, own):

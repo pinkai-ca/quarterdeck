@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta
+import itertools
 import json
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from .test_claude_handoff_turn_rows import plain_marked_read, restating_snapshot
 from .test_claude_task_notice_consumption import HELD, NOTICE
 from .test_refresh_own_watch import receipt, remote_event, remote_snapshot
 from .test_restart_input_proof import RESTING, SESSION, WAITING, publish_reply, stand_in
+from .test_self_release_reason import FINAL
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -826,12 +828,81 @@ def test_a_declaration_changed_after_filing_refuses_the_self_start(tmp_path, mon
     assert 'refused' in answer and counted_reply.NOT_ENABLED in answer
     assert not rig.live['killed'] and not rig.launches
     entry, = refresh_attempts.lookup(rig.ship.runtime, 'worker')
-    assert entry['phase'] == 'refused'
-    if point == 'decision':
-        assert entry.get('cause') == 'not-enabled'
-    else:
+    assert entry['phase'] == 'refused' and entry.get('cause') == 'not-enabled'
+    if point == 'final admission':
         # The stop's own last check refuses in end_proof's words, which carry the same fixed reason.
         assert end_proof.words(rig.seat, 'fresh', counted_reply.NOT_ENABLED, look=False).rstrip('.') in answer
+        served_at_the_stop(answer, counted_reply.NOT_ENABLED)
+    else:
+        assert refresh_attempts._final_form().fullmatch(answer.splitlines()[0]) is None, "not the stop's form"
+
+
+def served_at_the_stop(answer, why):
+    """The answer the service records for a refusal at the stop: its one wrapper (Service.requests' f'refused:
+    {error}') around the act's own line, which Seat._fresh_with_counted_handoff raised as end_proof.Held unchanged; and
+    the seat and the fixed reason read back from it exactly."""
+    from quarterdeck import refresh_attempts
+    first = answer.splitlines()[0]
+    assert first.startswith('refused: refused: worker: not started fresh on request ')
+    found = refresh_attempts._final_form().fullmatch(first)
+    assert found is not None and found.group('seat', 'why') == ('worker', why)
+
+
+def at_the_last_check(rig, monkeypatch, check):
+    """The stop's own last check (Seat._require_counted_handoff) reads CHECK in place of handoff_refresh.check, every
+    check before the stop as it was: the preflight runs first, then the last check."""
+    preflight = rig.seat._preflight_fresh
+
+    def change(launch):
+        preflight(launch)
+        monkeypatch.setattr(handoff_refresh, 'check', check)
+
+    monkeypatch.setattr(rig.seat, '_preflight_fresh', change)
+
+
+# One reason for each fixed label the stop's last check can name.
+LAST_CHECK = list({label: why for why, label in reversed(FINAL)}.items())
+
+
+@pytest.mark.parametrize('label,why', LAST_CHECK, ids=[label for label, _ in LAST_CHECK])
+def test_each_fixed_reason_refused_at_the_stop_is_recorded_and_the_launch_stays(tmp_path, monkeypatch, label, why):
+    from quarterdeck import compaction, end_proof, refresh_attempts
+    rig = native_reply(tmp_path, monkeypatch, 'mixed', self_release=True)
+    rig.publish()
+    path = ask_self(rig, monkeypatch)
+    rig.finish()
+    at_the_last_check(rig, monkeypatch, lambda *args, **kwargs: (None, why))
+    answer = decide(rig, path, monkeypatch)
+    assert compaction.PREFLIGHT_REFUSED in answer
+    assert end_proof.words(rig.seat, 'fresh', why, look=False).rstrip('.') in answer
+    served_at_the_stop(answer, why)
+    assert not rig.live['killed'] and not rig.launches
+    entry, = refresh_attempts.lookup(rig.ship.runtime, 'worker')
+    assert (entry['phase'], entry['reason'], entry.get('cause')) == ('refused', 'act-check', label)
+
+
+def test_a_grouped_reading_changed_at_the_stop_is_recorded_and_the_launch_stays(tmp_path, monkeypatch):
+    """The seat's own grouped comparison at the stop: both readings pass, the second differs."""
+    from quarterdeck import end_proof, refresh_attempts
+    rig = native_reply(tmp_path, monkeypatch, 'mixed', self_release=True)
+    rig.publish()
+    path = ask_self(rig, monkeypatch)
+    rig.finish()
+    readings = itertools.count()
+
+    def check(*args, acting=None, **kwargs):
+        acting.grouped_stop, acting.grouped_reading = 'synthetic stop', next(readings)
+        return None, None
+
+    at_the_last_check(rig, monkeypatch, check)
+    answer = decide(rig, path, monkeypatch)
+    why = 'its grouped restart reading changed at the stop'
+    assert end_proof.words(rig.seat, 'fresh', why, look=False).rstrip('.') in answer
+    served_at_the_stop(answer, why)
+    assert next(readings) >= 2, 'both readings were taken under the final admission'
+    assert not rig.live['killed'] and not rig.launches
+    entry, = refresh_attempts.lookup(rig.ship.runtime, 'worker')
+    assert (entry['phase'], entry['reason'], entry.get('cause')) == ('refused', 'act-check', 'grouped-restart')
 
 
 @pytest.mark.parametrize('hold', ['later', 'override', 'statement', 'publication', 'deadline', 'delivery',
