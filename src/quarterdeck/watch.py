@@ -1587,7 +1587,9 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
                 ops.append(('pending', words, 'append'))  # law: nothing-waits-silently
         elif step == 'stall-restart':
             from . import stalled_restart
-            if words := stalled_restart.status_words(seat):  # an uncertain stall restart, never repeated by itself
+            # A seat with no trusted folder keeps no stall act (a lightweight reading's seat); a real one's unreadable
+            # record is still told (status_words).
+            if getattr(seat, 'trusted', None) is not None and (words := stalled_restart.status_words(seat)):
                 ops.append(('pending', words, 'append'))  # law: nothing-waits-silently
         elif step == 'unarmed':
             from . import inbox_watch

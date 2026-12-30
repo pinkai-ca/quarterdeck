@@ -1817,6 +1817,8 @@ class Service:
         """A stall restart's readback left pending is finished, and an uncertain one told once to the systems and
         captain seats (stalled_restart.complete, .alarm). A stat where no act stands; a failure is logged by its kind
         and never stops the pass."""
+        if getattr(seat, 'trusted', None) is None:
+            return  # a seat with no trusted folder keeps no stall act; a real seat's unreadable record is still told
         from . import alarms, stalled_restart
         for step, run in (('stall-restart-readback', lambda: stalled_restart.complete(seat)),
                           ('stall-restart-alarm', lambda: stalled_restart.alarm(self, seat))):

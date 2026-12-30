@@ -80,7 +80,8 @@ def world(tmp_path, monkeypatch):
     record.write_text('{}\n')
     w = SimpleNamespace(now=T0, state=stalled_state(), screens=[Screen(), Screen()], texts=['frame', 'frame'],
                         results={}, complete=True, journals=[], conditions=None, launch=dict(L1), history=[LAUNCHED],
-                        question=False, relaunch=None, stop_changes=None, intent=None, stopped=[], resumed=[],
+                        question=False, relaunch=None, stop_changes=None, early_changes=None, intent=None,
+                        stopped=[], resumed=[],
                         record=record, alive=True, fresh_called=False)
 
     def seat_of(name, role, human):
@@ -169,13 +170,17 @@ def world(tmp_path, monkeypatch):
             service.request_wait = ('recovery', 'a recovery holds it')
             return None
         w.intent = dict(resume=True, target=dict(id='conv-1'), destination=dict(pool='fake', harness='claude'))
-        if w.stop_changes is not None:
-            w.stop_changes(w)
-        # The stop boundary as end_proof.require takes it: the open turn passes only for the bound stall, then the
-        # route's own check, with nothing ended yet.
+        if w.early_changes is not None:
+            w.early_changes(w)  # before the stop's first reading
+        # The stop boundary in end_proof.require's own order: a first reading, in which the open turn passes only for
+        # the bound stall; the route's own check (last_check); a second reading. Nothing has ended yet.
         if not end_proof._stall_passes(seat, marked(w.state)):
             raise end_proof.Held(f'{seat.name}: not restarted; it is busy with a turn')
+        if w.stop_changes is not None:
+            w.stop_changes(w)  # between the first reading and the route's own check
         end_proof._LAST.get()(seat, 'restart')
+        if not end_proof._stall_passes(seat, marked(w.state)):
+            raise end_proof.Held(f'{seat.name}: not restarted; it is busy with a turn')
         w.stopped.append(seat.name)
         if isinstance(w.relaunch, ShipError):
             raise w.relaunch  # after the stop: the old program may have ended
@@ -310,6 +315,13 @@ def test_a_step_at_the_same_time_with_a_new_identity_is_a_new_step(world, field,
     assert sr.matcher(first)(seat, marked(world.state)) is True
 
 
+def test_a_first_reading_that_does_not_pass_is_uncertain_not_a_proved_cause(world):
+    world.early_changes = lambda w: setattr(w, 'state', replace(w.state, progress_sequence=8))
+    answer, seat = act(world)
+    assert answer.startswith('refused:') and sr.HELD_AT_STOP in answer and world.stopped == []
+    assert 'input waits' not in answer and sr.episode(seat)['refusal'] == sr.HELD_AT_STOP
+
+
 def test_a_record_replaced_under_the_same_name_refuses_at_the_stop(world):
     def replace_record(w):
         newer = w.record.with_suffix('.new')
@@ -352,25 +364,25 @@ def test_a_launch_other_than_the_one_filed_against_is_refused(world):
 def test_every_unsettled_or_unknown_delivery_refuses(world, result, words):
     world.results = {'msg-a': 'delivered', 'msg-b': result}
     with pytest.raises(sr.Refused, match=words):
-        sr.deliveries(world.seats['crew-a'])
+        sr.deliveries_settled(world.seats['crew-a'])
 
 
 def test_an_incomplete_delivery_inventory_or_an_open_journal_refuses(world):
     seat = world.seats['crew-a']
     world.complete = False
     with pytest.raises(sr.Refused, match='inventory is incomplete'):
-        sr.deliveries(seat)
+        sr.deliveries_settled(seat)
     world.complete = True
     world.journals = [SimpleNamespace(same_launch=lambda seat: True)]
     with pytest.raises(sr.Refused, match='not yet settled'):
-        sr.deliveries(seat)
+        sr.deliveries_settled(seat)
     world.journals = [SimpleNamespace(same_launch=lambda seat: False)]
-    sr.deliveries(seat)
+    sr.deliveries_settled(seat)
 
 
 def test_settled_deliveries_and_a_post_still_waiting_in_the_store_do_not_hold(world):
     world.results = {name: name for name in sr.SETTLED}
-    sr.deliveries(world.seats['crew-a'])  # an undelivered message has no attempt: it waits, and is carried
+    sr.deliveries_settled(world.seats['crew-a'])  # an undelivered message has no attempt: it waits, and is carried
 
 
 def test_a_queued_delivery_beside_a_waiting_post_holds(world):
@@ -427,7 +439,7 @@ def test_an_office_seat_asked_by_the_desk_needs_the_desk_proved_on_its_own_launc
     calls = []
     monkeypatch.setattr(dh, 'caller_proved', lambda service, ship, meta, role='systems': calls.append(role) or None)
     answer, _ = act(world, 'office-a', caller='desk-a')
-    assert calls == ['desk-a'] and answer.startswith('office-a: restarted as stalled')
+    assert calls == ['desk'] and answer.startswith('office-a: restarted as stalled')  # proved as the desk's role
     monkeypatch.setattr(dh, 'caller_proved', lambda service, ship, meta, role='systems': "the caller's launch is not proved")
     world.launch = dict(L1)
     world.history = [LAUNCHED]
@@ -524,8 +536,8 @@ def test_end_proof_admits_an_open_turn_only_for_the_named_binding(world):
 
 
 def test_end_proofs_two_readings_compare_the_measured_step(world):
-    one = end_proof._stamp(marked(world.state))
-    assert one != end_proof._stamp(marked(replace(world.state, progress_sequence=8)))
+    one = end_proof._stamp(marked(world.state), 'claude')
+    assert one != end_proof._stamp(marked(replace(world.state, progress_sequence=8)), 'claude')
     assert end_proof._stamp(State()) == end_proof._stamp(State())  # a reader without the mark compares as before
 
 
@@ -576,7 +588,7 @@ def own_watch_state():
 
 def test_a_registered_own_watch_is_set_aside_without_losing_the_readers_mark(world, monkeypatch):
     from quarterdeck import inbox_watch
-    monkeypatch.setattr(inbox_watch, 'current', lambda seat, started: True)
+    monkeypatch.setattr(inbox_watch, 'current', lambda seat, started, watch_calls=None: True)
     seat = world.seats['crew-a']
     reading = marked(own_watch_state())
     rebuilt = idle.execution(seat, reading)
@@ -591,7 +603,7 @@ def test_a_registered_own_watch_is_set_aside_without_losing_the_readers_mark(wor
 
 def test_an_unregistered_watch_is_still_a_running_tool(world, monkeypatch):
     from quarterdeck import inbox_watch
-    monkeypatch.setattr(inbox_watch, 'current', lambda seat, started: False)
+    monkeypatch.setattr(inbox_watch, 'current', lambda seat, started, watch_calls=None: False)
     with pytest.raises(sr.Refused, match='still running'):
         sr.qualify(world.seats['crew-a'], marked(own_watch_state()), now=world.now)
 
@@ -602,6 +614,7 @@ def test_no_stall_decision_reads_the_idle_reading(world, monkeypatch):
     monkeypatch.setattr(idle, 'reading', refused)
     answer, _ = act(world)
     assert answer.startswith('crew-a: restarted as stalled')
+    world.launch, world.history = dict(L1), [LAUNCHED]  # the desk on its own launch, not the one the crew act made
     seat = world.seats['desk-a']
     meta = dict(created_at=(world.now - timedelta(seconds=1)).isoformat(),
                 stall=sr.qualify(seat, marked(world.state), now=world.now))

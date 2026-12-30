@@ -35,7 +35,7 @@ import json
 import os
 
 from . import durable, post
-from .harness import claude
+from .harness import capabilities
 from .ship import ShipError
 
 ROUTE = 'stall-restart'
@@ -44,11 +44,13 @@ VERSION = 1
 ACTING, PROVED, REFUSED, UNCERTAIN, PENDING = 'acting', 'proved', 'refused', 'uncertain', 'readback pending'
 OPEN_PHASES = (ACTING, UNCERTAIN, PENDING)
 INTERRUPTED = 'the service ended while it acted; the old program may have ended'
+# A reading at the stop that did not prove nothing waits: neither waiting input nor a newer step is proved by it.
+HELD_AT_STOP = 'its program was not proved settled at its stop (input or a newer step may stand)'
 
-# The reader's measured step is read here alone, through the Claude reader's own interface: claude.progress(state)
-# returns a Progress (its time .at; its identity .turn, .sequence and .line; .time_trusted and .tail_known) or None,
-# and None for any state rebuilt since the reader read it. Another program keeps no mark, and refuses in words.
-PROGRESS_PROGRAM = 'claude'
+# The reader's measured step is read here alone, through the program's own progress accessor
+# (capabilities.progress_reader): it returns a Progress (its time .at; its identity .turn, .sequence and .line;
+# .time_trusted and .tail_known) or None, and None for any state rebuilt since the reader read it. A program with no
+# accessor keeps no mark, and refuses in words.
 IDENTITY = ('turn', 'sequence', 'line')
 
 # A delivery whose latest result is one of these has settled; anything else holds, and an unknown result refuses.
@@ -89,10 +91,11 @@ def _plain(value) -> bool:
 
 def measured_step(seat, state) -> Step:
     """The turn's last progress step, as the reader measured it, or Refused in its own fixed words."""
-    if getattr(getattr(seat, 'harness', None), 'name', None) != PROGRESS_PROGRAM:
+    progress = capabilities.progress_reader(getattr(getattr(seat, 'harness', None), 'name', None))
+    if progress is None:
         raise Refused('its program keeps no stall mark')
     try:
-        found = claude.progress(state)
+        found = progress(state)
     except Exception:
         raise Refused('its stall mark cannot be read') from None
     if found is None:
@@ -113,11 +116,14 @@ def measured_step(seat, state) -> Step:
     return Step(at, identity)
 
 
-def stamp(state) -> tuple | None:
-    """The step's facts as plain values, for end_proof's whole comparison of its two readings; None where the reader
-    keeps none for this reading."""
+def stamp(state, program: str | None) -> tuple | None:
+    """The step's facts as plain values, for end_proof's whole comparison of its two readings; None where PROGRAM's
+    reader keeps none for this reading."""
+    progress = capabilities.progress_reader(program)
+    if progress is None:
+        return None
     try:
-        found = claude.progress(state)
+        found = progress(state)
     except Exception:
         return ('unreadable',)
     if found is None:
@@ -202,7 +208,7 @@ def qualify(seat, state, *, now: datetime | None = None) -> dict:
                 step=[step.at.isoformat(), *step.identity])
 
 
-def deliveries(seat) -> None:
+def deliveries_settled(seat) -> None:
     """A complete, current, seat-specific reading of the ship's deliveries to it: every one settled. Raises Refused."""
     from . import pending
     try:
@@ -263,7 +269,7 @@ def person(service, seat, launch) -> None:
 def admit(service, seat, state, *, now: datetime | None = None) -> dict:
     """Everything the route requires, read now: the binding, or Refused."""
     binding = qualify(seat, state, now=now)
-    deliveries(seat)
+    deliveries_settled(seat)
     box(seat)
     if getattr(getattr(seat, 'session', None), 'human', False):
         person(service, seat, binding['launch'])
@@ -458,7 +464,7 @@ def act(service, seat, meta) -> str:
     from .service import Service
     from .seat import TransitionBusy
     from .harness import resume_target
-    refusals = ((StopRefused, None), (TransitionBusy, 'its post was busy'), (end_proof.Held, 'input waits in its program'),
+    refusals = ((StopRefused, None), (TransitionBusy, 'its post was busy'), (end_proof.Held, HELD_AT_STOP),
                 (resume_target.Unproved, 'its conversation cannot be resumed'),
                 (resume_target.Refused, 'its conversation was refused by its provider'))
     check = final(service, seat, binding, binding['conversation'])

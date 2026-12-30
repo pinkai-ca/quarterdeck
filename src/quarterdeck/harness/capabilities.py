@@ -490,6 +490,16 @@ def named_record_holds(harness: str | None) -> tuple[str, ...]:
     return ()
 
 
+def progress_reader(harness: str | None):
+    """The program's own measured progress of an open turn, read from its reading alone: a callable taking that
+    reading and returning the turn's last measured step (its time and its identity) or None, where the program keeps
+    one (Claude's claude.progress); None where it keeps none."""
+    if harness == 'claude':
+        from .claude import progress
+        return progress
+    return None
+
+
 def unrelated_record_holds(harness: str | None) -> tuple[str, ...]:
     """The exact queue reasons an adapter establishes for notices of the program's own background work, which no
     person typed: where the record proves the turn completed, these alone do not hold a person's waking line, and

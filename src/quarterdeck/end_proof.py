@@ -155,7 +155,7 @@ def _launch_identity(launched) -> tuple:
     return (launched.pane, launched.pid, launched.start, launched.at, launched.harness, launched.version)
 
 
-def _stamp(state) -> tuple:
+def _stamp(state, program: str | None = None) -> tuple:
     """The record's reading of what waits and of the turn, as values: compared whole between the two readings."""
     turns = state.completed_turns or ()
     last = turns[-1] if turns else None
@@ -164,13 +164,14 @@ def _stamp(state) -> tuple:
             state.last_input_at.isoformat() if state.last_input_at is not None else None,
             len(turns), last.ended.isoformat() if last is not None and last.ended is not None else None,
             state.conversation, None if state.pending_tools is None else tuple(state.pending_tools),
-            _step(state))
+            _step(state, program))
 
 
-def _step(state) -> tuple:
-    """The measured step of the turn, where the reader keeps one: a newer step between the two readings disagrees."""
+def _step(state, program: str | None) -> tuple:
+    """The measured step of the turn, where PROGRAM's reader keeps one: a newer step between the two readings
+    disagrees."""
     from .stalled_restart import stamp
-    return stamp(state)
+    return stamp(state, program)
 
 
 def read(seat, verb: str) -> Reading:
@@ -278,7 +279,7 @@ def read(seat, verb: str) -> Reading:
             _held(seat, verb, witnesses.unproved(_act(verb)), look=False)
     return Reading(identity, False,
                    None if record is None else (str(record), *witnesses.identity(info)),
-                   None if state is None else _stamp(state),
+                   None if state is None else _stamp(state, program),
                    door.captured_text, proved, blind)
 
 
