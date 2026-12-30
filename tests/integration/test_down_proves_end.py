@@ -23,11 +23,13 @@ import os, signal, sys, time
 from pathlib import Path
 from quarterdeck.fakeharness import main
 
-waiting, release = map(Path, sys.argv[1:3])
+hung, release = map(Path, sys.argv[1:3])
 
 def hangup(*_):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    waiting.touch()
+    told = os.open(hung, os.O_WRONLY | os.O_NONBLOCK)  # the test holds its reading end open from before the launch
+    os.write(told, b"h")
+    os.close(told)
     while not release.exists():
         time.sleep(.01)
     os._exit(0)
@@ -41,7 +43,10 @@ sys.exit(main(sys.argv[3:]))
 def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
     ship = shipmod.load(drydock)
     seat = seatmod.Seat(ship, ship.seat("captain"), tmux)
-    waiting, release = tmp_path / "waiting", tmp_path / "release"
+    hung, release = tmp_path / "hung", tmp_path / "release"
+    os.mkfifo(hung)
+    told = os.open(hung, os.O_RDONLY | os.O_NONBLOCK)  # open before the launch: the handler's write never refused
+    handled = False
     reseeded = []
     descriptor = None
     open_window = seat._open_window
@@ -51,7 +56,7 @@ def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
         if descriptor is not None:
             return open_window(argv, env, path, attempt=attempt)
         assert argv[1:3] == ["-m", "quarterdeck.fakeharness"]
-        pane = open_window([argv[0], "-c", GATED_PROGRAM, str(waiting), str(release), *argv[3:]], env, path,
+        pane = open_window([argv[0], "-c", GATED_PROGRAM, str(hung), str(release), *argv[3:]], env, path,
                            attempt=attempt)
         descriptor = os.pidfd_open(pane.pid)
         return pane
@@ -59,9 +64,19 @@ def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
     def hangup():
         signal.pidfd_send_signal(descriptor, signal.SIGHUP)
 
+    def hung_up():
+        """Block until the gated program's hangup handler has run, by its own write: no clock bounds the wait. A
+        program that ends first fails at once."""
+        nonlocal handled
+        if not handled:
+            ready = select.select([told, descriptor], [], [])[0]
+            handled = told in ready and os.read(told, 1) == b"h"
+            assert handled, "the gated program ended before its hangup handler ran"
+        return handled
+
     def allow_exit():
         release.touch()
-        assert select.select([descriptor], [], [], 10)[0], "the gated program did not exit"
+        select.select([descriptor], [], [])  # its exit, however long a slow machine takes to reach it
 
     def reseed(_ship, seats, **bounds):
         reseeded.append([s.name for s in seats])
@@ -87,20 +102,23 @@ def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
     monkeypatch.setattr(seat, "_open_window", open_gated)
     monkeypatch.setattr(credential, "reseed", reseed)
     try:
-        yield SimpleNamespace(ship=ship, seat=seat, reseeded=reseeded, waiting=waiting,
+        yield SimpleNamespace(ship=ship, seat=seat, reseeded=reseeded, hung_up=hung_up,
                               start=start, hangup=hangup, allow_exit=allow_exit)
     finally:
-        release.touch()
-        if descriptor is not None:
-            try:
-                if not select.select([descriptor], [], [], 0)[0]:
-                    try:
-                        hangup()  # also end a launch whose pane a failed test never closed
-                    except ProcessLookupError:
-                        pass
-                allow_exit()
-            finally:
-                os.close(descriptor)
+        try:
+            release.touch()
+            if descriptor is not None:
+                try:
+                    if not select.select([descriptor], [], [], 0)[0]:
+                        try:
+                            hangup()  # also end a launch whose pane a failed test never closed
+                        except ProcessLookupError:
+                            pass
+                    allow_exit()
+                finally:
+                    os.close(descriptor)
+        finally:
+            os.close(told)  # after the program has ended: its handler always finds the reading end open
 
 
 def observe_waits(monkeypatch, world, launched, *, release_on=None):
@@ -111,7 +129,7 @@ def observe_waits(monkeypatch, world, launched, *, release_on=None):
     def wait(pid, start, seconds):
         assert (pid, start) == (launched.pid, launched.start)
         assert world.seat.tmux.pane(launched.pane) is None, "down closes the pane before waiting"
-        wait_for(world.waiting.exists)
+        world.hung_up()
         assert seatmod.process_alive(pid, start), "the program outlived its pane"
         assert world.seat.launched() == launched and world.seat.retiring()["pid"] == pid
         assert not world.reseeded
