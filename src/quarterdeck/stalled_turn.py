@@ -43,6 +43,25 @@ explained it; the service's log could neither show nor exclude a failed reading 
 What clears the line: a new step, the turn's end, a running inbox watch, a new launch, a dead or replaced pane, or
 the seat down. A turn the record cannot read names nothing here. The line is an operational fact for the systems
 seat's judgment and starts nothing: no restart, no wake, no input.
+
+A turn whose open call is its program's question to its person, with no result in the record, is not stalled: the
+seat waits on its person's answer. The reading is qd watch's own: its 'needs a human', where the record proves the
+question the only open call (harness.waiting_for_human), or its 'in <tool>', where the open call it names is the
+question tool though the record does not prove it alone (the incident's shape: the watch read 'in AskUserQuestion'
+while the stall alarm fired). The kept fact says so (asking), with the call's own time where the reader gives one and
+which of the two readings stood, and the stall line and the stall alarm stand nothing:
+a relaunch there would throw the open question away. The status line names the seat as needing its person instead,
+for as long as the call has no result, with no bound and whatever its inbox watch (law: nothing-waits-silently),
+where the screen does not tell against it, as below.
+Record first, screen second (law: record-first): while the record shows the question, the service reads the screen
+once a pass. A screen that shows the program's own question form confirms it; one that cannot be read leaves the
+record's reading standing and the line says the screen was not read. Both name the seat as needing its person. One
+read without a question form the ship knows says so, does not claim the wait as fact and names no one; an input box
+alone reads so too wherever the program's question form is unmeasured (capabilities.question_screen_measured). One
+that shows something else, the program working, another dialog, or the box where the form is measured, contradicts it: the line says what
+the screen shows and names no one, and past the stall bound the alarm road carries a working program or another
+dialog in words of its own, never the stall alarm's. A failed reading keeps its own line first, as
+above. Every other open call, a tool or an API request, is read as before.
 """
 
 from __future__ import annotations
@@ -59,6 +78,9 @@ FAILURES = (OSError, ValueError, TypeError, KeyError, AttributeError, ShipError,
 
 FACT = 'stalled-turn.json'  # under runtime/trusted/<seat>; named here, outside the readers' stamp set
 VERSION = 1
+QUESTION_FORM = 'native question tool'  # the interruption a program's screen reader names for its question form
+QUESTION, UNREAD, UNRECOGNISED = 'question', 'unread', 'unrecognised'  # a contradiction is 'shows: <what>'
+BOX = 'shows: its input box'  # a contradiction only where the program's question form is measured
 
 
 def progress_at(state) -> datetime | None:
@@ -83,6 +105,60 @@ def evidence(state) -> str:
     if progress_at(state) is not None:
         facts['step'] = [stamp(mark.at), mark.turn, mark.sequence, mark.line]
     return hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def asked_alone(seat, state) -> bool:
+    """The record proves the turn's open calls are the program's question to its person and nothing else: qd watch's
+    'needs a human' (harness.waiting_for_human)."""
+    waiting = getattr(seat.harness, 'waiting_for_human', None)
+    try:
+        return bool(state.turn_open is True and callable(waiting) and waiting(state))
+    except (AttributeError, TypeError):
+        return False  # a reading that cannot say proves no question: the stall check reads it as before
+
+
+def question_open(seat, state) -> bool:
+    """The turn's open call, as qd watch names it ('in <tool>'), is the program's question tool, with no result in the
+    record, though the record may not prove it the only open call."""
+    return state.turn_open is True and state.open_tool is not None and state.open_tool in tuple(
+        getattr(seat.harness, 'human_tools', ()))
+
+
+def question_since(seat, state) -> datetime | None:
+    """The time of the open question call, where the reader gives one with its zone: the earliest start among the
+    active calls that are the program's question tools, else the open tool's own time where it is one; None
+    otherwise."""
+    tools = tuple(getattr(seat.harness, 'human_tools', ()))
+    starts = [tool.started for tool in state.active_tools
+              if tool.name in tools and isinstance(tool.started, datetime) and tool.started.tzinfo is not None]
+    if starts:
+        return min(starts)
+    at = state.open_tool_since
+    return at if state.open_tool in tools and isinstance(at, datetime) and at.tzinfo is not None else None
+
+
+def screen_reading(seat) -> str:
+    """What the seat's screen says of a question the record shows open: QUESTION where it shows the program's own
+    question form, UNREAD where no frame could be read, 'shows: <what>' where it shows something else (the program
+    working, its input box, another dialog), and UNRECOGNISED where it was read and shows none of these. One capture;
+    it types nothing and grants nothing."""
+    from .door import Door
+    try:
+        door = Door(seat)
+        screen = door.screen()
+        if screen is None or getattr(door, 'capture_failed', False) or getattr(door, 'capture_busy', False):
+            return UNREAD
+    except FAILURES:
+        return UNREAD
+    if screen.interruption is not None:
+        name = screen.interruption.name
+        return QUESTION if name == QUESTION_FORM else f'shows: {name}'
+    if screen.working is True:
+        return 'shows: the program working'
+    if screen.box is not None:
+        from .harness.capabilities import question_screen_measured
+        return BOX if question_screen_measured(getattr(seat.harness, 'name', None)) else UNRECOGNISED
+    return UNRECOGNISED
 
 
 def _kept(seat) -> dict | None:
@@ -122,6 +198,11 @@ def read(seat, now: datetime) -> dict | None:
                 evidence=digest, since=since)
     if doubt:
         fact['later_unread'] = True  # rows after the marked step went unread: kept apart from the time
+    complete = asked_alone(seat, state)
+    if state.turn_open is True and (complete or question_open(seat, state)):
+        asked = question_since(seat, state)
+        fact['asking'] = dict(since=asked.astimezone(timezone.utc).isoformat() if asked is not None else None,
+                              screen=screen_reading(seat), complete=complete)
     return fact
 
 
@@ -183,12 +264,15 @@ def standing(seat, now: datetime | None = None) -> datetime | None:
 
 def _found(seat, now: datetime) -> tuple[datetime, datetime | None, bool] | None:
     """Where the line stands: since when no new step was read, since when the readings have failed if they have
-    (_unread), and whether rows after the marked step went unread (later_unread); None where it stands nothing."""
+    (_unread), and whether rows after the marked step went unread (later_unread); None where it stands nothing, and
+    None for a seat that waits on its person's answer (asking), unless its readings have since failed."""
     try:
         since = _standing(seat, now)
         if since is None:
             return None
         data = _kept(seat) or {}
+        if data.get('asking') is not None and data.get('unread') is None:
+            return None  # waiting on its person's answer: never a stall
         later = data.get('later_unread') is True
         unread = data.get('unread')
         if unread is None:
@@ -224,6 +308,71 @@ def _standing(seat, now: datetime) -> datetime | None:
     return since
 
 
+def asking(seat, now: datetime | None = None) -> tuple[datetime | None, str, bool] | None:
+    """Where the seat waits on its person's answer: the call's time (None where the reader gave none), what the
+    screen showed, and whether the record proved the question the turn's only open call. It stands for this
+    launch's kept fact of an open turn whose readings have not failed, on the launch's own live pane, with no bound
+    in time and whatever the inbox watch. Anything unreadable stands nothing."""
+    try:
+        if not seat.session.human:
+            return None
+        data = _kept(seat)
+        launched = seat.launched()
+        if data is None or launched is None or data.get('launch') != compaction.key_for(launched):
+            return None
+        held = data.get('asking')
+        if data.get('open') is not True or data.get('unread') is not None or not isinstance(held, dict):
+            return None
+        screen, complete = held.get('screen'), held.get('complete')
+        if not isinstance(screen, str) or type(complete) is not bool:
+            return None
+        since = None
+        if isinstance(held.get('since'), str):
+            since = datetime.fromisoformat(held['since'])
+            if since.tzinfo is None:
+                return None
+        pane = seat.pane()
+        if pane is None or pane.dead or (pane.id, pane.pid) != (launched.pane, launched.pid):
+            return None
+        return since, screen, complete
+    except FAILURES:
+        return None
+
+
+def _asked(since: datetime | None, now: datetime) -> str:
+    if since is None:
+        return 'at a time the record does not give'
+    return f'since {_clock(since)} UTC ({_span(max(0.0, (now - since).total_seconds()))})'
+
+
+def asking_line(seat, now: datetime | None = None) -> str | None:
+    """The status line's words for a seat that waits on its person's answer (asking_status), or None."""
+    found = asking_status(seat, now)
+    return found[0] if found is not None else None
+
+
+def asking_status(seat, now: datetime | None = None) -> tuple[str, bool] | None:
+    """The status line's words for a seat that waits on its person's answer, and whether it is named as needing its
+    person: the seat, since when, and what the screen showed. Only a screen that shows the question, or one that could
+    not be read, lets the line claim the wait and name the seat as needing its person; a screen read without a form
+    the ship knows, or one that shows something else, gives the qualified words alone."""
+    now = now or datetime.now(timezone.utc)
+    found = asking(seat, now)
+    if found is None:
+        return None
+    since, screen, complete = found
+    person = getattr(seat.ship, 'operator', None) or 'its person'
+    alone = '' if complete else '; the record does not prove it the only open call'
+    if screen == QUESTION:
+        return f"{seat.name}: waiting on {person}'s answer to its question {_asked(since, now)}{alone}", True
+    if screen == UNREAD:
+        return (f"{seat.name}: waiting on {person}'s answer to its question {_asked(since, now)}; screen not read"
+                f"{alone}", True)
+    shown = ('screen read, no question form recognised there' if screen == UNRECOGNISED
+             else f"but the screen shows {screen.removeprefix('shows: ')}")
+    return f"{seat.name}: record shows its question to {person} unanswered {_asked(since, now)}; {shown}{alone}", False
+
+
 def _span(seconds: float) -> str:
     minutes = int(seconds // 60)
     hours, minutes = divmod(minutes, 60)
@@ -252,8 +401,14 @@ def line(seat, now: datetime | None = None) -> str | None:
 
 
 def alarm(seat) -> str | None:
-    """The same fact for the alarm road, worded to stay the same while it stands: one report, not one a minute."""
-    found = _found(seat, datetime.now(timezone.utc))
+    """The same fact for the alarm road, worded to stay the same while it stands: one report, not one a minute. A seat
+    that waits on its person's answer raises none, except where the screen contradicts the record past the stall
+    bound: that disagreement is reported in its own words, never as a stall."""
+    now = datetime.now(timezone.utc)
+    disagreement = _disagreement(seat, now)
+    if disagreement is not None:
+        return disagreement
+    found = _found(seat, now)
     if found is None:
         return None
     since, failed, later = found
@@ -262,3 +417,21 @@ def alarm(seat) -> str | None:
     if later:
         return f'turn open, no measured step since {_clock(since)} UTC; later rows unread; inbox watch off'
     return f'turn open with no new step since {_clock(since)} UTC; inbox watch off'
+
+
+def _disagreement(seat, now: datetime) -> str | None:
+    """A question the record shows open, while the screen shows the program working or another dialog, since before
+    the stall bound. An input box, even on a program whose question form is measured, is shown and never reported."""
+    found = asking(seat, now)
+    if found is None or not found[1].startswith('shows: ') or found[1] == BOX:
+        return None
+    since, screen, _complete = found
+    if since is None:
+        kept = (_kept(seat) or {}).get('since')
+        since = datetime.fromisoformat(kept) if isinstance(kept, str) else None
+        if since is None or since.tzinfo is None:
+            return None
+    if (now - since).total_seconds() < getattr(seat.ship, 'stalled_turn', STALLED_TURN):
+        return None
+    return (f"record shows its question unanswered since {_clock(since)} UTC, but the screen "
+            f"shows {screen.removeprefix('shows: ')}; not read as a stall")

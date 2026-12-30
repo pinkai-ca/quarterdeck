@@ -1575,6 +1575,10 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
             from . import stalled_turn
             if words := stalled_turn.line(seat):  # the kept fact and the watch alone, never the record
                 ops.append(('stalled_turns', words, 'append'))  # law: nothing-waits-silently
+            elif asked := stalled_turn.asking_status(seat):  # waiting on its person's answer: never a stall
+                if asked[1]:  # the question confirmed on the screen, or the screen unread: the record's wait stands
+                    ops.append(('needs_human', name, 'once'))
+                ops.append(('pending', asked[0], 'append'))  # law: nothing-waits-silently
             if provider_wait_reader(getattr(getattr(seat, 'harness', None), 'name', None)):
                 _provider_wait_alert(seat, Door(seat).human_obstruction()[0], ops)
         elif step == 'desk-recovery':

@@ -24,6 +24,12 @@ def provider_wait_reader(harness: str):
     return None
 
 
+def question_screen_measured(harness: str) -> bool:
+    """Whether the program's screen reader names its question form ('native question tool'), measured: only there
+    does an input box drawn while the record shows the question tell against the question (stalled_turn)."""
+    return harness == "opencode"
+
+
 def check_deadline_reader(harness: str):
     """Optional check-only reading at a minimal check's first failed wait: the last stage the joined record proves for
     the turn of the check's exact confirmed input, one of check_timeout.STAGES (antigravity_deadline)."""
