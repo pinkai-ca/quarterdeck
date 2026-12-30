@@ -5,8 +5,9 @@ acquired that lock itself, so the borrowed lock is still open at the end of the 
 starts then, not when the kernel later releases that lock. ``faulthandler.dump_traceback_later``
 uses the interpreter's own watchdog, which writes without Python. Nothing here starts a thread,
 waits, joins or cancels it. The file object stays referenced so the descriptor stays open through
-teardown. A process that ends before the second leaves the file empty. The stop caller removes only
-that exact empty file after it has confirmed the owner dead. Any failure is ignored.
+teardown. A process that ends before the second leaves the file empty. Only the stop caller, after it
+has confirmed the owner dead, removes that empty regular file, and it does so without opening
+the name. This module never unlinks. Any failure is ignored.
 """
 
 import os
@@ -38,7 +39,6 @@ def arm(runtime, owner) -> None:
     global _armed
     if _armed:
         return
-    path = None
     try:
         name = evidence_name(owner)
         if name is None:
@@ -55,10 +55,8 @@ def arm(runtime, owner) -> None:
             raise OSError('mode')
         handle = os.fdopen(fd, 'w')
     except Exception:
-        os.close(fd)
         try:
-            if path is not None:
-                path.unlink()
+            os.close(fd)
         except OSError:
             pass
         return
@@ -66,9 +64,8 @@ def arm(runtime, owner) -> None:
         import faulthandler
         faulthandler.dump_traceback_later(1, repeat=False, exit=False, file=handle)
     except Exception:
-        handle.close()
         try:
-            path.unlink()
+            handle.close()
         except OSError:
             pass
         return
@@ -76,15 +73,15 @@ def arm(runtime, owner) -> None:
     _armed = True
 
 
-def arm_stopping(runtime, owner, *, stopping: bool) -> None:
-    """Arm only the standalone service that is stopping, never one embedded in another interpreter."""
-    if stopping is not True:
+def arm_stopping(runtime, owner, *, stopping: bool, received: bool = False) -> None:
+    """Arm only a standalone service that has received a stop, never one embedded or unwinding from another error."""
+    if stopping is not True or received is not True:
         return
     arm(runtime, owner)
 
 
 def discard_empty(runtime, owner) -> None:
-    """Remove only this owner's empty regular traceback. A nonempty file, a link and every other name stay."""
+    """Remove only this owner's empty regular traceback. A fifo, a link and every other name stay, unopened."""
     directory = None
     try:
         name = evidence_name(owner)
@@ -92,16 +89,15 @@ def discard_empty(runtime, owner) -> None:
             return
         folder = Path(runtime) / 'evidence' / 'service-stops'
         directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
-                return
-        finally:
-            os.close(fd)
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+            return
         os.unlink(name, dir_fd=directory)
     except Exception:
         return
     finally:
         if directory is not None:
-            os.close(directory)
+            try:
+                os.close(directory)
+            except OSError:
+                pass

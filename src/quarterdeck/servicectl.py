@@ -852,8 +852,11 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
                 summary = ('service stopped; no private service scope found' if process_scope.no_private
                            else 'could not read the service scope')
             # Death is already confirmed. Only that owner's empty traceback may go; the proof is unchanged.
-            from . import stop_trace
-            stop_trace.discard_empty(runtime, owner)
+            try:
+                from . import stop_trace
+                stop_trace.discard_empty(runtime, owner)
+            except Exception:
+                pass
             return proof, summary
     raise ShipError(f"service {pid} still holds {lock_path(runtime)} after SIGKILL")
 

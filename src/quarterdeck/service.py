@@ -372,8 +372,10 @@ class Service:
             # The borrowed lock is still self.lock. The second starts here, not at the kernel's release.
             try:
                 from . import stop_trace
-                stop_trace.arm_stopping(self.runtime, getattr(stop, 'owner', None),
-                                        stopping=getattr(self, 'arm_stop_trace', False) is True)
+                stop_trace.arm_stopping(
+                    self.runtime, getattr(stop, 'owner', None),
+                    stopping=getattr(self, 'arm_stop_trace', False) is True,
+                    received=getattr(stop, 'stop_ns', None) is not None)
             except Exception:
                 pass
 

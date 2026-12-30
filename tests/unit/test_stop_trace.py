@@ -35,9 +35,9 @@ CHILD = textwrap.dedent("""
     with stop.installed():
         pass
     stop.unwound()
-    stop_trace.arm_stopping(runtime, stop.owner, stopping=True)
+    stop_trace.arm_stopping(runtime, stop.owner, stopping=True, received=True)
     if mode == 'twice':
-        stop_trace.arm_stopping(runtime, stop.owner, stopping=True)
+        stop_trace.arm_stopping(runtime, stop.owner, stopping=True, received=True)
     (runtime / 'armed').write_text('armed')
     if mode == 'linger':
         deadline = time.monotonic() + 25
@@ -252,3 +252,107 @@ def test_a_stop_that_finds_no_service_leaves_an_empty_traceback(tmp_path):
     planted.write_text('')
     assert servicectl.stop(runtime) == 'service was not running'
     assert planted.is_file() and planted.stat().st_size == 0
+
+
+def test_a_fifo_is_not_opened_or_removed(tmp_path):
+    runtime = tmp_path / 'runtime'
+    owner = {'pid': 7, 'start': '9', 'token': 'ef' * 16}
+    folder = runtime / 'evidence' / 'service-stops'
+    folder.mkdir(parents=True)
+    pipe = folder / stop_trace.evidence_name(owner)
+    os.mkfifo(pipe)
+    proc = subprocess.Popen(
+        [sys.executable, '-s', '-c',
+         'from pathlib import Path\n'
+         'import sys\n'
+         'from quarterdeck import stop_trace\n'
+         'stop_trace.discard_empty(Path(sys.argv[1]), '
+         '{"pid": 7, "start": "9", "token": "' + 'ef' * 16 + '"})\n',
+         str(runtime)],
+        env=_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        _, stderr = proc.communicate(timeout=BOUND)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=BOUND)
+    assert proc.returncode == 0, stderr
+    assert pipe.is_fifo()
+
+
+def test_a_cleanup_failure_preserves_the_caller_result(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from quarterdeck import service_processes
+
+    monkeypatch.setattr(service_processes, 'capture', lambda *args, **kwargs:
+        SimpleNamespace(read=lambda: {}, proof='processes re-read: synthetic private scope', servers={}))
+    pid = 999999995
+    stamp = datetime.now(timezone.utc).isoformat()
+    servicectl.heartbeat_path(tmp_path).parent.mkdir()
+    servicectl.heartbeat_path(tmp_path).write_text(f'{pid} {stamp}\n')
+    monkeypatch.setattr(servicectl, 'alive', lambda _: True)
+    monkeypatch.setattr(servicectl, 'holder', lambda _: pid)
+    monkeypatch.setattr(servicectl, 'locked', lambda _: False)
+    monkeypatch.setattr(servicectl.os, 'kill', lambda *_: None)
+    monkeypatch.setattr(shutdown, 'process_start', lambda _: 'synthetic-start-zzzz')
+    monkeypatch.setattr(shutdown, 'process_gone', lambda _: True)
+
+    def broken(*_args, **_kwargs):
+        raise OSError('cleanup')
+
+    monkeypatch.setattr(stop_trace, 'discard_empty', broken)
+    proof = servicectl.stop(tmp_path)
+    assert 'service stopped' in proof
+    assert 'cleanup' not in proof
+
+
+BOUNDARY = textwrap.dedent("""
+    import os
+    import signal
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    folder, mode = Path(sys.argv[1]), sys.argv[2]
+    (folder / 'ship.toml').write_text('[ship]\\ncode="checkout"\\nname="synthetic-stop-trace"\\n[sessions.crew]\\n')
+    from quarterdeck import service as servicemod
+    from quarterdeck import ship as shipmod
+
+    loaded = shipmod.load(folder)
+    running = servicemod.Service(loaded, SimpleNamespace(socket=None, clients_attached=lambda sessions: True))
+    running.arm_stop_trace = True
+
+    def tick(self):
+        if mode == 'exception':
+            raise RuntimeError('ordinary')
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    servicemod.Service.tick = tick
+    try:
+        running.run()
+    except (RuntimeError, SystemExit):
+        pass
+    (folder / 'runtime' / 'boundary-done').write_text(mode)
+""")
+
+
+def test_an_ordinary_exception_arms_nothing_and_a_received_stop_arms(tmp_path):
+    for mode, armed in (('exception', False), ('stop', True)):
+        ship = tmp_path / mode
+        ship.mkdir()
+        proc = subprocess.Popen(
+            [sys.executable, '-s', '-c', BOUNDARY, str(ship), mode],
+            env=_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            _, stderr = proc.communicate(timeout=BOUND)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=BOUND)
+        assert proc.returncode == 0, stderr
+        assert (ship / 'runtime' / 'boundary-done').read_text() == mode
+        found = _traces(ship / 'runtime')
+        assert bool(found) is armed
+        if armed:
+            assert len(found) == 1 and stat.S_ISREG(found[0].stat().st_mode)
