@@ -809,6 +809,38 @@ def retired_worktree_removed(data: dict) -> bool:
     return False
 
 
+def reservation_blocks(root: Root, run: str, errors: dict) -> bool:
+    """True unless this pending run is released and its scratch is proved absent.
+
+    The release reading is storage.released, the same one reservations uses. Absence is
+    storage.child(root, run, create=False) raising FileNotFoundError, including a previous
+    boot. A read error, a record that is not positively released, an active run, scratch
+    that is present, and any unproved ending still block. Nothing is deleted or released.
+    """
+    if run in errors:
+        return True
+    try:
+        data = storage.record(root, run)
+    except (Refused, OSError):
+        return True
+    if not data:
+        return True
+    try:
+        ended = storage.released(root, data)
+    except (Refused, OSError):
+        return True
+    if not ended or run_active(root, run):
+        return True
+    try:
+        fd = storage.child(root, run, create=False)
+    except FileNotFoundError:
+        return False
+    except (Refused, OSError):
+        return True
+    os.close(fd)
+    return True
+
+
 def require_unregistered(root: Root, changes: int, path: Path, ident: list) -> None:
     name = path.name
     for file in os.listdir(changes):
@@ -834,9 +866,13 @@ def require_unregistered(root: Root, changes: int, path: Path, ident: list) -> N
                 isinstance(data.get('worktree'), str) and isinstance(data.get('worktree_identity'), list)):
             raise Refused('cannot exclude a registration')
     # All slots are held, including for detached runs which never register.
+    # Disk scratch still blocks. A storage record blocks only while it is outstanding:
+    # pending lists released reservations too, and those are not this worktree's runs.
     runs = root.child(RUNS)
     try:
-        if os.listdir(runs) or storage.pending(root, errors={}):
+        errors = {}
+        pending = storage.pending(root, errors=errors)
+        if os.listdir(runs) or any(reservation_blocks(root, run, errors) for run in pending):
             raise Refused('outstanding run scratch or reservation')
     finally:
         os.close(runs)

@@ -1,6 +1,7 @@
 """Only private fixture worktrees. Exercise the real command path and Git removal."""
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -286,3 +287,179 @@ def test_incomplete_retirement_still_refuses(project, capsys):
     write_change(project, 'old.clean.json', change='old', started='t', plan=[], drop=None, merged=True,
            done=[{'what': line, 'counts': counts}])
     refuse(work, command(work), capsys, 'existing registration')
+
+
+def stand_memory(monkeypatch, memory):
+    """Name this stand-in folder as tmpfs, the same way the memory tests do, on whatever filesystem it lies."""
+    real = clean.storage.physical_filesystem
+
+    def reading(fd):
+        where = Path(os.readlink(f'/proc/self/fd/{fd}'))
+        return 'tmpfs' if where == memory or memory in where.parents else real(fd)
+
+    monkeypatch.setattr(clean.storage, 'physical_filesystem', reading)
+
+
+def open_stand(project, monkeypatch):
+    memory = (project / 'memory-stand-in').resolve()
+    memory.mkdir(mode=0o700, exist_ok=True)
+    stand_memory(monkeypatch, memory)
+    root_path, root_fd = clean.storage.memory_root(project, memory, create=True, name='qd-root', physical=True)
+    try:
+        runs = layout.open_child(root_fd, layout.RUNS, root_path / layout.RUNS, create=True,
+                                 device=os.fstat(root_fd).st_dev)
+        os.close(runs)
+        return memory, list(layout.identity(os.fstat(root_fd)))
+    finally:
+        os.close(root_fd)
+
+
+def plant(project, base, ident, *, present=False, release=True, malformed=False, boot=None):
+    """One fixture storage record. A release note copies the record; nothing here deletes or ends a live one."""
+    base = Path(base)
+    if not base.is_absolute() or base.resolve() != base:
+        raise AssertionError(f'{base} is not a plain absolute base')
+    run = layout.new_run_id()
+    root = layout.Root(project)
+    try:
+        fd = root.child(layout.RESULTS, run, create=True)
+        try:
+            fields = {'run': run, 'base': str(base), 'kind': 'tmpfs', 'root': 'qd-root', 'identity': list(ident)}
+            if boot is not None:
+                fields['boot'] = boot
+            layout.write_json(fd, clean.storage.RECORD, fields)
+        finally:
+            os.close(fd)
+        if release:
+            stored = clean.storage.record(root, run)
+            note = {**stored, 'kind': 'disk'} if malformed else stored
+            fd = root.child(layout.RESULTS, run, create=False)
+            try:
+                layout.write_json(fd, clean.storage.RELEASE, {'storage': note, 'reason': 'fixture ended'})
+            finally:
+                os.close(fd)
+    finally:
+        root.close()
+    if present:
+        parent = os.open(base / 'qd-root' / layout.RUNS, layout.DIRECTORY)
+        try:
+            os.mkdir(run, 0o700, dir_fd=parent)
+        finally:
+            os.close(parent)
+    return run
+
+
+def reservation_bytes(project, run):
+    folder = project / '.testruns' / layout.RESULTS / run
+    return {name: (folder / name).read_bytes()
+            for name in (clean.storage.RECORD, clean.storage.RELEASE) if (folder / name).is_file()}
+
+
+def test_released_reservations_with_absent_scratch_do_not_refuse(project, capsys, monkeypatch):
+    work = linked(project)
+    commit(project, 'later', b'main')
+    base, ident = open_stand(project, monkeypatch)
+    first = plant(project, base, ident)
+    second = plant(project, base, ident)
+    missing = (project / 'missing-memory-base').resolve()
+    previous = plant(project, missing, [1, 2, 3], boot='previous-boot')
+    shifted = plant(project, base, [ident[0], ident[1], ident[2] + 1], boot='previous-boot')
+    saved = {run: reservation_bytes(project, run) for run in (first, second, previous, shifted)}
+    assert cli.main(command(work), []) == 0
+    assert 'removed worktree' in capsys.readouterr().out
+    assert not work.exists() and work not in gitops.worktrees(project)
+    for run, files in saved.items():
+        assert reservation_bytes(project, run) == files
+    assert not missing.exists()
+    for run in (first, second, shifted):
+        assert not (base / 'qd-root' / layout.RUNS / run).exists()
+
+
+def test_unreleased_reservation_still_refuses(project, capsys, monkeypatch):
+    work = linked(project)
+    base, ident = open_stand(project, monkeypatch)
+    run = plant(project, base, ident, release=False)
+    saved = reservation_bytes(project, run)
+    refuse(work, command(work), capsys, 'outstanding run')
+    assert reservation_bytes(project, run) == saved
+
+
+def test_unreadable_reservation_still_refuses(project, capsys):
+    work = linked(project)
+    run = layout.new_run_id()
+    root = layout.Root(project)
+    try:
+        fd = root.child(layout.RESULTS, run, create=True)
+        os.close(fd)
+    finally:
+        root.close()
+    path = project / '.testruns' / layout.RESULTS / run / clean.storage.RECORD
+    path.write_bytes(b'{')
+    refuse(work, command(work), capsys, 'outstanding run')
+    assert path.read_bytes() == b'{'
+
+
+def test_released_reservation_with_scratch_present_still_refuses(project, capsys, monkeypatch):
+    work = linked(project)
+    base, ident = open_stand(project, monkeypatch)
+    run = plant(project, base, ident, present=True)
+    saved = reservation_bytes(project, run)
+    refuse(work, command(work), capsys, 'outstanding run')
+    assert reservation_bytes(project, run) == saved
+    assert (base / 'qd-root' / layout.RUNS / run).is_dir()
+
+
+def test_active_released_reservation_still_refuses(project, capsys, monkeypatch):
+    work = linked(project)
+    base, ident = open_stand(project, monkeypatch)
+    run = plant(project, base, ident)
+    saved = reservation_bytes(project, run)
+    root = layout.Root(project)
+    guard = layout.RunGuard(root, run)
+    try:
+        guard.acquire()
+        refuse(work, command(work), capsys, 'outstanding run')
+    finally:
+        guard.release()
+        root.close()
+    assert reservation_bytes(project, run) == saved
+    assert not (base / 'qd-root' / layout.RUNS / run).exists()
+
+
+def test_malformed_release_still_refuses(project, capsys, monkeypatch):
+    work = linked(project)
+    base, ident = open_stand(project, monkeypatch)
+    run = plant(project, base, ident, malformed=True)
+    saved = reservation_bytes(project, run)
+    refuse(work, command(work), capsys, 'outstanding run')
+    assert reservation_bytes(project, run) == saved
+
+
+def test_unproved_same_boot_absence_still_refuses(project, capsys):
+    work = linked(project)
+    missing = (project / 'missing-memory-base').resolve()
+    run = plant(project, missing, [1, 2, 3], boot=clean.procs.boot_id())
+    saved = reservation_bytes(project, run)
+    refuse(work, command(work), capsys, 'outstanding run')
+    assert reservation_bytes(project, run) == saved
+    assert not missing.exists()
+
+
+def test_rebooted_root_with_scratch_present_still_refuses(project, capsys, monkeypatch):
+    work = linked(project)
+    base, ident = open_stand(project, monkeypatch)
+    run = plant(project, base, [ident[0], ident[1], ident[2] + 1], present=True, boot='previous-boot')
+    saved = reservation_bytes(project, run)
+    refuse(work, command(work), capsys, 'outstanding run')
+    assert reservation_bytes(project, run) == saved
+    assert (base / 'qd-root' / layout.RUNS / run).is_dir()
+
+
+def test_disk_scratch_still_refuses_beside_a_released_reservation(project, capsys, monkeypatch):
+    work = linked(project)
+    base, ident = open_stand(project, monkeypatch)
+    run = plant(project, base, ident)
+    saved = reservation_bytes(project, run)
+    (project / '.testruns' / layout.RUNS / 'disk').mkdir(parents=True)
+    refuse(work, command(work), capsys, 'outstanding run')
+    assert reservation_bytes(project, run) == saved
