@@ -36,8 +36,9 @@ from pathlib import Path
 from . import durable, ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
 from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rules, complete_box_wrap_slack,
-                                   activity_unseen_reader, held_box_wrap_rule, known_holds, persistent_screen_queue,
-                                   plain_capture_reader, provider_wait_reader, screen_forms, startup_animation_reader)
+                                   activity_unseen_reader, crew_composer_reader, held_box_wrap_rule, known_holds,
+                                   persistent_screen_queue, plain_capture_reader, provider_wait_reader, screen_forms,
+                                   startup_animation_reader)
 from .harness.types import _cells, held_box_matches
 from .quota import reset_text, stamp
 from .seat import Seat
@@ -249,6 +250,28 @@ class Door:
         screen = self._capture_screen()
         if before is not None and screen is not None and self.captured_pane is not None:
             self.capture_witness = before if self.closed_witness() == before else None
+            if self.capture_witness and screen.box is None:
+                return self._crew_composer(screen, before)
+        return screen
+
+    def _crew_composer(self, screen, witness):
+        """Read only the measured crew forms that need a retained record across the capture."""
+        from . import unread_screen
+        key = witness[0]
+        reader = crew_composer_reader(self.harness.name, key[3])
+        if not reader:
+            return screen
+        found = reader(screen, self.captured_pane, key, self._fresh_pane, self.seat.launched)
+        if (not found or not self.past_start_bound() or self.pane_obstruction()
+                or unread_screen.sign(self.harness.name, screen.text)):
+            return screen
+        box, active = found
+        # Only positive activity stands on its own. Rest also needs the latest timed turn on this
+        # same record, even after the paste. A visible draft stays occupied if the turn is still open.
+        if not active and self.closed_quiet(latest=True):
+            return replace(screen, box=box, working=False)
+        if (active or box) and self.closed_witness() == witness:
+            return replace(screen, box=box, working=True if active else None)
         return screen
 
     def witnessing(self) -> bool:
@@ -660,7 +683,7 @@ class Door:
         return (launched is not None and isinstance(pane_id, str) and type(pid) is int
                 and getattr(launched, "pane", None) == pane_id and getattr(launched, "pid", None) == pid)
 
-    def closed_quiet(self) -> bool:
+    def closed_quiet(self, *, latest=False) -> bool:
         """The last capture's witnessed record proves its last turn ended, and the launch and record are still those
         witnessed across that capture, unchanged by this read too. Proved ended is the record's own idle proof
         (idle.check): no turn open or unknown, nothing queued and no queue error, no input it holds, no pending tool
@@ -679,6 +702,8 @@ class Door:
         if self.closed_witness() != witness or state is None or state.open_tool is not None or state.active_tools:
             return False
         rest = replace(state, pending_tools=()) if state.pending_tools is None else state
+        if latest:  # a plain composer at a break needs the last completion itself, as at the readiness gate
+            rest = replace(rest, completed_turns=rest.completed_turns[-1:])
         return check(rest) is None
 
     def pane_diagnostic(self, screen: Screen | None) -> tuple[str, str]:

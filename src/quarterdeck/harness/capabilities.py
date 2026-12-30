@@ -56,6 +56,14 @@ def plain_capture_reader(harness: str):
     return None
 
 
+def crew_composer_reader(harness: str, version: str):
+    """An otherwise unread crew composer that needs the Door's retained record and launch witness."""
+    if harness == "codex" and version == "0.180.0":
+        from .codex_screen_forms import crew_composer
+        return crew_composer
+    return None
+
+
 def background_reader(harness: str, version: str | None):
     """Optional reading of a release's measured background row that lives with the adapter's launch-bound screen forms
     (codex_screen_forms), for the adapter's own background() and background_failure()."""

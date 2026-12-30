@@ -291,6 +291,112 @@ def _crew_cells(text: str) -> int | None:
     return _cells(text)
 
 
+# The crew's plain 0.180.0 composer. These are separate observations from the ruled background
+# forms. A clock in history identifies the finished layout, never completion or the terminal state.
+PLAIN_180_STATUS = re.compile(r'  GPT-6\.3 Astra high · [~/]\S+ · \S.*')
+PLAIN_180_RIGHT = re.compile(r'⚠ 1 warning · [a-z][0-9] [a-z]{2} [a-z]{4}')
+PLAIN_180_CLOCK = re.compile(r'▸ Worked for [0-9]+m [0-5][0-9]s • (?:[1-9]|1[0-2]):[0-5][0-9] [AP]M')
+
+
+def _crew_box(rows, raw):
+    """First row, raw box and allowed offsets of activity. Count back from the final LF for
+    an inline message. Keep every editor row, padding and visual breaks for EditorBox.matches."""
+    from .codex import PLACEHOLDER
+    if rows[67] == '› ' + PLACEHOLDER:
+        return 67, '', (-4,)
+    if re.fullmatch(r'› \[Pasted Content [1-9][0-9]* chars\]', rows[67]):
+        return 67, raw[67][2:], (-3, -4)
+    if rows[67]:
+        return None
+    start = 66
+    while start >= 3 and raw[start].startswith('  '):
+        start -= 1
+    if start < 3 or not re.fullmatch(r'› qd > \S.*', rows[start]):
+        return None
+    return start, '\n'.join(row[2:] for row in raw[start:67]), (-3,)
+
+
+def _crew_activity(rows, start, offsets):
+    """A single live heading in place, or no activity. An inline terminal note belongs only
+    to a live heading, never to the resting composer. A count elsewhere remains ambiguous."""
+    from .codex import (ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, LIVE_ROW, NOTE_TAIL,
+                        QUEUE_HINT, UNFRAMED_FOOTER, _COMPOSER_STATUS, _live_row)
+    from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
+    active = False
+    for at, row in enumerate(rows):
+        if start <= at <= 67:
+            continue  # these are the editor rows, compared as a whole by the door
+        if (COMPOSER_RULE.fullmatch(row.strip()) or any(header in row for header in CODEX_PREVIEW)
+                or row.lstrip().startswith(CODEX_ITEM) or (at != 69 and _COMPOSER_STATUS.match(row))
+                or (at != 70 and (QUEUE_HINT.strip() in row or UNFRAMED_FOOTER.strip() in row))):
+            return None
+        if 'esc to interrupt' in row or ACTIVITY_ELAPSED.search(row):
+            if active or at - start not in offsets or not _live_row(row):
+                return None
+            note = LIVE_ROW.fullmatch(row)['note']
+            if note and (at != start - 3 or note not in (
+                    ' · 1 background terminal running' + NOTE_TAIL,
+                    ' · 2 background terminals running' + NOTE_TAIL)):
+                return None
+            if at == start - 4 and observed_class(rows[at + 1]) != 'indented-2':
+                return None
+            active = True
+        elif COUNT_FRAGMENT.search(row) or TERMINAL_WORD.search(row):
+            return None
+    return active
+
+
+def _crew_plain_rows(raw):
+    """The empty box has shortcuts, a draft at rest only the right field, and a live draft
+    the queue hint instead. Only the blank immediately above the editor is always full width."""
+    from .codex import PLACEHOLDER, QUEUE_HINT, UNFRAMED_FOOTER
+    rows = [line.rstrip(' ') for line in raw]
+    if (len(rows) != 71 or rows[68] or not PLAIN_180_STATUS.fullmatch(rows[69])
+            or _crew_cells(rows[69]) not in (63, 67) or _crew_cells(raw[70]) != 317):
+        return None
+    found = _crew_box(rows, raw)
+    if found is None:
+        return None
+    start, box, offsets = found
+    if (any(_crew_cells(line) != 318 for line in raw[start - 1:70])
+            or any(rows[start - 2:start]) or rows.count('› ' + PLACEHOLDER) != int(not box)):
+        return None
+    active = _crew_activity(rows, start, offsets)
+    if active is None:
+        return None
+    if not active and rows[start - 3]:
+        # On resting folds the transcript can reach the row above the two-row gap.
+        if (not box or start != 67 or observed_class(rows[64]) != 'indented-2'
+                or _crew_cells(raw[64]) != 318):
+            return None
+    if not box and not active and (any(rows[59:65]) or not any(PLAIN_180_CLOCK.fullmatch(row) for row in rows[:59])):
+        return None  # no initial plain rest measured
+    if box and active:
+        if rows[70] != QUEUE_HINT:
+            return None
+    else:
+        left = '' if box else UNFRAMED_FOOTER
+        if not rows[70].startswith(left.ljust(293)) or not PLAIN_180_RIGHT.fullmatch(rows[70][293:]):
+            return None
+    return box, active
+
+
+def crew_composer(screen, pane, key, fresh_pane, read_launch):
+    """A plain box and positive activity flag on this exact crew launch. The Door proves closure
+    separately for a non-active reading. Neither reading supplies background evidence or controls."""
+    if (type(screen) is not Screen or screen.box is not None or screen.unknown or screen.interruption is not None
+            or screen.starting or screen.fresh is not None or screen.queued or screen.shows):
+        return None
+    facts = tuple(getattr(pane, name, None) for name in ('id', 'pid', 'width', 'height', 'dead', 'in_mode'))
+    if (key[3] != BACKGROUND_180_VERSION or facts[:2] != key[:2] or facts[2:4] != (318, 71)
+            or facts[4] is not False or facts[5] is not False):
+        return None
+    result = _crew_plain_rows(screen.text.removesuffix('\n').split('\n'))
+    if not result or (screen.working and not result[1]):
+        return None
+    return result if _crew_pane_unchanged(facts, key, fresh_pane, read_launch) else None
+
+
 def observed_class(line: str) -> str:
     """A row's class as the 0.180.0 observation classed it, in its order: the status forms (STATUS_LINE and the fast
     tier), the footer, activity and a terminal count each have a class of their own, so an indented row is one that is
