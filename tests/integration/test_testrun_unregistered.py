@@ -40,6 +40,35 @@ def refuse(work, argv, capsys, reason):
     assert work.is_dir() and work in gitops.worktrees(work.parents[1])
 
 
+def write_change(project, filename, **fields):
+    root = layout.Root(project)
+    try:
+        fd = root.child(layout.CHANGES)
+        try:
+            layout.write_json(fd, filename, fields)
+        finally:
+            os.close(fd)
+    finally:
+        root.close()
+
+
+def removal(path):
+    """The retired object clean writes after a worktree and its merged branch are gone."""
+    return {'at': '2026-12-29T16:26:00-0700', 'merged': True, 'dropped': False, 'removed': [
+        {'what': 'worktree ' + str(path), 'counts': {'files': 2, 'dirs': 1, 'links': 0, 'bytes': 40}},
+        {'what': 'branch old at ' + 'ab' * 20, 'counts': 'merged'}]}
+
+
+def registration(project, work, filename='old.json', change='old', branch='old', worktree=None, retired=None):
+    other = str(project / 'work' / 'old-tree') if worktree is None else worktree
+    fields = {'change': change, 'branch': branch, 'worktree': other,
+              'worktree_identity': list(layout.identity(work.lstat()))}
+    if retired is not None:
+        fields['retired'] = retired
+    write_change(project, filename, **fields)
+    return other
+
+
 def test_detached_ancestor_and_journal(project, capsys):
     work = linked(project)
     commit(project, 'later', b'main')
@@ -136,3 +165,113 @@ def test_uninspectable_count_is_evidence_only(project, monkeypatch):
     assert record['uninspectable_processes_not_participants'] == 4
     assert record['final_uninspectable_processes_not_participants'] == 3
     assert record['removed'] and not work.exists()
+
+
+def test_reused_identity_of_a_removed_worktree_does_not_refuse(project, capsys):
+    work = linked(project)
+    commit(project, 'later', b'main')
+    ident = list(layout.identity(work.lstat()))
+    other = registration(project, work, retired=removal(project / 'work' / 'old-tree'))
+    assert cli.main(command(work), []) == 0
+    assert 'removed worktree' in capsys.readouterr().out
+    assert not work.exists() and work not in gitops.worktrees(project)
+    kept = json.loads((project / '.testruns/changes/old.json').read_text())
+    assert kept['worktree_identity'] == ident
+    assert kept['worktree'] == other and kept['retired']['removed'][0]['what'] == 'worktree ' + other
+
+
+def test_live_identity_still_refuses(project, capsys):
+    work = linked(project)
+    ident = list(layout.identity(work.lstat()))
+    other = str(project / 'work' / 'old-tree')
+    write_change(project, 'old.json', change='old', branch='old', worktree=other, worktree_identity=ident)
+    refuse(work, command(work), capsys, 'existing registration')
+    (project / '.testruns/changes/old.json').unlink()
+    write_change(project, 'old.json', change='old', branch='old', worktree=other,
+                 worktree_identity=ident, retired=None)
+    refuse(work, command(work), capsys, 'existing registration')
+
+
+@pytest.mark.parametrize('kind', ['change', 'branch', 'file'])
+def test_retired_same_name_still_refuses(project, capsys, kind):
+    work = linked(project)
+    filename, change, branch = 'other.json', 'old', 'old'
+    if kind == 'change':
+        change = work.name
+    elif kind == 'branch':
+        branch = work.name
+    else:
+        filename = work.name + '.json'
+    other = str(project / 'work' / 'old-tree')
+    registration(project, work, filename=filename, change=change, branch=branch, retired=removal(other))
+    refuse(work, command(work), capsys, 'existing registration')
+
+
+def test_retired_same_path_still_refuses(project, capsys):
+    work = linked(project)
+    registration(project, work, worktree=str(work), retired=removal(work))
+    refuse(work, command(work), capsys, 'existing registration')
+
+
+def test_journal_still_refuses(project, capsys):
+    work = linked(project)
+    other = str(project / 'work' / 'old-tree')
+    retired = removal(other)
+    registration(project, work, filename=work.name + '.clean.json', retired=retired)
+    refuse(work, command(work), capsys, 'existing registration')
+    (project / '.testruns/changes' / (work.name + '.clean.json')).unlink()
+    registration(project, work, filename='old.clean.json', retired=retired)
+    refuse(work, command(work), capsys, 'existing registration')
+
+
+def test_unknown_record_still_refuses(project, capsys):
+    work = linked(project)
+    other = str(project / 'work' / 'old-tree')
+    write_change(project, 'note.json', worktree_identity=list(layout.identity(work.lstat())), retired=removal(other))
+    refuse(work, command(work), capsys, 'unknown change record')
+
+
+def test_unreadable_record_still_refuses(project, capsys):
+    work = linked(project)
+    (project / '.testruns/changes/broken.json').write_bytes(b'{')
+    refuse(work, command(work), capsys, 'not readable')
+
+
+def test_cannot_exclude_a_bare_record(project, capsys):
+    work = linked(project)
+    write_change(project, 'old.json', change='old')
+    refuse(work, command(work), capsys, 'cannot exclude a registration')
+
+
+def test_incomplete_retirement_still_refuses(project, capsys):
+    work = linked(project)
+    other = str(project / 'work' / 'old-tree')
+    counts = {'files': 2, 'dirs': 1, 'links': 0, 'bytes': 40}
+    line = 'worktree ' + other
+    shapes = [
+        {},
+        {'at': 't', 'merged': True, 'dropped': False, 'removed': []},
+        {'at': 't', 'merged': True, 'dropped': False, 'removed': [
+            {'what': 'branch old at ' + 'ab' * 20, 'counts': 'merged'}]},
+        {'at': 't', 'merged': True, 'dropped': False, 'removed': [
+            {'what': line, 'counts': 'merged'}]},
+        {'at': 't', 'merged': True, 'dropped': False, 'removed': [
+            {'what': 'worktree ', 'counts': counts}]},
+        {'at': 't', 'merged': True, 'dropped': False, 'removed': [
+            {'what': 'worktree /not/the/recorded/path', 'counts': counts}]},
+        {'at': 't', 'merged': True, 'dropped': False, 'removed': [
+            {'what': line, 'counts': {'files': 1, 'dirs': 1, 'links': 0}}]},
+        {'at': 't', 'merged': True, 'dropped': False, 'removed': [
+            {'what': line, 'counts': {'files': True, 'dirs': 1, 'links': 0, 'bytes': 1}}]},
+        'retired',
+        True,
+    ]
+    changes = project / '.testruns/changes/old.json'
+    for retired in shapes:
+        registration(project, work, retired=retired)
+        refuse(work, command(work), capsys, 'existing registration')
+        changes.unlink()
+    registration(project, work, retired=None)
+    write_change(project, 'old.clean.json', change='old', started='t', plan=[], drop=None, merged=True,
+           done=[{'what': line, 'counts': counts}])
+    refuse(work, command(work), capsys, 'existing registration')
