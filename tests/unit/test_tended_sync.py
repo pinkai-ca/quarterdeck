@@ -1,5 +1,6 @@
 """qd sync --tended, the behind clock and carried program pins. Every program here is synthetic; clocks are injected."""
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -438,8 +439,9 @@ def command(pair, monkeypatch):
                            restarts=restarts)
 
 
-def codex_sync_record(path, *, exec_call=True, with_input=True, unmeasured_item=False):
-    rows = [('session_meta', {'cli_version': '0.166.0'}), ('event_msg', {'type': 'task_started'})]
+def codex_sync_record(path, *, exec_call=True, with_input=True, unmeasured_item=False, version='0.166.0'):
+    identity = {'turn_id': 'generated-turn'} if version == '0.177.1' else {}
+    rows = [('session_meta', {'cli_version': version}), ('event_msg', {'type': 'task_started', **identity})]
     if with_input:
         rows.append(('response_item', {'type': 'message', 'role': 'user',
                                        'content': [{'type': 'input_text', 'text': 'Synthetic question'}]}))
@@ -449,7 +451,7 @@ def codex_sync_record(path, *, exec_call=True, with_input=True, unmeasured_item=
                                'call_id': 'generated-call', 'arguments': '{}'}),
             ('response_item', {'type': 'function_call_output', 'call_id': 'generated-call', 'output': 'Synthetic result'}),
         ])
-    rows.append(('event_msg', {'type': 'task_complete', 'last_agent_message': 'Synthetic answer'}))
+    rows.append(('event_msg', {'type': 'task_complete', 'last_agent_message': 'Synthetic answer', **identity}))
     if unmeasured_item:
         rows.append(('event_msg', {'type': 'item_completed', 'thread_id': 'thread-example',
                                    'turn_id': 'turn-example', 'started_at_ms': 10, 'completed_at_ms': 20,
@@ -514,7 +516,6 @@ def test_sync_uses_codex_quiet_evidence(pair, command, monkeypatch, tmp_path, ca
 
 @pytest.mark.parametrize('exec_call', [False, True])
 def test_unmeasured_item_adds_only_tool_uncertainty_to_a_generated_codex_record(tmp_path, exec_call):
-    from dataclasses import replace
     from quarterdeck.harness.codex import CodexHarness
 
     harness = CodexHarness()
@@ -522,6 +523,182 @@ def test_unmeasured_item_adds_only_tool_uncertainty_to_a_generated_codex_record(
     after = harness.state(codex_sync_record(tmp_path / 'after.jsonl', exec_call=exec_call, unmeasured_item=True))
     assert before.pending_tools == (None if exec_call else ())
     assert after == replace(before, pending_tools=None, last_write=after.last_write)
+
+
+@pytest.fixture
+def small_rest(pair, command, tmp_path, monkeypatch):
+    """A retained synthetic launch, opaque execution and one completed reply. Every row is generated."""
+    from quarterdeck.harness.codex import CodexHarness
+    from quarterdeck.seat import Launched
+    from quarterdeck.tmux import Pane
+
+    declaration = pair.peer.folder / 'ship.toml'
+    declaration.write_text(declaration.read_text().replace('provider = "anthropic"', 'provider = "openai"')
+                           .replace('harness = "claude"', 'harness = "codex"'))
+    path = codex_sync_record(tmp_path / 'generated.jsonl', version='0.177.1')
+    launch = Launched('%3', 4242, T0.isoformat(), 'test', None, ['codex'], '0.177.1', harness='codex', start='77')
+    pane = Pane('%3', 'session', 'window', 4242, 283, 61, False, False, None)
+    status = '  Model high · ~/generated · '
+    lines = [''] * 61
+    lines[10] = '› Synthetic question'
+    lines[38] = '• Synthetic answer'
+    lines[-6:] = [' ', ' ' * 283, '› Ask Codex to do anything'.ljust(283), ' ' * 283,
+                  (status + 'x' * (63 - len(status))).ljust(283), '  ← for agents · ? for shortcuts ']
+    case = SimpleNamespace(launch=launch, pane=pane, fresh=pane, retained=True, joined=path,
+                           process='77', captures=0, rows=lines, change=lambda: None)
+
+    def capture():
+        case.captures += 1
+        frame = case.pane, '\n'.join(case.rows) + '\n'
+        case.change()
+        return frame
+
+    case.seat = SimpleNamespace(harness=CodexHarness(), tmux=None, session=SimpleNamespace(human=False),
+                                record=lambda: path, launched=lambda: case.launch, lookup_record=lambda: case.joined,
+                                _join_retained=lambda record, saved: case.retained and saved == case.launch,
+                                read_pane=capture, pane=lambda: case.fresh)
+    monkeypatch.setattr('quarterdeck.seat.Seat', lambda *args: case.seat)
+    monkeypatch.setattr('quarterdeck.servicectl.process_start', lambda pid: case.process)
+    monkeypatch.setattr(tended_sync, 'seat_live', lambda seat: ('live', None))
+    command.doctor['now'] = dict(ok=True, failed=[], reason=None)
+    command.restarts['now'] = []
+    return case
+
+
+def test_small_plain_rest_only_settles_the_tended_wait(pair, command, small_rest):
+    from quarterdeck.door import Door
+    from quarterdeck.harness import queue_witness
+    from quarterdeck.harness.types import Screen
+
+    case = small_rest
+    seat = case.seat
+    state = seat.harness.state(seat.record())
+    screen = Door(seat).screen()
+    assert type(screen) is Screen and idle.at_rest(screen)
+    assert state.pending_tools is None and state.completed_turns[-1].successful
+    assert idle.second(seat, state, idle.check(state), screen=screen)[1].dimension == 'tools-unknown'
+    assert seat.harness.background(screen, '0.177.1') is None
+    assert queue_witness.preview(seat, screen, case.pane, '0.177.1', state, case.launch)
+    case.captures = 0
+    row, = tended_sync.run(pair.tender)['ships']
+    assert row['disposition'] == 'synced' and command.upgrades == [(Path('/repo'), B)]
+    assert case.captures == 2  # first proof, then the installer under its lock
+
+
+def test_small_rest_is_proved_again_under_lock(pair, command, small_rest):
+    case = small_rest
+
+    def draft():
+        case.rows[57] = '› Synthetic draft'
+    case.change = draft
+    row, = tended_sync.run(pair.tender)['ships']
+    assert row['disposition'] == 'busy' and row['reason'].startswith('at the last boundary')
+    assert case.captures == 2 and not command.upgrades
+
+
+def test_small_rest_keeps_unconfirmed_delivery_busy(pair, command, small_rest, monkeypatch):
+    monkeypatch.setattr('quarterdeck.post.Attempts.latest', lambda self, name: {'generated': 'blind'})
+    row, = tended_sync.run(pair.tender)['ships']
+    assert row['disposition'] == 'busy' and 'not confirmed' in row['reason']
+    assert small_rest.captures == 1 and not command.upgrades
+
+
+@pytest.mark.parametrize('index,value', [
+    (0, '  • Windows Terminal'), (1, 'terminal'), (1, '  2 background terminals running'), (2, '1 background'),
+    (3, '• Working (1s • esc to interrupt)'), (4, 'earlier esc to interrupt'), (5, 'elapsed (12s)'),
+    (6, 'Queued follow-up inputs'), (7, '  ↳ pending'), (8, '─' * 283), (9, 'x' * 284), (10, 'bad\t'),
+    (13, '  Model high · ~/other'), (14, '  ← for agents · ? for shortcuts'),
+    (11, '› Ask Codex to do anything'), (12, '• Synthetic answer'), (38, '• Other reply'),
+    (39, '› later question'), (41, 'extra'), (55, ''), (56, ' ' * 282), (57, '› draft'),
+    (58, '  continuation'), (59, '  Model high fast · ~/generated'.ljust(283)),
+    (59, '  Model high · not-a-path'.ljust(283)), (59, '  Model high · ~/short'.ljust(283)),
+    (60, '  ← for agents · ? for shortcuts'), (60, '  changed footer'),
+])
+def test_small_rest_rejects_competing_signs_and_other_rows(pair, small_rest, index, value):
+    small_rest.rows[index] = value
+    kind, reason = tended_sync.quiet(pair.peer, None)
+    assert kind == 'uncertain' and 'tool state unknown' in reason
+
+
+@pytest.mark.parametrize('change', [
+    'release', 'mode', 'dead', 'width', 'height', 'missing-row', 'pid', 'pane', 'resize', 'absent',
+    'retention', 'rejoin', 'append', 'replace', 'restart', 'process', 'old-turn', 'no-start',
+    'unretained', 'mode-after', 'changed-after', 'human', 'missing-geometry',
+])
+def test_small_rest_needs_a_stable_launch_record_and_pane(pair, small_rest, change):
+    case = small_rest
+    if change == 'release':
+        case.launch = replace(case.launch, version='0.178.0')
+    elif change == 'missing-row':
+        case.rows.pop(0)
+    elif change == 'unretained':
+        case.retained = False
+    elif change == 'human':
+        case.seat.session.human = True
+    elif change == 'mode-after':
+        case.fresh = replace(case.pane, in_mode=True)
+    elif change == 'changed-after':
+        def fresh():
+            case.retained = False
+            return case.pane
+        case.seat.pane = fresh
+    elif change == 'missing-geometry':
+        case.pane = case.fresh = replace(case.pane, width=None)
+    elif change == 'resize':
+        case.fresh = replace(case.pane, width=282)
+    elif change == 'absent':
+        case.fresh = None
+    elif change == 'old-turn':
+        case.launch = replace(case.launch, at=(T0 + timedelta(seconds=2)).isoformat())
+    elif change == 'no-start':
+        case.launch = replace(case.launch, start=None)
+    elif change in ('mode', 'dead', 'width', 'height', 'pid', 'pane'):
+        edit = dict(mode=dict(in_mode=True), dead=dict(dead=True), width=dict(width=284),
+                    height=dict(height=62), pid=dict(pid=4243), pane=dict(id='%4'))
+        case.pane = case.fresh = replace(case.pane, **edit[change])
+    else:
+        def change_during_capture():
+            if change == 'retention':
+                case.retained = False
+            elif change == 'rejoin':
+                case.joined = None
+            elif change == 'append':
+                with case.joined.open('a') as stream:
+                    stream.write('\n')
+            elif change == 'replace':
+                other = case.joined.with_suffix('.other')
+                other.write_bytes(case.joined.read_bytes())
+                other.replace(case.joined)
+            elif change == 'restart':
+                case.launch = replace(case.launch, at=(T0 - timedelta(seconds=1)).isoformat())
+            elif change == 'process':
+                case.process = '78'
+        case.change = change_during_capture
+    kind, reason = tended_sync.quiet(pair.peer, None)
+    assert kind == 'uncertain' and 'tool state unknown' in reason
+
+
+@pytest.mark.parametrize('change', ['active', 'open', 'queued', 'pending', 'queue-error', 'turn-open', 'missing',
+                                    'earlier', 'untimed', 'unsuccessful', 'outside', 'empty', 'no-input'])
+def test_small_rest_cannot_settle_a_second_record_hold(pair, small_rest, monkeypatch, change):
+    from quarterdeck.harness.types import ActiveTool
+
+    seat = small_rest.seat
+    state = seat.harness.state(seat.record())
+    last = state.completed_turns[-1]
+    changes = {
+        'active': dict(active_tools=(ActiveTool('generated', T0),)), 'open': dict(open_tool='generated'),
+        'queued': dict(queued=('generated',)), 'pending': dict(pending_tools=('generated',)),
+        'queue-error': dict(queue_error='unknown'), 'turn-open': dict(turn_open=True),
+        'missing': dict(completed_turns=()), 'earlier': dict(turns=state.turns + 1),
+        'untimed': dict(completed_turns=(replace(last, timed=False),)),
+        'unsuccessful': dict(completed_turns=(replace(last, successful=None),)),
+        'outside': dict(last_input_at=last.ended + timedelta(seconds=1)),
+        'empty': dict(completed_turns=(replace(last, reply=''),)),
+        'no-input': dict(completed_turns=(replace(last, input=''),)),
+    }
+    monkeypatch.setattr(seat.harness, 'state', lambda record: replace(state, **changes[change]))
+    assert tended_sync.quiet(pair.peer, None)[0] in ('busy', 'uncertain')
 
 
 def test_a_busy_ship_is_left_undisturbed_then_synced_at_a_later_quiet_moment(pair, command, monkeypatch):

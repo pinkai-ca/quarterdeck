@@ -98,6 +98,37 @@ def seat_live(seat) -> tuple[str, str | None]:
     return 'down', None
 
 
+def _tool_hold(seat, record, state, hold):
+    """Use the ordinary second witness first. Only this wait can settle the remaining hold on a small pane."""
+    from .door import Door
+    from .harness import tended_rest
+    from .servicectl import process_start
+
+    launch = seat.launched()
+    if not tended_rest.candidate(seat.harness, launch, state):
+        return idle.second(seat, state, hold)[1]
+
+    # Bind the state to the retained record before taking the one screen both readings will use.
+    door = Door(seat)
+    before = door.closed_witness() if door.witnessing() else None
+    if (before is None or before[1] != str(record) or not record.is_file()
+            or seat.launched() != launch or process_start(launch.pid) != launch.start
+            or seat.harness.state(record) != state):
+        return idle.second(seat, state, hold)[1]
+    screen = door.screen()
+    if screen is None:
+        return idle.Hold('tools-unknown', 'tool state unknown: its screen could not be read')
+    _, remaining, saw = idle.second(seat, state, hold, screen=screen)
+    if (remaining is None or remaining.dimension != 'tools-unknown' or saw is None
+            or door.capture_witness != before
+            or not idle.at_rest(screen) or not tended_rest.matches(screen, door.captured_pane, launch, state)):
+        return remaining
+    if (door._fresh_pane() != door.captured_pane or process_start(launch.pid) != launch.start
+            or seat.launched() != launch or door.closed_witness() != before):
+        return remaining
+    return None
+
+
 def _seat_quiet(peer, spec, tmux, attempts) -> tuple[str, str] | None:
     """Why this seat is not proved quiet, as ('busy' or 'uncertain', reason); None for a quiet seat."""
     from .door import Door
@@ -122,7 +153,10 @@ def _seat_quiet(peer, spec, tmux, attempts) -> tuple[str, str] | None:
     hold = idle.check(state, seat=seat if state is None else None)
     tools_unknown = hold is not None and hold.dimension == 'tools-unknown'
     if tools_unknown:
-        _, hold, _ = idle.second(seat, state, hold)
+        try:
+            hold = _tool_hold(seat, record, state, hold)
+        except (OSError, ValueError, ShipError, TmuxError):
+            return 'uncertain', f'{spec.name}: its tool evidence could not be read'
     if hold is not None:
         kind = 'busy' if hold.dimension in ('turn-open', 'queue-pending', 'queue-unrecorded', 'tools-pending') else 'uncertain'
         return kind, f'{spec.name}: {hold.reason}'
@@ -132,7 +166,7 @@ def _seat_quiet(peer, spec, tmux, attempts) -> tuple[str, str] | None:
     except (OSError, ValueError, TypeError):
         return 'uncertain', f'{spec.name}: its deliveries could not be read'
     if tools_unknown:
-        return None  # idle.second cleared the hold using the same empty, resting composer required below
+        return None  # the tool proof has already required the same empty, resting composer
     try:
         screen = Door(seat).screen()
     except (OSError, ShipError, TmuxError):
@@ -150,8 +184,8 @@ def quiet(peer, tmux) -> tuple[str, str | None]:
     unknown claim, it is work in flight), no group round without a valid terminal notice, and
     for every seat with a live pane a closed turn with a timed end after its latest input, nothing queued in the
     program, no tool pending, every delivery confirmed and the box read empty and at rest. If the record cannot
-    say whether tools are pending, the same measured background reading as watch can settle that hold and prove
-    the box at rest. Open orders are shown, never waited for.
+    say whether tools are pending, the measured background reading, including the narrow rest specific to this wait,
+    can settle that hold and prove the box at rest. Open orders are shown, never waited for.
     """
     from .post import Attempts
 
