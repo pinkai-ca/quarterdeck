@@ -14,10 +14,12 @@ test_record_size_refusal builds it): no live seat, program, account or tmux serv
 """
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import compaction, delivery_hold, fresh_handoff, handoff_refresh, post, record_growth
+from quarterdeck import (compaction, delivery_hold, fresh_handoff, handoff_refresh, post, record_growth,
+                         record_owner)
 
 from .test_cross_program_failover import running, usage  # noqa: F401
 from .test_record_size_refusal import later_request, later_turn, not_ready_then_rest, open_requests
@@ -188,6 +190,8 @@ def test_a_saved_request_is_never_posted_over_a_request_filed_after_its_save(wor
     assert stage(r).disposition == 'held'
     assert record_size_orders(r) == [] and open_requests(r) == [later]
     assert fresh_handoff.load(r.svc.runtime, 'worker') == data
+    assert fresh_handoff.active(r.svc.runtime, 'worker') is None, 'the yielded stage holds the seat no longer'
+    assert 'a conversation handoff of it is staged' not in (handoff_refresh.lifecycle_hold(r.seat) or '')
 
 
 # --- an ask again ------------------------------------------------------------------------------------------------
@@ -216,6 +220,8 @@ def test_an_ask_again_gives_way_to_an_older_request_whose_hold_is_in_force(world
     assert record_size_orders(r) == [r.order], 'nothing asked again'
     r.svc.fresh_handoffs()
     assert record_size_orders(r) == [r.order] and fresh_handoff.load(r.svc.runtime, 'worker') == data
+    assert fresh_handoff.active(r.svc.runtime, 'worker') is None, 'the yielded stage holds the seat no longer'
+    assert 'a conversation handoff of it is staged' not in (handoff_refresh.lifecycle_hold(r.seat) or '')
 
 
 def test_an_ask_again_with_nothing_standing_is_posted_as_before(world):
@@ -244,3 +250,118 @@ def test_a_stale_handoff_on_an_older_request_does_not_stop_the_ask_again(world):
     not_ready_then_rest(r)
     r.svc.fresh_handoffs()
     assert len(record_size_orders(r)) == 2 and r.svc.store.is_open(hand)
+
+
+# --- the staleness reading, read only ----------------------------------------------------------------------------
+
+def older_answered(r, *, stale=True):
+    """An older systems request answered with a handoff that stays open; with STALE, a later turn after the report."""
+    older = later_request(r, 'spock')
+    hand = r.svc.store.new('order', 'worker', 'worker', 'Synthetic notes', re=older.id)
+    r.svc.store.new('report', 'worker', post.SHIP, report_body(older, hand.id), re=older.id)
+    if stale:
+        later_turn(r)
+    return older, hand
+
+
+def forbid_writes(r, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError('the standing check joined, captured, pinned or wrote')
+    monkeypatch.setattr(fresh_handoff, 'idle', SimpleNamespace(reading=forbidden))
+    for name in ('join', 'record', 'read_pane'):
+        monkeypatch.setattr(r.seat, name, forbidden)
+    monkeypatch.setattr(r.seat.tmux, 'capture', forbidden, raising=False)
+    monkeypatch.setattr(record_owner, 'register', forbidden)
+    monkeypatch.setattr(delivery_hold, 'save', forbidden)
+    monkeypatch.setattr(delivery_hold, 'arm', forbidden)
+    monkeypatch.setattr(compaction, 'save', forbidden)
+    monkeypatch.setattr(fresh_handoff, 'save', forbidden)
+    monkeypatch.setattr(post.Store, '_write', forbidden)
+
+
+def standing_now(r):
+    with post.admission(r.svc.runtime, 'worker'):
+        return fresh_handoff._standing(r.svc.store, r.seat, r.seat.launched())
+
+
+def test_a_stale_handoff_is_proved_by_the_read_only_reading_with_no_join_capture_or_write(world, monkeypatch):
+    """The older request's handoff, stale by a later turn, keeps nothing standing; the proof reads only the bound
+    record (no idle reading, join, record discovery, screen, pin registration, hold, journal or post write)."""
+    r = world
+    older_answered(r)
+    forbid_writes(r, monkeypatch)
+    assert fresh_handoff._record_state(r.seat) is not None
+    assert standing_now(r) is None
+
+
+@pytest.mark.parametrize('doubt', ['no bound record', 'unreadable record', 'join not retained'])
+def test_a_record_in_doubt_proves_nothing_stale_and_the_request_stands(world, monkeypatch, doubt):
+    """Where the bound record cannot be read that way, no staleness is inferred: the stale-looking handoff counts as
+    live, the older request stands, and nothing is joined or written to find out."""
+    r = world
+    older, hand = older_answered(r)
+    forbid_writes(r, monkeypatch)
+
+    def unreadable(*args, **kwargs):
+        raise OSError('synthetic unreadable record')
+    if doubt == 'no bound record':
+        monkeypatch.setattr(r.seat, 'lookup_record', lambda: None)
+    elif doubt == 'unreadable record':
+        monkeypatch.setattr(r.seat.harness, 'state', unreadable)
+    else:
+        monkeypatch.setattr(r.seat, '_join_retained', lambda record, launched: False)
+    assert fresh_handoff._record_state(r.seat) is None
+    found, reason = standing_now(r)
+    assert found == older and hand.id in reason
+
+
+def test_a_used_handoff_keeps_nothing_standing(world):
+    """The older request's open handoff, not stale, stands until it is spent: once the compaction journal's used
+    names it, it keeps nothing standing and is never taken as live again."""
+    r = world
+    older, hand = older_answered(r, stale=False)
+    assert standing_now(r)[0] == older
+    data = compaction.new()
+    data['used'].append(hand.id)
+    with post.admission(r.svc.runtime, 'worker'):
+        compaction.save(r.svc.runtime, 'worker', data)
+    assert standing_now(r) is None
+
+
+def test_the_yield_names_an_earlier_request_as_already_in_progress(world):
+    """A stage whose own request is still open giving way to a request older than it says so in fixed words, never
+    'the later request'; the words for a later request are as before."""
+    r = world
+    older = later_request(r, 'spock')
+    answered_and_closed(r, older)
+    assert stage(r).disposition == 'staged'
+    [order] = record_size_orders(r)
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    with post.admission(r.svc.runtime, 'worker'):
+        fresh_handoff._yield(r.svc, r.seat, data, order, older)
+    [notice] = [m for m in r.svc.store.replies(order) if m.kind == 'report']
+    assert notice.body == fresh_handoff.GAVE_WAY_EARLIER.format(name='worker', request=older.id)
+    assert 'later request' not in notice.body and not r.svc.store.is_open(order)
+    assert fresh_handoff.GAVE_WAY_LATER.format(name='worker', request='ord-x') == (
+        'worker: this request gave way to the later request ord-x, which is the one to answer.')
+
+
+# --- the record-size post and a threshold request saved before a cut ---------------------------------------------
+
+def test_the_record_size_post_retires_a_threshold_request_saved_and_never_posted(world, monkeypatch):
+    """The compaction journal saved its threshold request and was cut before its post; the record-size request is then
+    posted (nothing on file stands against it). Its post admission recovers the journal first (admitting) and, with the
+    record-size request being posted, retires the saved threshold request unposted, durably: one request, never two."""
+    r = world
+    monkeypatch.setattr(delivery_hold, '_seat_at', lambda runtime, name: r.seat)
+    unposted = r.svc.store.prepare('order', post.SHIP, 'worker', compaction.threshold_body(),
+                                   subject=handoff_refresh.SUBJECT)
+    data = compaction.new()
+    data.update(request=unposted.to_json(), protocol_requests=[unposted.id], intents=[unposted.to_json()])
+    with post.admission(r.svc.runtime, 'worker'):
+        compaction.save(r.svc.runtime, 'worker', data)
+    assert stage(r).disposition == 'staged'
+    [order] = record_size_orders(r)
+    journal = compaction.load(r.svc.runtime, 'worker')
+    assert journal['request'] is None and journal['withheld'] == [unposted.id] and journal['intents'] == []
+    assert unposted.id not in {m.id for m in r.svc.store.all()} and open_requests(r) == [order]

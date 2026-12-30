@@ -714,10 +714,23 @@ HELD = ('{name}: its record-size handoff request is not posted while another req
 
 
 def _record_state(seat):
-    """The seat's record state for a staleness proof, or None where it cannot be read (nothing is then proved stale)."""
+    """The seat's record state for a staleness proof (compaction.later_turn) alone, read only, or None, which proves
+    nothing stale. Only the current launch's record as already bound: its pin as recorded (Seat.lookup_record, which
+    discovers, registers and publishes nothing, its reader checked by the retained evidence without publishing), that
+    join's retained publication checked without writing (Seat._join_retained), then the adapter's own reading of that
+    file (harness.state). No join, pin, registration, screen capture, execution reading or hold is made, as idle.reading
+    would. Any doubt (no launch, no pin, a reader or join not retained, a launch or pin that moved while it was read,
+    any error) is None."""
     try:
-        return idle.reading(seat).state
-    except (OSError, ValueError, ShipError):
+        launched = seat.launched()
+        record = seat.lookup_record()
+        if launched is None or record is None or not seat._join_retained(record, launched):
+            return None
+        state = seat.harness.state(record)
+        if seat.launched() != launched or seat.lookup_record() != record:
+            return None
+        return state
+    except Exception:  # noqa: BLE001 - doubt proves nothing stale; the handoff then counts as live
         return None
 
 
@@ -747,7 +760,14 @@ def _unposted_standing(store, seat, data, launched):
     order = compaction.decode(data['order'])
     if post_dir.exists(store.dir / (order.id + '.json')):
         return None
-    return _standing(store, seat, launched)
+    from datetime import datetime
+    # The record-size requests on this launch are this stage's own: the one on file it replaces (an ask again cut
+    # short) never stands against its own replacement.
+    own = [message for message in store.for_seat(seat.name)
+           if (message.kind, message.sender) == ('order', post.SHIP) and handoff_refresh.ship_request(message) == 'record-size'
+           and (launched is None or message.at >= datetime.fromisoformat(launched.at))]
+    replaced = max(own, key=lambda message: (message.at, message.id), default=None)
+    return _standing(store, seat, launched, exclude=replaced.id if replaced is not None else None)
 
 
 def _give_way_unposted(service, seat, data, standing) -> None:
@@ -778,6 +798,11 @@ def _publish_yield(store, data) -> None:
     store._write(message)
 
 
+GAVE_WAY_LATER = '{name}: this request gave way to the later request {request}, which is the one to answer.'
+GAVE_WAY_EARLIER = ('{name}: this request gave way to the request {request}, already in progress before it, which is '
+                    'the one to answer.')
+
+
 def _yield(service, seat, data, order, later) -> None:
     """A record-size stage gives way to LATER, under the seat's lifecycle claim and post admission: settled as
     superseded, with the request it yielded to, saved before anything is posted, so a restart keeps it and never
@@ -786,9 +811,9 @@ def _yield(service, seat, data, order, later) -> None:
     runtime, name = seat.ship.runtime, seat.name
     data.update(phase='superseded', yielded_to=later.id)
     if service.store.is_open(order):
-        notice = service.store.prepare('report', name, post.SHIP,
-                                       f'{name}: this request gave way to the later request {later.id}, which is the one '
-                                       'to answer.', re=order.id)
+        words = (GAVE_WAY_LATER if (later.at, later.id) > (order.at, order.id) else GAVE_WAY_EARLIER)
+        notice = service.store.prepare('report', name, post.SHIP, words.format(name=name, request=later.id),
+                                       re=order.id)
         data['yield_notice'] = notice.to_json()
     save(runtime, name, data)
     _publish_yield(service.store, data)

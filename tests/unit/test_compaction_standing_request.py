@@ -360,3 +360,92 @@ def test_renew_not_ready_declining_releases_nothing(crew):
     [first, again] = asks(w)
     assert first == request and again.body == compaction.threshold_body(again=True)
     assert hand.id in data['used'] and compaction.decode(data['request']).id == again.id
+
+
+# --- a threshold request saved and cut before its post ------------------------------------------------------------
+
+def cut_threshold(w, monkeypatch):
+    """At the mark, the tick prepares and saves the threshold request, then is cut before its post."""
+    at_mark(w)
+    real, cut = compaction.publish, {'once': True}
+
+    def publish(runtime, intent, **kwargs):
+        if compaction.decode(intent).sender == post.SHIP and cut.pop('once', False):
+            raise OSError('synthetic cut before the threshold request is written')
+        return real(runtime, intent, **kwargs)
+    monkeypatch.setattr(compaction, 'publish', publish)
+    compaction.tick(w.seat)
+    data = journal(w)
+    saved = compaction.decode(data['request'])
+    assert [compaction.decode(intent).id for intent in data['intents']] == [saved.id] and asks(w) == []
+    return saved
+
+
+def systems_on_file(w):
+    """A systems seat's request appearing in the store with no post admission of its own (no admitting, so no
+    recovery runs for it): the cut's journal is first replayed by the tick or another recovery."""
+    message = w.store.prepare('order', 'systems', w.seat.name, handoff_refresh.request_text(False),
+                              subject=handoff_refresh.SUBJECT)
+    w.store._write(message)
+    return message
+
+
+def withheld_once_then_asked_anew(w, saved, request):
+    """The saved threshold request was retired unposted, never posted later; once the systems request no longer
+    stands the tick files one new request, never the saved one."""
+    data = journal(w)
+    assert data['request'] is None and saved.id in data['withheld'] and data['intents'] == []
+    assert saved.id not in {m.id for m in w.store.all()} and asks(w) == []
+    compaction.tick(w.seat)
+    assert asks(w) == [] and request.id in journal(w)['reason'], 'nothing filed while it stands'
+    unproved(w, 'report', post.SHIP, handoff_refresh.NOT_READY, re=request.id)
+    for _ in range(2):
+        compaction.tick(w.seat)
+    [anew] = asks(w)
+    assert anew.id != saved.id and saved.id not in {m.id for m in w.store.all()}
+
+
+@pytest.mark.parametrize('route', ['admitting', 'tick', 'disarm'])
+def test_a_threshold_request_saved_before_a_cut_is_never_posted_over_a_systems_request(crew, monkeypatch, route):
+    """The threshold request saved and cut before its post; then a systems seat's request. Every recovery that
+    publishes saved intents weighs it first: the systems request's own post admission (admitting, which recovers
+    before it publishes), the tick's recovery, and disarm's. Each retires it unposted, durably, with its reason and
+    the service log, and it is never posted later; once the systems request no longer stands, one new request is
+    filed. No second request stands at any time."""
+    w = crew
+    saved = cut_threshold(w, monkeypatch)
+    if route == 'admitting':
+        request = asked(w)
+    else:
+        request = systems_on_file(w)
+        if route == 'tick':
+            compaction.tick(w.seat)
+        else:
+            compaction.disarm(w.seat, 'synthetic cancellation')
+    withheld_once_then_asked_anew(w, saved, request)
+
+
+def test_a_threshold_request_saved_before_a_cut_is_posted_once_with_nothing_standing(crew, monkeypatch):
+    """With nothing standing, the replay posts the saved threshold request once, by its id."""
+    w = crew
+    saved = cut_threshold(w, monkeypatch)
+    for _ in range(2):
+        compaction.tick(w.seat)
+    assert [m.id for m in asks(w)] == [saved.id] and journal(w).get('withheld') is None
+
+
+def test_the_journal_request_unposted_outside_the_intents_is_never_posted_over_a_standing_request(crew):
+    """threshold()'s own publication of the journal's request (the tail every tick runs) weighs an unposted one too:
+    with a systems request standing it is retired unposted, not posted."""
+    w = crew
+    at_mark(w)
+    request = asked(w)
+    unposted = w.store.prepare('order', post.SHIP, w.seat.name, compaction.threshold_body(),
+                               subject=handoff_refresh.SUBJECT)
+    with post.admission(w.runtime, w.seat.name):
+        data = journal(w)
+        data.update(request=unposted.to_json(), protocol_requests=[unposted.id], intents=[])
+        compaction.threshold(w.seat, data)
+        assert data['request'] is None and data['withheld'] == [unposted.id]
+        assert data['reason'].startswith(compaction.WITHHELD.split('{')[0]) and request.id in data['reason']
+    assert unposted.id not in {m.id for m in w.store.all()}

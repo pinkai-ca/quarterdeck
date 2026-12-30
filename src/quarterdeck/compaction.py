@@ -176,8 +176,9 @@ def admitting(runtime, message):
         return
     if data.get('transition'):
         return
+    asked = data.get('request')
     try:
-        recover(runtime, data, message.to)
+        recover(runtime, data, message.to, incoming=message)
     except (OSError, ShipError):
         data['error'] = 'immutable intent publication unresolved; automatic fresh held'
         release(data, data['error'])
@@ -200,8 +201,8 @@ def admitting(runtime, message):
         if clearance:
             data['reask'] = True  # the tick retires its request, and the ship asks for a new handoff
         save(runtime, message.to, data)
-    elif manual is not None or lapse is not None:
-        save(runtime, message.to, data)
+    elif manual is not None or lapse is not None or (asked and data.get('request') is None):
+        save(runtime, message.to, data)  # a threshold request withheld unposted (recover) is retired durably
 
 
 def _for_successor(runtime, message):
@@ -736,6 +737,8 @@ def pending_publication(runtime, name, data):
     store = post.Store(runtime)
     for intent in data['intents']:
         try:
+            if (_withheld(runtime, data, name, intent) or (None,))[0] == 'retire':
+                continue  # recover retires it unposted: never posted over a request that stands
             message, existing = _publication(store, intent, name, data)
         except IntentRefused:
             continue  # recover logs this one and goes on
@@ -748,15 +751,76 @@ def pending_publication(runtime, name, data):
     return None
 
 
-def recover(runtime, data, name):
-    """Publish each saved intent that is the service's own; a refused one is dropped and logged, never published."""
+def recover(runtime, data, name, *, incoming=None):
+    """Publish each saved intent that is the service's own; a refused one is dropped and logged, never published.
+
+    The journal's own threshold request saved and not yet posted (a cut between its save and its post) is never posted
+    over another request for the seat's handoff that stands now, or over INCOMING, the request in the one form being
+    posted to the seat under this same admission (admitting): it is retired unposted (_withhold), so that it is never
+    posted later, and its reason is kept and logged. One that cannot be weighed now is kept, unposted, for the next
+    recovery. Every caller (the tick, admitting, disarm_locked, observe, threshold) holds the seat's post."""
     from .servicectl import append_log
+    kept = []
     for intent in data['intents']:
+        try:
+            held = _withheld(runtime, data, name, intent, incoming=incoming)
+        except ShipError:
+            held = None  # not a message: publish refuses it, as before
+        if held is not None:
+            verdict, why = held
+            if verdict == 'keep':
+                kept.append(intent)
+            else:
+                _withhold(runtime, data, name, decode(intent).id, why)
+            continue
         try:
             publish(runtime, intent, name=name, data=data)
         except IntentRefused as error:
             append_log(runtime, 'compaction-intent-refused', seat=name, reason=str(error))
-    data['intents'] = []  # the immutable post is now durable; keep only pending publication intents here
+    data['intents'] = kept  # the immutable posts are now durable; keep only one that waits to be weighed
+
+
+WITHHELD = ('its threshold request {request} was saved but never posted, and another request for its handoff stands, '
+            'so it is retired unposted and is never posted later: {why}')
+UNWEIGHED = 'its saved threshold request {request} cannot be weighed against the requests to it now, so it waits unposted'
+
+
+def _withheld(runtime, data, name, intent, *, incoming=None, seat=None):
+    """For INTENT, the journal's own threshold request (the ship's, not a displacing systems request) saved and not on
+    file: ('retire', words) where another request for the seat's handoff stands (standing_request, read only, with no
+    record: doubt proves no handoff stale) or INCOMING is one being posted now (_handoff_request); ('keep', words)
+    where the seat cannot be read to weigh it; None for every other intent and for one with nothing standing."""
+    message = decode(intent)
+    own = _request(name, data)
+    if own is None or own.id != message.id or own.sender != post.SHIP or own.id == data.get('displaced'):
+        return None
+    store = post.Store(runtime)
+    if (store.dir / (message.id + '.json')).exists():
+        return None  # on file: only compared, as before
+    try:
+        if seat is None:
+            from . import delivery_hold
+            seat = delivery_hold._seat_at(runtime, name)
+        if incoming is not None and incoming.id != message.id and _handoff_request(seat, incoming):
+            return 'retire', WITHHELD.format(request=message.id,
+                                             why=f'{incoming.id} from {incoming.sender} is being posted to it')
+        found = standing_request(store, seat, seat.launched(), data, exclude=message.id)
+    except Exception:  # noqa: BLE001 - unweighed is never posted, and never dropped
+        return 'keep', UNWEIGHED.format(request=message.id)
+    return None if found is None else ('retire', WITHHELD.format(request=message.id, why=found[1]))
+
+
+def _withhold(runtime, data, name, request_id, why) -> None:
+    """The journal's own threshold request, saved and never posted, retired unposted: the journal holds no request
+    (its id stays in protocol_requests), its reason says why, and the service log keeps it; threshold() asks anew only
+    once nothing stands. Nothing was posted, reserved or armed on it, so nothing else is released."""
+    from .servicectl import append_log
+    data['request'] = None
+    data['intents'] = [intent for intent in data['intents'] if decode(intent).id != request_id]
+    kept = data.get('withheld') if isinstance(data.get('withheld'), list) else []
+    data['withheld'] = [*kept[-7:], request_id]  # the last eight withheld, none ever posted
+    data['reason'] = why
+    append_log(runtime, 'compaction-intent-withheld', seat=name, reason=why)
 
 
 def incoming(runtime, name, request):
@@ -1072,6 +1136,7 @@ def threshold(seat, data, *, again=False, reading=None, exclude=None):
     journal keeps. READING gives the record that proves a handoff stale; EXCLUDE, the request renew_not_ready
     replaces."""
     runtime = seat.ship.runtime
+    prepared = False
     if data.get('request') is None:
         from .handoff_refresh import SUBJECT
         store = post.Store(runtime)
@@ -1094,7 +1159,15 @@ def threshold(seat, data, *, again=False, reading=None, exclude=None):
         data['intents'].append(message.to_json())
         data['reason'] = (ASKED_AGAIN_REASON if again else 'threshold reached; waiting for open handoff/readiness')
         save(runtime, seat.name, data)
+        prepared = True  # weighed just now (standing_request), under the same admission
     if decode(data['request']).id != data.get('displaced'):  # a displacing request is its systems seat's, already posted
+        if not prepared and (held := _withheld(runtime, data, seat.name, data['request'], seat=seat)) is not None:
+            if held[0] == 'retire':
+                # saved before a cut, never posted over one that stands
+                _withhold(runtime, data, seat.name, decode(data['request']).id, held[1])
+            else:
+                data['reason'] = held[1]
+            return
         publish(runtime, data['request'], name=seat.name, data=data)
 
 
