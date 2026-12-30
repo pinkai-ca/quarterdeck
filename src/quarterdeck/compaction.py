@@ -1477,6 +1477,106 @@ def _waits(seat, data, intent, word) -> bool:
     return True
 
 
+# -- why a readiness waits: one diagnostic line per wait decision ---------------------------------------------------
+# Every wait of a readiness (the first arm, explicit or clearance; the waiting rearm, a busy screen included; and the
+# first gate's return to waiting) writes one 'readiness-wait' line to the service's log, made from that very
+# decision's own readings: no new read, capture or proof, and no counted check the decision did not make itself. Fixed
+# fields only, each bounded and validated, with 'unknown' where a value cannot be named and 'not-evaluated' where the
+# decision never asked; never a screen's, record's or message's content, an exception's text or a new id. A line equal
+# to the seat's last one in this process is not written again, so a long wait writes one line per change, not one per
+# pass. A line that cannot be made or written changes nothing.
+
+WAIT_EVENT = 'readiness-wait'
+WAIT_ROUTES = ('arm-explicit', 'arm-clearance', 'rearm', 'gate')
+WAIT_LIFTS = ('lifted', 'not-lifted', 'not-evaluated')
+RECORD_DIMENSIONS = frozenset({'record', 'turn-unknown', 'turn-open', 'queue-unknown', 'queue-pending',
+                               'queue-unrecorded', 'input-unknown', 'tools-unknown', 'tools-pending', 'completion',
+                               'error-unmeasured'})
+WITNESSES = {'record': 'record', 'record and screen': 'record-and-screen', 'record and its own word': 'record-and-word'}
+WINDOW_LIMIT = 10000
+_WAIT_LINES = {}  # (runtime, seat) -> its last line's fields, in this process alone: bounded by the seats
+
+
+def _release(launched) -> str:
+    version = getattr(launched, 'version', None) if launched is not None else None
+    if launched is None:
+        return 'not-evaluated'
+    return version if isinstance(version, str) and re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}', version) else 'unknown'
+
+
+def _capture_fields(door, screen, launched) -> dict:
+    """The capture's outcome and the bound window, from the decision's own door: read, busy, failed or absent; the
+    window's width and height where its pane is the launch's own, 'unbound' where it is another's."""
+    if door is None:
+        return dict(capture='not-evaluated', width='not-evaluated', height='not-evaluated')
+    if screen is not None:
+        outcome = 'read'
+    else:
+        outcome = ('busy' if getattr(door, 'capture_busy', False) is True
+                   else 'failed' if getattr(door, 'capture_failed', False) is True else 'absent')
+    pane = getattr(door, 'captured_pane', None)
+    if pane is None or launched is None:
+        return dict(capture=outcome, width='unknown', height='unknown')
+    if (getattr(pane, 'id', None), getattr(pane, 'pid', None)) != (launched.pane, launched.pid):
+        return dict(capture=outcome, width='unbound', height='unbound')
+    size = [getattr(pane, name, None) for name in ('width', 'height')]
+    width, height = (value if type(value) is int and 0 < value <= WINDOW_LIMIT else 'unknown' for value in size)
+    return dict(capture=outcome, width=width, height=height)
+
+
+def _record_dimension(reading) -> str:
+    """The record's own rest, as record_rest decides it: the first dimension that holds (idle.check on the state alone,
+    no seat and no read), else 'incomplete' for a reading not complete, else 'rest'; 'unknown' without a state."""
+    from . import idle
+    state = getattr(reading, 'state', None) if reading is not None else None
+    if state is None:
+        return 'unknown'
+    hold = idle.check(state)
+    if hold is not None:
+        return hold.dimension if hold.dimension in RECORD_DIMENSIONS else 'other'
+    return 'rest' if getattr(reading, 'complete', False) else 'incomplete'
+
+
+def _wait_fields(seat, route, word, *, launched=None, reading=None, door=None, screen=None, lift='not-evaluated',
+                 witness='not-evaluated') -> dict:
+    """One wait decision's fixed fields: its route, the program and its release, the bound window, the capture's
+    outcome, the arm or wait word, the counted waiting-input lift, the record's rest and, at the gate alone, the idle
+    proof's witness (the gate's own, distinct from the record's rest)."""
+    program = getattr(seat.spec, 'harness', None)
+    return dict(seat=seat.name, route=route if route in WAIT_ROUTES else 'unknown',
+                program=program if isinstance(program, str) and re.fullmatch(r'[a-z]{1,16}', program) else 'unknown',
+                release=_release(launched), **_capture_fields(door, screen, launched),
+                word=word if word in SETTLING else 'other', lift=lift if lift in WAIT_LIFTS else 'unknown',
+                record=_record_dimension(reading),
+                witness=witness if witness == 'not-evaluated' else WITNESSES.get(witness, 'unknown'))
+
+
+def _emit_wait(seat, fields) -> None:
+    """Write one wait line, unless it equals the seat's last one in this process; nothing that fails here holds."""
+    try:
+        from .servicectl import append_log
+        key = (str(seat.ship.runtime), seat.name)
+        if _WAIT_LINES.get(key) == fields:
+            return
+        append_log(seat.ship.runtime, WAIT_EVENT, **fields)
+        _WAIT_LINES[key] = fields
+    except Exception:
+        pass
+
+
+def _note_wait(seat, route, word, notes=None, **evidence) -> None:
+    """The wait decision's line: made now from its own readings, written now, or kept in NOTES for its caller to write
+    once the decision is saved. A failure to make it changes nothing."""
+    try:
+        fields = _wait_fields(seat, route, word, **evidence)
+    except Exception:
+        return
+    if notes is None:
+        _emit_wait(seat, fields)
+    else:
+        notes.append(fields)
+
+
 def _at_rest(reading, screen) -> bool:
     """The record's turn ended and the screen legible and idle, or, where the record itself proves rest (record_rest),
     a screen that shows no work and only leaves its working sign unmeasured: the only readings a waiting readiness is
@@ -1485,7 +1585,7 @@ def _at_rest(reading, screen) -> bool:
             and settling(screen, rested=record_rest(reading)) is None)
 
 
-def rearm_waiting(seat, data, record, reading) -> None:
+def rearm_waiting(seat, data, record, reading, *, launched=None, notes=None) -> None:
     """A readiness kept waiting (_waits), decided again on this pass under the seat's post, before the tick's gate.
     Its binding was checked just before (the tick releases a stale one) and is checked again here. On one screen
     reading: an arm word other than a SETTLING one refuses it once, as its first arm would have; a screen that still
@@ -1503,8 +1603,9 @@ def rearm_waiting(seat, data, record, reading) -> None:
     word = intent['waiting'].get('word')
     uncertain = word if word in TRANSIENT else GATE_WORD
     if _within(seat, data, intent):
-        screen = Door(seat).screen()
-        found = _arm_word(seat, data, record, reading, screen)
+        door = Door(seat)
+        screen = door.screen()
+        found, lift = _arm_reading(seat, data, record, reading, screen)
         # The hold and the deadline again at the decision itself, after the reading: a pass that began inside the
         # wait but proved rest only after its deadline, or after its hold ended, arms nothing and is refused below.
         if found is None and _at_rest(reading, screen) and _within(seat, data, intent):
@@ -1513,6 +1614,8 @@ def rearm_waiting(seat, data, record, reading) -> None:
         if found is None:
             found = settling(screen, rested=record_rest(reading)) or BUSY  # not at rest, or its turn not ended: waits
         if _waits(seat, data, intent, found):
+            _note_wait(seat, 'rearm', found, notes, launched=launched, reading=reading, door=door, screen=screen,
+                       lift=lift)
             return
         if found not in SETTLING or found in TRANSIENT:
             uncertain = found  # another arm word, or its hold or deadline ended on this very reading
@@ -1657,9 +1760,11 @@ def arm(seat, revision, report, binding):
                 or not open_handoff(runtime, data)
                 or post.Store(runtime).get(report_ref).to_json() != intent['report']):
             raise ShipError('readiness control is stale or does not name the exact seat attestation')
-        uncertain = _arm_locked(seat, data, record, reading, intent, bound)
+        trace = {}
+        uncertain = _arm_locked(seat, data, record, reading, intent, bound, trace=trace)
         if uncertain is not None and _waits(seat, data, intent, uncertain):
             save(runtime, seat.name, data)
+            _note_wait(seat, 'arm-explicit', uncertain, launched=launched, reading=reading, **trace)
             return data['reason']  # never 'refused:': the ship arms and starts it on a later pass (rearm_waiting)
         if uncertain is not None:
             if not seat.session.human:
@@ -1672,12 +1777,17 @@ def arm(seat, revision, report, binding):
         return data['reason']
 
 
-def _arm_locked(seat, data, record, reading, intent, bound):
+def _arm_locked(seat, data, record, reading, intent, bound, *, trace=None):
     """The one arming decision, for the explicit attestation and the clearance alike, under the seat's post: the
     waiting-input lift only where _counted_turn proves this turn, then arm_uncertainty. The word that refused it, kept
-    against this exact attestation (which stays unarmed), or None once armed."""
+    against this exact attestation (which stays unarmed), or None once armed. TRACE, where given, receives that
+    decision's own door, screen and lift, for its wait line alone."""
     from .door import Door
-    uncertain = _arm_word(seat, data, record, reading, Door(seat).screen())
+    door = Door(seat)
+    screen = door.screen()
+    uncertain, lift = _arm_reading(seat, data, record, reading, screen)
+    if trace is not None:
+        trace.update(door=door, screen=screen, lift=lift)
     if uncertain is not None:
         # Kept against this exact attestation, which stays unarmed, in place of the provisional reason.
         intent.pop('waiting', None)
@@ -1689,12 +1799,20 @@ def _arm_locked(seat, data, record, reading, intent, bound):
 
 def _arm_word(seat, data, record, reading, screen):
     """_arm_locked's decision alone, on SCREEN, changing nothing: the word that refuses the arm, or None."""
+    return _arm_reading(seat, data, record, reading, screen)[0]
+
+
+def _arm_reading(seat, data, record, reading, screen):
+    """_arm_word's decision and, beside it, its counted waiting-input lift as it decided it: 'lifted', 'not-lifted',
+    or 'not-evaluated' where nothing waited and the counted check was never made."""
     from . import recovery
     state = reading.state
     # The tool state is not asked here: the gate reads it once, after the turn has ended.
     waiting = state.queue_error or state.queued or screen is not None and (screen.box != '' or screen.queued)
     ignore = bool(waiting) and _counted_turn(seat, data, record, reading)
-    return arm_uncertainty(state, recovery.held(seat), screen, ignore_waiting=ignore, rested=record_rest(reading))
+    lift = 'lifted' if ignore else 'not-lifted' if waiting else 'not-evaluated'
+    word = arm_uncertainty(state, recovery.held(seat), screen, ignore_waiting=ignore, rested=record_rest(reading))
+    return word, lift
 
 
 def _arm_commit(seat, data, intent, bound):
@@ -1911,7 +2029,7 @@ def unreadable_clearance(seat, data, store) -> None:
            word=RECORD_UNREADABLE, issuer=post.SHIP)
 
 
-def clearance_arm(seat, data, record, reading, store) -> None:
+def clearance_arm(seat, data, record, reading, store, *, launched=None, notes=None) -> None:
     """A crew seat's exact two-line clearance on its own threshold request arms the same gate as fresh-ready.
 
     Only for its reserved, open, own, unused handoff, with no attestation already standing, decided once per request
@@ -1970,8 +2088,10 @@ def clearance_arm(seat, data, record, reading, store) -> None:
     bound = binding(seat, data, reading)
     intent = dict(revision=secrets.token_hex(16), binding=bound, report=report.to_json(), form='clearance')
     data['attestation'] = intent
-    uncertain = _arm_locked(seat, data, record, reading, intent, bound)
+    trace = {}
+    uncertain = _arm_locked(seat, data, record, reading, intent, bound, trace=trace)
     if uncertain is not None and _waits(seat, data, intent, uncertain):
+        _note_wait(seat, 'arm-clearance', uncertain, notes, launched=launched, reading=reading, **trace)
         return  # the screen could not be read at its turn's end: it waits within its hold (rearm_waiting)
     if uncertain is not None:
         # Nothing stands armed or attested on its words: the reservation and the clearance stay for the requester's
@@ -2034,7 +2154,7 @@ def counted_idle(seat, proved, record_hold):
     return hold, witness
 
 
-def obstruction(seat, data, record, reading, *, own=None):
+def obstruction(seat, data, record, reading, *, own=None, keep=None):
     """Why the automatic fresh start may not go now, or None. The tool state is read here and nowhere else in the
     protocol, once, from the shared idle proof. Where that proof cannot settle it, ``data['manual']`` says ready for
     manual fresh; where it settles it, rest or work, the manual reading clears."""
@@ -2116,7 +2236,8 @@ def obstruction(seat, data, record, reading, *, own=None):
     data['manual'] = None
     data.pop('manual_revision', None)
     data['witness'] = witness
-    screen = Door(seat).screen()
+    door = Door(seat)
+    screen = door.screen()
     # An unmeasured working sign stands beside rest only where the record proves it alone (record_rest); a sign that
     # shows work, an unread screen and every composer, queue, interruption and start keep their holds.
     rested = witness == idle.RECORD and record_rest(reading)
@@ -2125,6 +2246,10 @@ def obstruction(seat, data, record, reading, *, own=None):
             or (screen.box != '' or screen.queued) and not counted()):
         word = settling(screen, rested=rested)
         if word is not None and (screen is None or (screen.box == '' and not screen.queued) or counted()):
+            if keep is not None:  # the first gate's own reading, for its wait line alone; the cached check, never anew
+                made = counted.cache_info().currsize > 0
+                keep.update(door=door, screen=screen, witness=witness,
+                            lift=('lifted' if counted() else 'not-lifted') if made else 'not-evaluated')
             return UNSETTLED.format(word=word)  # only not at rest: a clearance waits again (wait_again)
         return 'composer/queue not proved empty and idle'
     return None
@@ -2671,8 +2796,9 @@ def tick(seat, *, store=None):
                 declared = load_ship(seat.ship.folder).seats.get(seat.name)
                 if declared is None or not declared.fresh_after_compactions:
                     return  # a declaration edit won admission before this tick's older view
-            record, reading, _ = proved_observation(data, observation)
+            record, reading, launched = proved_observation(data, observation)
             recover(runtime, data, seat.name)
+            waited = []  # this pass's wait lines, written once its journal is saved
             automatic = auto_refresh.eligible(seat)
             at_threshold = data['count'] >= seat.spec.fresh_after_compactions
             if at_threshold:
@@ -2693,12 +2819,15 @@ def tick(seat, *, store=None):
             if at_threshold and not automatic and not seat.session.human:
                 # Its 'Not ready' on the threshold request, then a rest after a later turn: asked again, once.
                 renew_not_ready(seat, data, reading, store or post.Store(runtime))
-                rearm_waiting(seat, data, record, reading)  # armed here, the gate below takes it on this pass
+                rearm_waiting(seat, data, record, reading, launched=launched, notes=waited)  # armed here
                 refused_then_stale(seat, data, reading, store or post.Store(runtime))
-                clearance_arm(seat, data, record, reading, store or post.Store(runtime))
+                clearance_arm(seat, data, record, reading, store or post.Store(runtime), launched=launched,
+                              notes=waited)
             manual = manual_reading(seat, data) if at_threshold and not automatic else None
             data['manual'] = manual
             save(runtime, seat.name, data)
+            for fields in waited:
+                _emit_wait(seat, fields)
             if automatic:
                 auto_refresh.retire_answers(seat, data)  # each act's answer, once its outcome is kept as saved
         if auto_act is not None and auto_act[0] == 'file':  # after the admission: filing takes it again
@@ -2712,13 +2841,13 @@ def tick(seat, *, store=None):
         lifecycle_taken = True
         after = []  # (desk, line): posted once the seat's post is no longer held, so recipient admissions stay sorted
 
-        def gate(data, own=None):
+        def gate(data, own=None, keep=None):
             """Every check before the start, in order; (refusal, observation). The refusal is None when all hold."""
             observation = proved_observation(data, current(seat))
             record, reading, launched = observation
             if data['count'] < seat.spec.fresh_after_compactions:
                 return 'below compaction threshold', observation
-            if reason := obstruction(seat, data, record, reading, own=own):
+            if reason := obstruction(seat, data, record, reading, own=own, keep=keep):
                 return reason, observation
             latest_record, latest_reading, latest_launch = current(seat)
             if ((latest_record, latest_reading.digest, latest_launch) != (record, reading.digest, launched)
@@ -2777,9 +2906,12 @@ def tick(seat, *, store=None):
                 except TransitionBusy:  # before any effect: nothing noticed, claimed or ended
                     raise BusyHeld('fresh start', 'fresh start') from None
                 data = load(runtime, seat.name)
-                reason, _ = gate(data)
+                kept = {}
+                reason, observation = gate(data, keep=kept)
                 if reason and wait_again(seat, data, reason):
                     save(runtime, seat.name, data)  # before any use or notice: nothing spent, nothing told
+                    word = next((word for word in SETTLING if reason == UNSETTLED.format(word=word)), None)
+                    _note_wait(seat, 'gate', word, launched=observation[2], reading=observation[1], **kept)
                     return
                 if reason:
                     refused(data, reason)
