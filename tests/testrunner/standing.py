@@ -134,6 +134,7 @@ PENDING_CHANGED = (
     'tests/unit/test_check_lifetime.py',
     'tests/unit/test_check_queue.py',
     'tests/unit/test_check_report_timeout.py',
+    'tests/unit/test_codex_crew_composer.py',
     'tests/unit/test_compaction_protocol.py',
     'tests/unit/test_cross_program_failover.py',
     'tests/unit/test_delivery_boundary_settle.py',
