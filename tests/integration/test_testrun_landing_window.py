@@ -460,13 +460,22 @@ def test_a_fifo_site_refuses_without_waiting(project, capsys):
 def test_a_site_read_error_refuses(project, monkeypatch, capsys):
     work = worktree(project)
     link_site(project, site_text(project / 'landing.window'))
+    followed = os.stat(project / 'work' / 'builder-site.json')
+    original = clean.os.read
+    reached = False
 
     def fail(fd, size):
-        raise OSError(5, 'Input/output error')
+        nonlocal reached
+        info = os.fstat(fd)
+        if info.st_dev == followed.st_dev and info.st_ino == followed.st_ino:
+            reached = True
+            raise OSError(5, 'Input/output error')
+        return original(fd, size)
 
     monkeypatch.setattr(clean.os, 'read', fail)
     refuse(unregistered(work), capsys,
            f'{project / "work" / "builder-site.json"}: landing site cannot be read (Input/output error)')
+    assert reached
     assert work.is_dir()
 
 
