@@ -2081,6 +2081,164 @@ class _TextlessDequeue:
         return entry
 
 
+# A queued prompt measured once on Claude Code 2.1.331 whose enqueue carries no text: the enqueue in exactly the four
+# envelope keys (QUEUE_KEYS), seven bookkeeping rows (last-prompt, custom-title, agent-name, mode, permission-mode,
+# session-owner, atis-latch), the same textless dequeue, the compaction's boundary, its data-flow snapshot, its
+# summary, eleven restored attachments, an informational system row and a file-history-snapshot, then the prompt
+# itself written as the typed person row. The walk binds that enqueue to that row
+# (_textless_queue_bindings) and records one consumed input; every other textless enqueue stays the skip it was.
+TEXTLESS_QUEUE_VERSION = LINKED_VERSION  # '2.1.331', the one release it was measured on
+UNRECORDED_QUEUE_TEXT = 'queued input text not recorded'
+
+
+def _textless_queue_row(row, operation, session) -> bool:
+    """The measured textless queue row: exactly QUEUE_KEYS, OPERATION, the record's own session and a time."""
+    return (row.keys() == QUEUE_KEYS and row['type'] == 'queue-operation' and row['operation'] == operation
+            and row['sessionId'] == session and when(row['timestamp']) is not None)
+
+
+def _textless_bookkeeping(row, session) -> bool:
+    """A row the input walk already passes over as known non-input metadata (an INPUT_IGNORED kind, a title in its
+    measured shape), of the main thread and the record's own session where it names one. A queued_command attachment
+    carries queued input and is never bookkeeping here."""
+    kind = row.get('type')
+    if (kind not in INPUT_IGNORED or row.get('isSidechain') is True or 'agentId' in row
+            or ('sessionId' in row and row['sessionId'] != session) or (kind == 'ai-title' and not ai_title(row))):
+        return False
+    if kind == 'attachment':
+        detail = row.get('attachment')
+        return isinstance(detail, dict) and isinstance(detail.get('type'), str) and detail['type'] != 'queued_command'
+    return True
+
+
+def _textless_compaction(row, session, part) -> bool:
+    """PART of one compaction on the measured release, on the main thread of the record's own session: its
+    'boundary' system row or its 'summary' user row."""
+    if (row.get('sessionId') != session or row.get('isSidechain') is not False or 'agentId' in row
+            or row.get('version') != TEXTLESS_QUEUE_VERSION):
+        return False
+    if part == 'boundary':
+        return row.get('type') == 'system' and row.get('subtype') == 'compact_boundary'
+    return row.get('type') == 'user' and row.get('isCompactSummary') is True and row.get('isMeta') is not True
+
+
+def _textless_data_flow(row, session) -> bool:
+    """A data-flow row of the record's own session that the walk reads as metadata (data_flow_metadata: a compaction
+    snapshot never restates a Remote Control input as one), never the mixed Remote Control row. It carries no typed
+    input; measured between the compaction's boundary and its summary."""
+    return (row.get('type') == 'data-flow-records' and row.get('sessionId') == session and data_flow_metadata(row)
+            and not mixed_remote_input(row))
+
+
+def _textless_informational(row, session) -> bool:
+    """The program's informational system row on the measured release, on the main thread of the record's own
+    session and not meta: no input in the walk (a system row is never one). Measured after the restored attachments."""
+    return (row.get('type') == 'system' and row.get('subtype') == 'informational' and row.get('sessionId') == session
+            and row.get('isSidechain') is False and row.get('isMeta') is not True and 'agentId' not in row
+            and row.get('version') == TEXTLESS_QUEUE_VERSION)
+
+
+def _textless_person(row, session, binding) -> str | None:
+    """The typed person row's text: a plain string user row of the record's own session on the measured release, on
+    the main thread, not meta, a summary, a tool result, a local command or a notice. Else None."""
+    message = row.get('message')
+    if (row.get('type') != 'user' or row.get('sessionId') != session or row.get('isSidechain') is not False
+            or row.get('version') != TEXTLESS_QUEUE_VERSION
+            or row.keys() & {'isMeta', 'isCompactSummary', 'agentId', 'toolUseResult'}
+            or row.get('origin', {'kind': 'human'}) != {'kind': 'human'}
+            or row.get('turnOrigin', 'human') != 'human'
+            or not isinstance(message, dict) or message.get('role') != 'user'
+            or not isinstance(message.get('content'), str) or not message['content'].strip()):
+        return None
+    text = prompt_text(row, binding)
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def _typed_time(row, binding) -> datetime | None:
+    """A typed input row's time, as prompt_text reads typed input; None for any other row or one it cannot read."""
+    try:
+        return when(row.get('timestamp')) if row.get('type') == 'user' and prompt_text(row, binding) else None
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return None
+
+
+def _textless_queue_bindings(rows, session, binding, complete) -> dict:
+    """{enqueue line: (dequeue line, person line, text, enqueue time, person time)} for each textless enqueue whose
+    association with one typed person row the record alone proves. Read from the record's rows; the walk checks again
+    that its own queue was empty and that each of these rows reached it as the reading below names it.
+
+    All of it, every row physically next to the one before (no unparsed line between):
+      the ENQUEUE: exactly QUEUE_KEYS, operation enqueue, the record's own session, with nothing queued before it (each
+      enqueue of the session counted in, each dequeue or remove out, a popAll empties the queue);
+      only known bookkeeping (_textless_bookkeeping) up to the DEQUEUE, the very next queue operation: textless, in the
+      same measured shape and session;
+      then only bookkeeping and one compaction BOUNDARY; then bookkeeping and at most one data-flow metadata row
+      (_textless_data_flow) up to its SUMMARY; then bookkeeping (the restored attachments among it) and informational
+      system rows (_textless_informational) up to the PERSON row (_textless_person), complete;
+      the enqueue's time no later than the dequeue's, and the dequeue's no later than the person row's;
+      no other typed input anywhere in the record at the enqueue's or the person row's time.
+    Any other row in the span (an assistant row, a tool result, another typed or meta row, any other system row, a
+    data-flow row anywhere else or a second one, a queued command, another queue operation, a second boundary or
+    summary) proves nothing, and the enqueue stays skipped."""
+    found, depth, candidates = {}, 0, []
+    for index, (line, row) in enumerate(rows):
+        if row.get('type') != 'queue-operation' or row.get('sessionId') != session or row.get('isSidechain'):
+            continue
+        operation = row.get('operation')
+        if operation == 'enqueue':
+            if not depth and _textless_queue_row(row, 'enqueue', session):
+                candidates.append(index)
+            depth += 1
+        elif operation in ('dequeue', 'remove'):
+            depth = max(depth - 1, 0)
+        elif operation == 'popAll':
+            depth = 0
+    typed = None
+    for start in candidates:
+        try:
+            line, enqueue = rows[start]
+            last, phase, dequeue, person, flows = line, 'queued', None, None, 0
+            for following, row in rows[start + 1:]:
+                if following != last + 1:
+                    break
+                last = following
+                if _textless_bookkeeping(row, session):
+                    continue
+                if phase == 'queued' and row.get('type') == 'queue-operation':
+                    if _textless_queue_row(row, 'dequeue', session):
+                        phase, dequeue = 'dequeued', (following, row)
+                        continue
+                elif phase == 'dequeued' and _textless_compaction(row, session, 'boundary'):
+                    phase = 'compacted'
+                    continue
+                elif phase == 'compacted' and _textless_compaction(row, session, 'summary'):
+                    phase = 'summarized'
+                    continue
+                elif phase == 'compacted' and not flows and _textless_data_flow(row, session):
+                    flows += 1
+                    continue
+                elif phase == 'summarized' and _textless_informational(row, session):
+                    continue
+                elif phase == 'summarized':
+                    text = _textless_person(row, session, binding)
+                    if text is not None and complete(following):
+                        person = following, row, text
+                break
+            if person is None:
+                continue
+            queued, taken, written = (when(item.get('timestamp')) for item in (enqueue, dequeue[1], person[1]))
+            if written is None or not queued <= taken <= written:
+                continue
+            if typed is None:  # every typed input's time, read only where a candidate stands
+                typed = Counter(_typed_time(row, binding) for _, row in rows)
+            if typed[written] != 1 or typed[queued] > (queued == written):
+                continue
+            found[line] = dequeue[0], person[0], person[2], queued, written
+        except (TypeError, ValueError, AttributeError, KeyError):
+            continue  # a row it cannot read proves nothing
+    return found
+
+
 def _queue_hold_details(task_queue, bash_relaunch, watch_completion, *, stopped, boundary=None, settled_calls=(),
                         launch_checked=False, also=(), restarts=frozenset(), grouped=()):
     parts = (
@@ -2206,6 +2364,13 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
     measured_opening = _MeasuredRestartOpening(record.stem)  # the measured 2.1.331 form: reasons only, never bound
     scheduled_fire = _ScheduledFire(record.stem)
     remote_line = None
+    # The measured textless queued prompt (_textless_queue_bindings): proved from the record's rows, then followed
+    # here. TEXTLESS holds the one in flight: [phase, enqueue line, dequeue line, person line, text, enqueued, written].
+    # Its enqueue's skip waits until the walk has passed it, and stands unless the person row was bound.
+    textless_bindings = _textless_queue_bindings(
+        snapshot.rows, record.stem, binding,
+        lambda line: snapshot.ends_newline or line != snapshot.line_count)
+    textless = None
     for line, row in input_rows(record, _Reader.kinds, _Reader.label, found, parse=lambda _: snapshot):
         complete = snapshot.ends_newline or line != snapshot.line_count
         if not complete:
@@ -2296,6 +2461,18 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
             notice = user_notice(row, binding)
             text = (row['message']['content'] if notice else scheduled if scheduled is not None
                     else prompt_text(row, binding))
+            if text is not None and textless is not None:
+                if (textless[0] == 'dequeued' and line == textless[3] and not notice and scheduled is None
+                        and text == textless[4] and stamp == textless[6] and task_queue.pending is None
+                        and task_queue.callback is None
+                        and not any(item.text.strip() == text.strip() for item, _ in queued)):
+                    # The textless enqueue's own prompt: one consumed input, accepted at the enqueue and taken here,
+                    # never also an accepted input of this row.
+                    found.append(Input(text, textless[5], 'consumed', stamp))
+                    textless = None
+                    continue
+                found.skip(textless[1], 'queue-operation', UNRECORDED_QUEUE_TEXT)  # other input in its span
+                textless = None
             if text is not None:
                 matching = next((i for i, (item, _) in enumerate(queued) if item.text.strip() == text.strip()), None)
                 if matching is None:
@@ -2311,6 +2488,9 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
             if row.get("type") != "queue-operation":
                 continue
             operation = row.get("operation")
+            if textless is not None and not (textless[0] == 'enqueued' and line == textless[2]):
+                found.skip(textless[1], 'queue-operation', UNRECORDED_QUEUE_TEXT)  # another queue operation
+                textless = None
             if operation == 'popAll':
                 text = draft_return_text(row)
                 matching = draft_return_slot(((item.text, phase) for item, phase in queued), text)
@@ -2323,10 +2503,16 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
                     queued[matching] = entry, 'draft'
                 continue
             if operation == 'enqueue' and 'content' not in row:
+                if (line in textless_bindings and textless is None and queue_empty and remote_disposition is None
+                        and task_queue.pending is None and task_queue.callback is None):
+                    textless = ['enqueued', line, *textless_bindings[line]]  # its skip waits on the person row
+                    continue
                 # Measured in Claude Code 2.1.317: activity, but no text identity for a receipt or attribution.
-                found.skip(line, 'queue-operation', 'queued input text not recorded')
+                found.skip(line, 'queue-operation', UNRECORDED_QUEUE_TEXT)
                 continue
             if operation == 'dequeue' and 'content' not in row:
+                if textless is not None:
+                    textless[0] = 'dequeued'  # its own dequeue: any other queue operation ended it above
                 # No identity is stated: retain FIFO slots, hold until readable input.
                 queued = [(entry, 'pending' if phase == 'queued' else phase) for entry, phase in queued]
                 continue
@@ -2349,6 +2535,8 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND, *, inbox_notes=())
                 found.append(Input(entry.text, entry.at, "consumed", stamp))
         except (TypeError, ValueError, AttributeError, KeyError):
             found.skip(line, kind, 'malformed input row')
+    if textless is not None:  # its person row never reached the walk as the proof reads it
+        found.skip(textless[1], 'queue-operation', UNRECORDED_QUEUE_TEXT)
     found.extend(entry for entry, phase in queued if phase == 'queued')
     if remote_input.pending:
         found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
