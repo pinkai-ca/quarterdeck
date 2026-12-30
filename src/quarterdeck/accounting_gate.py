@@ -435,6 +435,9 @@ class Gate:
             self.completed = None
         stitched = False
         if self.partitions is not None:
+            # Only this finish can say it kept a baseline across a reset: never a flag left by an earlier one, whatever
+            # path (a held full job, a retry, a stitch) this finish takes.
+            self.partitions.kept_reset = False
             own = self.own_changes + extra
             if after is not None and (moved or self.job_retry and self.partitions.pending is not None):
                 try:

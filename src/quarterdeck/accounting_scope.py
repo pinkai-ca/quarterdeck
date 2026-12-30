@@ -271,6 +271,7 @@ class Partitions:
 
     def reject(self, *, keep_pending=False):
         self.refusal_counts = {}
+        self.kept_reset = False
         self.baseline = None
         self.marks.clear()
         self.retained = {}

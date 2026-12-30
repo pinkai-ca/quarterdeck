@@ -10,7 +10,7 @@ from quarterdeck import accounting_history
 from .test_accounting_full_continuation import ready
 from .test_accounting_retained_owners import require_full
 from .test_accounting_slices import finish
-from .test_accounting_scoped_jobs import change, world  # noqa: F401
+from .test_accounting_scoped_jobs import change, scopes_of, world  # noqa: F401
 from .test_accounting_stitched import ALPHA, BETA, fresh_start, full_then_retry
 
 
@@ -311,37 +311,37 @@ def test_a_reset_without_its_whole_proof_starts_one_full_job(world, voids):
 
 
 def test_a_hand_restarting_inside_a_scoped_job_keeps_its_committed_slice_once(tmp_path, monkeypatch):
-    """The real driver: a scoped job commits one slice of a seat's new turns, then the seat starts fresh (a hand's
-    case). The baseline is kept, the next job reads that seat alone, and every turn is in the ledger exactly once."""
+    """The real driver, with the declared, written ship file, the seat's model and pool and the injected wall clock that
+    the gate's capture needs (test_accounting_full_continuation.ready). A scoped job commits one slice of the seat's new
+    turns, and right after that commit the seat starts fresh (a hand's case). The committed slice stays, the rest is
+    discarded, the baseline is kept, the next job reads that seat alone, and every turn is in the ledger once."""
     from types import SimpleNamespace
     from quarterdeck import accounting_slices
-    from quarterdeck.accounting_slices import Driver
     from quarterdeck.harness.synthetic_record import ClaudeShape
-    from .test_accounting_slices import world as slices_world
-    svc, seat, record, _ = slices_world(tmp_path, monkeypatch, 20)
+    svc, seat, record, driver = ready(tmp_path, monkeypatch)  # a certified full job, then the record changed
     logged = []
     svc.log = lambda *args, **kwargs: logged.append((args, kwargs))
-    driver = Driver()
     try:
-        finish(driver, svc)
-        assert driver.gate.partitions.baseline is not None and svc.ledger.ingested(record) == 20
+        prefix = svc.ledger.ingested(record)
+        assert prefix >= 1 and driver.gate.partitions.baseline is not None
         writer = ClaudeShape(seat.home, tmp_path / 'workspace', 'synthetic-session', 'synthetic-model')
         for _ in range(30):
             writer.begin('synthetic input', 'synthetic-model', 'high')
             writer.tool('synthetic-tool', 'synthetic argument', 'synthetic result', False)
             writer.end('synthetic output')
-        clock, restarted = SimpleNamespace(now=0.0), []
+        clock, inserted, restarted = SimpleNamespace(now=0.0), [], []
 
-        def first_turn_then_fresh(sql):
+        def commit_then_fresh(sql):
             if sql.startswith('INSERT OR REPLACE INTO turns '):
-                clock.now += 2 * accounting_slices.BUDGET  # the slice ends after this turn, and commits it
-                if not restarted:
-                    restarted.append(True)
-                    fresh_start(seat)
+                inserted.append(sql)
+                clock.now += 2 * accounting_slices.BUDGET  # this slice ends after the turn it is writing
+            elif sql.strip().upper().startswith('COMMIT') and inserted and not restarted:
+                restarted.append(len(inserted))  # the slice's own commit: only then does the seat start fresh
+                fresh_start(seat)
 
         with monkeypatch.context() as slices:
             slices.setattr(accounting_slices, 'time', SimpleNamespace(monotonic=lambda: clock.now))
-            svc.ledger.db.set_trace_callback(first_turn_then_fresh)
+            svc.ledger.db.set_trace_callback(commit_then_fresh)
             try:
                 until, started = time.monotonic() + 60, len(logged)
                 while time.monotonic() < until:
@@ -352,15 +352,34 @@ def test_a_hand_restarting_inside_a_scoped_job_keeps_its_committed_slice_once(tm
             finally:
                 svc.ledger.db.set_trace_callback(None)
         gate = driver.gate
-        assert restarted and driver.scope == {seat.name} and driver.invalid == {seat.name}
+        assert restarted, 'the SQL callback saw a turn written and its slice committed before the fresh start'
+        assert driver.scope == {seat.name} and driver.invalid == {seat.name}
+        kept = svc.ledger.ingested(record)
+        assert prefix < kept < prefix + 30, 'a strictly larger committed prefix: the slice stays, the rest is discarded'
         assert gate.previous['kept-after-scoped-reset'] == 1 and gate.partitions.baseline is not None
-        assert 20 <= svc.ledger.ingested(record) < 50, 'what the interrupted job committed stays; the rest is discarded'
+        assert 'lost-certificate-after-scoped-reset' not in gate.previous
         assert gate.allowed(svc) and gate.scope == {seat.name}
         finish(driver, svc)
         starts = [kwargs for args, kwargs in logged if args and args[0] == 'accounting-job-start']
         assert starts[-1]['scope'] == [seat.name], 'the next job is scoped to the dirty seat'
-        assert svc.ledger.ingested(record) == 50
-        assert svc.ledger.db.execute('SELECT COUNT(*) FROM tool_calls').fetchone() == (50,)
+        assert svc.ledger.ingested(record) == prefix + 30
+        assert svc.ledger.db.execute('SELECT COUNT(*) FROM tool_calls').fetchone() == (prefix + 30,)
+        assert 'kept-after-scoped-reset' not in gate.previous, 'a later committed finish carries no kept flag'
     finally:
         driver.close()
         svc.ledger.close()
+
+
+def test_a_kept_flag_never_outlives_its_own_finish(world):
+    """kept-after-scoped-reset belongs to the finish that kept the baseline: a later finish by any path, a held full
+    job or a reject included, does not carry it."""
+    e = world
+    change(e.paths[BETA])
+    assert e.gate.allowed(e.service) and e.gate.scope == {BETA}
+    reset(e, {BETA})
+    assert e.gate.previous['kept-after-scoped-reset'] == 1 and e.gate.partitions.kept_reset
+    e.clock.mono = e.gate.partitions.due  # the backstop: a full job, which some seat moved under (hold_full)
+    assert e.gate.allowed(e.service) and e.gate.scope is None
+    assert e.begin()
+    e.gate.finish(e.service, e.db.total_changes, full=False, committed=False, moved={ALPHA}, scopes=scopes_of(e.gate))
+    assert 'kept-after-scoped-reset' not in e.gate.previous and not e.gate.partitions.kept_reset
