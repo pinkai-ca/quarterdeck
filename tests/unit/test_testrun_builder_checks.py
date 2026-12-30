@@ -384,6 +384,84 @@ def test_catch_up_refuses_after_a_start_with_no_catch_up_line(machine):
     assert failing(machine) == {'catch-up': 'accounting has not caught up since the service started'}
 
 
+START = dict(event='start')
+CAUGHT = dict(event='accounting-caught-up')
+
+
+def job_start(job, scope=None):
+    return dict(event='accounting-job-start', job=job, scope=scope)
+
+
+def job_end(job, pending=False):
+    return dict(event='accounting-job-end', job=job, pending=pending)
+
+
+def service_log(machine, *rows):
+    (machine.runtime / 'log/service.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+
+@pytest.mark.parametrize('rows', [
+    (CAUGHT,),
+    (job_start(1), job_end(1)),
+    (job_start(1), job_end(1, True), job_start(2, ['one']), dict(event='pass'), job_end(2)),
+])
+def test_catch_up_line_or_completed_accounting_needs_a_clear_ledger(machine, monkeypatch, rows):
+    monkeypatch.setattr(checks, 'LOG_CHUNK', 7)
+    service_log(machine, START, *rows)
+    assert failing(machine) == {}
+    ledger(machine.runtime, 1)
+    assert failing(machine) == {'catch-up': 'the ledger shows a catch-up pending'}
+
+
+@pytest.mark.parametrize('rows, reason', [
+    ((job_start(1),), 'an accounting job has no end'),
+    ((CAUGHT, job_start(1, ['one'])), 'an accounting job has no end'),
+    ((job_start(1), CAUGHT), 'an accounting job has no end'),
+    ((job_start(1), job_end(1), job_start(2)), 'an accounting job has no end'),
+    ((job_start(1), job_start(2, ['one']), job_end(2)), 'an accounting job has no end'),
+    ((job_start(1, []), job_end(1)), 'no full accounting job has ended since the service started'),
+    ((job_start(1), job_end(1), START, job_start(1, ['one']), job_end(1)),
+     'no full accounting job has ended since the service started'),
+    ((job_start(1), START, job_end(1)), 'an accounting job end has no matching start'),
+    ((CAUGHT, job_start(1), job_end(2)), 'the accounting job rows do not match'),
+    ((job_start(1), job_end(1), job_end(2)), 'the accounting job rows do not match'),
+    ((job_start(1), job_end(1), job_start(1), job_end(1)), 'the accounting job rows do not match'),
+    ((job_start(1), job_end(1), CAUGHT, job_start(2, ['one']), job_end(2, True)),
+     'the latest accounting job ended pending'),
+])
+def test_accounting_proof_cannot_cross_a_restart_or_hide_unfinished_work(machine, rows, reason):
+    service_log(machine, START, *rows)
+    assert failing(machine) == {'catch-up': reason}
+
+
+@pytest.mark.parametrize('start, end, reason', [
+    (dict(event='accounting-job-start', job=1), job_end(1), 'the accounting job scope is unproved'),
+    (job_start(1, False), job_end(1), 'the accounting job scope is unproved'),
+    (job_start(1, [None]), job_end(1), 'the accounting job scope is unproved'),
+    (job_start(True), job_end(1), 'the accounting job number is invalid'),
+    (job_start(1), job_end(1.0), 'the accounting job number is invalid'),
+    (job_start(0), job_end(0), 'the accounting job number is invalid'),
+    (job_start(1), dict(event='accounting-job-end', job=1), 'the accounting job end is unproved'),
+    (job_start(1), job_end(1, 0), 'the accounting job end is unproved'),
+    (job_start(1), job_end(1, 'false'), 'the accounting job end is unproved'),
+    (job_start(1), dict(job_end(1), error='private text'), 'the accounting job end is unproved'),
+])
+def test_malformed_job_evidence_holds_even_after_catch_up(machine, start, end, reason):
+    service_log(machine, START, CAUGHT, start, end)
+    assert failing(machine) == {'catch-up': reason}
+
+
+def test_accounting_proof_requires_a_readable_service_start(machine, monkeypatch):
+    path = machine.runtime / 'log/service.jsonl'
+    service_log(machine, job_start(1), job_end(1), CAUGHT)
+    assert failing(machine) == {'catch-up': 'the service log shows no start'}
+    service_log(machine, START, job_start(1), job_end(1), dict(event='pass', pad='x' * 100))
+    monkeypatch.setattr(checks, 'LOG_LINE_LIMIT', 80)
+    assert failing(machine) == {'catch-up': 'cannot be read'}
+    path.unlink()
+    assert failing(machine) == {'catch-up': 'cannot be read'}
+
+
 def test_an_earlier_catch_up_with_the_ledger_pending_again_holds(machine):
     """A catch-up can begin again without a new start line: the log's last word is still caught up."""
     ledger(machine.runtime, 1)

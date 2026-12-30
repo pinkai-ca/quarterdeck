@@ -49,6 +49,7 @@ UNREADABLE = 'cannot be read'
 UNPROVED = 'a slot holder cannot be proved'
 PROC = Path('/proc')
 LOG_CHUNK = 1 << 20
+LOG_LINE_LIMIT = 1 << 20
 LEDGER_TIMEOUT = 2.0
 NOTICE_GIB = 57
 STOP_GIB = 53
@@ -390,20 +391,65 @@ def regular_bytes(path: Path, limit: int | None = None) -> bytes:
 
 
 def catch_up(runtime: Path) -> str | None:
-    event = last_event(runtime / 'log' / 'service.jsonl', ('start', 'accounting-caught-up'))
-    if event is None:
-        return 'the service log shows no start or catch-up'
-    if event != 'accounting-caught-up':
-        return 'accounting has not caught up since the service started'
+    reason = _accounting_proof(runtime / 'log' / 'service.jsonl')
+    if reason:
+        return reason
     flag = pending(runtime / 'ledger.sqlite')  # a catch-up can begin again with no new start line
     if flag is None:
         return 'the ledger\'s pending flag is unknown'
     return 'the ledger shows a catch-up pending' if flag else None
 
 
-def last_event(path: Path, events: tuple[str, ...]) -> str | None:
-    """The last of these events in a JSON-lines log, read backward in bounded blocks. Every line newer than it must be
-    an event the service wrote whole: a broken one raises, so that it cannot uncover an older line."""
+def _accounting_proof(path: Path) -> str | None:
+    """Jobs run one at a time. Reading backwards, each end must meet its own start before another end or restart."""
+    # A scoped retry can settle a full pass without announcing catch-up. Switch to the settled line when
+    # accounting separates settlement from the quiet gate's caught-up announcement.
+    caught_up = full_ended = False
+    ending = newer = None
+    for row in _service_events(path):
+        event = row['event']
+        if event == 'start':
+            if ending is not None:
+                return 'an accounting job end has no matching start'
+            if caught_up or full_ended:
+                return None
+            if newer is not None:
+                return 'no full accounting job has ended since the service started'
+            return 'accounting has not caught up since the service started'
+        if event == 'accounting-caught-up':
+            caught_up = True
+            continue
+        if event not in ('accounting-job-start', 'accounting-job-end'):
+            continue
+        job = row.get('job')
+        if type(job) is not int or job <= 0:
+            return 'the accounting job number is invalid'
+        if event == 'accounting-job-end':
+            if ending is not None or (newer is not None and job >= newer):
+                return 'the accounting job rows do not match'
+            if type(row.get('pending')) is not bool or 'error' in row:
+                return 'the accounting job end is unproved'
+            if newer is None and row['pending']:
+                return 'the latest accounting job ended pending'
+            ending = job
+            continue
+        if ending is None:
+            return 'an accounting job has no end'
+        if ending != job:
+            return 'the accounting job rows do not match'
+        scope = row.get('scope')
+        if 'scope' in row and scope is None:
+            full_ended = True
+        elif not isinstance(scope, list) or not all(map(_text, scope)):
+            return 'the accounting job scope is unproved'
+        newer, ending = job, None
+    if caught_up or newer is not None or ending is not None:
+        return 'the service log shows no start'
+    return 'the service log shows no start or catch-up'
+
+
+def _service_events(path: Path):
+    """Read backwards in bounded blocks. A broken line cannot uncover an older proof."""
     with path.open('rb') as log:
         position = log.seek(0, os.SEEK_END)
         tail = b''
@@ -413,15 +459,17 @@ def last_event(path: Path, events: tuple[str, ...]) -> str | None:
             log.seek(position)
             lines = (log.read(step) + tail).split(b'\n')
             tail = lines.pop(0) if position > 0 else b''
+            if len(tail) > LOG_LINE_LIMIT:
+                raise ValueError('service line too long')
             for line in reversed(lines):
+                if len(line) > LOG_LINE_LIMIT:
+                    raise ValueError('service line too long')
                 if not line.strip():
                     continue
-                entry = json.loads(line)  # ValueError on a broken line
-                if not isinstance(entry, dict) or not isinstance(entry.get('event'), str):
+                entry = json.loads(line.decode())
+                if not isinstance(entry, dict) or not _text(entry.get('event')):
                     raise ValueError('service event')
-                if entry['event'] in events:
-                    return entry['event']
-    return None
+                yield entry
 
 
 def pending(path: Path) -> bool | None:
