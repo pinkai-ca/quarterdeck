@@ -243,7 +243,19 @@ def test_unknown_record_still_refuses(project, capsys):
 
 def test_unreadable_record_still_refuses(project, capsys):
     work = linked(project)
-    (project / '.testruns/changes/broken.json').write_bytes(b'{')
+    root = layout.Root(project)
+    try:
+        fd = root.child(layout.CHANGES)
+        try:
+            handle = os.open('broken.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600, dir_fd=fd)
+            try:
+                os.write(handle, b'{')
+            finally:
+                os.close(handle)
+        finally:
+            os.close(fd)
+    finally:
+        root.close()
     refuse(work, command(work), capsys, 'not readable')
 
 
@@ -460,6 +472,14 @@ def test_disk_scratch_still_refuses_beside_a_released_reservation(project, capsy
     base, ident = open_stand(project, monkeypatch)
     run = plant(project, base, ident)
     saved = reservation_bytes(project, run)
-    (project / '.testruns' / layout.RUNS / 'disk').mkdir(parents=True)
+    root = layout.Root(project)
+    try:
+        fd = root.child(layout.RUNS)
+        try:
+            os.mkdir('disk', 0o700, dir_fd=fd)
+        finally:
+            os.close(fd)
+    finally:
+        root.close()
     refuse(work, command(work), capsys, 'outstanding run')
     assert reservation_bytes(project, run) == saved
