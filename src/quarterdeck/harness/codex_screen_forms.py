@@ -293,10 +293,11 @@ def _crew_cells(text: str) -> int | None:
 
 # The crew's plain 0.180.0 composer. These are separate observations from the ruled background
 # forms. A clock in history identifies the finished layout, never completion or the terminal state.
+# rust-v0.180.0, tui/src/chatwidget.rs:497 and chatwidget/status_surfaces.rs:843-855,955-957.
+# The directory and thread label vary. Require the same three fields on the one padded row.
 PLAIN_180_STATUS = re.compile(r'  GPT-6\.3 Astra high · [~/]\S+ · \S.*')
 PLAIN_180_RIGHT = re.compile(r'⚠ 1 warning · [a-z][0-9] [a-z]{2} [a-z]{4}')
-PLAIN_180_CLOCK = re.compile(r'▸ Worked for [0-9]+m [0-5][0-9]s • (?:[1-9]|1[0-2]):[0-5][0-9] [AP]M')
-PLAIN_180_REPLY_CLOCK = re.compile(r'▸ Worked for [1-5][0-9]m [0-9]s • 1[0-2]:[0-5][0-9] [AP]M')
+PLAIN_180_CLOCK = re.compile(r'▸ Worked for [0-9]+m [0-5]?[0-9]s • (?:[1-9]|1[0-2]):[0-5][0-9] [AP]M')
 
 
 def _crew_box(rows, raw):
@@ -351,36 +352,29 @@ def _crew_activity(rows, start, offsets, *, empty):
 
 
 def _crew_rest_gap(rows, raw, start, box):
-    """Only the measured replies above a quiet composer. The last two rows are already blank.
-    The clock identifies a layout. The door separately proves the latest completion."""
+    """Read history relative to the editor. A paste moves its first row up by the number
+    of extra editor rows. The clock identifies the layout, never the record completion."""
     if not box and not any(rows[59:65]):
         return any(PLAIN_180_CLOCK.fullmatch(row) for row in rows[:59])
-    if box and not rows[start - 3]:
-        return True
-    if box and start == 67:  # a fold with transcript text just above the gap
-        if _crew_cells(raw[64]) != 318:
-            return False
-        if observed_class(rows[64]) == 'indented-2':
+    # A nearby reply still needs its full structure after a paste, even at a fold.
+    if box and (start < 7 or not PLAIN_180_CLOCK.fullmatch(rows[start - 7])):
+        if not rows[start - 3]:
             return True
-        return (observed_class(rows[64]) == 'bullet' and not rows[63]
-                and bool(PLAIN_180_CLOCK.fullmatch(rows[62]) or PLAIN_180_REPLY_CLOCK.fullmatch(rows[62])))
+        if start != 67 or _crew_cells(raw[64]) != 318:
+            return False
+        if PLAIN_180_CLOCK.fullmatch(rows[62]):  # a fold after a single bullet
+            return not rows[63] and observed_class(rows[64]) == 'bullet'
+        return observed_class(rows[64]) == 'indented-2'  # only the transcript tail was visible
 
-    # The completed reply has a continuation. Its placement differs by two rows when the
-    # editor shows the inline header, body and final LF instead of the empty placeholder.
-    if box:
-        if start != 65:
-            return False
-        widths = (138, 183)
-    else:
-        if rows[59] or any(_crew_cells(line) != 318 for line in raw[59:66]):
-            return False
-        widths = (137, 187)
-    clock, gap, bullet, space, detail = rows[start - 7:start - 2]
-    if not PLAIN_180_REPLY_CLOCK.fullmatch(clock) and not (box and PLAIN_180_CLOCK.fullmatch(clock)):
+    # The measured reply occupies seven rows including both blanks above the editor.
+    # Check the painted width of the entire row, including padding. Reply length varies.
+    if start < 7 or any(_crew_cells(line) != 318 for line in raw[start - 7:start]):
         return False
-    return (_crew_cells(clock) == 30
-            and not gap and not space and observed_class(bullet) == 'bullet'
-            and observed_class(detail) == 'indented-2' and (_crew_cells(bullet), _crew_cells(detail)) == widths)
+    if not box and (rows[start - 8] or _crew_cells(raw[start - 8]) != 318):
+        return False
+    clock, gap, bullet, space, detail = rows[start - 7:start - 2]
+    return (bool(PLAIN_180_CLOCK.fullmatch(clock)) and not gap and not space
+            and observed_class(bullet) == 'bullet' and observed_class(detail) == 'indented-2')
 
 
 def _crew_plain_rows(raw):
@@ -389,7 +383,7 @@ def _crew_plain_rows(raw):
     from .codex import PLACEHOLDER, QUEUE_HINT, UNFRAMED_FOOTER
     rows = [line.rstrip(' ') for line in raw]
     if (len(rows) != 71 or rows[68] or not PLAIN_180_STATUS.fullmatch(rows[69])
-            or _crew_cells(rows[69]) not in (63, 67) or _crew_cells(raw[70]) != 317):
+            or _crew_cells(raw[70]) != 317):
         return None
     found = _crew_box(rows, raw)
     if found is None:

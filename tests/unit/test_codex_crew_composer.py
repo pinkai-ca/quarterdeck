@@ -69,13 +69,12 @@ def layout(live):
         else:
             lines[start - 3] = live.get('head', WORKING) + live.get('note', '')
         lines[start - 2] = ''
-    elif not draft and live.get('reply'):
+    elif live.get('reply'):
         lines[15] = lines[32] = ''
-        pad_from = 59
-        lines[59:67] = ['', REPLY_CLOCK, '', '• ' + 'r' * 135, '', '  ' + 'd' * 185, '', '']
-    elif draft and live.get('inline_reply'):
-        pad_from = 58
-        lines[58:65] = [REPLY_CLOCK, '', '• ' + 'r' * 136, '', '  ' + 'd' * 181, '', '']
+        pad_from = start - 8
+        bullet, continuation = live.get('widths', (137, 187))
+        lines[pad_from:start] = ['', live.get('clock', REPLY_CLOCK), '', '• '.ljust(bullet, 'r'),
+                                 '', '  '.ljust(continuation, 'd'), '', '']
     elif draft and live.get('fold_reply'):
         pad_from = 62
         lines[62:67] = [CLOCK, '', '• generated final line', '', '']
@@ -130,7 +129,7 @@ def plain(setup, monkeypatch):  # noqa: F811 -- imported stand-in fixture
 
 
 @pytest.mark.parametrize('active, payload, options', [
-    (False, INLINE, dict(status=67, inline_reply=True)),
+    (False, INLINE, dict(status=67, reply=True, widths=(138, 183))),
     (True, FOLDED, dict(status=67, fold=True)),
     (True, FOLDED, dict(status=67, fold=True, note=ONE)),
     (True, FOLDED + 'more\n', dict(status=67, fold=True, note=ONE)),
@@ -466,8 +465,10 @@ def test_only_a_complete_measured_note_reads_on_the_empty_working_layout(plain, 
 
 
 @pytest.mark.parametrize('at, value', [
-    (26, '  earlier terminal mention'), (59, 'extra'), (60, CLOCK), (61, 'extra'),
-    (62, '• ' + 'r' * 134), (63, 'extra'), (64, '  ' + 'd' * 184), (64, '• ' + 'd' * 185), (65, 'extra'),
+    (26, '  earlier terminal mention'), (59, 'extra'), (60, CLOCK.replace('07s', '60s')),
+    (60, CLOCK.replace('4:31', '14:31')), (61, 'extra'), (62, '  not a bullet'), (62, '• ' + 'a' * 317),
+    (62, '• uncertain\u0301'), (63, 'extra'), (64, '   extra indent'), (64, '• another bullet'),
+    (64, '  uncertain\u0301'), (65, 'extra'), (69, STATUS + 'title\u0301'), (69, STATUS.ljust(319, 's')),
 ])
 def test_completed_reply_needs_the_whole_suffix_and_clear_history(plain, at, value):
     svc, seat, live, record = plain
@@ -477,19 +478,63 @@ def test_completed_reply_needs_the_whole_suffix_and_clear_history(plain, at, val
 
 def test_resting_fold_with_the_last_bullet_above_the_gap(plain):
     svc, seat, live, record = plain
-    live.update(reply=True, fold=True, fold_reply=True)
+    live.update(fold=True, fold_reply=True, box=FOLDED.rstrip('\n'))
     d = Door(seat)
-    assert d.deliver(FOLDED, confirm=False).result == 'typed'
-    check_rows(d.after_paste, 62, [29, 0, 22, 0, 0, 29, 0, 63])
-    assert d.after_paste.working is False and d.after_paste.box == d.submit_frame.box
-    assert not d.unread and live['pasted'] == live['submitted'] == 1
+    # The short reply was measured above an occupied fold only.
+    box = seat.harness.box(FOLDED)
+    shown = d.box_shows(box, seconds=0)
+    check_rows(shown, 62, [29, 0, 22, 0, 0, 29, 0, 63])
+    assert shown.working is False and d.shown_matches(box, shown)
+    assert not d.reading(shown).open
 
 
-@pytest.mark.parametrize('at, value', [(58, ''), (59, 'extra'), (60, '• ' + 'r' * 135),
-                                       (62, '  ' + 'd' * 185), (63, 'extra'), (20, '  earlier terminal mention')])
+@pytest.mark.parametrize('at, value', [(58, ''), (59, 'extra'), (60, '  no bullet'), (61, 'extra'),
+                                       (62, '• wrong class'), (62, '  uncertain\u0301'), (63, 'extra'),
+                                       (20, '  earlier terminal mention')])
 def test_unproved_inline_gap_is_held_after_read_admission(plain, at, value):
     svc, seat, live, record = plain
-    live.update(status=67, inline_reply=True, after=lambda frame: frame['changes'].update({at: value.ljust(318)}))
+    live.update(status=67, reply=True, widths=(138, 183),
+                after=lambda frame: frame['changes'].update({at: value.ljust(318)}))
     d = Door(seat)
     assert d.deliver(INLINE, confirm=False).result == 'blind'
     assert not d.unread and live['pasted'] == 1 and live['submitted'] == 0
+
+
+@pytest.mark.parametrize('payload, visual, start', [
+    (INLINE, None, 65),
+    (wrapped(WRAP), WRAP, 63),
+    (HEADER + '\nfirst\nsecond\nthird\nfourth\n', None, 62),
+    (FOLDED, None, 67),
+])
+@pytest.mark.parametrize('clock, widths, status', [
+    (REPLY_CLOCK, (137, 187), 63),
+    (REPLY_CLOCK, (138, 183), 67),
+    (CLOCK, (136, 186), 64),
+    ('▸ Worked for 4m 8s • 9:06 AM', (9, 315), 93),
+    ('▸ Worked for 18m 12s • 12:05 PM', (246, 36), 318),
+])
+def test_same_reply_moves_with_the_editor_through_submit(plain, payload, visual, start, clock, widths, status):
+    svc, seat, live, record = plain
+    live.update(reply=True, widths=widths, clock=clock, status=status, fold=payload == FOLDED)
+    if visual:
+        live['visual'] = visual
+    d = Door(seat)
+    empty = d.screen()
+    assert idle.at_rest(empty)
+    check_rows(empty, 59, [0, len(clock), 0, widths[0], 0, widths[1], 0, 0, 26, 0, status])
+    history = empty.text.splitlines()[59:67]
+    assert d.deliver(payload, confirm=False).result == 'typed'
+    assert live['pasted'] == live['submitted'] == 1 and not d.unread and not d.unseen
+    for shown in (d.after_paste, d.submit_frame):
+        rows = shown.text.splitlines()
+        assert rows[start - 8:start] == history
+        assert rows[start].startswith('› ') and rows[69] == empty.text.splitlines()[69]
+        assert shown.working is False and seat.harness.box(payload).matches(shown.box, 315)
+
+
+@pytest.mark.parametrize('at', [60, 62, 64, 69])
+def test_missing_padding_is_not_an_alternate_width(plain, at):
+    svc, seat, live, record = plain
+    live.update(reply=True)
+    live['changes'][at] = layout(live).splitlines()[at][:-1]
+    assert Door(seat).screen().box is None
