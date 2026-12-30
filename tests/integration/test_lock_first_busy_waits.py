@@ -426,7 +426,7 @@ def test_a_post_during_a_slow_ending_restart_waits_out_the_hold_and_is_saved_onc
     def wait(pid, start, seconds):
         if pid == old.pid and seconds != SHORT:
             assert events == ['contended', 'still alive']
-            wait_for(w.waiting.exists, BOUND)
+            w.hung_up()  # the handler's own write: no clock bounds the wait
             assert poster[0].process.poll() is None
             w.allow_exit()
         ended = real_wait(pid, start, seconds)

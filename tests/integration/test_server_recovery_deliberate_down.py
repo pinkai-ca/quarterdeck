@@ -104,24 +104,25 @@ def lingering_desk(drydock, tmux, monkeypatch, tmp_path):
     import signal
     from types import SimpleNamespace
     from quarterdeck import credential
-    from .test_down_proves_end import GATED_PROGRAM
+    from .test_down_proves_end import GATED_PROGRAM, Hangup
     from .waiting import start_with_conversation
     ship = shipmod.load(drydock)
     seat = seatmod.Seat(ship, ship.seat("desk"), tmux)
-    waiting, release = tmp_path / "waiting", tmp_path / "release"
+    release = tmp_path / "release"
+    hung = Hangup(tmp_path)
     state = dict(descriptor=None)
     open_window = seat._open_window
 
     def open_gated(argv, env, path, **kw):
         if state['descriptor'] is not None:
             return open_window(argv, env, path, **kw)
-        pane = open_window([argv[0], "-c", GATED_PROGRAM, str(waiting), str(release), *argv[3:]], env, path, **kw)
+        pane = open_window([argv[0], "-c", GATED_PROGRAM, str(hung.path), str(release), *argv[3:]], env, path, **kw)
         state['descriptor'] = os.pidfd_open(pane.pid)
         return pane
 
     def allow_exit():
         release.touch()
-        assert select.select([state['descriptor']], [], [], 10)[0]
+        select.select([state['descriptor']], [], [])  # its exit, however long a slow machine takes to reach it
 
     def start(*, conversation=False):
         start_with_conversation(seat) if conversation else seat.up(resume=False)
@@ -130,12 +131,16 @@ def lingering_desk(drydock, tmux, monkeypatch, tmp_path):
     monkeypatch.setattr(seat, "_open_window", open_gated)
     monkeypatch.setattr(credential, "reseed", lambda _ship, seats, **bounds: [])
     try:
-        yield SimpleNamespace(ship=ship, seat=seat, reseeded=[], waiting=waiting, start=start, allow_exit=allow_exit,
+        yield SimpleNamespace(ship=ship, seat=seat, reseeded=[], start=start, allow_exit=allow_exit,
+                              hung_up=lambda: hung.wait(state['descriptor']),
                               hangup=lambda: signal.pidfd_send_signal(state['descriptor'], signal.SIGHUP))
     finally:
         release.touch()
-        if state['descriptor'] is not None:
-            os.close(state['descriptor'])
+        try:
+            if state['descriptor'] is not None:
+                os.close(state['descriptor'])
+        finally:
+            hung.close()
 
 
 def test_a_persons_desk_taken_down_stays_down_and_its_conversation_is_not_resumed(lingering_desk, monkeypatch):

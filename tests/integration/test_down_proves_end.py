@@ -27,9 +27,12 @@ hung, release = map(Path, sys.argv[1:3])
 
 def hangup(*_):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    told = os.open(hung, os.O_WRONLY | os.O_NONBLOCK)  # the test holds its reading end open from before the launch
-    os.write(told, b"h")
-    os.close(told)
+    try:  # the test holds the reading end open from before the launch; one left after its test still ends here
+        told = os.open(hung, os.O_WRONLY | os.O_NONBLOCK)
+        os.write(told, b"h")
+        os.close(told)
+    except OSError:
+        pass
     while not release.exists():
         time.sleep(.01)
     os._exit(0)
@@ -39,14 +42,34 @@ sys.exit(main(sys.argv[3:]))
 """
 
 
+class Hangup:
+    """How the gated program's hangup handler tells the test it ran: one byte on a FIFO whose reading end is open from
+    before the launch. wait() blocks for that write with no clock and fails at once if the program ends first; the
+    byte is read once, so every later wait returns at once."""
+
+    def __init__(self, folder: Path):
+        self.path = folder / "hung"
+        os.mkfifo(self.path)
+        self.told = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+        self.handled = False
+
+    def wait(self, program: int) -> bool:
+        if not self.handled:
+            ready = select.select([self.told, program], [], [])[0]
+            self.handled = self.told in ready and os.read(self.told, 1) == b"h"
+            assert self.handled, "the gated program ended before its hangup handler ran"
+        return True
+
+    def close(self) -> None:
+        os.close(self.told)
+
+
 @pytest.fixture
 def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
     ship = shipmod.load(drydock)
     seat = seatmod.Seat(ship, ship.seat("captain"), tmux)
-    hung, release = tmp_path / "hung", tmp_path / "release"
-    os.mkfifo(hung)
-    told = os.open(hung, os.O_RDONLY | os.O_NONBLOCK)  # open before the launch: the handler's write never refused
-    handled = False
+    release = tmp_path / "release"
+    hung = Hangup(tmp_path)  # open before the launch: the handler's write is never refused
     reseeded = []
     descriptor = None
     open_window = seat._open_window
@@ -56,7 +79,7 @@ def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
         if descriptor is not None:
             return open_window(argv, env, path, attempt=attempt)
         assert argv[1:3] == ["-m", "quarterdeck.fakeharness"]
-        pane = open_window([argv[0], "-c", GATED_PROGRAM, str(hung), str(release), *argv[3:]], env, path,
+        pane = open_window([argv[0], "-c", GATED_PROGRAM, str(hung.path), str(release), *argv[3:]], env, path,
                            attempt=attempt)
         descriptor = os.pidfd_open(pane.pid)
         return pane
@@ -65,14 +88,7 @@ def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
         signal.pidfd_send_signal(descriptor, signal.SIGHUP)
 
     def hung_up():
-        """Block until the gated program's hangup handler has run, by its own write: no clock bounds the wait. A
-        program that ends first fails at once."""
-        nonlocal handled
-        if not handled:
-            ready = select.select([told, descriptor], [], [])[0]
-            handled = told in ready and os.read(told, 1) == b"h"
-            assert handled, "the gated program ended before its hangup handler ran"
-        return handled
+        return hung.wait(descriptor)
 
     def allow_exit():
         release.touch()
@@ -118,7 +134,7 @@ def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
                 finally:
                     os.close(descriptor)
         finally:
-            os.close(told)  # after the program has ended: its handler always finds the reading end open
+            hung.close()  # after the program has ended: its handler always finds the reading end open
 
 
 def observe_waits(monkeypatch, world, launched, *, release_on=None):
