@@ -3,7 +3,8 @@
 The site in these fixtures is a local symlink, as a project links its private config. Nothing here touches a
 real project site. A missing site is a standalone project. ``clean --signing`` is the only way through, and
 only for a seat the site names. A marker planted after one finished removal must leave that removal recorded
-and stop the next.
+and stop the next. A marker planted while services are stopped must leave scratch in place, and one planted
+before a reservation is ended must refuse the command.
 """
 import json
 import os
@@ -498,4 +499,105 @@ def test_recovery_leaves_scratch_when_the_marker_appears_after_the_result(projec
     refuse(['clean', '--change', 'fixture'], capsys, f'{marker}: a landing window is open')
     assert scratch.is_dir() and work.is_dir()
     assert (project / '.testruns' / 'results' / RUN / 'result.json').is_file()
+    assert gitops.git(project, 'rev-parse', '--verify', 'refs/heads/fixture').strip()
+
+
+def _stop_opens(monkeypatch, marker):
+    """The synthetic service shutdown plants the marker, then does the real stop."""
+    original = clean.services.stop
+
+    def stopped(folder, scratch_path):
+        marker.write_text('open\n')
+        return original(folder, scratch_path)
+
+    monkeypatch.setattr(clean.services, 'stop', stopped)
+
+
+def test_release_leaves_scratch_when_services_stop_opens_the_window(project, monkeypatch, capsys):
+    scratch = recorded(project, RUN, 'fixture')
+    assert cli.main(['keep', RUN, '--reason', 'synthetic'], []) == 0
+    marker = project / 'landing.window'
+    link_site(project, site_text(marker))
+    _stop_opens(monkeypatch, marker)
+    err = refuse(['release', RUN], capsys, f'{marker}: a landing window is open')
+    assert 'testrun: refused:' in err and 'release held' not in err
+    assert scratch.is_dir() and kept_note(project, RUN).is_file()
+    assert (project / '.testruns' / 'results' / RUN / 'ownership.json').is_file()
+
+
+def test_recovery_leaves_scratch_when_services_stop_opens_the_window(project, monkeypatch, capsys):
+    work = worktree(project, detached=False)
+    register(project, work)
+    scratch = recorded(project, RUN, 'fixture')
+    marker = project / 'landing.window'
+    link_site(project, site_text(marker))
+    _stop_opens(monkeypatch, marker)
+    err = refuse(['clean', '--change', 'fixture'], capsys, f'{marker}: a landing window is open')
+    assert 'testrun: refused:' in err and 'release held' not in err
+    assert scratch.is_dir() and work.is_dir()
+    assert (project / '.testruns' / 'results' / RUN / 'ownership.json').is_file()
+    assert gitops.git(project, 'rev-parse', '--verify', 'refs/heads/fixture').strip()
+
+
+def test_a_marker_before_reservation_release_propagates(project, monkeypatch, capsys):
+    work = worktree(project, detached=False)
+    register(project, work)
+    root = layout.Root(project)
+    try:
+        changes = root.child(layout.CHANGES)
+        try:
+            data = layout.read_json(changes, 'fixture.json', project / '.testruns' / 'changes' / 'fixture.json')
+            data['retired'] = {'at': '2000-01-01T00:00:00+0000', 'merged': True, 'dropped': False, 'removed': []}
+            layout.write_json(changes, 'fixture.json', data)
+        finally:
+            os.close(changes)
+        results = root.child(layout.RESULTS, RUN)
+        try:
+            layout.write_json(results, 'result.json', {'run': RUN, 'outcome': {'status': 'passed'}})
+            layout.write_json(results, 'storage.json', {
+                'run': RUN, 'base': '/tmp', 'kind': 'tmpfs', 'root': 'synthetic', 'identity': [1, 2, 3]})
+        finally:
+            os.close(results)
+    finally:
+        root.close()
+    marker = project / 'landing.window'
+    link_site(project, site_text(marker))
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError
+
+    def ending(*args, **kwargs):
+        marker.write_text('open\n')
+        return 'run finished'
+
+    monkeypatch.setattr(clean.storage, 'child', missing)
+    monkeypatch.setattr(clean, 'reservation_ending', ending)
+    code = cli.main(['clean', '--change', 'fixture'], [])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert f'{marker}: a landing window is open' in captured.err
+    assert 'testrun: refused:' in captured.err
+    assert 'reservation held' not in captured.err and 'reservation held' not in captured.out
+    assert 'already retired' not in captured.out
+    assert not (project / '.testruns' / 'results' / RUN / 'reservation-ended.json').exists()
+    assert (project / '.testruns' / 'results' / RUN / 'storage.json').is_file()
+    assert work.is_dir()
+
+
+def test_a_marker_before_the_empty_journal_writes_nothing(project, monkeypatch, capsys):
+    work = worktree(project, detached=False)
+    register(project, work)
+    marker = project / 'landing.window'
+    link_site(project, site_text(marker))
+    original = clean.eligible
+
+    def planned(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        marker.write_text('open\n')
+        return plan
+
+    monkeypatch.setattr(clean, 'eligible', planned)
+    refuse(['clean', '--change', 'fixture'], capsys, f'{marker}: a landing window is open')
+    assert not (project / '.testruns' / 'changes' / 'fixture.clean.json').exists()
+    assert work.is_dir()
     assert gitops.git(project, 'rev-parse', '--verify', 'refs/heads/fixture').strip()

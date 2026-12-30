@@ -8,11 +8,14 @@ The site is ``work/builder-site.json``: absent means a standalone project, and p
 unreadable refuses. Its shape is the builder checks' decoder. Its landing window must be an absolute path and
 must not contain a NUL. The site is opened without blocking, so a fifo is refused rather than waited on. The
 same facts are read again on the changes lock, immediately before a drop is recorded or an unregistered intent
-is journaled, and immediately before each removal. Recovery and release read them again under the run guard,
-and again after the abandoned result is written and before scratch is removed. A removal that has finished stays
-recorded if a window opens before the next step. ``clean --signing`` is the only way through a window, and only
-when ``QD_SEAT`` is named by that site. The signing run's own recovery is unchanged, and ``retire`` does not
-consult the window."""
+is journaled, immediately before the empty registered journal, and immediately before each removal. Recovery and
+release read them again under the run guard and after the abandoned result is written. They read them again after
+services are stopped, immediately before scratch is removed, before session records and a Git admin entry are
+removed, and before recovery records are discarded. A refusal keeps the ownership record. Already-retired clean,
+release and recovery read them again under each run guard immediately before a reservation is ended, and that
+refusal propagates. A removal that has finished stays recorded if a window opens before the next step.
+``clean --signing`` is the only way through a window, and only when ``QD_SEAT`` is named by that site. The
+signing run's own recovery is unchanged, and ``retire`` does not consult the window."""
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
@@ -135,17 +138,21 @@ def kept(root: Root, run: str) -> dict | None:
         os.close(fd)
 
 
-def retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=False) -> dict:
+def retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=False,
+               landing: 'LandingHold | None' = None) -> dict:
     """Cleanup is reported separately from the first test outcome, including ordinary cleanup errors."""
     try:
-        return _retire_run(root, runs_fd, run, state, releasing=releasing)
+        return _retire_run(root, runs_fd, run, state, releasing=releasing, landing=landing)
+    except LandingRefused:
+        raise  # a window refuses the command; it is not one run left held
     except Exception as error:
         # The finalization alarm is a BaseException: its emergency ending still owns that deadline.
         return {'outcome': 'held', 'scratch': str(storage.path(root, run)),
                 'reason': f'{type(error).__name__}: {error}; exact remainder retained'}
 
 
-def _retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=False) -> dict:
+def _retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=False,
+                landing: 'LandingHold | None' = None) -> dict:
     """Remove a finished run's scratch by its recorded identity, and its checkout's Git admin entry."""
     note = kept(root, run)
     if note and not releasing:
@@ -197,11 +204,16 @@ def _retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=Fa
         cleanup = {'outcome': 'complete', 'scratch': str(storage.path(root, run)), 'removed': {}}
     else:
         try:
+            # services.stop returns only after it has waited. Read the window again before scratch goes.
+            if landing is not None:
+                landing.recheck()
             cleanup = owned.retire(parent, run, state.get('scratch'), storage.path(root, run),
                                    state.get('owner'), budget=budget)
         finally:
             os.close(parent)
     cleanup['services'] = stopped
+    if landing is not None:
+        landing.recheck()
     cleanup['sessions'] = sessions.retire(root, run, budget=budget)
     if cleanup['sessions']['outcome'] == 'held':
         cleanup['outcome'] = 'held'
@@ -215,6 +227,8 @@ def _retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=Fa
         if not os.path.lexists(path):
             done = True
         elif points_to(path, checkout) or (partial := interrupted_add(path, checkout, state, root.project)):
+            if landing is not None:
+                landing.recheck()
             done = drop_worktree_admin(path)
         else:
             done = False
@@ -236,12 +250,16 @@ def record(root: Root, run: str, state: dict) -> None:
         os.close(fd)
 
 
-def discard_records(root: Root, run: str, state: dict, cleanup: dict) -> dict:
+def discard_records(root: Root, run: str, state: dict, cleanup: dict, *,
+                    landing: 'LandingHold | None' = None) -> dict:
     """Recovery records survive only a crash, keep or incomplete retirement, never a clean ending."""
     if cleanup['outcome'] != 'complete':
         return cleanup
     fd = None
     try:
+        # A window here keeps the ownership record. The command refuses instead of recording a held cleanup.
+        if landing is not None:
+            landing.recheck()
         budget = owned.Budget()
         sessions.discard_records(root, run, budget)
         fd = root.child(RESULTS, run, create=False)
@@ -257,6 +275,8 @@ def discard_records(root: Root, run: str, state: dict, cleanup: dict) -> dict:
                 raise Refused('ownership record changed; retained')
             owned.unlink_file(fd, name, root.path / RESULTS / run / name)
         storage.discard(root, run)
+    except LandingRefused:
+        raise
     except Exception as error:
         cleanup.update(outcome='held', reason=f'recovery records retained: {error}')
     finally:
@@ -338,7 +358,7 @@ def retire_within(root: Root, run: str, *, releasing=False, landing: 'LandingHol
         if landing is not None:
             landing.recheck()
         try:
-            if line := reconcile(root, guard, release=True):
+            if line := reconcile(root, guard, release=True, landing=landing):
                 print(line)
         except ReservationLive:
             # Its lock was seen held: that ends the run's handling for this pass, in retirement's own words. The
@@ -446,9 +466,9 @@ def _retire_within(root: Root, run: str, *, releasing=False, landing: 'LandingHo
         # The result is already durable. A window that opens here keeps that evidence and the scratch.
         if releasing and landing is not None:
             landing.recheck()
-        cleanup = retire_run(root, runs, run, state, releasing=releasing)
+        cleanup = retire_run(root, runs, run, state, releasing=releasing, landing=landing)
         retirement_result(root, run, cleanup)  # durable completion before the last recovery record goes
-        cleanup = discard_records(root, run, state, cleanup)
+        cleanup = discard_records(root, run, state, cleanup, landing=landing)
         if releasing and cleanup['outcome'] == 'complete':
             # Completion precedes releasing the keep. A partial cleanup retains its note and
             # ownership proof so that the same explicit command can retry it.
@@ -581,7 +601,7 @@ def reservation_ending(root, guard, data, states):
     return reason
 
 
-def reconcile(root, guard, *, release):
+def reconcile(root, guard, *, release, landing=None):
     """Called under the same run guard as retirement. No session or scratch cleanup here."""
     run = guard.run
     data = storage.record(root, run)
@@ -616,11 +636,13 @@ def reconcile(root, guard, *, release):
         except (ValueError, IndexError, TypeError, AttributeError) as error:
             raise ReservationHeld(f'unverifiable owner or ending ({error})') from None
         if release:
+            if landing is not None:
+                landing.recheck()
             storage.end_reservation(root, guard, data, reason)
         return f'run {run}: reservation {"released" if release else "releasable"} ({reason})'
 
 
-def reservations(root, *, release=False, exclude=None):
+def reservations(root, *, release=False, exclude=None, landing=None):
     """Inspect all outstanding promises, taking one nonblocking run guard at a time."""
     errors = {}
     for run in storage.pending(root, errors=errors):
@@ -632,10 +654,12 @@ def reservations(root, *, release=False, exclude=None):
             guard = RunGuard(root, run)
             try:
                 guard.acquire()
-                if line := reconcile(root, guard, release=release):
+                if line := reconcile(root, guard, release=release, landing=landing):
                     print(line)
             finally:
                 guard.release()
+        except LandingRefused:
+            raise  # a window stops the command; it is not one reservation left held
         except (Refused, OSError) as error:
             print(f'run {run}: reservation held ({error})')
 
@@ -668,7 +692,7 @@ def recover(root: Root, change: str | None, *, landing: 'LandingHold | None' = N
                     try:
                         if landing is not None:
                             landing.recheck()
-                        if line := reconcile(root, guard, release=True):
+                        if line := reconcile(root, guard, release=True, landing=landing):
                             lines.append(line)
                     except ReservationLive as error:
                         # Its lock was seen held: its promise stays charged and that ends its handling for this pass,
@@ -708,9 +732,9 @@ def recover(root: Root, change: str | None, *, landing: 'LandingHold | None' = N
                         finish_abandoned(root, name, state)
                         if landing is not None:
                             landing.recheck()
-                        cleanup = retire_run(root, runs_fd, name, state)
+                        cleanup = retire_run(root, runs_fd, name, state, landing=landing)
                         retirement_result(root, name, cleanup)
-                        cleanup = discard_records(root, name, state, cleanup)
+                        cleanup = discard_records(root, name, state, cleanup, landing=landing)
                         retirement_result(root, name, cleanup)
                         lines.append(f"run {name}: absent memory scratch retired; cleanup {cleanup['outcome']}")
                     else:
@@ -750,8 +774,8 @@ def recover(root: Root, change: str | None, *, landing: 'LandingHold | None' = N
                             landing.recheck()
                         lines.append(f'recovering abandoned run {name} of change {change}: removing '
                                      f'{storage.path(root, name)} {state["scratch"]} and Git admin {state.get("admin")}')
-                        cleanup = retire_run(root, runs_fd, name, state)
-                        cleanup = discard_records(root, name, state, cleanup)
+                        cleanup = retire_run(root, runs_fd, name, state, landing=landing)
+                        cleanup = discard_records(root, name, state, cleanup, landing=landing)
                         lines.append(f'run {name}: abandoned · cleanup {cleanup["outcome"]} '
                                      f'{cleanup.get("removed", {})} {cleanup.get("reason", "")}'.rstrip())
                     finally:
@@ -1027,11 +1051,13 @@ def _marker(path: str) -> tuple[str, tuple | None]:
 class LandingHold:
     """The landing site and marker as ``clean``, ``keep`` or ``release`` saw them at entry.
 
-    Checked again on the changes lock, immediately before a drop or an unregistered journal, and immediately
-    before each removal or keep note. Recovery and release check again under the run guard and after the
-    abandoned result is written, before scratch is removed. A missing site stays a standalone project only
-    while it is still missing. ``clean --signing`` may remove while the marker it saw is still the same file;
-    keep and release have no such route.
+    Checked again on the changes lock, immediately before a drop or an unregistered journal, immediately
+    before the empty registered journal, and immediately before each removal or keep note. Recovery and
+    release check again under the run guard, after the abandoned result is written, after services stop and
+    before scratch, sessions and Git admin are removed, and before recovery records are discarded. A
+    reservation is checked again under its run guard immediately before it is ended. A missing site stays a
+    standalone project only while it is still missing. ``clean --signing`` may remove while the marker it saw
+    is still the same file; keep and release have no such route.
     """
 
     def __init__(self, project: Path, observed, *, allowed: bool):
@@ -1148,7 +1174,7 @@ def clean_within(root: Root, args, landing: LandingHold) -> int:
             raise Refused(f'change {change} is not registered (no run of it was made by this tool); nothing touched')
         if data.get('retired'):
             landing.recheck()
-            reservations(root, release=True)
+            reservations(root, release=True, landing=landing)
             print(f'change {change} was already retired {data["retired"]["at"]}; nothing to do')
             return 0
         branch, worktree = data['branch'], Path(data['worktree'])
@@ -1181,6 +1207,7 @@ def clean_within(root: Root, args, landing: LandingHold) -> int:
                               '--drop --reason TEXT; nothing touched')
         plan = eligible(project, worktree, data, branch, tip)
         journal = name + '.clean.json'
+        landing.recheck()
         write_json(changes_fd, journal, {'change': change, 'started': now(), 'plan': plan, 'drop': drop,
                                          'merged': merged, 'done': []})
         print(f'cleaning {change}: ' + '; '.join(step['what'] for step in plan) if plan else
