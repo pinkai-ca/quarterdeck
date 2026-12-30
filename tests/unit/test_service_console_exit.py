@@ -163,6 +163,9 @@ PROGRAM = textwrap.dedent("""
         def refuse_release(self):
             raise OSError('generated lock close failure')
         service.Service.release_locks = refuse_release
+    elif mode == 'usage-poll-incomplete':
+        from quarterdeck import usage_poll
+        usage_poll.close = lambda running: False
 
     def tick(self):
         print('service stdout', end='')
@@ -265,6 +268,7 @@ PROGRAM = textwrap.dedent("""
     ("request-claim", 0, False, "journals"),
     ("deferred", 0, False, "deferred"),
     ("store-error", 0, False, "store"),
+    ("usage-poll-incomplete", 0, False, "usage-poll"),
     ("thread", 0, False, "threads"),
     ("log-flush", 0, False, "log-flush"),
     ("callback-error", 0, False, "callback"),

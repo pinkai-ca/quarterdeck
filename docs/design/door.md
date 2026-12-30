@@ -177,7 +177,8 @@ row in the service log, keyed by the stop's pid, process start and `stop_ns`.
 Its `gate` names the declining gate by one fixed word:
 
 - the stop's completeness: `not-received`, `deferred`, `observations`,
-  `accounting`, `ledger`, `status-reader`, `sample`, `store`, `journals`;
+  `accounting`, `ledger`, `status-reader`, `sample`, `store`, `usage-poll`,
+  `journals`;
 - the exit's own gates: `platform`, `status`, `threads`, `thread-exit-hooks`,
   `log-flush`, `callback`, `hook-changed`, `flush`, `native-flush`,
   `lock-close`;
@@ -186,9 +187,8 @@ Its `gate` names the declining gate by one fixed word:
 The stop's own writer has already closed by then, so the row goes through a
 writer of its own, best effort within the same 0.1 s bound, while the lock is
 still held. A row that cannot be written changes nothing. The direct path
-writes no such row and does no other new work. A usage poll, where one is
-added to the service, closes its child as one more completeness term
-(`usage-poll`).
+writes no such row and does no other new work. The usage poll's close of its
+allowance children is one of the completeness terms (`usage-poll`).
 
 At that same unwind, while the standalone service still holds the lock it took for its life, and only when a stop was actually received, it arms `faulthandler.dump_traceback_later` once for one second (`repeat` false, `exit` false). An unwind from any other exception does not arm. The file is exclusive and private, mode `0600`, under `runtime/evidence/service-stops/`, and its name is that service's verified pid, start and token. The second starts then, with the lock still held, not when the kernel later releases the lock. The interpreter's own watchdog writes the stack. Nothing in this path waits, cancels the dump, moves the close, unlinks the file or changes the exit. A process that ends before the second leaves the file empty. After the stop caller has confirmed that owner dead, it removes only that exact empty regular file, having identified it without opening the name, so a fifo cannot wait. A nonempty file, any other file, and an owner it cannot verify stay. A service embedded in another interpreter does not arm this. A failure to create the file, or to remove the empty one, changes nothing.
 

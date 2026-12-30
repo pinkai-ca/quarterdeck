@@ -161,7 +161,8 @@ def drained(monkeypatch):
 
 
 @pytest.mark.parametrize('gate, word', [('threads', 'threads'), ('lock-close', 'lock-close'),
-                                        ('journals', 'journals'), ('something else', 'unknown'), (None, 'unknown')])
+                                        ('journals', 'journals'), ('usage-poll', 'usage-poll'),
+                                        ('something else', 'unknown'), (None, 'unknown')])
 def test_the_refusal_row_carries_one_fixed_word_and_the_stop_identity(tmp_path, drained, gate, word):
     (tmp_path / 'log').mkdir()
     shutdown.log_refused(tmp_path, 4242, '777', 99, gate)
@@ -192,3 +193,6 @@ def test_only_a_received_stop_writes_its_refusal(tmp_path, monkeypatch):
 def test_every_word_is_fixed_and_named_once():
     assert len(set(shutdown.INCOMPLETE_WORDS + shutdown.EXIT_WORDS)) == len(shutdown.INCOMPLETE_WORDS + shutdown.EXIT_WORDS)
     assert shutdown.REFUSAL_WORDS == {*shutdown.INCOMPLETE_WORDS, *shutdown.EXIT_WORDS, 'unknown'}
+    # The service's completeness terms, in the order the first failing one is named; the usage poll's close is one.
+    assert shutdown.INCOMPLETE_WORDS == ('not-received', 'deferred', 'observations', 'accounting', 'ledger',
+                                         'status-reader', 'sample', 'store', 'usage-poll', 'journals')
