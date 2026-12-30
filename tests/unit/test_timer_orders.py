@@ -303,6 +303,78 @@ def test_an_older_filer_cannot_add_a_label_to_an_already_stored_order(tmp_path):
     assert post.Store(runtime).get(message.id).timer is None
 
 
+def _watch_hooks(monkeypatch, path, label):
+    seen = []
+    protect, admit, hold = compaction.protect_closure, compaction.admitting, delivery_hold.admitting
+
+    def watch(name, message):
+        seen.append((name, message.timer, path.exists(), label.exists(), id(message)))
+
+    def wrapped_protect(runtime, message):
+        watch('protect', message)
+        return protect(runtime, message)
+
+    def wrapped_admit(runtime, message):
+        watch('admit', message)
+        return admit(runtime, message)
+
+    def wrapped_hold(runtime, store, message):
+        watch('hold', message)
+        return hold(runtime, store, message)
+
+    monkeypatch.setattr(compaction, 'protect_closure', wrapped_protect)
+    monkeypatch.setattr(compaction, 'admitting', wrapped_admit)
+    monkeypatch.setattr(delivery_hold, 'admitting', wrapped_hold)
+    return seen
+
+
+def test_hooks_read_the_label_again_before_the_order_is_written(tmp_path, monkeypatch):
+    runtime = tmp_path / 'runtime'
+    store, order, drop = staged(runtime)
+    path = store.dir / drop.name
+    label = post_timer.filed(runtime, order)
+    seen = _watch_hooks(monkeypatch, path, label)
+    post.file_drops(store)
+    assert [row[0] for row in seen] == ['protect', 'admit', 'hold']
+    assert all(row[1] == UNIT and row[3] for row in seen)
+    assert seen[0][2] is False and seen[1][2] is False and seen[2][2] is True
+    assert seen[0][4] == seen[1][4] == seen[2][4]
+    assert path.read_bytes() == replace(order, timer=None).to_json().encode()
+    assert 'timer' not in json.loads(path.read_text())
+    assert post.Store(runtime).get(order.id).timer == UNIT
+
+
+def test_an_already_filed_label_is_left_unchanged(tmp_path):
+    runtime = tmp_path / 'runtime'
+    store, order, drop = staged(runtime)
+    label = post_timer.filed(runtime, order)
+    label.parent.mkdir(parents=True)
+    label.write_bytes(b'{"kept":1}\n')
+    before = label.read_bytes()
+    pending, = (runtime / 'post/timer-drops').glob('*.json')
+    post.file_drops(store)
+    assert label.read_bytes() == before and pending.exists()
+    wire = (store.dir / drop.name).read_bytes()
+    assert wire == replace(order, timer=None).to_json().encode()
+    assert post.Store(runtime).get(order.id).timer is None and not drop.exists()
+
+
+def test_an_unmarked_ship_order_stays_ordinary(tmp_path, monkeypatch):
+    runtime = tmp_path / 'runtime'
+    store = post.Store(runtime)
+    order = store.prepare('order', post.SHIP, 'worker', BODY, subject='Fictional round')
+    drop = post.write_drop(runtime, order)
+    path = store.dir / drop.name
+    label = post_timer.filed(runtime, order)
+    seen = _watch_hooks(monkeypatch, path, label)
+    post.file_drops(store)
+    assert [row[1] for row in seen] == [None, None, None]
+    assert not label.exists() and not drop.exists()
+    assert path.read_bytes() == order.to_json().encode()
+    assert 'timer' not in json.loads(path.read_text())
+    assert post.Store(runtime).get(order.id).timer is None
+
+
 def test_thread_lookup_and_a_local_copy_read_the_same_label(tmp_path):
     runtime = tmp_path / 'runtime'
     store, order, drop = staged(runtime)

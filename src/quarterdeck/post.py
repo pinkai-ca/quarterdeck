@@ -986,19 +986,29 @@ class Store:
             raise ShipError("drop bytes are not this message")
 
         def publish():
-            if post_timer.eligible(message):
-                return self._write_text(message, text, ship_order_drop=True)
-            return self._write_text(message, text)
+            return self._write_text(message, text, ship_order_drop=post_timer.eligible(message))
+
+        def replay():
+            # An eligible local ship order only. Other writes never enter here.
+            if not post_timer.eligible(message):
+                return None
+            self._reserve_publication(message)  # destination, before any label moves
+            post_timer.publish(self.dir.parent.parent, message, text)  # drop check, then the label
+            from .fleet_post import local_view
+            return local_view(self.dir.parent.parent, message)
 
         append = _APPEND.get()
         if append is None:
-            return self._admitted(message, publish)
+            return self._admitted(message, publish, replay=replay)
         with append.filing(self, message, text):
-            return self._admitted(message, publish)
+            return self._admitted(message, publish, replay=replay)
 
-    def _admitted(self, message: Message, publish, *, wait: float | None = None) -> Path:
+    def _admitted(self, message: Message, publish, *, wait: float | None = None, replay=None) -> Path:
         """Take admission for the message's parties, then publish it through the given writer. A post's own save
-        waits POST_WAIT; a drop's filing (publish_text) waits as ordinary, and in a service pass is retried later."""
+        waits POST_WAIT; a drop's filing (publish_text) waits as ordinary, and in a service pass is retried later.
+
+        For an eligible local ship order, ``replay`` files its label after the destination check and returns the
+        view the three hooks share. That view is taken before the message bytes are written."""
         runtime = self.dir.parent.parent
         from .fleet_post import local_view
         viewed = local_view(runtime, message)
@@ -1008,6 +1018,8 @@ class Store:
             for name in sorted(names):
                 left = None if deadline is None else max(0.0, deadline - time.monotonic())
                 held.enter_context(admission(runtime, name, wait=left))
+            if replay is not None and (replayed := replay()) is not None:
+                viewed = replayed
             from . import compaction, delivery_hold
             try:
                 compaction.protect_closure(runtime, viewed)
@@ -1031,8 +1043,8 @@ class Store:
         """Publish while the caller holds admission; fixed-intent recovery verifies first."""
         return self._write_text(message, message.to_json())
 
-    def _write_text(self, message: Message, text: str, *, ship_order_drop=False) -> Path:
-        """Publish while the caller holds admission. A name already there is refused, link or not."""
+    def _reserve_publication(self, message: Message) -> Path:
+        """Destination checks only. Creates no message file and moves no timer label."""
         post_dir.ensure_directory(self.dir)
         if '@' in message.to:
             from .fleet_post import prepare_outbound
@@ -1044,8 +1056,13 @@ class Store:
             raise ShipError(f"{message.id} exists; messages are immutable")  # law: post-is-files
         if message.timer is not None:
             raise ShipError('post a timer order through the ship drop')
+        return path
+
+    def _write_text(self, message: Message, text: str, *, ship_order_drop=False) -> Path:
+        """Publish while the caller holds admission. A name already there is refused, link or not."""
+        path = self._reserve_publication(message)
         if ship_order_drop:
-            post_timer.publish(self.dir.parent.parent, message, text)
+            post_timer.publish(self.dir.parent.parent, message, text)  # no rewrite when the label is already filed
         durable.replace_file(path, text)
         self._cache = None
         self._cache_at = None
