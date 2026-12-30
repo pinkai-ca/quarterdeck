@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from quarterdeck import compaction, door, idle, pending, post
+from quarterdeck import compaction, door, idle, pending, post, post_timer
 from quarterdeck.door import Door
 from quarterdeck.harness.codex import NOTE_TAIL, PLACEHOLDER, QUEUE_HINT, UNFRAMED_FOOTER
 from quarterdeck.harness.types import Screen
@@ -601,9 +601,22 @@ def initial(setup, monkeypatch, request):  # noqa: F811 -- imported stand-in fix
     return svc, seat, live, record.parent / '2025/01/02/rollout-generated.jsonl'
 
 
+def ship_order(svc, seat, timer):
+    order = svc.store.prepare('order', post.SHIP, seat.name, 'generated input', timer=timer)
+    post.write_drop(svc.runtime, order)
+    post.file_drops(svc.store, svc.ship)
+    message = svc.store.get(order.id)
+    assert message.timer == timer
+    assert post.Message.from_json((svc.store.dir / f'{order.id}.json').read_text()).timer is None
+    return message
+
+
 def reserve(initial, body):
     svc, seat, live, record = initial
-    message = svc.store.new('order', 'generated', seat.name, body)
+    return reserve_message(svc, seat, svc.store.new('order', 'generated', seat.name, body))
+
+
+def reserve_message(svc, seat, message):
     text = post.typed([message])
     launch = seat.launched()
     attempt = svc.attempts.open(message, seat.name, launch.pane, launch.pid, launch.at)
@@ -622,7 +635,7 @@ def begin_record(record):
 
 
 @pytest.mark.parametrize('case', ['question', 'answer', 'report', 'ack', 'resend', 'changed', 'carried',
-                                  'changed-resend', 'ordinary'])
+                                  'changed-resend', 'ordinary', 'ship', 'timer'])
 def test_service_first_transport_uses_its_own_envelope_through_receipt(initial, monkeypatch, case):
     from quarterdeck import brief_change, lifecycle
     svc, seat, live, record = initial
@@ -630,7 +643,11 @@ def test_service_first_transport_uses_its_own_envelope_through_receipt(initial, 
     parent = None
     if kind in ('answer', 'report', 'ack'):
         parent = svc.store.new('question' if kind == 'answer' else 'order', seat.name, 'generated', 'generated')
-    message = svc.store.new(kind, 'generated', seat.name, 'generated input', re=parent)
+    unread = case not in ('ordinary', 'ship', 'timer')
+    if case in ('ship', 'timer'):
+        message = ship_order(svc, seat, 'example-daily' if case == 'timer' else None)
+    else:
+        message = svc.store.new(kind, 'generated', seat.name, 'generated input', re=parent)
     resend = case in ('resend', 'carried', 'changed-resend')
     head = ''
     if case in ('changed', 'carried', 'changed-resend'):
@@ -642,7 +659,8 @@ def test_service_first_transport_uses_its_own_envelope_through_receipt(initial, 
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(new)
     text = post.line_ends(head) + post.typed([message], second=(message.id,) if resend else ())
-    if case != 'ordinary':
+    assert (' · timer example-daily' in text) == (case == 'timer')
+    if unread:
         # Even after paste the same quiet frame remains. A first-composer read at
         # any point (including the pre-attempt and batch checks) would be wrong.
         frame = first_layout(live)
@@ -655,7 +673,7 @@ def test_service_first_transport_uses_its_own_envelope_through_receipt(initial, 
         assert live['box'] == text.rstrip('\n')
         journal, = pending.active(seat)
         assert journal.data['phase'] == 'submitting' and journal.data['payload'] == text
-        assert (journal.data['shown'] is None) == (case != 'ordinary')
+        assert (journal.data['shown'] is None) == unread
         begin_record(record)
         input_row(record, text, post.now())
 
@@ -668,8 +686,8 @@ def test_service_first_transport_uses_its_own_envelope_through_receipt(initial, 
     assert live['pasted'] == live['submitted'] == 1 and seat.record() == record
     assert svc.attempts.latest()[message.id] == 'delivered' and (message.id, seat.name) not in svc.withheld
     journal, = pending.active(seat, include_terminal=True)
-    assert journal.data['phase'] == 'delivered' and journal.data.get('unread', False) == (case != 'ordinary')
-    assert (seat.trusted / door.UNREAD_NOTE).exists() == (case != 'ordinary')
+    assert journal.data['phase'] == 'delivered' and journal.data.get('unread', False) == unread
+    assert (seat.trusted / door.UNREAD_NOTE).exists() == unread
     if case in ('changed', 'changed-resend'):
         assert brief_change.told(svc.runtime, seat.name) == new
 
@@ -735,6 +753,44 @@ def test_first_order_cannot_outlive_its_reservation(initial, when):
     result = d.deliver(text, proof=proof, verify=verify, before_enter=before_enter)
     assert result.result == ('withheld' if when == 'before' else 'blind')
     assert live['pasted'] == int(when != 'before') and not live['submitted'] and not d.unread
+
+
+@pytest.mark.parametrize('when', ['before', 'after', 'submit'])
+@pytest.mark.parametrize('unit', [None, 'example-night'], ids=['missing', 'changed'])
+def test_first_timer_rechecks_the_label_at_each_reservation(initial, when, unit):
+    svc, seat, live, record = initial
+    message = ship_order(svc, seat, 'example-daily')
+    proof, text = reserve_message(svc, seat, message)
+    label = post_timer.filed(svc.runtime, message)
+
+    def change():
+        if unit is None:
+            label.unlink()
+        else:
+            # A different valid label of the same length on the same immutable order.
+            data = json.loads(label.read_text())
+            data['unit'] = unit
+            label.write_text(json.dumps(data))
+        assert post_timer.view(svc.runtime, replace(message, timer=None)).timer == unit
+        return True
+
+    def verify():
+        if when == ('after' if live['pasted'] else 'before'):
+            return change()
+        return True
+
+    def before_enter(screen, pane):
+        assert screen.box and pane == live['pane']
+        return change() if when == 'submit' else True
+
+    d = Door(seat)
+    result = d.deliver(text, proof=proof, verify=verify, before_enter=before_enter)
+    assert result.result == ('withheld' if when == 'before' else 'blind')
+    point = dict(before='before paste', after='after paste', submit='before submit')[when]
+    assert f'first draft reservation changed {point}' in result.detail
+    assert live['pasted'] == int(when != 'before') and not live['submitted'] and not d.unread
+    assert live['box'] == ('' if when == 'before' else text.rstrip('\n'))
+    assert not record.exists()
 
 
 @pytest.mark.parametrize('sessions', ['absent', 'empty', 'date'])

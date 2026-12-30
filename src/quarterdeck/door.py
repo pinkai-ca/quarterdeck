@@ -333,7 +333,7 @@ class Door:
     def _first_reservation(self, proof, text, phase, shown=None):
         """Read the independent journal and the one order it names. Only phase and
         the checked draft may change between admission, paste and submit."""
-        from . import post, post_dir
+        from . import post, post_dir, post_timer
         if proof is None or not text.endswith('\n') or not text.startswith(HEAD + 'order from '):
             return None
         try:
@@ -348,8 +348,11 @@ class Door:
             # Read just the named order. No store inventory on the delivery path.
             path = post.Store(self.seat.ship.runtime).dir / (data['message'] + '.json')
             message = post.Message.from_json(post_dir.read_text(path, limit=post.DROP_MAX_BYTES))
-            if (message.id == data['message'] and message.to == self.seat.name
-                    and message.kind == 'order' and text == post.typed([message])):
+            if message.id != data['message'] or message.to != self.seat.name or message.kind != 'order':
+                return None
+            # The timer label is outside the immutable JSON. Rebuild the exact
+            # local envelope on every check, including after the final callback.
+            if text == post.typed([post_timer.view(self.seat.ship.runtime, message)]):
                 return proof.path, dict(journals[0].data, phase='prepared', shown=None)
         except (OSError, ValueError, AttributeError, KeyError, TypeError, ShipError):
             return None
