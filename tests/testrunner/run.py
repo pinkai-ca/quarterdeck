@@ -27,6 +27,7 @@ from . import builder_checks, clean, environment, evidence, gitops, jail, owned,
 from .layout import PLAIN_TEMP, RESULTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, Slot, git_environment, identity, remove_empty_run, reserve_run_id, write_json
 
 GRACE = 15.0
+STAMP_CLOCK = time.monotonic_ns  # bound at import: a stand-in for this module's time never reaches a stamp
 SETUP_SECONDS = 600.0  # setup's own bound, the slot wait not counted; --timeout bounds pytest alone
 FINALIZATION_SECONDS = 60.0
 EMERGENCY_SECONDS = 5.0
@@ -440,6 +441,10 @@ class Runner:
                     note['admitted'] = time.monotonic_ns()  # kept by every later description of this run's slots
                     slot.describe(note)
                     self.disk_watch = builder_checks.Watch(slot, note['admitted'], target.project)
+                else:
+                    # Every other run's own stamp, never 'admitted': no watch or admission reads it as a builder's.
+                    # A builder run's final audit reads it to prove a named signing run (builder_survivors).
+                    note['stamped'] = STAMP_CLOCK()
                 for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                     signal.signal(number, self.on_signal)
                 for line in clean.recover(root, change):

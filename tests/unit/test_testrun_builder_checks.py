@@ -483,6 +483,15 @@ def test_a_whole_run_counts_as_signing(machine):
     assert failing(machine) == {'signing run': 'a signing run holds a slot'}
 
 
+@pytest.mark.parametrize('seat, lane', [('signer', 'targets'), ('anyone', 'whole'), (None, 'targets'), (None, 'fast')])
+def test_a_non_builder_s_own_stamp_leaves_admission_as_it_was(machine, seat, lane):
+    machine.peer(2, note(101, seat=seat, lane=lane))
+    machine.table.add(2)
+    before = failing(machine)
+    machine.peer(2, {**note(101, seat=seat, lane=lane), 'stamped': 5})
+    assert failing(machine) == before
+
+
 @pytest.mark.parametrize('lane', ['absent', None, '', 'nightly', 'map-measure', 3])
 def test_a_note_without_a_known_lane_holds_and_is_never_taken_for_a_builder(machine, lane):
     data = note(101)
@@ -858,6 +867,14 @@ def test_a_signing_run_or_an_unstamped_run_never_counts_and_is_never_touched(mac
     assert [os.pread(fd, 4096, 0) for fd in machine.slot.fds] == before
 
 
+def test_a_non_builder_s_own_stamp_is_never_a_watched_builder(machine, monkeypatch):
+    machine.peer(2, {**note(101, seat='signer', lane='whole'), 'stamped': OWN + 5})  # a named signing run
+    machine.peer(4, {**note(103, lane='targets'), 'stamped': OWN + 6})  # an ordinary run, newer by its own stamp
+    machine.table.update({2, 4})
+    watch, tick, _, _ = watching(machine, monkeypatch)
+    assert tick(60) is None and tick(50) == checks.STOPPED  # this run is the newest builder, and stops
+
+
 ABSENT = object()  # the note carries no stamp at all
 
 
@@ -990,6 +1007,23 @@ def test_an_ordinary_run_never_reads_the_builder_checks(setup_run, monkeypatch):
         run.Runner(args, []).main()
 
 
+def test_an_ordinary_run_is_stamped_apart_from_any_admission(setup_run, monkeypatch):  # noqa: F811
+    seen = {}
+    monkeypatch.setattr(run.builder_checks, 'admit', lambda *args: pytest.fail('checked an ordinary run'))
+    monkeypatch.setattr(run, 'STAMP_CLOCK', lambda: 9)
+
+    def refuse(root, target, run_id):  # just after the run id is described in its slots
+        seen['notes'] = [json.loads(os.pread(fd, 4096, 0)) for fd in runner.slot.held]
+        raise Refused('synthetic registration refusal')
+    monkeypatch.setattr(run.clean, 'register', refuse)
+    runner = run.Runner(cli.parser().parse_args(['run']), [])
+    with pytest.raises(Refused, match='synthetic registration refusal'):
+        runner.main()
+    assert seen['notes'] and all(n['stamped'] == 9 and 'admitted' not in n and type(n['run']) is str
+                                 for n in seen['notes'])
+    assert runner.disk_watch is None
+
+
 def test_the_command_line_refuses_an_unreadable_site_before_any_slot(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(run, 'Runner', lambda *args: pytest.fail('a run began'))
     assert cli.main(['run', '--builder-checks', str(tmp_path / 'none.json')], []) == 2
@@ -1011,6 +1045,7 @@ def test_an_admitted_builder_is_stamped_and_keeps_its_stamp_when_it_names_its_ru
     with pytest.raises(Refused, match='synthetic registration refusal'):
         runner.main()
     assert [(n['admitted'], n['lane'], n['slots'], type(n['run'])) for n in seen['notes']] == [(7, 'fast', 2, str)] * 2
+    assert not any('stamped' in n for n in seen['notes'])  # a builder's stamp is its admission time alone
     assert runner.disk_watch.own == (7, os.getpid())
 
 

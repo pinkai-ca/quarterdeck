@@ -5,12 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.testrunner import builder_checks, clean, layout, procs, run, scratch
+from tests.testrunner import builder_checks, builder_survivors, clean, layout, procs, run, scratch
 from .test_run_slots_ordinary import root_at
 
 
 RUN = '20300101-010101-abcd'
 PEER = '20300101-010101-1234'
+PEER2 = '20300101-010101-5678'
 OWNER = dict(boot='boot', start='100', pidns=[1, 2])
 OTHER = dict(OWNER, start='120')
 ADMITTED = 123456
@@ -97,7 +98,8 @@ def end(tmp_path, monkeypatch):
     try:
         yield SimpleNamespace(finish=finish, memory=memory, process=process, peer=peer, live=live, me=me, locks=locks,
                               guard=guard, slot=slot, root=root, where=where, state=state, result=result,
-                              discarded=discarded, proc=proc, receipts=receipts, change_slot=change_slot, watch=watch)
+                              discarded=discarded, proc=proc, receipts=receipts, change_slot=change_slot, watch=watch,
+                              owners=owners)
     finally:
         slot.release()
         guard.release()
@@ -163,7 +165,8 @@ def test_peer_mark_never_clears_a_process_naming_both(end):
 @pytest.mark.parametrize('bad, condition', [
     (dict(owner=OWNER), 'owner'), (dict(owner=dict(OTHER, pidns=[3, 4])), 'owner'),
     (dict(run=RUN), 'run'), (dict(run=None), 'run'), (dict(run='not-a-run'), 'run'), (dict(verb='clean'), 'run'),
-    (dict(seat='signer'), 'seat'), (dict(lane='whole'), 'lane'),
+    (dict(seat='signer'), 'admission time'),  # a builder's admission time: a signing run is never admitted
+    (dict(lane='whole'), 'lane'),
     (dict(admitted=None), 'admission time'), (dict(admitted=0), 'admission time'),
     (dict(admitted=-1), 'admission time'), (dict(admitted=True), 'admission time'),
     (dict(slots=2), 'slot count'), (dict(slot=4), 'slot count'), (dict(slots='1'), 'slot count'),
@@ -180,11 +183,14 @@ def test_unproved_peer_holds(end, bad, condition):
     assert 'Not A Seat!' not in json.dumps(end.result) and 'not-a-run' not in json.dumps(end.result)
 
 
-def signing_note(index, pid, slots=1, lane='whole'):
-    """A signing run's slot note in the shape Slot.describe writes: only a builder run is admitted, so it has no
-    admission time."""
-    return dict(verb='run', run=PEER, change=None, seat='signer', lane=lane, owner=OTHER, slot=index, slots=slots,
-                pid=pid, since='2030-01-01T01:01:01+0000')
+SIGNED_AT = 654321
+SIGNER_PID = 200001
+
+
+def signing_note(index, pid=SIGNER_PID, slots=1, lane='whole', run=PEER):
+    """A named signing run's slot note in the shape Slot.describe writes: its own stamp, never an admission time."""
+    return dict(verb='run', run=run, change=None, seat='signer', lane=lane, owner=OTHER, slot=index, slots=slots,
+                pid=pid, stamped=SIGNED_AT, since='2030-01-01T01:01:01+0000')
 
 
 def write_slot(end, index, note):
@@ -193,31 +199,170 @@ def write_slot(end, index, note):
     os.pwrite(fd, json.dumps(note).encode(), 0)
 
 
-@pytest.mark.parametrize('lane', ['whole', 'targets'])
-@pytest.mark.parametrize('indices', [(3,), (3, 4)])
-def test_a_proved_signing_run_is_named_by_its_seat(end, indices, lane):
-    """A held slot whose live owner is a signing run is named 'seat', with its run and seat, never 'unreadable'."""
+def run_guard(end, run=PEER):
+    """The key of a run's results folder: its flock is that run's guard."""
+    fd = end.root.child(layout.RESULTS, run)
+    try:
+        return builder_checks._key(fd)
+    finally:
+        os.close(fd)
+
+
+def signer(end, indices=(3,), *, pid=SIGNER_PID, run=PEER, guarded=True, note=None):
+    """A live signing run holding these slots, with its lock on each, and its run guard where guarded. ``run`` is a
+    real run id, whose results folder is made; ``note`` changes the written note only, never the folder made."""
+    end.owners[pid] = OTHER
     for index in indices:
-        end.peer(index, 200001)  # its live owner and its held lock
-        write_slot(end, index, signing_note(index, 200001, len(indices), lane))
+        write_slot(end, index, {**signing_note(index, pid, len(indices), run=run), **(note or {})})
+        end.locks.add(builder_checks._key(end.slot.fds[index - 1]))
+    if guarded:
+        end.locks.add(run_guard(end, run))
+
+
+@pytest.mark.parametrize('lane', ['whole', 'targets', 'fast'])
+@pytest.mark.parametrize('indices', [(3,), (3, 4)])
+def test_one_proved_signing_run_is_the_peer(end, indices, lane):
+    signer(end, indices, note=dict(lane=lane))
+    end.process(SIGNER_PID, start=120)
+    end.process(102, cwd='/runs/' + PEER + '/checkout')
     audit = end.finish()
-    assert 'slot owners unproved' in audit['failures'] and audit['verdict'] == 'held'
-    assert audit['unproved_slots'] == slots(*[(index, 'seat', PEER, 'signer') for index in indices])
+    assert audit['verdict'] == 'clear' and audit['failures'] == [] and audit['unproved_slots'] == []
+    assert audit['peer'] is None and audit['peer_processes_exempt'] == 2
+    assert audit['signer'] == dict(OTHER, pid=SIGNER_PID, run=PEER, stamped=SIGNED_AT, seat='signer', lane=lane)
+
+
+@pytest.mark.parametrize('changes, condition', [
+    (dict(seat=None), 'admission time'), (dict(seat='other'), 'admission time'),  # unnamed or not configured: ordinary
+    (dict(stamped=None), 'admission time'), (dict(stamped=0), 'admission time'), (dict(stamped=-1), 'admission time'),
+    (dict(stamped=True), 'admission time'), (dict(stamped='5'), 'admission time'),
+    (dict(admitted=ADMITTED), 'admission time'),
+    (dict(verb='clean'), 'run'), (dict(run=None), 'run'), (dict(run='not-a-run'), 'run'), (dict(run=RUN), 'run'),
+    (dict(lane='unknown'), 'lane'), (dict(lane=None), 'lane'),
+    (dict(slots=2), 'slot count'), (dict(slot=4), 'slot count'), (dict(slots='1'), 'slot count'),
+    (dict(owner=OWNER), 'owner'), (dict(owner=dict(OTHER, start='121')), 'owner')])
+def test_a_signing_run_missing_any_one_proof_holds(end, changes, condition):
+    signer(end, note=changes)  # the run guard stays PEER's: an invalid run id never names a folder
+    audit = end.finish()
+    assert 'slot owners unproved' in audit['failures'] and audit['verdict'] == 'held' and audit['signer'] is None
+    note = {'run': PEER, 'seat': 'signer', **changes}
+    run = note['run'] if note['run'] in (PEER, RUN) else None
+    seat = note['seat'] if note['seat'] in ('signer', 'other') else None
+    assert audit['unproved_slots'] == slots((3, condition, run, seat))
+    assert 'not-a-run' not in json.dumps(end.result)
+
+
+def test_a_signing_run_without_its_run_guard_holds(end):
+    signer(end, guarded=False)
+    assert end.finish()['unproved_slots'] == slots((3, 'run', PEER, 'signer'))
+
+
+def test_a_signing_run_whose_results_folder_is_missing_holds(end):
+    signer(end, run=PEER2, guarded=False)  # no results folder of that run exists
+    assert end.finish()['unproved_slots'] == slots((3, 'run', PEER2, 'signer'))
+
+
+@pytest.mark.parametrize('owner, condition', [(dict(OTHER, pidns=[3, 4]), 'pid namespace'),
+                                              (dict(OTHER, boot='another boot'), 'owner')])
+def test_a_signing_run_in_another_pid_namespace_or_boot_holds(end, owner, condition):
+    signer(end, note=dict(owner=owner))
+    end.owners[SIGNER_PID] = owner  # the note and the live process agree; only this run's own differs
+    assert end.finish()['unproved_slots'] == slots((3, condition, PEER, 'signer'))
+
+
+@pytest.mark.parametrize('shown', [None, False])
+def test_a_signing_run_whose_own_descriptors_do_not_show_its_slot_lock_holds(end, monkeypatch, shown):
+    signer(end)
+    locked = builder_checks._key(end.slot.fds[2])
+    monkeypatch.setattr(layout, '_owner_flock', lambda note, key: shown if key == locked else key in end.locks)
+    assert end.finish()['unproved_slots'] == slots((3, 'owner', PEER, 'signer'))  # the lock table alone proves nothing
+
+
+@pytest.mark.parametrize('change', ['owner', 'note'])
+def test_a_signing_run_that_changes_while_it_is_proved_holds(end, monkeypatch, change):
+    signer(end)
+    real = builder_survivors._guarded
+
+    def guarded(root, run_id, note):
+        if change == 'owner':
+            end.owners[SIGNER_PID] = dict(OTHER, start='121')  # its process replaced, read again after the guard
+        else:
+            write_slot(end, 3, dict(note, since='later'))
+        return real(root, run_id, note)
+    monkeypatch.setattr(builder_survivors, '_guarded', guarded)
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['unproved_slots'] == slots((3, 'owner', PEER, 'signer'))
+
+
+@pytest.mark.parametrize('change, condition', [
+    (dict(lane='targets'), 'lane'), (dict(stamped=SIGNED_AT + 1), 'admission time'), (dict(run=PEER2), 'run')])
+def test_a_signing_run_whose_notes_contradict_each_other_holds(end, change, condition):
+    signer(end, (3, 4))
+    write_slot(end, 4, {**signing_note(4, slots=2), **change})
+    end.locks.add(run_guard(end, PEER2))
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['signer'] is None
+    assert audit['unproved_slots'] == slots((3, condition, PEER, 'signer'),
+                                            (4, condition, change.get('run', PEER), 'signer'))
+
+
+def test_two_signing_runs_hold(end):
+    signer(end, (3,))
+    signer(end, (4,), pid=200002, run=PEER2)
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['signer'] is None
+    assert audit['unproved_slots'] == slots((3, 'owner', PEER, 'signer'), (4, 'owner', PEER2, 'signer'))
+
+
+@pytest.mark.parametrize('signer_index, builder_index', [(3, 4), (4, 3)])
+def test_a_signing_run_beside_another_peer_holds(end, signer_index, builder_index):
+    signer(end, (signer_index,))
+    end.peer(index=builder_index, pid=200002)
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['peer'] is None and audit['signer'] is None
+    assert audit['unproved_slots'] == slots((None, 'owner', None, None))
+
+
+@pytest.mark.parametrize('signer_index, builder_index', [(3, 4), (4, 3)])
+def test_one_process_holding_a_builder_slot_and_a_signer_slot_holds(end, signer_index, builder_index):
+    signer(end, (signer_index,), note=dict(slots=2))
+    end.peer(index=builder_index, pid=SIGNER_PID, slots=2)
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['peer'] is None and audit['signer'] is None
+    assert audit['unproved_slots'] == slots((3, 'admission time', PEER, 'signer' if signer_index == 3 else 'other'),
+                                            (4, 'admission time', PEER, 'signer' if signer_index == 4 else 'other'))
+
+
+def test_this_run_s_own_survivor_holds_beside_a_proved_signer(end):
+    signer(end)
+    end.process(101, args=b'/runs/' + RUN.encode())
+    end.process(105, cwd='/runs/' + PEER, args=b'/runs/' + RUN.encode())  # naming both: this run's evidence wins
+    audit = end.finish()
+    assert audit['signer'] is not None and audit['failures'] == [] and audit['verdict'] == 'held'
+    assert sorted(audit['survivors']) == ['pid 101 names this run', 'pid 105 names this run']
+
+
+def test_this_run_s_own_slot_never_names_a_signing_seat(end):
+    end.change_slot(1, seat='signer')
+    end.change_slot(2, seat='signer')
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['signer'] is None
+    assert audit['unproved_slots'] == slots((1, 'seat', RUN, 'signer'), (2, 'seat', RUN, 'signer'))
 
 
 @pytest.mark.parametrize('owner_alive', [False, True])
 def test_a_stale_signing_note_on_a_free_slot_is_never_attributed(end, owner_alive):
     if owner_alive:
-        end.peer(3, 200001)
-        end.locks.discard(builder_checks._key(end.slot.fds[2]))  # its owner runs, but holds no lock on the slot
-    write_slot(end, 3, signing_note(3, 200001))
+        end.owners[SIGNER_PID] = OTHER  # its owner runs, but holds no lock on the slot
+    write_slot(end, 3, signing_note(3))
     audit = end.finish()
     assert audit['verdict'] == 'clear' and audit['failures'] == [] and audit['unproved_slots'] == []
+    assert audit['signer'] is None
 
 
 def test_a_held_signing_note_without_a_live_owner_is_named_by_owner(end):
     end.locks.add(builder_checks._key(end.slot.fds[2]))
-    write_slot(end, 3, signing_note(3, 200001))
+    end.locks.add(run_guard(end))
+    write_slot(end, 3, signing_note(3))
     audit = end.finish()
     assert audit['verdict'] == 'held' and audit['unproved_slots'] == slots((3, 'owner', PEER, 'signer'))
 
