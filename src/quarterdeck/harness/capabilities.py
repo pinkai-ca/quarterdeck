@@ -64,6 +64,14 @@ def crew_composer_reader(harness: str, version: str):
     return None
 
 
+def first_composer_reader(harness: str, version: str):
+    """An optional first-input form and the native evidence needed on both sides of its capture."""
+    if harness == "codex" and version == "0.180.0":
+        from .codex_screen_forms import first_composer, first_launch
+        return first_launch, first_composer
+    return None
+
+
 def background_reader(harness: str, version: str | None):
     """Optional reading of a release's measured background row that lives with the adapter's launch-bound screen forms
     (codex_screen_forms), for the adapter's own background() and background_failure()."""

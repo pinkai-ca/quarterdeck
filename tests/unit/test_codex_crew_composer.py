@@ -538,3 +538,329 @@ def test_missing_padding_is_not_an_alternate_width(plain, at):
     live.update(reply=True)
     live['changes'][at] = layout(live).splitlines()[at][:-1]
     assert Door(seat).screen().box is None
+
+
+# The initial and settled captures have identical bottom rows. A first paste is a
+# prediction from the editor and the later plain drafts, exercised here on generated text.
+FIRST_STATUS = '  GPT-6.3 Astra high · /' + 'd' * 62
+INITIAL = '  ' + 'i' * 17
+
+
+def first_layout(live):
+    rows = [' '] * 71
+    start = 67
+    draft = live['box']
+    if not draft:
+        rows[67] = '› ' + PLACEHOLDER
+    elif live.get('fold'):
+        rows[67] = f"› [Pasted Content {len(draft) + 1 + live.get('extra', 0)} chars]"
+    else:
+        header, *body, reply = draft.split('\n')
+        parts = [header, *live.get('visual', body), reply]
+        start -= len(parts)
+        rows[start:67] = ['› ' + header, *['  ' + part for part in parts[1:]]]
+    rows[start - 3] = INITIAL
+    rows[69] = FIRST_STATUS
+    rows[70] = ('' if draft else UNFRAMED_FOOTER).ljust(293) + RIGHT
+    for at in range(start - 1, 70):
+        rows[at] = rows[at].ljust(318)
+    for at, text in live['changes'].items():
+        rows[at] = text
+    return '\n'.join(rows) + '\n'
+
+
+@pytest.fixture
+def initial(setup, monkeypatch):  # noqa: F811 -- imported stand-in fixture
+    from quarterdeck import seat as seats, trusted_files
+    svc, seat, live, record = setup
+    record.unlink()
+    (seat.trusted / trusted_files.RECORD).unlink()
+    (seat.trusted / trusted_files.READERS).unlink()
+    file = seat.trusted / 'launch.json'
+    launch = json.loads(file.read_text())
+    launch.update(version='0.180.0', at=(post.now() - timedelta(minutes=3)).isoformat(),
+                  start='100', records_before=[], argv=['codex', '--no-daemon', '-c', 'a=b', '-m', 'example'])
+    file.write_text(json.dumps(launch))
+    live.update(pane=replace(live['pane'], width=318, height=71), changes={}, frames=0, reads=0, start='100')
+    monkeypatch.setattr(seats, 'process_start', lambda pid: live['start'] if pid == 123 else None)
+    monkeypatch.setattr(door, 'PASTE_SHOWN_SECONDS', 0.0)
+    monkeypatch.setattr(door, 'BOX_SECONDS', 0.0)
+
+    def capture(*args, **kwargs):
+        live['frames'] += 1
+        if live['pasted']:
+            live['reads'] += 1
+        if change := live.get('during'):
+            change(live)
+        return first_layout(live)
+
+    svc.tmux.capture = capture
+    return svc, seat, live, record.parent / '2025/01/02/rollout-generated.jsonl'
+
+
+def reserve(initial, body):
+    svc, seat, live, record = initial
+    message = svc.store.new('order', 'generated', seat.name, body)
+    text = post.typed([message])
+    launch = seat.launched()
+    attempt = svc.attempts.open(message, seat.name, launch.pane, launch.pid, launch.at)
+    proof = pending.Proof.begin(seat, attempt, text)
+    assert proof.same_launch(seat) and proof.data['phase'] == 'prepared' and proof.data['record'] is None
+    reader = Door(seat)
+    reader.proof = proof
+    look = reader.reading()
+    assert look.open and not look.unread and not look.unseen and reader.first_capture
+    return proof, text
+
+
+def begin_record(record):
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(row('session_meta', {'id': 'generated', 'cli_version': '0.180.0'}, post.now()))
+
+
+@pytest.mark.parametrize('sessions', ['absent', 'empty', 'date'])
+def test_first_rest_is_read_only_and_supplies_no_terminal_evidence(initial, sessions):
+    svc, seat, live, record = initial
+    if sessions == 'absent':
+        (seat.home / 'sessions').rmdir()
+    if sessions == 'date':
+        record.parent.mkdir(parents=True)
+    for _ in range(2):
+        d = Door(seat)
+        screen = d.screen()
+        assert type(screen) is Screen and screen.box == '' and screen.working is False and not screen.shows
+        native = seat.harness.screen(screen.text)
+        assert native.box is None and native.working is None
+        assert screen.text.splitlines()[55:66] == [' '] * 9 + [INITIAL, ' ']
+        check_rows(screen, 66, [0, 26, 0, 86])
+        assert d.first_capture and d.capture_witness is None and not d.closed_quiet()
+        assert seat.harness.background(screen, '0.180.0') is None
+        assert d.reading(screen).open and not d.reading(screen).unread
+        assert not (seat.trusted / 'record').exists()
+
+
+HYPHEN = ['a' * 310 + '-', 'a1b2cd ' + 'e' * 254]
+
+
+@pytest.mark.parametrize('body, visual', [
+    ('a' * 278, None), ('a\n\n  b  c', None), (' '.join(WRAP), WRAP), (''.join(HYPHEN), HYPHEN),
+    ('x' * 315, ['x' * 315, '']),
+])
+def test_first_order_compares_each_row_and_joins_on_enter(initial, body, visual):
+    svc, seat, live, record = initial
+    proof, text = reserve(initial, body)
+    if visual:
+        live['visual'] = visual
+    send = svc.tmux.keys
+
+    def enter(*args):
+        send(*args)
+        begin_record(record)
+        input_row(record, text, post.now())
+
+    svc.tmux.keys = enter
+    d = Door(seat)
+    assert d.deliver(text, proof=proof).result == 'delivered'
+    assert live['pasted'] == live['submitted'] == 1 and not d.unread and not d.unseen
+    assert d.after_paste.box == d.submit_frame.box and d.submit_key == 'sent'
+    for screen in (d.after_paste, d.submit_frame):
+        assert screen.working is False and seat.harness.box(text).matches(screen.box, 315)
+        assert screen.text.splitlines()[70] == ' ' * 293 + RIGHT
+    assert proof.data['record'] == str(record) and seat.record() == record
+
+
+@pytest.mark.parametrize('size, extra, expected', [(1000, 0, 'blind'), (1001, 1, 'blind'), (1001, 0, 'pending')])
+def test_first_fold_proves_only_the_whole_count(initial, size, extra, expected):
+    svc, seat, live, record = initial
+    sample = svc.store.new('order', 'generated', seat.name, 'x')
+    proof, text = reserve(initial, 'x' * (size - len(post.typed([sample])) + 1))
+    assert len(text) == size
+    live.update(fold=True, extra=extra)
+    d = Door(seat)
+    assert d.deliver(text, proof=proof).result == expected
+    assert live['pasted'] == 1 and live['submitted'] == int(expected == 'pending')
+    assert not d.unread and not d.unseen and not record.exists()
+
+
+@pytest.mark.parametrize('changes', [
+    {55: ''}, {63: '  '}, {64: INITIAL + ' '}, {64: INITIAL[:-1]}, {64: '  ' + 'x' * 16 + '\u0301'},
+    {65: ' ' * 318}, {66: ' '}, {67: ('› ' + PLACEHOLDER).ljust(317)}, {68: ' ' * 317},
+    {69: FIRST_STATUS.ljust(317)}, {69: FIRST_STATUS[:-1].ljust(318)}, {69: (FIRST_STATUS + 'd').ljust(318)},
+    {69: FIRST_STATUS.replace('high', 'fast').ljust(318)}, {69: FIRST_STATUS.replace('Astra', 'Other').ljust(318)},
+    {69: (FIRST_STATUS[:-6] + ' · abc').ljust(318)}, {69: ' ' * 318, 68: FIRST_STATUS.ljust(318)},
+    {70: UNFRAMED_FOOTER.ljust(317)}, {70: UNFRAMED_FOOTER.ljust(292) + RIGHT + ' '},
+    {70: UNFRAMED_FOOTER.ljust(293) + RIGHT.replace('1', '2')}, {70: QUEUE_HINT.ljust(317)},
+    {15: CLOCK}, {15: '› extra'}, {15: WORKING}, {15: '─' * 318}, {15: '  1 background terminal running'},
+    {15: FIRST_STATUS}, {15: QUEUE_HINT},
+])
+def test_other_forms_supply_no_first_rest(initial, changes):
+    svc, seat, live, record = initial
+    live['changes'] = changes
+    d = Door(seat)
+    assert d.screen().box is None and d.first_capture is None
+
+
+@pytest.mark.parametrize('case', [
+    'pin', 'undated', 'metadata', 'turn', 'partial', 'compressed', 'ambiguous', 'owner', 'registry',
+    'journal', 'unreadable', 'join', 'missing-start', 'moved-start', 'resumed', 'resume-argv', 'opening',
+    'earlier', 'startup', 'unknown-time', 'wrong-version', 'larger', 'mode', 'process', 'pool', 'human',
+])
+def test_first_rest_requires_positive_launch_and_absence(initial, case, monkeypatch):
+    from quarterdeck import trusted_files
+    from quarterdeck.harness.types import Join
+    svc, seat, live, record = initial
+    file = seat.trusted / 'launch.json'
+    launch = json.loads(file.read_text())
+    if case in ('undated', 'metadata', 'turn', 'partial', 'compressed', 'ambiguous'):
+        begin_record(record)
+        if case == 'undated':
+            record.write_text('{}\n')
+        if case == 'turn':
+            input_row(record, 'generated', post.now())
+        if case == 'partial':
+            record.write_text('{')
+        if case == 'compressed':
+            record.rename(record.with_suffix('.jsonl.zst'))
+        if case == 'ambiguous':
+            begin_record(record.with_name('rollout-second.jsonl'))
+    elif case in ('pin', 'owner', 'registry', 'journal'):
+        path = {'pin': seat.trusted / trusted_files.RECORD, 'owner': seat.home / 'conversations.owned',
+                'registry': seat.trusted / trusted_files.READERS, 'journal': seat.trusted / trusted_files.LAUNCHES}
+        path[case].write_text(str(record) + '\n')
+    elif case == 'unreadable':
+        def failed(*args, **kwargs):
+            raise OSError('unreadable')
+        monkeypatch.setattr('quarterdeck.harness.codex_screen_forms._empty_sessions', failed)
+    elif case == 'join':
+        monkeypatch.setattr(seat, 'join', lambda **kw: Join(None, 'unreadable'))
+    elif case == 'human':
+        monkeypatch.setitem(svc.ship.sessions, 'bridge', replace(seat.session, human=True))
+    else:
+        def change(frame):
+            updates = {'missing-start': dict(start=None), 'resumed': dict(resume='previous'),
+                       'resume-argv': dict(argv=['codex', 'resume', 'previous']),
+                       'opening': dict(argv=['codex', '-c', 'a=b', 'prompt']), 'earlier': dict(records_before=['old']),
+                       'startup': dict(at=post.now().isoformat()), 'unknown-time': dict(at='2025-01-02T03:04:05'),
+                       'wrong-version': dict(version='0.177.1'), 'pool': dict(pool='other')}
+            if case in updates:
+                file.write_text(json.dumps(dict(launch, **updates[case])))
+            elif case == 'moved-start':
+                frame['start'] = '101'
+            else:
+                fields = {'larger': dict(width=319, height=77), 'mode': dict(in_mode=True), 'process': dict(pid=456)}
+                frame['pane'] = replace(frame['pane'], **fields[case])
+        live['during'] = change
+    d = Door(seat)
+    assert d.screen().box is None and d.first_capture is None
+    if case == 'metadata':
+        assert not d.reading().open and not (seat.trusted / 'record').exists()
+
+
+@pytest.mark.parametrize('case', ['no-proof', 'different', 'wrong-order', 'no-lf', 'changed', 'new-record'])
+def test_first_paste_needs_the_same_rest_and_prepared_order(initial, case):
+    svc, seat, live, record = initial
+    proof, text = reserve(initial, 'a generated order')
+    if case == 'no-proof':
+        proof.finish('withheld')
+        proof = None
+    if case in ('different', 'wrong-order'):
+        text = text.replace('generated order', 'another order')
+        if case == 'wrong-order':
+            proof.save(payload=text)
+    if case == 'no-lf':
+        text = text.rstrip('\n')
+    if case == 'changed':
+        live['during'] = lambda frame: frame['changes'].update({64: '  ' + 'j' * 17}) if frame['frames'] == 3 else None
+    if case == 'new-record':
+        live['during'] = lambda frame: begin_record(record) if frame['frames'] == 3 else None
+    assert Door(seat).deliver(text, proof=proof).result == 'withheld'
+    assert not live['pasted'] and not live['submitted']
+
+
+@pytest.mark.parametrize('when', [1, 2])
+@pytest.mark.parametrize('case', ['new-record', 'start', 'width', 'mode', 'queue', 'right', 'initial', 'status',
+                                  'different', 'lost'])
+def test_first_paste_never_switches_to_unread_or_another_witness(initial, when, case):
+    svc, seat, live, record = initial
+    proof, text = reserve(initial, ' '.join(WRAP))
+    live['visual'] = WRAP
+
+    def change(frame):
+        if frame['reads'] != when:
+            return
+        if case == 'new-record':
+            begin_record(record)
+        elif case == 'start':
+            frame['start'] = '101'
+        elif case in ('width', 'mode'):
+            frame['pane'] = replace(frame['pane'], **({'width': 319} if case == 'width' else {'in_mode': True}))
+        else:
+            at, value = {'queue': (70, QUEUE_HINT.ljust(317)), 'right': (70, ' ' * 293 + RIGHT.replace('v2', 'v3')),
+                         'initial': (59, '  ' + 'j' * 17), 'status': (69, FIRST_STATUS.replace('d', 'b').ljust(318)),
+                         'different': (63, '  changed'.ljust(318)), 'lost': (70, ' ' * 317)}[case]
+            frame['changes'][at] = value
+
+    live['during'] = change
+    d = Door(seat)
+    assert d.deliver(text, proof=proof).result == 'blind'
+    assert live['pasted'] == 1 and live['submitted'] == 0 and d.submit_key is None
+    assert not d.unread and not d.unseen
+
+
+def test_a_fitting_piece_cannot_move_to_the_next_row_of_the_first_order(initial):
+    svc, seat, live, record = initial
+    parts = [*WRAP[:2], 'abcd ' + 'q' * 29]
+    proof, text = reserve(initial, ' '.join(parts))
+    live['visual'] = parts
+    d = Door(seat)
+    assert d.deliver(text, proof=proof).result == 'blind'
+    assert d.after_paste.box and not seat.harness.box(text).matches(d.after_paste.box, 315)
+    assert live['pasted'] == 1 and not live['submitted']
+
+
+def test_first_launch_is_checked_after_the_final_callback(initial):
+    svc, seat, live, record = initial
+    proof, text = reserve(initial, 'generated')
+
+    def change(screen, pane):
+        assert screen.box and pane == live['pane']
+        begin_record(record)
+        return True
+
+    d = Door(seat)
+    assert d.deliver(text, proof=proof, before_enter=change).result == 'blind'
+    assert d.submit_frame.box == d.after_paste.box and live['pasted'] == 1 and not live['submitted']
+
+
+def test_retained_turn_never_inventories_first_launch_records(plain, monkeypatch):
+    svc, seat, live, record = plain
+    monkeypatch.setattr(Door, '_first_witness', lambda self: pytest.fail('unexpected first-launch probe'))
+    assert Door(seat).screen().box == ''
+
+
+def test_first_reading_cannot_admit_mode_keys(initial):
+    svc, seat, live, record = initial
+    proof, text = reserve(initial, 'generated')
+    assert Door(seat).control_keys(('Enter',), proof, lambda: True).result == 'withheld'
+    assert not live['pasted'] and not live['submitted']
+
+
+def test_empty_paint_can_settle_but_lost_evidence_cannot(initial, monkeypatch):
+    svc, seat, live, record = initial
+    proof, text = reserve(initial, 'generated')
+    monkeypatch.setattr(door, 'PASTE_SHOWN_SECONDS', 2.0)
+    monkeypatch.setattr(door, '_sleep', lambda delay: None)
+
+    def redraw(frame):
+        if frame['reads'] == 1:
+            frame['box'] = ''
+        if frame['reads'] == 2:
+            frame['box'] = text.rstrip('\n')
+            frame['changes'][70] = ' ' * 317
+        if frame['reads'] > 2:
+            frame['changes'].clear()
+
+    live['during'] = redraw
+    d = Door(seat)
+    assert d.deliver(text, proof=proof).result == 'blind'
+    assert live['reads'] == 2 and live['pasted'] == 1 and not live['submitted']

@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import stat
 import time
 from uuid import uuid4
 from contextlib import suppress
@@ -36,14 +37,15 @@ from pathlib import Path
 from . import durable, ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
 from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rules, complete_box_wrap_slack,
-                                   activity_unseen_reader, crew_composer_reader, held_box_wrap_rule, known_holds,
+                                   activity_unseen_reader, crew_composer_reader, first_composer_reader,
+                                   held_box_wrap_rule, known_holds,
                                    persistent_screen_queue, plain_capture_reader, provider_wait_reader, screen_forms,
                                    startup_animation_reader)
 from .harness.types import _cells, held_box_matches
 from .quota import reset_text, stamp
-from .seat import Seat
+from .seat import Launched, Seat, process_alive
 from .ship import ShipError
-from .tmux import TmuxError
+from .tmux import Pane, TmuxError
 
 CONFIRM_SECONDS = 5.0
 BOX_SECONDS = 2.0  # the short checks' bound; a paste's box wait past it is logged
@@ -174,6 +176,16 @@ TURN_FAILURE_HOLD = 'turn-failure'
 
 
 @dataclass(frozen=True)
+class FirstWitness:
+    """Evidence specific to the first composer. Never counts as a closed turn."""
+    pane: Pane
+    launch: Launched
+    stamp: tuple
+    home: tuple
+    records: tuple
+
+
+@dataclass(frozen=True)
 class Delivery:
     result: str
     detail: str = ""
@@ -192,6 +204,8 @@ class Door:
     unseen = False  # likewise: this delivery was admitted on an empty box after a closed turn, activity not seen
     unseen_witness = None  # and the witness of the capture that admitted it so, pinned at the last check before paste
     unseen_lost = False  # and its paste's wait saw a frame without that evidence: held, never evaluated again
+    first_capture = first_blocked = None
+    first_paste = first_payload = None
     refused = False  # this delivery refused a list of choices: never twice, never typed unread after
     refusal_failed: str | None = None
 
@@ -214,6 +228,8 @@ class Door:
         self.capture_failed = False
         self.capture_busy = False  # read before any capture (reading(None), initial_obstruction(None)): not busy
         self.capture_witness = None  # the launch and retained record unchanged across the last capture, or None
+        self.first_capture = self.first_blocked = None
+        self.first_paste = self.first_payload = None
         self._box_wait_timed_out = False
         self.unread = False
         self.unseen = False
@@ -247,13 +263,92 @@ class Door:
         # Where an unseen activity could be admitted (a crew seat whose program has its reader), the launch and the
         # retained record are witnessed just before the capture and again just after it; only an unchanged witness
         # binds the frame to them. Every other seat's capture is as before.
-        before = self.closed_witness() if self.witnessing() else None
+        self.first_capture = self.first_blocked = None
+        crew = self.witnessing()
+        before = self.closed_witness() if crew else None
+        candidate = crew and hasattr(self.seat, 'launch_stamp')
+        initial = self._first_witness() if candidate and before is None else None
         screen = self._capture_screen()
         if before is not None and screen is not None and self.captured_pane is not None:
             self.capture_witness = before if self.closed_witness() == before else None
             if self.capture_witness and screen.box is None:
-                return self._crew_composer(screen, before)
+                screen = self._crew_composer(screen, before)
+        if candidate and screen is not None and screen.box is None and self.captured_pane is not None:
+            return self._first_composer(screen, initial, before)
         return screen
+
+    def _first_witness(self) -> FirstWitness | None:
+        """A new home with positively absent records. Never ask a retained launch to walk
+        its history. An absent pin, a failed lookup or an empty join alone proves nothing."""
+        try:
+            launch = self.seat.launched()
+            reader = first_composer_reader(self.harness.name, launch.version)
+            if (not reader or launch.records_before != [] or launch.resume is not None or not launch.start
+                    or not launch.pool or launch.when.tzinfo is None or not self.past_start_bound()):
+                return None
+            stamp = self.seat.launch_stamp()
+            if not stamp or not stamp[0] or not process_alive(launch.pid, launch.start):
+                return None
+            home, trusted = self.seat.home, self.seat.trusted
+            home_info = home.lstat()
+            if not stat.S_ISDIR(home_info.st_mode):
+                return None
+            for path in (trusted / trusted_files.RECORD, trusted / trusted_files.READERS,
+                         trusted / trusted_files.LAUNCHES, home / 'conversations.owned'):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                return None
+            from . import sandbox
+            pane = self._fresh_pane()
+            evidence = reader[0](launch, sandbox.program_argv(launch.argv), home, pane)
+            if evidence is None:
+                return None
+            joined = self.seat.join(publish=False)
+            if (joined.record is not None or joined.reason != 'no record yet'
+                    or self.seat.launched() != launch or self.seat.launch_stamp() != stamp):
+                return None
+            return FirstWitness(pane, launch, stamp, (home_info.st_dev, home_info.st_ino), evidence)
+        except (OSError, ValueError, TypeError, AttributeError, ShipError):
+            return None
+
+    def _first_composer(self, screen, initial, retained):
+        from . import unread_screen
+        try:
+            version = retained[0][3] if retained else self.seat.launched().version
+            reader = first_composer_reader(self.harness.name, version)
+        except (OSError, ValueError, AttributeError, ShipError):
+            return screen
+        found = reader[1](screen, self.first_payload) if reader else None
+        if not found or unread_screen.sign(self.harness.name, screen.text) or self.pane_obstruction():
+            return screen
+        if initial is None or self.captured_pane != initial.pane or self._first_witness() != initial:
+            self.first_blocked = screen
+            return screen
+        box, layout = found
+        self.first_capture = initial, layout
+        return replace(screen, box=box, working=False)
+
+    def _prepared_first(self, proof, text):
+        """Only a single ordinary order reserved on this launch can own the first draft."""
+        from . import post, post_dir
+        if proof is None or not text.endswith('\n') or not text.startswith(HEAD + 'order from '):
+            return False
+        try:
+            journals = pending.active(self.seat)
+            data = proof.data
+            if (len(journals) != 1 or journals[0].path != proof.path or journals[0].data != data
+                    or data['phase'] != 'prepared' or data['record'] is not None or data['payload'] != text
+                    or not post.id_sender(data['message']) or not proof.same_launch(self.seat)):
+                return False
+            # Read just the named order. No store inventory on the delivery path.
+            path = post.Store(self.seat.ship.runtime).dir / (data['message'] + '.json')
+            message = post.Message.from_json(post_dir.read_text(path, limit=post.DROP_MAX_BYTES))
+            return (message.id == data['message'] and message.to == self.seat.name
+                    and message.kind == 'order' and text == post.typed([message]))
+        except (OSError, ValueError, AttributeError, KeyError, TypeError, ShipError):
+            return False
 
     def _crew_composer(self, screen, witness):
         """Read only the measured crew forms that need a retained record across the capture."""
@@ -642,6 +737,8 @@ class Door:
                 return Reading(False, REFUSABLE, "dismissable")
             # Held for a systems seat, which the door's alarm wakes at once (Service.needs_human); nothing typed.
             return Reading(False, unread_screen.held(kind), "needs a human", named_hold=True)
+        if self.first_blocked is screen:
+            return Reading(False, "first composer lacks stable launch and record evidence", "needs a human")
         if screen.working is not False and not self.harness.queues_while_working(self.seat.spec):
             return Reading(False, "screen not read, and the program takes no input while it works", "needs a human")
         return Reading(True, UNREAD, working=screen.working, unread=True)
@@ -1066,8 +1163,11 @@ class Door:
         with shutdown.delivery(proof, runtime):  # the seat's own runtime: the stop takes part only in its own
             if proof and shutdown.requested():
                 return Delivery('withheld', 'service stopping before paste')
-            delivery = self._deliver(text, speed, confirm, proof, verify, human_wake=human_wake,
-                                     before_enter=before_enter)
+            try:
+                delivery = self._deliver(text, speed, confirm, proof, verify, human_wake=human_wake,
+                                         before_enter=before_enter)
+            finally:
+                self.first_paste = self.first_payload = None
             if (proof is not None and self.after_paste is not None and runtime is not None
                     and getattr(self.harness, 'synthetic', False) is True):
                 with suppress(Exception):  # diagnostics from the generated drill never decide delivery
@@ -1128,6 +1228,7 @@ class Door:
             if reason := eligible(self.seat, proof=proof):
                 return Delivery('withheld', reason)
         screen = self.screen()
+        first = self.first_capture
         reading = self.initial_obstruction(screen)
         if not self.human_wake and reading is not None and reading.reason == REFUSABLE and reading.clears == "dismissable":
             # Only where the ordinary reading itself reached the refusal, past every hold before it (law: one-door).
@@ -1192,6 +1293,12 @@ class Door:
                 return Delivery("withheld", str(current))
             if proof and not proof.same_launch(self.seat):
                 return Delivery("blind", "launch changed at the final paste check; no keys sent")
+            if first != self.first_capture:
+                return Delivery("withheld", "first composer changed before paste; nothing typed")
+            if first is not None:
+                if current.unread or current.unseen or pane != first[0].pane or not self._prepared_first(proof, text):
+                    return Delivery("withheld", "first draft reservation unproved; nothing typed")
+                self.first_paste, self.first_payload = first, text
             self.unread = current.unread  # the last reading before the paste decides (law: one-door)
             self.unseen = current.unseen
             # The admitting witness, pinned: the read after the paste and the read before the Enter must stand on this
@@ -1206,7 +1313,9 @@ class Door:
             return Delivery("withheld", reason)
         if payload_hook is not None and (reason := payload_hook(text, screen)):
             return Delivery('withheld', reason)
-        owned=paste_refusal.owner(self,text,screen)
+        owned = None if first else paste_refusal.owner(self, text, screen)
+        if first and self._first_witness() != first[0]:
+            return Delivery("withheld", "first launch changed before paste; nothing typed")
         if proof:
             proof.save(phase="pasting")
         self.paste_started = True
@@ -1232,6 +1341,8 @@ class Door:
         # second reading of it that happens to pass cannot reach the Enter.
         if self.unseen and (self.unseen_lost or not self.still_unseen(shown)):
             return Delivery("blind", UNSEEN_CHANGED.format(when="after the paste") + "; not submitted or cleared")
+        if self.first_paste is not None and self.first_capture != self.first_paste:
+            return Delivery("blind", "first draft unconfirmed after paste; not submitted or cleared")
         activity_unknown = shown is None or (shown.working is None and not self.unseen)
         self._comparison_pane = None
         # An unread admission whose box still cannot be read is submitted once and confirmed by the record. A frame
@@ -1252,6 +1363,8 @@ class Door:
         elif self.unseen and proof:
             proof.save(unseen=True, unseen_label=self.unseen_label)  # the journal keeps how it was admitted
         if not still_unread and (activity_unknown or not self.shown_matches(box, shown)):  # law: one-door
+            if self.first_paste is not None:
+                return Delivery("blind", "first draft does not match; not submitted or cleared")
             current = self.captured_pane
             diagnostic = self.short_pane_reason(text, current)
             if (diagnostic and proof and current and current.id == pane.id and current.pid == pane.pid
@@ -1342,6 +1455,8 @@ class Door:
         self.proof = proof
         screen = self.screen()
         reading = self.reading(screen)
+        if self.first_capture is not None:
+            return Delivery('withheld', 'first composer requires an ordinary delivery')
         if not reading.open or reading.working is not False or screen is None or screen.queued:
             return Delivery('withheld', self.adapter_obstruction(screen) or str(reading))
         if not proof.same_launch(self.seat) or not verify():
@@ -1349,6 +1464,8 @@ class Door:
         pane = self.seat.pane()
         current = self.screen()
         current_reading = self._reading(current)
+        if self.first_capture is not None:
+            return Delivery('withheld', 'first composer requires an ordinary delivery')
         if not current_reading.open or current_reading.working is not False or current.queued:
             return Delivery("withheld", self.adapter_obstruction(current) or str(current_reading))
         if not proof.same_launch(self.seat) or not verify():
@@ -1532,6 +1649,9 @@ class Door:
         foreign = None
         while True:
             screen = self.screen()
+            if self.first_paste is not None and self.first_capture != self.first_paste:
+                outcome = "first composer evidence changed"
+                break
             if screen is not None and self.adapter_obstruction(screen):
                 outcome = "adapter obstruction"
                 break
@@ -1544,6 +1664,9 @@ class Door:
                 break
             if screen is not None and self.shown_matches(box, screen):
                 outcome = "shown"
+                break
+            if self.first_paste is not None and (screen is None or screen.box != ''):
+                outcome = "first draft differs"
                 break
             if (self.unread and screen is not None and screen.box is None and screen.interruption is None
                     and _clock() - began >= BOX_SECONDS):
@@ -1581,8 +1704,10 @@ class Door:
         """Enter, or a raw carriage return when the pane is in copy mode, which swallows keys."""
         # A delivery admitted unseen takes the frame just before the Enter once, never waiting for a known activity its
         # class never shows: a change on that frame holds, and no later frame stands in for it.
-        current = self.activity_screen(seconds=0) if self.unseen else self.activity_screen()
+        current = self.activity_screen(seconds=0) if self.unseen or self.first_paste else self.activity_screen()
         self.submit_frame = current
+        if self.first_paste is not None and self.first_capture != self.first_paste:
+            return "first composer changed before submit; no key sent"
         if reason := self.adapter_obstruction(current):
             return reason
         if self.unseen and not self.still_unseen(current):
@@ -1603,6 +1728,8 @@ class Door:
         pane = self.tmux.pane(pane_id)
         if before_enter is not None and not before_enter(current, pane):
             return "bound input unconfirmed before submit; no key sent"
+        if self.first_paste is not None and (pane != self.captured_pane or self._first_witness() != self.first_paste[0]):
+            return "first launch changed before submit; no key sent"
         self.submit_key = 'sending'
         if pane and pane.in_mode:
             self.tmux.paste(pane_id, "\r", bracketed=False)

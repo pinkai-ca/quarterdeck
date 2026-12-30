@@ -1,6 +1,7 @@
 """Launch-bound Codex screen forms used by the door."""
 
 from dataclasses import dataclass
+import os
 import re
 
 from .capabilities import ProviderWaitScreen
@@ -488,6 +489,101 @@ def crew_composer_steps(screen, pane, key, fresh_pane, read_launch):
     if screen.working and not result[1]:
         return None, 'activity'
     return (result, None) if _crew_pane_unchanged(facts, key, fresh_pane, read_launch) else (None, None)
+
+
+def _empty_sessions(home):
+    """Prove absence independently of glob and timestamp filtering. Accept at most one
+    empty date path. No history walk, links, partial rollouts or metadata-only records."""
+    from ..seat_files import DIRECTORY
+
+    def empty(parent, name, widths):
+        try:
+            folder = os.open(name, DIRECTORY, dir_fd=parent)
+        except FileNotFoundError:
+            if name == 'sessions':
+                return ()
+            raise
+        try:
+            before = os.fstat(folder)
+            with os.scandir(folder) as entries:
+                child = next(entries, None)
+                if child and (not widths or not re.fullmatch(r'[0-9]{%d}' % widths[0], child.name)
+                              or next(entries, None) is not None):
+                    return None
+            tail = empty(folder, child.name, widths[1:]) if child else ()
+            after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if tail is None or not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+                return None
+            return ((before.st_dev, before.st_ino, before.st_ctime_ns), *tail)
+        finally:
+            os.close(folder)
+
+    root = os.open(home, DIRECTORY)
+    try:
+        result = empty(root, 'sessions', (4, 2, 2))
+        return result if os.path.samestat(os.fstat(root), home.lstat()) else None
+    finally:
+        os.close(root)
+
+
+def first_launch(launch, argv, home, pane):
+    """Only the managed launch without a resume, opening prompt or earlier conversation."""
+    if (launch.version != BACKGROUND_180_VERSION or launch.harness != 'codex' or launch.resume is not None
+            or launch.records_before != [] or not argv or os.path.basename(argv[0]) != 'codex'
+            or pane is None or (pane.id, pane.pid) != (launch.pane, launch.pid)
+            or (pane.width, pane.height) != (318, 71) or pane.dead is not False or pane.in_mode is not False):
+        return None
+    at = 1
+    if argv[1:2] == ('--no-daemon',):
+        at += 1
+    while at < len(argv):
+        if argv[at] not in ('-c', '-m') or at + 1 == len(argv):
+            return None
+        at += 2
+    return _empty_sessions(home)
+
+
+def first_composer(screen, payload):
+    """The plain initial rest and, only during its own delivery, the draft replacing it.
+    The initial captures establish the shortcut and total width. The right field and the
+    movement of history on paste are inferred from later composers and the editor source."""
+    from .codex import PLACEHOLDER, UNFRAMED_FOOTER
+    if (type(screen) is not Screen or screen.box is not None or screen.working is not None
+            or screen.unknown is not None or screen.interruption is not None or screen.starting
+            or screen.fresh is not None or screen.queued or screen.shows or screen.echoes or screen.quota):
+        return None
+    raw = screen.text.removesuffix('\n').split('\n')
+    rows = [line.rstrip(' ') for line in raw]
+    if (len(rows) != 71 or rows[68] or not re.fullmatch(r'  GPT-6\.3 Astra high · ~?/\S+', rows[69])
+            or _crew_cells(rows[69]) != 86 or raw[69] != rows[69] + ' ' * 232):
+        return None
+    found = _crew_box(rows, raw)
+    if not found:
+        return None
+    start, box, offsets = found
+    if (start < 12 or raw[start - 12:start - 3] != [' '] * 9 or raw[start - 2] != ' '
+            or raw[start - 1] != ' ' * 318 or observed_class(rows[start - 3]) != 'indented-2'
+            or _crew_cells(rows[start - 3]) != INITIAL_180_CELLS or raw[start - 3] != rows[start - 3]
+            or any(_crew_cells(line) != 318 for line in raw[start:69])
+            or any(row.startswith('›') or PLAIN_180_CLOCK.fullmatch(row) for row in rows[:start])
+            or _crew_activity(rows, start, offsets, empty=not box) is not False):
+        return None
+    left = '' if box else UNFRAMED_FOOTER
+    right = raw[70][293:]
+    if raw[70][:293] != left.ljust(293) or not PLAIN_180_RIGHT.fullmatch(right) or _crew_cells(raw[70]) != 317:
+        return None
+    if not box:
+        if raw[67] != '› ' + PLACEHOLDER + ' ' * 292:
+            return None
+    elif not payload:
+        return None
+    elif len(payload) > 1000:
+        # The chip proves the count alone. Only a subsequent record can confirm hidden text.
+        if start != 67 or rows[67] != f'› [Pasted Content {len(payload)} chars]':
+            return None
+    elif start == 67:
+        return None
+    return box, (rows[start - 3], rows[69], right)
 
 
 def observed_class(line: str) -> str:
