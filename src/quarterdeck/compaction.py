@@ -1494,6 +1494,11 @@ RECORD_DIMENSIONS = frozenset({'record', 'turn-unknown', 'turn-open', 'queue-unk
                                'error-unmeasured'})
 WITNESSES = {'record': 'record', 'record and screen': 'record-and-screen', 'record and its own word': 'record-and-word'}
 WINDOW_LIMIT = 10000
+# The measured condition of the crew's plain Codex composer that declined this capture, as the reader decided it
+# (codex_screen_forms.CREW_180_CHECKS), or 'record-rest' where its resting layout matched and the record did not prove
+# rest (door.Door._crew_composer). Present only where the decision's own capture named one.
+COMPOSER_CHECKS = ('size', 'status-row', 'right-field', 'placeholder', 'widths', 'activity', 'clock', 'gap',
+                   'record-rest')
 
 
 def _release(launched) -> str:
@@ -1523,6 +1528,23 @@ def _capture_fields(door, screen, launched) -> dict:
     return dict(capture=outcome, width=width, height=height)
 
 
+def _composer_field(door, screen, launched) -> dict:
+    """{'composer': word} where the decision's own door named the crew composer's failed condition on the very capture
+    this decision read, for the launch it read it on; {} everywhere else (no crew composer reader, a reading, another
+    hold, another capture or launch). Never raises."""
+    try:
+        if door is None or screen is None or launched is None:
+            return {}
+        check, frame = getattr(door, 'composer_check', None), getattr(door, 'last_frame', None)
+        if (type(check) is not tuple or len(check) != 2 or check[0] not in COMPOSER_CHECKS
+                or type(frame) is not tuple or len(frame) != 2 or frame[1] is not screen
+                or check[1] != (launched.pane, launched.pid, launched.at, launched.version)):
+            return {}
+        return dict(composer=check[0])
+    except Exception:
+        return {}
+
+
 def _record_dimension(reading) -> str:
     """The record's own rest, as record_rest decides it: the first dimension that holds (idle.check on the state alone,
     no seat and no read), else 'incomplete' for a reading not complete, else 'rest'; 'unknown' without a state."""
@@ -1539,15 +1561,17 @@ def _record_dimension(reading) -> str:
 def _wait_fields(seat, route, word, *, launched=None, reading=None, door=None, screen=None, lift='not-evaluated',
                  witness='not-evaluated') -> dict:
     """One wait decision's fixed fields: its route, the program and its release, the bound window, the capture's
-    outcome, the arm or wait word, the counted waiting-input lift, the record's rest and, at the gate alone, the idle
-    proof's witness (the gate's own, distinct from the record's rest)."""
+    outcome, the arm or wait word, the counted waiting-input lift, the record's rest, at the gate alone, the idle
+    proof's witness (the gate's own, distinct from the record's rest) and, only where its capture named one, the crew
+    composer's failed condition (_composer_field)."""
     program = getattr(seat.spec, 'harness', None)
     return dict(seat=seat.name, route=route if route in WAIT_ROUTES else 'unknown',
                 program=program if isinstance(program, str) and re.fullmatch(r'[a-z]{1,16}', program) else 'unknown',
                 release=_release(launched), **_capture_fields(door, screen, launched),
                 word=word if word in SETTLING else 'other', lift=lift if lift in WAIT_LIFTS else 'unknown',
                 record=_record_dimension(reading),
-                witness=witness if witness == 'not-evaluated' else WITNESSES.get(witness, 'unknown'))
+                witness=witness if witness == 'not-evaluated' else WITNESSES.get(witness, 'unknown'),
+                **_composer_field(door, screen, launched))
 
 
 def _emit_wait(seat, fields) -> None:

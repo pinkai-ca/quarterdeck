@@ -374,75 +374,120 @@ def _crew_activity(rows, start, offsets, *, empty):
     return active
 
 
+CREW_180_CHECKS = ('size', 'status-row', 'right-field', 'placeholder', 'widths', 'activity', 'clock', 'gap')
+
+
 def _crew_rest_gap(rows, raw, start, box):
     """Read history relative to the editor. A paste moves its first row up by the number
     of extra editor rows. The clock identifies the layout, never the record completion."""
+    return _crew_rest_steps(rows, raw, start, box) is None
+
+
+def _crew_rest_steps(rows, raw, start, box):
+    """_crew_rest_gap's own decision, step by step: None where it holds, else the measured condition that failed,
+    'clock' (no measured clock where one must stand), 'gap' (a row that must be blank, or a row of the wrong class or
+    place) or 'widths' (a painted width that is not the pane's)."""
     if not box and not any(rows[59:65]):
-        return any(PLAIN_180_CLOCK.fullmatch(row) for row in rows[:59])
+        return None if any(PLAIN_180_CLOCK.fullmatch(row) for row in rows[:59]) else 'clock'
     # A nearby reply still needs its full structure after a paste, even at a fold.
     if box and (start < 7 or not PLAIN_180_CLOCK.fullmatch(rows[start - 7])):
         if not rows[start - 3]:
-            return True
-        if start != 67 or _crew_cells(raw[64]) != 318:
-            return False
+            return None
+        if start != 67:
+            return 'gap'
+        if _crew_cells(raw[64]) != 318:
+            return 'widths'
         if PLAIN_180_CLOCK.fullmatch(rows[62]):  # a fold after a single bullet
-            return not rows[63] and observed_class(rows[64]) == 'bullet'
-        return observed_class(rows[64]) == 'indented-2'  # only the transcript tail was visible
+            return None if not rows[63] and observed_class(rows[64]) == 'bullet' else 'gap'
+        return None if observed_class(rows[64]) == 'indented-2' else 'gap'  # only the transcript tail was visible
 
     # The measured reply occupies seven rows including both blanks above the editor.
     # Check the painted width of the entire row, including padding. Reply length varies.
-    if start < 7 or any(_crew_cells(line) != 318 for line in raw[start - 7:start]):
-        return False
-    if not box and (rows[start - 8] or _crew_cells(raw[start - 8]) != 318):
-        return False
+    if start < 7:
+        return 'gap'
+    if any(_crew_cells(line) != 318 for line in raw[start - 7:start]):
+        return 'widths'
+    if not box and rows[start - 8]:
+        return 'gap'
+    if not box and _crew_cells(raw[start - 8]) != 318:
+        return 'widths'
     clock, gap, bullet, space, detail = rows[start - 7:start - 2]
-    return (bool(PLAIN_180_CLOCK.fullmatch(clock)) and not gap and not space
-            and observed_class(bullet) == 'bullet' and observed_class(detail) == 'indented-2')
+    if not PLAIN_180_CLOCK.fullmatch(clock):
+        return 'clock'
+    return (None if not gap and not space and observed_class(bullet) == 'bullet'
+            and observed_class(detail) == 'indented-2' else 'gap')
 
 
 def _crew_plain_rows(raw):
     """The empty box has shortcuts, a draft at rest only the right field, and a live draft
     the queue hint instead. Only the blank immediately above the editor is always full width."""
+    return _crew_plain_steps(raw)[0]
+
+
+def _crew_plain_steps(raw):
+    """_crew_plain_rows's own decision, step by step, in its own order and with its own short circuits: ((box, active),
+    None) where it reads, or (None, the measured condition that failed, one of CREW_180_CHECKS)."""
     from .codex import PLACEHOLDER, QUEUE_HINT, UNFRAMED_FOOTER
     rows = [line.rstrip(' ') for line in raw]
-    if (len(rows) != 71 or rows[68] or not PLAIN_180_STATUS.fullmatch(rows[69])
-            or _crew_cells(raw[70]) != 317):
-        return None
+    if len(rows) != 71:
+        return None, 'size'
+    if rows[68] or not PLAIN_180_STATUS.fullmatch(rows[69]):
+        return None, 'status-row'
+    if _crew_cells(raw[70]) != 317:
+        return None, 'widths'
     found = _crew_box(rows, raw)
     if found is None:
-        return None
+        return None, 'placeholder'
     start, box, offsets = found
     box = _crew_final_edge(raw, start, box) if box and not box.startswith('[Pasted') else box
-    if (any(_crew_cells(line) != 318 for line in raw[start - 1:70])
-            or any(rows[start - 2:start]) or rows.count('› ' + PLACEHOLDER) != int(not box)):
-        return None
+    if any(_crew_cells(line) != 318 for line in raw[start - 1:70]):
+        return None, 'widths'
+    if any(rows[start - 2:start]):
+        return None, 'gap'
+    if rows.count('› ' + PLACEHOLDER) != int(not box):
+        return None, 'placeholder'
     active = _crew_activity(rows, start, offsets, empty=not box)
-    if active is None or (not active and not _crew_rest_gap(rows, raw, start, box)):
-        return None
+    if active is None:
+        return None, 'activity'
+    if not active and (failed := _crew_rest_steps(rows, raw, start, box)) is not None:
+        return None, failed
     if box and active:
         if rows[70] != QUEUE_HINT:
-            return None
+            return None, 'right-field'
     else:
         left = '' if box else UNFRAMED_FOOTER
         if not rows[70].startswith(left.ljust(293)) or not PLAIN_180_RIGHT.fullmatch(rows[70][293:]):
-            return None
-    return box, active
+            return None, 'right-field'
+    return (box, active), None
 
 
-def crew_composer(screen, pane, key, fresh_pane, read_launch):
+def crew_composer(screen, pane, key, fresh_pane, read_launch, *, steps=False):
     """A plain box and positive activity flag on this exact crew launch. The Door proves closure
-    separately for a non-active reading. Neither reading supplies background evidence or controls."""
+    separately for a non-active reading. Neither reading supplies background evidence or controls.
+    STEPS returns the same one decision with its failed condition (crew_composer_steps)."""
+    found = crew_composer_steps(screen, pane, key, fresh_pane, read_launch)
+    return found if steps else found[0]
+
+
+def crew_composer_steps(screen, pane, key, fresh_pane, read_launch):
+    """crew_composer's own decision, made once: (result, None) where it reads; (None, the measured condition of the
+    form that failed, one of CREW_180_CHECKS); or (None, None) where what declined it is no measured condition of the
+    form (another reading of the screen, another launch or pane, or the pane changed across the capture)."""
     if (type(screen) is not Screen or screen.box is not None or screen.unknown or screen.interruption is not None
             or screen.starting or screen.fresh is not None or screen.queued or screen.shows):
-        return None
+        return None, None
     facts = tuple(getattr(pane, name, None) for name in ('id', 'pid', 'width', 'height', 'dead', 'in_mode'))
-    if (key[3] != BACKGROUND_180_VERSION or facts[:2] != key[:2] or facts[2:4] != (318, 71)
+    if (key[3] != BACKGROUND_180_VERSION or facts[:2] != key[:2]
             or facts[4] is not False or facts[5] is not False):
-        return None
-    result = _crew_plain_rows(screen.text.removesuffix('\n').split('\n'))
-    if not result or (screen.working and not result[1]):
-        return None
-    return result if _crew_pane_unchanged(facts, key, fresh_pane, read_launch) else None
+        return None, None
+    if facts[2:4] != (318, 71):
+        return None, 'size'
+    result, failed = _crew_plain_steps(screen.text.removesuffix('\n').split('\n'))
+    if not result:
+        return None, failed
+    if screen.working and not result[1]:
+        return None, 'activity'
+    return (result, None) if _crew_pane_unchanged(facts, key, fresh_pane, read_launch) else (None, None)
 
 
 def observed_class(line: str) -> str:

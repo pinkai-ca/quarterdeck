@@ -220,6 +220,7 @@ class Door:
         self.unseen_witness = None  # the witness of the capture that admitted this delivery unseen, pinned before paste
         self.unseen_label = ''  # and the fixed words of the class it was admitted under, kept through the Enter
         self.unseen_lost = False  # its paste's wait saw a frame that lost that evidence: this paste is held
+        self.composer_check = None  # the last capture's failed crew composer condition and launch (_crew_composer)
         self.refused = False  # this delivery has refused a list of choices: never twice, never typed unread after
         self.refusal_failed = None  # this delivery was admitted on a screen the door cannot read (law: one-door)
         self.human_wake = False
@@ -261,10 +262,15 @@ class Door:
         reader = crew_composer_reader(self.harness.name, key[3])
         if not reader:
             return screen
-        found = reader(screen, self.captured_pane, key, self._fresh_pane, self.seat.launched)
-        if (not found or not self.past_start_bound() or self.pane_obstruction()
-                or unread_screen.sign(self.harness.name, screen.text)):
+        found, failed = reader(screen, self.captured_pane, key, self._fresh_pane, self.seat.launched, steps=True)
+        if not found:
+            # the reader's own failed condition of the measured form, bound to this capture's launch; None where what
+            # declined it is no condition of the form
+            self.composer_check = (failed, key) if failed else None
             return screen
+        if (not self.past_start_bound() or self.pane_obstruction()
+                or unread_screen.sign(self.harness.name, screen.text)):
+            return screen  # another hold, not the form: nothing is named for it
         box, active = found
         # Only positive activity stands on its own. Rest also needs the latest timed turn on this
         # same record, even after the paste. A visible draft stays occupied if the turn is still open.
@@ -272,6 +278,8 @@ class Door:
             return replace(screen, box=box, working=False)
         if (active or box) and self.closed_witness() == witness:
             return replace(screen, box=box, working=True if active else None)
+        if not active:
+            self.composer_check = ('record-rest', key)  # the resting layout matched; its record did not prove rest
         return screen
 
     def witnessing(self) -> bool:
@@ -297,6 +305,7 @@ class Door:
             return None
 
     def _capture_screen(self) -> Screen | None:
+        self.composer_check = None  # per capture: the crew composer's failed condition, for a wait's diagnostic alone
         try:
             if hasattr(self.seat, 'read_pane'):
                 found = self._capture(self.seat.read_pane)
