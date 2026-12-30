@@ -13,9 +13,11 @@ from datetime import timedelta
 
 import pytest
 
-from quarterdeck import door as doormod, pending, post, watch
+from quarterdeck import door as doormod, pending, post, unread_screen, watch
 from quarterdeck.door import ACTIVITY_UNKNOWN, UNREAD_NOTE, UNSEEN, Door
 from quarterdeck.harness.codex import PLACEHOLDER, UNFRAMED_FOOTER
+from quarterdeck.harness import transcript_rows
+from quarterdeck.harness.capabilities import own_rows
 from quarterdeck.harness.types import State
 from quarterdeck.ship import Session
 from quarterdeck.tmux import Pane
@@ -267,11 +269,27 @@ def test_text_in_the_box_holds(crew):
 
 
 def test_a_sign_the_ship_names_holds(crew):
+    """At column 0 outside any cell the frame proves no transcript (harness.transcript_rows), so the row is read for a
+    sign as before: a sign-in there holds the unseen admission, and nothing is typed."""
     svc, seat, live, record = crew
-    live['rows'] = {28: PROSE, 60: '  Sign in to continue'}
-    assert not Door(seat).reading().open
+    live['rows'] = {28: PROSE, 60: 'Sign in to continue'}
+    assert unread_screen.sign('codex', '\n'.join(rows_of(live)) + '\n') == 'sign-in'
+    reading = Door(seat).reading()
+    assert not reading.open and not reading.unseen
     send(svc, seat)
     assert live['pasted'] == 0
+
+
+def test_the_same_words_in_a_proved_transcript_cell_are_no_sign(crew):
+    """The same words indented under the history cell above a proven composer are the seat's own transcript, which the
+    frame itself proves: no sign is sought there, so they do not hold the unseen admission, which opens."""
+    svc, seat, live, record = crew
+    live['rows'] = {28: PROSE, 60: '  Sign in to continue'}
+    lines = rows_of(live)
+    assert 60 in transcript_rows.confirmed('codex', lines, own_rows('codex', lines))
+    assert unread_screen.sign('codex', '\n'.join(lines) + '\n') is None
+    reading = Door(seat).reading()
+    assert reading.open and reading.unseen and reading.unseen_label == 'marker read as transcript text'
 
 
 def test_a_person_s_session_is_never_admitted(crew, monkeypatch):
