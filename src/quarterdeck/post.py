@@ -986,14 +986,15 @@ class Store:
             raise ShipError("drop bytes are not this message")
 
         def publish():
-            return self._write_text(message, text, ship_order_drop=post_timer.eligible(message))
+            return self._write_text(message, text)
 
         def replay():
             # An eligible local ship order only. Other writes never enter here.
+            # One publish. A later call in this pass could file the label after readiness released.
             if not post_timer.eligible(message):
                 return None
             self._reserve_publication(message)  # destination, before any label moves
-            post_timer.publish(self.dir.parent.parent, message, text)  # drop check, then the label
+            post_timer.publish(self.dir.parent.parent, message, text)  # drop check, then the label, once
             from .fleet_post import local_view
             return local_view(self.dir.parent.parent, message)
 
@@ -1007,8 +1008,8 @@ class Store:
         """Take admission for the message's parties, then publish it through the given writer. A post's own save
         waits POST_WAIT; a drop's filing (publish_text) waits as ordinary, and in a service pass is retried later.
 
-        For an eligible local ship order, ``replay`` files its label after the destination check and returns the
-        view the three hooks share. That view is taken before the message bytes are written."""
+        For an eligible local ship order, ``replay`` files its label once, after the destination check, and returns
+        the view the three hooks share. That view is taken before the message bytes are written."""
         runtime = self.dir.parent.parent
         from .fleet_post import local_view
         viewed = local_view(runtime, message)
@@ -1058,11 +1059,11 @@ class Store:
             raise ShipError('post a timer order through the ship drop')
         return path
 
-    def _write_text(self, message: Message, text: str, *, ship_order_drop=False) -> Path:
-        """Publish while the caller holds admission. A name already there is refused, link or not."""
+    def _write_text(self, message: Message, text: str) -> Path:
+        """Publish while the caller holds admission. A name already there is refused, link or not.
+
+        The timer label is not moved here. An eligible drop files it once, before these bytes."""
         path = self._reserve_publication(message)
-        if ship_order_drop:
-            post_timer.publish(self.dir.parent.parent, message, text)  # no rewrite when the label is already filed
         durable.replace_file(path, text)
         self._cache = None
         self._cache_at = None

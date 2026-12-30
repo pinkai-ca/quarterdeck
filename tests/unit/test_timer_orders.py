@@ -375,6 +375,50 @@ def test_an_unmarked_ship_order_stays_ordinary(tmp_path, monkeypatch):
     assert post.Store(runtime).get(order.id).timer is None
 
 
+def test_an_unreadable_pending_proof_cannot_become_a_late_label(held, monkeypatch):
+    w = held
+    hand = handoff(w)
+    compaction.prepare_ready(w.seat, w.request.id, hand.id)
+    prepared = compaction.load(w.svc.runtime, w.seat.name)
+    assert prepared['attestation'] is not None
+    store = w.svc.store
+    message = store.prepare('order', post.SHIP, w.seat.name, BODY, timer=UNIT)
+    drop = post.write_drop(w.svc.runtime, message)
+    pending = post_timer._pending(w.svc.runtime, message, post_dir.metadata(drop))
+    label = post_timer.filed(w.svc.runtime, message)
+    read_bytes = post_dir.read_bytes
+    missed = {'pending': False}
+
+    def unreadable_once(path, limit=None):
+        if path == pending and not missed['pending']:
+            missed['pending'] = True
+            raise OSError('synthetic unreadable proof')
+        return read_bytes(path, limit)
+
+    decided = {}
+    admit = compaction.admitting
+
+    def watch_admit(runtime, viewed):
+        if viewed.id == message.id:
+            decided['timer'] = viewed.timer
+        return admit(runtime, viewed)
+
+    monkeypatch.setattr(post_dir, 'read_bytes', unreadable_once)
+    monkeypatch.setattr(compaction, 'admitting', watch_admit)
+    post.file_drops(store, w.svc.ship)
+    stored = store.get(message.id)
+    journal = compaction.load(w.svc.runtime, w.seat.name)
+    assert missed['pending'] is True and decided['timer'] is None
+    assert stored.timer is decided['timer']
+    assert journal['attestation'] is None and journal['ready'] is None
+    assert journal['reason'] == 'new incoming work; prepare a new handoff and renew readiness'
+    assert not label.exists() and pending.exists() and not drop.exists()
+    assert post_timer._read(pending, replace(message, timer=None)) == UNIT
+    wire = (store.dir / f'{message.id}.json').read_bytes()
+    assert wire == replace(message, timer=None).to_json().encode()
+    assert 'timer' not in json.loads(wire)
+
+
 def test_thread_lookup_and_a_local_copy_read_the_same_label(tmp_path):
     runtime = tmp_path / 'runtime'
     store, order, drop = staged(runtime)
