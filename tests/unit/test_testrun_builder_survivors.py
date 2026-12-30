@@ -173,7 +173,7 @@ def test_unproved_peer_holds(end, bad, condition):
     end.peer(**bad)
     audit = end.finish()
     assert 'slot owners unproved' in audit['failures'] and audit['verdict'] == 'held'
-    note = dict(run=PEER, seat='other', **bad)
+    note = {'run': PEER, 'seat': 'other', **bad}
     run = note['run'] if note['run'] in (PEER, RUN) else None
     seat = note['seat'] if note['seat'] in ('other', 'signer') else None
     assert audit['unproved_slots'] == slots((3, condition, run, seat))
