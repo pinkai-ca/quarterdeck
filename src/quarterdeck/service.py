@@ -368,7 +368,8 @@ class Service:
                 bound.close()
                 engines.close()
                 driver = getattr(self, 'account_driver', None)
-                accounting_closed = driver is None or driver.close() is True
+                # The stop waits for the killed planner's exit within its one bound (accounting_slices.STOP_REAP).
+                accounting_closed = driver is None or driver.close(stopping=True) is True
             finally:
                 ledger_close_ms, ledger_closed = self._close_writable_ledger()
             if (unwound := getattr(stop, 'unwound', None)) is not None:

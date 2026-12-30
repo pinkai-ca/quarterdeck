@@ -43,6 +43,7 @@ BUDGET = 2.0
 DRAIN_BUDGET = 0.02
 PROGRESS_RECORDS = 200
 MAX_PACKET = 8 * 1024 * 1024
+STOP_REAP = 0.5  # seconds, one deadline after the kill in which the service's stop waits for every unconfirmed child
 
 
 def frame(value):
@@ -401,8 +402,14 @@ class Driver:
         """Collect retired children without waiting for one that is still exiting."""
         self.reaping[:] = [child for child in self.reaping if child.poll() is None]
 
-    def close(self, *, backstop=False) -> bool:
-        """Close the parent's writer resources and say whether all its children were reaped."""
+    def close(self, *, backstop=False, stopping=False) -> bool:
+        """Close the parent's writer resources and say whether all its children were reaped.
+
+        Every close terminates a running child, waits 0.2 s, kills it and reads its exit once without waiting; an
+        exit not yet confirmed is kept and collected on a later pass. The service's own stop (stopping, from
+        Service.run's final cleanup alone) then waits for every unconfirmed child, earlier retirees included, within
+        one STOP_REAP deadline after the kill: no further signal, and no fresh timeout for each child. A child still
+        unconfirmed at the deadline is kept, and the close says False."""
         self.gate.reject(backstop=backstop)
         self.full_generation += 1
         self.full_continuation = self.continuing = None
@@ -428,7 +435,28 @@ class Driver:
             finally:
                 if plan is not None:
                     plan.close()
+        if stopping:
+            self._reap_within(STOP_REAP)
         return not self.reaping
+
+    def _reap_within(self, seconds):
+        """One pass over the unconfirmed children, all within one monotonic deadline: each is read without waiting,
+        then waited for only while the deadline lasts. Once it is spent, a child behind is still collected if it has
+        already exited, and never waited for. Whoever is not seen gone is kept."""
+        deadline = time.monotonic() + seconds
+        kept = []
+        for child in self.reaping:
+            if child.poll() is not None:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                try:
+                    child.wait(timeout=remaining)
+                    continue
+                except subprocess.TimeoutExpired:
+                    pass
+            kept.append(child)
+        self.reaping[:] = kept
 
     def collect(self, service):
         # Every seat's history-rule inputs, read before any seat is resolved: resolved_seats builds every seat, and so

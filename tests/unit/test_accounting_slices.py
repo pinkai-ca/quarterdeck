@@ -607,3 +607,77 @@ def test_empty_interstep_drain_does_not_wait_or_start_a_new_job(tmp_path, monkey
     finally:
         driver.close()
         svc.ledger.close()
+
+
+def test_a_stop_inside_an_open_slice_rolls_it_back_and_a_fresh_driver_replays_without_duplicates(tmp_path, monkeypatch):
+    """The service's stop raises SystemExit wherever the main thread is: here, inside a slice that has written. The
+    slice's transaction rolls back before the planner is closed, the prefix committed before it stays, nothing is
+    marked complete, the stop reaps the child, and a fresh driver's full job replays the rest without a duplicate."""
+    svc, seat, record, _ = world(tmp_path, monkeypatch, 1000)
+    monkeypatch.setattr(accounting_slices, 'STOP_REAP', 30)  # the bound's value is pinned on an injected clock elsewhere
+    driver = Driver()
+    clock = SimpleNamespace(now=0.0)
+
+    def after_first_turn(sql):
+        if sql.startswith('INSERT OR REPLACE INTO turns '):
+            clock.now += 2 * accounting_slices.BUDGET
+
+    def calls():
+        return svc.ledger.db.execute('SELECT COUNT(*) FROM tool_calls').fetchone()[0]
+
+    try:
+        # A committed prefix: the first slice ends after its first turn, as in the restart case.
+        with monkeypatch.context() as first:
+            first.setattr(accounting_slices, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+            svc.ledger.db.set_trace_callback(after_first_turn)
+            try:
+                until = time.monotonic() + 20
+                while svc.ledger.ingested(record) == 0 and time.monotonic() < until:
+                    driver.step(svc, wait=False)
+                    time.sleep(0.005)
+            finally:
+                svc.ledger.db.set_trace_callback(None)
+        prefix = svc.ledger.ingested(record)
+        assert prefix >= 1 and not svc.ledger.db.in_transaction
+
+        # The stop arrives inside the next slice that has written: the slice calls the service's heartbeat there.
+        written = []
+
+        def stopped_here():
+            if svc.ledger.db.in_transaction and not written:
+                written.append(svc.ledger.db.total_changes)
+                raise SystemExit(0)
+
+        svc.heartbeat = stopped_here
+        interrupted = None
+        until = time.monotonic() + 60  # a safety bound only: the step waits for the event it needs
+        while interrupted is None and driver.active is not False and time.monotonic() < until:
+            before = (svc.ledger.ingested(record), calls())
+            try:
+                driver.step(svc)
+            except SystemExit:
+                interrupted = before
+        assert interrupted is not None, 'no slice wrote before the job ended'
+        assert written and not svc.ledger.db.in_transaction, 'the open slice rolled back'
+        assert (svc.ledger.ingested(record), calls()) == interrupted, 'nothing of the interrupted slice is kept'
+        assert interrupted[0] >= prefix, 'the prefix committed before it stays'
+        assert svc.ledger.catching_up(), 'no completion is recorded for the interrupted job'
+        assert svc.ledger.ingested(record) < 1000
+        assert driver.close(stopping=True) is True and driver.reaping == [] and driver.process is None
+    finally:
+        driver.close()
+        svc.ledger.close()
+    restarted = Service(svc.ship, SimpleNamespace())
+    restarted.resolved_seats = lambda: [seat]
+    restarted.heartbeat = lambda: None
+    restarted.log = lambda *args, **kwargs: None
+    restarted.publish_accounting_health = lambda **kwargs: None
+    driver = Driver()
+    try:
+        finish(driver, restarted)
+        assert restarted.ledger.ingested(record) == 1000
+        assert restarted.ledger.db.execute('SELECT COUNT(*) FROM tool_calls').fetchone() == (1000,)
+        assert not restarted.ledger.catching_up()
+    finally:
+        driver.close()
+        restarted.ledger.close()

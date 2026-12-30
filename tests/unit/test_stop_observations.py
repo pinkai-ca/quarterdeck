@@ -410,7 +410,8 @@ def test_the_service_closes_its_ledger_once_under_lock_and_records_the_duration(
         stops.append(stop)
         stop.signal(signal.SIGTERM, None)
 
-    def close_driver():
+    def close_driver(*, stopping):
+        assert stopping is True, "the service's own stop closes the planner with its stop bound"
         cleanup.append('driver')
         clock.advance(0.1)
 
