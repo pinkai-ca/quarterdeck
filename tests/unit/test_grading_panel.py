@@ -155,7 +155,36 @@ def test_a_crowded_line_keeps_its_budget_and_never_cuts_the_grading_line():
     assert gp.STALE_TEXT in headlines.details(facts)
 
 
-# Publications: the fast line and its longer-lived fallback never outlive the mark
+# The real reading: a mark file read by watch.facts, with no grading field put into the facts
+
+@pytest.fixture
+def running_service(tmp_path):
+    (tmp_path / 'ship.toml').write_text('[ship]\nname="synthetic"\ncode="checkout"\n')
+    declaration = shipmod.load(tmp_path)
+    declaration.runtime.mkdir()
+    lock = servicectl.acquire_lock(declaration.runtime)
+    servicectl.write_heartbeat(declaration.runtime)
+    servicectl.write_pass(declaration.runtime, 'pass')
+    try:
+        yield declaration
+    finally:
+        lock.close()
+
+
+def test_watch_facts_reads_the_mark_file_into_the_displayed_line(running_service):
+    declaration = running_service
+    assert gp.EMPTY not in watch.facts(declaration, SimpleNamespace()).line()  # no mark: silent
+    put(declaration.runtime, mark(0, now=datetime.now(timezone.utc)))
+    facts = watch.facts(declaration, SimpleNamespace())
+    assert facts.grading_panel == [gp.EMPTY]
+    assert gp.EMPTY in facts.line().split(headlines.SEPARATOR)
+    put(declaration.runtime, mark(2, now=datetime.now(timezone.utc)))  # a hand is back
+    facts = watch.facts(declaration, SimpleNamespace())
+    assert facts.grading_panel == [] and 'grading:' not in facts.line()
+
+
+# Publications: the fast line and its longer-lived fallback never outlive the mark. Every clock is injected: the
+# publications, the marks and the presentation module read one wall and one monotonic clock.
 
 @pytest.fixture
 def publication(tmp_path, monkeypatch):
@@ -164,18 +193,19 @@ def publication(tmp_path, monkeypatch):
     declaration.runtime.mkdir(parents=True, exist_ok=True)
     pid = os.getpid()
     start = operational_notices.writer_start(pid)
+    clock = [time.time_ns(), time.monotonic_ns()]
+    monkeypatch.setattr(presentation, 'time', SimpleNamespace(time_ns=lambda: clock[0], monotonic_ns=lambda: clock[1]))
     monkeypatch.setattr(servicectl, 'read_heartbeat', lambda runtime: (pid, 0))
     monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
     monkeypatch.setattr(accounting_health, 'reading', lambda runtime: None)
     monkeypatch.setattr(presentation, 'service_lead', lambda runtime: 'service ok')
 
-    def publish(alerts, shift=0):
-        """A publication made now (by the presentation's clock, shifted by ``shift`` ns) carrying these alerts."""
+    def publish(alerts):
+        """A publication made at this instant of the injected clock, carrying these alerts."""
         line = watch.Facts('ok', 0, 0, 0, grading_panel=list(alerts)).line()
-        wall, monotonic = time.time_ns() + shift, time.monotonic_ns() + shift
-        data = dict(format=1, wall=wall, written=wall, monotonic=monotonic, pid=pid, process_start=start, line=line,
-                    operational_notices=[], grading_panel=list(alerts), accounting=None, ledger_recovery=[],
-                    retirement=None, ship=presentation.fingerprint(declaration.file),
+        data = dict(format=1, wall=clock[0], written=clock[0], monotonic=clock[1], pid=pid, process_start=start,
+                    line=line, operational_notices=[], grading_panel=list(alerts), accounting=None,
+                    ledger_recovery=[], retirement=None, ship=presentation.fingerprint(declaration.file),
                     framework=presentation.framework_stamp())
         (declaration.runtime / presentation.NAME).write_text(json.dumps(data))
         return line
@@ -187,11 +217,15 @@ def publication(tmp_path, monkeypatch):
             fallback = presentation.published_reading(declaration.folder, status_refresh=30)
         return cached, fallback
 
-    return declaration, publish, shown
+    def write(hands, age=0):
+        put(declaration.runtime, mark(hands, age, now=datetime.fromtimestamp(clock[0] / 1e9, timezone.utc)))
 
+    def advance(seconds):
+        clock[0] += seconds * 1_000_000_000
+        clock[1] += seconds * 1_000_000_000
 
-def real_mark(runtime, hands, age=0):
-    put(runtime, mark(hands, age, now=datetime.now(timezone.utc)))
+    return SimpleNamespace(runtime=declaration.runtime, publish=publish, shown=shown, write=write, advance=advance,
+                           now=lambda: clock[0] / 1e9)
 
 
 @pytest.mark.parametrize(('start', 'change', 'after'), [
@@ -201,27 +235,22 @@ def real_mark(runtime, hands, age=0):
     (2, 'stale', gp.STALE_TEXT),      # no published all-clear outlives fifteen minutes
     (2, 'zero', gp.EMPTY),
 ])
-def test_a_publication_never_outlives_the_mark_it_was_made_from(publication, monkeypatch, start, change, after):
-    declaration, publish, shown = publication
-    runtime = declaration.runtime
-    real_mark(runtime, start, age=850 if change == 'stale' else 0)
+def test_a_publication_never_outlives_the_mark_it_was_made_from(publication, start, change, after):
+    world = publication
+    world.write(start, age=850 if change == 'stale' else 0)
     before = [gp.EMPTY] if start == 0 else []
-    line = publish(before)
-    assert shown() == (line, (line, None))
-    shift = 0
+    line = world.publish(before)
+    assert world.shown() == (line, (line, None))
     if change == 'return':
-        real_mark(runtime, 2)
+        world.write(2)
     elif change == 'zero':
-        real_mark(runtime, 0)
+        world.write(0)
     elif change == 'unreadable':
-        put(runtime, raw=b'{half written')
+        put(world.runtime, raw=b'{half written')
     else:
-        shift = 60 * 1_000_000_000  # the presentation's clock a minute on: the mark is 910 s old
-        wall, monotonic = time.time_ns, time.monotonic_ns
-        monkeypatch.setattr(presentation, 'time', SimpleNamespace(time_ns=lambda: wall() + shift,
-                                                                  monotonic_ns=lambda: monotonic() + shift))
-    publish(before, shift)  # a publication as fresh as can be, still carrying the earlier reading
-    assert gp.alerts(runtime, presentation.time.time_ns() / 1e9) == ([after] if after else [])
-    assert shown() == (None, (None, None))
-    current = publish([after] if after else [], shift)
-    assert shown() == (current, (current, None))
+        world.advance(60)  # the mark is now 910 s old
+    world.publish(before)  # a publication as fresh as can be, still carrying the earlier reading
+    assert gp.alerts(world.runtime, world.now()) == ([after] if after else [])
+    assert world.shown() == (None, (None, None))
+    current = world.publish([after] if after else [])
+    assert world.shown() == (current, (current, None))
