@@ -6,7 +6,10 @@ message, named by its exact full id, from the ship's declared approver to its de
 in the ship file; without the table the route refuses whole). The approval holds one fixed line that binds:
 
 - the program and the candidate's bundle digest, which must still be the program's current verified candidate;
-- the spent ordinary attempt: its claim file's exact bytes (size and sha256), run and time;
+- the spent ordinary attempt: the exact claim file the rehearsal wrote for it (release_rehearsal._claim's own name:
+  <candidate>.<key>.json for an attempt under the installed reader's key, named by the line's claim-key, or
+  <candidate>.json for one made before attempts were keyed, where the line names no key), its exact bytes (size and
+  sha256), run, time and, for a keyed attempt, the key it records;
 - the spent run's cleanup: its receipt file's exact bytes, with 'left' exactly the four counts of
   release_rehearsal.left, each 0, and 'settled' exactly the keys the approval names, each True;
 - the installed copy that verifies all this (commit and package digest), and the reviewed script it runs (sha256);
@@ -73,10 +76,13 @@ SHA = r'[0-9a-f]{64}'
 NAME = r'[a-z0-9][a-z0-9.+-]{0,63}'  # release_rehearsal.LABEL
 KEY = r'[a-z][a-z0-9_]{0,63}'
 PREFIX = 'release-diagnostic '
+# A keyed attempt's line names its attempt key right after the claim's time (claim-key=<64 hex>); a line for an
+# attempt made before attempts were keyed names none and keeps its form, and its digest, exactly as before.
 LINE = re.compile(
     rf'release-diagnostic program=(?P<program>{NAME}) candidate=(?P<candidate>{SHA}) claim=(?P<claim>{SHA}) '
     rf'claim-bytes=(?P<claim_bytes>[1-9][0-9]{{0,6}}) claim-run=(?P<claim_run>{NAME}) '
     rf'claim-at=(?P<claim_at>[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}\+00:00) '
+    rf'(?:claim-key=(?P<claim_key>{SHA}) )?'
     rf'receipt=(?P<receipt_run>{NAME})/(?P<receipt_file>{NAME}\.json) receipt-sha256=(?P<receipt>{SHA}) '
     rf'receipt-bytes=(?P<receipt_bytes>[1-9][0-9]{{0,6}}) settled=(?P<settled>{KEY}(?:,{KEY})*) '
     rf'installed=(?P<commit>[0-9a-f]{{40}}):(?P<package>{SHA}) script=(?P<script>{SHA}) '
@@ -104,9 +110,15 @@ class Approval:
     script: str
     start: datetime
     end: datetime
+    claim_key: str | None = None  # the spent attempt's key; None for an attempt made before attempts were keyed
 
     def line_digest(self) -> str:
-        return hashlib.sha256(json.dumps(self.__dict__, sort_keys=True, default=str).encode()).hexdigest()
+        """The digest of the parsed binding. A line that names no key digests exactly as it did before keys, so an
+        approval and a reservation made then still agree."""
+        fields = dict(self.__dict__)
+        if fields['claim_key'] is None:
+            del fields['claim_key']
+        return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def parse(message_id: str, body: str) -> Approval:
@@ -128,7 +140,7 @@ def parse(message_id: str, body: str) -> Approval:
     return Approval(message_id, found['program'], found['candidate'], found['claim'], int(found['claim_bytes']),
                     found['claim_run'], found['claim_at'], found['receipt_file'], found['receipt'],
                     int(found['receipt_bytes']), settled, found['commit'], found['package'], found['script'], start,
-                    end)
+                    end, found['claim_key'])
 
 
 # -- the bindings ------------------------------------------------------------------------------------------------
@@ -247,16 +259,31 @@ def _exact(path: Path, size: int, digest: str, what: str) -> bytes:
     return data
 
 
+def claim_name(found: Approval) -> str:
+    """The spent attempt's own file, by the rule release_rehearsal._claim wrote it with: <candidate>.<key>.json under
+    the key the approval names, or <candidate>.json where it names none (an attempt made before attempts were keyed).
+    Only the name the approval binds: never a guess, a fallback, a listing or today's installed key. Both parts are
+    checked against that rule's own form before the name is used."""
+    if not re.fullmatch(SHA, found.candidate or '') or (
+            found.claim_key is not None and not re.fullmatch(SHA, found.claim_key)):
+        raise Refused('the spent claim is named by its full candidate digest and, keyed, its full attempt key')
+    return f'{found.candidate}.json' if found.claim_key is None else f'{found.candidate}.{found.claim_key}.json'
+
+
 def spent(origin, found: Approval) -> None:
     """The ordinary attempt is spent, as approved, and its run's cleanup is closed, as approved."""
     evidence = origin.runtime / release_rehearsal.EVIDENCE / found.program
-    claim = _exact(evidence / 'attempts' / f'{found.candidate}.json', found.claim_bytes, found.claim, 'spent claim')
+    name = claim_name(found)
+    claim = _exact(evidence / release_rehearsal.ATTEMPTS / name, found.claim_bytes, found.claim, 'spent claim')
     try:
         data = json.loads(claim)
     except ValueError:
         raise Refused('the spent claim is not readable') from None
     if not isinstance(data, dict) or data.get('run') != found.claim_run or data.get('at') != found.claim_at:
         raise Refused("the spent claim's run or time is not the approved one")
+    # A keyed claim records its own key, which must be the approved one; a claim made before keys records none.
+    if ('key' in data) != (found.claim_key is not None) or data.get('key') != found.claim_key:
+        raise Refused("the spent claim's attempt key is not the approved one")
     receipt = _exact(evidence / found.claim_run / found.receipt_file, found.receipt_bytes, found.receipt, 'receipt')
     try:
         data = json.loads(receipt)
