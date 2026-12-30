@@ -35,7 +35,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(check_capacity, 'reserve', lambda origin: nullcontext(None))
     world.invoke = daily_live.invoke
     monkeypatch.setattr(daily_live, 'invoke', run)
-    monkeypatch.setattr(daily_render, 'subprocess', SimpleNamespace(Popen=forbidden))
+    monkeypatch.setattr(daily_render, 'subprocess', SimpleNamespace(Popen=forbidden, DEVNULL=daily_render.subprocess.DEVNULL))
     monkeypatch.setattr(check, '_declared_check_pool', forbidden)
     return world
 
