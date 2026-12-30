@@ -1199,10 +1199,14 @@ def _compatible(record, source, data, stamp, certified, cached, limit):
         json_record._snapshots.pop(record, None)
         raise limit from None
     entry = json_record._entry(parsed)
+    if not entry.claude_full and not json_record._KEEP_ROWS:
+        # A reused compatibility entry already refreshed its proof in _parse_bytes.
+        entry.claude_full_digest = json_record._full_digest(entry, data)
     entry.claude_full = True
     entry.claude_row_refusal = limit.row_refusal
     entry.source = source
     json_record._store(record, entry, cached is not None)
+    json_record.projection_event('scanned', record, entry)
     return parsed
 
 

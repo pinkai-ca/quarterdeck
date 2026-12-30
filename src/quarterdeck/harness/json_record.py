@@ -68,6 +68,8 @@ class _Snapshot:
     kept: '_Snapshot | None' = None  # a view's cached entry
     source: Path | None = None  # a view's record, read again only for a view served from the cache
     raw_digest: str | None = None
+    # Diagnostic only. raw_digest identifies a streaming projection to the generic reader and compactions.
+    claude_full_digest: str | None = field(default=None, repr=False, compare=False, kw_only=True)
     claude_full: bool = False  # a stable ordinary Claude read after a per-row or shape refusal
     previous_prefix: tuple | None = None
     retained_bytes: int = 0
@@ -93,7 +95,7 @@ _CACHE_BYTES_CEILING = 768 * 1024 * 1024
 _CACHE_BYTES = _CACHE_BYTES_CEILING
 # Keep ordinary records and Claude projections in separate budgets. Two at the source limit fit.
 _CLAUDE_CACHE_BYTES = 1536 * record_file.MiB
-_CLAUDE_CACHE_COUNT = 16
+_CLAUDE_CACHE_COUNT = 64
 # A read in passing (passing()) admits no new entry: a sweep of many records, such as the seat-token fallback reading
 # every record a seat ever owned, is read whole and dropped, so it never pushes the working set out.
 _PASSING = ContextVar('json_record_passing', default=False)
@@ -278,6 +280,16 @@ def refresh_stamp(entry, stamp, certified):
     entry.stamp, entry.certified_at = stamp, certified
 
 
+def _full_digest(entry: _Snapshot, data: bytes) -> str | None:
+    """Finish a compatibility read's complete-line proof with its exact trailing bytes, without another read."""
+    try:
+        proof = entry.prefix_sha256.copy()
+        proof.update(memoryview(data)[entry.prefix_bytes:])
+        return proof.hexdigest()
+    except Exception:
+        return None  # a failed diagnostic leaves the lookup unobserved and cannot change a reader result
+
+
 def _parse_bytes(source: Path, record: Path, data: bytes, stamp, certified, cached) -> _Snapshot:
     """A changed record: its old complete-lines prefix proved by its byte length and sha256, and only the lines after
     it decoded; a prefix that does not match is parsed whole. The cached entry keeps no text and no lines."""
@@ -294,7 +306,10 @@ def _parse_bytes(source: Path, record: Path, data: bytes, stamp, certified, cach
     tail, more = _lines(text, number)
     if not base and not tail and text.strip():
         raise RecordError("no JSON object lines in this record: not a record this reader can read")
-    if reuse and len(data) == cached.total_bytes:  # the same bytes under a new stamp: the same entry, its state kept
+    if reuse and len(data) == cached.total_bytes:
+        # Even a generic read can refresh a compatibility entry. An unterminated tail may change at equal size.
+        if cached.claude_full:
+            cached.claude_full_digest = _full_digest(cached, data)
         refresh_stamp(cached, stamp, certified)
         _store(record, cached, True)
         return _view(source, cached, data, tail, base)

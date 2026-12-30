@@ -75,20 +75,21 @@ class Tick:
                 seen.absent = entry is None
             return
 
-        # One observed projection on a certified hit or a successful streaming scan.
+        # One observed projection on a certified hit or a successful scan.
         if event == 'hits':
             add(event)
-        if entry.raw_digest is not None:
+        digest = entry.claude_full_digest if entry.claude_full else entry.raw_digest
+        if digest is not None:
             add('observed')
-            if seen is not None and entry.raw_digest == seen.previous:
+            if seen is not None and digest == seen.previous:
                 add('repeat')
                 if event == 'scanned':
                     add('repeat_misses')
-                    if seen.absent and seen.evicted is not None and seen.evicted[0] == entry.raw_digest:
+                    if seen.absent and seen.evicted is not None and seen.evicted[0] == digest:
                         add('after_eviction')
                         add('after_' + seen.evicted[1])
         if seen is not None:
-            seen.previous, seen.evicted = entry.raw_digest, None
+            seen.previous, seen.evicted = digest, None
 
     @contextmanager
     def sweep(self, name):

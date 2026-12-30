@@ -4,7 +4,9 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
+from hashlib import sha256
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -44,6 +46,163 @@ def finished(timing):
     assert summary['omitted'] == 0
     tick, = summary['ticks']
     return tick
+
+
+def require_compatibility(path, monkeypatch):
+    # Required content over a small streaming row budget, within the ordinary reader's bound.
+    monkeypatch.setattr(claude_record, 'ROW_BYTES', 1024)
+    with path.open('ab') as f:
+        row = {'type': 'file-history-snapshot', 'message': {'content': 'x' * 2048}}
+        f.write(json.dumps(row).encode() + b'\n')
+
+
+def test_two_compatibility_lookups_in_each_of_compactions_and_quiet(timing, tmp_path, monkeypatch):
+    paths = [record(tmp_path, name) for name in ('one', 'two')]
+    streamed = record(tmp_path, 'streamed')
+    for path in paths:
+        require_compatibility(path, monkeypatch)
+    expected = {path: sha256(path.read_bytes()).hexdigest() for path in paths}
+    full_reads = []
+    read = record_file.read_from
+
+    def counted(descriptor, info, source, bound):
+        full_reads.append(source)
+        return read(descriptor, info, source, bound)
+
+    monkeypatch.setattr(record_file, 'read_from', counted)
+    with timing.measure('pass'):
+        for name in service_projections.SWEEPS:
+            with timing.measure(name):
+                if name in ('compactions', 'person_quiet'):
+                    for path in paths:
+                        entry = json_record._entry(claude_record.parse(path))
+                        assert entry.claude_full and entry.claude_full_digest == expected[path]
+                        assert entry.raw_digest is entry.retained_cost is entry.data is None
+                        assert json_record._cache_cost(entry) == path.stat().st_size
+                else:
+                    assert claude_record.parse(streamed).raw_digest
+    assert full_reads == paths
+    tick = finished(timing)
+    assert tick['complete'] == 1 and not tick['overflow'] and not tick['error']
+    counts = tick['total']
+    assert counts['lookups'] == counts['observed'] == 6
+    assert counts['distinct'] == counts['hits'] == counts['misses'] == counts['repeat'] == 3
+    assert counts['unobserved'] == counts['unresolved'] == counts['repeat_misses'] == 0
+    for name, row in tick['sweeps'].items():
+        assert row['observed'] == row['lookups'] == (2 if name in ('compactions', 'person_quiet') else 1)
+    assert tick['sweeps']['compactions']['misses'] == tick['sweeps']['person_quiet']['hits'] == 2
+    assert all(digest not in json.dumps(tick) for digest in expected.values())
+
+
+@pytest.mark.parametrize('generic_refresh', [False, True])
+def test_compatibility_proof_includes_rewritten_tail(timing, tmp_path, monkeypatch, generic_refresh):
+    path = record(tmp_path, 'partial')
+    require_compatibility(path, monkeypatch)
+    prefix = path.read_bytes()
+    path.write_bytes(prefix + b'{"n":1}')
+    monkeypatch.setattr(json_record, 'time', claude_record.time)
+    with timing.measure('pass'):
+        with timing.measure('compactions'):
+            entry = json_record._entry(claude_record.parse(path))
+            assert entry.claude_full_digest == sha256(path.read_bytes()).hexdigest()
+            entry.certified_at = None
+        with timing.measure('output_limits'):
+            assert json_record._entry(claude_record.parse(path)) is entry  # unchanged recheck
+        before = path.stat()
+        data = prefix + b'{"n":2}'
+        path.write_bytes(data)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+        if generic_refresh:
+            assert json_record._entry(json_record._parsed(path)) is entry
+        with timing.measure('person_quiet'):
+            assert json_record._entry(claude_record.parse(path)) is entry
+            assert entry.claude_full_digest == sha256(data).hexdigest()
+            assert entry.prefix_sha256.hexdigest() == sha256(prefix).hexdigest()
+        with timing.measure('authentications'):
+            claude_record.parse(path)
+    tick = finished(timing)
+    assert tick['complete'] == 1
+    assert tick['sweeps']['person_quiet']['hits'] == int(generic_refresh)
+    assert tick['sweeps']['person_quiet']['repeat'] == 0
+    assert tick['total']['repeat_misses'] == 1 and tick['total']['repeat'] == 2
+
+
+def test_uncounted_warmup_and_failed_proof_never_substitute_metadata(timing, tmp_path, monkeypatch):
+    path = record(tmp_path, 'warmup')
+    require_compatibility(path, monkeypatch)
+    entry = json_record._entry(claude_record.parse(path))  # warmed outside any measured sweep
+    assert entry.claude_full_digest == sha256(path.read_bytes()).hexdigest()
+
+    class BrokenCopy:
+        def copy(self):
+            raise ValueError('unavailable')
+
+    original = json_record._full_digest
+
+    def failed(snapshot, data):
+        return original(SimpleNamespace(prefix_sha256=BrokenCopy()), data)
+
+    monkeypatch.setattr(json_record, '_full_digest', failed)
+    with timing.measure('pass'):
+        with timing.measure('compactions'):
+            assert json_record._entry(claude_record.parse(path)) is entry
+        entry.certified_at = None
+        for name in ('output_limits', 'person_quiet', 'authentications'):
+            with timing.measure(name):
+                assert json_record._entry(claude_record.parse(path)) is entry
+                assert entry.claude_full_digest is None
+    tick = finished(timing)
+    assert tick['complete'] == 0 and tick['sweeps']['compactions']['observed'] == 1
+    assert tick['total']['hits'] == tick['total']['unobserved'] == 3
+    assert tick['total']['repeat'] == 0 and tick['total']['recheck'] == 1
+
+
+def test_compatibility_refusal_has_no_observation(timing, tmp_path, monkeypatch):
+    path = record(tmp_path, 'past-compatibility')
+    require_compatibility(path, monkeypatch)
+    monkeypatch.setattr(claude_record, 'COMPATIBILITY_BOUND', path.stat().st_size - 1)
+    with timing.measure('pass'):
+        for name in service_projections.SWEEPS:
+            with timing.measure(name), pytest.raises(claude_record.CompatibilityRefusal):
+                claude_record.parse(path)
+    tick = finished(timing)
+    assert tick['complete'] == tick['total']['observed'] == 0
+    assert tick['total']['unobserved'] == tick['total']['misses'] == 4
+    assert path not in json_record._snapshots
+
+
+def test_projection_working_set_survives_passes_until_the_65th_entry(timing, tmp_path):
+    assert json_record._CLAUDE_CACHE_COUNT == 64
+    assert json_record._CLAUDE_CACHE_BYTES == 1536 * 1024 * 1024
+    paths = [record(tmp_path, str(i)) for i in range(64)]
+    extra = record(tmp_path, 'extra')
+    expected = [sha256(path.read_bytes()).hexdigest() for path in paths]
+    for cold in (True, False):
+        with timing.measure('pass'):
+            for name in service_projections.SWEEPS:
+                with timing.measure(name):
+                    assert [claude_record.parse(p).raw_digest for p in paths] == expected
+        tick = finished(timing)
+        counts = tick['total']
+        assert tick['complete'] == 1 and counts['distinct'] == 64
+        assert counts['observed'] == counts['lookups'] == 256
+        assert counts['misses'] == (64 if cold else 0)
+        assert counts['hits'] == (192 if cold else 256)
+        assert counts['repeat'] == 192 and counts['evictions'] == counts['repeat_misses'] == 0
+    with timing.measure('pass'):
+        with timing.measure('compactions'):
+            claude_record.parse(paths[0])
+        with timing.measure('output_limits'):
+            claude_record.parse(extra)
+            assert list(json_record._snapshots) == paths[2:] + [paths[0], extra]
+        with timing.measure('person_quiet'):
+            claude_record.parse(paths[0])
+        with timing.measure('authentications'):
+            claude_record.parse(extra)
+    tick = finished(timing)
+    assert tick['complete'] == 1
+    assert tick['total']['evictions'] == tick['total']['count_only'] == 1
+    assert tick['total']['bytes_only'] == tick['total']['both'] == 0
 
 
 @pytest.mark.parametrize('pressure', ['count', 'byte'])
@@ -296,8 +455,11 @@ def test_diagnostics_cannot_replace_a_reader_or_pass_failure(timing, tmp_path, m
     assert finished(timing) == dict(complete=0, error=1)
 
 
-def test_same_sweep_decisions_and_reads_with_and_without_counts(timing, tmp_path, monkeypatch):
+@pytest.mark.parametrize('compatibility', [False, True])
+def test_same_sweep_decisions_and_reads_with_and_without_counts(timing, tmp_path, monkeypatch, compatibility):
     path = record(tmp_path, 'private-record')
+    if compatibility:
+        require_compatibility(path, monkeypatch)
     launched = SimpleNamespace(pane='example', pid=1, at=AT.isoformat(), harness='claude')
     adapter = claude.ClaudeHarness()
     seat = SimpleNamespace(record=lambda: path, launched=lambda: launched, harness=adapter,
@@ -325,6 +487,8 @@ def test_same_sweep_decisions_and_reads_with_and_without_counts(timing, tmp_path
             with measure('authentications'):
                 failure = adapter.state(path).failure
         assert state.turn_open is False and stall['open'] is False and quiet['reason'] is None
+        assert history.digest == sha256(path.read_bytes()).hexdigest()
+        assert json_record._snapshots[path].claude_full == compatibility
         return (history.count, history.reason, history.complete, stop, state.ended_at_limit,
                 quiet, stall, failure, tuple(opened), tuple(json_record._snapshots))
 
