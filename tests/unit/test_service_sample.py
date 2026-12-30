@@ -2,6 +2,7 @@
 
 import json
 import signal
+import threading
 from types import SimpleNamespace
 import time
 
@@ -156,55 +157,92 @@ def test_failed_write_is_private_and_releases_slot(svc, monkeypatch):
     assert 'sampling' in request(svc)
 
 
-def busy_fixture(argument, blocks):
-    """Calibrate by CPU on the first pass, repeat exactly its work on the second."""
+NUMBERS_PER_BLOCK = 2 ** 21
+
+
+def busy_fixture(argument, blocks, gates=None):
+    """Time only identical arithmetic. Charge the rendezvous to the sampled pass."""
     private_local = 'synthetic-private-local'
-    start = time.thread_time_ns()
-    result = 0
-    completed = 0
-    while True:
-        for number in range(2048):
+    used = result = 0
+    for _ in range(blocks):
+        start = time.thread_time_ns()
+        for number in range(NUMBERS_PER_BLOCK):
             result += number & 7
-        completed += 1
-        used = time.thread_time_ns() - start
-        if (used >= 800_000_000 if blocks is None else completed == blocks):
-            assert argument != private_local
-            return completed, result, used
+        used += time.thread_time_ns() - start
+        if gates is not None:
+            # Primitive locks keep this frame innermost during the real stack walk.
+            ready, captured = gates
+            ready.release()
+            if not captured.acquire(timeout=10):
+                pytest.fail('sampler did not observe the busy pass')
+    assert argument != private_local
+    return result, used
 
 
-def test_busy_pass_folded_stacks_and_two_percent_cpu_budget(svc):
-    # Compare work and charge the full sampler thread, including serialization and write.
-    # Also count command handling, start, tick bookkeeping and close on the main thread.
+def test_busy_pass_folded_stacks_and_two_percent_cpu_budget(svc, monkeypatch):
+    # Model the original 800 ms pass at 20 Hz. A slow or descheduled owner must
+    # not cause more samples of the same work. Only the cadence clock is virtual.
+    blocks = 16
+    assert blocks * service_sample.PERIOD_NS == 800_000_000
+    ready, captured = threading.Lock(), threading.Lock()
+    ready.acquire()
+    captured.acquire()
+    observed = 0
+    real_stack = service_sample._stack
+
+    def observe(ident, locations, modules):
+        nonlocal observed
+        if not ready.acquire(timeout=10):
+            raise RuntimeError('busy pass did not reach the next block')
+        result = real_stack(ident, locations, modules)
+        observed += 1
+        captured.release()
+        return result
+
+    # Each capture makes the next one due. Hold time at the last observation
+    # until close wakes the collector. Timeouts only guard against a deadlock.
+    def now():
+        return min(observed, blocks - 1) * service_sample.PERIOD_NS
+
+    monkeypatch.setattr(service_sample, 'time', SimpleNamespace(
+        monotonic_ns=now, thread_time_ns=time.thread_time_ns))
+    monkeypatch.setattr(service_sample, '_stack', observe)
     work = []
+
     def duty():
-        work.append(busy_fixture('synthetic-private-argument', work[0][0] if work else None))
+        gates = (ready, captured) if work else None
+        work.append(busy_fixture('synthetic-private-argument', blocks, gates))
+
     svc._tick = duty
     svc.tick()
     assert not hasattr(svc, 'service_sample')
     start = time.thread_time_ns()
-    process = time.process_time_ns()
     assert 'sampling' in request(svc)
     sample = svc.service_sample
     svc.tick()
-    sample.close()
-    process_cost = time.process_time_ns() - process
+    assert sample.close()
     owner_cost = time.thread_time_ns() - start
     report = read(sample)
     assert report['stopped'] and report['passes'] == 1
-    assert report['sampler_cpu_ns'] > 0
-    assert work[0][:2] == work[1][:2]
-    baseline = min(work[0][2], work[1][2])
-    extra = owner_cost - work[1][2] + sample.total_cpu_ns
-    # Cross-check with the process clock, charging even unrelated CPU outside the work.
-    assert 0 < extra * 50 < baseline, (extra, baseline, process_cost)
-    assert (process_cost - work[1][2]) * 50 < baseline, (process_cost, work, extra)
+    assert report['samples'] == observed == blocks
+    assert 0 < report['sampler_cpu_ns'] <= sample.total_cpu_ns
+    (plain_result, plain_cpu), (sampled_result, sampled_cpu) = work
+    assert plain_result == sampled_result == blocks * (NUMBERS_PER_BLOCK // 8) * sum(range(8))
+    # Include dispatch, start, tick bookkeeping and close on the owner, and
+    # aggregation, encoding and publication on the sampler. No other threads.
+    baseline = min(plain_cpu, sampled_cpu)
+    overhead = owner_cost - sampled_cpu
+    assert overhead > 0
+    extra = overhead + sample.total_cpu_ns
+    assert 0 < extra * 50 < baseline, (overhead, sample.total_cpu_ns, baseline, observed)
     assert 'synthetic-private' not in sample.path.read_text()
     assert str(svc.runtime.parent) not in sample.path.read_text()
     frames = report['locations']
     assert all(isinstance(line, int) and not module.startswith('/') for module, name, line in frames)
     assert all(module != 'quarterdeck/service_sample.py' or name != '_collect' for module, name, line in frames)
     paths = [[frames[index][1] for index in stack] for stack, count in report['stacks']]
-    assert any('tick' in path and path[-1] == 'busy_fixture' for path in paths)
+    assert all('tick' in path and path[-1] == 'busy_fixture' for path in paths)
+    assert any(count > 1 for _, count in report['stacks'])
 
 
 def test_fixed_rate_folds_identical_stacks_and_skips_lost_time(tmp_path, monkeypatch):
