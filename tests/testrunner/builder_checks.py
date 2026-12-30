@@ -133,8 +133,32 @@ def _check(reading) -> str | None:
 
 # -- slots ------------------------------------------------------------------------------------------------------
 
+# The fixed words that name why a slot's holder is unproved. Of a slot file's own text, only a well-formed run id
+# and seat are ever kept beside them.
+CONDITIONS = ('owner', 'pid namespace', 'run', 'seat', 'admission time', 'slot count', 'lane', 'unreadable')
+_RUN_ID = re.compile(r'\d{8}-\d{6}-[0-9a-f]{4}')
+_SEAT = re.compile(r'[a-z][a-z0-9-]{0,31}')
+
+
+def unproved_slot(index: int | None, condition: str, note=None) -> dict:
+    """One unproved slot: its index (None when no one slot is to blame), its fixed condition, and the note's run id
+    and seat where each is well formed."""
+    if condition not in CONDITIONS:
+        raise ValueError(condition)
+    entry = {'slot': index, 'condition': condition}
+    if isinstance(note, dict):
+        for key, form in (('run', _RUN_ID), ('seat', _SEAT)):
+            if type(value := note.get(key)) is str and form.fullmatch(value):
+                entry[key] = value
+    return entry
+
+
 class _Unproved(Exception):
-    pass
+    """A held slot whose holder cannot be proved, named by unproved_slot."""
+
+    def __init__(self, *slots: dict):
+        super().__init__()
+        self.slots = list(slots)
 
 
 def slot_holders(slot) -> dict[int, list[dict]]:
@@ -145,7 +169,7 @@ def slot_holders(slot) -> dict[int, list[dict]]:
     own = {_key(fd) for fd in slot.held}
     table = layout._flock_files()
     holders = {}
-    for fd in slot.fds:
+    for index, fd in enumerate(slot.fds, 1):
         key = _key(fd)
         if key in own:
             continue
@@ -153,20 +177,21 @@ def slot_holders(slot) -> dict[int, list[dict]]:
         try:
             note = json.loads(raw) if raw.strip() else None
         except ValueError:
-            raise _Unproved() from None  # possibly a holder writing its note
+            raise _Unproved(unproved_slot(index, 'unreadable')) from None  # possibly a holder writing its note
         if note is None:
             if key in table:
-                raise _Unproved()
+                raise _Unproved(unproved_slot(index, 'unreadable'))
             continue
         if not isinstance(note, dict) or type(note.get('pid')) is not int:
-            raise _Unproved()
+            raise _Unproved(unproved_slot(index, 'unreadable', note))
         held = True if key in table else layout._owner_flock(note, key)
         if held is None and layout._slot_owner(note['pid']) is not None:
-            raise _Unproved()  # a running process that might hold it, and its descriptors cannot say
+            # a running process that might hold it, and its descriptors cannot say
+            raise _Unproved(unproved_slot(index, 'owner', note))
         if not held:
             continue  # a stale note on a free slot
         if not live_owner(note):
-            raise _Unproved()
+            raise _Unproved(unproved_slot(index, 'owner', note))
         holders.setdefault(note['pid'], []).append({'seat': note.get('seat'), 'lane': note.get('lane'),
                                                     'admitted': note.get('admitted')})
     return holders

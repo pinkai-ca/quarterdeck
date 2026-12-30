@@ -11,46 +11,152 @@ import re
 from . import builder_checks, layout, procs, scratch, services
 
 
-def peer(slot, own, signing_seats):
-    """Prove the exact controller on each held file. Multiple slots may name the same controller."""
-    expected = builder_checks.slot_holders(slot)
-    if not slot.held or len(expected) > 1:
-        raise ValueError
-    holders = {}
-    other = None
-    for index, fd in enumerate(slot.fds, 1):
-        raw = os.pread(fd, 4096, 0)
-        if not raw and fd not in slot.held:
-            continue
-        note = json.loads(raw)
-        pid = note['pid']
-        held = layout._owner_flock(note, builder_checks._key(fd))
-        owner = layout._slot_owner(pid)
-        if not held and fd not in slot.held and pid not in expected and (held is False or owner is None):
-            continue  # a stale note on a free slot
-        stamp = note['admitted']
-        if (not held or not owner or note.get('owner') != owner or note['verb'] != 'run'
-                or owner['boot'] != own['boot'] or owner['pidns'] != own['pidns']
-                or type(stamp) is not int or stamp <= 0 or type(note['slots']) is not int
-                or type(note['slot']) is not int or note['slot'] != index):
-            raise ValueError
-        # Admission publishes a stamp before it has a run ID. Only a named run proves an exemption.
-        identity = dict(run=layout.run_name(note['run']), pid=pid, admitted=stamp, **owner)
-        holders.setdefault(pid, []).append({k: note[k] for k in ('seat', 'lane', 'admitted')})
-        if fd in slot.held:
-            if identity != own or note['slots'] != len(slot.held):
-                raise ValueError
-        elif (pid == own['pid'] or identity['run'] == own['run'] or other not in (None, identity)
-              or note['slots'] != len(expected[pid])):
-            raise ValueError
-        else:
-            other = identity
-    # Apply the admission rules to every note, including ours, then corroborate the full peer snapshot.
+class Unproved(ValueError):
+    """The slot owners are unproved. Each entry is builder_checks.unproved_slot: an index, a fixed condition, and
+    the note's run id and seat only where well formed."""
+
+    def __init__(self, slots: list[dict]):
+        super().__init__()
+        self.slots = slots
+
+
+ENTRY = (('seat', 'seat'), ('lane', 'lane'), ('admitted', 'admission time'))
+OTHER = 'other'  # _note's mark: the slot differs from the peer an earlier slot proved
+
+
+def _differs(identity, expected):
+    """The first condition on which a slot's proved holder differs from the one it must be."""
+    for condition, keys in (('owner', ('pid', 'boot', 'start')), ('pid namespace', ('pidns',)),
+                            ('run', ('run',)), ('admission time', ('admitted',))):
+        if any(identity.get(key) != expected.get(key) for key in keys):
+            return condition
+    return 'owner'
+
+
+def _entry_differs(entry, expected):
+    return next((word for key, word in ENTRY if entry.get(key) != expected.get(key)), 'owner')
+
+
+def _note(index, fd, note, slot, own, expected, other):
+    """(None, None) for a stale note on a free slot; (condition, None) for the first condition it fails, or
+    (condition, OTHER) when it fails by differing from the peer an earlier slot proved; (None, (identity, entry)) for
+    a proved holder."""
+    pid = note['pid']
+    held = layout._owner_flock(note, builder_checks._key(fd))
+    owner = layout._slot_owner(pid)
+    if not held and fd not in slot.held and pid not in expected and (held is False or owner is None):
+        return None, None  # a stale note on a free slot
+    stamp = note['admitted']
+    if not held or not owner or note.get('owner') != owner or owner['boot'] != own['boot']:
+        return 'owner', None
+    if note['verb'] != 'run':
+        return 'run', None
+    if owner['pidns'] != own['pidns']:
+        return 'pid namespace', None
+    if type(stamp) is not int or stamp <= 0:
+        return 'admission time', None
+    if type(note['slots']) is not int or type(note['slot']) is not int or note['slot'] != index:
+        return 'slot count', None
+    # Admission publishes a stamp before it has a run ID. Only a named run proves an exemption.
+    try:
+        run = layout.run_name(note['run'])
+    except (layout.Refused, TypeError):
+        return 'run', None
+    identity = dict(run=run, pid=pid, admitted=stamp, **owner)
+    entry = {key: note[key] for key, _ in ENTRY}
+    if fd in slot.held:
+        if identity != own:
+            return _differs(identity, own), None
+        if note['slots'] != len(slot.held):
+            return 'slot count', None
+    elif pid == own['pid']:
+        return 'owner', None
+    elif identity['run'] == own['run']:
+        return 'run', None
+    elif other not in (None, identity):
+        return _differs(identity, other), OTHER
+    elif pid not in expected:
+        return 'owner', None
+    elif note['slots'] != len(expected[pid]):
+        return 'slot count', None
+    return None, (identity, entry)
+
+
+def _snapshot(holders, entries, expected, slot, own, signing_seats):
+    """Apply the admission rules to every note, including ours, then corroborate the full peer snapshot. Returns
+    the unproved slots, empty when the snapshot proves."""
+    unproved = builder_checks.unproved_slot
+    failed = []
     if builder_checks.signing(holders, signing_seats):
-        raise ValueError
+        for index, pid, entry, note in entries:
+            first = holders[pid][0]
+            if entry['seat'] in signing_seats:
+                failed.append(unproved(index, 'seat', note))
+            elif entry['lane'] == 'whole' or entry['lane'] not in builder_checks.BUILDER_LANES:
+                failed.append(unproved(index, 'lane', note))
+            elif any(seen != first for seen in holders[pid]):
+                # one holder whose notes disagree: every slot of it is named, by the first field that differs
+                failed.append(unproved(index, _entry_differs(first, next(seen for seen in holders[pid]
+                                                                         if seen != first)), note))
+        return failed or [unproved(None, 'owner')]
     ours = holders.pop(own['pid'])
-    if len(ours) != len(slot.held) or holders != expected:
-        raise ValueError
+    if len(ours) != len(slot.held):
+        failed += [unproved(index, 'slot count', note) for index, pid, _, note in entries if pid == own['pid']]
+    if holders != expected:
+        for index, pid, entry, note in entries:
+            if pid == own['pid']:
+                continue
+            seen = expected.get(pid)
+            if seen is None:
+                failed.append(unproved(index, 'owner', note))
+            elif len(seen) != len(holders[pid]):
+                failed.append(unproved(index, 'slot count', note))
+            elif entry not in seen:
+                failed.append(unproved(index, _entry_differs(entry, seen[0]), note))
+        failed += [unproved(None, 'owner') for _ in expected.keys() - holders.keys()]
+        failed = failed or [unproved(None, 'owner')]
+    return failed
+
+
+def peer(slot, own, signing_seats):
+    """Prove the exact controller on each held file. Multiple slots may name the same controller. Any slot that
+    fails raises Unproved, which names every such slot with the first condition it fails."""
+    try:
+        expected = builder_checks.slot_holders(slot)
+    except builder_checks._Unproved as error:
+        raise Unproved(error.slots) from None
+    if not slot.held:
+        raise Unproved([builder_checks.unproved_slot(None, 'slot count')])
+    failed, holders, entries = [], {}, []
+    other = other_slot = None
+    for index, fd in enumerate(slot.fds, 1):
+        note = None
+        try:
+            raw = os.pread(fd, 4096, 0)
+            if not raw and fd not in slot.held:
+                continue
+            note = json.loads(raw)
+            condition, found = _note(index, fd, note, slot, own, expected, other)
+        except Exception:  # noqa: BLE001 - a note that cannot be read is named, never quoted
+            condition, found = 'unreadable', None
+        if condition:
+            if found == OTHER:  # the earlier slot that proved the first peer is named beside it, once
+                if all(item['slot'] != other_slot[0] for item in failed):
+                    failed.append(builder_checks.unproved_slot(other_slot[0], condition, other_slot[1]))
+            failed.append(builder_checks.unproved_slot(index, condition, note))
+        elif found:
+            identity, entry = found
+            holders.setdefault(identity['pid'], []).append(entry)
+            entries.append((index, identity['pid'], entry, note))
+            if fd not in slot.held:
+                other_slot = other_slot or (index, note)
+                other = identity
+    if len(expected) > 1 and not failed:
+        failed.append(builder_checks.unproved_slot(None, 'owner'))  # a second peer the admission read saw
+    if not failed:
+        failed = _snapshot(holders, entries, expected, slot, own, signing_seats)
+    if failed:
+        raise Unproved(failed)
     return other
 
 
@@ -164,7 +270,7 @@ def discarded(guard):
 def check(guard, slot, state, result, signing_seats, watch):
     """A hold must reach the result before any discard of recovery records. FinalizationTimeout escapes."""
     cleanup, run = result['cleanup'], guard.run
-    audit = dict(controller=None, peer=None, survivors=[], failures=[], notes=[],
+    audit = dict(controller=None, peer=None, survivors=[], failures=[], notes=[], unproved_slots=[],
                  peer_processes_exempt=0, preexisting_unreadable=0)
     failures = audit['failures']
     stage = 'controller'
@@ -204,8 +310,10 @@ def check(guard, slot, state, result, signing_seats, watch):
         processes(audit)
         stage = 'reservation'
         reservation(guard, storage, own, not failures and not audit['survivors'])
-    except Exception:  # noqa: BLE001 - a failed observation holds without recording private data
+    except Exception as error:  # noqa: BLE001 - a failed observation holds without recording private data
         failures.append(f'{stage} unproved')
+        if isinstance(error, Unproved):
+            audit['unproved_slots'] = error.slots
     cleanup['builder_survivors'] = audit
     held = bool(failures or audit['survivors'])
     audit['verdict'] = 'held' if held else 'clear'

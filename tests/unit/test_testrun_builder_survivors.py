@@ -95,7 +95,7 @@ def end(tmp_path, monkeypatch):
         return scratch.record(root, RUN)
 
     try:
-        yield SimpleNamespace(finish=finish, memory=memory, process=process, peer=peer, live=live, me=me,
+        yield SimpleNamespace(finish=finish, memory=memory, process=process, peer=peer, live=live, me=me, locks=locks,
                               guard=guard, slot=slot, root=root, where=where, state=state, result=result,
                               discarded=discarded, proc=proc, receipts=receipts, change_slot=change_slot, watch=watch)
     finally:
@@ -104,9 +104,15 @@ def end(tmp_path, monkeypatch):
         root.close()
 
 
+def slots(*entries):
+    """The recorded unproved slots: (index, condition, run, seat), with None for a run or seat not kept."""
+    return [{k: v for k, v in dict(slot=index, condition=condition, run=run, seat=seat).items()
+             if v is not None or k == 'slot'} for index, condition, run, seat in entries]
+
+
 def test_clean_with_controller_and_both_own_slots(end):
     audit = end.finish()
-    assert audit['verdict'] == 'clear' and end.discarded == [RUN]
+    assert audit['verdict'] == 'clear' and end.discarded == [RUN] and audit['unproved_slots'] == []
     assert audit['controller'] == dict(OWNER, pid=end.me, run=RUN, admitted=ADMITTED)
     assert end.result['outcome']['wrapper_exit'] == 0
 
@@ -154,13 +160,24 @@ def test_peer_mark_never_clears_a_process_naming_both(end):
     assert end.finish()['survivors'] == ['pid 105 names this run']
 
 
-@pytest.mark.parametrize('bad', [dict(owner=OWNER), dict(owner=dict(OTHER, pidns=[3, 4])),
-                                 dict(run=RUN), dict(run=None), dict(seat='signer'),
-                                 dict(admitted=None), dict(admitted=0), dict(admitted=-1), dict(admitted=True),
-                                 dict(slots=2), dict(lane='unknown')])
-def test_unproved_peer_holds(end, bad):
+@pytest.mark.parametrize('bad, condition', [
+    (dict(owner=OWNER), 'owner'), (dict(owner=dict(OTHER, pidns=[3, 4])), 'owner'),
+    (dict(run=RUN), 'run'), (dict(run=None), 'run'), (dict(run='not-a-run'), 'run'), (dict(verb='clean'), 'run'),
+    (dict(seat='signer'), 'seat'), (dict(lane='whole'), 'lane'),
+    (dict(admitted=None), 'admission time'), (dict(admitted=0), 'admission time'),
+    (dict(admitted=-1), 'admission time'), (dict(admitted=True), 'admission time'),
+    (dict(slots=2), 'slot count'), (dict(slot=4), 'slot count'), (dict(slots='1'), 'slot count'),
+    (dict(lane='unknown'), 'lane'), (dict(lane='unknown', seat='Not A Seat!'), 'lane')])
+def test_unproved_peer_holds(end, bad, condition):
+    """Each slot that holds is named by its index and one fixed condition; its run and seat only where well formed."""
     end.peer(**bad)
-    assert 'slot owners unproved' in end.finish()['failures']
+    audit = end.finish()
+    assert 'slot owners unproved' in audit['failures'] and audit['verdict'] == 'held'
+    note = dict(run=PEER, seat='other', **bad)
+    run = note['run'] if note['run'] in (PEER, RUN) else None
+    seat = note['seat'] if note['seat'] in ('other', 'signer') else None
+    assert audit['unproved_slots'] == slots((3, condition, run, seat))
+    assert 'Not A Seat!' not in json.dumps(end.result) and 'not-a-run' not in json.dumps(end.result)
 
 
 def test_two_slots_of_one_peer_are_one_exemption(end):
@@ -171,6 +188,18 @@ def test_two_slots_of_one_peer_are_one_exemption(end):
     assert audit['verdict'] == 'clear' and audit['peer_processes_exempt'] == 1
 
 
+AGREEMENT = {  # (changed slot, change): the slots named, as (index, condition, seat)
+    (1, 'seat'): [(1, 'seat', 'different'), (2, 'seat', 'ours')],
+    (1, 'lane'): [(1, 'lane', 'ours'), (2, 'lane', 'ours')],
+    (1, 'slots'): [(1, 'slot count', 'ours')],
+    (1, 'admitted'): [(1, 'admission time', 'ours')],
+    (3, 'seat'): [(3, 'seat', 'different'), (4, 'seat', 'other')],
+    (3, 'lane'): [(3, 'lane', 'other'), (4, 'lane', 'other')],
+    (3, 'slots'): [(3, 'slot count', 'other')],
+    (3, 'admitted'): [(3, 'admission time', 'other'), (4, 'admission time', 'other')],
+}
+
+
 @pytest.mark.parametrize('index', [1, 3])
 @pytest.mark.parametrize('change', [dict(seat='different'), dict(lane='targets'), dict(slots=1),
                                     dict(admitted=ADMITTED + 2)])
@@ -178,12 +207,18 @@ def test_each_holder_needs_agreement_on_every_slot(end, index, change):
     end.peer(index=3, slots=2, lane='fast')
     end.peer(index=4, slots=2, lane='fast')
     end.change_slot(index, **change)
-    assert end.finish()['verdict'] == 'held'
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and 'slot owners unproved' in audit['failures']
+    run = RUN if index == 1 else PEER
+    expected = AGREEMENT[index, next(iter(change))]
+    assert audit['unproved_slots'] == slots(*((i, word, run, seat) for i, word, seat in expected))
 
 
 def test_agreeing_own_slots_still_need_the_watch_stamp(end):
     end.watch.own = (ADMITTED + 1, end.me)
-    assert end.finish()['verdict'] == 'held'
+    audit = end.finish()
+    assert audit['verdict'] == 'held'
+    assert audit['unproved_slots'] == slots((1, 'admission time', RUN, 'ours'), (2, 'admission time', RUN, 'ours'))
 
 
 def test_stamp_before_run_id_does_not_exempt_a_process(end):
@@ -191,18 +226,50 @@ def test_stamp_before_run_id_does_not_exempt_a_process(end):
     end.process(200001, start=120)
     audit = end.finish()
     assert audit['verdict'] == 'held' and audit['peer_processes_exempt'] == 0
+    assert audit['unproved_slots'] == slots((3, 'owner', None, 'other'))
 
 
 def test_no_second_peer(end):
     end.peer()
     end.peer(index=4, pid=200002, run='20300101-010101-ef01')
-    assert end.finish()['verdict'] == 'held'
+    audit = end.finish()
+    assert audit['verdict'] == 'held'
+    assert audit['unproved_slots'] == slots((3, 'owner', PEER, 'other'), (4, 'owner', '20300101-010101-ef01', 'other'))
+
+
+@pytest.mark.parametrize('raw', [b'{"pid": 200001, "seat": "secret text', b'["secret text"]', b'{"seat": "other"}'])
+def test_an_unreadable_peer_slot_is_named_without_its_text(end, raw):
+    fd = end.slot.fds[2]
+    os.pwrite(fd, raw, 0)
+    end.locks.add(builder_checks._key(fd))
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and 'slot owners unproved' in audit['failures']
+    assert audit['unproved_slots'] == slots((3, 'unreadable', None, 'other' if raw == b'{"seat": "other"}' else None))
+    assert 'secret' not in json.dumps(end.result)
+
+
+def test_an_empty_held_peer_slot_is_unreadable(end):
+    end.locks.add(builder_checks._key(end.slot.fds[3]))
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['unproved_slots'] == slots((4, 'unreadable', None, None))
+
+
+def test_an_unreadable_own_slot_is_named_without_its_text(end):
+    fd = end.slot.held[1]
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, b'not json, private text', 0)
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and 'slot owners unproved' in audit['failures']
+    assert audit['unproved_slots'] == slots((2, 'unreadable', None, None))
+    assert 'private text' not in json.dumps(end.result)
 
 
 @pytest.mark.parametrize('change', [dict(pid_start='99'), dict(boot='old'), dict(run=PEER)])
 def test_controller_identity_must_match(end, change):
     end.state.update(change)
-    assert end.finish()['verdict'] == 'held'
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['failures'] == ['controller unproved']
+    assert audit['unproved_slots'] == []
 
 
 @pytest.mark.parametrize('now, expected', [(None, 'clear'), (101, 'held')])

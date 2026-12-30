@@ -444,7 +444,7 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `testrunner/headroom.py` | bounded host and ancestor capacity readings and interval arithmetic |
 | `testrunner/quiet.py` | reserved whole-run admission, capacity evidence and wide trial stop rules |
 | `testrunner/builder_checks.py` | `run --builder-checks`: a builder's run refused at admission, in fixed words naming the check, unless the machine is quiet enough; during the run, the newest builder run stopping itself when disk runs low |
-| `testrunner/builder_survivors.py` | checks for surviving processes after builder retirement and records the verdict in `cleanup.builder_survivors` |
+| `testrunner/builder_survivors.py` | checks for surviving processes after builder retirement and records the verdict in `cleanup.builder_survivors`, with each unproved slot owner by index and fixed condition |
 | `testrunner/run.py` | one run of a clean committed target, in fresh scratch the run owns |
 | `testrunner/gitops.py` | Git as the authority on what is tested |
 | `testrunner/environment.py` | the run's environment: the caller's own, less what changes where the target is imported from or how Python, pip, pytest and git start |
