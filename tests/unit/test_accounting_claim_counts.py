@@ -1,5 +1,6 @@
 """Fixed accounting reasons and key counts, with synthetic turns and inventories only."""
 
+from contextlib import contextmanager
 from pathlib import Path
 import time
 
@@ -322,7 +323,8 @@ def append_turns(seat, folder, count):
 
 def step_through(driver, svc, monkeypatch, logged, *, until, on_commit=None):
     """Step the real driver with one turn per slice (an injected slice clock) until ``until(logged)``. ``on_commit``
-    runs once, at the commit of the first slice that wrote a turn. Returns the number of turns seen written."""
+    runs once, at the commit of the first slice that wrote a turn. Returns a list that is empty when no slice that wrote
+    a turn committed, and otherwise holds one number: the turns seen written when that first slice committed."""
     from types import SimpleNamespace
     from quarterdeck import accounting_slices
     clock, inserted, committed = SimpleNamespace(now=0.0), [], []
@@ -354,33 +356,42 @@ def events(logged, name, *, since=0):
     return [kwargs for args, kwargs in logged[since:] if args and args[0] == name]
 
 
+@contextmanager
 def kept_after_a_hand_restart(tmp_path, monkeypatch):
     """The real driver, with the declared, written ship file, the seat's model and pool and the injected wall clock the
     gate's capture needs (test_accounting_full_continuation.ready). A scoped job commits one slice of the seat's 30 new
-    turns, and right after that commit the seat starts fresh (a hand's case): the reset keeps the baseline."""
+    turns, and right after that commit the seat starts fresh (a hand's case): the reset keeps the baseline.
+
+    The driver's child and the ledger are closed on every outcome, from the moment ready() returns: a failed step,
+    timeout or assertion in this setup or in the test's own body included."""
     from types import SimpleNamespace
     svc, seat, record, driver = ready(tmp_path, monkeypatch)  # a certified full job, then the record changed
-    logged = []
-    svc.log = lambda *args, **kwargs: logged.append((args, kwargs))
-    prefix = svc.ledger.ingested(record)
-    assert prefix >= 1 and driver.gate.partitions.baseline is not None
-    append_turns(seat, tmp_path, 30)
-    committed = step_through(driver, svc, monkeypatch, logged, on_commit=lambda: fresh_start(seat),
-                             until=lambda rows: bool(events(rows, 'accounting-job-reset')))
-    gate = driver.gate
-    assert committed, 'the SQL callback saw a turn written and its slice committed before the fresh start'
-    assert driver.scope == {seat.name} and driver.invalid == {seat.name}
-    kept = svc.ledger.ingested(record)
-    assert prefix < kept < prefix + 30, 'a strictly larger committed prefix: the slice stays, the rest is discarded'
-    assert gate.previous['kept-after-scoped-reset'] == 1 and gate.partitions.baseline is not None
-    assert 'lost-certificate-after-scoped-reset' not in gate.previous
-    return SimpleNamespace(svc=svc, seat=seat, record=record, driver=driver, logged=logged, prefix=prefix, kept=kept)
+    try:
+        logged = []
+        svc.log = lambda *args, **kwargs: logged.append((args, kwargs))
+        prefix = svc.ledger.ingested(record)
+        assert prefix >= 1 and driver.gate.partitions.baseline is not None
+        append_turns(seat, tmp_path, 30)
+        committed = step_through(driver, svc, monkeypatch, logged, on_commit=lambda: fresh_start(seat),
+                                 until=lambda rows: bool(events(rows, 'accounting-job-reset')))
+        gate = driver.gate
+        assert committed, 'the SQL callback saw a turn written and its slice committed before the fresh start'
+        assert driver.scope == {seat.name} and driver.invalid == {seat.name}
+        kept = svc.ledger.ingested(record)
+        assert prefix < kept < prefix + 30, 'a strictly larger committed prefix: the slice stays, the rest is discarded'
+        assert gate.previous['kept-after-scoped-reset'] == 1 and gate.partitions.baseline is not None
+        assert 'lost-certificate-after-scoped-reset' not in gate.previous
+        yield SimpleNamespace(svc=svc, seat=seat, record=record, driver=driver, logged=logged, prefix=prefix, kept=kept)
+    finally:
+        try:
+            driver.close()
+        finally:
+            svc.ledger.close()
 
 
 def test_a_hand_restarting_inside_a_scoped_job_keeps_its_committed_slice_once(tmp_path, monkeypatch):
     """After that kept reset the next job reads the seat alone, and every turn is in the ledger once."""
-    w = kept_after_a_hand_restart(tmp_path, monkeypatch)
-    try:
+    with kept_after_a_hand_restart(tmp_path, monkeypatch) as w:
         gate = w.driver.gate
         assert gate.allowed(w.svc) and gate.scope == {w.seat.name}
         finish(w.driver, w.svc)
@@ -388,9 +399,6 @@ def test_a_hand_restarting_inside_a_scoped_job_keeps_its_committed_slice_once(tm
         assert w.svc.ledger.ingested(w.record) == w.prefix + 30
         assert w.svc.ledger.db.execute('SELECT COUNT(*) FROM tool_calls').fetchone() == (w.prefix + 30,)
         assert 'kept-after-scoped-reset' not in gate.previous, 'a later committed finish carries no kept flag'
-    finally:
-        w.driver.close()
-        w.svc.ledger.close()
 
 
 @pytest.mark.parametrize('cause', ['due', 'catch-up'])
@@ -399,8 +407,7 @@ def test_a_scoped_job_abandoned_for_a_due_full_pass_after_a_kept_reset_keeps_not
     full pass is due or the ledger is catching up (Driver.step: close(backstop=due), the full-scan-due reset). Its end
     is never logged and the gate's finish never runs for it; the certificate and the kept flag are both gone; the next
     job is full; and every turn is counted exactly once."""
-    w = kept_after_a_hand_restart(tmp_path, monkeypatch)
-    try:
+    with kept_after_a_hand_restart(tmp_path, monkeypatch) as w:
         driver, svc, gate = w.driver, w.svc, w.driver.gate
         finished = []
         real_finish = gate.finish
@@ -441,9 +448,6 @@ def test_a_scoped_job_abandoned_for_a_due_full_pass_after_a_kept_reset_keeps_not
         assert svc.ledger.ingested(w.record) == w.prefix + 30
         assert svc.ledger.db.execute('SELECT COUNT(*) FROM tool_calls').fetchone() == (w.prefix + 30,)
         assert finished and not finished[-1] and gate.partitions.baseline is not None
-    finally:
-        w.driver.close()
-        w.svc.ledger.close()
 
 
 def test_a_backstop_reject_after_a_kept_reset_keeps_no_certificate_and_no_flag(world):
