@@ -684,6 +684,11 @@ def refusal(name, data, message) -> str | None:
     if (request is not None and message.kind == 'order' and message.sender == name and message.to == name
             and message.re == request.id and (message.due, message.speed) == (None, None)):
         return None  # the seat's own handoff to itself, the very post its own qd post files: no other seat's name
+    withdrawn = _withdrawn(name, data)
+    if (withdrawn is not None and message.kind == 'report' and message.sender == name and message.to == post.SHIP
+            and message.re == withdrawn.id and (message.subject, message.due, message.speed) == (None, None, None)
+            and message.body == WITHDRAWN.format(name=name)):
+        return None  # the closing report of the ship's own retired threshold request (_withdraw), in its fixed words
     return 'not a message the compaction protocol writes'
 
 
@@ -694,6 +699,14 @@ def _publication(store, intent, name, data):
     if target.exists():
         return message, target.read_text()
     reason = 'no seat to check it against' if name is None else refusal(name, data or {}, message)
+    if (reason is None and message.kind == 'report' and (withdrawn := _withdrawn(name, data or {})) is not None
+            and message.re == withdrawn.id):
+        try:
+            on_file = store.get(withdrawn.id)
+        except ShipError:
+            on_file = None
+        if on_file != withdrawn:
+            reason = 'not the request the ship filed'  # a withdrawal closes only the ship's own request, as filed
     if reason is not None:
         raise IntentRefused(f'compaction intent {message.id} refused: {reason}')
     return message, None
@@ -904,11 +917,161 @@ def observe(seat, data, record, reading, launched):
                 source_launch=key or data['source_launch'], disabled=False, reading_unknown=False)
 
 
-def threshold(seat, data, *, again=False):
+STANDING = ('a handoff request to it already stands: {request} from {sender}, {why}; the ship files no request of its '
+            'own until that one no longer stands')
+STANDING_OPEN = 'still open'
+STANDING_HANDOFF = 'with its handoff {handoff} open on it'
+STANDING_HELD = 'with its delivery hold for handoff {handoff} in force'
+WITHDRAWN = ('{name}: this threshold request was retired by the ship once its handoff went stale; it is not to be '
+             'answered, and a new request takes its place.')
+
+
+def _handoff_request(seat, message) -> bool:
+    """A request for the seat's handoff in the one form (handoff_refresh.SUBJECT, not a reply), to this seat: the
+    ship's own (a threshold or record-size request, handoff_refresh.ship_request) or a seat's the ship file names
+    systems, in its exact words (requested_start.request's form). The reading fresh_handoff._later_request takes."""
+    from . import handoff_refresh
+    if (message.kind, message.to, message.subject, message.re) != ('order', seat.name, handoff_refresh.SUBJECT, None):
+        return False
+    if message.sender == post.SHIP:
+        return handoff_refresh.ship_request(message) is not None
+    spec = seat.ship.seats.get(message.sender)
+    return (spec is not None and spec.role == 'systems' and spec.name != seat.name
+            and message.body == handoff_refresh.request_text(False) and (message.due, message.speed) == (None, None))
+
+
+def _retired(data, request) -> bool:
+    """REQUEST is a threshold request this journal filed itself (protocol_requests) and no longer holds: retired
+    (retire_request) or replaced (renew_not_ready), each on its own proofs."""
+    try:
+        own = decode(data['request']).id if data.get('request') else None
+    except ShipError:
+        own = None
+    return request.sender == post.SHIP and request.id in data['protocol_requests'] and request.id != own
+
+
+def _candidates(store, seat, launched) -> dict:
+    """The one-form requests to the seat's current launch (_handoff_request), by id."""
+    from datetime import datetime
+    since = datetime.fromisoformat(launched.at) if launched is not None else None
+    return {message.id: message for message in store.for_seat(seat.name)
+            if (since is None or message.at >= since) and _handoff_request(seat, message)}
+
+
+def _newest(messages):
+    return max(messages, key=lambda message: (message.at, message.id), default=None)
+
+
+def _stands(store, seat, data, request, state) -> str | None:
+    """Why REQUEST stands for the seat's current launch, or None. Its newest word to ship decides first: a 'Not
+    ready' closes it and declines any handoff on it. Open (no report of the seat's closes it), it stands, a self-handoff
+    posted before its report included. Closed, it stands while an open self-handoff of the seat's replies to it that is
+    neither spent (the journal's used) nor proved stale by a later turn after its newest report on it, or after the
+    handoff itself before any report (later_turn, the proof refused_then_stale and clearance_still_proved read). An
+    unreadable record proves nothing stale. A threshold request this journal retired never stands by a handoff: a
+    reply to it never counts again."""
+    from .handoff_refresh import NOT_READY
+    replies = store.replies(request)
+    words = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
+    if words and words[-1].body.strip() == NOT_READY:
+        return None
+    if store.is_open(request):
+        return STANDING_OPEN
+    if _retired(data, request):
+        return None
+    for handoff in reversed(replies):
+        if ((handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', seat.name, seat.name, request.id)
+                or handoff.at < request.at or handoff.id in data['used'] or not open_self_handoff(store, seat.name, handoff)):
+            continue
+        after = [word for word in words if word.at >= handoff.at]
+        if state is not None and later_turn(state, (after[-1] if after else handoff).at):
+            continue
+        return STANDING_HANDOFF.format(handoff=handoff.id)
+    return None
+
+
+def standing_request(store, seat, launched, data, *, state=None, exclude=None):
+    """(request, reason) for a request for the seat's handoff that stands for its current launch, or None; read only,
+    under the seat's post admission, as every publication to the seat is made.
+
+    The candidates are the one-form requests to this launch (_handoff_request). EXCLUDE, a request its caller is
+    replacing itself (renew_not_ready), never stands here, though it still supersedes older ones. A newer request
+    supersedes an older one as each family's own reader has it: of the systems seats' requests only the newest general
+    refresh request counts, and none where that is another seat's (handoff_refresh.current_refresh_request, as
+    requested_start.request reads it; the ship's own never supersede it); of the ship's own only its newest. Each counted one stands by _stands. Whatever supersession says, a request named
+    by the seat's delivery hold in force (delivery_hold.in_force: holding or taken, current, usable, its handoff
+    published) stands until that hold ends by its own rule; a hold cancelled, expired or otherwise ended, or one that
+    cannot be read, holds nothing here. Of those that stand, the newest is named. Nothing is adopted, armed, counted
+    or closed here."""
+    from . import delivery_hold, handoff_refresh
+    candidates = _candidates(store, seat, launched)
+    newest = handoff_refresh.current_refresh_request(store, seat.name, launched)
+    ship = _newest(message for message in candidates.values() if message.sender == post.SHIP)
+    counted = [request for request in (newest, ship)
+               if request is not None and request.id in candidates and request.id != exclude]
+    found = [(request, STANDING.format(request=request.id, sender=request.sender, why=why))
+             for request in counted if (why := _stands(store, seat, data, request, state)) is not None]
+    held = delivery_hold.in_force(seat.ship.runtime, store, seat.name)
+    if held is not None and held['request'] in candidates and held['request'] != exclude:
+        request = candidates[held['request']]
+        why = STANDING_HELD.format(handoff=held['handoff'])
+        found.append((request, STANDING.format(request=request.id, sender=request.sender, why=why)))
+    return max(found, key=lambda item: (item[0].at, item[0].id), default=None)
+
+
+def _withdraw(seat, data, request) -> bool:
+    """The ship's own threshold request, retired while still open in the store: its closing report (the seat's own
+    report to ship on it, the one post that closes an order, in fixed words, as fresh_handoff._yield closes a stage's
+    request) is prepared and saved among the journal's intents with the request it closes (`withdrawn`), so that
+    recover publishes it once, by its saved id, before any new request is prepared (threshold); a cut between its save
+    and its publication replays that same id. A request of a systems seat's is never withdrawn by the ship, nor one
+    not exactly the ship's threshold request (_request). Returns whether a withdrawal was prepared."""
+    if (request.sender != post.SHIP or request.id == data.get('displaced')
+            or _request(seat.name, {'request': request.to_json()}) != request):
+        return False
+    store = post.Store(seat.ship.runtime)
+    try:
+        if store.get(request.id) != request or not store.is_open(request):
+            return False
+    except ShipError:
+        return False  # not on file: nothing stands to withdraw
+    notice = store.prepare('report', seat.name, post.SHIP, WITHDRAWN.format(name=seat.name), re=request.id)
+    data['withdrawn'] = request.to_json()
+    data['intents'].append(notice.to_json())
+    return True
+
+
+def _withdrawn(name, data):
+    """The ship's own threshold request the journal saved as withdrawn, when it is exactly that; else None."""
+    if not isinstance(data.get('withdrawn'), str):
+        return None
+    return _request(name, {'request': data['withdrawn']})
+
+
+def threshold(seat, data, *, again=False, reading=None, exclude=None):
+    """The ship's threshold request: prepared and saved before its publication, once, where the journal holds none.
+    Before it is prepared, under the tick's own post admission: a withdrawal saved earlier is published by its id
+    (recover), the newest threshold request this journal retired is withdrawn first where it is still open, and
+    nothing is prepared where another request for the seat's handoff stands (standing_request), whose reason the
+    journal keeps. READING gives the record that proves a handoff stale; EXCLUDE, the request renew_not_ready
+    replaces."""
     runtime = seat.ship.runtime
     if data.get('request') is None:
         from .handoff_refresh import SUBJECT
-        message = post.Store(runtime).prepare('order', post.SHIP, seat.name, threshold_body(again), subject=SUBJECT)
+        store = post.Store(runtime)
+        if data['intents']:
+            recover(runtime, data, seat.name)  # a withdrawal saved earlier, published once by its id
+        launched = seat.launched()
+        own = _newest(message for message in _candidates(store, seat, launched).values()
+                      if message.sender == post.SHIP)
+        if own is not None and own.id != exclude and _retired(data, own) and _withdraw(seat, data, own):
+            save(runtime, seat.name, data)  # saved before its post, so that a cut replays this same id
+            recover(runtime, data, seat.name)
+        state = reading.state if reading is not None else None
+        if (found := standing_request(store, seat, launched, data, state=state, exclude=exclude)) is not None:
+            data['reason'] = found[1]
+            return
+        message = store.prepare('order', post.SHIP, seat.name, threshold_body(again), subject=SUBJECT)
         data['request'] = message.to_json()
         data['protocol_requests'].append(message.id)
         data['intents'].append(message.to_json())
@@ -1577,8 +1740,10 @@ def renew_not_ready(seat, data, reading, store) -> bool:
     to the replaced request never counts again: the journal owns the new request alone. Nothing is asked again where
     the journal holds anything that could start the seat or publish its messages (a readiness, an attestation, a
     transition, an error), where a systems seat's request displaced the ship's, where the seat's staged handoff
-    (fresh_handoff) stands, or where that state cannot be read. Returns whether it asked again. The caller holds the
-    seat's post and saves the journal."""
+    (fresh_handoff) stands, or where that state cannot be read. Nor where another request for the seat's handoff stands
+    (standing_request, the request it replaces aside), read before anything is released: its reason is kept and
+    nothing is released or filed. Returns whether it asked again. The caller holds the seat's post and saves the
+    journal."""
     from . import fresh_handoff
     from .handoff_refresh import NOT_READY
     if (seat.session.human or seat.spec.role == 'hand' or data.get('disabled') or data.get('ready')
@@ -1598,19 +1763,28 @@ def renew_not_ready(seat, data, reading, store) -> bool:
         return False  # its newest word decides: a handoff reported after a 'Not ready' stands on its own routes
     if not rested_after(reading.state, words[-1].at):
         return False
+    if (found := standing_request(store, seat, seat.launched(), data, state=reading.state,
+                                  exclude=request.id)) is not None:
+        data['reason'] = found[1]  # before any release: the reservation and the request stay as they are
+        return False
     release(data, ASKED_AGAIN_REASON)
     data['request'] = None
-    threshold(seat, data, again=True)
-    return True
+    threshold(seat, data, again=True, reading=reading, exclude=request.id)
+    return data.get('request') is not None
 
 
 def retire_request(seat, data) -> None:
     """A clearance gone stale by a later turn or new work: its threshold request is retired (its id stays in
-    protocol_requests, its handoff in used), so the next tick's threshold() asks for a new handoff, once per request."""
-    if seat.session.human or seat.spec.role == 'hand' or _request(seat.name, data) is None or data.get('transition'):
+    protocol_requests, its handoff in used), so the next tick's threshold() asks for a new handoff, once per request.
+    Where the retired request is the ship's own and still open in the store, its withdrawal is saved with it
+    (_withdraw) and published by its id before any new request is prepared; a systems seat's request is never
+    withdrawn by the ship."""
+    request = _request(seat.name, data)
+    if seat.session.human or seat.spec.role == 'hand' or request is None or data.get('transition'):
         return
     data['request'] = None
     data['reason'] = 'its clearance went stale; the ship asks it for a new handoff'
+    _withdraw(seat, data, request)
 
 
 def unreadable_clearance(seat, data, store) -> None:
@@ -2415,7 +2589,7 @@ def tick(seat, *, store=None):
                 if automatic:  # a person's seat set for refresh: the ship asks for its handoff (auto_refresh)
                     auto_act = auto_refresh.step(seat, data, reading, store=store)
                 else:
-                    threshold(seat, data)
+                    threshold(seat, data, reading=reading)
             else:
                 data['reason'] = 'below compaction threshold'
             prepared = data.get('ready') or (data.get('attestation') or {}).get('binding')
