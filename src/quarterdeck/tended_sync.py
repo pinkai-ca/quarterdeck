@@ -105,7 +105,7 @@ def _tool_hold(seat, record, state, hold):
     from .servicectl import process_start
 
     launch = seat.launched()
-    if not tended_rest.candidate(seat.harness, launch, state):
+    if not tended_rest.candidate(launch, state):
         return idle.second(seat, state, hold)[1]
 
     # Bind the state to the retained record before taking the one screen both readings will use.
@@ -153,10 +153,14 @@ def _seat_quiet(peer, spec, tmux, attempts) -> tuple[str, str] | None:
     hold = idle.check(state, seat=seat if state is None else None)
     tools_unknown = hold is not None and hold.dimension == 'tools-unknown'
     if tools_unknown:
-        try:
-            hold = _tool_hold(seat, record, state, hold)
-        except (OSError, ValueError, ShipError, TmuxError):
-            return 'uncertain', f'{spec.name}: its tool evidence could not be read'
+        from .harness import tended_rest
+        if not tended_rest.supports(seat.harness):
+            _, hold, _ = idle.second(seat, state, hold)
+        else:
+            try:
+                hold = _tool_hold(seat, record, state, hold)
+            except (OSError, ValueError, ShipError, TmuxError):
+                return 'uncertain', f'{spec.name}: its tool evidence could not be read'
     if hold is not None:
         kind = 'busy' if hold.dimension in ('turn-open', 'queue-pending', 'queue-unrecorded', 'tools-pending') else 'uncertain'
         return kind, f'{spec.name}: {hold.reason}'

@@ -1,15 +1,18 @@
 """The extra plain rest measured for tended updates. No other screen reader consumes it."""
 
-from . import codex, codex_screen_forms as forms
-from .queue_witness import CODEX_177, CODEX_ITEM, CODEX_PREVIEW
-from .types import Screen, _cells
-
 WIDTH, HEIGHT = 283, 61
 
 
-def candidate(harness, launch, state) -> bool:
+def supports(harness) -> bool:
+    """Dispatch before any launch lookup or program-specific imports."""
+    return getattr(harness, 'name', None) == 'codex'
+
+
+def candidate(launch, state) -> bool:
     """A successful reply in this launch, with only opaque tool evidence left to settle."""
-    if (getattr(harness, 'name', None) != 'codex' or getattr(launch, 'version', None) != CODEX_177
+    from .queue_witness import CODEX_177
+
+    if (getattr(launch, 'version', None) != CODEX_177
             or getattr(launch, 'harness', None) != 'codex' or not getattr(launch, 'start', None)
             or state.turn_open is not False or state.pending_tools is not None or state.active_tools != ()
             or state.open_tool is not None or state.queued != () or state.queue_error or state.failure
@@ -24,6 +27,10 @@ def candidate(harness, launch, state) -> bool:
 
 def matches(screen, pane, launch, state) -> bool:
     """Check the captured pane and every row. The caller binds the retained record and checks the pane again."""
+    from . import codex, codex_screen_forms as forms
+    from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
+    from .types import Screen, _cells
+
     if (type(screen) is not Screen or screen.box != '' or screen.working is not False
             or screen.interruption is not None or screen.queued or screen.unknown or screen.starting or screen.fresh
             or getattr(pane, 'id', None) != launch.pane or getattr(pane, 'pid', None) != launch.pid

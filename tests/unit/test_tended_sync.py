@@ -525,6 +525,47 @@ def test_unmeasured_item_adds_only_tool_uncertainty_to_a_generated_codex_record(
     assert after == replace(before, pending_tools=None, last_write=after.last_write)
 
 
+@pytest.mark.parametrize('case,expected,reads', [
+    ('incomplete', ('uncertain', 'worker: tool state unknown'), []),
+    ('unmeasured', ('uncertain', 'worker: tool state unknown'), ['launch']),
+    ('unreadable', ('uncertain', 'worker: tool state unknown: its screen could not be read'), ['launch']),
+    ('rest', ('quiet', None), ['launch', 'screen']),
+    ('busy', ('busy', 'worker: tools pending: its screen shows 1 terminal in the background'), ['launch', 'screen']),
+])
+def test_other_programs_use_only_the_ordinary_second_witness(pair, monkeypatch, case, expected, reads):
+    from quarterdeck.harness.types import Screen, State, Tokens, Turn
+
+    turn = Turn(0, T0, T0 + timedelta(seconds=1), 'Question', 'Answer', None, Tokens())
+    state = State(turns=1, last_input_at=T0, completed_turns=() if case == 'incomplete' else (turn,),
+                  pending_tools=None)
+    events = []
+    ordinary = idle.second
+
+    def second(seat, state, hold):
+        events.append('second')
+        return ordinary(seat, state, hold)
+
+    def launched():
+        events.append('launch')
+        if case == 'unreadable':
+            raise OSError
+        return SimpleNamespace(version='other' if case == 'unmeasured' else 'measured')
+
+    def screen():
+        events.append('screen')
+        return Screen('generated', box='', working=False)
+
+    harness = SimpleNamespace(name='claude', state=lambda record: state, background_versions=('measured',),
+                              background=lambda frame, version: (('terminal', 1),) if case == 'busy' else ())
+    seat = SimpleNamespace(harness=harness, launched=launched, record=lambda: Path('generated'))
+    monkeypatch.setattr('quarterdeck.seat.Seat', lambda *args: seat)
+    monkeypatch.setattr('quarterdeck.door.Door', lambda seat: SimpleNamespace(screen=screen))
+    monkeypatch.setattr(tended_sync, 'seat_live', lambda seat: ('live', None))
+    monkeypatch.setattr(idle, 'second', second)
+    assert tended_sync.quiet(pair.peer, None) == expected
+    assert events == ['second', *reads]
+
+
 @pytest.fixture
 def small_rest(pair, command, tmp_path, monkeypatch):
     """A retained synthetic launch, opaque execution and one completed reply. Every row is generated."""
@@ -568,12 +609,21 @@ def small_rest(pair, command, tmp_path, monkeypatch):
 def test_small_plain_rest_only_settles_the_tended_wait(pair, command, small_rest):
     from quarterdeck.door import Door
     from quarterdeck.harness import queue_witness
+    from quarterdeck.harness.base import record_fingerprint
     from quarterdeck.harness.types import Screen
 
     case = small_rest
     seat = case.seat
     state = seat.harness.state(seat.record())
-    screen = Door(seat).screen()
+    door = Door(seat)
+    launch = case.launch
+    key = (launch.pane, launch.pid, launch.at, launch.version)
+    witness = (key, str(case.joined), record_fingerprint(case.joined))
+    assert door.witnessing() and door.closed_witness() == witness
+    screen = door.screen()
+    assert door.capture_witness == witness == door.closed_witness()
+    assert door.captured_pane == case.pane and (case.pane.width, case.pane.height) == (283, 61)
+    assert screen == seat.harness.screen_at_width(door.captured_text, 283)
     assert type(screen) is Screen and idle.at_rest(screen)
     assert state.pending_tools is None and state.completed_turns[-1].successful
     assert idle.second(seat, state, idle.check(state), screen=screen)[1].dimension == 'tools-unknown'
@@ -583,6 +633,13 @@ def test_small_plain_rest_only_settles_the_tended_wait(pair, command, small_rest
     row, = tended_sync.run(pair.tender)['ships']
     assert row['disposition'] == 'synced' and command.upgrades == [(Path('/repo'), B)]
     assert case.captures == 2  # first proof, then the installer under its lock
+
+
+def test_small_rest_rejects_the_same_reply_one_row_earlier(pair, small_rest):
+    rows = small_rest.rows
+    rows[37], rows[38] = rows[38], rows[37]
+    kind, reason = tended_sync.quiet(pair.peer, None)
+    assert kind == 'uncertain' and 'tool state unknown' in reason
 
 
 def test_small_rest_is_proved_again_under_lock(pair, command, small_rest):
