@@ -27,12 +27,12 @@ hung, release = map(Path, sys.argv[1:3])
 
 def hangup(*_):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    try:  # the test holds the reading end open from before the launch; one left after its test still ends here
+    try:  # the test holds the reading end open from before the launch
         told = os.open(hung, os.O_WRONLY | os.O_NONBLOCK)
         os.write(told, b"h")
         os.close(told)
     except OSError:
-        pass
+        os._exit(1)  # not told: end at once, unsuccessfully, so the observer's pidfd wakes and it fails, never waits
     while not release.exists():
         time.sleep(.01)
     os._exit(0)
