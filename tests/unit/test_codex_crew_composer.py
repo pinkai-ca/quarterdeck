@@ -19,6 +19,7 @@ ONE = ' · 1 background terminal running' + NOTE_TAIL
 TWO = ' · 2 background terminals running' + NOTE_TAIL
 RIGHT = '⚠ 1 warning · v2 in view'
 CLOCK = '▸ Worked for 2m 07s • 4:31 PM'
+REPLY_CLOCK = '▸ Worked for 12m 3s • 10:31 PM'
 STATUS = '  GPT-6.3 Astra high · ~/example · '
 HEADER = 'qd > ' + 'h' * 44
 FOLDED = HEADER + '\n' + 'x' * 1400 + '\n'
@@ -30,6 +31,13 @@ WRAP = ['a' * 304 + ':', 'abcd.ef:1234–5678 ' + 'z' * 292, 'abcde ' + 'q' * 28
 
 def wrapped(parts):
     return HEADER + 'hh\n' + ' '.join(parts) + '\n'
+
+
+def check_rows(screen, start, widths):
+    rows = screen.text.splitlines()
+    assert len(rows) == 71 and len(rows[70]) == 317
+    assert [len(line.rstrip(' ')) for line in rows[start:70]] == widths
+    assert all(len(line) == 318 for line in rows[start:70])
 
 
 def layout(live):
@@ -48,25 +56,41 @@ def layout(live):
             body = live.get('visual', body)
             start = 66 - len(body)
             lines[start:68] = ['› ' + header, *['  ' + part for part in body], '']
+    pad_from = start - 1
     if active:
-        if not draft or live.get('detail'):
-            name, detail = (15, 28) if draft else (71, 76)
-            lines[start - 4] = WORKING.replace('Working', 'g' * name)
-            lines[start - 3] = '  ' + 'd' * (detail - 2)
+        pad_from = start - 4
+        if not draft:
+            pad_from = 59
+            lines[32] = ''  # one earlier clock on the measured working layout
+            lines[59:63] = ['  ' + 'd' * 292, '', 'r' * 81, '']
+            lines[63], lines[64] = WORKING + ONE, '  ' + 'd' * 120
+        elif live.get('detail'):
+            lines[63], lines[64] = WORKING.replace('Working', 'g' * 15), '  ' + 'd' * 26
         else:
             lines[start - 3] = live.get('head', WORKING) + live.get('note', '')
         lines[start - 2] = ''
+    elif not draft and live.get('reply'):
+        lines[15] = lines[32] = ''
+        pad_from = 59
+        lines[59:67] = ['', REPLY_CLOCK, '', '• ' + 'r' * 135, '', '  ' + 'd' * 185, '', '']
+    elif draft and live.get('inline_reply'):
+        pad_from = 58
+        lines[58:65] = [REPLY_CLOCK, '', '• ' + 'r' * 136, '', '  ' + 'd' * 181, '', '']
+    elif draft and live.get('fold_reply'):
+        pad_from = 62
+        lines[62:67] = [CLOCK, '', '• generated final line', '', '']
+    elif draft and live.get('history'):
+        pad_from = 63
+        lines[64] = '  '.ljust(live['history'], 'g')
     lines[69] = STATUS.ljust(live['status'], 's')
     lines[70] = (QUEUE_HINT.ljust(317) if draft and active
                  else ('' if draft else UNFRAMED_FOOTER).ljust(293) + RIGHT)
-    for at in range(start - 4 if active else start - 1, 70):
+    for at in range(pad_from, 70):
         lines[at] = lines[at].ljust(318)
     if active and draft:
         if live.get('short'):
             lines[start - 3] = lines[start - 3].rstrip(' ')
         lines[start - 2] = ' ' * live.get('gap', 318)
-    if live.get('history'):
-        lines[64] = '  '.ljust(live['history'], 'g').ljust(318)
     for at, value in live['changes'].items():
         lines[at] = value
     return '\n'.join(lines) + '\n'
@@ -106,7 +130,7 @@ def plain(setup, monkeypatch):  # noqa: F811 -- imported stand-in fixture
 
 
 @pytest.mark.parametrize('active, payload, options', [
-    (False, INLINE, dict(status=67)),
+    (False, INLINE, dict(status=67, inline_reply=True)),
     (True, FOLDED, dict(status=67, fold=True)),
     (True, FOLDED, dict(status=67, fold=True, note=ONE)),
     (True, FOLDED + 'more\n', dict(status=67, fold=True, note=ONE)),
@@ -131,6 +155,8 @@ def test_eight_pastes_read_before_and_after_and_again_at_submit(plain, active, p
         assert type(shown) is Screen and shown.working is active and shown.box
         assert seat.harness.box(payload).matches(shown.box, 315)
         assert shown.box == d.after_paste.box
+    if payload == INLINE:
+        check_rows(d.after_paste, 58, [30, 0, 138, 0, 183, 0, 0, 51, 280, 0, 0, 67])
     if 'visual' in options:
         assert [len(part.rstrip(' ')) for part in d.after_paste.box.splitlines()] == [51, 305, 310, 34]
 
@@ -255,14 +281,19 @@ def test_working_can_arm_while_posting_but_the_gate_waits_for_the_closed_turn(pl
     data = gate(svc, seat, reading)
     active = Door(seat).screen()
     assert active.working is True and active.box == ''
+    check_rows(active, 59, [294, 0, 81, 0, 100, 122, 0, 0, 26, 0, 67])
+    assert seat.harness.background(active, '0.180.0') is None
     assert compaction._arm_word(seat, data, record, reading, active) is None
     assert compaction.obstruction(seat, data, record, reading) == 'waiting for exact recorded turn completion'
-    live.update(active=False)
-    assert Door(seat).screen().box is None  # history still contains a clock
+    live.update(active=False, reply=True, status=63)
+    assert Door(seat).screen().box is None  # the nearby clock cannot close an open turn
     with record.open('a') as stream:
         stream.write(row('event_msg', {'type': 'task_complete', 'turn_id': 'posting'}, post.now()))
     reading = seat.harness.compactions(record)
     assert reading.complete and not reading.state.turn_open
+    finished = Door(seat).screen()
+    check_rows(finished, 59, [0, 30, 0, 137, 0, 187, 0, 0, 26, 0, 63])
+    assert idle.at_rest(finished)
     assert compaction.obstruction(seat, data, record, reading) is None
     assert data['witness'] == idle.RECORD
     assert svc.handoff_quiet(seat, reading.state, None) is None
@@ -271,8 +302,10 @@ def test_working_can_arm_while_posting_but_the_gate_waits_for_the_closed_turn(pl
     assert svc.handoff_quiet(seat, reading.state, None)[0] == 'box'
 
 
-def test_closed_quiet_never_settles_unknown_tools_at_the_gate(plain, monkeypatch):
+@pytest.mark.parametrize('reply', [False, True])
+def test_closed_quiet_never_settles_unknown_tools_at_the_gate(plain, monkeypatch, reply):
     svc, seat, live, record = plain
+    live.update(reply=reply)
     state = replace(seat.harness.state(record), pending_tools=None)
     monkeypatch.setattr(seat.harness, 'state', lambda record: state)
     reading = replace(seat.harness.compactions(record), state=state)
@@ -412,3 +445,51 @@ def test_preserve_extra_headers_reply_line_and_interior_whitespace(plain, second
     assert [part.rstrip(' ') for part in d.submit_frame.box.split('\n')] == payload.splitlines()
     changed = payload.replace('next   word', 'next word')
     assert not seat.harness.box(changed).matches(d.submit_frame.box, 315)
+
+
+@pytest.mark.parametrize('head', [WORKING + TWO, WORKING.replace('Working', 'g' * 71)])
+def test_both_synthetic_101_cell_headings_are_work_only(plain, head):
+    # The earlier 101/76 measurement cannot distinguish a task title from a terminal note.
+    svc, seat, live, record = plain
+    live.update(active=True, status=67, changes={63: head.ljust(318), 64: ('  ' + 'd' * 74).ljust(318)})
+    shown = Door(seat).screen()
+    check_rows(shown, 63, [101, 76, 0, 0, 26, 0, 67])
+    assert shown.box == '' and shown.working is True
+    assert not idle.at_rest(shown) and seat.harness.background(shown, '0.180.0') is None
+
+
+@pytest.mark.parametrize('note', [ONE[:-1], ONE[:-3] + '…', TWO + ' more', TWO.replace('2', '3')])
+def test_only_a_complete_measured_note_reads_on_the_empty_working_layout(plain, note):
+    svc, seat, live, record = plain
+    live.update(active=True, changes={63: (WORKING + note).ljust(318)})
+    assert Door(seat).screen().box is None
+
+
+@pytest.mark.parametrize('at, value', [
+    (26, '  earlier terminal mention'), (59, 'extra'), (60, CLOCK), (61, 'extra'),
+    (62, '• ' + 'r' * 134), (63, 'extra'), (64, '  ' + 'd' * 184), (64, '• ' + 'd' * 185), (65, 'extra'),
+])
+def test_completed_reply_needs_the_whole_suffix_and_clear_history(plain, at, value):
+    svc, seat, live, record = plain
+    live.update(reply=True, changes={at: value.ljust(318)})
+    assert Door(seat).screen().box is None
+
+
+def test_resting_fold_with_the_last_bullet_above_the_gap(plain):
+    svc, seat, live, record = plain
+    live.update(reply=True, fold=True, fold_reply=True)
+    d = Door(seat)
+    assert d.deliver(FOLDED, confirm=False).result == 'typed'
+    check_rows(d.after_paste, 62, [29, 0, 22, 0, 0, 29, 0, 63])
+    assert d.after_paste.working is False and d.after_paste.box == d.submit_frame.box
+    assert not d.unread and live['pasted'] == live['submitted'] == 1
+
+
+@pytest.mark.parametrize('at, value', [(58, ''), (59, 'extra'), (60, '• ' + 'r' * 135),
+                                       (62, '  ' + 'd' * 185), (63, 'extra'), (20, '  earlier terminal mention')])
+def test_unproved_inline_gap_is_held_after_read_admission(plain, at, value):
+    svc, seat, live, record = plain
+    live.update(status=67, inline_reply=True, after=lambda frame: frame['changes'].update({at: value.ljust(318)}))
+    d = Door(seat)
+    assert d.deliver(INLINE, confirm=False).result == 'blind'
+    assert not d.unread and live['pasted'] == 1 and live['submitted'] == 0

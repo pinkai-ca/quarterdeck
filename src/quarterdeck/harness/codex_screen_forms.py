@@ -296,6 +296,7 @@ def _crew_cells(text: str) -> int | None:
 PLAIN_180_STATUS = re.compile(r'  GPT-6\.3 Astra high · [~/]\S+ · \S.*')
 PLAIN_180_RIGHT = re.compile(r'⚠ 1 warning · [a-z][0-9] [a-z]{2} [a-z]{4}')
 PLAIN_180_CLOCK = re.compile(r'▸ Worked for [0-9]+m [0-5][0-9]s • (?:[1-9]|1[0-2]):[0-5][0-9] [AP]M')
+PLAIN_180_REPLY_CLOCK = re.compile(r'▸ Worked for [1-5][0-9]m [0-9]s • 1[0-2]:[0-5][0-9] [AP]M')
 
 
 def _crew_box(rows, raw):
@@ -316,7 +317,7 @@ def _crew_box(rows, raw):
     return start, '\n'.join(row[2:] for row in raw[start:67]), (-3,)
 
 
-def _crew_activity(rows, start, offsets):
+def _crew_activity(rows, start, offsets, *, empty):
     """A single live heading in place, or no activity. An inline terminal note belongs only
     to a live heading, never to the resting composer. A count elsewhere remains ambiguous."""
     from .codex import (ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, LIVE_ROW, NOTE_TAIL,
@@ -333,8 +334,11 @@ def _crew_activity(rows, start, offsets):
         if 'esc to interrupt' in row or ACTIVITY_ELAPSED.search(row):
             if active or at - start not in offsets or not _live_row(row):
                 return None
-            note = LIVE_ROW.fullmatch(row)['note']
-            if note and (at != start - 3 or note not in (
+            live = LIVE_ROW.fullmatch(row)
+            note = live['note']
+            if TERMINAL_WORD.search(row[:live.start('note')]):
+                return None
+            if note and ((not empty and at != start - 3) or note not in (
                     ' · 1 background terminal running' + NOTE_TAIL,
                     ' · 2 background terminals running' + NOTE_TAIL)):
                 return None
@@ -344,6 +348,39 @@ def _crew_activity(rows, start, offsets):
         elif COUNT_FRAGMENT.search(row) or TERMINAL_WORD.search(row):
             return None
     return active
+
+
+def _crew_rest_gap(rows, raw, start, box):
+    """Only the measured replies above a quiet composer. The last two rows are already blank.
+    The clock identifies a layout. The door separately proves the latest completion."""
+    if not box and not any(rows[59:65]):
+        return any(PLAIN_180_CLOCK.fullmatch(row) for row in rows[:59])
+    if box and not rows[start - 3]:
+        return True
+    if box and start == 67:  # a fold with transcript text just above the gap
+        if _crew_cells(raw[64]) != 318:
+            return False
+        if observed_class(rows[64]) == 'indented-2':
+            return True
+        return (observed_class(rows[64]) == 'bullet' and not rows[63]
+                and bool(PLAIN_180_CLOCK.fullmatch(rows[62]) or PLAIN_180_REPLY_CLOCK.fullmatch(rows[62])))
+
+    # The completed reply has a continuation. Its placement differs by two rows when the
+    # editor shows the inline header, body and final LF instead of the empty placeholder.
+    if box:
+        if start != 65:
+            return False
+        widths = (138, 183)
+    else:
+        if rows[59] or any(_crew_cells(line) != 318 for line in raw[59:66]):
+            return False
+        widths = (137, 187)
+    clock, gap, bullet, space, detail = rows[start - 7:start - 2]
+    if not PLAIN_180_REPLY_CLOCK.fullmatch(clock) and not (box and PLAIN_180_CLOCK.fullmatch(clock)):
+        return False
+    return (_crew_cells(clock) == 30
+            and not gap and not space and observed_class(bullet) == 'bullet'
+            and observed_class(detail) == 'indented-2' and (_crew_cells(bullet), _crew_cells(detail)) == widths)
 
 
 def _crew_plain_rows(raw):
@@ -361,16 +398,9 @@ def _crew_plain_rows(raw):
     if (any(_crew_cells(line) != 318 for line in raw[start - 1:70])
             or any(rows[start - 2:start]) or rows.count('› ' + PLACEHOLDER) != int(not box)):
         return None
-    active = _crew_activity(rows, start, offsets)
-    if active is None:
+    active = _crew_activity(rows, start, offsets, empty=not box)
+    if active is None or (not active and not _crew_rest_gap(rows, raw, start, box)):
         return None
-    if not active and rows[start - 3]:
-        # On resting folds the transcript can reach the row above the two-row gap.
-        if (not box or start != 67 or observed_class(rows[64]) != 'indented-2'
-                or _crew_cells(raw[64]) != 318):
-            return None
-    if not box and not active and (any(rows[59:65]) or not any(PLAIN_180_CLOCK.fullmatch(row) for row in rows[:59])):
-        return None  # no initial plain rest measured
     if box and active:
         if rows[70] != QUEUE_HINT:
             return None
