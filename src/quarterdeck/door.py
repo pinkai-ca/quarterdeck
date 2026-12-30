@@ -204,7 +204,9 @@ class Door:
     unseen = False  # likewise: this delivery was admitted on an empty box after a closed turn, activity not seen
     unseen_witness = None  # and the witness of the capture that admitted it so, pinned at the last check before paste
     unseen_lost = False  # and its paste's wait saw a frame without that evidence: held, never evaluated again
+    read_first_composer = True  # standalone readings, including a probe before reservation
     first_capture = first_blocked = None
+    first_reservation = None
     first_paste = first_payload = None
     refused = False  # this delivery refused a list of choices: never twice, never typed unread after
     refusal_failed: str | None = None
@@ -266,7 +268,7 @@ class Door:
         self.first_capture = self.first_blocked = None
         crew = self.witnessing()
         before = self.closed_witness() if crew else None
-        candidate = crew and hasattr(self.seat, 'launch_stamp')
+        candidate = self.read_first_composer and crew and hasattr(self.seat, 'launch_stamp')
         initial = self._first_witness() if candidate and before is None else None
         screen = self._capture_screen()
         if before is not None and screen is not None and self.captured_pane is not None:
@@ -328,25 +330,30 @@ class Door:
         self.first_capture = initial, layout
         return replace(screen, box=box, working=False)
 
-    def _prepared_first(self, proof, text):
-        """Only a single ordinary order reserved on this launch can own the first draft."""
+    def _first_reservation(self, proof, text, phase, shown=None):
+        """Read the independent journal and the one order it names. Only phase and
+        the checked draft may change between admission, paste and submit."""
         from . import post, post_dir
         if proof is None or not text.endswith('\n') or not text.startswith(HEAD + 'order from '):
-            return False
+            return None
         try:
             journals = pending.active(self.seat)
             data = proof.data
             if (len(journals) != 1 or journals[0].path != proof.path or journals[0].data != data
-                    or data['phase'] != 'prepared' or data['record'] is not None or data['payload'] != text
-                    or not post.id_sender(data['message']) or not proof.same_launch(self.seat)):
-                return False
+                    or data['phase'] != phase or data['shown'] != shown or data['record'] is not None
+                    or data['payload'] != text or not post.id_sender(data['message'])
+                    or data['attempts'] != [proof.path.name] or not proof.path.name.startswith(data['message'] + '-')
+                    or not proof.same_launch(self.seat)):
+                return None
             # Read just the named order. No store inventory on the delivery path.
             path = post.Store(self.seat.ship.runtime).dir / (data['message'] + '.json')
             message = post.Message.from_json(post_dir.read_text(path, limit=post.DROP_MAX_BYTES))
-            return (message.id == data['message'] and message.to == self.seat.name
-                    and message.kind == 'order' and text == post.typed([message]))
+            if (message.id == data['message'] and message.to == self.seat.name
+                    and message.kind == 'order' and text == post.typed([message])):
+                return proof.path, dict(journals[0].data, phase='prepared', shown=None)
         except (OSError, ValueError, AttributeError, KeyError, TypeError, ShipError):
-            return False
+            return None
+        return None
 
     def _crew_composer(self, screen, witness):
         """Read only the measured crew forms that need a retained record across the capture."""
@@ -1161,10 +1168,17 @@ class Door:
         with shutdown.delivery(proof, runtime):  # the seat's own runtime: the stop takes part only in its own
             if proof and shutdown.requested():
                 return Delivery('withheld', 'service stopping before paste')
+            # Choose by the outer envelope alone, before any capture. A missing or
+            # inconsistent reservation for an order must never select unread delivery.
+            previous = self.read_first_composer
+            if text.startswith(HEAD):
+                self.read_first_composer = text.startswith(HEAD + 'order from ')
             try:
                 delivery = self._deliver(text, speed, confirm, proof, verify, human_wake=human_wake,
                                          before_enter=before_enter)
             finally:
+                self.read_first_composer = previous
+                self.first_capture = self.first_blocked = self.first_reservation = None
                 self.first_paste = self.first_payload = None
             if (proof is not None and self.after_paste is not None and runtime is not None
                     and getattr(self.harness, 'synthetic', False) is True):
@@ -1241,6 +1255,10 @@ class Door:
             reading = self.initial_obstruction(screen)
         if reading:
             return Delivery('withheld', str(reading))
+        if first is not None:
+            self.first_reservation = self._first_reservation(proof, text, 'prepared')
+            if self.first_reservation is None:
+                return Delivery("withheld", "first draft reservation unproved; nothing typed")
         payload_hook = self.adapter_hook('input_obstruction')
         if payload_hook is not None and (reason := payload_hook(text, screen)):
             return Delivery('withheld', reason)
@@ -1294,7 +1312,7 @@ class Door:
             if first != self.first_capture:
                 return Delivery("withheld", "first composer changed before paste; nothing typed")
             if first is not None:
-                if current.unread or current.unseen or pane != first[0].pane or not self._prepared_first(proof, text):
+                if current.unread or current.unseen or pane != first[0].pane:
                     return Delivery("withheld", "first draft reservation unproved; nothing typed")
                 self.first_paste, self.first_payload = first, text
             self.unread = current.unread  # the last reading before the paste decides (law: one-door)
@@ -1312,6 +1330,8 @@ class Door:
         if payload_hook is not None and (reason := payload_hook(text, screen)):
             return Delivery('withheld', reason)
         owned = None if first else paste_refusal.owner(self, text, screen)
+        if first and self._first_reservation(proof, text, 'prepared') != self.first_reservation:
+            return Delivery("withheld", "first draft reservation changed before paste; nothing typed")
         if first and self._first_witness() != first[0]:
             return Delivery("withheld", "first launch changed before paste; nothing typed")
         if proof:
@@ -1400,6 +1420,8 @@ class Door:
             return Delivery("blind", "launch changed after paste; not submitted or cleared")
         if verify is not None and not verify():
             return Delivery('blind', 'bound source changed after paste; not submitted or cleared')
+        if first and self._first_reservation(proof, text, 'pasting') != self.first_reservation:
+            return Delivery("blind", "first draft reservation changed after paste; not submitted or cleared")
         if proof:
             proof.save(phase="submitting", shown=shown.box)
         self.before_submit = shown
@@ -1726,6 +1748,10 @@ class Door:
         pane = self.tmux.pane(pane_id)
         if before_enter is not None and not before_enter(current, pane):
             return "bound input unconfirmed before submit; no key sent"
+        if (self.first_paste is not None
+                and self._first_reservation(self.proof, self.first_payload, 'submitting', current.box)
+                != self.first_reservation):
+            return "first draft reservation changed before submit; no key sent"
         if self.first_paste is not None and (pane != self.captured_pane or self._first_witness() != self.first_paste[0]):
             return "first launch changed before submit; no key sent"
         self.submit_key = 'sending'

@@ -621,6 +621,122 @@ def begin_record(record):
     record.write_text(row('session_meta', {'id': 'generated', 'cli_version': '0.180.0'}, post.now()))
 
 
+@pytest.mark.parametrize('case', ['question', 'answer', 'report', 'ack', 'resend', 'changed', 'carried',
+                                  'changed-resend', 'ordinary'])
+def test_service_first_transport_uses_its_own_envelope_through_receipt(initial, monkeypatch, case):
+    from quarterdeck import brief_change, lifecycle
+    svc, seat, live, record = initial
+    kind = case if case in ('question', 'answer', 'report', 'ack') else 'order'
+    parent = None
+    if kind in ('answer', 'report', 'ack'):
+        parent = svc.store.new('question' if kind == 'answer' else 'order', seat.name, 'generated', 'generated')
+    message = svc.store.new(kind, 'generated', seat.name, 'generated input', re=parent)
+    resend = case in ('resend', 'carried', 'changed-resend')
+    head = ''
+    if case in ('changed', 'carried', 'changed-resend'):
+        old, new = 'First line.\n', 'Edited line.\n'
+        head = brief_change.compose(seat.name, old, new)
+        if case != 'carried':
+            brief_change.seed(svc.runtime, seat.name, old)
+            path = svc.runtime / 'brief' / f'{seat.name}.md'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(new)
+    text = post.line_ends(head) + post.typed([message], second=(message.id,) if resend else ())
+    if case != 'ordinary':
+        # Even after paste the same quiet frame remains. A first-composer read at
+        # any point (including the pre-attempt and batch checks) would be wrong.
+        frame = first_layout(live)
+        svc.tmux.capture = lambda *args, **kwargs: frame
+        monkeypatch.setattr(Door, '_first_witness', lambda self: pytest.fail('unexpected first witness'))
+    send = svc.tmux.keys
+
+    def enter(*args):
+        send(*args)
+        assert live['box'] == text.rstrip('\n')
+        journal, = pending.active(seat)
+        assert journal.data['phase'] == 'submitting' and journal.data['payload'] == text
+        assert (journal.data['shown'] is None) == (case != 'ordinary')
+        begin_record(record)
+        input_row(record, text, post.now())
+
+    svc.tmux.keys = enter
+    if case == 'carried':
+        with lifecycle.claim(svc.runtime, seat.name):
+            svc._deliver_claimed(seat, [message], resend=True, carried_head=head)
+    else:
+        svc.deliver(seat, [message], resend=resend)
+    assert live['pasted'] == live['submitted'] == 1 and seat.record() == record
+    assert svc.attempts.latest()[message.id] == 'delivered' and (message.id, seat.name) not in svc.withheld
+    journal, = pending.active(seat, include_terminal=True)
+    assert journal.data['phase'] == 'delivered' and journal.data.get('unread', False) == (case != 'ordinary')
+    assert (seat.trusted / door.UNREAD_NOTE).exists() == (case != 'ordinary')
+    if case in ('changed', 'changed-resend'):
+        assert brief_change.told(svc.runtime, seat.name) == new
+
+
+def test_first_question_keeps_the_unread_post_paste_check(initial, monkeypatch):
+    from quarterdeck import unread_screen
+    svc, seat, live, record = initial
+    frame = first_layout(live)
+    svc.tmux.capture = lambda *args, **kwargs: frame
+    message = svc.store.new('question', 'generated', seat.name, 'generated question')
+    monkeypatch.setattr(unread_screen, 'harm', lambda *args: 'generated hold' if live['pasted'] else None)
+    svc.deliver(seat, [message])
+    assert svc.attempts.latest()[message.id] == 'blind'
+    assert live['pasted'] == 1 and not live['submitted'] and not record.exists()
+
+
+def test_first_composer_choice_ends_with_each_delivery_on_a_reused_door(initial):
+    svc, seat, live, record = initial
+    d = Door(seat)
+    assert d.reading().open and d.first_capture
+    message = svc.store.new('question', 'generated', seat.name, 'generated')
+    text = post.typed([message])
+    launch = seat.launched()
+    attempt = svc.attempts.open(message, seat.name, launch.pane, launch.pid, launch.at)
+    proof = pending.Proof.begin(seat, attempt, text)
+
+    def stop():
+        assert d.first_capture is None
+        return False
+
+    result = d.deliver(text, proof=proof, verify=stop)
+    assert result.result == 'withheld' and not live['pasted']
+    proof.finish(result.result)
+    svc.attempts.close(attempt, result.result)
+    assert d.reading().open and d.first_capture
+    proof, text = reserve(initial, 'generated')
+    assert d.deliver(text, proof=proof).result == 'pending'
+    assert not d.unread and live['pasted'] == live['submitted'] == 1
+    assert d.first_paste is d.first_payload is d.first_reservation is None
+
+
+@pytest.mark.parametrize('when', ['before', 'after', 'submit', 'disk'])
+def test_first_order_cannot_outlive_its_reservation(initial, when):
+    svc, seat, live, record = initial
+    proof, text = reserve(initial, 'generated')
+
+    def verify():
+        if when == 'before' and not live['pasted']:
+            proof.save(payload=text + 'changed')
+        if when == 'after' and live['pasted']:
+            proof.save(since=(post.now() - timedelta(seconds=1)).isoformat())
+        return True
+
+    def before_enter(screen, pane):
+        if when == 'submit':
+            proof.save(payload=text + 'changed')
+        if when == 'disk':
+            journal, = pending.active(seat)
+            journal.save(payload=text + 'changed')
+        return True
+
+    d = Door(seat)
+    result = d.deliver(text, proof=proof, verify=verify, before_enter=before_enter)
+    assert result.result == ('withheld' if when == 'before' else 'blind')
+    assert live['pasted'] == int(when != 'before') and not live['submitted'] and not d.unread
+
+
 @pytest.mark.parametrize('sessions', ['absent', 'empty', 'date'])
 def test_first_rest_is_read_only_and_supplies_no_terminal_evidence(initial, sessions):
     svc, seat, live, record = initial
@@ -777,7 +893,8 @@ def test_first_rest_requires_positive_launch_and_absence(initial, case, monkeypa
         assert d.first_blocked is None and not (seat.trusted / 'record').exists()
 
 
-@pytest.mark.parametrize('case', ['no-proof', 'different', 'wrong-order', 'no-lf', 'changed', 'new-record'])
+@pytest.mark.parametrize('case', ['no-proof', 'different', 'wrong-order', 'question-proof', 'batch',
+                                  'no-lf', 'changed', 'new-record'])
 def test_first_paste_needs_the_same_rest_and_prepared_order(initial, case):
     svc, seat, live, record = initial
     proof, text = reserve(initial, 'a generated order')
@@ -787,6 +904,13 @@ def test_first_paste_needs_the_same_rest_and_prepared_order(initial, case):
     if case in ('different', 'wrong-order'):
         text = text.replace('generated order', 'another order')
         if case == 'wrong-order':
+            proof.save(payload=text)
+    if case in ('question-proof', 'batch'):
+        other = svc.store.new('question', 'generated', seat.name, 'generated question')
+        if case == 'question-proof':
+            proof.save(payload=post.typed([other]))
+        else:
+            text = post.typed([svc.store.get(proof.data['message']), other])
             proof.save(payload=text)
     if case == 'no-lf':
         text = text.rstrip('\n')

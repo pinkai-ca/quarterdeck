@@ -172,6 +172,14 @@ def watch_cause(error: BaseException) -> str:
 LIVE_DEFERRED = 'the next launch receives it, and a resumed conversation may keep its own'
 
 
+def _unreserved_door(seat: Seat) -> Door:
+    """A batch check has no final envelope. Leave the first composer to Door.deliver
+    once the resend and any standing-orders head have been included in the reservation."""
+    door = Door(seat)
+    door.read_first_composer = False
+    return door
+
+
 class Service:
     def __init__(self, ship: Ship, tmux: Tmux):
         self.ship, self.tmux = ship, tmux
@@ -2192,7 +2200,7 @@ class Service:
             return f'{seat.name}: delivery held ({reason})'
         if resend:
             from . import paste_refusal
-            door = Door(seat)
+            door = _unreserved_door(seat)
             screen = door.screen()
             if reading := door.initial_obstruction(screen):
                 return f'{seat.name}: {reading}'
@@ -2214,7 +2222,7 @@ class Service:
         lines = []
         for index, message in enumerate(ordered):
             lines.append(self._deliver_current(seat, message, resend, carried_head))
-            reading = Door(seat).reading()
+            reading = _unreserved_door(seat).reading()
             if not reading.open and reading.clears != "dismissable":
                 if not resend:  # the rest wait on this same reading (delivery_wait, in memory only)
                     for later in ordered[index + 1:]:
@@ -2267,7 +2275,7 @@ class Service:
         if program_rollout.fresh_candidate_delivery_wait(seat, self.store, getattr(self, 'attempts', None), message):
             waits('program release')
             return f'{message.short} to {seat.name} · waits: its order starts on the next program release'
-        door = Door(seat)
+        door = _unreserved_door(seat)
         speed = message.speed
         reading = door.reading()
         clearable = reading.clears == "dismissable" or (speed == "interrupt" and reading.clears == "time")
