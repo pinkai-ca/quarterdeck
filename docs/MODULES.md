@@ -255,6 +255,7 @@ The modules that the framework table does not list, the module of each part amon
 | `retirement_proof.py` | read-only launch, trusted thread and native input evidence for individual retirement attempts |
 | `post_threads.py` | thread indexes, complete thread text, and bounded numbered output for `qd thread` |
 | `operational_notices.py` | status notices from ship-local tools, with bounded data, expiry and writer identity checks |
+| `grading_panel.py` | the grading round's panel mark as one fixed operational alert: no hand on the panel, panel state unreadable or stale, never the file's text |
 | `presentation.py` | published operational text and whole status, independent service liveness, local model start delays at display time, stale age and bounded fallback to current facts. Supplies no lifecycle, receipt or usage evidence |
 | `procstat.py` | the states `/proc` gives a process that has exited, each read as ended |
 | `process_tree.py` | the final-boundary proof, for a person's wall move alone, that no background work of a launch still runs: two whole stat-only observations of the process table, the program's only live descendants its registered inbox watch and that watch's shell |

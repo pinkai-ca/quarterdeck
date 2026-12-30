@@ -273,7 +273,7 @@ def _served_document(ship, name, *, stamp=None):
 
 def served_result(ship):
     """Return the ordinary reading or the fixed label of its first refusal."""
-    from . import accounting_health, operational_notices, watch
+    from . import accounting_health, grading_panel, operational_notices, watch
 
     try:
         data, reason = _document_result(ship, NAME)
@@ -291,6 +291,7 @@ def served_result(ship):
         if reading['facts']['accounting'] != accounting:
             return None, 'accounting-unknown' if accounting == accounting_health.UNKNOWN else 'accounting-changed'
         reading['facts']['operational_notices'] = operational_notices.readings(ship.runtime)
+        reading['facts']['grading_panel'] = grading_panel.alerts(ship.runtime, time.time_ns() / 1e9)
         if reason := _clock_refusal(data, MAX_AGE_NS):
             return None, f'snapshot-{reason}-after-checks'
         return labelled(reading, 'served', data['wall']), None

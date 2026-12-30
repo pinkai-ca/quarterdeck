@@ -185,6 +185,26 @@ def test_served_status_reads_current_watch_write_notice(published, monkeypatch):
     assert status_snapshot.path(ship.runtime).read_bytes() == before
 
 
+def test_served_status_reads_the_current_grading_mark(published):
+    from quarterdeck import grading_panel
+    ship, _, clock, _ = published
+    path = ship.runtime / grading_panel.MARK
+    path.parent.mkdir(parents=True)
+
+    def write(hands, age=0):
+        at = datetime.fromtimestamp(clock[0] / 1e9 - age, timezone.utc).isoformat()
+        path.write_text(json.dumps({'version': 1, 'at': at, 'hands': hands}))
+
+    for hands, age, expected in ((0, 0, [grading_panel.EMPTY]), (2, 0, []), (2, 901, [grading_panel.STALE_TEXT]),
+                                 (0, 901, [grading_panel.STALE_TEXT]), (None, 0, [grading_panel.UNREADABLE])):
+        write(hands, age)
+        served = status()
+        assert served['reading']['mode'] == 'served'
+        assert served['facts']['grading_panel'] == expected, (hands, age)
+    path.unlink()
+    assert status()['facts']['grading_panel'] == []
+
+
 @pytest.mark.parametrize(('change', 'state', 'accounting'), [
     ('none', 'ok', 'accounting check pending'),
     ('missing', 'ok', 'accounting health unknown'),

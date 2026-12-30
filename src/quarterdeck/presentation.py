@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import time
 
-from . import copy_state, file_watch, operational_notices, servicectl, ship as shipmod, ship_selection
+from . import copy_state, file_watch, grading_panel, operational_notices, servicectl, ship as shipmod, ship_selection
 from . import headlines
 from .procstat import EXITED
 
@@ -153,6 +153,8 @@ def cached_line(folder, *, fleet=None, notes=(), gates=None):
             return None
         if data.get('operational_notices', []) != operational_notices.readings(runtime):
             return None
+        if data.get('grading_panel', []) != grading_panel.alerts(runtime, time.time_ns() / 1e9):
+            return None  # a return, a new zero or the switch to stale since publication: read again
         current = accounting_health.reading(runtime)
         if ('accounting' not in data or current == accounting_health.UNKNOWN
                 or data['accounting'] != current):
@@ -221,6 +223,8 @@ def published_reading(folder, *, status_refresh=None, notes=(), fleet=None, gate
             return None, age // 1_000_000_000
         if data.get('operational_notices', []) != operational_notices.readings(runtime):
             return None, None
+        if data.get('grading_panel', []) != grading_panel.alerts(runtime, time.time_ns() / 1e9):
+            return None, None  # never the stale fallback's old grading line over the current one
         if lead == 'service ok':
             current = accounting_health.alert(accounting_health.reading(runtime))
             if current != accounting_health.alert(data.get('accounting')):
@@ -488,7 +492,8 @@ def prepare(ship, tmux, framework, store, attempts, kept, door_seats, line_only,
     data = dict(envelope, line=line, headline=headline, accounting=getattr(facts, 'accounting', None),
                 ledger_recovery=getattr(facts, 'ledger_recovery', []),
                 retirement=getattr(facts, 'retirement', None),
-                operational_notices=getattr(facts, 'operational_notices', []))
+                operational_notices=getattr(facts, 'operational_notices', []),
+                grading_panel=getattr(facts, 'grading_panel', []))
     if headline is not None:
         data['alerts'] = headlines.details(facts)
     documents = None

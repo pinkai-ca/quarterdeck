@@ -318,6 +318,8 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.check_failed, 'failed checks', singular='failed check'),
         _named(facts.check_unknown, 'checks unknown', singular='check unknown'),
         _named((facts.cutover,) if facts.cutover else (), 'server changes needed', singular='server change needed'),
+        # The grading round's mark: one fixed line, low among the alerts so that it never crowds out an operational hold.
+        *(note(line, line) for line in getattr(facts, 'grading_panel', ())),
         _named(facts.operational_notices, 'tool notices', singular='tool notice'),
         _named(facts.release_notices, 'release notices', singular='release notice'),
         release_waits._replace(fallback=untested),

@@ -886,6 +886,7 @@ class Facts:
     retirement: str | None = None
     accounting: str | None = None
     operational_notices: list[str] = field(default_factory=list)
+    grading_panel: list[str] = field(default_factory=list)  # the grading round's mark: one fixed line (grading_panel)
     render_details: list[str] = field(default_factory=list)
     render_alerts: list[str] = field(default_factory=list)
     local_engines: list[str] = field(default_factory=list)  # a declared local model unit that is stalled, down or only alerting
@@ -1761,6 +1762,8 @@ def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False, curr
         declared = ledger.RELOAD_SEATS if current is None or reading_ship(current)[1] is not None else None
     values['source_loss'] = _source_loss(ship.runtime, declared)
     values['operational_notices'] = operational_notices.readings(reading.ship.runtime)
+    from . import grading_panel
+    values['grading_panel'] = grading_panel.alerts(reading.ship.runtime, post.now().timestamp())
     from . import tended_access
     values['tended_relations'] = tended_access.relation_alerts(ship)
     if values['service'] == 'down':
