@@ -356,7 +356,7 @@ def test_failure_age_wall_restart_and_retry_hold_survive_record_checks(world):
     world.tick(1)
     world.tick(61)
     book = world.svc.ledger
-    assert book.walled('plan', now=world.now)
+    assert book.walls(now=world.now, pool='plan')
     data = ledger_reading.collect(book)
     assert not data['windows'][0]['current'] and data['windows'][0]['age_seconds'] == 411
     assert allowance.REFUSED in '\n'.join(ledger_reading.render(data))
