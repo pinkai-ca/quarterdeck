@@ -73,21 +73,36 @@ INSTANCE = re.compile(r'[0-9a-f]{32}\Z')
 DIGEST = re.compile(r'[0-9a-f]{64}\Z')
 
 
-def site(path: str) -> dict:
-    """The site's facts. Refused whole when the file cannot be read or any key is missing, extra or empty."""
-    try:
-        data = json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        raise Refused('builder checks: the site file cannot be read') from None
-    if (not isinstance(data, dict) or set(data) != set(KEYS)
-            or not all(_text(data[key]) for key in KEYS if key not in LISTS)
-            or not all(isinstance(data[key], list) and data[key] and all(map(_text, data[key])) for key in LISTS)):
-        raise Refused('builder checks: the site file must name every site fact: ' + ', '.join(KEYS))
-    return data
+class SiteShape(Exception):
+    """The site text is JSON but does not name every required fact."""
 
 
 def _text(value) -> bool:
     return isinstance(value, str) and bool(value)
+
+
+def decode(raw: str | bytes) -> dict:
+    """The site object shared with the landing reader, so the shape is written once.
+
+    ``ValueError`` when it is not JSON. ``SiteShape`` when a fact is missing, extra or empty. A landing window
+    that is relative or contains a NUL is the landing reader's own refusal: builder admission does not add it.
+    """
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or set(data) != set(KEYS)
+            or not all(_text(data[key]) for key in KEYS if key not in LISTS)
+            or not all(isinstance(data[key], list) and data[key] and all(map(_text, data[key])) for key in LISTS)):
+        raise SiteShape('must name every site fact: ' + ', '.join(KEYS))
+    return data
+
+
+def site(path: str) -> dict:
+    """The site's facts. Refused whole when the file cannot be read or any key is missing, extra or empty."""
+    try:
+        return decode(Path(path).read_text())
+    except (OSError, ValueError):
+        raise Refused('builder checks: the site file cannot be read') from None
+    except SiteShape:
+        raise Refused('builder checks: the site file must name every site fact: ' + ', '.join(KEYS)) from None
 
 
 def admit(facts: dict, slot, target) -> None:

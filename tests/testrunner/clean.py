@@ -5,15 +5,19 @@ registration and Git state. Both clean paths may remove ignored Python bytecode 
 
 ``clean``, ``keep`` and ``release`` refuse while the marker named by the project's landing site is present.
 The site is ``work/builder-site.json``: absent means a standalone project, and present but broken, invalid or
-unreadable refuses. The same facts are read again under the lock immediately before a removal or a keep note.
-``clean --signing`` is the only way through a window, and only when ``QD_SEAT`` is named by that site. The
-signing run's own recovery is unchanged, and ``retire`` does not consult the window."""
+unreadable refuses. Its shape is the builder checks' decoder. Its landing window must be an absolute path and
+must not contain a NUL. The site is opened without blocking, so a fifo is refused rather than waited on. The
+same facts are read again on the changes lock, immediately before a drop is recorded or an unregistered intent
+is journaled, and immediately before each removal. Recovery and release read them again under the run guard,
+and again after the abandoned result is written and before scratch is removed. A removal that has finished stays
+recorded if a window opens before the next step. ``clean --signing`` is the only way through a window, and only
+when ``QD_SEAT`` is named by that site. The signing run's own recovery is unchanged, and ``retire`` does not
+consult the window."""
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -437,10 +441,11 @@ def _retire_within(root: Root, run: str, *, releasing=False, landing: 'LandingHo
             if lock is None:
                 raise Refused(f'{where}: run lock is held; nothing removed')
         require_gone(state, where)
-        if releasing and landing is not None:
-            landing.recheck()
         record(root, run, state)
         finish_abandoned(root, run, state, scratch_fd=scratch)
+        # The result is already durable. A window that opens here keeps that evidence and the scratch.
+        if releasing and landing is not None:
+            landing.recheck()
         cleanup = retire_run(root, runs, run, state, releasing=releasing)
         retirement_result(root, run, cleanup)  # durable completion before the last recovery record goes
         cleanup = discard_records(root, run, state, cleanup)
@@ -655,6 +660,8 @@ def recover(root: Root, change: str | None, *, landing: 'LandingHold | None' = N
                 lines.append(f'run {name}: left alone ({refused})')
                 continue
             try:
+                if landing is not None:
+                    landing.recheck()
                 if name in errors:
                     continue
                 if name in pending:
@@ -698,9 +705,9 @@ def recover(root: Root, change: str | None, *, landing: 'LandingHold | None' = N
                         except Refused as refused:
                             lines.append(f'run {name}: left alone ({refused})')
                             continue
+                        finish_abandoned(root, name, state)
                         if landing is not None:
                             landing.recheck()
-                        finish_abandoned(root, name, state)
                         cleanup = retire_run(root, runs_fd, name, state)
                         retirement_result(root, name, cleanup)
                         cleanup = discard_records(root, name, state, cleanup)
@@ -737,12 +744,12 @@ def recover(root: Root, change: str | None, *, landing: 'LandingHold | None' = N
                         except Refused as refused:
                             lines.append(f'run {name}: left alone ({refused})')
                             continue
+                        finish_abandoned(root, name, state)
+                        record(root, name, state)
                         if landing is not None:
                             landing.recheck()
                         lines.append(f'recovering abandoned run {name} of change {change}: removing '
                                      f'{storage.path(root, name)} {state["scratch"]} and Git admin {state.get("admin")}')
-                        finish_abandoned(root, name, state)
-                        record(root, name, state)
                         cleanup = retire_run(root, runs_fd, name, state)
                         cleanup = discard_records(root, name, state, cleanup)
                         lines.append(f'run {name}: abandoned · cleanup {cleanup["outcome"]} '
@@ -961,21 +968,18 @@ def _stamp(info: os.stat_result) -> tuple:
     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _plain(value) -> bool:
-    return isinstance(value, str) and bool(value)
-
-
 def _site_facts(path: Path, raw: bytes) -> dict:
-    """The same shape as ``builder_checks.site``, named as this command's landing site rather than a builder admission."""
+    """The builder site shape, named as this command's landing site, plus a usable window path."""
     try:
-        data = json.loads(raw)
+        data = builder_checks.decode(raw)
     except ValueError:
         raise LandingRefused(f'{path}: landing site cannot be read') from None
-    keys, lists = builder_checks.KEYS, builder_checks.LISTS
-    if (not isinstance(data, dict) or set(data) != set(keys)
-            or not all(_plain(data[key]) for key in keys if key not in lists)
-            or not all(isinstance(data[key], list) and data[key] and all(map(_plain, data[key])) for key in lists)):
-        raise LandingRefused(f'{path}: landing site must name every site fact: ' + ', '.join(keys))
+    except builder_checks.SiteShape:
+        raise LandingRefused(f'{path}: landing site must name every site fact: '
+                             + ', '.join(builder_checks.KEYS)) from None
+    window = data['landing_window']
+    if '\0' in window or not Path(window).is_absolute():
+        raise LandingRefused(f'{path}: landing window must be an absolute path')
     return data
 
 
@@ -989,16 +993,22 @@ def read_landing(project: Path):
     except OSError as error:
         raise LandingRefused(f'{path}: landing site cannot be read ({error.strerror})') from None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as error:
         raise LandingRefused(f'{path}: landing site cannot be read ({error.strerror})') from None
     try:
-        info = os.fstat(fd)
+        try:
+            info = os.fstat(fd)
+        except OSError as error:
+            raise LandingRefused(f'{path}: landing site cannot be read ({error.strerror})') from None
         if not stat.S_ISREG(info.st_mode):
             raise LandingRefused(f'{path}: landing site cannot be read')
         raw = bytearray()
-        while block := os.read(fd, 65536):
-            raw += block
+        try:
+            while block := os.read(fd, 65536):
+                raw += block
+        except OSError as error:
+            raise LandingRefused(f'{path}: landing site cannot be read ({error.strerror})') from None
     finally:
         os.close(fd)
     return _stamp(link), _stamp(info), bytes(raw), _site_facts(path, bytes(raw))
@@ -1017,9 +1027,11 @@ def _marker(path: str) -> tuple[str, tuple | None]:
 class LandingHold:
     """The landing site and marker as ``clean``, ``keep`` or ``release`` saw them at entry.
 
-    Checked again under the slot and the verb's lock immediately before a removal or a keep note. A missing
-    site stays a standalone project only while it is still missing. ``clean --signing`` may remove while the
-    marker it saw is still the same file; keep and release have no such route.
+    Checked again on the changes lock, immediately before a drop or an unregistered journal, and immediately
+    before each removal or keep note. Recovery and release check again under the run guard and after the
+    abandoned result is written, before scratch is removed. A missing site stays a standalone project only
+    while it is still missing. ``clean --signing`` may remove while the marker it saw is still the same file;
+    keep and release have no such route.
     """
 
     def __init__(self, project: Path, observed, *, allowed: bool):
@@ -1084,6 +1096,7 @@ def clean_unregistered(root: Root, changes: int, args, landing: LandingHold) -> 
             name = f'worktree-{args.change}-{args.unregistered}-{time.time_ns()}.json'
             intent = {'plan': plan, 'started': now(), 'seat': os.environ.get('QD_SEAT'),
                       'uninspectable_processes_not_participants': unused_worktree(Path(plan['path']))}
+            landing.recheck()
             write_json(journals, name, intent)
             if unregistered_plan(root, changes, args) != plan:
                 raise Refused('worktree or landing changed during clean')
@@ -1127,6 +1140,7 @@ def clean_within(root: Root, args, landing: LandingHold) -> int:
     name = change_file(change)
     try:
         fcntl.flock(changes_fd, fcntl.LOCK_EX)  # exclude registration while this change is retired
+        landing.recheck()
         if getattr(args, 'unregistered', None) is not None:
             return clean_unregistered(root, changes_fd, args, landing)
         data = read_json(changes_fd, name + '.json', root.path / CHANGES / (name + '.json'))
@@ -1156,9 +1170,11 @@ def clean_within(root: Root, args, landing: LandingHold) -> int:
                 raise Refused(f'a drop of {change} was recorded at tip {drop["tip"]}; the branch is now {tip}; '
                               'new work since the drop: nothing touched')
             if not drop:
+                landing.recheck()
                 drop = {'tip': tip, 'reason': args.reason, 'at': now(), 'seat': os.environ.get('QD_SEAT')}
                 data['drop'] = drop
-                write_json(changes_fd, name + '.json', data)  # the intent is durable before anything goes
+                # A refusal above records nothing, so a later clean cannot treat the branch as already dropped.
+                write_json(changes_fd, name + '.json', data)
         elif not merged and tip is not None:
             if not drop or drop['tip'] != tip:
                 raise Refused(f'branch {branch} at {tip} is not merged into main; discarding it takes '
