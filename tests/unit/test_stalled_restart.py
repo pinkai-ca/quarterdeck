@@ -16,6 +16,7 @@ import pytest
 
 from quarterdeck import desk_hearing as dh, end_proof, idle, pending, post, request_queue, stalled_restart as sr
 from quarterdeck.harness import resume_target
+from quarterdeck.harness.claude import Progress, progress as progress_of  # the reader's own interface, not a stand-in
 from quarterdeck.harness.types import ActiveTool, State
 from quarterdeck.ship import ShipError
 
@@ -27,7 +28,7 @@ THRESHOLD = 900.0
 
 @dataclass(frozen=True)
 class Stalled(State):
-    """A reader's state carrying what the stand-in for claude.progress returns for it."""
+    """A reader's state carrying the measured step the reader marks on its own reading (marked)."""
 
     progress_at: datetime | None = None
     progress_turn: int | str | None = 'turn-1'
@@ -37,29 +38,12 @@ class Stalled(State):
     progress_time_trusted: bool | None = None
     input_hold: str | None = None
     error_hold: str | None = None
-
-
-@dataclass(frozen=True)
-class Progress:
-    """The reader's Progress, as claude.progress(state) returns it."""
-
-    at: datetime | None
-    turn: int | str | None
-    sequence: int | str | None
-    line: int | str | None
-    time_trusted: bool | None
-    tail_known: bool | None
-
-
-def progress_of(state):
-    """The stand-in for claude.progress: the reader's private mark on its own reading, None on any other."""
-    found = getattr(state, '_progress', None)
-    return found if isinstance(found, Progress) else None
+    queue_holds: tuple = ()
 
 
 def marked(state):
-    """The stand-in reader's own reading: a copy with the measured step marked privately, as the reader marks it
-    (outside the fields, so a state rebuilt by dataclasses.replace carries none)."""
+    """The reader's own reading: a copy with the measured step marked privately with the reader's own Progress, as
+    the reader marks it (outside the fields, so a state rebuilt by dataclasses.replace carries none)."""
     copy = replace(state)
     if isinstance(state, Stalled) and state.progress_at is not None and state.turn_open is True:
         object.__setattr__(copy, '_progress', Progress(state.progress_at, state.progress_turn, state.progress_sequence,
@@ -124,8 +108,6 @@ def world(tmp_path, monkeypatch):
     ship.seats = {name: SimpleNamespace(name=name, role=seat.spec.role) for name, seat in seats.items()}
     w.seats = seats
 
-    from quarterdeck.harness import claude as claudemod
-    monkeypatch.setattr(claudemod, 'progress', progress_of, raising=False)  # the interface the reader base adds
     monkeypatch.setattr(sr, '_now', lambda: w.now)
     monkeypatch.setattr(dh, '_now', lambda: w.now)
     monkeypatch.setattr(dh, 'launch_key', lambda seat: dict(w.launch))
@@ -280,20 +262,16 @@ def test_each_unproved_part_of_the_stall_refuses_in_its_own_words(world, changes
         sr.qualify(world.seats['crew-a'], marked(replace(world.state, **changes)), now=world.now)
 
 
-def test_a_program_that_keeps_no_mark_and_holds_of_its_record_refuse(world, monkeypatch):
+def test_a_program_that_keeps_no_mark_and_holds_of_its_record_refuse(world):
     seat = world.seats['crew-a']
     with pytest.raises(sr.Refused, match='unknown'):
         sr.qualify(seat, State(turn_open=True, queued=(), pending_tools=()), now=world.now)
     other = SimpleNamespace(**{**vars(seat), 'harness': SimpleNamespace(name='codex', waiting_for_human=lambda s: False)})
     with pytest.raises(sr.Refused, match='keeps no stall mark'):
         sr.qualify(other, marked(world.state), now=world.now)
-    from quarterdeck.harness import claude as claudemod
-    monkeypatch.delattr(claudemod, 'progress')  # a reader base without the interface: refused in words
-    with pytest.raises(sr.Refused, match='keeps no stall mark'):
-        sr.qualify(seat, marked(world.state), now=world.now)
-    monkeypatch.setattr(claudemod, 'progress', progress_of, raising=False)
     for extra, words in ((dict(input_hold='unknown input'), 'an input of unknown standing'),
-                         (dict(error_hold='unmeasured error'), 'a provider error')):
+                         (dict(error_hold='unmeasured error'), 'a provider error'),
+                         (dict(queue_holds=('task queue: held',)), 'what waits in its program cannot be settled')):
         with pytest.raises(sr.Refused, match=words):
             sr.qualify(seat, marked(replace(world.state, **extra)), now=world.now)
 

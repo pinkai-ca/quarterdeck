@@ -35,6 +35,7 @@ import json
 import os
 
 from . import durable, post
+from .harness import claude
 from .ship import ShipError
 
 ROUTE = 'stall-restart'
@@ -44,8 +45,8 @@ ACTING, PROVED, REFUSED, UNCERTAIN, PENDING = 'acting', 'proved', 'refused', 'un
 OPEN_PHASES = (ACTING, UNCERTAIN, PENDING)
 
 # The reader's measured step is read here alone, through the Claude reader's own interface: claude.progress(state)
-# returns a Progress (its time .at; its identity .turn, .sequence and .line; .time_trusted and .tail_known) or None.
-# It is looked up when it is needed, never imported at module level, so that a reader without it refuses in words.
+# returns a Progress (its time .at; its identity .turn, .sequence and .line; .time_trusted and .tail_known) or None,
+# and None for any state rebuilt since the reader read it. Another program keeps no mark, and refuses in words.
 PROGRESS_PROGRAM = 'claude'
 IDENTITY = ('turn', 'sequence', 'line')
 
@@ -80,16 +81,6 @@ class Step:
     identity: tuple  # (turn, sequence, line): bound whole, even where two steps share a time
 
 
-def _reader():
-    """The reader's progress interface, or None where the installed reader has none."""
-    try:
-        from .harness import claude
-    except Exception:
-        return None
-    progress = getattr(claude, 'progress', None)
-    return progress if callable(progress) else None
-
-
 def _plain(value) -> bool:
     """An identity value that keeps its identity across JSON: a string or an integer, never a flag."""
     return isinstance(value, str) or isinstance(value, int) and not isinstance(value, bool)
@@ -97,10 +88,10 @@ def _plain(value) -> bool:
 
 def measured_step(seat, state) -> Step:
     """The turn's last progress step, as the reader measured it, or Refused in its own fixed words."""
-    if getattr(getattr(seat, 'harness', None), 'name', None) != PROGRESS_PROGRAM or (progress := _reader()) is None:
+    if getattr(getattr(seat, 'harness', None), 'name', None) != PROGRESS_PROGRAM:
         raise Refused('its program keeps no stall mark')
     try:
-        found = progress(state)
+        found = claude.progress(state)
     except Exception:
         raise Refused('its stall mark cannot be read') from None
     if found is None:
@@ -124,11 +115,8 @@ def measured_step(seat, state) -> Step:
 def stamp(state) -> tuple | None:
     """The step's facts as plain values, for end_proof's whole comparison of its two readings; None where the reader
     keeps none for this reading."""
-    progress = _reader()
-    if progress is None:
-        return None
     try:
-        found = progress(state)
+        found = claude.progress(state)
     except Exception:
         return ('unreadable',)
     if found is None:
@@ -193,7 +181,7 @@ def qualify(seat, state, *, now: datetime | None = None) -> dict:
         raise Refused('its tool state is unknown')
     if state.open_tool or state.active_tools or state.pending_tools:
         raise Refused('a tool or background item it started is still running')
-    if state.queue_error:
+    if state.queue_error or getattr(state, 'queue_holds', ()):
         raise Refused('what waits in its program cannot be settled')
     if state.queued is None:
         raise Refused('what waits in its program cannot be read')
