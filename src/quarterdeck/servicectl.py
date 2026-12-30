@@ -735,9 +735,38 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
         raise ShipError(f'service {pid} process scope cannot be read ({type(error).__name__}); '
                         'exit cannot be confirmed') from None
 
-    def reread_processes():
+    def gone(process):
+        ended = shutdown.process_gone(process)
+        if ended and process == identity:
+            record.gone()
+        return ended
+
+    def read_scope(gone_by):
+        recheck = False
+        while True:
+            try:
+                if not recheck:
+                    return process_scope.read()
+                found = process_scope.read(recheck=True)
+                if time.monotonic() >= gone_by:
+                    raise service_processes.Uncertain('service cgroup exit recheck expired')
+                return found
+            except service_processes.Emptying:
+                # A scope can list no members just before its population flag clears. Only a released,
+                # ended owner can spend the remainder of its existing exit wait on that transition.
+                if gone_by is None or not gone(identity):
+                    raise
+                remaining = gone_by - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.05, remaining))
+                if time.monotonic() >= gone_by:
+                    raise
+                recheck = True
+
+    def reread_processes(gone_by=None):
         try:
-            found = process_scope.read()
+            found = read_scope(gone_by)
         except (OSError, ValueError, IndexError) as error:
             raise ShipError(f'service {pid} process re-read failed ({type(error).__name__}); '
                             'exit cannot be confirmed') from None
@@ -755,12 +784,6 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
         else:
             record.free(lock_path(runtime), legacy_lock_path(runtime))
         return held
-
-    def gone(process):
-        ended = shutdown.process_gone(process)
-        if ended and process == identity:
-            record.gone()
-        return ended
 
     term_started = time.monotonic()
     extended = shutdown.inflight(runtime, owner) is not None
@@ -801,7 +824,7 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
             while time.monotonic() < gone_by and not gone(identity):
                 record.sample()
                 time.sleep(0.05)
-            members = reread_processes()  # includes children born during SIGTERM even after their parent ended
+            members = reread_processes(gone_by)  # includes children born during SIGTERM even after their parent ended
             released_alive = how == "stopped" and not gone(identity)
             remaining = any(not gone(dict(pid=child, start=began))
                             for child, began in known.items())
@@ -813,7 +836,7 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int],
                     end_tree(known)
                 except OSError as error:
                     raise ShipError(f"service {pid} tree could not be ended ({type(error).__name__}); exit cannot be confirmed") from None
-            reread_processes()  # a new member after the kill holds the proof too
+            reread_processes(gone_by)  # a new member after the kill holds the proof too
             unconfirmed = [child for child, began in known.items()
                            if not gone(dict(pid=child, start=began))]
             if unconfirmed or not gone(identity):

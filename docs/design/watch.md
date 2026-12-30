@@ -153,6 +153,8 @@ A stop confirms the owner's exit by pid and start as well as the released lock. 
 
 Before confirming a stop, it reads the service's private systemd cgroup again, including its child cgroups. If that cgroup cannot be read, it uses only the private session or process group bound while the owner was alive. A member that ends between the cgroup's listing and its own reading (its `/proc` file gone, or reaped between the file's open and its read, which answers ESRCH) is skipped as ended; only a cgroup that cannot itself be read falls back, and a membership that changes mid-read in any other way stays uncertain.
 
+At lock release a private scope can list no members while `cgroup.events` still reports `populated 1`. Once the owner has provably exited, either of the two final readings may recheck that same scope if an earlier complete reading identified the owner. The same applies when every listed member is a previously identified process now proved exited. Both readings share the time left in the owner's exit wait. A recheck cannot switch to the session or process group. A vanished member during the recheck, a changed or unreadable identity, or expiry leaves the stop unconfirmed. An empty listing alone never proves the scope empty.
+
 A newly discovered process enters the barrier before the same tree kill runs; an incomplete reading or an unconfirmed exit refuses the stop.
 
 A tmux server in that scope (a process named `tmux: server`, possible after an older launch) and every process under it are never ended: the proof line names it as left running with its panes, and the stop is judged on the rest. A tmux server a barrier recorded, and everything under it, is never waited for, since no stop ends one: the proof line names it as left running.

@@ -36,6 +36,10 @@ class Uncertain(OSError):
     """The scope was readable but did not supply a complete current process reading."""
 
 
+class Emptying(Uncertain):
+    """A previously read private scope still reports population but lists only known exits or no members."""
+
+
 def process(pid):
     fields = (PROC / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
     return fields[0], fields[19], int(fields[2]), int(fields[3])
@@ -203,12 +207,22 @@ class Scope:
     seen: bool = False  # its cgroup was read whole once in this stop: a folder gone since is a scope that ended
     no_private: bool = False  # a readable path without a private unit, for down text only
     used_fallback: bool = False
+    verified: dict[int, tuple[str, int, int]] = field(default_factory=dict)  # start, group and session
 
-    def read(self):
+    def read(self, *, recheck=False):
         """The scope's live processes, less any tmux server in it and every process under one."""
         if self.ended:
             return {}
-        found = self.members()
+        if recheck:
+            pid, start = self.owner
+            try:
+                state, actual, *_ = process(pid)
+            except VANISHED:
+                pass
+            else:
+                if actual != start or state not in EXITED:
+                    raise Uncertain('service owner exit no longer confirmed')
+        found = self.members(recheck=recheck)
         roots = [pid for pid in found if server(pid)]
         if not roots:
             return found
@@ -224,12 +238,12 @@ class Scope:
         pids = ', '.join(map(str, sorted(self.servers)))
         return f"a tmux server is in the service's scope (pid {pids}); left running with its panes"
 
-    def members(self):
+    def members(self, *, recheck=False):
         self.used_fallback = False
         unavailable = self.unbound
         if self.folder is not None:
             try:
-                found = self.read_cgroup()
+                found = self.read_cgroup(recheck=recheck)
             except Uncertain:
                 raise
             except FileNotFoundError as error:
@@ -245,6 +259,9 @@ class Scope:
                 self.seen = True
                 self.proof = f'processes re-read: cgroup {self.folder.name}'
                 return found
+        self.verified.clear()
+        if recheck:
+            raise Uncertain('service cgroup unavailable during exit recheck')
         if self.fallback is None:
             raise Uncertain('service cgroup unavailable and no private session or process group')
         kind, number = self.fallback
@@ -280,7 +297,7 @@ class Scope:
             return True
         return state in EXITED or actual != start
 
-    def read_cgroup(self):
+    def read_cgroup(self, *, recheck=False):
         if mark(self.folder) != self.identity:
             raise OSError('service cgroup identity changed')
         pids = set()
@@ -289,27 +306,56 @@ class Scope:
         for root, directories, _ in os.walk(self.folder, onerror=unreadable, followlinks=False):
             if any((Path(root) / name).is_symlink() for name in directories):
                 raise OSError('unknown service cgroup child')
-            pids.update(int(value) for value in (Path(root) / 'cgroup.procs').read_text().split())
+            for value in (Path(root) / 'cgroup.procs').read_text().split():
+                if not value.isascii() or not value.isdecimal() or int(value) <= 0:
+                    raise Uncertain('invalid service cgroup member')
+                pids.add(int(value))
         found = {}
+        identities = {}
         for pid in pids:
             try:
                 before = process(pid)
                 current = cgroup(pid)
                 after = process(pid)
             except VANISHED:
+                if recheck:
+                    raise Uncertain('service cgroup member vanished during exit recheck') from None
                 continue  # it ended between the listing and its reading: skipped as ended
+            except (OSError, ValueError, IndexError, StopIteration):
+                raise Uncertain('service cgroup member identity unreadable') from None
             if before[1:] != after[1:] or current != self.folder:
                 raise Uncertain('service cgroup membership changed during reading')
+            if (not after[1].isascii() or not after[1].isdecimal() or min(after[2:]) < 0
+                    or any(not re.fullmatch('[A-Za-z]', reading[0]) for reading in (before, after))):
+                raise Uncertain('invalid service cgroup member identity')
+            identities[pid] = after[1:]
+            if ((pid in self.verified and self.verified[pid] != after[1:])
+                    or (self.owner and pid == self.owner[0] and after[1] != self.owner[1])):
+                raise Uncertain('service cgroup member identity changed')
             if after[0] not in EXITED:
                 found[pid] = after[1]
-        events = dict(line.split() for line in (self.folder / 'cgroup.events').read_text().splitlines())
+            elif recheck and pid not in self.verified:
+                raise Uncertain('service cgroup exit has no verified start')
+        events = {}
+        for line in (self.folder / 'cgroup.events').read_text().splitlines():
+            fields = line.split()
+            if len(fields) != 2 or fields[0] in events or not fields[1].isascii() or not fields[1].isdecimal():
+                raise Uncertain('malformed service cgroup events')
+            events[fields[0]] = fields[1]
         if mark(self.folder) != self.identity:
             raise OSError('service cgroup identity changed')
-        if events.get('populated') == '0':
-            return {}
-        if events.get('populated') != '1' or not found:
-            raise Uncertain('service cgroup remains populated without readable live identities')
-        return found
+        if events.get('populated') not in ('0', '1'):
+            raise Uncertain('invalid service cgroup populated value')
+        if events['populated'] == '1' and not found:
+            # No listed members, or only previously identified members now proved exited. A skipped
+            # member, even one that vanished, cannot establish this transition.
+            eligible = (self.seen and self.owner is not None and self.owner[0] in self.verified
+                        and pids == identities.keys() and pids <= self.verified.keys())
+            error = Emptying if eligible else Uncertain
+            raise error('service cgroup remains populated without readable live identities')
+        if pids == identities.keys():
+            self.verified.update(identities)
+        return found if events['populated'] == '1' else {}
 
 
 def capture(pid, start, *, owners=None, runtime=None):

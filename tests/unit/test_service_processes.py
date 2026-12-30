@@ -6,8 +6,10 @@ import signal
 
 import pytest
 
-from quarterdeck import service_processes as scopes, servicectl, shutdown
+from quarterdeck import service_processes as scopes, servicectl, shutdown, write_bound
+from quarterdeck.service_processes import capture
 from tests.unit.test_stop_owner_lifetime import stand_in, stopping_clock
+from tests.unit.test_stop_record import PID, START, stop  # noqa: F401 - fixture
 
 
 def proc(root, pid, *, session=301, group=301, start="700", state="S", unit=None, parent=1, name="synthetic"):
@@ -255,6 +257,184 @@ def test_a_member_that_vanishes_between_the_listing_and_its_read_is_skipped_as_e
     vanishing(monkeypatch, 302)
     assert bound.read() == {301: "700"}
     assert bound.proof == f"processes re-read: cgroup {unit}", "the cgroup itself was read: no fallback"
+
+
+@pytest.mark.parametrize("last", ["zombie", "exiting", "vanished", "empty"])
+def test_last_member_is_not_empty_scope_proof_while_populated(tmp_path, monkeypatch, last):
+    unit = "qd-service-synthetic-00000007.scope"
+    bound = cgroup_scope(tmp_path, monkeypatch, unit, {301: "700"})
+    assert bound.read() == {301: "700"}
+    if last == "empty":
+        (bound.folder / "cgroup.procs").write_text("")
+    elif last == "vanished":
+        vanishing(monkeypatch, 301)
+    elif last == "exiting":
+        # Only the state changes between the two process readings.
+        current = scopes.cgroup
+
+        def exiting(pid):
+            folder = current(pid)
+            proc(scopes.PROC, pid, state="Z", unit=unit)
+            return folder
+
+        monkeypatch.setattr(scopes, "cgroup", exiting)
+    else:
+        proc(scopes.PROC, 301, state="Z", unit=unit)
+    with pytest.raises(scopes.Uncertain, match="populated without readable live identities") as caught:
+        bound.read()
+    assert isinstance(caught.value, scopes.Emptying) == (last != "vanished")
+    (bound.folder / "cgroup.events").write_text("populated 0\n")
+    assert bound.read() == {} and not bound.used_fallback
+
+
+@pytest.mark.parametrize("change", ["group", "session", "unit"])
+def test_changed_membership_cannot_prove_exit_even_if_events_clear(tmp_path, monkeypatch, change):
+    unit = "qd-service-synthetic-00000008.scope"
+    bound = cgroup_scope(tmp_path, monkeypatch, unit, {301: "700"})
+    assert bound.read() == {301: "700"}
+    current = scopes.cgroup
+
+    def changed(pid):
+        if change == "unit":
+            proc(scopes.PROC, pid, state="Z", unit="qd-service-other-00000009.scope")
+        else:
+            proc(scopes.PROC, pid, state="Z", unit=unit, **{change: 999})
+        return current(pid)
+
+    monkeypatch.setattr(scopes, "cgroup", changed)
+    (bound.folder / "cgroup.events").write_text("populated 0\n")
+    with pytest.raises(scopes.Uncertain, match="membership changed during reading"):
+        bound.read()
+
+
+@pytest.fixture
+def releasing(tmp_path, monkeypatch, stop):
+    """Run the real stop and scope reader. Each sleep advances the fixture to the next event."""
+    unit = "qd-service-synthetic-00000010.scope"
+    root, groups = tmp_path / "proc", tmp_path / "groups"
+    folder = groups / "user.slice" / unit
+    folder.mkdir(parents=True)
+    stop.listing, stop.events = folder / "cgroup.procs", folder / "cgroup.events"
+    stop.listing.write_text(f"{PID}\n")
+    stop.events.write_text("populated 1\n")
+
+    def member(pid, state, start):
+        proc(root, pid, unit=unit, session=PID, group=PID, state=state, start=start)
+
+    stop.member = member
+    member(PID, "S", START)
+    monkeypatch.setattr(scopes, "PROC", root)
+    monkeypatch.setattr(scopes, "CGROUPS", groups)
+    monkeypatch.setattr(scopes, "capture", capture)  # replace the stop clock fixture's stub
+    stop.exit = 100
+    stop.changes = {}
+    stop.owner_states = []
+    sleep = servicectl.time.sleep
+
+    def gone(identity):
+        state, start, *_ = scopes.process(identity["pid"])
+        if identity["pid"] == PID:
+            stop.owner_states.append(state)
+        return state in scopes.EXITED or start != identity["start"]
+
+    def advance(seconds):
+        assert seconds > 0 and len(stop.sleeps) < 50
+        sleep(seconds)
+        if stop.ms == stop.unlock:
+            member(PID, "R", START)
+            stop.listing.write_text("")
+        if stop.ms == stop.exit:
+            member(PID, "Z", START)
+        if stop.ms in stop.changes:
+            stop.changes[stop.ms]()
+
+    monkeypatch.setattr(shutdown, "process_gone", gone)
+    monkeypatch.setattr(servicectl.time, "sleep", advance)
+    return stop
+
+
+@pytest.mark.parametrize("clear", [100, 150])
+def test_released_running_owner_then_zombie_waits_only_for_population(releasing, clear):
+    # The lock is free at 50 with R, no listed member and populated 1. At Z the flag may already be clear.
+    releasing.changes[clear] = lambda: releasing.events.write_text("populated 0\n")
+    assert "service stopped" in releasing.run()
+    assert releasing.owner_states.index("R") < releasing.owner_states.index("Z")
+    assert releasing.ms == clear and releasing.actions == [(PID, signal.SIGTERM, 0)]
+
+
+def test_first_scope_read_cannot_wait_or_signal_without_a_prior_reading(releasing):
+    releasing.listing.write_text("")
+    with pytest.raises(servicectl.ShipError, match="exit cannot be confirmed"):
+        releasing.run()
+    assert not releasing.sleeps and not releasing.actions
+
+
+def test_recheck_accepts_the_collected_scope_after_owner_exit(releasing):
+    def collect():
+        releasing.listing.unlink()
+        releasing.events.unlink()
+        releasing.events.parent.rmdir()
+
+    releasing.changes[150] = collect
+    assert "service cgroup ended with it" in releasing.run()
+    assert releasing.ms == 150 and not releasing.killed
+
+
+@pytest.mark.parametrize("clear", [200, None])
+def test_late_child_is_ended_then_the_final_read_waits_for_its_exit(releasing, monkeypatch, clear):
+    child, began = PID + 1, "501"
+    kill = write_bound.kill
+
+    def arrive():
+        releasing.member(child, "S", began)
+        releasing.listing.write_text(f"{child}\n")
+
+    def end(known, **kwargs):
+        assert known == {PID: START, child: began}
+        kill(known, **kwargs)
+        releasing.member(child, "Z", began)
+
+    monkeypatch.setattr(write_bound, "kill", end)
+    releasing.changes[150] = arrive
+    if clear is None:  # No second exit grace for the final reading.
+        with pytest.raises(servicectl.ShipError, match="exit cannot be confirmed"):
+            releasing.run()
+        assert releasing.ms == releasing.unlock + servicectl.EXIT_SETTLE * 1000
+    else:
+        releasing.changes[clear] = lambda: releasing.events.write_text("populated 0\n")
+        assert "remaining children were killed" in releasing.run()
+        assert releasing.ms == clear
+    assert releasing.actions == [(PID, signal.SIGTERM, 0), ({PID: START, child: began}, 150)]
+
+
+@pytest.mark.parametrize("loss", ["listing", "folder", "changed", "vanished", "unreadable", "start", "events"])
+def test_exit_recheck_cannot_use_an_empty_session_or_unproved_member(releasing, loss):
+    def invalidate():
+        # The original private session has only a zombie and would incorrectly authorize success.
+        releasing.events.write_text("populated 0\n")
+        if loss == "listing":
+            releasing.listing.unlink()
+        elif loss == "folder":
+            folder = releasing.listing.parent
+            folder.rename(folder.with_suffix(".old"))
+            folder.mkdir()
+            releasing.listing.write_text("")
+            releasing.events.write_text("populated 0\n")
+        elif loss == "changed":
+            releasing.member(PID, "Z", "999")
+        elif loss == "events":
+            releasing.events.write_text("populated 1\npopulated 0\n")
+        else:
+            releasing.listing.write_text(f"{PID + 1}\n")
+            if loss == "unreadable":
+                (scopes.PROC / str(PID + 1) / "stat").mkdir(parents=True)
+            elif loss == "start":
+                releasing.member(PID + 1, "S", "malformed")
+
+    releasing.changes[150] = invalidate
+    with pytest.raises(servicectl.ShipError, match="exit cannot be confirmed"):
+        releasing.run()
+    assert releasing.ms == 150 and not releasing.killed
 
 
 def test_a_member_that_vanishes_during_the_fallback_read_is_skipped_as_ended(tmp_path, monkeypatch):
