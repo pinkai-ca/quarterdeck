@@ -19,7 +19,11 @@ named kinds, found by plain signs, not by a reading:
 Every program's known startup and question screens are read before any of this (door.unread_admission). Text is
 normalised before a sign is sought (escape sequences and format characters dropped, NFKC, casefolded) and signs match
 whole words. No sign is sought in the rows a program draws as its own status and footer fields, which carry free text
-such as a thread's title. A sign that also stands in an ordinary screen holds it, the safe side.
+such as a thread's title, nor in the rows the same frame proves are the seat's own transcript (harness.transcript_rows:
+measured for Codex, whose history cells stand above a whole bottom pane). A seat's output that talks of a sign-in or
+lists numbered steps is no dialog. Every row whose place is uncertain, an overlay or a popup among them, is read as
+before, and a sign that also stands in an ordinary screen holds it, the safe side. Both the check before the paste and
+the check after it, before the Enter, read the rows this way, each on its own frame.
 """
 
 from __future__ import annotations
@@ -80,10 +84,14 @@ def normal(text: str) -> str:
 
 
 def _rows(program: str | None, text: str) -> tuple[list[str], list[str]]:
-    """Every row and the bottom rows, normalised, without the program's own status and footer rows."""
+    """Every row and the bottom rows, normalised, without the program's own status and footer rows and without the rows
+    this same frame proves are the seat's own transcript (harness.transcript_rows)."""
     from .harness.capabilities import harm_rows, own_rows
-    lines = [normal(line) for line in text.rstrip('\n').split('\n')]
-    skip = own_rows(program, [line for line in text.rstrip('\n').split('\n')])
+    from .harness.transcript_rows import confirmed
+    drawn = text.rstrip('\n').split('\n')
+    lines = [normal(line) for line in drawn]
+    own = own_rows(program, drawn)
+    skip = own | confirmed(program, drawn, own)
     rows = max(ROWS, harm_rows(program))
     kept = [line for index, line in enumerate(lines) if index not in skip]
     bottom = [line for index, line in enumerate(lines) if index not in skip and index >= len(lines) - rows]
