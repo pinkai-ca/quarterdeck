@@ -401,31 +401,51 @@ def catch_up(runtime: Path) -> str | None:
 
 
 def _accounting_proof(path: Path) -> str | None:
-    """Jobs run one at a time. Reading backwards, each end must meet its own start before another end or restart."""
+    """Read newest first, pairing jobs only until a complete proof or the latest service start."""
     # A scoped retry can settle a full pass without announcing catch-up. Switch to the settled line when
     # accounting separates settlement from the quiet gate's caught-up announcement.
-    caught_up = full_ended = False
-    ending = newer = None
+    newer = None  # the next job in time, already paired on the way back
+    ending = reset = None
     for row in _service_events(path):
         event = row['event']
         if event == 'start':
             if ending is not None:
                 return 'an accounting job end has no matching start'
-            if caught_up or full_ended:
-                return None
             if newer is not None:
                 return 'no full accounting job has ended since the service started'
             return 'accounting has not caught up since the service started'
         if event == 'accounting-caught-up':
-            caught_up = True
-            continue
-        if event not in ('accounting-job-start', 'accounting-job-end'):
+            if ending is not None:
+                return 'an accounting job end has no matching start'
+            return None
+        if event not in ('accounting-job-start', 'accounting-job-end', 'accounting-job-reset'):
             continue
         job = row.get('job')
         if type(job) is not int or job <= 0:
             return 'the accounting job number is invalid'
+        if newer is not None and job >= newer:
+            return 'the accounting job rows do not match'
+        if event == 'accounting-job-reset':
+            seats = row.get('seats')
+            if reset is not None or 'error' in row:
+                return 'the accounting job reset is unproved'
+            if row.get('reason') == 'full-scan-due':
+                # The driver abandons a scoped job without an end. Only a later good end lets us pass it.
+                if ending is not None or seats != []:
+                    return 'the accounting job reset is unproved'
+                if newer is None:
+                    return 'no accounting job has ended since the reset'
+                ending, reset = job, 'abandoned'
+            else:
+                # Invalid seats are logged before the normal end. Keep that end paired with its own start.
+                if 'reason' in row or not isinstance(seats, list) or not seats or not all(map(_text, seats)):
+                    return 'the accounting job reset is unproved'
+                if ending != job:
+                    return 'the accounting job rows do not match'
+                reset = 'retry'
+            continue
         if event == 'accounting-job-end':
-            if ending is not None or (newer is not None and job >= newer):
+            if ending is not None:
                 return 'the accounting job rows do not match'
             if type(row.get('pending')) is not bool or 'error' in row:
                 return 'the accounting job end is unproved'
@@ -439,11 +459,13 @@ def _accounting_proof(path: Path) -> str | None:
             return 'the accounting job rows do not match'
         scope = row.get('scope')
         if 'scope' in row and scope is None:
-            full_ended = True
-        elif not isinstance(scope, list) or not all(map(_text, scope)):
+            if reset == 'abandoned':
+                return 'the accounting job reset is unproved'
+            return None  # a paired full end and the latest end was clear, possibly on a scoped retry
+        if not isinstance(scope, list) or not all(map(_text, scope)):
             return 'the accounting job scope is unproved'
-        newer, ending = job, None
-    if caught_up or newer is not None or ending is not None:
+        newer, ending, reset = job, None, None
+    if newer is not None or ending is not None:
         return 'the service log shows no start'
     return 'the service log shows no start or catch-up'
 
@@ -459,8 +481,6 @@ def _service_events(path: Path):
             log.seek(position)
             lines = (log.read(step) + tail).split(b'\n')
             tail = lines.pop(0) if position > 0 else b''
-            if len(tail) > LOG_LINE_LIMIT:
-                raise ValueError('service line too long')
             for line in reversed(lines):
                 if len(line) > LOG_LINE_LIMIT:
                     raise ValueError('service line too long')
@@ -470,6 +490,9 @@ def _service_events(path: Path):
                 if not isinstance(entry, dict) or not _text(entry.get('event')):
                     raise ValueError('service event')
                 yield entry
+            # The partial line precedes every row in this block. Check it only if we still need older rows.
+            if len(tail) > LOG_LINE_LIMIT:
+                raise ValueError('service line too long')
 
 
 def pending(path: Path) -> bool | None:

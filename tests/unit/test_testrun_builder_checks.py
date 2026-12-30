@@ -396,6 +396,14 @@ def job_end(job, pending=False):
     return dict(event='accounting-job-end', job=job, pending=pending)
 
 
+def abandoned(job):
+    return dict(event='accounting-job-reset', job=job, seats=[], reason='full-scan-due')
+
+
+def retry(job):
+    return dict(event='accounting-job-reset', job=job, seats=['one'])
+
+
 def service_log(machine, *rows):
     (machine.runtime / 'log/service.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
@@ -404,6 +412,13 @@ def service_log(machine, *rows):
     (CAUGHT,),
     (job_start(1), job_end(1)),
     (job_start(1), job_end(1, True), job_start(2, ['one']), dict(event='pass'), job_end(2)),
+    (job_start(1), CAUGHT),
+    (job_start(1), job_end(1), job_start(1), job_end(1)),
+    (job_start(5, ['one']), abandoned(5), job_start(6), job_end(6), CAUGHT),
+    (job_start(5), dict(event='accounting-job-end', job=5, error='failed'), job_start(6), job_end(6)),
+    (job_start(1), retry(1), job_end(1, True), job_start(2, ['one']), job_end(2)),
+    (job_start(1), job_end(1), job_start(2, ['one']), abandoned(2), job_start(3, ['two']), job_end(3)),
+    (CAUGHT, job_start(2, ['one']), abandoned(2), job_start(3, ['two']), job_end(3)),
 ])
 def test_catch_up_line_or_completed_accounting_needs_a_clear_ledger(machine, monkeypatch, rows):
     monkeypatch.setattr(checks, 'LOG_CHUNK', 7)
@@ -413,24 +428,73 @@ def test_catch_up_line_or_completed_accounting_needs_a_clear_ledger(machine, mon
     assert failing(machine) == {'catch-up': 'the ledger shows a catch-up pending'}
 
 
+@pytest.mark.parametrize('proof', [(CAUGHT,), (job_start(1), job_end(1))])
+def test_a_complete_proof_never_requests_an_older_event(machine, monkeypatch, proof):
+    def events(path):
+        yield from reversed(proof)
+        pytest.fail('read past the proof')
+
+    monkeypatch.setattr(checks, '_service_events', events)
+    assert failing(machine) == {}
+
+
+@pytest.mark.parametrize('proof', [(CAUGHT,), (job_start(1), job_end(1))])
+@pytest.mark.parametrize('older', [b'\xff\n', b'x' * 512 + b'\n'])
+def test_bad_lines_only_hold_on_the_newer_side_of_the_proof(machine, monkeypatch, proof, older):
+    path = machine.runtime / 'log/service.jsonl'
+    service_log(machine, *proof)
+    rows = path.read_bytes()
+    monkeypatch.setattr(checks, 'LOG_LINE_LIMIT', 80)
+    # Leave more than the limit of the older line at the front of the block containing the complete proof.
+    monkeypatch.setattr(checks, 'LOG_CHUNK', len(rows) + 100)
+    path.write_bytes(older + rows)
+    assert failing(machine) == {}
+    path.write_bytes(rows + older)
+    assert failing(machine) == {'catch-up': 'cannot be read'}
+
+
 @pytest.mark.parametrize('rows, reason', [
     ((job_start(1),), 'an accounting job has no end'),
     ((CAUGHT, job_start(1, ['one'])), 'an accounting job has no end'),
-    ((job_start(1), CAUGHT), 'an accounting job has no end'),
+    ((CAUGHT, job_end(1)), 'an accounting job end has no matching start'),
     ((job_start(1), job_end(1), job_start(2)), 'an accounting job has no end'),
     ((job_start(1), job_start(2, ['one']), job_end(2)), 'an accounting job has no end'),
     ((job_start(1, []), job_end(1)), 'no full accounting job has ended since the service started'),
     ((job_start(1), job_end(1), START, job_start(1, ['one']), job_end(1)),
      'no full accounting job has ended since the service started'),
+    ((job_start(1, ['one']), abandoned(1), job_start(2, ['two']), job_end(2)),
+     'no full accounting job has ended since the service started'),
     ((job_start(1), START, job_end(1)), 'an accounting job end has no matching start'),
     ((CAUGHT, job_start(1), job_end(2)), 'the accounting job rows do not match'),
     ((job_start(1), job_end(1), job_end(2)), 'the accounting job rows do not match'),
-    ((job_start(1), job_end(1), job_start(1), job_end(1)), 'the accounting job rows do not match'),
+    ((job_start(1), job_end(1), job_start(1, ['one']), job_end(1)), 'the accounting job rows do not match'),
     ((job_start(1), job_end(1), CAUGHT, job_start(2, ['one']), job_end(2, True)),
      'the latest accounting job ended pending'),
 ])
 def test_accounting_proof_cannot_cross_a_restart_or_hide_unfinished_work(machine, rows, reason):
     service_log(machine, START, *rows)
+    assert failing(machine) == {'catch-up': reason}
+
+
+@pytest.mark.parametrize('rows, reason', [
+    ((job_start(2, ['one']), abandoned(2)), 'no accounting job has ended since the reset'),
+    ((job_start(2, ['one']), abandoned(2), job_start(3)), 'an accounting job has no end'),
+    ((job_start(2, ['one']), abandoned(2), job_start(3), job_end(3, True)),
+     'the latest accounting job ended pending'),
+    ((job_start(2, ['one']), abandoned(2), job_start(3), dict(event='accounting-job-end', job=3, error='failed')),
+     'the accounting job end is unproved'),
+    ((job_start(2), retry(2)), 'the accounting job rows do not match'),
+    ((job_start(2), retry(1), job_end(2)), 'the accounting job rows do not match'),
+    ((job_start(2, ['one']), abandoned(1), job_start(3, ['two']), job_end(3)),
+     'the accounting job rows do not match'),
+    ((job_start(2), abandoned(2), job_start(3, ['two']), job_end(3)), 'the accounting job reset is unproved'),
+    ((job_start(2, ['one']), abandoned(2), job_end(2)), 'the accounting job reset is unproved'),
+    ((job_start(2), retry(2), retry(2), job_end(2)), 'the accounting job reset is unproved'),
+    ((job_start(2), dict(retry(2), seats=[None]), job_end(2)), 'the accounting job reset is unproved'),
+    ((job_start(2), dict(retry(2), reason='other'), job_end(2)), 'the accounting job reset is unproved'),
+])
+def test_reset_cannot_stand_in_for_a_good_end(machine, rows, reason):
+    service_log(machine, START, CAUGHT, *rows)
     assert failing(machine) == {'catch-up': reason}
 
 
@@ -451,9 +515,11 @@ def test_malformed_job_evidence_holds_even_after_catch_up(machine, start, end, r
     assert failing(machine) == {'catch-up': reason}
 
 
-def test_accounting_proof_requires_a_readable_service_start(machine, monkeypatch):
+def test_only_an_incomplete_proof_needs_older_log_rows(machine, monkeypatch):
     path = machine.runtime / 'log/service.jsonl'
     service_log(machine, job_start(1), job_end(1), CAUGHT)
+    assert failing(machine) == {}
+    service_log(machine, job_start(1, ['one']), job_end(1))
     assert failing(machine) == {'catch-up': 'the service log shows no start'}
     service_log(machine, START, job_start(1), job_end(1), dict(event='pass', pad='x' * 100))
     monkeypatch.setattr(checks, 'LOG_LINE_LIMIT', 80)
