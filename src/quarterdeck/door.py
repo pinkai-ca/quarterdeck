@@ -273,8 +273,8 @@ class Door:
             self.capture_witness = before if self.closed_witness() == before else None
             if self.capture_witness and screen.box is None:
                 screen = self._crew_composer(screen, before)
-        if candidate and screen is not None and screen.box is None and self.captured_pane is not None:
-            return self._first_composer(screen, initial, before)
+        if initial is not None and screen is not None and screen.box is None and self.captured_pane is not None:
+            return self._first_composer(screen, initial)
         return screen
 
     def _first_witness(self) -> FirstWitness | None:
@@ -305,25 +305,23 @@ class Door:
             evidence = reader[0](launch, sandbox.program_argv(launch.argv), home, pane)
             if evidence is None:
                 return None
-            joined = self.seat.join(publish=False)
-            if (joined.record is not None or joined.reason != 'no record yet'
-                    or self.seat.launched() != launch or self.seat.launch_stamp() != stamp):
+            # No discovery join here. Even publish=False can start a record scan if a
+            # candidate appears. The adapter has proved the entire native tree empty.
+            if self.seat.launched() != launch or self.seat.launch_stamp() != stamp:
                 return None
             return FirstWitness(pane, launch, stamp, (home_info.st_dev, home_info.st_ino), evidence)
         except (OSError, ValueError, TypeError, AttributeError, ShipError):
             return None
 
-    def _first_composer(self, screen, initial, retained):
+    def _first_composer(self, screen, initial):
+        """Only loss of positive evidence across this capture blocks unread admission.
+        Without the pre-capture witness the usual reading stands, whatever the shape."""
         from . import unread_screen
-        try:
-            version = retained[0][3] if retained else self.seat.launched().version
-            reader = first_composer_reader(self.harness.name, version)
-        except (OSError, ValueError, AttributeError, ShipError):
-            return screen
-        found = reader[1](screen, self.first_payload) if reader else None
+        reader = first_composer_reader(self.harness.name, initial.launch.version)
+        found = reader[1](screen, initial.pane, self.first_payload) if reader else None
         if not found or unread_screen.sign(self.harness.name, screen.text) or self.pane_obstruction():
             return screen
-        if initial is None or self.captured_pane != initial.pane or self._first_witness() != initial:
+        if self.captured_pane != initial.pane or self._first_witness() != initial:
             self.first_blocked = screen
             return screen
         box, layout = found

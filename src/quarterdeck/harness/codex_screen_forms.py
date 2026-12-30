@@ -305,18 +305,19 @@ def _crew_box(rows, raw):
     """First row, raw box and allowed offsets of activity. Count back from the final LF for
     an inline message. Keep every editor row, padding and visual breaks for EditorBox.matches."""
     from .codex import PLACEHOLDER
-    if rows[67] == '› ' + PLACEHOLDER:
-        return 67, '', (-4,)
-    if re.fullmatch(r'› \[Pasted Content [1-9][0-9]* chars\]', rows[67]):
-        return 67, raw[67][2:], (-3, -4)
-    if rows[67]:
+    end = len(rows) - CREW_180_PROMPT_FROM_END
+    if rows[end] == '› ' + PLACEHOLDER:
+        return end, '', (-4,)
+    if re.fullmatch(r'› \[Pasted Content [1-9][0-9]* chars\]', rows[end]):
+        return end, raw[end][2:], (-3, -4)
+    if rows[end]:
         return None
-    start = 66
+    start = end - 1
     while start >= 3 and raw[start].startswith('  '):
         start -= 1
     if start < 3 or not re.fullmatch(r'› qd > \S.*', rows[start]):
         return None
-    return start, '\n'.join(row[2:] for row in raw[start:67]), (-3,)
+    return start, '\n'.join(row[2:] for row in raw[start:end]), (-3,)
 
 
 # The editor's cursor row after an inline message whose last line fills the plain box, measured at 318 by 71 on
@@ -349,12 +350,13 @@ def _crew_activity(rows, start, offsets, *, empty):
                         QUEUE_HINT, UNFRAMED_FOOTER, _COMPOSER_STATUS, _live_row)
     from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
     active = False
+    end = len(rows) - CREW_180_PROMPT_FROM_END
     for at, row in enumerate(rows):
-        if start <= at <= 67:
+        if start <= at <= end:
             continue  # these are the editor rows, compared as a whole by the door
         if (COMPOSER_RULE.fullmatch(row.strip()) or any(header in row for header in CODEX_PREVIEW)
-                or row.lstrip().startswith(CODEX_ITEM) or (at != 69 and _COMPOSER_STATUS.match(row))
-                or (at != 70 and (QUEUE_HINT.strip() in row or UNFRAMED_FOOTER.strip() in row))):
+                or row.lstrip().startswith(CODEX_ITEM) or (at != end + 2 and _COMPOSER_STATUS.match(row))
+                or (at != end + 3 and (QUEUE_HINT.strip() in row or UNFRAMED_FOOTER.strip() in row))):
             return None
         if 'esc to interrupt' in row or ACTIVITY_ELAPSED.search(row):
             if active or at - start not in offsets or not _live_row(row):
@@ -531,7 +533,8 @@ def first_launch(launch, argv, home, pane):
     if (launch.version != BACKGROUND_180_VERSION or launch.harness != 'codex' or launch.resume is not None
             or launch.records_before != [] or not argv or os.path.basename(argv[0]) != 'codex'
             or pane is None or (pane.id, pane.pid) != (launch.pane, launch.pid)
-            or (pane.width, pane.height) != (318, 71) or pane.dead is not False or pane.in_mode is not False):
+            or (pane.width, pane.height) not in CREW_180_GEOMETRIES
+            or pane.dead is not False or pane.in_mode is not False):
         return None
     at = 1
     if argv[1:2] == ('--no-daemon',):
@@ -543,7 +546,7 @@ def first_launch(launch, argv, home, pane):
     return _empty_sessions(home)
 
 
-def first_composer(screen, payload):
+def first_composer(screen, pane, payload):
     """The plain initial rest and, only during its own delivery, the draft replacing it.
     The initial captures establish the shortcut and total width. The right field and the
     movement of history on paste are inferred from later composers and the editor source."""
@@ -552,38 +555,42 @@ def first_composer(screen, payload):
             or screen.unknown is not None or screen.interruption is not None or screen.starting
             or screen.fresh is not None or screen.queued or screen.shows or screen.echoes or screen.quota):
         return None
+    width, height = pane.width, pane.height
     raw = screen.text.removesuffix('\n').split('\n')
     rows = [line.rstrip(' ') for line in raw]
-    if (len(rows) != 71 or rows[68] or not re.fullmatch(r'  GPT-6\.3 Astra high · ~?/\S+', rows[69])
-            or _crew_cells(rows[69]) != 86 or raw[69] != rows[69] + ' ' * 232):
+    end = height - CREW_180_PROMPT_FROM_END
+    if ((width, height) not in CREW_180_GEOMETRIES or len(rows) != height
+            or raw[-3] != ' ' * width or not re.fullmatch(r'  GPT-6\.3 Astra high · ~?/\S+', rows[-2])
+            or _crew_cells(rows[-2]) != 86 or raw[-2] != rows[-2] + ' ' * (width - 86)):
         return None
     found = _crew_box(rows, raw)
     if not found:
         return None
     start, box, offsets = found
     if (start < 12 or raw[start - 12:start - 3] != [' '] * 9 or raw[start - 2] != ' '
-            or raw[start - 1] != ' ' * 318 or observed_class(rows[start - 3]) != 'indented-2'
+            or raw[start - 1] != ' ' * width or observed_class(rows[start - 3]) != 'indented-2'
             or _crew_cells(rows[start - 3]) != INITIAL_180_CELLS or raw[start - 3] != rows[start - 3]
-            or any(_crew_cells(line) != 318 for line in raw[start:69])
+            or any(_crew_cells(line) != width for line in raw[start:end + 1])
             or any(row.startswith('›') or PLAIN_180_CLOCK.fullmatch(row) for row in rows[:start])
             or _crew_activity(rows, start, offsets, empty=not box) is not False):
         return None
     left = '' if box else UNFRAMED_FOOTER
-    right = raw[70][293:]
-    if raw[70][:293] != left.ljust(293) or not PLAIN_180_RIGHT.fullmatch(right) or _crew_cells(raw[70]) != 317:
+    right = raw[-1][-24:]
+    if (raw[-1][:-24] != left.ljust(width - 25) or not PLAIN_180_RIGHT.fullmatch(right)
+            or _crew_cells(raw[-1]) != width - 1):
         return None
     if not box:
-        if raw[67] != '› ' + PLACEHOLDER + ' ' * 292:
+        if raw[end] != '› ' + PLACEHOLDER + ' ' * (width - 26):
             return None
     elif not payload:
         return None
     elif len(payload) > 1000:
         # The chip proves the count alone. Only a subsequent record can confirm hidden text.
-        if start != 67 or rows[67] != f'› [Pasted Content {len(payload)} chars]':
+        if start != end or rows[end] != f'› [Pasted Content {len(payload)} chars]':
             return None
-    elif start == 67:
+    elif start == end:
         return None
-    return box, (rows[start - 3], rows[69], right)
+    return box, (rows[start - 3], rows[-2], right)
 
 
 def observed_class(line: str) -> str:
