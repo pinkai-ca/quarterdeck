@@ -158,13 +158,15 @@ CASES = [
     # The stop's last check: each fixed reason it carries, read inside the act's refusal, with and without its tail.
     *[(lambda m, why=why: final_line(m, why), 'act-check', label) for why, label in FINAL],
     *[(lambda m, why=why: final_line(m, why, tail=True), 'act-check', label) for why, label in FINAL[:3]],
-    # In form with a reason of no fixed form: the stop's check, its cause unknown.
+    # In form with a reason of no fixed form: the stop's check, its cause unknown. The words that ask a person to look
+    # are in form too: the wrapper and the seat identify the check, but the optional guidance leaves no exact cause.
+    # The real path words its refusal with look=False.
     (lambda m: final_line(m, NO_FORM), 'act-check', None),
-    # Out of form, each read as before this form existed: another seat inside, the words that ask a person to look and
-    # an unrelated detail, under the service's wrapper, fall to the outcome; the act's bare line reads as its own
-    # refusal (_ACT), its reason no fixed one; a wrapper too many falls to the outcome.
+    (lambda m: final_line(m, counted_reply.NOT_ENABLED, look=True), 'act-check', None),
+    # Out of form, each read as before this form existed: another seat inside and an unrelated detail, under the
+    # service's wrapper, fall to the outcome; the act's bare line reads as its own refusal (_ACT), its reason no fixed
+    # one; a wrapper too many falls to the outcome.
     (lambda m: final_line(m, counted_reply.NOT_ENABLED, inner='other'), 'other', None),
-    (lambda m: final_line(m, counted_reply.NOT_ENABLED, look=True), 'other', None),
     (lambda m: served(act_line(m, f'{compaction.PREFLIGHT_REFUSED} ({NO_FORM})')), 'other', None),
     (lambda m: final_line(m, counted_reply.NOT_ENABLED, wrappers=0), 'act-check', None),
     (lambda m: final_line(m, counted_reply.NOT_ENABLED, wrappers=2), 'other', None),
