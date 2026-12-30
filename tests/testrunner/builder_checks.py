@@ -19,12 +19,13 @@ that stops itself records so in the tool's folder (MARK) before it lets go of it
 """
 from __future__ import annotations
 
+from datetime import datetime
 import fcntl
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import stat
@@ -65,6 +66,7 @@ NOT_INSTALLED = 'main is not installed'
 DRIFTED = 'the installed copy does not match its commit'
 SOURCE = 'src/quarterdeck'  # the package the install copies, and what it must still hold
 COPY_MARKER = '.quarterdeck-copy.json'  # the copy root's own identity, written by the install
+COPY_MARKER_LIMIT = 4096  # bytes: the marker holds a commit and an instance
 COMMIT = re.compile(r'[0-9a-f]{40}\Z')  # a full commit id; git blob ids here are SHA-1, so a SHA-256 commit proves nothing
 INSTANCE = re.compile(r'[0-9a-f]{32}\Z')
 DIGEST = re.compile(r'[0-9a-f]{64}\Z')
@@ -222,64 +224,98 @@ def behind(runtime: Path, project: Path, installed: dict, tip: str) -> str | Non
     """An installed copy behind main still serves when main has not changed its source since: the installed commit is
     a full commit and an ancestor of main, `git diff --quiet` finds no change under src between the two, and the copy's
     own good proof, its marker and every file of its package agree with that commit. Anything not proved refuses."""
-    commit, fact = installed.get('commit'), installed.get('current')
-    if (installed.get('format') != 1 or installed.get('proof') == 'failed' or not isinstance(commit, str)
-            or not COMMIT.fullmatch(commit) or not isinstance(fact, dict) or fact.get('commit') != commit
-            or fact.get('proof') != 'good' or not isinstance(fact.get('instance'), str)
-            or not INSTANCE.fullmatch(fact['instance']) or not isinstance(fact.get('package_digest'), str)
-            or not DIGEST.fullmatch(fact['package_digest'])):
+    if 'format' in installed and (type(installed['format']) is not int or installed['format'] != 1):
+        raise ValueError('installed format')  # as the install's own reader refuses it
+    commit, fact = installed.get('commit'), installed.get('current') if 'format' in installed else None
+    if (installed.get('proof') == 'failed' or not isinstance(commit, str) or not COMMIT.fullmatch(commit)
+            or not good_proof(fact, commit)):
         return NOT_INSTALLED
     if not (gitops.ok(project, 'cat-file', '-e', commit + '^{commit}')
             and gitops.ok(project, 'merge-base', '--is-ancestor', commit, tip)
             and gitops.ok(project, 'diff', '--quiet', commit, tip, '--', 'src')):
         return NOT_INSTALLED
     copy = runtime / 'venv'
-    if json.loads((copy / COPY_MARKER).read_text()) != {'commit': commit, 'instance': fact['instance']}:
-        return DRIFTED
     package = installed_package(copy)
-    if python_digest(package) != fact['package_digest']:
+    if json.loads(regular_bytes(copy / COPY_MARKER, COPY_MARKER_LIMIT)) != {'commit': commit, 'instance': fact['instance']}:
+        return DRIFTED
+    files = inventory(package)
+    digest = hashlib.sha256()  # the install's own record of the package: each .py path and its bytes, in Path order
+    for path in sorted(name for name in files if name.suffix == '.py'):
+        if files[path] is None:
+            return DRIFTED
+        digest.update(path.as_posix().encode() + b'\0' + files[path] + b'\0')
+    if digest.hexdigest() != fact['package_digest']:
         return DRIFTED
     prefix = SOURCE + '/'
     committed = {name[len(prefix):]: entry for name, entry in gitops.committed(project, tip).items()
                  if name.startswith(prefix)}
     if not committed or any(mode not in ('100644', '100755') for mode, _ in committed.values()):
         return DRIFTED
-    return None if package_files(package) == {name: sha for name, (_, sha) in committed.items()} else DRIFTED
+    found = {path.as_posix(): None if data is None else gitops.blob_sha(data) for path, data in files.items()}
+    return None if found == {name: sha for name, (_, sha) in committed.items()} else DRIFTED
+
+
+def good_proof(fact, commit: str) -> bool:
+    """The copy's recorded proof, as the install's own reader accepts a proved copy: this commit, a ref, a zoned time,
+    a good proof, its instance, its package digest and whether it has the laws."""
+    if not isinstance(fact, dict) or not isinstance(fact.get('at'), str):
+        return False
+    try:
+        zoned = datetime.fromisoformat(fact['at']).tzinfo is not None
+    except ValueError:
+        return False
+    return (zoned and fact.get('commit') == commit and isinstance(fact.get('ref'), str) and bool(fact['ref'])
+            and fact.get('proof') == 'good' and isinstance(fact.get('instance'), str)
+            and INSTANCE.fullmatch(fact['instance']) is not None and isinstance(fact.get('package_digest'), str)
+            and DIGEST.fullmatch(fact['package_digest']) is not None and type(fact.get('have_laws')) is bool)
 
 
 def installed_package(copy: Path) -> Path:
-    """The copy's one package folder, a real directory inside a real copy root, found without importing it."""
-    if stat.S_ISLNK(copy.lstat().st_mode):
-        raise ValueError('copy root is a link')
-    found = list(copy.glob('lib/python*/site-packages/' + Path(SOURCE).name))
-    if len(found) != 1 or not stat.S_ISDIR(found[0].lstat().st_mode):
+    """The copy's one package folder, found without importing it, with no link anywhere on the way to it."""
+    def real(path: Path) -> Path:
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            raise ValueError('not a directory')
+        return path
+    with os.scandir(real(real(copy) / 'lib')) as entries:
+        versions = [Path(entry.path) for entry in entries if entry.name.startswith('python')]
+    if len(versions) != 1:
         raise ValueError('installed package')
-    return found[0]
+    return real(real(real(versions[0]) / 'site-packages') / Path(SOURCE).name)
 
 
-def python_digest(package: Path) -> str:
-    """The digest the install records for the copy's package: every .py file's path and bytes, in sorted order."""
-    digest = hashlib.sha256()
-    for path in sorted(package.rglob('*.py')):
-        digest.update(path.relative_to(package).as_posix().encode() + b'\0')
-        digest.update(path.read_bytes() + b'\0')
-    return digest.hexdigest()
-
-
-def package_files(package: Path) -> dict[str, str]:
-    """{path: git blob id} for every file of the package, Python's own caches aside. Anything but a regular file is
-    listed as unmatched, so it can never equal a committed blob."""
-    files = {}
-    for folder, dirs, names in os.walk(package):
-        dirs[:] = [name for name in dirs if name != '__pycache__']
-        for name in (*dirs, *names):
-            path = Path(folder, name)
-            info = path.lstat()
-            if stat.S_ISDIR(info.st_mode):
-                continue
-            key = path.relative_to(package).as_posix()
-            files[key] = gitops.blob_sha(path.read_bytes()) if stat.S_ISREG(info.st_mode) else 'not a file'
+def inventory(package: Path) -> dict[PurePosixPath, bytes | None]:
+    """{path: bytes} for every entry of the package but folders, Python's own caches aside, and None for anything that
+    is not a regular file. A folder that cannot be listed raises: no part of the package goes unseen."""
+    files: dict[PurePosixPath, bytes | None] = {}
+    pending = [(package, PurePosixPath())]
+    while pending:
+        folder, relative = pending.pop()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    if entry.name != '__pycache__':
+                        pending.append((Path(entry.path), relative / entry.name))
+                else:
+                    files[relative / entry.name] = regular_bytes(Path(entry.path)) if stat.S_ISREG(mode) else None
     return files
+
+
+def regular_bytes(path: Path, limit: int | None = None) -> bytes:
+    """A regular file's bytes, opened without following a link or waiting on a device; anything else raises."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('not a regular file')
+        chunks, size = [], 0
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+            size += len(chunk)
+            if limit is not None and size > limit:
+                raise ValueError('too large')
+    finally:
+        os.close(fd)
+    return b''.join(chunks)
 
 
 def catch_up(runtime: Path) -> str | None:

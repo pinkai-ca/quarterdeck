@@ -154,8 +154,11 @@ def test_an_unreadable_installed_record_or_one_without_its_pending_key_holds(mac
 
 
 PACKAGE = {'src/quarterdeck/__init__.py': 'x = 1\n', 'src/quarterdeck/harness/engine.py': 'y = 2\n',
+           'src/quarterdeck/harness/__init__.py': '',  # an empty file is a blob like any other
+           'src/quarterdeck/harness.py': 'z = 3\n',  # Path order puts harness/ first; string order would not
            'src/quarterdeck/harness/responses.ts': 'export {}\n', 'src/quarterdeck/harness/LICENSE-tool': 'terms\n'}
 INSTANCE = 'c' * 32
+GONE = object()
 
 
 def commit_files(project, files):
@@ -198,7 +201,10 @@ def copy(machine, monkeypatch):
                               'proof': 'good', 'have_laws': True, 'package_digest': recorded_digest(package)}}
         for key, value in changes.items():
             target = record['current'] if key.startswith('current_') else record
-            target[key.removeprefix('current_')] = value
+            if value is GONE:
+                del target[key.removeprefix('current_')]
+            else:
+                target[key.removeprefix('current_')] = value
         (machine.runtime / 'installed.json').write_text(json.dumps(record))
         (venv / '.quarterdeck-copy.json').write_text(json.dumps({'commit': commit, 'instance': instance}))
     state.install = install
@@ -229,13 +235,22 @@ def test_an_installed_commit_that_is_not_main_s_ancestor_or_not_a_commit_refuses
 
 
 @pytest.mark.parametrize('changes', [
-    dict(format=None), dict(proof='failed'), dict(current=None), dict(current_commit='e' * 40),
+    dict(format=GONE), dict(proof='failed'), dict(current=None), dict(current_commit='e' * 40),
     dict(current_proof=None), dict(current_instance='short'), dict(current_package_digest='f' * 63),
+    dict(current_ref=''), dict(current_ref=GONE), dict(current_at='2000-01-01T00:00:00'), dict(current_at='soon'),
+    dict(current_at=None), dict(current_have_laws='yes'), dict(current_have_laws=GONE),
 ])
 def test_malformed_or_stale_proof_of_the_copy_refuses(machine, copy, changes):
     commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
     copy.install(**changes)
     assert failing(machine) == {'sync': 'main is not installed'}
+
+
+@pytest.mark.parametrize('value', [True, 1.0, '1', None, 2])
+def test_a_record_format_other_than_the_integer_one_cannot_be_read(machine, copy, value):
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    copy.install(format=value)
+    assert failing(machine) == {'sync': 'cannot be read'}
 
 
 def test_an_abbreviated_or_sha256_commit_proves_nothing(machine, copy):
@@ -275,9 +290,13 @@ def test_a_drifted_non_python_file_refuses_though_the_python_digest_holds(machin
     assert failing(machine) == {'sync': 'the installed copy does not match its commit'}
 
 
-@pytest.mark.parametrize('damage', ['no marker', 'no package', 'two packages', 'linked root'])
-def test_a_copy_that_cannot_be_read_holds(machine, copy, damage, tmp_path):
+@pytest.mark.parametrize('damage', ['no marker', 'no package', 'two packages', 'linked root', 'linked version',
+                                    'linked site', 'linked package', 'linked marker'])
+def test_a_copy_that_cannot_be_read_or_lies_behind_a_link_holds(machine, copy, damage, tmp_path):
     commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    linked = {'linked root': copy.venv, 'linked version': copy.venv / 'lib/python3.14',
+              'linked site': copy.venv / 'lib/python3.14/site-packages', 'linked package': copy.package,
+              'linked marker': copy.venv / '.quarterdeck-copy.json'}
     if damage == 'no marker':
         (copy.venv / '.quarterdeck-copy.json').unlink()
     elif damage == 'no package':
@@ -285,9 +304,32 @@ def test_a_copy_that_cannot_be_read_holds(machine, copy, damage, tmp_path):
     elif damage == 'two packages':
         (copy.venv / 'lib/python3.15/site-packages/quarterdeck').mkdir(parents=True)
     else:
-        copy.venv.rename(tmp_path / 'real-venv')
-        copy.venv.symlink_to(tmp_path / 'real-venv')
+        moved = tmp_path / 'moved'
+        linked[damage].rename(moved)
+        linked[damage].symlink_to(moved)  # the same bytes, reached through a link
     assert failing(machine) == {'sync': 'cannot be read'}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root lists any folder')
+def test_a_folder_of_the_package_that_cannot_be_listed_holds(machine, copy):
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    hidden = copy.package / 'harness/extra'
+    hidden.mkdir()
+    (hidden / 'unseen.py').write_text('w = 4\n')
+    hidden.chmod(0)
+    try:
+        assert failing(machine) == {'sync': 'cannot be read'}
+    finally:
+        hidden.chmod(0o700)
+
+
+@pytest.mark.parametrize('where', ['extra', 'in place'])
+def test_a_python_name_that_is_not_a_regular_file_is_never_opened_and_refuses(machine, copy, where):
+    commit_files(copy.project, {'tests/unit/test_x.py': 'assert True\n'})
+    path = copy.package / ('harness/pipe.py' if where == 'extra' else 'harness/engine.py')
+    path.unlink(missing_ok=True)
+    os.mkfifo(path)  # opening it to read would wait for a writer
+    assert failing(machine) == {'sync': 'the installed copy does not match its commit'}
 
 
 def test_the_whole_package_is_compared_in_a_fixed_number_of_git_calls(machine, copy, monkeypatch):
