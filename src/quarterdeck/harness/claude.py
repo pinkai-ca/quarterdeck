@@ -3660,8 +3660,7 @@ def _refresh_request_root(snapshot, record, since, handoff_at, matches_request, 
     # could own its registration (claude_background.watch_rival), a historical one or a late append included.
     ended = claude_watch.ship_ended(record) if watched else frozenset()
     if watched and earlier is not None:
-        from .. import earlier_launches
-        ended = ended | earlier_launches.calls_set_aside(inventory, earlier)
+        ended = ended | earlier.calls_set_aside(inventory)
     watch_tasks = [(lower, binding) for lower, marker in watched
                    if (binding := claude_watch.retained_binding(record, marker)) is not None
                    and not claude_watch.binding_rivalled(binding, marker, inventory, ended)]
@@ -4892,12 +4891,10 @@ class _Reader(JsonLinesReader):
           any other exit, a restart watch's or an undated one, holds. Its task's own unknown phase is that exit's
           (_counted_pending_known).
         Every other active tool stays, judged as before."""
-        from .. import earlier_launches
         proof, launched = counted
-        windows = proof.windows
         agents, mapped = (), set()
         if child_doubt:
-            agents = self.children.owned_agents(windows, self.record.stem)
+            agents = self.children.owned_agents(proof, self.record.stem)
             if agents is None:
                 return None
         if bash_unknown:
@@ -4926,9 +4923,9 @@ class _Reader(JsonLinesReader):
             sound = (self.background.tasks.get(task.call) is task and task.kind == 'Bash' and not task.invalid
                      and not task.undated_evidence and task.call not in self.background.unknown_calls
                      and task.acknowledged_at is not None and task.called_at is not None)
-            earlier = earlier_launches.window(task.called_at, windows) if sound else None
-            if (earlier is not None and earlier_launches.window(task.started, windows) == earlier
-                    and earlier_launches.window(task.acknowledged_at, windows) == earlier):
+            earlier = proof.window(task.called_at) if sound else None
+            if (earlier is not None and proof.window(task.started) == earlier
+                    and proof.window(task.acknowledged_at) == earlier):
                 owned.append(tool)
             elif (sound and task.inbox_watch_started is None and launched <= task.called_at
                   and launched <= task.started):
@@ -7399,8 +7396,11 @@ class ClaudeHarness(Harness):
             snapshot = claude_record.parse(record)
             reader = _Reader.for_snapshot(record, snapshot)
             if self_turn is None:
+                # The proof is passed only where the automatic counted decision has one: every other call keeps its
+                # exact positional form.
+                counted = {'earlier': earlier} if earlier is not None else {}
                 root = _refresh_request_root(snapshot, record, since, handoff.at, matches_request, delivery, reader,
-                                             earlier=earlier)
+                                             **counted)
             else:
                 from .compactions import identity
                 at = datetime.fromisoformat(self_turn['input_at'])

@@ -292,7 +292,7 @@ def reading(tasks, *, exits=(), agents=(AGENT,), grouped=False):
     failures = [(exit, when) for exit, when in exits]
     relaunch = SimpleNamespace(failures=failures,
                                unresolved_exits=lambda *_: iter(failures))
-    children = SimpleNamespace(owned_agents=lambda windows, session: agents if session == SESSION else None)
+    children = SimpleNamespace(owned_agents=lambda proof, session: agents if session == SESSION else None)
     return SimpleNamespace(background=background, bash_relaunch=relaunch, children=children,
                            grouped=SimpleNamespace(unknown=grouped), record=Path(f'/synthetic/{SESSION}.jsonl'))
 
@@ -410,7 +410,7 @@ def children(*, doubt=False, kind='agent', sessions=(SESSION,), agents=None, uui
 
 
 def test_an_agent_with_its_exact_root_call_and_one_acknowledged_launch_is_owned():
-    assert claude_children.Children.owned_agents(children(), WINDOWS, SESSION) == (AGENT,)
+    assert claude_children.Children.owned_agents(children(), PROOF, SESSION) == (AGENT,)
 
 
 @pytest.mark.parametrize('fault', ['doubt', 'live-child-call', 'unassociated-child', 'other-session', 'no-root-call',
@@ -437,13 +437,13 @@ def test_every_other_agent_holds(fault):
         agent.started = agent.acknowledged = at(-70)
     elif fault == 'no-output':
         agent.output = None
-    assert claude_children.Children.owned_agents(view, WINDOWS, SESSION) is None
+    assert claude_children.Children.owned_agents(view, PROOF, SESSION) is None
 
 
 def test_a_projection_that_read_nothing_owns_nothing():
     view = children()
     view.extra_sources = None
-    assert claude_children.Children.owned_agents(view, WINDOWS, SESSION) is None
+    assert claude_children.Children.owned_agents(view, PROOF, SESSION) is None
 
 
 def counted_state(tools):

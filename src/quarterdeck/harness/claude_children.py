@@ -934,16 +934,16 @@ class Children:
             self.extra_sources = (bool(unknown or ownership), tuple(zip(extra, origins, strict=True)), leaves)
         return found
 
-    def owned_agents(self, windows, session) -> tuple | None:
+    def owned_agents(self, proof, session) -> tuple | None:
         """For the automatic counted decision alone: the extra tools of the last projection (project), every one an
-        Agent positively owned as the seat's own unfinished background work of one of WINDOWS (an earlier launch of
-        this record, earlier_launches.Proof.windows); None where any extra is not, or the projection read any doubt.
+        Agent positively owned as the seat's own unfinished background work of one of PROOF's windows (an earlier
+        launch of this record, earlier_launches.Proof, read through its own window()); None where any extra is not, or
+        the projection read any doubt.
 
         Owned: its call is an exact root Agent call of SESSION (the main thread's own row, alone in its message), seen
         once, returned once, with one acknowledged asynchronous launch result naming a child no other call names, both
         inside the same one window; its child's record is read, known, closed, with no live call, nothing queued and no
         background task of its own; and no extra comes from anything else. Nothing is claimed ended."""
-        from .. import earlier_launches
         if self.extra_sources is None or self.sessions != {session}:
             return None
         doubt, extras, leaves = self.extra_sources
@@ -955,13 +955,13 @@ class Children:
             if agent is None or agent.invalid or agent.compacted or agent.fetches is not None:
                 return None  # a live child call, an unassociated child, or an agent in any doubt
             child = agent.child
-            span = earlier_launches.window(agent.started, windows)
+            span = proof.window(agent.started)
             leaf = leaves.get(child) if child is not None else None
             if (agent.call_uuid is None or self.uuids[agent.call_uuid] != 1 or self.calls[call] != 1
                     or self.returns[call] != 1 or child is None or self.claims[child] != 1
                     or sum(other.child == child for other in self.agents.values()) != 1
                     or agent.output is None or agent.acknowledged is None or span is None
-                    or earlier_launches.window(agent.acknowledged, windows) != span
+                    or proof.window(agent.acknowledged) != span
                     or leaf is None or not leaf.known or leaf.open is not False or leaf.live or leaf.queued
                     or tool != ActiveTool(agent.name, agent.started)):
                 return None

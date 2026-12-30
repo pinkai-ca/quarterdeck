@@ -4,7 +4,8 @@ background work be set aside.
 A seat restarted with its conversation kept carries, in its record, tools of earlier launches that the record never
 proves ended: background shells, watch calls, agents. Once its counted handoff stands, the seat's own unfinished
 background work may be lost, ended or not. The record's reader decides which of those tools are positively the seat's
-own (the Claude adapter's counted projection); this module proves the rest, and claims nothing ended:
+own (the adapter's counted projection, which reads the windows through the Proof it is given and imports nothing
+of this module); this module proves the rest, and claims nothing ended:
 
 1. Order. The seat's trusted launch history (record-launches.jsonl), read whole and in form, is strictly increasing in
    time, holds the current launch as its latest and joined to this very record (named by its whole path), and every
@@ -61,6 +62,14 @@ class Proof:
     joined this record, else None."""
     windows: tuple
     ended: tuple | None
+
+    def window(self, at) -> tuple | None:
+        """The one earlier window that holds the time AT (window)."""
+        return window(at, self.windows)
+
+    def calls_set_aside(self, inventory) -> frozenset:
+        """The watch calls of INVENTORY set aside as rivals (calls_set_aside)."""
+        return calls_set_aside(inventory, self)
 
 
 def _history(trusted: Path) -> list[tuple[datetime, str]] | None:

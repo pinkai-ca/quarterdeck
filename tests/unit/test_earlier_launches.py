@@ -35,7 +35,7 @@ def environ(*entries):
     ((b'QD_SEAT=quill',), earlier_launches.PARTIAL),
     ((b'QD_SHIP=/s/ship', b'QD_SEAT=quill', b'QD_SEAT=other'), earlier_launches.PARTIAL),
     ((b'QD_SHIP=relative', b'QD_SEAT=quill'), earlier_launches.PARTIAL),
-    ((b'QD_SHIP=/s/ship', b'QD_SEAT=bad name'), earlier_launches.PARTIAL),
+    ((b'QD_SHIP=/s/ship', b'QD_SEAT=bad@name'), earlier_launches.PARTIAL),
 ])
 def test_the_two_seat_keys_are_read_and_nothing_else_is_kept(entries, expected):
     assert earlier_launches.keys(environ(*entries)) == expected
