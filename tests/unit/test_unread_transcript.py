@@ -1,4 +1,4 @@
-"""A seat's own output on a Codex screen the door cannot read is no sign; a dialog still is (ord-086934). Every frame
+"""A seat's own output on a Codex screen the door cannot read is no sign; a dialog still is. Every frame
 here is generated in the shape Codex draws (history cells above a whole bottom pane); none is a captured screen, and
 no runtime data is kept. The four incidents of 30 December 2026 are each modelled by its shape alone:
 - first, 09:46: an undo or restore read in the output. Its frame was never saved; the evidence is indirect, the
@@ -112,7 +112,7 @@ def test_a_row_whose_place_is_not_proved_is_read_as_before(where):
     if where == 'at column 0 above the composer':
         text = frame([*UNDO[:2], sign])
     elif where == 'above the first cell on the frame':
-        text = frame(['  ' + sign, *LIST])
+        text = frame(['  ' + sign, *LIST[:3]])  # inside the bottom rows a sign-in is sought on
     elif where == 'below the composer':
         text = frame(LIST, footer='  ' + sign)
     elif where == 'in a draft the status row does not close':
@@ -210,3 +210,21 @@ def test_a_sign_in_the_crew_composers_place_still_declines_it(plain):  # noqa: F
     live['changes'][67] = '  Sign in to continue'.ljust(318)
     assert unread_screen.sign('codex', layout(live)) == 'sign-in'
     assert Door(seat).screen().box is None
+
+
+@pytest.mark.parametrize('menu', ['  Generated question\n\n› 1. Continue as before\n  2. Keep waiting\n',
+                                  '• Generated question\n\n› 1. Continue as before\n  2. Keep waiting\n',
+                                  '  Generated question\n\n› [a] Continue as before\n  [b] Keep waiting\n'])
+def test_a_list_of_choices_above_the_composer_is_no_given_message(menu):
+    text = menu + '› \n\n' + STATUS + '\n'
+    lines = text.rstrip('\n').split('\n')
+    rows = transcript_rows.confirmed('codex', lines, {len(lines) - 1})
+    assert not rows & {2, 3}, 'the selected row and the choices under it are read as before'
+    assert unread_screen.sign('codex', text) == 'choices'
+
+
+def test_a_given_message_that_quotes_a_numbered_step_is_still_transcript():
+    text = frame(['› qd > a generated order', '  1. Sign in to continue is only quoted here', *LIST[:3]])
+    lines = text.rstrip('\n').split('\n')
+    assert {0, 1} <= transcript_rows.confirmed('codex', lines, {len(lines) - 2})
+    assert unread_screen.sign('codex', text) is None

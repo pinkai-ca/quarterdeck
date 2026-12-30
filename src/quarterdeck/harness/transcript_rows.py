@@ -21,16 +21,23 @@ the morning of 30 December 2026):
   composer's place breaks the proof above, every such row above a proven composer is history). Its later rows,
   wrapped text, a list and its nested items, a command and its output, are indented by at least two spaces. A row
   that starts at column 0 with anything else ends the cell and is not confirmed, and neither is any row above the
-  first cell on the frame, whose cell may have begun off the screen.
+  first cell on the frame, whose cell may have begun off the screen. A row at column 0 whose mark is followed by a
+  choice's key ('› 1. ', '› [a] ') is a list of choices' selected row, never a cell: it ends the cell, and neither it
+  nor the indented choices under it are confirmed, so the list is read as before.
 
 Only those cell rows are confirmed. The composer row itself and every row below it are read as before.
 """
 
 from __future__ import annotations
 
+import re
+
 BULLET = '• '  # a history cell's first row, at column 0
 COMPOSER = '› '  # the composer's first row, at column 0
 INDENT = '  '  # a history cell's later rows
+# A row at column 0 whose text after its mark is a choice's key ('› 1. Yes', '• [a] No'): the selected row of a list of
+# choices, never a cell's first row, so it ends the cell and neither it nor the rows under it are confirmed.
+CHOICE_ROW = re.compile(r'^[›•] (?:\d{1,2}[.)]|\[[0-9a-z]\]|\([0-9a-z]\))\s', re.IGNORECASE)
 
 
 def _status(line: str) -> bool:
@@ -66,6 +73,9 @@ def codex_rows(lines: list[str], own: set[int]) -> set[int]:
     rows, open_cell = set(), False
     for index in range(composer):
         line = lines[index]
+        if CHOICE_ROW.match(line):
+            open_cell = False  # a list of choices' selected row: read as before, with the choices under it
+            continue
         if line.startswith(BULLET) or _composer(line):
             open_cell = True  # an agent's cell, or a message the seat was given, above the proven composer
         elif not line.strip():

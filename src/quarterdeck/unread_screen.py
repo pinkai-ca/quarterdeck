@@ -20,7 +20,7 @@ Every program's known startup and question screens are read before any of this (
 normalised before a sign is sought (escape sequences and format characters dropped, NFKC, casefolded) and signs match
 whole words. No sign is sought in the rows a program draws as its own status and footer fields, which carry free text
 such as a thread's title, nor in the rows the same frame proves are the seat's own transcript (harness.transcript_rows:
-measured for Codex, whose history cells stand above a whole bottom pane). A seat's output that talks of a sign-in or
+measured per program, where its history cells stand above a whole bottom pane). A seat's output that talks of a sign-in or
 lists numbered steps is no dialog. Every row whose place is uncertain, an overlay or a popup among them, is read as
 before, and a sign that also stands in an ordinary screen holds it, the safe side. Both the check before the paste and
 the check after it, before the Enter, read the rows this way, each on its own frame.
