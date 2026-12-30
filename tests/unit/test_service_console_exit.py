@@ -1,4 +1,9 @@
-"""The console service's exit path, with a generated declaration and no seat processes."""
+"""The console service's exit path, with a generated declaration and no seat processes.
+
+A real child process runs the service and is stopped by its own SIGTERM. On a direct exit it proves, at the moment of
+os._exit, that its callbacks ran once, its service lock is already free, its stop rows are written and its stop trace
+is armed. On every declined exit the parent finds exactly one stop-exit-refused row naming the gate by its fixed word.
+"""
 
 import json
 import os
@@ -19,8 +24,12 @@ PROGRAM = textwrap.dedent("""
     from threading import Event
     from types import SimpleNamespace
 
+    import fcntl
+    import logging
+    import threading
+
     import quarterdeck
-    from quarterdeck import install, service, shutdown
+    from quarterdeck import install, service, servicectl, shutdown
     from quarterdeck.ship import ShipError
     from quarterdeck.tmux import Tmux
 
@@ -41,14 +50,40 @@ PROGRAM = textwrap.dedent("""
     atexit.register(callback, 'first')
     atexit.register(callback, 'second')
 
+    def lock_free():
+        # A fresh open of the service lock takes it at once: the service has closed its own descriptor.
+        descriptor = os.open(servicectl.lock_path(runtime), os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(descriptor)
+
     real_exit = os._exit
     def observed_exit(status):
         assert (folder / 'callbacks').read_text().splitlines() == ['second', 'first']
+        assert lock_free(), 'the service lock is still held at os._exit'
+        rows = (runtime / 'log' / 'service.jsonl').read_text()
+        assert '"stop-unwound"' in rows and '"stop-exit-refused"' not in rows
+        assert list((runtime / 'evidence' / 'service-stops').glob('*.traceback')), 'the stop trace was not armed'
         (folder / 'fast-exit').write_text(str(status))
         real_exit(status)
     os._exit = observed_exit
 
     Tmux.for_ship = classmethod(lambda cls, ship: SimpleNamespace(ship=False))
+    # The refusal row is best effort within 0.1 s; here its writer drains to its own event, so the row the parent
+    # reads never depends on how busy the machine is.
+    best_effort_refusal = shutdown.log_refused
+    def drained_refusal(*args):
+        bounded, shutdown._wait = shutdown._wait, lambda event, seconds: event.wait()
+        try:
+            best_effort_refusal(*args)
+        finally:
+            shutdown._wait = bounded
+    shutdown.log_refused = drained_refusal
     original_signal = shutdown.Stop.signal
     if mode == 'nonzero':
         def nonzero(self, *args):
@@ -101,6 +136,19 @@ PROGRAM = textwrap.dedent("""
         sys.argv.append('--settle-barrier')
     elif mode == 'other-command':
         sys.argv = ['qd', '--version']
+    elif mode == 'log-flush':
+        class FailingFlush(logging.Handler):
+            def emit(self, record):
+                pass
+
+            def flush(self):
+                raise OSError('generated handler flush failure')
+
+        logging.getLogger('generated').addHandler(FailingFlush())
+    elif mode == 'lock-close':
+        def refuse_release(self):
+            raise OSError('generated lock close failure')
+        service.Service.release_locks = refuse_release
 
     def tick(self):
         print('service stdout', end='')
@@ -113,6 +161,10 @@ PROGRAM = textwrap.dedent("""
             (runtime / 'requests' / 'generated.claimed').write_text('retained')
         elif mode == 'accounting-incomplete':
             self.account_driver = SimpleNamespace(close=lambda: False)
+        elif mode == 'store-error':
+            self.store = SimpleNamespace(close=fail)
+        elif mode == 'thread':
+            threading.Thread(target=Event().wait, name='generated-linger', daemon=True).start()
         self.loop_stamp('status')
         if mode == 'deferred':
             shutdown._controller.relaunching = True
@@ -135,24 +187,28 @@ PROGRAM = textwrap.dedent("""
 """)
 
 
-@pytest.mark.parametrize("mode, status, fast", [
-    ("ordinary", 0, True),
-    ("nonzero", 7, True),
-    ("writer-timeout", 0, False),
-    ("writer-error", 0, False),
-    ("ledger-error", 0, False),
-    ("accounting-incomplete", 0, False),
-    ("delivery-pointer", 0, False),
-    ("request-claim", 0, False),
-    ("deferred", 0, False),
-    ("callback-error", 0, False),
-    ("flush-error", 0, False),
-    ("embedded", 0, False),
-    ("startup-error", 2, False),
-    ("maintenance", 0, False),
-    ("other-command", 0, False),
+@pytest.mark.parametrize("mode, status, fast, gate", [
+    ("ordinary", 0, True, None),
+    ("nonzero", 7, True, None),
+    ("writer-timeout", 0, False, None),
+    ("writer-error", 0, False, None),
+    ("ledger-error", 0, False, "ledger"),
+    ("accounting-incomplete", 0, False, "accounting"),
+    ("delivery-pointer", 0, False, "journals"),
+    ("request-claim", 0, False, "journals"),
+    ("deferred", 0, False, "deferred"),
+    ("store-error", 0, False, "store"),
+    ("thread", 0, False, "threads"),
+    ("log-flush", 0, False, "log-flush"),
+    ("callback-error", 0, False, "callback"),
+    ("flush-error", 0, False, "flush"),
+    ("lock-close", 0, False, "lock-close"),
+    ("embedded", 0, False, None),
+    ("startup-error", 2, False, None),
+    ("maintenance", 0, False, None),
+    ("other-command", 0, False, None),
 ])
-def test_only_a_clean_standalone_service_uses_process_exit(tmp_path, mode, status, fast):
+def test_only_a_clean_standalone_service_uses_process_exit(tmp_path, mode, status, fast, gate):
     (tmp_path / "ship.toml").write_text('[ship]\nname = "synthetic"\noperator = "operator"\ncode = "checkout"\n')
     environment = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
     result = subprocess.run([sys.executable, "-c", PROGRAM, str(tmp_path), mode],
@@ -180,8 +236,18 @@ def test_only_a_clean_standalone_service_uses_process_exit(tmp_path, mode, statu
             events = ["stop-signal", "stop-unwound"]
             if mode == "deferred":
                 events.insert(1, "stop-released")
+            if gate is not None:
+                events.append("stop-exit-refused")  # one row, after the stop's own, naming the gate alone
             assert [row["event"] for row in rows if row["event"].startswith("stop-")] == events
-            assert rows[-1]["event"] == "stop-unwound" and type(rows[-1]["ledger_close_ms"]) is int
+            unwound, = (row for row in rows if row["event"] == "stop-unwound")
+            assert type(unwound["ledger_close_ms"]) is int
+            if gate is not None:
+                signalled, = (row for row in rows if row["event"] == "stop-signal")
+                refused = rows[-1]
+                assert refused["event"] == "stop-exit-refused" and refused["gate"] == gate
+                assert set(refused) == {"at", "event", "pid", "start", "stop_ns", "gate", "dropped_before"}
+                assert (refused["pid"], refused["start"], refused["stop_ns"]) == (
+                    signalled["pid"], signalled["start"], signalled["stop_ns"])
             if mode == "ledger-error":
                 assert any(row["event"] == "error" and row.get("step") == "ledger_close"
                            and row.get("error") == "OSError" for row in rows)

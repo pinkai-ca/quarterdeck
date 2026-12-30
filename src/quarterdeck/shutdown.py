@@ -35,6 +35,15 @@ LONG_DEFERRAL_NS = int(DELIVERY_GRACE * 1e9)  # a held stop past the grace would
 # The stop observations: fixed event names and labels, numbers otherwise. No seat, message or path is written.
 SIGNALLED, RELEASED, UNWOUND, LONG_DEFERRAL = 'stop-signal', 'stop-released', 'stop-unwound', 'stop-deferral-long'
 OWNER_STILL_LIVE = 'stop-owner-still-live'
+# A received stop whose direct exit was declined names the one gate that declined it, by a fixed word, on one row of
+# its own (log_refused), never on the direct path. The words, in the order they are tried: the stop's completeness
+# (Service.run), then the exit's own gates (exit_after_callbacks); 'unknown' only where no word can be named.
+EXIT_REFUSED = 'stop-exit-refused'
+INCOMPLETE_WORDS = ('not-received', 'deferred', 'observations', 'accounting', 'ledger', 'status-reader', 'sample',
+                    'store', 'journals')
+EXIT_WORDS = ('platform', 'status', 'threads', 'thread-exit-hooks', 'log-flush', 'callback', 'hook-changed', 'flush',
+              'native-flush', 'lock-close')
+REFUSAL_WORDS = frozenset((*INCOMPLETE_WORDS, *EXIT_WORDS, 'unknown'))
 
 
 CHANNEL_ROWS = 64  # rows waiting for the writer; past this a row is dropped and counted, never waited for
@@ -108,6 +117,21 @@ def released_owner_row(pid, start, members):
                 **released_owner_observation(pid, start, members))
 
 
+def log_refused(runtime, pid, start, stop_ns, gate) -> None:
+    """The one row of a received stop whose direct exit was declined: its fixed GATE word (REFUSAL_WORDS, 'unknown'
+    for any other), keyed to the stop's pid, process start and stop_ns. It comes after the stop's own writer has closed
+    (Stop.unwound), so it goes through a writer of its own, best effort within FLUSH_SECONDS, while the service still
+    holds its lock; a row that cannot be written changes nothing. The direct path never writes it."""
+    word = gate if gate in REFUSAL_WORDS else 'unknown'
+    try:
+        observations = _Observations(runtime / 'log' / 'service.jsonl')
+        observations.put({'wall_ns': time.time_ns(), 'event': EXIT_REFUSED, 'pid': pid, 'start': start,
+                          'stop_ns': stop_ns, 'gate': word})
+        observations.flush(FLUSH_SECONDS, close=True)
+    except Exception:
+        pass  # a refusal row is evidence only: the ordinary exit goes on
+
+
 def log_released_owner(runtime, row):
     """Write the stopper's observation after the stop has finished, through the usual bounded sink."""
     try:
@@ -166,21 +190,59 @@ def journals_clear(runtime: Path) -> bool:
 
 
 class CleanServiceExit(SystemExit):
-    """The standalone service unwound with its service-owned writers closed."""
+    """The standalone service unwound with its service-owned writers closed. It carries the service's own lock release
+    (Service.release_locks), the direct exit's literal last act, and its refusal row (Service.exit_refused)."""
+
+    def __init__(self, code=None, *, release=None, refused=None):
+        super().__init__(code)
+        self.release, self.refused = release, refused
 
 
-def exit_after_callbacks(status) -> None:
-    """Use process exit after the last Python callback and stream flush, or return for normal finalization."""
+def _flush_log_handlers() -> None:
+    """Flush every open logging handler, raising on any failure: logging.shutdown, an exit callback, swallows a
+    handler's OSError and ValueError, so its run alone proves nothing. Nothing where logging was never imported."""
+    import sys
+    logging = sys.modules.get('logging')
+    if logging is None:
+        return
+    for reference in reversed(list(getattr(logging, '_handlerList', ()))):
+        handler = reference()
+        if handler is None:
+            continue
+        handler.acquire()
+        try:
+            handler.flush()
+        finally:
+            handler.release()
+
+
+def exit_after_callbacks(status, *, release=None) -> str:
+    """End the process with os._exit(STATUS) after the last Python callback, every flush and RELEASE (the service's
+    locks, legacy then primary, each closed once); or return the fixed word of the gate that declined (EXIT_WORDS,
+    'unknown' for an exception no gate names), for normal finalization. Every gate is tried before RELEASE, so a lock
+    is closed only on the way to the exit, and a close that raises declines it ('lock-close'), never tried again.
+
+    What os._exit skips, and why nothing of it is needed: Python exit callbacks run here, once (atexit, which also
+    runs logging.shutdown and weakref.finalize, TemporaryDirectory's cleanup among them), after the logging handlers
+    are flushed explicitly; a pending threading exit hook (concurrent.futures' executor) declines; with the main thread
+    alone, threading's own shutdown has nothing to join; no service state relies on an object's finalizer, a module's
+    teardown or a cache's deletion (docs/design/door.md)."""
     import atexit
     import ctypes
     import sys
 
-    if (sys.implementation.name != 'cpython' or sys.platform != 'linux'
-            or type(status) is not int or not 0 <= status <= 255
-            or threading.enumerate() != [threading.main_thread()]
-            or getattr(threading, '_threading_atexits', None) != []
-            or not hasattr(atexit, '_run_exitfuncs')):
-        return
+    if sys.implementation.name != 'cpython' or sys.platform != 'linux' or not hasattr(atexit, '_run_exitfuncs'):
+        return 'platform'
+    if type(status) is not int or not 0 <= status <= 255:
+        return 'status'
+    if threading.enumerate() != [threading.main_thread()]:
+        return 'threads'
+    if getattr(threading, '_threading_atexits', None) != []:
+        return 'thread-exit-hooks'
+    try:
+        _flush_log_handlers()
+    except Exception:
+        return 'log-flush'
 
     failed = False
     old_hook = sys.unraisablehook
@@ -200,19 +262,32 @@ def exit_after_callbacks(status) -> None:
             hook_unchanged = sys.unraisablehook is note_failure
             if hook_unchanged:
                 sys.unraisablehook = old_hook
-        if (failed or not hook_unchanged or threading.enumerate() != [threading.main_thread()]
-                or threading._threading_atexits):
-            return
-        for stream in (sys.stdout, sys.stderr):
-            if stream is not None:
-                stream.flush()
+        if failed:
+            return 'callback'
+        if not hook_unchanged:
+            return 'hook-changed'
+        if threading.enumerate() != [threading.main_thread()]:
+            return 'threads'
+        if threading._threading_atexits:
+            return 'thread-exit-hooks'
+        try:
+            for stream in (sys.stdout, sys.stderr):
+                if stream is not None:
+                    stream.flush()
+        except Exception:
+            return 'flush'
         # Interpreter teardown flushes Python streams and libc exit flushes any native stdio.
         fflush = ctypes.CDLL(None).fflush
         fflush.argtypes = (ctypes.c_void_p,)
         if fflush(None) != 0:
-            return
+            return 'native-flush'
+        if release is not None:
+            try:
+                release()  # the literal last acts: the earlier place's lock, then the service lock
+            except Exception:
+                return 'lock-close'
     except Exception:
-        return
+        return 'unknown'
     os._exit(status)
 
 

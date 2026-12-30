@@ -145,20 +145,50 @@ attempt. A close failure logs its exception class before the unwind row.
 
 The installed standalone service can go directly to process exit after an
 ordinary SIGTERM. The service first unwinds its synchronous writers, closes
-its arrival watches, ends and reaps its accounting worker, and closes the
-writable ledger. A delivery pointer, a pending request claim, a deferred
-stop, an unproved writer drain or any surviving Python thread keeps the usual
-interpreter exit. The observation writer confirms full writes and closes
+its arrival watches and its store, ends and reaps its accounting worker and
+its status reader, closes its sample, and closes the writable ledger. A
+delivery pointer, a pending request claim, a deferred stop, an unproved writer
+drain, a store close that raised, or any surviving Python thread keeps the
+usual interpreter exit. The observation writer confirms full writes and closes
 within its existing bound. Those writes and closes let the next process read
 the log. They add no storage sync and give no power-loss guarantee. The
 existing journal and ledger persistence rules still apply.
 
-On the direct exit, CPython runs its Python `atexit` callbacks once. The
-console flushes stdout, stderr and native stdio, then exits with the original
-status. It leaves interpreter and module teardown, shutdown-time object
-finalizers, native exit callbacks and C runtime destructors to the ordinary
-path. The kernel closes the process's descriptors and releases its service
-lock. An unproved callback or flush uses normal finalization.
+On the direct exit, the console first flushes every open logging handler
+itself, because `logging.shutdown` swallows a handler's `OSError` and
+`ValueError`. CPython then runs its Python `atexit` callbacks once:
+`logging.shutdown`, `weakref.finalize` (TemporaryDirectory's cleanup among
+them) and any other. The console checks again that no other Python thread and
+no threading exit hook (concurrent.futures' executor) remains. It flushes
+stdout, stderr and native stdio. Then, as its literal last acts, it closes the
+earlier service lock's place, where an earlier installer started it, and then
+the service lock, each once, and exits with the original status. The lock's
+free and the process's end are therefore one moment, and the stop caller
+writes its record after it has confirmed the process gone. Interpreter and
+module teardown, shutdown-time object finalizers, native exit callbacks and C
+runtime destructors are skipped. No service state relies on them: the project
+registers no `atexit` callback, finalizer or threading exit hook, and no
+record cache holds a descriptor or child. Any failed flush, callback or hook
+change, a pending threading exit hook, a surviving thread, or a lock close that
+raises keeps normal finalization. A close that raised is never tried again.
+
+A received stop whose direct exit is declined writes one `stop-exit-refused`
+row in the service log, keyed by the stop's pid, process start and `stop_ns`.
+Its `gate` names the declining gate by one fixed word:
+
+- the stop's completeness: `not-received`, `deferred`, `observations`,
+  `accounting`, `ledger`, `status-reader`, `sample`, `store`, `journals`;
+- the exit's own gates: `platform`, `status`, `threads`, `thread-exit-hooks`,
+  `log-flush`, `callback`, `hook-changed`, `flush`, `native-flush`,
+  `lock-close`;
+- `unknown` only where no word can be named.
+
+The stop's own writer has already closed by then, so the row goes through a
+writer of its own, best effort within the same 0.1 s bound, while the lock is
+still held. A row that cannot be written changes nothing. The direct path
+writes no such row and does no other new work. A usage poll, where one is
+added to the service, closes its child as one more completeness term
+(`usage-poll`).
 
 At that same unwind, while the standalone service still holds the lock it took for its life, and only when a stop was actually received, it arms `faulthandler.dump_traceback_later` once for one second (`repeat` false, `exit` false). An unwind from any other exception does not arm. The file is exclusive and private, mode `0600`, under `runtime/evidence/service-stops/`, and its name is that service's verified pid, start and token. The second starts then, with the lock still held, not when the kernel later releases the lock. The interpreter's own watchdog writes the stack. Nothing in this path waits, cancels the dump, moves the close, unlinks the file or changes the exit. A process that ends before the second leaves the file empty. After the stop caller has confirmed that owner dead, it removes only that exact empty regular file, having identified it without opening the name, so a fifo cannot wait. A nonempty file, any other file, and an owner it cannot verify stay. A service embedded in another interpreter does not arm this. A failure to create the file, or to remove the empty one, changes nothing.
 

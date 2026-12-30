@@ -35,7 +35,9 @@ def main(argv: list[str] | None = None, *, standalone: bool = False) -> int:
     try:
         return _main(argv, standalone=standalone)
     except shutdown.CleanServiceExit as stopped:
-        shutdown.exit_after_callbacks(stopped.code)
+        gate = shutdown.exit_after_callbacks(stopped.code, release=stopped.release)
+        if stopped.refused is not None:
+            stopped.refused(gate)  # the declined exit's one row, before the ordinary exit frees the lock
         raise SystemExit(stopped.code) from None
     except check.CheckInterrupted:
         # qd check uses this exception for SIGTERM and SIGHUP.
@@ -2634,8 +2636,11 @@ def cmd_service(args: argparse.Namespace) -> str | None:
     try:
         running.run()
     except SystemExit as stopped:
-        if getattr(args, 'standalone', False) and getattr(running, 'shutdown_complete', False):
-            raise shutdown.CleanServiceExit(stopped.code) from None
+        if getattr(args, 'standalone', False):
+            if getattr(running, 'shutdown_complete', False):
+                raise shutdown.CleanServiceExit(stopped.code, release=running.release_locks,
+                                                refused=running.exit_refused) from None
+            running.exit_refused(getattr(running, 'shutdown_refusal', None) or 'unknown')
         raise
 
 

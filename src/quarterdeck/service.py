@@ -259,6 +259,7 @@ class Service:
 
     def run(self) -> None:
         self.shutdown_complete = False
+        self.shutdown_refusal = None  # the first term that kept the direct exit, by its fixed word (shutdown)
         from . import disposable_lease, pool_fence
         pool_fence.require(self.ship, "service start")  # a disposable ship's pools are its staged ones, or nothing runs
         disposable_lease.admit(self.ship, "service start")  # and its lifetime timer runs, within its life
@@ -309,6 +310,7 @@ class Service:
         # be reconstructed in another interpreter and must retain its own synchronous publisher.
         self.status_reader = Reader() if getattr(getattr(self, 'tmux', None), 'socket', None) else None
         stop = Stop(self.runtime, self.lock)
+        self.stop = stop  # its stop's identity, for the declined exit's row (exit_refused)
         if (observe := getattr(stop, 'observe', None)) is not None:
             observe(getattr(self, 'log_path', None))  # its stop's rows go to this log, by a writer of their own
         try:
@@ -347,10 +349,11 @@ class Service:
         finally:
             sample = getattr(self, 'service_sample', None)
             sample_closed = sample is None or sample.close()
+            store_closed = True
             try:
                 getattr(self.store, 'close', lambda: None)()
-            except Exception:  # its watch's descriptor alone; the shutdown goes on
-                pass
+            except Exception:  # its watch's descriptor alone; the shutdown goes on, without the direct exit
+                store_closed = False
             try:
                 status_closed = self.status_reader is None or self.status_reader.close()
                 arrival_status.clear()
@@ -367,9 +370,17 @@ class Service:
                 ledger_close_ms, ledger_closed = self._close_writable_ledger()
             if (unwound := getattr(stop, 'unwound', None)) is not None:
                 observations_closed = unwound(ledger_close_ms=ledger_close_ms)
-                self.shutdown_complete = (
-                    observations_closed is True and accounting_closed and ledger_closed and status_closed and sample_closed
-                    and shutdown.journals_clear(self.runtime))
+                # Every term must hold for the direct exit; the first that does not is named by its fixed word
+                # (shutdown.INCOMPLETE_WORDS) on the declined stop's one row. A usage poll, where one is added, is
+                # one more term here: ('usage-poll', its child's close).
+                terms = (('not-received', getattr(stop, 'stop_ns', None) is not None),
+                         ('deferred', not getattr(stop, 'stop_deferred', False)),
+                         ('observations', observations_closed is True), ('accounting', bool(accounting_closed)),
+                         ('ledger', bool(ledger_closed)), ('status-reader', bool(status_closed)),
+                         ('sample', bool(sample_closed)), ('store', store_closed),
+                         ('journals', shutdown.journals_clear(self.runtime)))
+                self.shutdown_refusal = next((word for word, holds in terms if not holds), None)
+                self.shutdown_complete = self.shutdown_refusal is None
             # The borrowed lock is still self.lock. The second starts here, not at the kernel's release.
             try:
                 from . import stop_trace
@@ -379,6 +390,28 @@ class Service:
                     received=getattr(stop, 'stop_ns', None) is not None)
             except Exception:
                 pass
+
+    def release_locks(self) -> None:
+        """The direct exit's literal last acts (shutdown.exit_after_callbacks), after every check: the earlier place's
+        lock, then the service lock, each closed once. A close that raises is never tried again, and the exit declines:
+        the legacy descriptor is forgotten before its close, and the lock's own close marks its descriptor closed
+        before the system call, so nothing closes either a second time. A legacy close that raises leaves the service
+        lock untouched and held."""
+        legacy, self.legacy_lock = getattr(self, 'legacy_lock', None), None
+        if legacy is not None:
+            os.close(legacy)
+        lock, self.lock = self.lock, None
+        if lock is not None:
+            lock.close()
+
+    def exit_refused(self, gate) -> None:
+        """A received stop whose direct exit was declined: its one row, naming GATE (shutdown.log_refused). Nothing
+        for a service that received no stop."""
+        received = getattr(self, 'stop', None)
+        if received is None or getattr(received, 'stop_ns', None) is None:
+            return
+        shutdown.log_refused(self.runtime, getattr(received, 'pid', os.getpid()),
+                             (getattr(received, 'owner', None) or {}).get('start'), received.stop_ns, gate)
 
     def _rest(self, arrivals, started, covered):
         """One absolute rest. Only the status reader can run without ending it."""

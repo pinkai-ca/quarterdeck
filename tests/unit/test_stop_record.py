@@ -114,6 +114,16 @@ def test_fast_exit_leaves_missing_ticks_unknown(stop):
     assert not stop.sleeps
 
 
+def test_a_direct_exit_frees_the_lock_as_it_ends_and_the_record_follows_its_death(stop):
+    # The service closes its lock as its last act and ends at once (shutdown.exit_after_callbacks): the caller sees
+    # the free and the end in one reading, kills nothing, and writes its one record only once the owner is gone.
+    stop.unlock = stop.exit = 50
+    stop.run()
+    row = only_row(stop)
+    assert (row['free_ms'], row['gone_ms'], row['kill_ms']) == (50, 50, None)
+    assert stop.actions == [(PID, signal.SIGTERM, 0)] and not stop.killed
+
+
 @pytest.mark.parametrize('free, kill', [(50, 2050), (60000, 30000)])
 def test_forced_stop_records_the_existing_tree_action_once(stop, free, kill):
     stop.unlock, stop.exit = free, 60000
