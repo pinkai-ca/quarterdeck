@@ -29,11 +29,16 @@ def write_launch(runtime, data=LAUNCH):
     return hashlib.sha256(raw).hexdigest()
 
 
-def write_offer(runtime, generation, launch_hash, *, launch=LAUNCH, seat=NAME):
+REGISTERED = '2026-12-14T00:00:01+00:00'
+ABSENT_FIELD = object()
+
+
+def write_offer(runtime, generation, launch_hash, *, launch=LAUNCH, seat=NAME, watch=f'4242 {REGISTERED}'):
     _, offered = watch_marker_retirement._names(generation)
     identity = {f'launch_{key}': launch.get(key) for key in ('at', 'pid', 'pane', 'pool', 'harness')}
-    registered = '2026-12-14T00:00:01+00:00'
-    raw = dict(seat=seat, generation=generation, launch=launch_hash, watch=f'4242 {registered}', **identity)
+    raw = dict(seat=seat, generation=generation, launch=launch_hash, **identity)
+    if watch is not ABSENT_FIELD:
+        raw['watch'] = watch
     path = runtime / 'post' / 'attempts' / offered
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(raw))
@@ -184,3 +189,39 @@ def test_one_generation_by_exact_names_and_no_history(world, monkeypatch):
     monkeypatch.setattr(post_dir, 'list_children', refused)
     assert world.note(timedelta(seconds=1)) == RECENT
     assert len(listed) == 1, 'one bounded listing: the current generation folder alone'
+
+
+@pytest.mark.parametrize('watch', [
+    '4242',                                # no time
+    f'4242 {REGISTERED} extra',            # a third field
+    f'0 {REGISTERED}',                     # a pid that is not positive
+    f'-1 {REGISTERED}',
+    f'pid {REGISTERED}',                   # not a number
+    '4242 2026-12-14T00:00:01',            # a time without its offset
+    '4242 not-a-time',
+    7,                                     # not the two-field text at all
+    ABSENT_FIELD,
+], ids=['no-time', 'extra-field', 'zero-pid', 'negative-pid', 'word-pid', 'naive-time', 'bad-time', 'number', 'absent'])
+def test_a_damaged_registration_gives_the_ordinary_note_and_never_interrupts_the_post(world, watch):
+    write_offer(world.runtime, GENERATION, world.launch_hash, watch=watch)
+    assert world.note(timedelta(seconds=1)) == ABSENT
+
+
+@pytest.mark.parametrize('change', ['vanished', 'changed'])
+def test_an_offer_that_vanishes_or_changes_while_it_is_read_proves_nothing(world, monkeypatch, change):
+    _, offered = watch_marker_retirement._names(GENERATION)
+    path = world.runtime / 'post' / 'attempts' / offered
+    real, readings = post.watch_reading, []
+
+    def meanwhile(runtime, seat):
+        readings.append(seat)
+        if len(readings) == 2:  # the helper's own reading near its end: the offer moves before its last check
+            if change == 'vanished':
+                path.unlink()
+            else:
+                write_offer(world.runtime, GENERATION, world.launch_hash, watch=f'4343 {REGISTERED}')
+        return real(runtime, seat)
+
+    monkeypatch.setattr(post, 'watch_reading', meanwhile)
+    assert world.note(timedelta(seconds=1)) == ABSENT
+    assert len(readings) == 2

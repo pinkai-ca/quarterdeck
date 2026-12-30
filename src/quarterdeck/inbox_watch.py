@@ -175,23 +175,41 @@ RECENT_MEMBERS = 64  # one generation prints one batch: a larger evidence folder
 
 def _bounded_names(folder, cap):
     """At most cap real *.json names in one evidence folder, listed without reading past cap + 1 entries; None for
-    more, for a link anywhere, or when it cannot be opened. The folder itself is never followed through a link."""
+    more, for a link anywhere, for a *.json that is no regular file, or when it cannot be opened. The folder itself is
+    never followed through a link, and every entry is judged while the folder is still open (an unknown entry type is
+    then read relative to it)."""
     descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        found = []
         with os.scandir(descriptor) as entries:
-            found = list(islice(entries, cap + 1))
+            for entry in islice(entries, cap + 1):
+                if entry.is_symlink():
+                    return None
+                found.append((entry.name, entry.is_file(follow_symlinks=False)))
     finally:
         os.close(descriptor)
     if len(found) > cap:
         return None
     names = []
-    for entry in found:
-        if not entry.name.endswith('.json'):
+    for name, regular in found:
+        if not name.endswith('.json'):
             continue
-        if not entry.is_file(follow_symlinks=False):
+        if not regular:
             return None
-        names.append(entry.name)
+        names.append(name)
     return sorted(names)
+
+
+def _registered_at(field):
+    """The registration time of an offered watch's 'pid time' field, exactly two fields: a positive pid and a time
+    with its offset. None for anything else."""
+    if not isinstance(field, str):
+        return None
+    parts = field.split()
+    if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0:
+        return None
+    at = datetime.fromisoformat(parts[1])
+    return at if at.tzinfo is not None else None
 
 
 def recent_delivery(seat, generation, now):
@@ -214,15 +232,17 @@ def recent_delivery(seat, generation, now):
                 launched.pid, launched.pane, launched.at):
             return None
         _, offered = watch_marker_retirement._names(generation)
+        registration = runtime / 'post' / 'attempts' / offered
         try:
-            raw = _read_evidence(runtime / 'post' / 'attempts' / offered)
+            raw = _read_evidence(registration)
         except FileNotFoundError:
-            raw = _read_evidence(watch_marker_retirement.archive(runtime) / offered)
-        if (raw['seat'] != name or raw['generation'] != generation or raw['launch'] != source[2]
-                or any(raw[key] != value for key, value in source[3].items())):
+            registration = watch_marker_retirement.archive(runtime) / offered
+            raw = _read_evidence(registration)
+        if (not isinstance(raw, dict) or raw.get('seat') != name or raw.get('generation') != generation
+                or raw.get('launch') != source[2] or any(raw.get(key) != value for key, value in source[3].items())):
             return None
-        registered = datetime.fromisoformat(raw['watch'].split()[1])
-        if registered < source[1]:
+        registered = _registered_at(raw.get('watch'))
+        if registered is None or registered < source[1]:
             return None
         folder = _evidence_folder(runtime, generation)
         names = _bounded_names(folder, RECENT_MEMBERS)
@@ -249,8 +269,10 @@ def recent_delivery(seat, generation, now):
         again = post.watch_reading(runtime, name)
         if again.armed is not False or again.generation != generation or launch(runtime, name) != source:
             return None  # the generation or the launch moved while it was read
+        if _read_evidence(registration) != raw:
+            return None  # the offered registration vanished or changed while it was read
         return delivered
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, ShipError, RecursionError):
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ShipError, RecursionError):
         return None
 
 
