@@ -6,7 +6,8 @@ only for a seat the site names. A marker planted after one finished removal must
 and stop the next. A marker planted while services are stopped must leave scratch in place, and one planted
 before a reservation is ended must refuse the command. A marker planted after scratch is measured, or after
 the reservation lock is held, refuses before that deletion or write. One planted after session metadata is
-dropped leaves the ownership record.
+dropped leaves the ownership record. One planted inside the storage discard lock, after scratch is gone,
+leaves the owner, the keep note and the storage promise, and a later release with the window closed finishes.
 """
 import json
 import os
@@ -673,6 +674,50 @@ def test_release_keeps_ownership_when_session_records_open_the_window(project, m
     assert not scratch.exists()
     assert kept_note(project, RUN).is_file()
     assert (project / '.testruns' / 'results' / RUN / 'ownership.json').is_file()
+
+
+def test_release_keeps_ownership_when_the_discard_lock_opens_the_window(project, monkeypatch, capsys):
+    scratch = recorded(project, RUN, 'fixture')
+    assert cli.main(['keep', RUN, '--reason', 'synthetic'], []) == 0
+    marker = project / 'landing.window'
+    link_site(project, site_text(marker))
+    results = project / '.testruns' / 'results' / RUN
+    first = (results / 'result.json').read_bytes()
+    promise = {'run': RUN, 'base': str(project / 'absent-memory'), 'kind': 'tmpfs', 'root': 'synthetic',
+               'identity': [1, 2, 3], 'boot': 'synthetic-earlier-boot'}
+    original = clean.storage.reservation_lock
+
+    @contextmanager
+    def locked(*args, **kwargs):
+        with original(*args, **kwargs):
+            fd = os.open(results, layout.DIRECTORY)
+            try:
+                layout.write_json(fd, 'storage.json', promise)
+                stored = layout.read_json(fd, 'storage.json', results / 'storage.json')
+                layout.write_json(fd, 'reservation-ended.json', {'storage': stored, 'reason': 'run finished'})
+            finally:
+                os.close(fd)
+            marker.write_text('open\n')
+            yield
+
+    monkeypatch.setattr(clean.storage, 'reservation_lock', locked)
+    err = refuse(['release', RUN], capsys, f'{marker}: a landing window is open')
+    assert 'testrun: refused:' in err and 'release held' not in err and 'already retired' not in err
+    assert not scratch.exists()
+    assert kept_note(project, RUN).is_file()
+    assert (results / 'ownership.json').is_file()
+    assert (results / 'storage.json').is_file()
+    assert (results / 'reservation-ended.json').is_file()
+    assert (results / 'result.json').read_bytes() == first
+
+    monkeypatch.setattr(clean.storage, 'reservation_lock', original)
+    marker.unlink()
+    code = cli.main(['release', RUN], [])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert (results / 'result.json').read_bytes() == first
+    assert not scratch.exists() and not kept_note(project, RUN).exists()
+    assert {path.name for path in results.iterdir()} == {'result.json'}
 
 
 def test_a_marker_before_the_empty_journal_writes_nothing(project, monkeypatch, capsys):

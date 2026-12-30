@@ -14,9 +14,10 @@ services are stopped. Scratch is measured before anything is unlinked; they read
 walk and before each retry of it. They read again after a session's private servers are retired and before that
 session is removed, before a Git admin entry is removed, after session metadata is dropped and before ownership
 is unlinked, and, once a reservation lock is held and the record validated, before the reservation is written
-or discarded. A refusal keeps the ownership record and leaves those helpers. Already-retired clean, release and
-recovery pass the same reading into each of those steps, and that refusal propagates. A removal that has
-finished stays recorded if a window opens before the next step.
+or discarded. A refusal keeps the ownership record and leaves those helpers. Ownership is unlinked only after
+storage discard has returned, so a refusal inside that lock keeps the owner for a retry. Already-retired
+clean, release and recovery pass the same reading into each of those steps, and that refusal propagates. A
+removal that has finished stays recorded if a window opens before the next step.
 ``clean --signing`` is the only way through a window, and only when ``QD_SEAT`` is named by that site. The
 signing run's own recovery is unchanged, and ``retire`` does not consult the window."""
 from __future__ import annotations
@@ -261,7 +262,11 @@ def record(root: Root, run: str, state: dict) -> None:
 
 def discard_records(root: Root, run: str, state: dict, cleanup: dict, *,
                     landing: 'LandingHold | None' = None) -> dict:
-    """Recovery records survive only a crash, keep or incomplete retirement, never a clean ending."""
+    """Recovery records survive only a crash, keep or incomplete retirement, never a clean ending.
+
+    The ownership record stays until storage discard has returned. A refusal inside that lock leaves the
+    owner in place, so a later release or recovery still has it.
+    """
     if cleanup['outcome'] != 'complete':
         return cleanup
     fd = None
@@ -276,9 +281,11 @@ def discard_records(root: Root, run: str, state: dict, cleanup: dict, *,
         if landing is not None:
             landing.recheck()
         fd = root.child(RESULTS, run, create=False)
+        owner = None
         for name in ('retirement.json', 'retirement-timeout.json', 'ownership.json'):
-            budget.check(root.path / RESULTS / run / name)
-            data = read_json(fd, name, root.path / RESULTS / run / name)
+            where = root.path / RESULTS / run / name
+            budget.check(where)
+            data = read_json(fd, name, where)
             if data is None:
                 continue
             if data.get('run') != run:
@@ -286,11 +293,26 @@ def discard_records(root: Root, run: str, state: dict, cleanup: dict, *,
             if name == 'ownership.json' and (data.get('scratch') != state.get('scratch')
                                             or data.get('owner') != state.get('owner')):
                 raise Refused('ownership record changed; retained')
-            owned.unlink_file(fd, name, root.path / RESULTS / run / name)
+            if name == 'ownership.json':
+                # scratch.discard waits on its lock and can refuse there. Unlink this only after that returns.
+                owner = where
+                continue
+            owned.unlink_file(fd, name, where)
         if landing is not None:
             storage.discard(root, run, before_remove=landing.recheck)
         else:
             storage.discard(root, run)
+        if owner is not None:
+            if landing is not None:
+                landing.recheck()
+            budget.check(owner)
+            data = read_json(fd, 'ownership.json', owner)
+            if data is not None:
+                if data.get('run') != run:
+                    raise Refused('ownership.json: not this run\'s recovery record; retained')
+                if data.get('scratch') != state.get('scratch') or data.get('owner') != state.get('owner'):
+                    raise Refused('ownership record changed; retained')
+                owned.unlink_file(fd, 'ownership.json', owner)
     except LandingRefused:
         raise
     except Exception as error:
@@ -1069,9 +1091,9 @@ class LandingHold:
     before the empty registered journal, and immediately before each removal or keep note. Recovery and
     release check again under the run guard, after the abandoned result is written, after services stop,
     after scratch is measured and before it is deleted, after a session's servers are retired and before
-    that session is removed, before Git admin is removed, and after session metadata is dropped, before
-    ownership is unlinked. A reservation is checked again under its run guard, and again after its lock is
-    held, before it is ended or discarded. A missing site stays a
+    that session is removed, before Git admin is removed, and after session metadata is dropped. Ownership
+    is unlinked only after storage discard has passed its lock. A reservation is checked again under its run
+    guard, and again after its lock is held, before it is ended or discarded. A missing site stays a
     standalone project only while it is still missing. ``clean --signing`` may remove while the marker it saw
     is still the same file; keep and release have no such route.
     """
