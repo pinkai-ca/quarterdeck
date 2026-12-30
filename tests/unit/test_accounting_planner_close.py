@@ -15,6 +15,23 @@ import pytest
 from quarterdeck.accounting_slices import Driver
 from .test_accounting_slices import world
 
+# A planner stand-in tied to its parent, as worker() is: it arms SIGKILL as its parent-death signal and checks that its
+# parent is still the one given before it stops itself, and otherwise exits without stopping.
+TIED_STOPPED = ('import ctypes, os, signal, sys; '
+                'armed = ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) == 0 and os.getppid() == int(sys.argv[1]); '
+                'signal.raise_signal(signal.SIGSTOP) if armed else sys.exit(3)')
+
+
+def tied_stopped_child(plan):
+    child = subprocess.Popen([sys.executable, '-c', TIED_STOPPED, str(os.getpid())],
+                             stdin=subprocess.PIPE, stdout=plan, stderr=subprocess.DEVNULL)
+    status = os.waitpid(child.pid, os.WUNTRACED)[1]
+    if not os.WIFSTOPPED(status):
+        child.returncode = os.waitstatus_to_exitcode(status)
+        child.stdin.close()
+        pytest.fail('the planner stand-in exited before stopping: its parent-death signal was not armed')
+    return child
+
 
 @pytest.mark.parametrize('reap_with', ['step', 'close'])
 def test_delayed_killed_child_is_closed_now_and_reaped_on_next_pass(tmp_path, monkeypatch, reap_with):
@@ -120,9 +137,7 @@ def test_a_stopping_close_waits_for_the_killed_child_and_reaps_it(tmp_path, monk
     monkeypatch.setattr(accounting_slices, 'STOP_REAP', 30)  # the bound's value is pinned on an injected clock below
     driver = Driver()
     plan = tempfile.TemporaryFile(dir=tmp_path)
-    child = subprocess.Popen(
-        [sys.executable, '-c', 'import signal; signal.raise_signal(signal.SIGSTOP)'],
-        stdin=subprocess.PIPE, stdout=plan, stderr=subprocess.DEVNULL)
+    child = tied_stopped_child(plan)  # stopped: it cannot exit on terminate
     poll, kill, wait = child.poll, child.kill, child.wait
     killed, deferred = False, False
     waits = []
@@ -144,7 +159,6 @@ def test_a_stopping_close_waits_for_the_killed_child_and_reaps_it(tmp_path, monk
         return wait(timeout=timeout)
 
     try:
-        assert os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1])  # stopped: it cannot exit on terminate
         monkeypatch.setattr(child, 'poll', delayed_poll)
         monkeypatch.setattr(child, 'kill', killed_now)
         monkeypatch.setattr(child, 'wait', recorded_wait)

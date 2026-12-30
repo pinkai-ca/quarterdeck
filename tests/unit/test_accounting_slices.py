@@ -625,6 +625,9 @@ def test_a_stop_inside_an_open_slice_rolls_it_back_and_a_fresh_driver_replays_wi
     def calls():
         return svc.ledger.db.execute('SELECT COUNT(*) FROM tool_calls').fetchone()[0]
 
+    def turns():  # read on the service's own connection: inside a slice, it counts the slice's staged turns too
+        return svc.ledger.db.execute('SELECT COUNT(*) FROM turns').fetchone()[0]
+
     try:
         # A committed prefix: the first slice ends after its first turn, as in the restart case.
         with monkeypatch.context() as first:
@@ -640,26 +643,29 @@ def test_a_stop_inside_an_open_slice_rolls_it_back_and_a_fresh_driver_replays_wi
         prefix = svc.ledger.ingested(record)
         assert prefix >= 1 and not svc.ledger.db.in_transaction
 
-        # The stop arrives inside the next slice that has written: the slice calls the service's heartbeat there.
-        written = []
+        # The stop arrives inside a later slice once it has staged turns of its own: the slice calls the service's
+        # heartbeat there, and the stop's SystemExit is raised in it.
+        staged, slice_start = [], {}
 
         def stopped_here():
-            if svc.ledger.db.in_transaction and not written:
-                written.append(svc.ledger.db.total_changes)
+            if svc.ledger.db.in_transaction and not staged and turns() > slice_start['turns']:
+                staged.append(turns())
                 raise SystemExit(0)
 
         svc.heartbeat = stopped_here
         interrupted = None
         until = time.monotonic() + 60  # a safety bound only: the step waits for the event it needs
-        while interrupted is None and driver.active is not False and time.monotonic() < until:
-            before = (svc.ledger.ingested(record), calls())
+        while interrupted is None and time.monotonic() < until:
+            before = (svc.ledger.ingested(record), calls(), turns())
+            slice_start['turns'] = before[2]
             try:
                 driver.step(svc)
             except SystemExit:
                 interrupted = before
-        assert interrupted is not None, 'no slice wrote before the job ended'
-        assert written and not svc.ledger.db.in_transaction, 'the open slice rolled back'
-        assert (svc.ledger.ingested(record), calls()) == interrupted, 'nothing of the interrupted slice is kept'
+        assert interrupted is not None, 'no slice staged a turn before the job ended'
+        assert staged[0] > interrupted[2], 'the interrupted slice had staged turns of its own'
+        assert not svc.ledger.db.in_transaction, 'the open slice rolled back'
+        assert (svc.ledger.ingested(record), calls(), turns()) == interrupted, 'nothing of the interrupted slice is kept'
         assert interrupted[0] >= prefix, 'the prefix committed before it stays'
         assert svc.ledger.catching_up(), 'no completion is recorded for the interrupted job'
         assert svc.ledger.ingested(record) < 1000
@@ -670,13 +676,17 @@ def test_a_stop_inside_an_open_slice_rolls_it_back_and_a_fresh_driver_replays_wi
     restarted = Service(svc.ship, SimpleNamespace())
     restarted.resolved_seats = lambda: [seat]
     restarted.heartbeat = lambda: None
-    restarted.log = lambda *args, **kwargs: None
+    logged = []
+    restarted.log = lambda *args, **kwargs: logged.append((args, kwargs))
     restarted.publish_accounting_health = lambda **kwargs: None
     driver = Driver()
     try:
         finish(driver, restarted)
+        starts = [kwargs for args, kwargs in logged if args and args[0] == 'accounting-job-start']
+        assert starts and starts[0]['job'] == 1 and starts[0]['scope'] is None, 'a fresh driver begins with a full job'
         assert restarted.ledger.ingested(record) == 1000
         assert restarted.ledger.db.execute('SELECT COUNT(*) FROM tool_calls').fetchone() == (1000,)
+        assert restarted.ledger.db.execute('SELECT COUNT(*) FROM turns').fetchone() == (1000,)
         assert not restarted.ledger.catching_up()
     finally:
         driver.close()

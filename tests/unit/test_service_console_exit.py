@@ -7,7 +7,6 @@ is armed. On every declined exit the parent finds exactly one stop-exit-refused 
 
 import json
 import os
-import signal
 import subprocess
 import sys
 import textwrap
@@ -18,6 +17,7 @@ import pytest
 PROGRAM = textwrap.dedent("""
     import atexit
     import ctypes
+    import json
     import os
     from pathlib import Path
     import signal
@@ -64,16 +64,20 @@ PROGRAM = textwrap.dedent("""
             os.close(descriptor)
 
     planner = None  # the accounting planner child, in the accounting-reaped mode
+    planner_state = {'killed': False, 'deferred': 0, 'waits': []}
 
     real_exit = os._exit
     def observed_exit(status):
         if mode == 'accounting-reaped':
-            # Reaped before the direct exit: its status is known here, and no zombie is left for init.
+            # Reaped before the direct exit, by the stop's bounded wait after both readings after the kill had missed
+            # it: its status is known here, and no zombie is left behind.
             assert planner is not None and planner.returncode == -signal.SIGKILL
+            assert planner_state['deferred'] == 2 and planner_state['waits'], 'the bounded wait after the kill'
+            assert all(0 < timeout <= 0.5 for timeout in planner_state['waits'])
             try:
                 os.waitpid(planner.pid, os.WNOHANG)
             except ChildProcessError:
-                (folder / 'planner-reaped').write_text(str(planner.pid))
+                (folder / 'planner-reaped').write_text(json.dumps(planner_state['waits']))
         assert (folder / 'callbacks').read_text().splitlines() == ['second', 'first']
         assert lock_free(), 'the service lock is still held at os._exit'
         rows = (runtime / 'log' / 'service.jsonl').read_text()
@@ -172,27 +176,34 @@ PROGRAM = textwrap.dedent("""
         elif mode == 'accounting-incomplete':
             self.account_driver = SimpleNamespace(close=lambda *, stopping: False)  # the stop's close, by keyword
         elif mode == 'accounting-reaped':
-            # A real planner child, stopped so that it cannot exit on terminate. The first exit reading after the
-            # kill sees nothing yet, as a just-killed child often is; the stop's one bound then reaps it.
+            # A real planner child tied to this service: SIGKILL is its parent-death signal, armed and checked
+            # against this pid before it stops itself, so it cannot outlive the service. Stopped, it cannot exit on
+            # terminate. Both exit readings after the kill miss it, the close's own and the stop's first, so only the
+            # stop's bounded wait (the real 0.5 s) can reap it.
             global planner
             import subprocess, tempfile
             from quarterdeck import accounting_slices
-            accounting_slices.STOP_REAP = 30  # its value is pinned on an injected clock in the planner tests
+            tied = ('import ctypes, os, signal, sys; '
+                    'armed = ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) == 0 and os.getppid() == int(sys.argv[1]); '
+                    'signal.raise_signal(signal.SIGSTOP) if armed else sys.exit(3)')
             plan = tempfile.TemporaryFile(dir=runtime)
-            planner = subprocess.Popen([sys.executable, '-c', 'import signal; signal.raise_signal(signal.SIGSTOP)'],
+            planner = subprocess.Popen([sys.executable, '-c', tied, str(os.getpid())],
                                        stdin=subprocess.PIPE, stdout=plan, stderr=subprocess.DEVNULL)
-            (folder / 'planner.pid').write_text(str(planner.pid))
-            assert os.WIFSTOPPED(os.waitpid(planner.pid, os.WUNTRACED)[1])
-            poll, kill, state = planner.poll, planner.kill, {'killed': False, 'deferred': False}
+            assert os.WIFSTOPPED(os.waitpid(planner.pid, os.WUNTRACED)[1]), 'not armed: it exited before stopping'
+            poll, kill, wait = planner.poll, planner.kill, planner.wait
             def delayed_poll():
-                if state['killed'] and not state['deferred']:
-                    state['deferred'] = True
+                if planner_state['killed'] and planner_state['deferred'] < 2:
+                    planner_state['deferred'] += 1
                     return None
                 return poll()
             def killed_now():
                 kill()
-                state['killed'] = True
-            planner.poll, planner.kill = delayed_poll, killed_now
+                planner_state['killed'] = True
+            def recorded_wait(timeout=None):
+                if planner_state['killed']:
+                    planner_state['waits'].append(timeout)
+                return wait(timeout=timeout)
+            planner.poll, planner.kill, planner.wait = delayed_poll, killed_now, recorded_wait
             driver = accounting_slices.Driver()
             driver.process, driver.plan = planner, plan
             self.account_driver = driver
@@ -241,20 +252,6 @@ PROGRAM = textwrap.dedent("""
 """)
 
 
-def stray_planner(folder):
-    """No orphan, even when the service failed: a planner child it left stopped is killed, by its own command line."""
-    pid_file = folder / "planner.pid"
-    if not pid_file.exists():
-        return
-    pid = int(pid_file.read_text())
-    try:
-        command = open(f"/proc/{pid}/cmdline", "rb").read()
-    except OSError:
-        return  # gone, as it should be
-    if b"signal.raise_signal(signal.SIGSTOP)" in command:
-        os.kill(pid, signal.SIGKILL)
-
-
 @pytest.mark.parametrize("mode, status, fast, gate", [
     ("ordinary", 0, True, None),
     ("nonzero", 7, True, None),
@@ -281,13 +278,11 @@ def stray_planner(folder):
 def test_only_a_clean_standalone_service_uses_process_exit(tmp_path, mode, status, fast, gate):
     (tmp_path / "ship.toml").write_text('[ship]\nname = "synthetic"\noperator = "operator"\ncode = "checkout"\n')
     environment = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
-    try:
-        result = subprocess.run([sys.executable, "-c", PROGRAM, str(tmp_path), mode],
-                                env=environment, capture_output=True, text=True, timeout=15)
-    finally:
-        stray_planner(tmp_path)
+    result = subprocess.run([sys.executable, "-c", PROGRAM, str(tmp_path), mode],
+                            env=environment, capture_output=True, text=True, timeout=15)
     if mode == "accounting-reaped":
-        assert (tmp_path / "planner-reaped").read_text() == (tmp_path / "planner.pid").read_text()
+        waits = json.loads((tmp_path / "planner-reaped").read_text())
+        assert waits and all(0 < timeout <= 0.5 for timeout in waits)
     assert result.returncode == status, result.stderr
     assert (tmp_path / "callbacks").read_text().splitlines() == ["second", "first"]
     marker = tmp_path / "fast-exit"
