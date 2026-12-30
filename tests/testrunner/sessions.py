@@ -10,7 +10,7 @@ from pathlib import Path
 import stat
 
 from . import owned, servers, socket_roots
-from .layout import RESULTS, ROOT_NAME, RUN_SOCKETS, SOCKETS, Root, Refused, identity, is_temporary, read_json, run_name, write_json
+from .layout import RESULTS, ROOT_NAME, RUN_SOCKETS, SOCKETS, LandingRefused, Root, Refused, identity, is_temporary, read_json, run_name, write_json
 
 RECORD_ENV = 'TESTRUN_SESSION_RECORDS'
 
@@ -130,8 +130,12 @@ def anchor_name(record: dict) -> str:
     return name
 
 
-def retire(root: Root, run: str, *, budget=None) -> dict:
-    """Use this run's records only; even reporting never walks a foreign session folder."""
+def retire(root: Root, run: str, *, budget=None, before_remove=None) -> dict:
+    """Use this run's records only; even reporting never walks a foreign session folder.
+
+    ``before_remove``, when given, runs after that session's servers are retired and before its directory
+    is removed. A landing refusal leaves the session; an ordinary failure stays a held entry.
+    """
     entries = []
     budget = budget or owned.Budget()
     try:
@@ -180,6 +184,9 @@ def retire(root: Root, run: str, *, budget=None) -> dict:
                     record['servers'] = births
                     write_json(records, filename, record)  # persist every legacy proof before sending a signal
                 servers.retire(descriptor, where, record, budget)
+                # servers.retire can wait out a private server. Read again before this session is removed.
+                if before_remove is not None:
+                    before_remove()
                 # The native tmux subdirectory is removable only when empty, never by a recursive walk.
                 native = f'tmux-{os.getuid()}'
                 try:
@@ -216,11 +223,15 @@ def retire(root: Root, run: str, *, budget=None) -> dict:
                         os.close(marker)
                     raise
                 entries.append({'path': str(where), 'outcome': 'complete'})
+            except LandingRefused:
+                raise
             except (OSError, Refused) as error:
                 entries.append({'path': str(where), 'outcome': 'held', 'reason': str(error)})
             finally:
                 if descriptor is not None:
                     os.close(descriptor)
+    except LandingRefused:
+        raise
     except (OSError, Refused) as error:
         entries.append({'path': str(root.path / RESULTS / run / 'sessions'), 'outcome': 'held', 'reason': str(error)})
     finally:

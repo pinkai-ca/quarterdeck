@@ -39,6 +39,11 @@ class Refused(Exception):
     """A refusal: the reason and, where one exists, what would lift it. Exit 2, nothing removed."""
 
 
+class LandingRefused(Refused):
+    """A landing-window refusal. It aborts the command. A helper that records ordinary failures as held must let it out,
+    so recovery does not record it as one run left alone and ownership evidence stays for a retry."""
+
+
 def identity(info: os.stat_result) -> list:
     return [info.st_dev, info.st_ino, info.st_uid]
 

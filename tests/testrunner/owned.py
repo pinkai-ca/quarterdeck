@@ -9,7 +9,7 @@ import secrets
 import stat
 import time
 
-from .layout import DIRECTORY, Refused, identity
+from .layout import DIRECTORY, LandingRefused, Refused, identity
 from . import resources
 
 
@@ -211,11 +211,13 @@ def _retire_walk(fd, device, where, tally, budget, *, remove, top=False):
             os.close(child)
 
 
-def retire(parent_fd, name, expected, where, token, *, budget=None):
+def retire(parent_fd, name, expected, where, token, *, budget=None, before_remove=None):
     """Bounded retirement of a token-owned tree; return a report even when a writer wins.
 
-    No process is signalled. A failed/partial traversal leaves the ownership marker for a later explicit
-    retry. Finalization's outer alarm is a BaseException and deliberately escapes this ordinary handler.
+    No process is signalled. The tree is measured in full before the first unlink. ``before_remove``, when
+    given, runs after that measurement and before every destructive walk, including a retry. A failed or
+    partial traversal leaves the ownership marker for a later explicit retry. Finalization's outer alarm is a
+    BaseException and deliberately escapes this ordinary handler, as does a landing refusal.
     """
     tally, fd = Tally(), None
     budget = budget or Budget()
@@ -229,6 +231,8 @@ def retire(parent_fd, name, expected, where, token, *, budget=None):
         fd = _open_exact(parent_fd, name, expected, where, token)
         _retire_walk(fd, os.fstat(fd).st_dev, where, Tally(), budget, remove=False, top=True)
         while True:
+            if before_remove is not None:
+                before_remove()
             budget.check(where)
             try:
                 _retire_walk(fd, os.fstat(fd).st_dev, where, tally, budget, remove=True, top=True)
@@ -256,6 +260,8 @@ def retire(parent_fd, name, expected, where, token, *, budget=None):
                     raise
                 budget.check(where)
                 time.sleep(min(0.01, max(0, budget.deadline - time.monotonic())))
+    except LandingRefused:
+        raise
     except Exception as error:
         return {'outcome': 'held', 'scratch': str(where), 'removed': tally.as_dict(), 'reason': str(error)}
     finally:

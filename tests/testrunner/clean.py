@@ -10,10 +10,13 @@ must not contain a NUL. The site is opened without blocking, so a fifo is refuse
 same facts are read again on the changes lock, immediately before a drop is recorded or an unregistered intent
 is journaled, immediately before the empty registered journal, and immediately before each removal. Recovery and
 release read them again under the run guard and after the abandoned result is written. They read them again after
-services are stopped, immediately before scratch is removed, before session records and a Git admin entry are
-removed, and before recovery records are discarded. A refusal keeps the ownership record. Already-retired clean,
-release and recovery read them again under each run guard immediately before a reservation is ended, and that
-refusal propagates. A removal that has finished stays recorded if a window opens before the next step.
+services are stopped. Scratch is measured before anything is unlinked; they read again before that destructive
+walk and before each retry of it. They read again after a session's private servers are retired and before that
+session is removed, before a Git admin entry is removed, after session metadata is dropped and before ownership
+is unlinked, and, once a reservation lock is held and the record validated, before the reservation is written
+or discarded. A refusal keeps the ownership record and leaves those helpers. Already-retired clean, release and
+recovery pass the same reading into each of those steps, and that refusal propagates. A removal that has
+finished stays recorded if a window opens before the next step.
 ``clean --signing`` is the only way through a window, and only when ``QD_SEAT`` is named by that site. The
 signing run's own recovery is unchanged, and ``retire`` does not consult the window."""
 from __future__ import annotations
@@ -31,7 +34,7 @@ import time
 
 from . import (builder_checks, evidence, gitops, layout, owned, procs, report, resources, services, sessions,
                scratch as storage)
-from .layout import (CHANGES, DIRECTORY, KEEPS, RESULTS, RETIREMENTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, RunBusy, Slot, change_file,
+from .layout import (CHANGES, DIRECTORY, KEEPS, RESULTS, RETIREMENTS, RUNS, RUN_SOCKETS, SOCKETS, LandingRefused, Refused, Root, RunGuard, RunBusy, Slot, change_file,
                      identity, read_json, run_active, run_name, write_json)
 
 
@@ -205,16 +208,22 @@ def _retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=Fa
     else:
         try:
             # services.stop returns only after it has waited. Read the window again before scratch goes.
+            # owned.retire measures the whole tree before it unlinks, and reads again at that boundary.
             if landing is not None:
                 landing.recheck()
-            cleanup = owned.retire(parent, run, state.get('scratch'), storage.path(root, run),
-                                   state.get('owner'), budget=budget)
+                cleanup = owned.retire(parent, run, state.get('scratch'), storage.path(root, run),
+                                       state.get('owner'), budget=budget, before_remove=landing.recheck)
+            else:
+                cleanup = owned.retire(parent, run, state.get('scratch'), storage.path(root, run),
+                                       state.get('owner'), budget=budget)
         finally:
             os.close(parent)
     cleanup['services'] = stopped
     if landing is not None:
         landing.recheck()
-    cleanup['sessions'] = sessions.retire(root, run, budget=budget)
+        cleanup['sessions'] = sessions.retire(root, run, budget=budget, before_remove=landing.recheck)
+    else:
+        cleanup['sessions'] = sessions.retire(root, run, budget=budget)
     if cleanup['sessions']['outcome'] == 'held':
         cleanup['outcome'] = 'held'
     if admin and independent and cleanup['outcome'] == 'complete':
@@ -262,6 +271,10 @@ def discard_records(root: Root, run: str, state: dict, cleanup: dict, *,
             landing.recheck()
         budget = owned.Budget()
         sessions.discard_records(root, run, budget)
+        # Session metadata can take the time between the check above and the ownership record. Read again
+        # before that record, or any other recovery record, is dropped.
+        if landing is not None:
+            landing.recheck()
         fd = root.child(RESULTS, run, create=False)
         for name in ('retirement.json', 'retirement-timeout.json', 'ownership.json'):
             budget.check(root.path / RESULTS / run / name)
@@ -274,7 +287,10 @@ def discard_records(root: Root, run: str, state: dict, cleanup: dict, *,
                                             or data.get('owner') != state.get('owner')):
                 raise Refused('ownership record changed; retained')
             owned.unlink_file(fd, name, root.path / RESULTS / run / name)
-        storage.discard(root, run)
+        if landing is not None:
+            storage.discard(root, run, before_remove=landing.recheck)
+        else:
+            storage.discard(root, run)
     except LandingRefused:
         raise
     except Exception as error:
@@ -638,7 +654,9 @@ def reconcile(root, guard, *, release, landing=None):
         if release:
             if landing is not None:
                 landing.recheck()
-            storage.end_reservation(root, guard, data, reason)
+                storage.end_reservation(root, guard, data, reason, before_write=landing.recheck)
+            else:
+                storage.end_reservation(root, guard, data, reason)
         return f'run {run}: reservation {"released" if release else "releasable"} ({reason})'
 
 
@@ -984,10 +1002,6 @@ def unregistered_plan(root: Root, changes: int, args) -> dict:
 LANDING_SITE = Path('work') / 'builder-site.json'
 
 
-class LandingRefused(Refused):
-    """A landing-window refusal. It aborts the command; recovery must not record it as one run left alone."""
-
-
 def _stamp(info: os.stat_result) -> tuple:
     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
@@ -1053,9 +1067,11 @@ class LandingHold:
 
     Checked again on the changes lock, immediately before a drop or an unregistered journal, immediately
     before the empty registered journal, and immediately before each removal or keep note. Recovery and
-    release check again under the run guard, after the abandoned result is written, after services stop and
-    before scratch, sessions and Git admin are removed, and before recovery records are discarded. A
-    reservation is checked again under its run guard immediately before it is ended. A missing site stays a
+    release check again under the run guard, after the abandoned result is written, after services stop,
+    after scratch is measured and before it is deleted, after a session's servers are retired and before
+    that session is removed, before Git admin is removed, and after session metadata is dropped, before
+    ownership is unlinked. A reservation is checked again under its run guard, and again after its lock is
+    held, before it is ended or discarded. A missing site stays a
     standalone project only while it is still missing. ``clean --signing`` may remove while the marker it saw
     is still the same file; keep and release have no such route.
     """

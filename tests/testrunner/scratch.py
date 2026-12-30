@@ -239,8 +239,12 @@ def released(root, data, **bounds):
         os.close(fd)
 
 
-def end_reservation(root, guard, data, reason):
-    """Caller holds the run guard and any scratch lock. Serialize with publication and admission."""
+def end_reservation(root, guard, data, reason, *, before_write=None):
+    """Caller holds the run guard and any scratch lock. Serialize with publication and admission.
+
+    ``before_write``, when given, runs after the reservation lock is held and the record is still the one
+    that was read, and before the ending is written. The four leading arguments stay positional.
+    """
     run = guard.run
     with reservation_lock(root):
         current = root.child(RESULTS, run, create=False)
@@ -248,6 +252,8 @@ def end_reservation(root, guard, data, reason):
             if (identity(os.fstat(current)) != identity(os.fstat(guard.fd))
                     or record(root, run) != data or released(root, data)):
                 raise Refused(f'run {run}: reservation changed while read; held')
+            if before_write is not None:
+                before_write()
             write_json(guard.fd, RELEASE, {'storage': data, 'reason': reason})
         finally:
             os.close(current)
@@ -363,15 +369,20 @@ def prepare(root, run, *, memory_required=False):
                          'plus the 8 GiB margin and outstanding reservations')
 
 
-def discard(root, run):
+def discard(root, run, *, before_remove=None):
+    """Drop the storage promise once the reservation lock is held. Nothing is removed when no promise stands."""
     with reservation_lock(root):
         fd = root.child(RESULTS, run, create=False)
         try:
             data = record(root, run)
-            if data is not None:
-                if released(root, data):
-                    os.unlink(RELEASE, dir_fd=fd)
-                os.unlink(RECORD, dir_fd=fd)
+            if data is None:
+                return
+            ending = released(root, data)
+            if before_remove is not None:
+                before_remove()
+            if ending:
+                os.unlink(RELEASE, dir_fd=fd)
+            os.unlink(RECORD, dir_fd=fd)
         finally:
             os.close(fd)
 
