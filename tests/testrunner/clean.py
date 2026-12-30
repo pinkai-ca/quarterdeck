@@ -786,8 +786,9 @@ def retired_worktree_removed(data: dict) -> bool:
     """True when retired.removed records this registration's own finished worktree removal.
 
     perform returns that step only after git worktree remove and the path is gone, as
-    {'what': 'worktree ' + path, 'counts': {files, dirs, links, bytes}}. A branch step,
-    an empty removed list, or any other shape is not that evidence.
+    {'what': 'worktree ' + path, 'counts': {files, dirs, links, bytes}} with non-negative
+    integers. A branch step, a negative count, an empty removed list, or any other shape
+    is not that evidence.
     """
     retired = data.get('retired')
     recorded = data.get('worktree')
@@ -801,9 +802,9 @@ def retired_worktree_removed(data: dict) -> bool:
         if not isinstance(item, dict) or item.get('what') != expected:
             continue
         counts = item.get('counts')
-        # bool is an int; a real measure's counts are plain integers, as owned.Tally.as_dict writes them.
-        if isinstance(counts, dict) and all(
-                type(counts.get(key)) is int for key in ('files', 'dirs', 'links', 'bytes')):
+        # bool is an int. A real measure's counts are plain non-negative integers.
+        values = [counts.get(key) for key in ('files', 'dirs', 'links', 'bytes')] if isinstance(counts, dict) else ()
+        if values and all(type(value) is int and value >= 0 for value in values):
             return True
     return False
 
@@ -814,20 +815,22 @@ def require_unregistered(root: Root, changes: int, path: Path, ident: list) -> N
         data = read_json(changes, file, root.path / CHANGES / file, limit=16 << 20)
         if not data or not isinstance(data.get('change'), str):
             raise Refused('unknown change record')
+        plain = change_file(data['change'])
         journal = file.endswith('.clean.json')
         named = (file in (name + '.json', name + '.clean.json')
                  or name in (data['change'], data.get('branch')))
         same_path = data.get('worktree') == str(path)
         same_identity = data.get('worktree_identity') == ident
         # A later directory can reuse a removed worktree's device, inode and uid. Only that
-        # identity, on a different registration whose retired field records the removal, is
-        # not this worktree. The same name, path or journal, a live record, and a retirement
-        # that does not record the removal still refuse.
-        identity_only = same_identity and not named and not same_path and not journal
+        # identity, on a different registration file whose retired field records the removal,
+        # is not this worktree. Any other file, the same name, path or journal, a live record,
+        # and a retirement that does not record the removal still refuse.
+        identity_only = (same_identity and not named and not same_path and not journal
+                         and file == plain + '.json')
         if (named or same_path or same_identity) and not (
                 identity_only and retired_worktree_removed(data)):
             raise Refused('existing registration or journal for this worktree')
-        if file != change_file(data['change']) + '.clean.json' and not (
+        if file != plain + '.clean.json' and not (
                 isinstance(data.get('worktree'), str) and isinstance(data.get('worktree_identity'), list)):
             raise Refused('cannot exclude a registration')
     # All slots are held, including for detached runs which never register.

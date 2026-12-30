@@ -54,7 +54,7 @@ def write_change(project, filename, **fields):
 
 def removal(path):
     """The retired object clean writes after a worktree and its merged branch are gone."""
-    return {'at': '2026-12-29T16:26:00-0700', 'merged': True, 'dropped': False, 'removed': [
+    return {'at': '1999-07-01T00:00:00+0000', 'merged': True, 'dropped': False, 'removed': [
         {'what': 'worktree ' + str(path), 'counts': {'files': 2, 'dirs': 1, 'links': 0, 'bytes': 40}},
         {'what': 'branch old at ' + 'ab' * 20, 'counts': 'merged'}]}
 
@@ -172,12 +172,21 @@ def test_reused_identity_of_a_removed_worktree_does_not_refuse(project, capsys):
     commit(project, 'later', b'main')
     ident = list(layout.identity(work.lstat()))
     other = registration(project, work, retired=removal(project / 'work' / 'old-tree'))
+    saved = (project / '.testruns/changes/old.json').read_bytes()
     assert cli.main(command(work), []) == 0
     assert 'removed worktree' in capsys.readouterr().out
     assert not work.exists() and work not in gitops.worktrees(project)
-    kept = json.loads((project / '.testruns/changes/old.json').read_text())
+    assert (project / '.testruns/changes/old.json').read_bytes() == saved
+    kept = json.loads(saved)
     assert kept['worktree_identity'] == ident
-    assert kept['worktree'] == other and kept['retired']['removed'][0]['what'] == 'worktree ' + other
+    assert kept['change'] == 'old' and kept['worktree'] == other
+    assert kept['retired']['removed'][0]['what'] == 'worktree ' + other
+
+
+def test_arbitrary_retired_file_still_refuses(project, capsys):
+    work = linked(project)
+    registration(project, work, filename='notes.json', retired=removal(project / 'work' / 'old-tree'))
+    refuse(work, command(work), capsys, 'existing registration')
 
 
 def test_live_identity_still_refuses(project, capsys):
@@ -263,6 +272,8 @@ def test_incomplete_retirement_still_refuses(project, capsys):
             {'what': line, 'counts': {'files': 1, 'dirs': 1, 'links': 0}}]},
         {'at': 't', 'merged': True, 'dropped': False, 'removed': [
             {'what': line, 'counts': {'files': True, 'dirs': 1, 'links': 0, 'bytes': 1}}]},
+        {'at': 't', 'merged': True, 'dropped': False, 'removed': [
+            {'what': line, 'counts': {'files': -1, 'dirs': 1, 'links': 0, 'bytes': 1}}]},
         'retired',
         True,
     ]
