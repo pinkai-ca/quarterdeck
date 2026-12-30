@@ -18,6 +18,8 @@ from quarterdeck import unread_screen
 from quarterdeck.door import Door
 from quarterdeck.harness import transcript_rows
 from .test_door_unread_screen import UNREADABLE, crew, send  # noqa: F401 -- a synthetic crew seat on Codex
+from .test_codex_crew_composer import plain  # noqa: F401 -- the measured 0.180.0 crew layout's stand-in pane
+from .test_pending_delivery import setup  # noqa: F401
 
 STATUS = '  gpt-generated xhigh · ~/work · generated thread'
 FOOTERS = ('  tab to queue message', '  ← for agents · ? for shortcuts')
@@ -164,3 +166,47 @@ def test_a_numbered_list_in_the_output_is_no_menu_at_the_door(crew):  # noqa: F8
     assert Door(seat).reading().open
     send(svc, seat)
     assert live['pasted'] == live['submitted'] == 1
+
+
+# -- with the measured 0.180.0 crew composer (Door._crew_composer reads a box only where no sign shows) ---------------
+
+def test_the_astra_status_row_proves_the_bottom_pane():
+    text = frame(SIGN_IN, status='  GPT-6.3 Astra high · ~/example · generated', footer=FOOTERS[0])
+    assert unread_screen.sign('codex', text) is None
+
+
+def crew_output(live):
+    """The seat's own reply, with sign words, as the measured reply rest of the crew layout: its clock, then the bullet
+    row and its detail row, inside the bottom rows that the shared signs read."""
+    from .test_codex_crew_composer import layout
+    live['reply'] = True
+    live['changes'].update({
+        62: '• The door read a sign-in on an unread screen; no log in or password prompt came.'.ljust(318),
+        64: '  Restore the generated fixture, revert nothing else, then delete the scratch file.'.ljust(318)})
+    return layout(live)
+
+
+def test_the_seats_own_output_no_longer_keeps_the_crew_composer_unread(plain):  # noqa: F811
+    from quarterdeck.harness.types import Screen
+    svc, seat, live, record = plain
+    text = crew_output(live)
+    assert unread_screen.sign('codex', text) is None, 'its output rows are proved transcript'
+    shown = Door(seat).screen()
+    assert type(shown) is Screen and shown.box == '', 'the measured composer is read, not declined'
+    assert seat.harness.screen(shown.text).box is None, 'the reader alone would not have read it'
+
+
+def test_without_the_transcript_rows_the_same_frame_was_declined(plain, monkeypatch):  # noqa: F811
+    svc, seat, live, record = plain
+    text = crew_output(live)
+    monkeypatch.setattr(transcript_rows, 'confirmed', lambda *args, **kwargs: set())
+    assert unread_screen.sign('codex', text) == 'sign-in'
+    assert Door(seat).screen().box is None, 'a sign in its own output kept the composer unread'
+
+
+def test_a_sign_in_the_crew_composers_place_still_declines_it(plain):  # noqa: F811
+    svc, seat, live, record = plain
+    from .test_codex_crew_composer import layout
+    live['changes'][67] = '  Sign in to continue'.ljust(318)
+    assert unread_screen.sign('codex', layout(live)) == 'sign-in'
+    assert Door(seat).screen().box is None

@@ -12,7 +12,8 @@ the morning of 30 December 2026):
 
 - The bottom pane is drawn whole. The composer's first row starts at column 0 with '› ', and is the last such row.
   Below it come only its own draft's later rows (indented), blank rows, and then the program's own status row
-  (capabilities.own_rows). An approval, a list
+  (capabilities.own_rows, or the composer status form the Codex reader measured, which a display name with a space
+  such as GPT-6.3 Astra takes). An approval, a list
   of choices, a sign-in or any other view the bottom pane shows in the composer's place breaks this: no row is then
   confirmed.
 - Above the composer, a history cell starts at column 0 with '• ' (an agent message, a command it ran, its working
@@ -30,6 +31,14 @@ from __future__ import annotations
 BULLET = '• '  # a history cell's first row, at column 0
 COMPOSER = '› '  # the composer's first row, at column 0
 INDENT = '  '  # a history cell's later rows
+
+
+def _status(line: str) -> bool:
+    """The composer's status row in a form the Codex reader measured (codex._COMPOSER_STATUS: a model's display name,
+    spaces and all, as GPT-6.3 Astra draws, then its effort and the fast tier where it shows), beside the program's own
+    status rows (capabilities.own_rows), whose form does not take a display name with a space."""
+    from .codex import _COMPOSER_STATUS
+    return bool(_COMPOSER_STATUS.match(line))
 
 
 def _composer(line: str) -> bool:
@@ -52,7 +61,7 @@ def codex_rows(lines: list[str], own: set[int]) -> set[int]:
     while after < len(lines) and lines[after].strip() and lines[after].startswith(INDENT) and after not in own:
         after += 1  # the composer's own draft, wrapped or pasted onto more rows
     below = next((index for index in range(after, len(lines)) if lines[index].strip()), None)
-    if below is None or below not in own:
+    if below is None or (below not in own and not _status(lines[below])):
         return set()  # the bottom pane is not proved whole: something other than its status row follows the composer
     rows, open_cell = set(), False
     for index in range(composer):
