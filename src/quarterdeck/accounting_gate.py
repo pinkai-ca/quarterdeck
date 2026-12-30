@@ -460,9 +460,13 @@ class Gate:
                     # A retry that moved again: the continuation retries its seats, and the stitch waits for it.
                     self.partitions.discard_retry(own)
             else:
+                # An ordinary scoped job reset by a scoped seat's identity, with no catch-up pending: the partitions keep
+                # the baseline only on their own whole proof (Partitions.keep_after_reset).
+                ordinary_reset = (reset and self.job_scope is not None and not self.job_retry
+                                  and self.partitions.pending is None and not service.ledger.catching_up())
                 self.partitions.finish(before, after, own, time.monotonic(), BACKSTOP,
                                        scope=self.job_scope, full=full, committed=committed, retry=self.job_retry,
-                                       scopes=scopes, runtime=service.runtime)
+                                       scopes=scopes, runtime=service.runtime, reset=ordinary_reset)
             self.due = self.partitions.due
         self.previous = dict(completed=int(self.completed is not None), full=int(full), stitched=int(stitched),
                              begin_valid=int(before is not None and not before.young),
@@ -483,6 +487,8 @@ class Gate:
                     self.previous['lost-certificate-after-scoped-reset'] = 1
                 else:
                     self.previous['no-completed-certificate'] = 1
+            if self.partitions.kept_reset and self.partitions.baseline is not None:
+                self.previous['kept-after-scoped-reset'] = 1  # proved: the baseline outlived an ordinary scoped reset
             if self.partitions.refusal and not stitched and emptied:
                 self.previous['stitch-refused'] = list(self.partitions.refusal)
                 if self.partitions.refusal_counts:

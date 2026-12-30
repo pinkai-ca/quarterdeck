@@ -263,6 +263,11 @@ class Partitions:
         # from (None when one was young there), and the records each registry then named.
         self.runtime, self.meta_seen, self.meta_named = None, {}, {}
         self.meta_prefix = {}  # each registry's first certified-size bytes, as a digest: an append keeps it
+        # The ownership a scoped job's configure replaced (None for a full job), so that a reset scoped job can refuse
+        # a claim that its own inventory lost or made ambiguous; and whether the last finish kept the baseline across
+        # an ordinary scoped reset (keep_after_reset), for the gate's decision alone.
+        self.listed_prior = None
+        self.kept_reset = False
 
     def reject(self, *, keep_pending=False):
         self.refusal_counts = {}
@@ -638,6 +643,7 @@ class Partitions:
         listed = {path: frozenset(names) for path, names in owners.items()}
         self.read = {item['name'] for item in inventory}
         self.duplicate = len(self.read) != len(inventory)
+        self.listed_prior = None if scope is None else dict(self.listed)
         if scope is None:
             self.retained = {}
             self.listed = listed
@@ -675,6 +681,50 @@ class Partitions:
         owners = self.record_owners(path)
         return next(iter(owners)) if len(owners) == 1 and owners <= self.seats else None
 
+    def claims_kept(self):
+        """Every claim the scoped job's configure replaced is kept: none lost, none made ambiguous. A new claim by one
+        seat is no loss. False where there is no replaced listing to compare (a full job)."""
+        if self.listed_prior is None:
+            return False
+        for path in self.listed_prior.keys() | self.listed.keys():
+            was, now = self.listed_prior.get(path, frozenset()), self.listed.get(path, frozenset())
+            if was != now and (not was <= now or len(now) != 1):
+                return False
+        return True
+
+    def keep_after_reset(self, before, after, own, scope, runtime):
+        """An ordinary scoped job reset by a scoped seat's identity keeps the certified baseline only on the whole
+        proof: a baseline to keep; every global input unchanged, with the ledger moved by exactly this job's own
+        committed slices (counted once) and no other write; retained ownership unchanged; no claim lost or made
+        ambiguous; every changed record with a proven owner; and every message file of the certified post still
+        there as it was. Else it rejects, as any other unproved finish does.
+
+        Nothing of the interrupted job is certified: every scoped seat stays dirty, whether or not its read
+        succeeded, its certified scope is dropped and its marks are kept as they were, and no post, scope or launch
+        file evidence is recorded, so the next job compares them afresh. A changed record joins dirty, routed to its
+        owner. The backstop is not renewed."""
+        if (self.baseline is None or not global_equal(before, after, own, set_aside=self.set_aside(before, after))
+                or self.retained and before.retained != after.retained or not self.claims_kept()):
+            self.reject()
+            return
+        old, current = records(before), records(after)
+        young = set(before.young) | set(after.young)
+        stale = {path for path in old.keys() | current.keys()
+                 if path not in old or path not in current or old[path] != current[path] or path in young}
+        if any(self.dirty_owner(path) is None for path in stale):
+            self.unrouted = stale
+            self.reject()
+            return
+        if self.post_names is not None and (runtime is None or not post_kept(self.post_names, post_names(runtime))):
+            self.reject()  # a message file left or changed: the post's contract is broken, nothing is kept
+            return
+        self.dirty.update(stale)
+        self.dirty_seats |= set(scope)
+        for seat in scope:
+            self.certified.pop(seat, None)
+        self.baseline = after
+        self.kept_reset = True
+
     def choose(self, reading, now, *, catching_up=False):
         """None means full, an empty set waits, otherwise these seats are dirty."""
         self.unrouted = set()
@@ -705,7 +755,14 @@ class Partitions:
         self.post_due = self.post_seen is None or post_of(reading) != self.post_seen
         return selected
 
-    def finish(self, before, after, own, now, backstop, *, scope, full, committed, retry, scopes=None, runtime=None):
+    def finish(self, before, after, own, now, backstop, *, scope, full, committed, retry, scopes=None, runtime=None,
+               reset=False):
+        """``reset``: an ordinary scoped job reset by a scoped seat's identity (not a retry, no held full job, no
+        catch-up): its baseline is kept only on the whole proof of keep_after_reset."""
+        self.kept_reset = False
+        if reset and not committed and not retry and not full and scope is not None and self.pending is None:
+            self.keep_after_reset(before, after, own, scope, runtime)
+            return
         if (not committed or retry or not global_equal(before, after, own, set_aside=self.set_aside(before, after))
                 or scope is None and not full
                 or self.retained and before.retained != after.retained):
