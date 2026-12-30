@@ -3,7 +3,8 @@ alone proves the association (claude._textless_queue_bindings); every other text
 
 Generated rows only: no real record, seat, identity or text. The measured order: an enqueue with exactly the four
 envelope keys, a textless dequeue a few rows on, one compaction (its boundary and summary, then restored attachments),
-then the prompt written as an ordinary typed person row. Each "disabled" reading is the same walk with no binding
+then the prompt written as an ordinary typed person row, answered by its own turn (the assistant row parented on it).
+Each "disabled" reading is the same walk with no binding
 proved, which is the reader as it was before the binding existed.
 """
 from datetime import datetime, timedelta, timezone
@@ -43,14 +44,16 @@ def queue(operation, seconds, **fields):
 
 
 def typed(seconds, text, prompt='synthetic-prompt'):
-    return linked('user', seconds, origin=dict(kind='human'), promptSource='typed', turnOrigin='human',
-                  promptId=prompt, turnPromptId=prompt, message=dict(role='user', content=text))
+    return linked('user', seconds, uuid=f'{prompt}-row', origin=dict(kind='human'), promptSource='typed',
+                  turnOrigin='human', promptId=prompt, turnPromptId=prompt, message=dict(role='user', content=text))
 
 
-def answer(seconds, identity):
-    return [linked('assistant', seconds, message=dict(role='assistant', id=identity, model='synthetic',
-                                                       stop_reason='end_turn',
-                                                       content=[dict(type='text', text='Synthetic answer')])),
+def answer(seconds, identity, prompt=None):
+    """The assistant answer and its turn's end; with PROMPT, parented on that typed row (typed) as its own turn."""
+    linked_to = dict(parentUuid=f'{prompt}-row') if prompt else {}
+    return [linked('assistant', seconds, uuid=f'{identity}-row', **linked_to,
+                   message=dict(role='assistant', id=identity, model='synthetic', stop_reason='end_turn',
+                                content=[dict(type='text', text='Synthetic answer')])),
             linked('system', seconds + 0.5, subtype='turn_duration', durationMs=500)]
 
 
@@ -75,14 +78,14 @@ def restored(seconds=12.2):
 
 
 def opening():
-    return [typed(0, FIRST, 'synthetic-first'), *answer(1, 'msg_SyntheticFirst')]
+    return [typed(0, FIRST, 'synthetic-first'), *answer(1, 'msg_SyntheticFirst', 'synthetic-first')]
 
 
 def measured(person=13):
     """Lines 1-3 the opening turn, 4 the enqueue, 5 bookkeeping, 6 the dequeue, 7-9 the compaction, 10 the person
     row, then its answer."""
     return [*opening(), queue('enqueue', 10), snapshot_row(), queue('dequeue', 11), boundary(), summary(),
-            restored(), typed(person, QUEUED), *answer(person + 1, 'msg_SyntheticQueued')]
+            restored(), typed(person, QUEUED), *answer(person + 1, 'msg_SyntheticQueued', 'synthetic-prompt')]
 
 
 def write(tmp_path, rows):
@@ -252,7 +255,7 @@ def test_an_enqueue_and_dequeue_with_content_read_as_before(tmp_path, monkeypatc
     """A queued prompt whose enqueue and dequeue both carry its text is untouched: the same inputs and skips as the
     disabled reading, the text consumed at its own enqueue time, no queue skip."""
     rows = [*opening(), queue('enqueue', 10, content=QUEUED), queue('dequeue', 11, content=QUEUED),
-            typed(13, QUEUED), *answer(14, 'msg_SyntheticQueued')]
+            typed(13, QUEUED), *answer(14, 'msg_SyntheticQueued', 'synthetic-prompt')]
     record = write(tmp_path, rows)
     before = read(record, monkeypatch)
     inputs = read(record)
@@ -263,7 +266,7 @@ def test_an_enqueue_and_dequeue_with_content_read_as_before(tmp_path, monkeypatc
 
 def test_a_record_without_textless_queue_rows_reads_unchanged(tmp_path, monkeypatch):
     """A record with no textless queue row has nothing to bind: its inputs are the same list, with the same skips."""
-    rows = [*opening(), typed(10, QUEUED, 'synthetic-second'), *answer(11, 'msg_SyntheticSecond')]
+    rows = [*opening(), typed(10, QUEUED, 'synthetic-second'), *answer(11, 'msg_SyntheticSecond', 'synthetic-second')]
     record = write(tmp_path, rows)
     before = read(record, monkeypatch)
     inputs = read(record)
@@ -275,7 +278,7 @@ def test_a_compaction_alone_is_unaffected(tmp_path, monkeypatch):
     """A compaction's boundary, summary and restored attachment with no queue rows read as before: the summary is no
     input, and the typed row after it is an ordinary accepted input."""
     rows = [*opening(), boundary(), summary(), restored(), typed(13, QUEUED, 'synthetic-second'),
-            *answer(14, 'msg_SyntheticSecond')]
+            *answer(14, 'msg_SyntheticSecond', 'synthetic-second')]
     record = write(tmp_path, rows)
     before = read(record, monkeypatch)
     inputs = read(record)
@@ -330,7 +333,7 @@ def measured_kinds():
         informational=[informational()],
         snapshot=[snapshot_row()],
         person=[typed(13, QUEUED)],
-        tail=answer(14, 'msg_SyntheticQueued'))
+        tail=answer(14, 'msg_SyntheticQueued', 'synthetic-prompt'))
     rows, at = [], {}
     for name, part in parts.items():
         at[name] = len(rows)
@@ -402,3 +405,107 @@ def test_the_real_kind_sequence_with_any_other_row_keeps_the_skip(tmp_path, monk
     assert not any(item.kind == 'consumed' and item.text == QUEUED for item in inputs)
     json_record._snapshots.clear()
     assert fresh_launch(record) is None
+
+
+# --- the person row's own answer (_textless_answer) ------------------------------------------------------------------
+
+PERSON, ANSWER = 9, 10  # the person row and its answer, as indices into measured()
+
+
+def no_answer(rows):
+    del rows[ANSWER:]
+
+
+def answer_other_parent(rows):
+    rows[ANSWER]['parentUuid'] = 'synthetic-other-row'
+
+
+def answer_no_parent(rows):
+    del rows[ANSWER]['parentUuid']
+
+
+def answer_other_session(rows):
+    rows[ANSWER]['sessionId'] = 'synthetic-other-session'
+
+
+def answer_other_release(rows):
+    rows[ANSWER]['version'] = '2.1.351'
+
+
+def answer_sidechain(rows):
+    rows[ANSWER]['isSidechain'] = True
+
+
+def person_without_identity(rows):
+    del rows[PERSON]['uuid']
+
+
+def informational_before_answer(rows):
+    rows[ANSWER:ANSWER] = [informational(13.5)]
+
+
+def typed_before_answer(rows):
+    rows[ANSWER:ANSWER] = [typed(13.5, 'Synthetic other input', 'synthetic-other')]
+
+
+@pytest.mark.parametrize('change', [no_answer, answer_other_parent, answer_no_parent, answer_other_session,
+                                    answer_other_release, answer_sidechain, person_without_identity,
+                                    informational_before_answer, typed_before_answer],
+                         ids=lambda change: change.__name__)
+def test_a_person_row_without_its_own_answer_keeps_the_skip(tmp_path, monkeypatch, change):
+    """The person row binds only when its own turn answers it: the next row other than known bookkeeping is the root
+    assistant row of the same session and release, parented on it. No answer yet, an answer linked elsewhere, of
+    another session, release or thread, a person row with no identity of its own, or any other row first (an
+    informational system row, another typed row) proves nothing: the reading is exactly the disabled one."""
+    rows = measured()
+    change(rows)
+    record = write(tmp_path, rows)
+    before = read(record, monkeypatch)
+    inputs = read(record)
+    assert list(inputs) == list(before) and inputs.skipped == before.skipped
+    assert inputs.skip_counts == before.skip_counts
+    assert inputs.skip_counts['queue-operation', UNRECORDED] >= 1
+    assert not any(item.kind == 'consumed' and item.text == QUEUED for item in inputs)
+    json_record._snapshots.clear()
+    assert fresh_launch(record) is None
+
+
+def test_bookkeeping_between_the_person_row_and_its_answer_still_binds(tmp_path, monkeypatch):
+    """Known bookkeeping (a file-history snapshot) between the person row and its answer carries no input: it binds."""
+    rows = measured()
+    rows[ANSWER:ANSWER] = [snapshot_row()]
+    record = write(tmp_path, rows)
+    before = read(record, monkeypatch)
+    inputs = read(record)
+    assert list(inputs) == [consumed() if item == Input(QUEUED, moment(13)) else item for item in before]
+    assert skip(ENQUEUE_LINE) in before.skipped and skip(ENQUEUE_LINE) not in inputs.skipped
+
+
+def test_a_reading_that_ends_before_the_answer_stays_conservative_and_an_append_agrees_with_a_fresh_read(
+        tmp_path, monkeypatch):
+    """Read when the record ends at the person row, the binding is unproved: the reading is exactly the disabled one
+    and a fresh launch refuses. Appending bookkeeping alone changes nothing. Once the answer is appended, the cached
+    reader binds (a root assistant row of the measured release is input-relevant, so the cache is refreshed), and a
+    fresh reader after a restart reads exactly the same inputs, skips and receipts."""
+    rows = measured()
+    record = write(tmp_path, rows[:ANSWER])
+    disabled = read(record, monkeypatch)
+    waiting = claude.ClaudeHarness().inputs(record)
+    assert list(waiting) == list(disabled) and waiting.skipped == disabled.skipped
+    assert skip(ENQUEUE_LINE) in waiting.skipped and consumed() not in waiting
+    assert fresh_launch(record) is None
+    append(record, [snapshot_row()])
+    still = claude.ClaudeHarness().inputs(record)
+    json_record._snapshots.clear()
+    cold = claude.ClaudeHarness().inputs(record)
+    assert list(still) == list(cold) and still.skipped == cold.skipped and consumed() not in cold
+    append(record, rows[ANSWER:])
+    live = claude.ClaudeHarness().inputs(record)
+    assert consumed() in live and skip(ENQUEUE_LINE) not in live.skipped
+    live_receipts = fresh_launch(record)
+    json_record._snapshots.clear()
+    fresh = claude.ClaudeHarness().inputs(record)
+    assert list(fresh) == list(live) and fresh.skipped == live.skipped and fresh.skip_counts == live.skip_counts
+    json_record._snapshots.clear()
+    again = fresh_launch(record)
+    assert live_receipts is not None and again is not None and list(again) == list(live_receipts)

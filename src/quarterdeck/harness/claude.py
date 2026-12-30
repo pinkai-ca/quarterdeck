@@ -2138,6 +2138,33 @@ def _textless_informational(row, session) -> bool:
             and row.get('version') == TEXTLESS_QUEUE_VERSION)
 
 
+def _textless_answer(rows, at, session, complete) -> bool:
+    """The person row at ROWS[AT] answered by its own turn, as measured: reading on over physically next rows, only
+    known bookkeeping (_textless_bookkeeping) stands before the first other row, and that row is the root assistant row
+    of the record's own session on the measured release, native and complete, whose parent is the person row (both
+    natively identified, distinct). Anything else (another typed or person row, an informational or other system row,
+    a gap, an assistant row of another session, release, thread or parent) or the record ending first proves
+    nothing."""
+    line, person = rows[at]
+    uuid = person.get('uuid')
+    if not native_task_id(uuid):
+        return False
+    last = line
+    for following, row in rows[at + 1:]:
+        if following != last + 1:
+            return False
+        last = following
+        if _textless_bookkeeping(row, session):
+            continue
+        message = row.get('message')
+        return (row.get('type') == 'assistant' and row.get('sessionId') == session
+                and row.get('isSidechain') is False and 'agentId' not in row
+                and row.get('version') == TEXTLESS_QUEUE_VERSION and row.get('parentUuid') == uuid
+                and native_task_id(row.get('uuid')) and row['uuid'] != uuid
+                and isinstance(message, dict) and message.get('role') == 'assistant' and complete(following))
+    return False
+
+
 def _textless_person(row, session, binding) -> str | None:
     """The typed person row's text: a plain string user row of the record's own session on the measured release, on
     the main thread, not meta, a summary, a tool result, a local command or a notice. Else None."""
@@ -2175,6 +2202,10 @@ def _textless_queue_bindings(rows, session, binding, complete) -> dict:
       then only bookkeeping and one compaction BOUNDARY; then bookkeeping and at most one data-flow metadata row
       (_textless_data_flow) up to its SUMMARY; then bookkeeping (the restored attachments among it) and informational
       system rows (_textless_informational) up to the PERSON row (_textless_person), complete;
+      then only bookkeeping up to the person row's own ANSWER (_textless_answer): the root assistant row of the same
+      session and release whose parent is the person row, complete. Until that answer is written the binding stands
+      unproved and the enqueue stays skipped; a root assistant row of that release is input-relevant
+      (_input_relevant), so its append refreshes a cached reading, which then agrees with a fresh one;
       the enqueue's time no later than the dequeue's, and the dequeue's no later than the person row's;
       no other typed input anywhere in the record at the enqueue's or the person row's time.
     Any other row in the span (an assistant row, a tool result, another typed or meta row, any other system row, a
@@ -2198,7 +2229,7 @@ def _textless_queue_bindings(rows, session, binding, complete) -> dict:
         try:
             line, enqueue = rows[start]
             last, phase, dequeue, person, flows = line, 'queued', None, None, 0
-            for following, row in rows[start + 1:]:
+            for at, (following, row) in enumerate(rows[start + 1:], start + 1):
                 if following != last + 1:
                     break
                 last = following
@@ -2222,9 +2253,9 @@ def _textless_queue_bindings(rows, session, binding, complete) -> dict:
                 elif phase == 'summarized':
                     text = _textless_person(row, session, binding)
                     if text is not None and complete(following):
-                        person = following, row, text
+                        person = following, row, text, at
                 break
-            if person is None:
+            if person is None or not _textless_answer(rows, person[3], session, complete):
                 continue
             queued, taken, written = (when(item.get('timestamp')) for item in (enqueue, dequeue[1], person[1]))
             if written is None or not queued <= taken <= written:
