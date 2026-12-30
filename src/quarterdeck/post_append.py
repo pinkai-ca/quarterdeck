@@ -30,9 +30,11 @@ class DeliveryAppend:
     def close(self):
         if self.watch is not None:
             watch, self.watch = self.watch, None
+            store = self.store
             self.baseline = self.current = self.message = self.data = self.store = self.validated = None
             with suppress(OSError):
                 watch.close()
+            post_index.observe_delivery_watch(store, 'append', watch)
 
     def _generation(self):
         """Only the store directory has a watch. Every other stamp must already be old."""
@@ -70,9 +72,10 @@ class DeliveryAppend:
         try:
             info = os.fstat(fd)
             self.watch = post_index.DirectoryChanges(fd, (info.st_dev, info.st_ino))
+            self.store = store
         finally:
             os.close(fd)
-        self.store, self.message, self.baseline = store, message, store._cache
+        self.message, self.baseline = message, store._cache
         self.path = store.dir / (message.id + '.json')
         self.data = text.encode(locale.getpreferredencoding(False))
         self.current = None

@@ -49,6 +49,7 @@ class DirectoryChanges:
 
     def __init__(self, directory, identity):
         self.identity = identity
+        self.drained = False
         self.fd = None
         self.cause = None
         stage = 'instance'
@@ -80,6 +81,7 @@ class DirectoryChanges:
             try:
                 data = os.read(self.fd, 65536)
             except BlockingIOError:
+                self.drained = not lost
                 self.cause = file_watch.reason('overflow') if lost else None
                 return None if lost else names
             except OSError as error:
@@ -121,6 +123,25 @@ class DirectoryChanges:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+
+
+def observe_delivery_watch(store, scope, watch):
+    """Report a service watch once at its end. A successful open alone cannot clear a read failure."""
+    failed = getattr(store, '_delivery_watch_failures', None)
+    if failed is None:
+        return
+    from . import servicectl
+    try:
+        if watch.cause is not None:
+            if scope not in failed:
+                cause = watch.cause if file_watch._valid_reason(watch.cause) else file_watch.reason('unsupported')
+                failed.add(scope)
+                servicectl.append_log(store.dir.parent.parent, 'delivery-watch-unavailable', scope=scope, cause=cause)
+        elif watch.drained and scope in failed:
+            failed.remove(scope)
+            servicectl.append_log(store.dir.parent.parent, 'delivery-watch-recovered', scope=scope)
+    except Exception:
+        pass  # best effort only, never change delivery or its fallback
 
 
 class MessageIndex:

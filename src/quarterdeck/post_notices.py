@@ -329,7 +329,9 @@ class DeliveryPass:
 
     def close(self):
         if self.watch is not None:
+            from . import post_index
             self.watch.close()
+            post_index.observe_delivery_watch(self.store, 'notice', self.watch)
 
     @contextmanager
     def selected(self, observation, pending=()):

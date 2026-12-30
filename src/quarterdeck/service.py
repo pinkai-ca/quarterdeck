@@ -248,7 +248,10 @@ class Service:
     def new_store(self) -> Store:
         """The service's own store, wherever it is made or replaced (service_inbox.refresh): from run() on, one that
         keeps its proved inventory across filings and drains (post._Inventory)."""
-        return Store(self.runtime, inventory=bool(getattr(self, 'store_inventory', False)))
+        store = Store(self.runtime, inventory=bool(getattr(self, 'store_inventory', False)))
+        # The same outage can span many delivery passes and replacement stores.
+        store._delivery_watch_failures = self.__dict__.setdefault('delivery_watch_failures', set())
+        return store
 
     def replace_store(self) -> None:
         """A new store from the factory; the replaced one's watch is closed."""

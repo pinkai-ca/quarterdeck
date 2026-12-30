@@ -2,12 +2,13 @@
 
 Costs are counted, never timed: listings of the store and the entries they stat, every stat call, every body read,
 every read of the store, and every entry the inventory copies. Clocks are controlled the way the store's own tests
-control them: an aged store reads a clock several ticks ahead; a young one reads the real clock, with the projection's
-own inputs aged separately where a case needs them aged.
+control them. An aged store reads a clock several ticks ahead. The drain and checkpoint cost cases hold the young
+clock at publication and age projection inputs separately.
 """
 
 from collections import Counter
 from contextlib import contextmanager
+import errno
 from itertools import count
 import json
 import os
@@ -20,7 +21,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from quarterdeck import post, post_append, post_index
+from quarterdeck import post, post_append, post_index, post_notices, service_inbox, servicectl
 from .test_delivery_notice_eligibility import accepted_once, crew, delivery  # noqa: F401 - fixtures
 from .test_delivery_reading import human_delivery  # noqa: F401 - fixture
 
@@ -529,7 +530,6 @@ def test_with_no_forwarded_folder_a_change_of_the_post_folder_is_one_canonical_r
     runtime = bare_runtime(tmp_path, monkeypatch)
     file(runtime, body='Synthetic warm-up')  # the seat's first filing makes its own folders, before the seed
     store = seeded(runtime, filler=3)
-    from quarterdeck import service_inbox
     projection = service_inbox.projection(runtime)
     counts = counted(store.dir)
     file(runtime)  # a separate writer's filing: its own store's listing is not the kept store's
@@ -661,14 +661,120 @@ def filing(svc):
         yield
 
 
-@crew
-@pytest.mark.parametrize('case', ['append-fast', 'append-missed', 'young', 'kept-aged', 'kept-young'])
-def test_each_filing_counted_through_its_drain(delivery, monkeypatch, counted, case):
-    w = delivery
-    inventory, aged = case.startswith('kept'), case in ('append-fast', 'append-missed', 'kept-aged')
+@pytest.fixture
+def cost_watches(delivery, monkeypatch):
+    """Feed DirectoryChanges the JSON publications in these single-writer cases, without a host watch.
+    Each open has its own queue. Keep the real event parser, stamps, validation and delivery reads."""
+    store = delivery.svc.store.dir
+    projection_folders(delivery.svc.runtime)
+    info = store.stat()
+    identity = info.st_dev, info.st_ino
+    routes = max(item.changed for item in service_inbox.projection(delivery.svc.runtime))
+    mode = SimpleNamespace(loss=None, published=False, young=max(info.st_mtime_ns, info.st_ctime_ns, routes), log=[])
+    first = 1 << 40  # disjoint from real descriptors
+    serial = count(first)
+    queues = {}
+
+    def instance(flags):
+        if mode.loss == 'instance':
+            return -1
+        return next(serial)
+
+    def register(fd, path, mask):
+        info = os.fstat(int(os.path.basename(path)))  # the directory passed as /proc/self/fd/<fd>
+        key = info.st_dev, info.st_ino
+        if key == identity and mode.loss == 'notice' and mode.published:
+            return -1
+        events = []
+        if mode.loss == 'overflow':
+            events.append(post_index.EVENT.pack(-1, 0x4000, 0, 0))
+        queues[fd] = key, events
+        return 1
+
+    def read(fd, size):
+        if fd not in queues:
+            return os.read(fd, size)
+        events = queues[fd][1]
+        if not events:
+            raise BlockingIOError
+        return events.pop(0)
+
+    def close(fd):
+        if fd < first:
+            return os.close(fd)
+        queues.pop(fd, None)  # registration failure also closes the instance
+
+    replace = post.post_dir._replace_bytes
+
+    def publish(path, *args, **kwargs):
+        replace(path, *args, **kwargs)
+        path = Path(path)
+        if path.suffix != '.json':
+            return
+        info = path.parent.stat()
+        key = info.st_dev, info.st_ino
+        if key == identity:
+            # Freeze at the new file and directory stamps even if descheduled after the rename.
+            file = path.stat()
+            mode.young = max(mode.young, info.st_mtime_ns, info.st_ctime_ns, file.st_mtime_ns, file.st_ctime_ns)
+            mode.published = True
+        name = os.fsencode(path.name) + b'\0'
+        for watched, events in queues.values():
+            if key == watched:
+                events.append(post_index.EVENT.pack(1, 0x80, 0, len(name)) + name)
+
+    libc = SimpleNamespace(inotify_init1=instance, inotify_add_watch=register)
+    monkeypatch.setattr(post_index, 'ctypes', SimpleNamespace(
+        CDLL=lambda *a, **kw: libc, get_errno=lambda: errno.EMFILE if mode.loss == 'instance' else errno.ENOSPC))
+    monkeypatch.setattr(post_index, 'os', SimpleNamespace(**(vars(os) | dict(read=read, close=close))))
+    monkeypatch.setattr(post.post_dir, '_replace_bytes', publish)
+    # Age the actual projection inputs independently of the checkpoint and store clocks.
+    monkeypatch.setattr(post_notices, 'time', SimpleNamespace(time_ns=lambda: routes + 2 * post.POST_TIMESTAMP_TICK_NS))
+
+    def logged(runtime, event, **fields):
+        if event.startswith('delivery-watch-'):
+            mode.log.append((event, fields))
+    monkeypatch.setattr(servicectl, 'append_log', logged)
+    return mode
+
+
+COST_CASES = ('append-fast', 'append-missed', 'young', 'kept-aged', 'kept-young',
+              'append-no-notice', 'append-no-watches')
+
+
+def cost_service(w, monkeypatch, watches, case):
+    inventory = case.startswith('kept')
+    aged = case.startswith('append') or case == 'kept-aged'
+    if not aged:
+        monkeypatch.setattr(post, 'time', Mock(wraps=time, time_ns=lambda: watches.young))
+        monkeypatch.setattr(post_append, 'time', SimpleNamespace(time_ns=lambda: watches.young))
     svc = served(w, monkeypatch, inventory=inventory, aged=aged)
     if case == 'append-missed':
         monkeypatch.setattr(post_append.DeliveryAppend, '_arm', lambda *args: False)
+    if case == 'append-no-notice':
+        watches.loss = 'notice'
+    if case == 'append-no-watches':
+        watches.loss = 'instance'
+    return svc, inventory, aged
+
+
+def watch_log(watches, case):
+    if case == 'append-no-notice':
+        cause = 'watch registration failed (ENOSPC)'
+        assert watches.log == [('delivery-watch-unavailable', dict(scope='notice', cause=cause))]
+    elif case == 'append-no-watches':
+        cause = 'inotify instance unavailable (EMFILE)'
+        assert watches.log == [('delivery-watch-unavailable', dict(scope=scope, cause=cause))
+                               for scope in ('append', 'notice')]
+    else:
+        assert watches.log == []
+
+
+@crew
+@pytest.mark.parametrize('case', COST_CASES)
+def test_each_filing_counted_through_its_drain(delivery, monkeypatch, counted, cost_watches, case):
+    w = delivery
+    svc, inventory, aged = cost_service(w, monkeypatch, cost_watches, case)
     hits = []
     read = post_append.DeliveryAppend.read
 
@@ -682,11 +788,12 @@ def test_each_filing_counted_through_its_drain(delivery, monkeypatch, counted, c
     counts = counted(svc.store.dir)
     new = svc.store.prepare('order', 'worker', w.seat.name, 'New work')
     if aged:  # the aged baseline is real: the clock the store and the append read is ahead by more than the tick
-        assert post_append.time.time_ns() - time.time_ns() >= 4 * post.POST_TIMESTAMP_TICK_NS
+        now = time.time_ns()
+        assert post_append.time.time_ns() - now >= 4 * post.POST_TIMESTAMP_TICK_NS
         assert svc.store._cache_at is not None
     with filing(svc):
         if case.startswith('append'):
-            post.time.time_ns = time.time_ns  # as the append's own tests: a young directory after publication
+            post.time.time_ns = lambda: cost_watches.young
         post.write_drop(svc.runtime, new)
         assert post.file_drops(svc.store) == []
         assert list(svc.filed_recipients) == [w.seat.name]
@@ -694,10 +801,15 @@ def test_each_filing_counted_through_its_drain(delivery, monkeypatch, counted, c
     print(case, json.dumps(dict(counts.taken(), hits=hits,
                                 copied=svc.store._inventory.copied if inventory else 0)))
     assert counts.drains == 1 and counts.checkpoints == 0
+    watch_log(cost_watches, case)
     if case == 'append-fast':
         assert hits == ['inbox', 'queue'] and counts.listings == 0 and counts.appended == 2
     elif case == 'append-missed':
         assert hits == [] and counts.listings == 2 and counts.appended == 0
+    elif case == 'append-no-notice':
+        assert hits == ['inbox', 'queue'] and counts.listings == 3 and counts.appended == 2
+    elif case == 'append-no-watches':
+        assert hits == [] and counts.listings == 5 and counts.appended == 0
     elif case == 'young':
         assert hits == [] and counts.listings >= 1
     else:
@@ -794,29 +906,27 @@ def checkpoint_ready(svc, monkeypatch, *, due=True):
 
 @crew
 @pytest.mark.parametrize('case, slow', [
-    pytest.param(case, False, id=case) for case in ('append-fast', 'append-missed', 'young', 'kept-aged', 'kept-young')
+    pytest.param(case, False, id=case) for case in COST_CASES
 ] + [
     pytest.param('append-fast', False, id='append-fast-repeat'),
     pytest.param('append-fast', True, id='append-fast-slow'),
     pytest.param('append-fast', True, id='append-fast-slow-repeat'),
 ])
-def test_each_filing_counted_through_a_mail_checkpoint(delivery, monkeypatch, counted, case, slow):
+def test_each_filing_counted_through_a_mail_checkpoint(delivery, monkeypatch, counted, cost_watches, case, slow):
     """A drop left by a seat, filed by the checkpoint's own drain of drops and delivered by its own hinted drain."""
     w = delivery
-    inventory, aged = case.startswith('kept'), case in ('append-fast', 'append-missed', 'kept-aged')
-    svc = served(w, monkeypatch, inventory=inventory, aged=aged)
+    svc, inventory, aged = cost_service(w, monkeypatch, cost_watches, case)
     checkpoint_ready(svc, monkeypatch)
-    if case == 'append-missed':
-        monkeypatch.setattr(post_append.DeliveryAppend, '_arm', lambda *args: False)
     new = svc.store.prepare('order', 'worker', w.seat.name, 'Work left as a drop')
     if aged:
-        assert post_append.time.time_ns() - time.time_ns() >= 4 * post.POST_TIMESTAMP_TICK_NS
+        now = time.time_ns()
+        assert post_append.time.time_ns() - now >= 4 * post.POST_TIMESTAMP_TICK_NS
     drop = post.write_drop(svc.runtime, new)
     # The scanner yields at the folder and again before filing the drop. Two 11 ms steps
     # exhaust its normal 20 ms slice there. Keep the append's aged clock and the store's
     # young directory independent of this budget and leave the service's clock alone.
     ticks = count(0.0, 0.011 if slow else 0.001)
-    wall = time.time_ns if case.startswith('append') else post.time.time_ns
+    wall = (lambda: cost_watches.young) if case.startswith('append') else post.time.time_ns
     monkeypatch.setattr(post, 'time', Mock(wraps=time, monotonic=ticks.__next__, time_ns=wall))
     checks = len(w.checks)
     counts = counted(svc.store.dir)
@@ -834,10 +944,15 @@ def test_each_filing_counted_through_a_mail_checkpoint(delivery, monkeypatch, co
     assert counts.checkpoints == (2 if slow else 1) and counts.drains == 1 and not svc.filed_recipients
     assert not drop.exists()
     assert len(w.checks) - checks >= 1
+    watch_log(cost_watches, case)
     if case == 'append-fast':
         assert counts.listings == 0 and counts.appended == 2
     elif case == 'append-missed':
         assert counts.listings == 2 and counts.appended == 0
+    elif case == 'append-no-notice':
+        assert counts.listings == 3 and counts.appended == 2
+    elif case == 'append-no-watches':
+        assert counts.listings == 5 and counts.appended == 0
     elif case == 'young':
         assert counts.listings >= 1
     else:
@@ -898,6 +1013,68 @@ def test_an_act_checkpoint_leaves_the_active_seat_to_its_act(delivery, monkeypat
         svc.drain_deliveries()  # after the act
     assert counts.drains == 1 and counts.listings == 0
     accepted_once(w, new)
+
+
+@crew
+@pytest.mark.parametrize('scope', ['append', 'notice'])
+def test_delivery_watch_outage_lasts_until_a_clean_drain(delivery, monkeypatch, cost_watches, scope):
+    svc = served(delivery, monkeypatch, inventory=False, aged=True)
+    new = svc.store.prepare('order', 'worker', delivery.seat.name, 'Synthetic work')
+
+    def observe(loss):
+        cost_watches.loss = loss
+        if scope == 'append':
+            append = post_append.DeliveryAppend(svc.runtime)
+            with append.filing(svc.store, new, new.to_json()):
+                assert (append.watch is not None) == (loss is None)
+            # No publication. An ordinary miss is not an outage.
+        else:
+            notice = post_notices.DeliveryPass(svc.store)
+            try:
+                assert (notice.generation() is not None) == (loss is None)
+            finally:
+                notice.close()
+
+    observe(None)
+    assert cost_watches.log == []
+    observe('instance')
+    svc.replace_store()
+    svc.store.all()
+    observe('instance')
+    observe('overflow')  # reopened but still cannot drain
+    down = ('delivery-watch-unavailable', dict(scope=scope, cause='inotify instance unavailable (EMFILE)'))
+    assert cost_watches.log == [down]
+    observe(None)
+    observe(None)
+    up = ('delivery-watch-recovered', dict(scope=scope))
+    assert cost_watches.log == [down, up]
+    observe('overflow')
+    observe('overflow')
+    again = ('delivery-watch-unavailable', dict(scope=scope, cause='event queue overflowed'))
+    assert cost_watches.log == [down, up, again]
+
+
+@crew
+def test_delivery_watch_log_failure_leaves_the_full_fallback(delivery, monkeypatch, counted, cost_watches):
+    svc, _, _ = cost_service(delivery, monkeypatch, cost_watches, 'append-no-watches')
+    new = svc.store.prepare('order', 'worker', delivery.seat.name, 'Synthetic work')
+    post.time.time_ns = lambda: cost_watches.young
+    attempted = []
+
+    def broken(runtime, event, **fields):
+        if event.startswith('delivery-watch-'):
+            attempted.append(fields['scope'])
+            raise OSError('unwritable log')
+
+    monkeypatch.setattr(servicectl, 'append_log', broken)
+    counts = counted(svc.store.dir)
+    with filing(svc):
+        post.write_drop(svc.runtime, new)
+        assert post.file_drops(svc.store) == []
+        svc.drain_deliveries()
+    assert attempted == ['append', 'notice']
+    assert counts.listings == 5 and counts.appended == 0
+    accepted_once(delivery, new)
 
 
 def test_the_service_says_once_when_its_store_watch_is_unsupported_and_when_it_recovers(runtime, monkeypatch):
