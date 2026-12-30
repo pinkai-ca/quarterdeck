@@ -366,7 +366,7 @@ def test_two_waiters_racing_the_answer_both_read_the_outcome(runtime, monkeypatc
     answer = servicectl.request_counted(runtime, data(), act())
     assert answer.endswith(f'attempt {name}: request {act()["counted_request"]}, handoff '
                            f'{act()["expected_handoff"]}, filed {refresh_attempts.lookup(runtime, SEAT)[0]["filed_at"]}: '
-                           'refused-stale, unspent')
+                           'refused-stale, unspent; reason: its handoff was stale')
 
 
 def test_outcome_is_read_only_and_refuses_every_other_option():

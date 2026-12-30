@@ -2502,7 +2502,11 @@ class Service:
         nothing. An answer that is no counted attempt's saves nothing and returns False."""
         from . import refresh_attempts
         try:
-            refresh_attempts.settle(self.runtime, path, proof)
+            owed = refresh_attempts.settle(self.runtime, path, proof)
+            if owed is not None:  # its notice is still owed: posted by a later pass (refusal_notices)
+                pending = getattr(self, 'refusal_pending', None)
+                if pending is not None:
+                    pending.add(owed)
             return False
         except Exception as error:
             self.log('error', step='refresh-attempt', request=path.name, error=type(error).__name__)
@@ -2573,6 +2577,7 @@ class Service:
         Service.prune_request_notices(self)
         paths = [path for path in request_queue.arrival_paths(self.runtime) if path is not None]
         self._requests(paths)
+        Service.refusal_notices(self)
         if getattr(self, 'rest', None) is not None:
             for path in paths:
                 try:
@@ -2760,6 +2765,50 @@ class Service:
             request_queue.record_notice_completion(path, data, meta, state)
         except (OSError, ValueError, TypeError, ShipError):
             raise request_queue.RequestHold('notice-receipt', 'trusted request receipt unavailable; terminal intent retained') from None
+
+    def refusal_notices(self):
+        """Post the notices still owed to seats whose own fresh start was refused (refresh_attempts.deliver_owed): the
+        same report under its saved id, never a second. Recovery: the attempts folder is listed until a listing
+        succeeds, and each seat in it is looked at (refresh_attempts.unposted) until one look reads every record; a
+        seat looked at in full is never read again by this service. After that only the attempts this service's own
+        settlement left owed (settle_attempt) are read, one record each. One that cannot be posted is logged by
+        attempt name alone and stays owed; its outcome line says it is not yet posted."""
+        from . import refresh_attempts
+        declared = getattr(getattr(self, 'ship', None), 'seats', None)
+        if not declared or getattr(self, 'runtime', None) is None:
+            return  # no declared seat to owe a notice to (a service or stand-in built without its ship)
+        pending = getattr(self, 'refusal_pending', None)
+        if pending is None:
+            pending = self.refusal_pending = set()
+        unlooked = getattr(self, 'refusal_unlooked', None)
+        if unlooked is None:  # the folder not yet listed: listed again on every pass until it is
+            try:
+                listed = os.listdir(Path(self.runtime) / 'post' / 'refresh-attempts')
+            except FileNotFoundError:
+                listed = []
+            except OSError as error:
+                listed = None
+                self.log('error', step='refresh-attempt-notice', error=type(error).__name__)
+            if listed is not None:
+                unlooked = self.refusal_unlooked = {entry for entry in listed if entry in declared}
+        for name in sorted(unlooked or ()):
+            try:
+                owed, complete = refresh_attempts.unposted(self.runtime, name)
+            except (OSError, ValueError, ShipError) as error:
+                self.log('error', step='refresh-attempt-notice', seat=name, error=type(error).__name__)
+                continue
+            pending.update((name, attempt) for attempt in owed)
+            if complete:
+                unlooked.discard(name)
+            else:
+                self.log('error', step='refresh-attempt-notice', seat=name, error='unreadable-record')
+        for name, attempt in sorted(pending):
+            try:
+                refresh_attempts.deliver_owed(self.runtime, name, attempt)
+            except refresh_attempts.NOTICE_FAILURES as error:
+                self.log('error', step='refresh-attempt-notice', seat=name, attempt=attempt, error=type(error).__name__)
+                continue
+            pending.discard((name, attempt))
 
     def prune_request_notices(self):
         """After a later canonical launch, terminal receipts no longer carry any evidence."""
