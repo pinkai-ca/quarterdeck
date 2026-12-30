@@ -67,6 +67,7 @@ DRIFTED = 'the installed copy does not match its commit'
 SOURCE = 'src/quarterdeck'  # the package the install copies, and what it must still hold
 COPY_MARKER = '.quarterdeck-copy.json'  # the copy root's own identity, written by the install
 COPY_MARKER_LIMIT = 4096  # bytes: the marker holds a commit and an instance
+RECORD_LIMIT = 262144  # bytes: the installed record, as large as the install's own reader accepts
 COMMIT = re.compile(r'[0-9a-f]{40}\Z')  # a full commit id; git blob ids here are SHA-1, so a SHA-256 commit proves nothing
 INSTANCE = re.compile(r'[0-9a-f]{32}\Z')
 DIGEST = re.compile(r'[0-9a-f]{64}\Z')
@@ -209,7 +210,7 @@ def builders(found: dict) -> str | None:
 def sync(runtime: Path, project: Path) -> str | None:
     if locked(runtime / 'locks' / 'install.lock'):
         return 'an install holds its lock'
-    installed = json.loads((runtime / 'installed.json').read_text())
+    installed = json.loads(regular_bytes(runtime / 'installed.json', RECORD_LIMIT).decode())  # strict UTF-8
     if not isinstance(installed, dict) or 'pending' not in installed:
         raise ValueError('installed record')  # the install always writes its pending key; without it, nothing is known
     if installed.get('pending') is not None:

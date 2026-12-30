@@ -356,6 +356,28 @@ def test_the_whole_package_is_compared_in_a_fixed_number_of_git_calls(machine, c
     assert counted() == few
 
 
+@pytest.mark.parametrize('form', ['pipe', 'folder', 'oversized', 'not utf-8'])
+def test_an_installed_record_that_is_not_a_small_regular_utf8_file_holds_without_waiting(machine, form):
+    record = machine.runtime / 'installed.json'
+    whole = json.dumps({'commit': TIP, 'pending': None})
+    record.unlink()
+    if form == 'pipe':
+        os.mkfifo(record)  # reading it whole would wait for a writer
+    elif form == 'folder':
+        record.mkdir()
+    elif form == 'oversized':
+        record.write_text(whole + ' ' * (checks.RECORD_LIMIT + 1 - len(whole)))
+    else:
+        record.write_bytes(whole.encode()[:-1] + b' \xff}')
+    assert failing(machine) == {'sync': 'cannot be read'}
+
+
+def test_an_installed_record_of_exactly_the_limit_is_read(machine):
+    whole = json.dumps({'commit': TIP, 'pending': None})
+    (machine.runtime / 'installed.json').write_text(whole + ' ' * (checks.RECORD_LIMIT - len(whole)))
+    assert failing(machine) == {}
+
+
 def test_catch_up_refuses_after_a_start_with_no_catch_up_line(machine):
     with (machine.runtime / 'log/service.jsonl').open('a') as log:
         log.write('{"event": "start", "at": "t3"}\n{"event": "pass"}\n')
