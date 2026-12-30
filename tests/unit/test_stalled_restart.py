@@ -621,6 +621,155 @@ def test_a_pending_readback_shows_on_the_status_line(world):
     assert sr.status_words(seat) == 'crew-a: stall restart readback pending; finished by the service, never repeated'
 
 
+# --- an act its service left acting ------------------------------------------------------------------------------------
+
+def acting(world, name='crew-a', **actor):
+    """An act recorded acting, by the actor given (by default this very process, as the service records it)."""
+    seat = world.seats[name]
+    binding = sr.qualify(seat, marked(world.state), now=world.now)
+    data = dict(format=sr.VERSION, phase=sr.ACTING, caller=None, launch=dict(L1), binding=binding,
+                at=world.now.isoformat(), before=dict(at=LAUNCHED, record='conv-1.jsonl', conversation='conv-1'),
+                result_launch=None, history=[], actor={**sr.actor(), **actor})
+    sr._save(seat, data)
+    return seat, data
+
+
+def test_the_act_records_its_service_before_anything_ends(world):
+    answer, seat = act(world)
+    assert answer.startswith('crew-a: restarted as stalled')
+    assert sr.episode(seat)['actor']['pid'] == os.getpid() and sr.episode(seat)['phase'] == sr.PROVED
+
+
+@pytest.mark.parametrize('actor', [dict(boot='another boot'), dict(pid=0), dict(start=None), 'unrecorded', 'gone'])
+def test_an_interrupted_act_is_made_uncertain_once_and_kept(world, monkeypatch, actor):
+    if actor == 'gone':
+        seat, data = acting(world)
+        world.alive = False  # its service process no longer runs
+    elif actor == 'unrecorded':
+        seat, data = acting(world)
+        data = {k: v for k, v in data.items() if k != 'actor'}
+        sr._save(seat, data)
+    else:
+        seat, data = acting(world, **actor)
+        data = sr.episode(seat)
+    from quarterdeck import alarms
+    told = []
+    monkeypatch.setattr(alarms, 'notify', lambda service, name, human, key, body, **kw: told.append((key, body, kw)))
+    assert sr.status_words(seat) == 'crew-a: stall restart interrupted; uncertain; not repeated'
+    sr.alarm(world.service, seat)  # told already, before the service records it as uncertain
+    sr.complete(seat)
+    after = sr.episode(seat)
+    assert after['phase'] == sr.UNCERTAIN and after['interrupted'] is True and after['uncertain'] == sr.INTERRUPTED
+    assert {k: v for k, v in after.items() if k not in ('phase', 'interrupted', 'uncertain')} == \
+        {k: v for k, v in data.items() if k != 'phase'}  # every binding and outcome it recorded is kept
+    sr.alarm(world.service, seat)
+    assert told[0][0] == told[1][0] == [data['at'], 'uncertain', 'interrupted']  # one uncertainty: one report
+    assert 'interrupted' in told[0][1] and told[0][2]['initial'] == ['systems-a']
+    assert sr.status_words(seat) == 'crew-a: stall restart uncertain; not repeated'
+    with pytest.raises(sr.Refused, match='uncertain'):
+        sr.bound(seat, data['binding'])  # never retried by itself
+    sr.complete(seat)
+    assert sr.episode(seat) == after  # nothing more is done
+
+
+def test_an_act_still_in_progress_is_shown_and_left_alone(world, monkeypatch):
+    seat, data = acting(world)  # this very process, alive on this boot
+    from quarterdeck import alarms
+    told = []
+    monkeypatch.setattr(alarms, 'notify', lambda service, name, human, key, body, **kw: told.append(key))
+    assert sr.in_progress(data) and sr.status_words(seat) == 'crew-a: stall restart in progress'
+    sr.complete(seat)
+    sr.alarm(world.service, seat)
+    assert sr.episode(seat) == data and told == [None]
+    with pytest.raises(sr.Refused, match='acting'):
+        sr.bound(seat, data['binding'])
+
+
+def test_the_stop_refuses_a_joined_conversation_that_is_not_the_bound_one(world, monkeypatch):
+    monkeypatch.setattr(dh, '_record_name', lambda seat: 'conv-other.jsonl')
+    answer, seat = act(world)
+    assert answer.startswith('refused:') and 'joined conversation changed' in answer and world.stopped == []
+
+
+# --- the desk's restart step with a bound stall ---------------------------------------------------------------------
+
+@pytest.fixture
+def desk(world, monkeypatch):
+    monkeypatch.setattr(dh, 'caller_proved', lambda *a, **k: None)
+    monkeypatch.setattr(dh, '_spent', lambda *a, **k: None)
+    monkeypatch.setattr(dh, '_bound', lambda seat, step, identifier: (None, None))
+    seat = world.seats['desk-a']
+    meta = dict(target='desk-a', caller='systems-a', step=dh.RESTART, episode='e1', target_launch=dict(L1),
+                created_at=(world.now - timedelta(seconds=1)).isoformat(),
+                stall=sr.qualify(seat, marked(world.state), now=world.now))
+    return seat, meta
+
+
+@pytest.mark.parametrize('change', ['ended', 'new step', 'late', 'fresh step'])
+def test_a_bound_stall_is_honoured_or_refused_never_an_ordinary_restart(world, monkeypatch, desk, change):
+    seat, meta = desk
+    monkeypatch.setattr(dh, 'admitted', lambda seat, reading: None)  # the ordinary reading would admit it now
+    if change == 'ended':
+        world.state = replace(world.state, turn_open=False)
+        words = 'its turn is not open'
+    elif change == 'new step':
+        world.state = replace(world.state, progress_sequence=8)
+        words = 'its stall changed since the request was filed'
+    elif change == 'late':
+        meta = {**meta, 'created_at': (world.now - timedelta(seconds=30)).isoformat()}
+        words = 'its stall was not read within its answer time'
+    else:
+        meta = {**meta, 'step': dh.FRESH}
+        from quarterdeck import refused_fresh
+        monkeypatch.setattr(refused_fresh, 'record', lambda *a, **k: None)
+        words = 'a stall binds its restart step alone'
+    answer = dh.act(world.service, seat, meta)
+    assert answer.startswith('refused:') and words in answer
+    assert world.stopped == [] and dh.episode(seat) is None  # nothing recorded, nothing ended
+
+
+def test_an_unbound_recovery_keeps_its_ordinary_admission(world, monkeypatch, desk):
+    seat, meta = desk
+    meta = {k: v for k, v in meta.items() if k != 'stall'}
+
+    def no_stall(*a, **k):
+        raise AssertionError('an unbound recovery never reads a stall')
+    monkeypatch.setattr(dh, '_stall', no_stall)
+    monkeypatch.setattr(dh, 'admitted', lambda seat, reading: 'its turn is open')
+    assert dh.act(world.service, seat, meta) == dh._refusal(seat, 'its turn is open')
+
+
+def desk_acting(seat, **changes):
+    data = dict(format=dh.VERSION, reason=dh.REASON, episode='e1', step=dh.RESTART, phase=dh.ACTING, caller='systems-a',
+                launch=dict(L1), at=T0.isoformat(), result_launch=None, history=[],
+                before=dict(at=LAUNCHED, record='conv-1.jsonl', conversation='conv-1'),
+                stall={'step': ['x', 1]}, actor={**sr.actor(), 'boot': 'another boot'})
+    data.update(changes)
+    dh._save(seat, data)
+    return data
+
+
+def test_an_interrupted_desk_stall_restart_is_made_uncertain_and_kept(world, desk):
+    seat, _ = desk
+    data = desk_acting(seat)
+    assert dh.status_words(seat) == 'desk-a: recovery restart of a stall interrupted; uncertain; not repeated'
+    dh.complete(seat)
+    after = dh.episode(seat)
+    assert after['phase'] == dh.UNCERTAIN and after['interrupted'] is True and after['stall'] == data['stall']
+    assert dh.status_words(seat) == 'desk-a: recovery restart uncertain; not repeated'
+
+
+def test_a_desk_stall_restart_in_progress_and_an_ordinary_step_are_left_alone(world, desk):
+    seat, _ = desk
+    data = desk_acting(seat, actor=sr.actor())
+    assert dh.status_words(seat) == 'desk-a: recovery restart of a stall in progress'
+    dh.complete(seat)
+    assert dh.episode(seat) == data
+    ordinary = desk_acting(seat, stall=None, actor=None)  # ordinary recovery is not widened
+    dh.complete(seat)
+    assert dh.episode(seat) == ordinary and dh.status_words(seat) is None
+
+
 # --- the quick lane between duties ---------------------------------------------------------------------------------
 
 def test_a_stall_request_is_taken_between_duties_and_a_plain_recovery_is_not():

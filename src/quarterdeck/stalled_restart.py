@@ -43,6 +43,7 @@ EPISODE = 'stall-restart.json'  # in the seat's trusted folder; named here alone
 VERSION = 1
 ACTING, PROVED, REFUSED, UNCERTAIN, PENDING = 'acting', 'proved', 'refused', 'uncertain', 'readback pending'
 OPEN_PHASES = (ACTING, UNCERTAIN, PENDING)
+INTERRUPTED = 'the service ended while it acted; the old program may have ended'
 
 # The reader's measured step is read here alone, through the Claude reader's own interface: claude.progress(state)
 # returns a Progress (its time .at; its identity .turn, .sequence and .line; .time_trusted and .tail_known) or None,
@@ -332,6 +333,37 @@ def _save(seat, data) -> None:
     durable.replace_file(episode_path(seat), json.dumps(data, sort_keys=True) + '\n')
 
 
+def actor() -> dict:
+    """The acting service process, recorded with an act before anything ends: its pid, start and boot."""
+    from . import start_attempt
+    from .seat import process_start
+    pid = os.getpid()
+    return dict(pid=pid, start=process_start(pid), boot=start_attempt.boot_id())
+
+
+def in_progress(data) -> bool:
+    """An act recorded as acting is still in progress: the very service process that recorded it runs now, on the
+    same boot. Anything else, an actor gone, another boot, or an actor not recorded or not readable, is an interrupted
+    act: never permission, never repeated."""
+    from . import start_attempt
+    from .seat import process_alive
+    found = data.get('actor') if isinstance(data, dict) else None
+    if not isinstance(found, dict):
+        return False
+    pid, start, boot = found.get('pid'), found.get('start'), found.get('boot')
+    if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start:
+        return False
+    now = start_attempt.boot_id()
+    if not isinstance(boot, str) or now is None or boot != now:
+        return False
+    return process_alive(pid, start)
+
+
+def interrupted(data) -> bool:
+    """An act left acting by a service that is no longer acting on it."""
+    return isinstance(data, dict) and data.get('phase') == ACTING and not in_progress(data)
+
+
 def _same(seat, data) -> bool:
     try:
         return episode(seat) == data
@@ -373,6 +405,8 @@ def final(service, seat, binding: dict, conversation: str):
                 raise StopRefused('the act at its stop is not a restart')
             if admit(service, seat, record_now(seat)) != binding:
                 raise StopRefused('a newer step, or its record changed, before its stop')
+            if (desk_hearing._record_name(seat) or '').removesuffix('.jsonl') != conversation:
+                raise StopRefused('its joined conversation changed before its stop')
             desk_hearing.destination(seat, desk_hearing.RESTART, conversation)
             check.launches = desk_hearing.launches(seat)
         except StopRefused:
@@ -419,7 +453,7 @@ def act(service, seat, meta) -> str:
                                                           if prior else [])
     data = dict(format=VERSION, phase=ACTING, caller=meta.get('caller'), launch=current, binding=binding,
                 at=now.isoformat(), before=dict(at=launched.at, record=joined.name, conversation=binding['conversation']),
-                result_launch=None, history=history)
+                result_launch=None, history=history, actor=actor())
     _save(seat, data)  # before anything is ended: a cut after this reads as uncertain, never as permission
     from .service import Service
     from .seat import TransitionBusy
@@ -527,12 +561,16 @@ def _pending(seat, data, key) -> str:
 
 
 def complete(seat) -> None:
-    """Finish a pending readback on the launch it was pending on; nothing is replayed. Cheap where no act stands."""
+    """Finish a pending readback on the launch it was pending on, and make an act its service left acting uncertain,
+    keeping all it recorded; nothing is replayed. Cheap where no act stands."""
     if not os.path.lexists(episode_path(seat)):
         return
     try:
         data = episode(seat)
     except Refused:
+        return
+    if interrupted(data):
+        _uncertain(seat, {**data, 'interrupted': True}, INTERRUPTED)
         return
     if data is None or data.get('phase') != PENDING:
         return
@@ -554,6 +592,10 @@ def status_words(seat) -> str | None:
         return f'{seat.name}: stall restart record unreadable'
     if data is not None and data.get('phase') == PENDING:
         return f'{seat.name}: stall restart readback pending; finished by the service, never repeated'
+    if data is not None and data.get('phase') == ACTING:
+        if in_progress(data):
+            return f'{seat.name}: stall restart in progress'
+        return f'{seat.name}: stall restart interrupted; uncertain; not repeated'
     if data is None or data.get('phase') != UNCERTAIN:
         return None
     return f'{seat.name}: stall restart uncertain; not repeated'
@@ -573,11 +615,14 @@ def alarm(service, seat) -> None:
         data = alarms.UNKNOWN
     if data is alarms.UNKNOWN:
         key, body, uncertain = alarms.UNKNOWN, None, False
-    elif data is None or data.get('phase') != UNCERTAIN:
+    elif data is None or (data.get('phase') != UNCERTAIN and not interrupted(data)):
         key, body, uncertain = None, None, False
     else:
-        key = [data.get('at'), 'uncertain', data.get('exception')]
-        body = f'{seat.name}: its stall restart is uncertain; not repeated. Read it back with qd watch.'
+        # An interrupted act is one uncertainty, before and after the service records it as such: one report.
+        cut = data.get('interrupted') is True or data.get('phase') == ACTING
+        key = [data.get('at'), 'uncertain', 'interrupted' if cut else data.get('exception')]
+        body = (f"{seat.name}: its stall restart is uncertain{' (interrupted)' if cut else ''}; not repeated. "
+                'Read it back with qd watch.')
         uncertain = True
     recipients = [spec.name for spec in seat.ship.seats.values() if spec.role in ('systems', 'captain')]
     alarms.notify(service, seat.name, True, key, body, channel=ALARM, ship=seat.ship,

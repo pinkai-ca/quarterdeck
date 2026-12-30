@@ -414,12 +414,17 @@ def act(service, seat, meta) -> str:
     from . import idle
     reading = idle.reading(seat, explicit=True, relaunch=True)
     stall = None
-    if (held := admitted(seat, reading)) is not None:
-        if step != RESTART or meta.get('stall') is None:
-            return refuse(held)
+    if meta.get('stall') is not None:
+        # A request that bound a stall is that stall's restart or nothing: its binding and its answer time are always
+        # read again, whatever the ordinary reading says now. A turn that ended or changed since is refused, never
+        # taken as an ordinary restart.
+        if step != RESTART:
+            return refuse('a stall binds its restart step alone')
         stall = _stall(service, seat, meta)
         if isinstance(stall, str):
-            return refuse(f'{held}, and {stall}')
+            return refuse(stall)
+    elif (held := admitted(seat, reading)) is not None:
+        return refuse(held)
     handoff = None
     if step == FRESH:
         try:
@@ -446,6 +451,9 @@ def act(service, seat, meta) -> str:
                 caller=meta['caller'], launch=found['launch'], at=_now().isoformat(), evidence=found,
                 handoff=handoff, handoff_absent=step == FRESH and handoff is None, result_launch=None,
                 before=dict(at=getattr(before, 'at', None), **old), history=history)
+    if stall is not None:  # a stall's restart: its binding, and the service acting on it (stalled_restart.in_progress)
+        from . import stalled_restart
+        data.update(stall=stall, actor=stalled_restart.actor())
     _save(seat, data)  # before anything is ended: a cut after this reads as uncertain, never as permission
     state, _ = reading
     from .service import Service
@@ -793,12 +801,24 @@ def _validated(data):
     return data['step'], kind
 
 
+def _stall_interrupted(data) -> bool:
+    """A stall's restart step left acting by a service no longer acting on it. An ordinary step is never read so."""
+    from . import stalled_restart
+    return (isinstance(data, dict) and data.get('step') == RESTART and isinstance(data.get('stall'), dict)
+            and stalled_restart.interrupted(data))
+
+
 def status_words(seat) -> str | None:
     """The independent status line's words while a recovery's outcome is unknown, from one validated reading."""
     try:
         data = episode(seat)
     except Unproved:
         return f'{seat.name}: recovery episode unreadable'
+    if isinstance(data, dict) and data.get('phase') == ACTING and isinstance(data.get('stall'), dict):
+        from . import stalled_restart
+        if stalled_restart.in_progress(data):
+            return f'{seat.name}: recovery restart of a stall in progress'
+        return f'{seat.name}: recovery restart of a stall interrupted; uncertain; not repeated'
     found = _validated(data)
     if found is None or data.get('phase') != UNCERTAIN:
         return None
@@ -999,10 +1019,15 @@ def _pending(seat, data, key) -> str:
 
 
 def complete(seat) -> None:
-    """Finish a pending readback, on the launch it was pending on; nothing is replayed."""
+    """Finish a pending readback, on the launch it was pending on; nothing is replayed. A stall's restart that its
+    service left acting is made uncertain, keeping all it recorded (stalled_restart.interrupted)."""
     try:
         data = episode(seat)
     except Unproved:
+        return
+    if _stall_interrupted(data):
+        from . import stalled_restart
+        _uncertain(seat, {**data, 'interrupted': True}, stalled_restart.INTERRUPTED)
         return
     if data is None or data.get('phase') != PENDING:
         return
