@@ -699,9 +699,10 @@ def conflict(seat) -> str | None:
     """The kept fact's fixed words (RIVALS or UNCERTAIN) where it stands for this seat's current launch and watch
     generation; None where there is none, or it was judged under another launch or generation (the service's next
     pass judges again). A fact that cannot be read is UNCERTAIN: it holds, and claims no count. Metadata only: no
-    record is read here, so the status line, the door's own check and the post may ask it."""
-    runtime, name = seat.ship.runtime, seat.name
+    record is read here, so the status line, the door's own check and the post may ask it. A seat that cannot be read
+    is UNCERTAIN too: this never raises."""
     try:
+        runtime, name = seat.ship.runtime, seat.name
         raw = (seat.trusted / CONFLICT).read_text()
     except FileNotFoundError:
         return None

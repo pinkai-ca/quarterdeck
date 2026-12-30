@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import timedelta
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -149,6 +150,12 @@ def test_a_fact_of_another_launch_or_generation_lapses(desk):  # noqa: F811
     assert inbox_watch.conflict(desk.seat) is None
     (desk.seat.trusted / inbox_watch.CONFLICT).write_text('{not a fact}\n')
     assert inbox_watch.conflict(desk.seat) == inbox_watch.UNCERTAIN  # unreadable: it holds, claiming no count
+
+
+@pytest.mark.parametrize('seat', [object(), SimpleNamespace(trusted=None), SimpleNamespace(ship=None, name='desk')],
+                         ids=['bare', 'no-ship', 'no-runtime'])
+def test_a_seat_that_cannot_be_read_holds_as_uncertain_and_never_raises(seat):
+    assert inbox_watch.conflict(seat) == inbox_watch.UNCERTAIN
 
 
 def test_one_watch_alone_wakes_as_before(desk):  # noqa: F811

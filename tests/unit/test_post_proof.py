@@ -69,7 +69,9 @@ def test_known_unrestricted_down_and_service_routes_remain_unchanged(tmp_path,mo
 @pytest.mark.parametrize('armed', [False, True])
 def test_visible_human_watch_is_reported_only_when_read(tmp_path,monkeypatch,armed):
     monkeypatch.delenv('QD_SEAT',raising=False)
-    monkeypatch.setattr(cli,'seat_of',lambda *a:SimpleNamespace(session=SimpleNamespace(human=True)))
+    recipient = SimpleNamespace(session=SimpleNamespace(human=True), ship=SimpleNamespace(runtime=tmp_path),
+                                name='recipient', trusted=tmp_path/'trusted')  # read as a real seat is
+    monkeypatch.setattr(cli,'seat_of',lambda *a:recipient)
     monkeypatch.setattr(cli.post,'watch_armed',lambda *a:armed)
     expected='watch armed, prints it' if armed else 'no watch armed on recipient; waits in the inbox'
     assert cli.delivery_note(declaration(tmp_path,human=True),'recipient')==expected
