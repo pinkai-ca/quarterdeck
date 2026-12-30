@@ -304,7 +304,7 @@ def test_an_unexplained_tool_does_not_become_background_work(posted):
     assert counted_reply.independent_hold(posted.seat, replace(state, open_tool='Read'))
 
 
-def native_reply(tmp_path, monkeypatch, form, *, self_release=False, role=None):
+def native_reply(tmp_path, monkeypatch, form, *, self_release=False, role=None, refresh=True):
     """Publish inside an actual open native turn, append its report, watch and close."""
     if role == 'desk':
         from . import test_restart_input_proof as source
@@ -318,7 +318,8 @@ def native_reply(tmp_path, monkeypatch, form, *, self_release=False, role=None):
             return source.load(ship.folder)
 
         monkeypatch.setattr(source, 'ship_with', own_desk)
-    rig = stand_in(tmp_path, monkeypatch, human=role != 'crew', refresh=not self_release, version=forms.NEW)
+    # The self start takes the declaration the ordinary own counted route takes, so its seat declares refresh too.
+    rig = stand_in(tmp_path, monkeypatch, human=role != 'crew', refresh=refresh, version=forms.NEW)
     runtime, record = rig.ship.runtime, rig.source.path
     store, attempts = post.Store(runtime), post.Attempts(runtime)
     launch = rig.seat.launched()
@@ -700,8 +701,12 @@ def test_self_release_requires_its_own_complete_current_statement(tmp_path, monk
     rig.publish()
     reason = counted_reply.MISMATCH
     if change == 'missing':
-        rig.lines = []
-        reason = counted_reply.MISSING
+        # Lines given but empty stay on this route. A release with no lines at all is ordinary (below).
+        with pytest.raises(ShipError) as refused:
+            counted_reply.prepare_self(rig.seat, [])
+        assert str(refused.value) == counted_reply.MISSING
+        rig.lines = ['']
+        reason = counted_reply.PARTIAL
     elif change == 'partial':
         rig.lines.pop()
         reason = counted_reply.PARTIAL
@@ -719,15 +724,114 @@ def test_self_release_requires_its_own_complete_current_statement(tmp_path, monk
     assert not rig.live['killed'] and not rig.launches
 
 
-def test_crew_statement_and_no_standalone_handoff(tmp_path, monkeypatch):
-    rig = stand_in(tmp_path, monkeypatch)
+@pytest.mark.parametrize('refresh', [True, False])
+def test_crew_statement_and_no_standalone_handoff(tmp_path, monkeypatch, refresh):
+    rig = stand_in(tmp_path, monkeypatch, refresh=refresh)
     assert counted_reply.prepare_self(rig.seat, None) is None
     lines = ['Handoff: ord-synthetic', 'Protected work: finished', 'Handed on: none']
     store = post.Store(rig.ship.runtime)
     assert counted_reply.readiness_problem(rig.seat, store, lines, 'ord-synthetic') is None
     assert counted_reply.readiness_problem(rig.seat, store, lines[:-1], 'ord-synthetic') == counted_reply.PARTIAL
-    with pytest.raises(ShipError, match=counted_reply.STALE):
+    with pytest.raises(ShipError) as refused:
         counted_reply.prepare_self(rig.seat, lines)
+    assert str(refused.value) == (counted_reply.STALE if refresh else counted_reply.NOT_ENABLED)
+
+
+def no_self_filing(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError('a bare or refused release filed a counted self start')
+    monkeypatch.setattr(service, 'request_counted', refuse)
+
+
+@pytest.mark.parametrize('refresh', [True, False])
+@pytest.mark.parametrize('role', ['crew', 'desk'])
+@pytest.mark.parametrize('turn', ['same', 'later'])
+def test_a_bare_release_after_a_standalone_handoff_stays_ordinary(tmp_path, monkeypatch, turn, role, refresh):
+    from quarterdeck import refresh_attempts
+    rig = native_reply(tmp_path, monkeypatch, 'mixed', self_release=True, role=role, refresh=refresh)
+    rig.publish()
+    if turn == 'later':
+        rig.finish()
+        rig.later()
+        # The judge's case: the launch's self proof outlives its posting turn.
+        assert counted_reply.self_post(rig.seat) is not None
+    else:
+        assert counted_reply.self_post(rig.seat, asking=True) is not None
+    no_self_filing(monkeypatch)
+    asked = []
+
+    def ordinary(runtime, kind, **fields):
+        asked.append((kind, fields))
+        return 'synthetic ordinary answer'
+
+    monkeypatch.setattr(service, 'request', ordinary)
+    monkeypatch.setattr(service, 'alive', lambda runtime: True)
+    monkeypatch.setattr(rig.seat, 'is_working', lambda *args, **kwargs: True)
+    assert cli.cmd_fresh(cli.build_parser().parse_args(['fresh', '--release'])) == 'synthetic ordinary answer'
+    (kind, fields), = asked
+    assert kind == 'relaunch' and fields['seat'] == 'worker'
+    assert fields['release'] is True and fields['resume'] is False and 'posted_reply' not in fields
+    assert not refresh_attempts.lookup(rig.ship.runtime, 'worker')
+    assert not rig.live['killed'] and not rig.launches
+
+
+@pytest.mark.parametrize('point,lines', [('request', 'complete'), ('request', 'incomplete'), ('filing', 'complete')])
+def test_a_seat_without_refresh_refuses_the_self_route_in_fixed_words(tmp_path, monkeypatch, point, lines):
+    rig = native_reply(tmp_path, monkeypatch, 'mixed', self_release=True, refresh=point == 'filing')
+    rig.publish()
+    if lines == 'incomplete':
+        rig.lines.pop()
+    if point == 'filing':
+        # The declaration changes between the request's own check and its filing, which checks it again.
+        filing = request_queue.file_counted
+
+        def changed(runtime, data, context, **kwargs):
+            monkeypatch.setattr(rig.seat, 'spec', replace(rig.seat.spec, refresh=False))
+            return filing(runtime, data, context, **kwargs)
+
+        monkeypatch.setattr(request_queue, 'file_counted', changed)
+    else:
+        no_self_filing(monkeypatch)
+    with pytest.raises(ShipError) as refused:
+        rig.file_self(rig.lines)
+    assert str(refused.value) == counted_reply.NOT_ENABLED
+    assert not list((rig.ship.runtime / 'requests').glob('*'))
+    assert not rig.live['killed'] and not rig.launches
+
+
+def without_refresh(rig):
+    text = rig.ship.file.read_text()
+    assert text.count('refresh = true') == 1
+    rig.ship.file.write_text(text.replace('refresh = true', ''))
+
+
+@pytest.mark.parametrize('point', ['decision', 'final admission'])
+def test_a_declaration_changed_after_filing_refuses_the_self_start(tmp_path, monkeypatch, point):
+    from quarterdeck import end_proof, refresh_attempts
+    rig = native_reply(tmp_path, monkeypatch, 'mixed', self_release=True)
+    rig.publish()
+    path = ask_self(rig, monkeypatch)
+    rig.finish()
+    if point == 'decision':
+        without_refresh(rig)
+    else:
+        preflight = rig.seat._preflight_fresh
+
+        def change(launch):
+            preflight(launch)
+            without_refresh(rig)
+
+        monkeypatch.setattr(rig.seat, '_preflight_fresh', change)
+    answer = decide(rig, path, monkeypatch)
+    assert 'refused' in answer and counted_reply.NOT_ENABLED in answer
+    assert not rig.live['killed'] and not rig.launches
+    entry, = refresh_attempts.lookup(rig.ship.runtime, 'worker')
+    assert entry['phase'] == 'refused'
+    if point == 'decision':
+        assert entry.get('cause') == 'not-enabled'
+    else:
+        # The stop's own last check refuses in end_proof's words, which carry the same fixed reason.
+        assert end_proof.words(rig.seat, 'fresh', counted_reply.NOT_ENABLED, look=False).rstrip('.') in answer
 
 
 @pytest.mark.parametrize('hold', ['later', 'override', 'statement', 'publication', 'deadline', 'delivery',

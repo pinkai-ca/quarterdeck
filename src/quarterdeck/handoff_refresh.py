@@ -1394,7 +1394,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     use_records = inventory  # attempts reuse the name later; the admission keeps this exact reading
     threshold = selected is not None and selected[2]['owner'] == 'compaction'
     standalone = selected is not None and selected[2]['owner'] == 'self'
-    if not threshold and not standalone and not seat.spec.refresh:
+    # A self release takes the same declaration as the ordinary own counted route; only the threshold has its own.
+    if not threshold and not seat.spec.refresh:
         return None, 'its declaration does not set refresh = true'
     approved = getattr(acting, 'approval', None)
     if approved:

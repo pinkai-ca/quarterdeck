@@ -67,6 +67,8 @@ PARTIAL = 'the release request has incomplete readiness lines'
 MISMATCH = 'the readiness lines do not match the release request and its handoff'
 STALE = 'the self handoff is stale or its posting process and asking turn cannot be proved'
 UNFILED = 'the exact self handoff has not been filed'
+# The ordinary own counted route's own words (handoff_refresh._check), so a refusal reads as the same declaration.
+NOT_ENABLED = 'its declaration does not set refresh = true'
 
 
 def readiness_problem(seat, store, lines, identifier):
@@ -84,12 +86,23 @@ def readiness_problem(seat, store, lines, identifier):
     return None
 
 
+def enabled(seat, spec):
+    """The self start takes the declaration the ordinary own counted route takes: no seat gains it by this route."""
+    return bool(getattr(getattr(seat, 'spec', None), 'refresh', False) and getattr(spec, 'refresh', False))
+
+
 def prepare_self(seat, lines):
-    """Choose the standalone route before ordinary recovery can change a hold."""
-    proof = self_post(seat, asking=True)
-    if proof is None and lines is None and self_post(seat) is None:
+    """Choose the standalone route before ordinary recovery can change a hold.
+
+    Only readiness lines choose it. A bare release takes the ordinary own-release path, whatever self proof this
+    launch holds; lines given, even incomplete ones, stay on this route and refuse in its own words."""
+    if lines is None:
         return None
-    if not proof or not seat.ship.seat(seat.name).up:
+    spec = seat.ship.seat(seat.name)
+    if not enabled(seat, spec):
+        raise ShipError(NOT_ENABLED)
+    proof = self_post(seat, asking=True)
+    if not proof or not spec.up:
         raise ShipError(STALE)
     identifier = proof['drop']
     if why := readiness_problem(seat, post.Store(seat.ship.runtime), lines, identifier):
@@ -151,6 +164,8 @@ def self_candidate(seat, store, expected, acting):
         origin = request_queue.launch_binding(seat)
         filed = datetime.fromisoformat(bound['created_at'])
         desks = [s.name for s in ship.seats.values() if s.role == 'desk']
+        if not enabled(seat, spec):
+            return None, NOT_ENABLED  # the declaration as it reads now, before any other change is named
         if (spec != seat.ship.seat(seat.name) or not spec.up or ship.session_of(spec).human != target['human']
                 or desks != [s.name for s in seat.ship.seats.values() if s.role == 'desk']
                 or seat.session.human != target['human'] or bound['caller'] != seat.name
