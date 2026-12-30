@@ -228,9 +228,25 @@ def test_a_hold_in_force_on_a_superseded_request_still_stands(crew):
 
 # --- the ship's own request ---------------------------------------------------------------------------------------
 
+def unposted(w, intents):
+    """The saved intents not yet on file. threshold() keeps its own published request among the intents until the next
+    recover clears posted intents, so beside a withdrawal saved in the same tick that request legitimately stays saved:
+    every other intent must be exactly a request already filed (posted_only)."""
+    return [intent for intent in intents if not (w.store.dir / (compaction.decode(intent).id + '.json')).exists()]
+
+
+def posted_only(w, intents, request):
+    """Every saved intent already on file is exactly the filed REQUEST, with its saved bytes."""
+    for intent in intents:
+        message = compaction.decode(intent)
+        if (w.store.dir / (message.id + '.json')).exists():
+            assert message == request and w.store.get(message.id) == request
+
+
 def retired_open(w):
     """The ship's own threshold request, retired while still open (retire_request, called as its stale paths call it,
-    on a request no report has closed): its withdrawal saved in the journal's intents."""
+    on a request no report has closed): its withdrawal saved in the journal's intents, the one intent not yet posted;
+    any other saved intent is that request, already filed."""
     request = threshold(w)
     assert w.store.is_open(request)
     with post.admission(w.runtime, w.seat.name):
@@ -238,7 +254,8 @@ def retired_open(w):
         compaction.retire_request(w.seat, data)
         compaction.save(w.runtime, w.seat.name, data)
     data = journal(w)
-    [intent] = data['intents']
+    [intent] = unposted(w, data['intents'])
+    posted_only(w, data['intents'], request)
     notice = compaction.decode(intent)
     assert data['request'] is None and compaction.decode(data['withdrawn']) == request
     assert (notice.kind, notice.sender, notice.to, notice.re) == ('report', w.seat.name, post.SHIP, request.id)
@@ -286,7 +303,9 @@ def test_a_cut_after_saving_the_withdrawal_replays_it_by_id(crew, monkeypatch):
         return real(runtime, text, **kwargs)
     monkeypatch.setattr(compaction, 'publish', publish)
     compaction.tick(w.seat)
-    assert reports(w, request) == [] and asks(w) == [request] and journal(w)['intents'] == [intent]
+    saved = journal(w)['intents']
+    assert reports(w, request) == [] and asks(w) == [request] and unposted(w, saved) == [intent]
+    posted_only(w, saved, request)
     compaction.tick(w.seat)
     assert [m.id for m in reports(w, request)] == [notice.id] and len(asks(w)) == 2
     compaction.tick(w.seat)
