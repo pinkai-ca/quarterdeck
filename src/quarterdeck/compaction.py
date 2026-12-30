@@ -1482,9 +1482,9 @@ def _waits(seat, data, intent, word) -> bool:
 # first gate's return to waiting) writes one 'readiness-wait' line to the service's log, made from that very
 # decision's own readings: no new read, capture or proof, and no counted check the decision did not make itself. Fixed
 # fields only, each bounded and validated, with 'unknown' where a value cannot be named and 'not-evaluated' where the
-# decision never asked; never a screen's, record's or message's content, an exception's text or a new id. A line equal
-# to the seat's last one in this process is not written again, so a long wait writes one line per change, not one per
-# pass. A line that cannot be made or written changes nothing.
+# decision never asked; never a screen's, record's or message's content, an exception's text or a new id. Exactly one
+# line per saved wait decision, each written only once that decision is saved: two identical waits are two lines. A
+# line that cannot be made or written changes nothing, and nothing kept for it can change a decision.
 
 WAIT_EVENT = 'readiness-wait'
 WAIT_ROUTES = ('arm-explicit', 'arm-clearance', 'rearm', 'gate')
@@ -1494,7 +1494,6 @@ RECORD_DIMENSIONS = frozenset({'record', 'turn-unknown', 'turn-open', 'queue-unk
                                'error-unmeasured'})
 WITNESSES = {'record': 'record', 'record and screen': 'record-and-screen', 'record and its own word': 'record-and-word'}
 WINDOW_LIMIT = 10000
-_WAIT_LINES = {}  # (runtime, seat) -> its last line's fields, in this process alone: bounded by the seats
 
 
 def _release(launched) -> str:
@@ -1552,14 +1551,10 @@ def _wait_fields(seat, route, word, *, launched=None, reading=None, door=None, s
 
 
 def _emit_wait(seat, fields) -> None:
-    """Write one wait line, unless it equals the seat's last one in this process; nothing that fails here holds."""
+    """Write one saved wait decision's line; nothing that fails here holds."""
     try:
         from .servicectl import append_log
-        key = (str(seat.ship.runtime), seat.name)
-        if _WAIT_LINES.get(key) == fields:
-            return
         append_log(seat.ship.runtime, WAIT_EVENT, **fields)
-        _WAIT_LINES[key] = fields
     except Exception:
         pass
 
@@ -1573,8 +1568,11 @@ def _note_wait(seat, route, word, notes=None, **evidence) -> None:
         return
     if notes is None:
         _emit_wait(seat, fields)
-    else:
+        return
+    try:
         notes.append(fields)
+    except Exception:
+        pass
 
 
 def _at_rest(reading, screen) -> bool:
@@ -1787,7 +1785,10 @@ def _arm_locked(seat, data, record, reading, intent, bound, *, trace=None):
     screen = door.screen()
     uncertain, lift = _arm_reading(seat, data, record, reading, screen)
     if trace is not None:
-        trace.update(door=door, screen=screen, lift=lift)
+        try:
+            trace.update(door=door, screen=screen, lift=lift)
+        except Exception:
+            pass  # the wait line's bookkeeping never touches the decision
     if uncertain is not None:
         # Kept against this exact attestation, which stays unarmed, in place of the provisional reason.
         intent.pop('waiting', None)
@@ -2180,9 +2181,13 @@ def obstruction(seat, data, record, reading, *, own=None, keep=None):
     # Reuse this one decision only within the admitted gate. An ordinary empty reading needs no extra inventory.
     from functools import cache
 
+    evaluated = []  # the counted check's own value, as this gate evaluated it (for its wait line alone)
+
     @cache
     def counted():
-        return _counted_turn(seat, data, record, reading)
+        found = _counted_turn(seat, data, record, reading)
+        evaluated.append(found)
+        return found
 
     if (state.queue_error or state.queued) and not counted():
         return 'queue unknown or queued; automatic fresh held'
@@ -2246,10 +2251,12 @@ def obstruction(seat, data, record, reading, *, own=None, keep=None):
             or (screen.box != '' or screen.queued) and not counted()):
         word = settling(screen, rested=rested)
         if word is not None and (screen is None or (screen.box == '' and not screen.queued) or counted()):
-            if keep is not None:  # the first gate's own reading, for its wait line alone; the cached check, never anew
-                made = counted.cache_info().currsize > 0
-                keep.update(door=door, screen=screen, witness=witness,
-                            lift=('lifted' if counted() else 'not-lifted') if made else 'not-evaluated')
+            if keep is not None:  # the first gate's own reading, for its wait line alone: no check made for it
+                try:
+                    keep.update(door=door, screen=screen, witness=witness,
+                                lift=('lifted' if evaluated[0] else 'not-lifted') if evaluated else 'not-evaluated')
+                except Exception:
+                    pass
             return UNSETTLED.format(word=word)  # only not at rest: a clearance waits again (wait_again)
         return 'composer/queue not proved empty and idle'
     return None
