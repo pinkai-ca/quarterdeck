@@ -31,16 +31,21 @@ class Job:
     pool: object
 
 
+CHILD_ENVIRONMENT = ('HOME', 'PATH', 'LANG')
+
+
 def _start(service, pool, deadline):
     from .service import ship_file_stamp
     stamp = service.ship_stamp
     if stamp is None or stamp != ship_file_stamp(service.ship) or pool_fence.refusal(pool):
         return None
+    # The child reads the subscription's sign-in. As key_launch's child, it starts isolated (-I): neither the
+    # service's working directory nor any PYTHON* variable joins its import path, and none is passed to it.
     process = subprocess.Popen(
-        [sys.executable, '-B', '-m', allowance.__name__, str(service.ship.folder), pool.name,
+        [sys.executable, '-I', '-B', '-m', allowance.__name__, str(service.ship.folder), pool.name,
          json.dumps(stamp), str(deadline), str(os.getpid())],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env={k: os.environ[k] for k in ('HOME', 'PATH', 'PYTHONPATH', 'LANG') if k in os.environ})
+        env={k: os.environ[k] for k in CHILD_ENVIRONMENT if k in os.environ})
     return Job(process, deadline, stamp, pool)
 
 

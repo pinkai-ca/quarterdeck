@@ -6,7 +6,10 @@ from email.message import Message
 from email.utils import format_datetime
 from io import BytesIO
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -233,7 +236,7 @@ class Child:
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    state = SimpleNamespace(now=AT, children=[], events={}, logs=[])
+    state = SimpleNamespace(now=AT, children=[], events={}, logs=[], launches=[])
     ship = SimpleNamespace(file=tmp_path / 'ship.toml', folder=tmp_path, pools={'plan': Pool('plan', 'openai', tmp_path)})
     ship.file.write_text('# synthetic')
     path = tmp_path / 'ledger.sqlite'
@@ -246,7 +249,12 @@ def world(tmp_path, monkeypatch):
                                     log=lambda event, **fields: state.logs.append((event, fields)))
 
     def start(args, **kwargs):
-        name = args[5]
+        # The exact isolated launch and its whole environment, as key_launch's own tests assert its words.
+        assert args[:5] == [sys.executable, '-I', '-B', '-m', allowance.__name__]
+        assert set(kwargs['env']) <= set(usage_poll.CHILD_ENVIRONMENT) and 'PYTHONPATH' not in kwargs['env']
+        assert kwargs['env'] == {k: os.environ[k] for k in usage_poll.CHILD_ENVIRONMENT if k in os.environ}
+        state.launches.append((list(args), dict(kwargs)))
+        name = args[6]
         with Ledger.reading(path) as other:
             assert other.db.execute('SELECT error FROM usage_polls WHERE pool=?', (name,)).fetchone() == (usage_poll.PENDING,)
         child = Child()
@@ -272,6 +280,26 @@ def world(tmp_path, monkeypatch):
     restart()
     yield state
     state.svc.ledger.close()
+
+
+def test_the_child_starts_isolated_from_the_working_directory_and_python_variables(world, tmp_path, monkeypatch):
+    """The launch's own flags keep a planted package in the service's working directory or on PYTHONPATH from
+    being imported in the child that reads the sign-in. The planted package only writes a mark; the child is given a
+    spent deadline, so a real allowance module ends at once, before the ship file, the sign-in or the network."""
+    monkeypatch.setenv('PYTHONPATH', str(tmp_path / 'variable'))
+    world.tick()
+    (args, kwargs), = world.launches
+    assert 'PYTHONPATH' not in kwargs['env']
+    mark = tmp_path / 'imported'
+    for folder in ('cwd', 'variable'):
+        package = tmp_path / folder / 'quarterdeck'
+        package.mkdir(parents=True)
+        (package / '__init__.py').write_text(f'open({str(mark)!r}, "a").write({folder!r})\n')
+    environment = dict(kwargs['env'], PYTHONPATH=str(tmp_path / 'variable'))
+    child = subprocess.run([*args[:5], str(tmp_path), 'plan', '[]', '0', str(os.getpid())], cwd=tmp_path / 'cwd',
+                           env=environment, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    assert not mark.exists(), mark.read_text()
+    assert child.returncode == 0 or b'ModuleNotFoundError' in child.stderr
 
 
 def test_idle_poll_nonblocking_no_turn_or_accounting_invalidation(world):
