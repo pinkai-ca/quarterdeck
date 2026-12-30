@@ -385,7 +385,7 @@ class Command:
     def release(self):
         from . import daily_render
         self.current()
-        daily_render.release(self.runtime, self.hold, healthy=True)
+        return daily_render.release(self.runtime, self.hold, healthy=True)
 
     def wait(self, stage, ready):
         self.stage = stage
@@ -485,8 +485,8 @@ class Command:
             return unit.running and self.hardware.healthy(self.b) and self.observe() == unit
 
         self.wait('engine health', lambda: self.settled(ready))
-        self.release()
-        return f'restored: {self.b.name} healthy, deliveries released'
+        recorded = self.release()
+        return f'restored: {self.b.name} healthy, deliveries released', recorded
 
     def run(self, action, name, until=None, wait=300):
         if action not in ('start', 'end') or type(wait) is not int or not 1 <= wait <= 86400:
@@ -517,7 +517,9 @@ class Command:
                     return self.stop()
                 if not self.hold or self.hold.binding != self.b:
                     raise ShipError('no matching render hold')
-                result = self.restore()
+                result, recorded = self.restore()
+            if not recorded:
+                return result + ', deferred daily checks unreadable or not saved'
             from . import daily_render
             try:
                 daily_render.wake(ship)

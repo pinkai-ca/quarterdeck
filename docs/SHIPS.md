@@ -339,6 +339,7 @@ Delivery stays on hold until the engine is healthy.
 If a program can use only that engine for its nightly check, the report says the model is lent to a
 render. Once the engine returns healthy, the ship tries that check once and sends the desk a separate
 result. A direct `qd check` gives the same note while the card is lent. Only the nightly job queues a check.
+If the pending check file cannot be read or saved, the return command warns about it and still releases delivery once the engine is healthy.
 If the declaration changed, restore the original binding first. An unreadable
 hold needs Operations to restore a verified record. Never delete a hold to
 resume work or submit waiting orders again.

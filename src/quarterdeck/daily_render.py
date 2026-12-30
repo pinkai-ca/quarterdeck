@@ -73,18 +73,26 @@ def defer(origin, program, day):
         return True
 
 
-def release(runtime, hold, *, healthy):
+def release(runtime, hold, *, healthy) -> bool:
     """Record the positive health event before dropping the hold. A failed drain has no such event."""
     with _lock(runtime):
         if render_lend.read(runtime) != hold:
             raise ship.ShipError('render hold changed')
-        rows = _load(runtime)
-        generation = _generation(hold)
-        updated = [replace(row, ready=True) if row.generation == generation else row
-                   for row in rows if healthy or row.generation != generation]
-        if updated != rows:
-            _save(runtime, updated)
+        recorded = True
+        try:
+            rows = _load(runtime)
+            generation = _generation(hold)
+            updated = [replace(row, ready=True) if row.generation == generation else row
+                       for row in rows if healthy or row.generation != generation]
+            if updated != rows:
+                _save(runtime, updated)
+        except (ship.ShipError, OSError):
+            # A damaged nightly queue cannot prolong a card hold or prove a check due.
+            recorded = False
+        if render_lend.read(runtime) != hold:
+            raise ship.ShipError('render hold changed')
         (runtime / render_lend.FILE).unlink()
+        return recorded
 
 
 def _claim(runtime):

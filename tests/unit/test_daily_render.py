@@ -188,3 +188,13 @@ def test_abandoned_drain_does_not_authorize_a_check(world):
         world.start(wait=1)
     assert world.state() is None and not daily_render._load(world.ship.runtime)
     assert not world.calls
+
+
+def test_unreadable_pending_queue_never_holds_delivery_or_authorizes_a_launch(world):
+    world.start()
+    assert daily_live.one(world.ship, 'pi', NOW.date()).not_tested == check.LENT
+    queue = world.ship.runtime / daily_render.FILE
+    queue.write_text('incomplete')
+    result = world.end()
+    assert result.startswith('restored:') and 'deferred daily checks unreadable or not saved' in result
+    assert world.state() is None and queue.read_text() == 'incomplete' and not world.calls
