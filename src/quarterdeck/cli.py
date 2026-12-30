@@ -2538,6 +2538,8 @@ def cmd_service(args: argparse.Namespace) -> str | None:
     # Recovery/exec precedes construction (and therefore the ledger and service lock).
     install.bootstrap_service(ship, ['--ship', str(ship.folder), 'service'])
     running = service.Service(ship, Tmux.for_ship(ship))
+    if getattr(args, 'standalone', False):
+        running.arm_stop_trace = True  # not a service embedded in another interpreter
     try:
         running.run()
     except SystemExit as stopped:

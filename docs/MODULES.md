@@ -77,6 +77,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `sandbox.py` | the bubblewrap jail around a sandboxed seat's program |
 | `servicectl.py` | the service's heartbeat, lock, start (in a systemd scope of its own, from a declared environment), stop and requests |
 | `stop_record.py` | the stop caller’s lock and exit timings, leader ticks and pre-signal log reference, published once per stop |
+| `stop_trace.py` | one traceback armed at the standalone service's last unwind, while its lock is still held; the stop caller removes only that empty file after the owner is confirmed dead |
 | `service_processes.py` | re-read a service's private process scope after its owner has released the lock |
 | `ship_locks.py` | the ship's lock files, all under runtime/locks where every jail hides them, and the one bounded wait for each |
 | `tmux.py` | the only module that runs tmux |
