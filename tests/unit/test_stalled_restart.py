@@ -292,7 +292,7 @@ def test_a_question_waiting_for_a_person_is_not_a_stalled_turn(world):
 @pytest.mark.parametrize('change, words', [
     (lambda w: setattr(w, 'state', replace(w.state, progress_sequence=8)), 'a newer step'),
     (lambda w: setattr(w, 'state', replace(w.state, progress_at=w.state.progress_at + timedelta(seconds=5),
-                                           progress_sequence=8)), 'a newer step'),
+                                           progress_sequence=8)), 'its turn made a step 895 s ago'),  # its own reason
     (lambda w: setattr(w, 'state', replace(w.state, conversation='conv-2')), 'a newer step'),
     (lambda w: setattr(w, 'state', replace(w.state, turns=4)), 'a newer step'),
     (lambda w: setattr(w, 'intent', dict(resume=False, target=None, destination={})), 'not a resume of its joined'),

@@ -1837,6 +1837,8 @@ class Service:
         from . import desk_hearing
         if not desk_hearing.is_person(seat):
             return
+        if not desk_hearing.is_desk(seat) and getattr(seat, 'trusted', None) is None:
+            return  # an office seat's observation keeps its trusted record; a seat object with none keeps no absence
         try:
             desk_hearing.observe(seat)
         except ship_locks.Busy:
