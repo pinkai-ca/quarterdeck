@@ -37,7 +37,7 @@ def _entry_differs(entry, expected):
     return next((word for key, word in ENTRY if entry.get(key) != expected.get(key)), 'owner')
 
 
-def _note(index, fd, note, slot, own, expected, other):
+def _note(index, fd, note, slot, own, expected, other, signing_seats):
     """(None, None) for a stale note on a free slot; (condition, None) for the first condition it fails, or
     (condition, OTHER) when it fails by differing from the peer an earlier slot proved; (None, (identity, entry)) for
     a proved holder."""
@@ -46,9 +46,11 @@ def _note(index, fd, note, slot, own, expected, other):
     owner = layout._slot_owner(pid)
     if not held and fd not in slot.held and pid not in expected and (held is False or owner is None):
         return None, None  # a stale note on a free slot
-    stamp = note['admitted']
     if not held or not owner or note.get('owner') != owner or owner['boot'] != own['boot']:
         return 'owner', None
+    if note.get('seat') in signing_seats:
+        return 'seat', None  # a proved signing run; it is never admitted, so its note has no admission time
+    stamp = note.get('admitted')
     if note['verb'] != 'run':
         return 'run', None
     if owner['pidns'] != own['pidns']:
@@ -138,7 +140,7 @@ def peer(slot, own, signing_seats):
             if not raw and fd not in slot.held:
                 continue
             note = json.loads(raw)
-            condition, found = _note(index, fd, note, slot, own, expected, other)
+            condition, found = _note(index, fd, note, slot, own, expected, other, signing_seats)
         except Exception:  # noqa: BLE001 - a note that cannot be read is named, never quoted
             condition, found = 'unreadable', None
         if condition:

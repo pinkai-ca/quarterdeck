@@ -180,6 +180,48 @@ def test_unproved_peer_holds(end, bad, condition):
     assert 'Not A Seat!' not in json.dumps(end.result) and 'not-a-run' not in json.dumps(end.result)
 
 
+def signing_note(index, pid, slots=1, lane='whole'):
+    """A signing run's slot note in the shape Slot.describe writes: only a builder run is admitted, so it has no
+    admission time."""
+    return dict(verb='run', run=PEER, change=None, seat='signer', lane=lane, owner=OTHER, slot=index, slots=slots,
+                pid=pid, since='2030-01-01T01:01:01+0000')
+
+
+def write_slot(end, index, note):
+    fd = end.slot.fds[index - 1]
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, json.dumps(note).encode(), 0)
+
+
+@pytest.mark.parametrize('lane', ['whole', 'targets'])
+@pytest.mark.parametrize('indices', [(3,), (3, 4)])
+def test_a_proved_signing_run_is_named_by_its_seat(end, indices, lane):
+    """A held slot whose live owner is a signing run is named 'seat', with its run and seat, never 'unreadable'."""
+    for index in indices:
+        end.peer(index, 200001)  # its live owner and its held lock
+        write_slot(end, index, signing_note(index, 200001, len(indices), lane))
+    audit = end.finish()
+    assert 'slot owners unproved' in audit['failures'] and audit['verdict'] == 'held'
+    assert audit['unproved_slots'] == slots(*[(index, 'seat', PEER, 'signer') for index in indices])
+
+
+@pytest.mark.parametrize('owner_alive', [False, True])
+def test_a_stale_signing_note_on_a_free_slot_is_never_attributed(end, owner_alive):
+    if owner_alive:
+        end.peer(3, 200001)
+        end.locks.discard(builder_checks._key(end.slot.fds[2]))  # its owner runs, but holds no lock on the slot
+    write_slot(end, 3, signing_note(3, 200001))
+    audit = end.finish()
+    assert audit['verdict'] == 'clear' and audit['failures'] == [] and audit['unproved_slots'] == []
+
+
+def test_a_held_signing_note_without_a_live_owner_is_named_by_owner(end):
+    end.locks.add(builder_checks._key(end.slot.fds[2]))
+    write_slot(end, 3, signing_note(3, 200001))
+    audit = end.finish()
+    assert audit['verdict'] == 'held' and audit['unproved_slots'] == slots((3, 'owner', PEER, 'signer'))
+
+
 def test_two_slots_of_one_peer_are_one_exemption(end):
     end.peer(index=3, slots=2, lane='fast')
     end.peer(index=4, slots=2, lane='fast')
