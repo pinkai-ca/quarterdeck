@@ -7,7 +7,7 @@ uses the interpreter's own watchdog, which writes without Python. Nothing here s
 waits, joins or cancels it. The file object stays referenced so the descriptor stays open through
 teardown. A process that ends before the second leaves the file empty. Only the stop caller, after it
 has confirmed the owner dead, removes that empty regular file, and it does so without opening
-the name. This module never unlinks. Any failure is ignored.
+the name. The service never unlinks. Any failure is ignored.
 """
 
 import os
