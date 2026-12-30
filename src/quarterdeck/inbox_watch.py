@@ -6,8 +6,9 @@ Old or incomplete registrations grant no idle exception.
 """
 
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -166,6 +167,91 @@ def accepted_prints(seat, launched, attempts, candidates):
                 and all(one.seat == name and registered <= one.when for one in batch)
                 and _read_evidence(path) == raw and launch(runtime, name) == source):
             yield batch, proof, raw
+
+
+RECENT_DELIVERY = timedelta(seconds=30)  # a sender's note may say a watch delivered this recently (recent_delivery)
+RECENT_MEMBERS = 64  # one generation prints one batch: a larger evidence folder proves nothing here
+
+
+def _bounded_names(folder, cap):
+    """At most cap real *.json names in one evidence folder, listed without reading past cap + 1 entries; None for
+    more, for a link anywhere, or when it cannot be opened. The folder itself is never followed through a link."""
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with os.scandir(descriptor) as entries:
+            found = list(islice(entries, cap + 1))
+    finally:
+        os.close(descriptor)
+    if len(found) > cap:
+        return None
+    names = []
+    for entry in found:
+        if not entry.name.endswith('.json'):
+            continue
+        if not entry.is_file(follow_symlinks=False):
+            return None
+        names.append(entry.name)
+    return sorted(names)
+
+
+def recent_delivery(seat, generation, now):
+    """The time of the accepted print of this seat's current watch generation on its current launch, when it is less
+    than RECENT_DELIVERY old (0 <= age < bound), for a sender's note alone; None in every other case.
+
+    One generation, by exact names: its offered registration, its own evidence folder (bounded before anything is
+    read) and each member's attempt. Never another generation or launch, never a listing of the attempts or of the
+    evidence root, and nothing unknown, missing, malformed or ahead of now. The generation and the launch are read
+    again at the end and must be the same. The time is the newest member attempt's own time, taken just before the
+    print: never later than the delivery."""
+    from . import watch_marker_retirement
+    if not _hex(generation, 32):
+        return None
+    runtime, name = seat.ship.runtime, seat.name
+    try:
+        launched = seat.launched()
+        source = launch(runtime, name)
+        if launched is None or source is None or (source[0], source[3]['launch_pane'], source[3]['launch_at']) != (
+                launched.pid, launched.pane, launched.at):
+            return None
+        _, offered = watch_marker_retirement._names(generation)
+        try:
+            raw = _read_evidence(runtime / 'post' / 'attempts' / offered)
+        except FileNotFoundError:
+            raw = _read_evidence(watch_marker_retirement.archive(runtime) / offered)
+        if (raw['seat'] != name or raw['generation'] != generation or raw['launch'] != source[2]
+                or any(raw[key] != value for key, value in source[3].items())):
+            return None
+        registered = datetime.fromisoformat(raw['watch'].split()[1])
+        if registered < source[1]:
+            return None
+        folder = _evidence_folder(runtime, generation)
+        names = _bounded_names(folder, RECENT_MEMBERS)
+        if not names:
+            return None  # no proof: missing, empty, too large or linked
+        batch, proof = [], None
+        for filename in names:
+            evidence = _read_evidence(folder / filename)
+            location = post.attempt_path(runtime, filename)
+            attempt = post.Attempt(**json.loads(post_dir.read_text(location)), path=location)
+            candidate = evidence.get('print') if isinstance(evidence, dict) else None
+            if (attempt.result != 'watch' or attempt.seat != name or attempt.when < registered
+                    or not valid_print(candidate, generation)
+                    or evidence != _evidence(attempt, generation, candidate)
+                    or (proof is not None and candidate != proof)):
+                return None
+            batch.append(attempt)
+            proof = candidate
+        if proof is None or proof['batch'] != batch_digest(attempt.path.name for attempt in batch):
+            return None
+        delivered = max(attempt.when for attempt in batch)
+        if not timedelta(0) <= now - delivered < RECENT_DELIVERY:
+            return None
+        again = post.watch_reading(runtime, name)
+        if again.armed is not False or again.generation != generation or launch(runtime, name) != source:
+            return None  # the generation or the launch moved while it was read
+        return delivered
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ShipError, RecursionError):
+        return None
 
 
 def process(pid):

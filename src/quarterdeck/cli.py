@@ -2467,7 +2467,7 @@ def _post_view_restricted(ship: shipmod.Ship) -> bool:
     return launched is None or sandbox.seats_hidden(launched.argv) is not False
 
 
-def delivery_note(ship: shipmod.Ship, to: str) -> str:
+def delivery_note(ship: shipmod.Ship, to: str, *, now=None) -> str:
     if to in getattr(ship, 'forward', {}):
         return f'forwarded to {ship.forward[to]}; waiting for the addressee ship to fetch it'
     if to not in ship.seats:
@@ -2479,11 +2479,18 @@ def delivery_note(ship: shipmod.Ship, to: str) -> str:
     try:
         seat = seat_of(ship, to)
         if seat.session.human:
-            armed = post.watch_armed(ship.runtime, to)
+            reading = post.watch_reading(ship.runtime, to)
             from . import inbox_watch
             if conflict := inbox_watch.conflict(seat):
                 return f"{conflict} on {to}; waits in the inbox"
-            return "watch armed, prints it" if armed else f"no watch armed on {to}; waits in the inbox"
+            if reading.armed is True:
+                return "watch armed, prints it"
+            if reading.armed is None:
+                return f"watch state unknown on {to}; waits in the inbox"
+            # Between a watch's delivery and its next registration: a fact about the delivery, no promise of a rearm.
+            if inbox_watch.recent_delivery(seat, reading.generation, post.now() if now is None else now):
+                return f"recent watch delivery on {to}; waits in the inbox"
+            return f"no watch armed on {to}; waits in the inbox"
         up = seat.is_up
     except TmuxError:
         return "the service handles delivery; tmux is out of reach from here"
