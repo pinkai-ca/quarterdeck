@@ -962,14 +962,14 @@ def _newest(messages):
     return max(messages, key=lambda message: (message.at, message.id), default=None)
 
 
-def _stands(store, seat, data, request, state) -> str | None:
+def _stands(store, seat, data, request, state_of) -> str | None:
     """Why REQUEST stands for the seat's current launch, or None. Its newest word to ship decides first: a 'Not
     ready' closes it and declines any handoff on it. Open (no report of the seat's closes it), it stands, a self-handoff
     posted before its report included. Closed, it stands while an open self-handoff of the seat's replies to it that is
     neither spent (the journal's used) nor proved stale by a later turn after its newest report on it, or after the
-    handoff itself before any report (later_turn, the proof refused_then_stale and clearance_still_proved read). An
-    unreadable record proves nothing stale. A threshold request this journal retired never stands by a handoff: a
-    reply to it never counts again."""
+    handoff itself before any report (later_turn, the proof refused_then_stale and clearance_still_proved read). The
+    record (STATE_OF) is read only there, and an unreadable one proves nothing stale. A threshold request this journal
+    retired never stands by a handoff: a reply to it never counts again."""
     from .handoff_refresh import NOT_READY
     replies = store.replies(request)
     words = [reply for reply in replies if (reply.kind, reply.sender, reply.to) == ('report', seat.name, post.SHIP)]
@@ -984,7 +984,7 @@ def _stands(store, seat, data, request, state) -> str | None:
                 or handoff.at < request.at or handoff.id in data['used'] or not open_self_handoff(store, seat.name, handoff)):
             continue
         after = [word for word in words if word.at >= handoff.at]
-        if state is not None and later_turn(state, (after[-1] if after else handoff).at):
+        if (state := state_of()) is not None and later_turn(state, (after[-1] if after else handoff).at):
             continue
         return STANDING_HANDOFF.format(handoff=handoff.id)
     return None
@@ -998,19 +998,35 @@ def standing_request(store, seat, launched, data, *, state=None, exclude=None):
     replacing itself (renew_not_ready), never stands here, though it still supersedes older ones. A newer request
     supersedes an older one as each family's own reader has it: of the systems seats' requests only the newest general
     refresh request counts, and none where that is another seat's (handoff_refresh.current_refresh_request, as
-    requested_start.request reads it; the ship's own never supersede it); of the ship's own only its newest. Each counted one stands by _stands. Whatever supersession says, a request named
-    by the seat's delivery hold in force (delivery_hold.in_force: holding or taken, current, usable, its handoff
-    published) stands until that hold ends by its own rule; a hold cancelled, expired or otherwise ended, or one that
-    cannot be read, holds nothing here. Of those that stand, the newest is named. Nothing is adopted, armed, counted
-    or closed here."""
+    requested_start.request reads it; the ship's own never supersede it); of the ship's own, the newest of each of its
+    two (handoff_refresh.ship_request: the threshold request, the compaction journal's, and the record-size request,
+    fresh_handoff's), since neither replaces the other. Each counted one stands by _stands. Whatever supersession says,
+    a request named by the seat's delivery hold in force (delivery_hold.in_force: holding or taken, current, usable,
+    its handoff published) stands until that hold ends by its own rule; a hold cancelled, expired or otherwise ended,
+    or one that cannot be read, holds nothing here. Of those that stand, the newest is named. Nothing is adopted,
+    armed, counted or closed here.
+
+    STATE is the seat's record state, or a callable that reads it, called at most once and only where a handoff's
+    staleness decides (fresh_handoff passes one, so that a publication with nothing to weigh reads no record). The
+    reading is bounded: one listing of the messages to the seat (as fresh_handoff._later_request reads it), filtered to
+    this launch and the one form, then at most three counted requests and the one the hold names, each by its own
+    replies."""
     from . import delivery_hold, handoff_refresh
+    memo = []
+
+    def state_of():
+        if not memo:
+            memo.append(state() if callable(state) else state)
+        return memo[0]
     candidates = _candidates(store, seat, launched)
     newest = handoff_refresh.current_refresh_request(store, seat.name, launched)
-    ship = _newest(message for message in candidates.values() if message.sender == post.SHIP)
-    counted = [request for request in (newest, ship)
+    ships = [_newest(message for message in candidates.values()
+                     if message.sender == post.SHIP and handoff_refresh.ship_request(message) == kind)
+             for kind in ('threshold', 'record-size')]
+    counted = [request for request in (newest, *ships)
                if request is not None and request.id in candidates and request.id != exclude]
     found = [(request, STANDING.format(request=request.id, sender=request.sender, why=why))
-             for request in counted if (why := _stands(store, seat, data, request, state)) is not None]
+             for request in counted if (why := _stands(store, seat, data, request, state_of)) is not None]
     held = delivery_hold.in_force(seat.ship.runtime, store, seat.name)
     if held is not None and held['request'] in candidates and held['request'] != exclude:
         request = candidates[held['request']]
@@ -1062,8 +1078,9 @@ def threshold(seat, data, *, again=False, reading=None, exclude=None):
         if data['intents']:
             recover(runtime, data, seat.name)  # a withdrawal saved earlier, published once by its id
         launched = seat.launched()
+        from .handoff_refresh import ship_request
         own = _newest(message for message in _candidates(store, seat, launched).values()
-                      if message.sender == post.SHIP)
+                      if message.sender == post.SHIP and ship_request(message) == 'threshold')
         if own is not None and own.id != exclude and _retired(data, own) and _withdraw(seat, data, own):
             save(runtime, seat.name, data)  # saved before its post, so that a cut replays this same id
             recover(runtime, data, seat.name)

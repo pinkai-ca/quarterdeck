@@ -261,6 +261,14 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                 if who and who not in data['callers']:
                     data['callers'].append(who)
                 if not stopped and not immediate:
+                    if not current and record_size and pool is None and not restart:
+                        # The new record-size request, under the post every request to the seat is published under:
+                        # never while another request for its handoff stands. Nothing is saved; the growth reading
+                        # asks again on its next sample while its forecast stands (record_growth._finish).
+                        if (standing := _standing(store, seat, launched)) is not None:
+                            if service is not None:
+                                service.log('fresh-handoff', seat=name, held=standing[0].id)
+                            return FreshHandoffResult('held', _held_words(name, standing))
                     if not current:
                         body, subject = _request_form(reason, record=record_size)
                         data['order'] = store.prepare('order', post.SHIP, name, body, subject=subject).to_json()
@@ -272,6 +280,10 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                             data.pop('return_from', None)  # an explicit pool choice takes over
                         if not current:
                             _clear_move_alarm(runtime, name)
+                    if current and (standing := _unposted_standing(store, seat, data, launched)) is not None:
+                        # Its saved request not yet on file, and another stands now: not posted over it. The pass
+                        # (_tick) settles the stage in that request's favour (_give_way_unposted).
+                        return FreshHandoffResult('held', _held_words(name, standing))
                     save(runtime, name, data)  # publish the intent before the immutable post
                     order = _publish_order(store, data)
                     disposition = 'already-staged' if current else 'staged'
@@ -697,6 +709,60 @@ def _later_request(store, seat, order, launched):
     return max(found, key=lambda message: (message.at, message.id), default=None)
 
 
+HELD = ('{name}: its record-size handoff request is not posted while another request for its handoff stands: '
+        '{reason}')
+
+
+def _record_state(seat):
+    """The seat's record state for a staleness proof, or None where it cannot be read (nothing is then proved stale)."""
+    try:
+        return idle.reading(seat).state
+    except (OSError, ValueError, ShipError):
+        return None
+
+
+def _standing(store, seat, launched, *, exclude=None):
+    """The one shared reading (compaction.standing_request) of a request for the seat's handoff that stands for its
+    current launch, under the seat's post admission (its caller's): (request, reason) or None. The compaction journal
+    gives its spent handoffs and retired requests; one that cannot be read gives none, so that more stands, never less.
+    The record is read only where a handoff's staleness decides."""
+    try:
+        journal = compaction.load(seat.ship.runtime, seat.name) or compaction.new()
+    except ShipError:
+        journal = compaction.new()
+    return compaction.standing_request(store, seat, launched, journal, state=lambda: _record_state(seat),
+                                       exclude=exclude)
+
+
+def _held_words(name, standing):
+    return HELD.format(name=name, reason=standing[1])
+
+
+def _unposted_standing(store, seat, data, launched):
+    """For a record-size stage whose saved request is not yet on file (a cut between its save and its post): the
+    request for the seat's handoff that stands now (_standing), or None. A request on file, or any other stage, is
+    None: only that one publication is weighed here."""
+    if not record_size(data):
+        return None
+    order = compaction.decode(data['order'])
+    if post_dir.exists(store.dir / (order.id + '.json')):
+        return None
+    return _standing(store, seat, launched)
+
+
+def _give_way_unposted(service, seat, data, standing) -> None:
+    """A record-size stage whose saved request was never posted gives way to the request that stands now, as a posted
+    stage with no report gives way to a later request (_yield): settled as superseded with the request it yielded to,
+    under the seat's lifecycle claim and post admission, with no report, since nothing of it was posted to close, and
+    its saved request is never posted. It holds the seat no longer (handoff_refresh.lifecycle_hold reads an active
+    stage), so the standing request's own start is not held by it."""
+    request, reason = standing
+    data.update(phase='superseded', yielded_to=request.id)
+    save(seat.ship.runtime, seat.name, data)
+    service.log('fresh-handoff', seat=seat.name, yielded_to=request.id, unposted=compaction.decode(data['order']).id,
+                why=reason)
+
+
 def _publish_yield(store, data) -> None:
     """The closing report a yielding stage prepared and saved before anything was posted, published once by its own id:
     one already on file is only compared."""
@@ -733,9 +799,15 @@ def _ask_again(service, seat, data, why, *, stale=False):
     """Ask the seat again for its handoff after its 'Not ready', or (STALE) after the handoff it reported went stale,
     under its post admission (the caller's): a new order of the same request, saved before its immutable post as the
     first ask is, which replaces the closed one on the waiting claim. Its pin, callers, pool and every other part of
-    the claim stay as they are. A stale ask never says the seat reported protected work open."""
+    the claim stay as they are. A stale ask never says the seat reported protected work open. A record-size request is
+    never asked again while another request for the seat's handoff stands, older or newer (_standing, the request it
+    replaces aside), read before anything is saved: the stage gives way to it (_yield), as it gives way to a later
+    request, and None is returned."""
     runtime, name = seat.ship.runtime, seat.name
     asked = compaction.decode(data['order'])  # asked again in the form it was first asked in
+    if record_size(data) and (standing := _standing(service.store, seat, seat.launched(), exclude=asked.id)) is not None:
+        _yield(service, seat, data, asked, standing[0])
+        return None
     body, subject = _request_form(data['reason'], record=_one_form(asked), again=True, stale=stale)
     order = service.store.prepare('order', post.SHIP, name, body, subject=subject)
     data['order'] = order.to_json()
@@ -971,6 +1043,9 @@ def _tick(service, seat):
             return
         with post.admission(runtime, name):
             if not _can_prepare(seat):
+                return
+            if (standing := _unposted_standing(service.store, seat, data, launched)) is not None:
+                _give_way_unposted(service, seat, data, standing)  # its saved request is never posted over another
                 return
             order = _publish_order(service.store, data)
             pool = data.get('pool')
