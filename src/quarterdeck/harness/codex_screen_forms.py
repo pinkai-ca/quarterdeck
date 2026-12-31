@@ -100,6 +100,15 @@ def crew_working_holds(screen, version) -> bool:
     return version == BACKGROUND_180_VERSION and type(screen) is Screen and screen.working is True
 
 
+def crew_turn_holds(screen, version) -> bool:
+    """Whether a crew seat's screen of this release defers to its record's open turn before anything is typed: the
+    plain composer of 0.180.0 (type Screen, never a FramedScreen or another capture), its box read or unread, and
+    whatever working sign the frame shows. A frame can miss the working sign while the turn runs, and a delivery pasted
+    on such a frame was left in the box; so the record is read first (law: record-first) and the screen second
+    (Door.record_turn_holds)."""
+    return version == BACKGROUND_180_VERSION and type(screen) is Screen
+
+
 @dataclass(frozen=True)
 class PlainRestCapture(Screen):
     """A plain, empty, not-working composer the Door captured from a pane of exactly the measured geometry, in a

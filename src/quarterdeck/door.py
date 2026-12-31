@@ -37,8 +37,8 @@ from pathlib import Path
 from . import durable, ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
 from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rules, complete_box_wrap_slack,
-                                   activity_unseen_reader, crew_composer_reader, crew_working_hold, first_composer_reader,
-                                   held_box_wrap_rule, known_holds,
+                                   activity_unseen_reader, crew_composer_reader, crew_turn_hold, crew_working_hold,
+                                   first_composer_reader, held_box_wrap_rule, known_holds,
                                    persistent_screen_queue, plain_capture_reader, provider_wait_reader, screen_forms,
                                    startup_animation_reader)
 from .harness.types import _cells, held_box_matches
@@ -169,6 +169,10 @@ def echoed(echo: str, wanted: str) -> bool:
         return len(flat) > 1 and wanted.startswith(flat[:-1].rstrip())
     return flat == wanted
 
+
+# The diagnostic of a 'working, program does not queue' hold that the record decided, not the screen
+# (Door.record_turn_holds).
+RECORD_TURN = "its record shows the turn open"
 
 # A withholding's named hold that can clear with no change on the screen: a recorded turn failure
 # (turn_failure.obstruction).
@@ -698,9 +702,9 @@ class Door:
         wait = screen.launch_key if isinstance(screen, ProviderWaitScreen) else None
         base = self._base_reading(screen)
         if (admitted := self.unread_admission(screen, base)) is not None:
-            return admitted
+            return self._record_first(admitted, screen)
         if (admitted := self.unseen_admission(screen, base)) is not None:
-            return admitted
+            return self._record_first(admitted, screen)
         reading = replace(base, diagnostic=self.pane_obstruction() or "", provider_wait=wait)
         display, reason = self.pane_diagnostic(screen)
         if display or reason:
@@ -710,7 +714,55 @@ class Door:
             elif reading.diagnostic and getattr(self.harness, 'minimum_pane_heights', {}):
                 display = 'input box needs a taller pane'
             reading = replace(reading, diagnostic=diagnostic, display_reason=display)
+        return self._record_first(reading, screen)
+
+    def _record_first(self, reading: Reading, screen: Screen | None) -> Reading:
+        """READING, unless it would admit and the record shows this launch's turn open (record_turn_holds): then the
+        door's 'working, program does not queue' hold, for time, named by its diagnostic. Every hold before it
+        stands."""
+        if reading.open and self.record_turn_holds(screen):
+            return Reading(False, "working, program does not queue", "time", working=True, diagnostic=RECORD_TURN)
         return reading
+
+    def record_turn_holds(self, screen: Screen | None) -> bool:
+        """The record read first (law: record-first): a crew seat (never a person's session, a waking line or a hand)
+        on a release whose screen defers to its record (capabilities.crew_turn_hold), on a launch that resumed nothing,
+        whose retained record, joined to this very launch (closed_witness), began at or after the launch, so that every
+        turn in it is this launch's, and shows a turn open by the program's own reader (task_started with no
+        task_complete or turn_aborted after it). The launch and the record are read again after the record and must be
+        those read before it, unchanged. The reader's state names no start for an open turn, so on a resumed launch
+        nothing here proves that the open turn's task_started is this launch's: a resumed launch is no hold here.
+        Anything unproved (a resumed launch, no joined record, a record that cannot be read or that began before the
+        launch, a changing record) is no hold here, and the screen route decides as before; nothing here ever reads as
+        idle."""
+        if (screen is None or not self.witnessing()
+                or getattr(getattr(self.seat, 'spec', None), 'role', None) == 'hand'):
+            return False
+        try:
+            launched = self.seat.launched()
+            version = getattr(launched, 'version', None) if launched is not None else None
+            if not (isinstance(version, str) and crew_turn_hold(self.harness.name, version, screen)):
+                return False
+            witness = self.closed_witness()
+            if witness is None or witness[0] != (launched.pane, launched.pid, launched.at, launched.version):
+                return False
+            pane = self.captured_pane
+            if pane is not None and (getattr(pane, 'id', None), getattr(pane, 'pid', None)) != (launched.pane,
+                                                                                                launched.pid):
+                return False
+            if launched.resume is not None:
+                return False
+            path = Path(witness[1])
+            when, first = launched.when, self.harness.first_timestamp(path)
+            if (when.utcoffset() is None or not isinstance(first, datetime) or first.utcoffset() is None
+                    or first < when):
+                return False
+            state = self.harness.state(path)
+            if state is None or state.turn_open is not True:
+                return False
+            return self.closed_witness() == witness and self.seat.launched() == launched
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
 
     def unread_admission(self, screen: Screen | None, base: Reading) -> Reading | None:
         """A crew seat's screen the door cannot read does not stop it: it is typed into and confirmed by the record

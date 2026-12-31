@@ -74,6 +74,16 @@ def crew_working_hold(harness: str, version: str, screen) -> bool:
     return False
 
 
+def crew_turn_hold(harness: str, version: str, screen) -> bool:
+    """Whether a crew seat's SCREEN on this release defers to an open turn in its record before anything is typed
+    (codex_screen_forms.crew_turn_holds): the Door reads the record first there (Door.record_turn_holds). False for
+    every other program."""
+    if harness == "codex":
+        from .codex_screen_forms import crew_turn_holds
+        return crew_turn_holds(screen, version)
+    return False
+
+
 def first_composer_reader(harness: str, version: str):
     """An optional first-input form and the native evidence needed on both sides of its capture."""
     if harness == "codex" and version == "0.180.0":
