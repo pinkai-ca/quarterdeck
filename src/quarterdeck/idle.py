@@ -234,8 +234,10 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
         if version is None or version not in getattr(seat.harness, 'background_versions', ()):
             _tell(observe, 'skip', reason='version')
             return state, hold, None
+        door = None
         if screen is None:
-            screen = Door(seat).screen()
+            door = Door(seat)
+            screen = door.screen()
     except (OSError, TmuxError):
         # The capture goes through the tmux wrapper: a pane gone between the check and the capture, a server that
         # does not answer or a line it cannot parse is that wrapper's own error. It never leaves the proof and it
@@ -252,7 +254,11 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
         # A measured plain, empty rest the adapter reads only with the record beside it (capabilities), never from
         # the screen alone: the record must show everything else at rest, its last input completed included.
         from .harness.capabilities import plain_rest_reader
-        if (plain := plain_rest_reader(getattr(seat.harness, 'name', None))) is not None:
+        if not own_watch_only and door is not None and getattr(door, 'crew_rest', None) == (launched, state):
+            # Neither a saved screen nor a different (including queue-lifted) state can reuse a census.
+            names = ()
+            _tell(observe, 'plain-rest', names=names)
+        elif (plain := plain_rest_reader(getattr(seat.harness, 'name', None))) is not None:
             names = plain(screen, state, version, launched)
             _tell(observe, 'plain-rest', names=names)
     if names is None:

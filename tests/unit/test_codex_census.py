@@ -1,0 +1,315 @@
+"""Generated plain screens, native turns and process trees. No live process or pane reads."""
+
+from dataclasses import replace
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import compaction, handoff_refresh, idle, post, provenance
+from quarterdeck.door import Door
+from quarterdeck.harness import codex, codex_census as census, codex_screen_forms as forms
+from quarterdeck.harness.types import ActiveTool, Screen
+from tests.compaction_shapes import AT
+from .test_crew_ready_at_break import answered, asked, crew, filed, posted, threshold  # noqa: F401
+
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+SIZES = [(318, 71), (319, 77)]
+HZ = os.sysconf('SC_CLK_TCK')
+
+
+def frame(size, count=0):
+    width, height = size
+    p = height - 4
+    rows = [' '] * height
+    rows[p] = '› ' + codex.PLACEHOLDER
+    rows[-1] = codex.UNFRAMED_FOOTER.ljust(width - 25) + '⚠ 1 warning · v2 in view'
+    if count is None:  # before input
+        rows[p-3] = '  ' + 'x' * 17
+        rows[-2] = '  GPT-6.3 Astra high · ~/'.ljust(86, 'x')
+        start = p-1
+    else:
+        rows[16:19] = ['▸ Worked for 21s • 1:27 PM', ' ', '• Synthetic done']
+        rows[p-11] = ' ' * 19
+        rows[p-3] = forms.BACKGROUND_180_COUNTS.get(count, '')
+        rows[-2] = '  GPT-6.3 Astra high · ~/generated · '.ljust(109, 'x')
+        start = p-9
+    for i in range(start, height-1):
+        rows[i] = rows[i].ljust(width)
+    return '\n'.join(rows) + '\n'
+
+
+def process(root, pid, ppid, tick, image=None):
+    folder = root / str(pid)
+    task = folder / 'task' / str(pid)
+    task.mkdir(parents=True, exist_ok=True)
+    (folder / 'stat').write_text(f'{pid} (generated) S {ppid} ' + '0 ' * 17 + str(tick))
+    (task / 'children').write_text('')
+    if image:
+        (folder / 'exe').symlink_to(image)
+
+
+def thread(root, pid, tid, children=''):
+    path = root / str(pid) / 'task' / str(tid)
+    path.mkdir(exist_ok=True)
+    (path / 'children').write_text(children)
+
+
+def scene(w, size, tmp_path, monkeypatch):
+    bundle = tmp_path / 'package'
+    program, host = bundle / 'bin/codex', bundle / 'bin/codex-code-mode-host'
+    program.parent.mkdir(parents=True)
+    program.touch()
+    host.touch()
+    root = tmp_path / 'processes'
+    process(root, 123, 10, 1, program)
+    thread(root, 123, 124)
+    monkeypatch.setattr(census, '_PROC', root)
+    offset = int(AT.timestamp()) * 10**9
+    monkeypatch.setattr(census, '_clock', lambda: (90 * 10**9, offset - 100, offset + 100))
+    seat = w.seat
+    monkeypatch.setattr(seat.harness, 'program_pin', SimpleNamespace(bundle=bundle, path=program), raising=False)
+    monkeypatch.setattr(seat.harness, 'screen', codex.CodexHarness().screen)
+    monkeypatch.setattr(Door, 'past_start_bound', lambda self: True)
+    launch = replace(seat.launched(), argv=[str(program)], version='0.180.0')
+    launch.write(seat.trusted / 'launch.json')
+    native = w.source[0]
+    native.rows[0]['payload']['cli_version'] = '0.180.0'
+    native.flush()
+    provenance.remember_launch(seat.trusted, native.path, seat.launched())
+    (seat.home / 'conversations.owned').write_text(str(native.path) + '\n')
+    pane = w.svc.tmux.pane(launch.pane)
+    pane.width, pane.height = size
+    pane.in_mode = False
+    live = SimpleNamespace(root=root, host=host, program=program, pane=pane, text=frame(size), native=native)
+    monkeypatch.setattr(w.svc.tmux, 'capture', lambda *args, **kwargs: live.text)
+    return live
+
+
+def helper(live):
+    process(live.root, 125, 123, 5 * HZ, live.host)
+    thread(live.root, 123, 124, '125 ')
+    thread(live.root, 125, 126)
+
+
+def complete(native, w=None, request=None):
+    """Opaque wrappers return. A linked task completion closes the turn even with two live sessions."""
+    native.add('response_item', payload=dict(type='additional_tools', role='developer', id='generated',
+               tools=[dict(type='namespace', name='functions', tools=[dict(type='function', name=name)
+                      for name in ('exec', 'wait', 'send_message_to_user_async', 'list_agent_models')])]))
+    native.add('response_item', payload=dict(type='message', role='developer',
+                                           content=[dict(type='input_text', text='Synthetic guidance')]))
+    native.add('world_state', payload={})
+    native.add('turn_context', payload=dict(model='generated', effort='high'))
+    native.add('event_msg', payload=dict(type='thread_settings_applied'))
+    for index in range(6):
+        call = f'generated-{index}'
+        native.add('response_item', payload=dict(type='custom_tool_call', name='exec', call_id=call,
+                                                status='completed', input='synthetic'))
+        if index == 5 and request:
+            hand = posted(w, 'order', w.seat.name, 'Synthetic handoff', re=request.id)
+            posted(w, 'report', post.SHIP, f'Handoff: {hand.id}\nProtected work: none open', re=request.id)
+            compaction.tick(w.seat)
+            assert not w.calls
+        native.add('response_item', payload=dict(type='custom_tool_call_output', call_id=call,
+                                                output=[dict(type='input_text', text='Synthetic result')]))
+    native.add('event_msg', payload=dict(type='item_completed', thread_id=native.conversation, turn_id=native.turn_id,
+               started_at_ms=20, completed_at_ms=30, content_token_count=2,
+               item=dict(type='AgentMessage', id='generated-final', phase='final_answer',
+                         content=[dict(type='Text', text='Synthetic done')])))
+    native.finish()
+    return hand if request else None
+
+
+def exited(native, number):
+    """Each command completion arrives after task_complete. It cannot close another call."""
+    native.add('event_msg', ordinal=native.serial, payload=dict(
+        type='item_completed', thread_id=native.conversation, turn_id=native.turn_id,
+        started_at_ms=10, completed_at_ms=100 + number,
+        item=dict(type='CommandExecution', id=f'generated-item-{number}', process_id=str(number),
+                  command=['sleep', str(number)], cwd='/generated', parsed_cmd=[], source='generated',
+                  status='completed', aggregated_output='', exit_code=0, duration=dict(secs=number, nanos=0))))
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('size', SIZES)
+def test_clearance_waits_for_two_then_one_then_refreshes_once_at_zero(crew, size, tmp_path, monkeypatch):
+    w = crew
+    live = scene(w, size, tmp_path, monkeypatch)
+    live.text = frame(size, None)
+    assert not census.empty(Screen(live.text, None), *size)
+    assert idle.reading(w.seat).hold.dimension == 'turn-open'
+    request = threshold(w)
+    helper(live)
+    hand = complete(live.native, w, request)
+    state = w.seat.harness.state(live.native.path)
+    assert state.pending_tools is None and not state.active_tools and state.completed_turns[-1].successful
+    for count in (2, 1):
+        live.text = frame(size, count)
+        assert idle.reading(w.seat).hold.dimension == 'tools-unknown'  # even with just a leaf
+    for count in (2, 1):
+        process(live.root, 130 + count, 123, 8 * HZ)
+    for count in (2, 1):
+        thread(live.root, 123, 123, '131 132 ' if count == 2 else '131 ')
+        live.text = frame(size, count)
+        assert idle.reading(w.seat).hold.dimension == 'tools-unknown'
+        w.svc.compactions()
+        assert not w.calls
+        live.text = frame(size)
+        assert idle.reading(w.seat).hold is not None, 'a blank row with live children cannot prove rest'
+        (live.root / str(130 + count)).rename(tmp_path / f'exited-{count}')
+        exited(live.native, count)
+    thread(live.root, 123, 123)
+    final = w.seat.harness.state(live.native.path)
+    assert final.pending_tools is None and final.completed_turns == state.completed_turns
+    proved = idle.reading(w.seat)
+    assert proved.hold is None and proved.witness == idle.RECORD_AND_SCREEN
+    w.svc.compactions()
+    assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+    compaction.tick(w.seat)
+    assert w.calls == ['down', 'fresh'] and w.store.is_open(hand)
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('size', SIZES)
+@pytest.mark.parametrize('extra', [False, True])
+def test_requested_automatic_refresh_rechecks_the_leaf_before_start(crew, size, extra, tmp_path, monkeypatch):
+    w = crew
+    live = scene(w, size, tmp_path, monkeypatch)
+    helper(live)
+    complete(live.native)
+    exited(live.native, 2)
+    exited(live.native, 1)
+    # A later request has its own posting turn. Leave the existing strict
+    # after-turn hold intact for a request followed by any new record rows.
+    request = asked(w)
+    live.native.begin()
+    hand, _ = answered(w, request)
+    live.native.finish()
+    w.svc.requested_starts()
+    assert [entry['why'] for entry in filed(w)] == ['requested']
+    if extra:
+        process(live.root, 127, 125, 12 * HZ)
+        thread(live.root, 125, 126, '127 ')
+    w.svc.requests()
+    if extra:
+        assert not w.calls
+    else:
+        assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+        [use] = handoff_refresh.records(w.runtime)
+        assert use['why'] == 'requested' and use['phase'] == 'done'
+
+
+@pytest.mark.parametrize('size', SIZES)
+@pytest.mark.parametrize('bad', ['count', 'word', 'clock', 'second-clock', 'rule', 'elapsed', 'hint', 'queue',
+                                 'draft', 'padding', 'status', 'effort', 'warning', 'width', 'fresh', 'work'])
+def test_only_the_measured_ended_plain_form(size, bad):
+    width, height = size
+    text = frame(size)
+    assert census.empty(Screen(text, None), *size)
+    rows = text.splitlines()
+    at, value = {
+        'count': (9, '  1 background'), 'word': (3, 'terminal'), 'clock': (16, ''), 'second-clock': (5, rows[16]),
+        'rule': (-5, '─' * width), 'elapsed': (10, '• Working (1s)'), 'hint': (8, 'tab to queue message'),
+        'queue': (4, '↳ generated'), 'draft': (-4, '› generated'), 'padding': (-3, ' '),
+        'status': (-2, rows[-2][:70].ljust(width)), 'effort': (-2, rows[-2].replace('high', 'fast')),
+        'warning': (-1, rows[-1][:-1]), 'width': (-9, 'x\u0301'), 'fresh': (-7, '  ' + 'x' * 17),
+        'work': (2, 'esc to interrupt'),
+    }[bad]
+    rows[at] = value
+    assert not census.empty(Screen('\n'.join(rows), None), width, height)
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('bad', ['missing', 'extra', 'hidden', 'descendant', 'unreadable', 'duplicate',
+                                 'early', 'ambiguous', 'future', 'zombie', 'parent', 'program', 'host', 'start', 'wrong-release', 'human', 'hand',
+                                 'unowned', 'mode', 'queue', 'active', 'pending', 'failure', 'completion', 'open'])
+def test_absent_conflicting_or_busy_evidence_holds(crew, tmp_path, monkeypatch, bad):
+    seat = crew.seat
+    live = scene(crew, SIZES[1], tmp_path, monkeypatch)
+    complete(live.native)
+    root = live.root
+    if bad != 'missing':
+        helper(live)
+    if bad == 'extra':
+        thread(root, 123, 124, '125 127 ')
+    elif bad == 'hidden':
+        process(root, 127, 123, 9 * HZ)
+    elif bad == 'descendant':
+        thread(root, 125, 126, '127 ')
+    elif bad == 'unreadable':
+        (root / '125/task/126/children').unlink()
+    elif bad == 'duplicate':
+        thread(root, 123, 123, '125 ')
+    elif bad in ('early', 'ambiguous', 'future'):
+        process(root, 125, 123, dict(early=1, ambiguous=3, future=90)[bad] * HZ)
+    elif bad == 'zombie':
+        path = root / '125/stat'
+        path.write_text(path.read_text().replace(' S ', ' Z '))
+    elif bad == 'parent':
+        process(root, 125, 42, 5 * HZ)
+    elif bad in ('program', 'host'):
+        exe = root / ('123' if bad == 'program' else '125') / 'exe'
+        exe.unlink()
+        exe.symlink_to(live.host if bad == 'program' else live.program)
+    elif bad in ('start', 'wrong-release'):
+        fields = dict(start='3') if bad == 'start' else dict(version='0.178.0')
+        replace(seat.launched(), **fields).write(seat.trusted / 'launch.json')
+        provenance.remember_launch(seat.trusted, live.native.path, seat.launched())
+    elif bad == 'human':
+        monkeypatch.setitem(seat.ship.sessions, 'crew', replace(seat.session, human=True))
+    elif bad == 'hand':
+        seat.spec = replace(seat.spec, role='hand')
+    elif bad == 'unowned':
+        (seat.home / 'conversations.owned').unlink()
+    elif bad == 'mode':
+        live.pane.in_mode = True
+    elif bad in ('queue', 'active', 'pending', 'failure', 'completion', 'open'):
+        state = seat.harness.state(live.native.path)
+        fields = dict(queue=dict(queued=('generated',)), active=dict(active_tools=(ActiveTool('exec', AT),)),
+                      pending=dict(pending_tools=('exec',)), failure=dict(ended_at_limit=True),
+                      completion=dict(completed_turns=(replace(state.completed_turns[-1], successful=None),)),
+                      open=dict(turn_open=True))
+        monkeypatch.setattr(seat.harness, 'state', lambda record: replace(state, **fields[bad]))
+    assert idle.reading(seat).hold is not None
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('change', ['host', 'threads', 'image', 'record', 'launch', 'pane', 'paint', 'clock'])
+def test_no_reuse_or_change_across_capture(crew, tmp_path, monkeypatch, change):
+    seat = crew.seat
+    live = scene(crew, SIZES[0], tmp_path, monkeypatch)
+    helper(live)
+    complete(live.native)
+    screen = Door(seat).screen()
+    assert idle.at_rest(screen)
+    state = seat.harness.state(live.native.path)
+    assert idle.second(seat, state, idle.check(state), screen=screen)[1] is not None
+    reads = []
+
+    def capture(*args, **kwargs):
+        reads.append(True)
+        if len(reads) == 2:
+            if change == 'host':
+                process(live.root, 125, 123, 6 * HZ)
+            elif change == 'threads':
+                thread(live.root, 125, 127)
+            elif change == 'image':
+                live.host.rename(tmp_path / 'old')
+                live.host.touch()
+            elif change == 'record':
+                live.native.begin()
+            elif change == 'launch':
+                replace(seat.launched(), start='2').write(seat.trusted / 'launch.json')
+            elif change == 'pane':
+                live.pane = SimpleNamespace(**dict(vars(live.pane), width=99))
+                monkeypatch.setattr(crew.svc.tmux, 'pane', lambda _: live.pane)
+            elif change == 'paint':
+                return frame(SIZES[0], 1)
+            else:
+                monkeypatch.setattr(census, '_clock', lambda: (90 * 10**9, 1, 2))
+        return live.text
+
+    monkeypatch.setattr(crew.svc.tmux, 'capture', capture)
+    assert idle.reading(seat).hold is not None and len(reads) == 2

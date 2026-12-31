@@ -37,7 +37,8 @@ from pathlib import Path
 from . import durable, ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
 from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rules, complete_box_wrap_slack,
-                                   activity_unseen_reader, crew_composer_reader, crew_turn_hold, crew_working_hold,
+                                   activity_unseen_reader, crew_census_reader, crew_composer_reader,
+                                   crew_turn_hold, crew_working_hold,
                                    first_composer_reader, held_box_wrap_rule, known_holds,
                                    persistent_screen_queue, plain_capture_reader, provider_wait_reader,
                                    resumed_turn_reader, screen_forms, startup_animation_reader)
@@ -266,6 +267,7 @@ class Door:
         self.capture_failed = False  # the pane is there but its frame could not be read: not an absent program
         self.capture_busy = False  # that capture itself refused for one try by a private namespace's exclusive holder
         self.capture_witness = None
+        self.crew_rest = None  # launch and record state, for idle.second on this capture alone
         # Where an unseen activity could be admitted (a crew seat whose program has its reader), the launch and the
         # retained record are witnessed just before the capture and again just after it; only an unchanged witness
         # binds the frame to them. Every other seat's capture is as before.
@@ -279,6 +281,11 @@ class Door:
             self.capture_witness = before if self.closed_witness() == before else None
             if self.capture_witness and screen.box is None:
                 screen = self._crew_composer(screen, before)
+            if self.capture_witness and (reader := crew_census_reader(self.harness.name, before[0][3])):
+                self.crew_rest = reader(self, screen, before)
+                if self.crew_rest is not None:
+                    self.composer_check = None
+                    screen = replace(screen, box='', working=False)
         if initial is not None and screen is not None and screen.box is None and self.captured_pane is not None:
             return self._first_composer(screen, initial)
         return screen

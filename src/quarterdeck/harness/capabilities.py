@@ -56,6 +56,14 @@ def plain_capture_reader(harness: str):
     return None
 
 
+def crew_census_reader(harness: str, version: str):
+    """A plain crew composer whose rest also requires a stable tree around a fresh capture."""
+    if harness == "codex" and version == "0.180.0":
+        from .codex_census import read
+        return read
+    return None
+
+
 def crew_composer_reader(harness: str, version: str):
     """An otherwise unread crew composer that needs the Door's retained record and launch witness."""
     if harness == "codex" and version == "0.180.0":

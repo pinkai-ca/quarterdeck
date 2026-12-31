@@ -358,6 +358,7 @@ def test_the_release_contract_hashes_every_screen_helper_its_reading_reaches(cas
 
 @pytest.mark.parametrize(('cases', 'helper'), [
     (codex_cases, 'harness/codex_screen_forms.py'), (codex_cases, 'harness/codex_editor.py'),
+    (codex_cases, 'harness/codex_census.py'),
     (codex_cases, 'harness/capabilities.py'), (opencode_cases, 'harness/capabilities.py'),
 ])
 def test_an_edit_to_a_helper_alone_moves_the_contract_source(tmp_path, cases, helper):

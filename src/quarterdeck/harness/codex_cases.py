@@ -34,7 +34,7 @@ FILES = ('harness/codex_cases.py', 'harness/codex_program.py', 'harness/codex_re
          # The screen helpers the door and idle reach for Codex through capabilities: its launch-bound forms (the
          # provider wait, the start-up animation, the plain rest's capture and reading) and its box-wrap match, with
          # 0.177.1's pinned line-break table.
-         'harness/capabilities.py', 'harness/codex_screen_forms.py', 'harness/codex_editor.py',
+         'harness/capabilities.py', 'harness/codex_screen_forms.py', 'harness/codex_census.py', 'harness/codex_editor.py',
          'harness/codex_linebreak_0177.py', 'harness/codex_linebreak_0177_source.py',
          # The record reader capabilities.resumed_turn_reader dispatches to for the door's record-first hold on a
          # resumed launch (codex.open_turn). It is also in the Codex reader stamp, which this contract already carries;
