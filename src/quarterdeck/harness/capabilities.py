@@ -84,6 +84,15 @@ def crew_turn_hold(harness: str, version: str, screen) -> bool:
     return False
 
 
+def resumed_turn_reader(harness: str):
+    """A crew seat's open-turn reader for a resumed launch (Door.record_turn_holds): the program's own reader, read once,
+    giving its state and the instant its open turn began (codex.open_turn). None for every other program."""
+    if harness == "codex":
+        from .codex import open_turn
+        return open_turn
+    return None
+
+
 def first_composer_reader(harness: str, version: str):
     """An optional first-input form and the native evidence needed on both sides of its capture."""
     if harness == "codex" and version == "0.180.0":

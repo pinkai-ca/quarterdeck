@@ -29,6 +29,7 @@ from dataclasses import dataclass
 import json
 import re
 import tomllib
+from contextvars import ContextVar
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 
@@ -249,6 +250,15 @@ def first_timestamp(record: Path) -> datetime | None:
     if large := _stream(record):
         return large.first
     return next((when(e["timestamp"]) for e in entries(record) if e.get("timestamp")), None)
+
+
+def open_turn(record: Path) -> tuple[State, datetime | None]:
+    """Codex's own reader, read once: its state and the instant of the task_started that opened its open turn, as that
+    row gave it (_Reader.open_started), both from the one reading, the large stream's or the whole walk's. Codex alone:
+    no common State field and no launch counter. Door.record_turn_holds reads it on a resumed launch."""
+    if large := _stream(record):
+        return large.state, large.open_started
+    return _Reader.open_reading(record)
 
 
 def session_id(record: Path) -> str | None:
@@ -597,6 +607,10 @@ def _root_turn_id(payload: dict) -> str | None:
     return identifier
 
 
+# open_reading's capture of the one reader that gives a reading's state; None outside it.
+_OPENED: ContextVar[list | None] = ContextVar('codex_open_reading', default=None)
+
+
 class _Reader(JsonLinesReader):
     kinds = ('event_msg', 'response_item', 'session_meta', 'turn_context')
     label = "Codex"
@@ -633,6 +647,27 @@ class _Reader(JsonLinesReader):
                 state = replace(state, pending_tools=None)
         return state, turns
 
+    @classmethod
+    def open_reading(cls, record):
+        """One reading of RECORD by this reader, through json_record's own read_snapshot, so that a held snapshot's
+        reader is reused and fed only the rows appended since, as every ordinary reading is: its state and the instant
+        its open turn began, both from the one reader that made that state (captured as it gives its state)."""
+        sink = []
+        token = _OPENED.set(sink)
+        try:
+            with json_record._read_lock:
+                state, _ = cls.read_snapshot(record, cls.parse_snapshot(record))
+        finally:
+            _OPENED.reset(token)
+        if not sink or any(reader is not sink[0] for reader in sink):
+            raise RecordError('Codex reader gave no single reading of its open turn')
+        return state, sink[0].open_started()
+
+    def open_started(self):
+        """The instant of the task_started that opened the open turn, exactly as that row gave it: None where no turn is
+        open or that row carried no time. Never a substituted endpoint (end() substitutes; this does not)."""
+        return self.open.get('started') if self.open is not None else None
+
     def __init__(self, record, snapshot=None):
         self.unfinished = self._unfinished_row(snapshot, materialize=True)
         self.process_inputs = {}
@@ -645,6 +680,8 @@ class _Reader(JsonLinesReader):
         super().__init__(record, snapshot)
 
     def state(self):
+        if (sink := _OPENED.get()) is not None:
+            sink.append(self)  # open_reading's capture: the reader that made this state (no effect otherwise)
         state = super().state()
         if self.orphan_failure is not None and self.open is None:
             from dataclasses import replace
@@ -1022,7 +1059,7 @@ class _Projection:
                                     history.last_call, history.origin, prefix, state, tuple(history.sizes))
         return _Reading(stamp, self.digest.hexdigest(), self.first, self.session, state,
                         tuple(self.reader.turns), tuple(self.inputs),
-                        tuple(self.rates), compacted)
+                        tuple(self.rates), compacted, self.reader.open_started())
 
 
 @dataclass(frozen=True)
@@ -1036,6 +1073,7 @@ class _Reading:
     inputs: tuple
     rates: tuple
     compactions: object
+    open_started: datetime | None = None  # the open turn's own task_started instant (_Reader.open_started)
 
 
 @dataclass(frozen=True)
@@ -1991,6 +2029,7 @@ class CodexHarness(Harness):
     records = staticmethod(records)
     first_timestamp = staticmethod(first_timestamp)
     session_id = staticmethod(session_id)
+    open_turn = staticmethod(open_turn)  # Codex only: the open turn's start, for a resumed launch's record-first hold
     reader = staticmethod(read)
 
     @classmethod

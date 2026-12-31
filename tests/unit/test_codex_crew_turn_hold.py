@@ -2,15 +2,16 @@
 
 One frame can miss the working sign while a turn runs, and a delivery pasted on such a frame was left in the box. So
 for that release's plain screen (capabilities.crew_turn_hold), a reading that would admit is held for time as
-'working, program does not queue', with the diagnostic RECORD_TURN, on a launch that resumed nothing, when the seat's
-retained record, joined to this very launch, began at or after it (so every turn in it is this launch's) and shows a
-turn open by the program's own reader (task_started with no task_complete or turn_aborted after it)
-(Door.record_turn_holds). Nothing is pasted, and the service retries after the turn. A closed or aborted turn, a
-record that cannot be read, a record joined to another launch or begun before it, a changing record and every resumed
-launch keep the screen route as before: the reader's state names no start for an open turn, so on a resumed launch
-nothing proves the open turn's task_started is this launch's (the gap the gap tests name). Named holds come first; a
-person's session, hands, the framed composer, other releases and other programs are unchanged.
-Generated layouts and records on test_codex_crew_composer's stand-in pane; no live data.
+'working, program does not queue', with the diagnostic RECORD_TURN, when the seat's retained record, joined to this
+very launch, shows a turn open by the program's own reader (task_started with no task_complete or turn_aborted after
+it) and that turn is this launch's: on a launch that resumed nothing, the record began at or after the launch; on a
+resumed launch, Codex's own reader names the instant of the task_started that opened the open turn
+(capabilities.resumed_turn_reader, codex.open_turn), as that row gave it, at or after the launch's start
+(Door.record_turn_holds). Nothing is pasted, and the service retries after the turn. A closed or aborted turn, a record
+that cannot be read, a record joined to another launch, a fresh launch's record begun before it, a resumed launch's
+turn left open from before it or whose start carried no time, and a changing record keep the screen route as before.
+Named holds come first; a person's session, hands, the framed composer, other releases and other programs are
+unchanged. Generated layouts and records on test_codex_crew_composer's stand-in pane; no live data.
 """
 
 from dataclasses import replace
@@ -180,22 +181,129 @@ def test_an_open_turn_from_before_a_resumed_launch_keeps_the_screen_route(plain,
     screen_route(seat, monkeypatch)
 
 
-# The gap: the reader's state names no start for an open turn, so on a resumed launch neither of
-# these is proved either way, and both keep the screen route: no hold from the record, no admission from it.
-def test_gap_a_resumed_launch_s_new_turn_with_no_input_yet_is_not_proved(plain, monkeypatch):
+# A resumed launch: the open turn's own task_started instant, from Codex's own reader, decides whose turn it is.
+@pytest.mark.parametrize('speed', [None, 'fast', 'now'])
+@pytest.mark.parametrize('payload', [INLINE, FOLDED])
+def test_a_turn_opened_after_a_resumed_launch_holds_before_any_paste(plain, speed, payload):
+    svc, seat, live, record = plain
+    resumed(seat)
+    turn_of_this_launch(record)  # opened after the launch
+    d = Door(seat)
+    shown = d.screen()
+    assert shown is not None and shown.working is not True and d.record_turn_holds(shown)
+    reading = d.reading(shown)
+    assert not reading.open and reading.diagnostic == RECORD_TURN and reading.clears == 'time', str(reading)
+    held_on_the_record(seat, live, payload, speed)
+
+
+def test_a_turn_opened_exactly_at_a_resumed_launch_holds(plain):
+    """At or after: equality holds."""
+    svc, seat, live, record = plain
+    resumed(seat)
+    turn_started(record, at=launch_when(seat))
+    held_on_the_record(seat, live)
+
+
+def test_a_resumed_launch_s_new_turn_with_no_input_yet_holds(plain):
     svc, seat, live, record = plain
     resumed(seat)
     turn_started(record)  # after the launch; no user row, or only metadata
     input_row(record, '<environment_context>generated</environment_context>', post.now())
-    screen_route(seat, monkeypatch)
+    held_on_the_record(seat, live)
 
 
-def test_gap_a_stale_turn_with_a_consumed_input_after_a_resumed_launch_is_not_proved(plain, monkeypatch):
+def test_a_stale_turn_from_before_a_resumed_launch_keeps_the_screen_route_whatever_came_after(plain, monkeypatch):
     svc, seat, live, record = plain
     resumed(seat)
     turn_started(record, at=launch_when(seat) - timedelta(minutes=1))  # before the launch, never ended
     input_row(record, 'a generated input consumed after the launch', post.now())
     screen_route(seat, monkeypatch)
+
+
+def test_a_resumed_turn_whose_start_carried_no_time_keeps_the_screen_route(plain, monkeypatch):
+    """No derived time: the input's later time never stands in for the task_started's own."""
+    svc, seat, live, record = plain
+    resumed(seat)
+    with record.open('a') as stream:
+        stream.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'task_started'}}) + '\n')
+    input_row(record, 'a generated input after the launch', post.now())
+    from quarterdeck.harness import codex
+    state, started = codex.open_turn(record)
+    assert state.turn_open is True and started is None
+    screen_route(seat, monkeypatch)
+
+
+@pytest.mark.parametrize('kind', ['task_complete', 'turn_aborted'])
+def test_a_closed_turn_after_a_resumed_launch_delivers_as_before(plain, kind):
+    svc, seat, live, record = plain
+    resumed(seat)
+    turn_of_this_launch(record)
+    end_turn(record, kind)
+    d = Door(seat)
+    assert not d.record_turn_holds(d.screen())
+    typed_as_before(seat, live)
+
+
+def test_a_turn_opening_after_a_resumed_launch_just_before_the_paste_holds_at_the_final_reading(plain):
+    svc, seat, live, record = plain
+    resumed(seat)
+    live['during'] = lambda *args: turn_of_this_launch(record)  # after the admission capture, before the final one
+    held_on_the_record(seat, live)
+
+
+def test_a_resumed_launch_s_record_joined_to_another_launch_gives_no_record_hold(plain, monkeypatch):
+    svc, seat, live, record = plain
+    resumed(seat)
+    turn_of_this_launch(record)
+    d = Door(seat)
+    shown = d.screen()
+    witness = d.closed_witness()
+    assert witness is not None and d.record_turn_holds(shown)
+    other = ((witness[0][0], witness[0][1], 'generated earlier launch', witness[0][3]),) + witness[1:]
+    monkeypatch.setattr(Door, 'closed_witness', lambda self: other)
+    assert not Door(seat).record_turn_holds(shown), 'its launch is not this launch'
+
+
+def test_a_resumed_launch_s_changing_record_gives_no_record_hold(plain, monkeypatch):
+    svc, seat, live, record = plain
+    resumed(seat)
+    turn_of_this_launch(record)
+    original = Door.closed_witness
+    reads = []
+
+    def changing(self):
+        found = original(self)
+        reads.append(found)
+        return found if len(reads) == 1 else (found[0], found[1], 'generated later fingerprint')
+    monkeypatch.setattr(Door, 'closed_witness', changing)
+    assert not Door(seat).record_turn_holds(Screen('generated', box='', working=False))
+
+
+def test_an_unreadable_record_on_a_resumed_launch_keeps_the_screen_route(plain, monkeypatch):
+    from quarterdeck.harness import codex
+    svc, seat, live, record = plain
+    resumed(seat)
+    turn_of_this_launch(record)
+
+    def unreadable(path):
+        raise OSError('generated: unreadable')
+    monkeypatch.setattr(codex, 'open_turn', unreadable)
+    screen_route(seat, monkeypatch)
+
+
+def test_a_resumed_launch_on_a_program_without_the_reader_keeps_the_screen_route(plain, monkeypatch):
+    from quarterdeck import door
+    svc, seat, live, record = plain
+    resumed(seat)
+    turn_of_this_launch(record)
+    monkeypatch.setattr(door, 'resumed_turn_reader', lambda harness: None)
+    screen_route(seat, monkeypatch)
+
+
+def test_only_codex_names_an_open_turn_s_start():
+    from quarterdeck.harness import codex
+    assert capabilities.resumed_turn_reader('codex') is codex.open_turn
+    assert all(capabilities.resumed_turn_reader(name) is None for name in ('claude', 'pi', 'opencode', 'grok'))
 
 
 def test_a_record_that_began_on_a_launch_that_resumed_nothing_is_this_launch_s(plain):

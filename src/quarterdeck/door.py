@@ -39,8 +39,8 @@ from .harness.base import Harness, Screen, record_fingerprint
 from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rules, complete_box_wrap_slack,
                                    activity_unseen_reader, crew_composer_reader, crew_turn_hold, crew_working_hold,
                                    first_composer_reader, held_box_wrap_rule, known_holds,
-                                   persistent_screen_queue, plain_capture_reader, provider_wait_reader, screen_forms,
-                                   startup_animation_reader)
+                                   persistent_screen_queue, plain_capture_reader, provider_wait_reader,
+                                   resumed_turn_reader, screen_forms, startup_animation_reader)
 from .harness.types import _cells, held_box_matches
 from .quota import reset_text, stamp
 from .seat import Launched, Seat, process_alive
@@ -726,15 +726,19 @@ class Door:
 
     def record_turn_holds(self, screen: Screen | None) -> bool:
         """The record read first (law: record-first): a crew seat (never a person's session, a waking line or a hand)
-        on a release whose screen defers to its record (capabilities.crew_turn_hold), on a launch that resumed nothing,
-        whose retained record, joined to this very launch (closed_witness), began at or after the launch, so that every
-        turn in it is this launch's, and shows a turn open by the program's own reader (task_started with no
-        task_complete or turn_aborted after it). The launch and the record are read again after the record and must be
-        those read before it, unchanged. The reader's state names no start for an open turn, so on a resumed launch
-        nothing here proves that the open turn's task_started is this launch's: a resumed launch is no hold here.
-        Anything unproved (a resumed launch, no joined record, a record that cannot be read or that began before the
-        launch, a changing record) is no hold here, and the screen route decides as before; nothing here ever reads as
-        idle."""
+        on a release whose screen defers to its record (capabilities.crew_turn_hold), whose retained record is joined
+        to this very launch (closed_witness) and shows a turn open by the program's own reader (task_started with no
+        task_complete or turn_aborted after it), the turn this launch's:
+        - on a launch that resumed nothing, the record began at or after the launch, so every turn in it is this
+          launch's;
+        - on a resumed launch, the program's own reader names the instant of the task_started that opened the open
+          turn (capabilities.resumed_turn_reader, Codex alone: codex.open_turn), as that row gave it and never a
+          substituted time, and it is at or after this launch's start. A turn left open from before the relaunch
+          keeps the screen route.
+        The launch and the record are read again after the record and must be those read before it, unchanged.
+        Anything unproved (no joined record, a record that cannot be read or that began before a fresh launch, a
+        resumed launch's open turn with no start or one before the launch, a program with no such reader, a changing
+        record) is no hold here, and the screen route decides as before; nothing here ever reads as idle."""
         if (screen is None or not self.witnessing()
                 or getattr(getattr(self.seat, 'spec', None), 'role', None) == 'hand'):
             return False
@@ -750,14 +754,21 @@ class Door:
             if pane is not None and (getattr(pane, 'id', None), getattr(pane, 'pid', None)) != (launched.pane,
                                                                                                 launched.pid):
                 return False
-            if launched.resume is not None:
+            path, when = Path(witness[1]), launched.when
+            if when.utcoffset() is None:
                 return False
-            path = Path(witness[1])
-            when, first = launched.when, self.harness.first_timestamp(path)
-            if (when.utcoffset() is None or not isinstance(first, datetime) or first.utcoffset() is None
-                    or first < when):
-                return False
-            state = self.harness.state(path)
+            if launched.resume is None:
+                first = self.harness.first_timestamp(path)
+                if not isinstance(first, datetime) or first.utcoffset() is None or first < when:
+                    return False
+                state = self.harness.state(path)
+            else:
+                reader = resumed_turn_reader(self.harness.name)
+                if reader is None:
+                    return False
+                state, started = reader(path)  # one reading: its state and its open turn's own start
+                if not isinstance(started, datetime) or started.utcoffset() is None or started < when:
+                    return False  # no start, or a turn left open from before this launch: the screen route decides
             if state is None or state.turn_open is not True:
                 return False
             return self.closed_witness() == witness and self.seat.launched() == launched

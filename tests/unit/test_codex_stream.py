@@ -84,6 +84,44 @@ def test_both_readers_agree(tmp_path, monkeypatch):
     assert codex.state(path).pending_tools == ()
 
 
+def test_both_readers_name_the_open_turn_s_own_start(tmp_path, monkeypatch):
+    """codex.open_turn: one reading's state and the instant of the task_started that opened its open turn, the same from
+    the whole walk and the large stream; None once that turn ends."""
+    path = tmp_path / 'rollout-test.jsonl'
+    seed(path)
+    append(path, line('event_msg', type='task_started', turn_id='two')
+           + line('response_item', type='message', role='user', content=[dict(type='input_text', text='second')]))
+    monkeypatch.setattr(record_file, 'LINES_BOUND', path.stat().st_size)
+    whole = codex.open_turn(path)
+    assert path not in codex._checkpoints
+    monkeypatch.setattr(record_file, 'LINES_BOUND', path.stat().st_size - 1)
+    streamed = codex.open_turn(path)
+    assert whole == streamed and whole[0].turn_open is True and whole[1] == AT
+    append(path, line('event_msg', type='task_complete', turn_id='two', last_agent_message='done'))
+    monkeypatch.setattr(record_file, 'LINES_BOUND', path.stat().st_size)
+    assert codex.open_turn(path)[1] is None
+    monkeypatch.setattr(record_file, 'LINES_BOUND', path.stat().st_size - 1)
+    assert codex.open_turn(path)[1] is None
+
+
+def test_open_turn_reads_again_and_after_appends_as_the_ordinary_reading_does(tmp_path, monkeypatch):
+    """Below the stream threshold, open_turn goes through json_record's own read_snapshot: repeated and appended
+    readings agree with the ordinary state each time, and its start comes from the reader that made that state."""
+    path = tmp_path / 'rollout-test.jsonl'
+    seed(path)
+    monkeypatch.setattr(record_file, 'LINES_BOUND', 1 << 20)
+    assert codex.open_turn(path) == (codex.state(path), None)
+    assert codex.open_turn(path) == (codex.state(path), None)  # read again, unchanged
+    append(path, line('event_msg', type='task_started', turn_id='two'))
+    state, started = codex.open_turn(path)
+    assert state == codex.state(path) and state.turn_open is True and started == AT  # appended
+    append(path, line('response_item', type='message', role='user', content=[dict(type='input_text', text='more')]))
+    assert codex.open_turn(path) == (codex.state(path), AT)  # appended again, the same turn's own start
+    append(path, line('event_msg', type='task_complete', turn_id='two', last_agent_message='done'))
+    assert codex.open_turn(path) == (codex.state(path), None)
+    assert codex._OPENED.get() is None, 'the capture never outlives its reading'
+
+
 def test_partial_row_and_late_newline(record):
     before = record.stat().st_size
     data = turn('second', 'two')
