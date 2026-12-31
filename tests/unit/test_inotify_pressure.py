@@ -1,12 +1,17 @@
 """Synthetic proc trees and slow service ticks. No kernel census or limit changes."""
 
 import errno
+import json
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import alarms, inotify_pressure as pressure, operational_notices as notices, post, watch
+from quarterdeck import (
+    alarms, cli, inotify_pressure as pressure, operational_notices as notices, post, presentation,
+    servicectl, ship as shipmod, status_snapshot, watch,
+)
 from quarterdeck.service import Service
 
 
@@ -29,15 +34,15 @@ def test_counts_descriptors_across_processes_of_this_real_user_only(tmp_path):
         fd.symlink_to('anon_inode:inotify')
     (one / '6').symlink_to('anon_inode:[eventpoll]')
     (tmp_path / 'self').symlink_to('101')
-    assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(3, 0, 0)
+    assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(3, 0)
 
 
 @pytest.mark.parametrize('missing, expected', [
-    ('empty', pressure.Reading(0, 0, 0)),
-    ('uid', pressure.Reading(1, 1, 1)),
-    ('status', pressure.Reading(1, 0, 0)),
-    ('fd', pressure.Reading(1, 0, 0)),
-    ('link', pressure.Reading(1, 0, 0)),
+    ('empty', pressure.Reading(0, 0)),
+    ('uid', pressure.Reading(1, 1)),
+    ('status', pressure.Reading(1, 0)),
+    ('fd', pressure.Reading(1, 0)),
+    ('link', pressure.Reading(1, 0)),
 ])
 def test_a_finished_scan_keeps_readable_descriptors(tmp_path, missing, expected):
     if missing != 'empty':
@@ -76,18 +81,39 @@ def _open(real):
     return hooked
 
 
-def test_a_denied_descriptor_directory_is_counted_and_skipped(tmp_path):
+def _owners(real_open):
+    owners = {}
+
+    def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None:
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+        fd = real_open(path, flags, mode)
+        name = str(path)
+        pid = name.rsplit('/', 1)[-1]
+        if pid.isdigit():
+            owners[fd] = pid
+        return fd
+
+    return owners, open_hook
+
+
+def test_a_denied_descriptor_directory_is_counted_and_skipped(tmp_path, monkeypatch):
     (process(tmp_path) / '1').symlink_to('anon_inode:inotify')
     folder = process(tmp_path, 102)
     (folder / '9').symlink_to('anon_inode:inotify')
-    folder.chmod(0)
-    try:
-        assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(1, 1, 1)
-    finally:
-        folder.chmod(0o700)
+    real_open = os.open
+    owners, open_hook = _owners(real_open)
+
+    def blocked(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None and path == 'fd' and owners.get(dir_fd) == '102':
+            raise PermissionError(errno.EACCES, 'Permission denied', path)
+        return open_hook(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, 'open', blocked)
+    assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(1, 1)
 
 
-def test_denied_links_count_the_process_and_charge_each_refusal(tmp_path, monkeypatch):
+def test_denied_links_count_the_process_once(tmp_path, monkeypatch):
     folder = process(tmp_path)
     (folder / '1').symlink_to('anon_inode:inotify')
     (folder / '2').symlink_to('anon_inode:inotify')
@@ -101,7 +127,40 @@ def test_denied_links_count_the_process_and_charge_each_refusal(tmp_path, monkey
         return real(name, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, 'readlink', blocked)
-    assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(2, 1, 1)
+    assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(2, 1)
+
+
+def test_one_reserve_covers_193_refusals_and_three_closed_directories(tmp_path, monkeypatch):
+    heavy = process(tmp_path, 201)
+    for number in range(193):
+        (heavy / str(number)).symlink_to('anon_inode:inotify')
+    for pid in (202, 203, 204):
+        process(tmp_path, pid)
+    (process(tmp_path, 205) / '1').symlink_to('anon_inode:inotify')
+    real_open, real_link = os.open, os.readlink
+    owners, open_hook = _owners(real_open)
+
+    def blocked_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None and path == 'fd' and owners.get(dir_fd) in {'202', '203', '204'}:
+            raise PermissionError(errno.EACCES, 'Permission denied', path)
+        fd = open_hook(path, flags, mode, dir_fd=dir_fd)
+        if path == 'fd' and owners.get(dir_fd) == '201':
+            owners[fd] = '201'
+        return fd
+
+    def blocked_link(name, dir_fd=None):
+        if owners.get(dir_fd) == '201':
+            raise PermissionError(errno.EACCES, 'Permission denied', name)
+        return real_link(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, 'open', blocked_open)
+    monkeypatch.setattr(os, 'readlink', blocked_link)
+    reading = pressure.census(tmp_path, clock=lambda: 0)
+    assert reading == pressure.Reading(1, 4)
+    assert pressure.headroom(128, reading) == 123
+    assert pressure.headroom(128, pressure.Reading(0, 4)) == 124
+    assert pressure.headroom(128, pressure.Reading(105, 4)) == 19
+    assert pressure.headroom(128, pressure.Reading(104, 4)) == 20
 
 
 def test_a_vanished_entry_is_skipped(tmp_path, monkeypatch):
@@ -124,17 +183,55 @@ def test_a_vanished_entry_is_skipped(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, 'open', open_hook)
     monkeypatch.setattr(os, 'readlink', link_hook)
-    assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(1, 0, 0)
+    assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(1, 0)
 
 
-def test_refused_descriptors_lower_estimated_free():
-    reading = pressure.Reading(10, 2, 100)
-    assert pressure.headroom(128, reading) == 18
-    assert pressure.headroom(128, pressure.Reading(10, 1, 200)) == -82
-    assert pressure.headroom(None, reading) is None
+@pytest.mark.parametrize('code', [errno.ENOENT, errno.ESRCH])
+def test_a_vanished_status_read_is_skipped(tmp_path, monkeypatch, code):
+    (process(tmp_path) / '1').symlink_to('anon_inode:inotify')
+    process(tmp_path, 102)
+    real_open, real_read = os.open, os.read
+    owners, status_fds = {}, set()
+
+    def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is None:
+            fd = real_open(path, flags, mode)
+            if str(path).endswith('/102'):
+                owners[fd] = '102'
+            return fd
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if path == 'status' and owners.get(dir_fd) == '102':
+            status_fds.add(fd)
+        return fd
+
+    def read_hook(fd, size):
+        if fd in status_fds:
+            raise OSError(code, 'gone', 'status')
+        return real_read(fd, size)
+
+    monkeypatch.setattr(os, 'open', open_hook)
+    monkeypatch.setattr(os, 'read', read_hook)
+    assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(1, 0)
+
+
+def test_an_unlistable_process_table_is_cut_short(tmp_path, monkeypatch):
+    (process(tmp_path) / '1').symlink_to('anon_inode:inotify')
+    real = os.scandir
+
+    def hooked(path):
+        if os.fspath(path) == os.fspath(tmp_path):
+            raise OSError(errno.EIO, 'cannot list', os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, 'scandir', hooked)
+    assert pressure.census(tmp_path, clock=lambda: 0) is None
+
+
+def test_headroom_needs_a_limit_and_a_reading():
+    assert pressure.headroom(None, pressure.Reading(0, 4)) is None
     assert pressure.headroom(128, None) is None
-    assert pressure.notice_text(10, 1, 128, -82) == (
-        'inotify 10 descriptors observed, 1 process unreadable, limit 128, 0 estimated free')
+    assert pressure.notice_text(105, 4, 128, 19) == (
+        'inotify 105 descriptors observed, 4 processes unreadable, limit 128, 19 estimated free')
 
 
 @pytest.fixture
@@ -225,11 +322,96 @@ def test_unknown_with_no_episode_publishes_nothing(world):
     assert pressure.unknown_text(world.service.runtime) is None
 
 
-def test_withheld_descriptors_are_named_in_the_low_reading(world):
-    world.count = pressure.Reading(10, 2, 100)
+def test_one_reserve_warns_at_105_and_clears_at_104(world):
+    world.count = pressure.Reading(0, 4)
+    assert 'inotify' not in world.advance()
+    world.count = pressure.Reading(105, 4)
     line = world.advance()
-    assert '10 descriptors observed, 2 processes unreadable' in line
-    assert '18 estimated free' in line
+    assert '105 descriptors observed, 4 processes unreadable' in line
+    assert '19 estimated free' in line
+    low = world.count
+    world.count = pressure.Reading(104, 4)
+    assert low.unreadable == world.count.unreadable == 4
+    assert 'inotify' not in world.advance()
+
+
+def test_saved_detail_reaches_status_through_the_real_readers(tmp_path, monkeypatch):
+    (tmp_path / 'ship.toml').write_text('[ship]\nname="synthetic"\ncode="checkout"\n')
+    ship = shipmod.load(tmp_path)
+    ship.runtime.mkdir()
+    lock = servicectl.acquire_lock(ship.runtime)
+    servicectl.write_heartbeat(ship.runtime)
+    servicectl.write_pass(ship.runtime, 'pass')
+    clock = [time.time_ns(), time.monotonic_ns()]
+    monkeypatch.setattr(status_snapshot, 'time', SimpleNamespace(time_ns=lambda: clock[0], monotonic_ns=lambda: clock[1]))
+    try:
+        quiet = watch.status_reading(ship, SimpleNamespace())
+        assert 'inotify_headroom' not in quiet
+        status_snapshot.publish(ship, quiet, wall=clock[0], monotonic=clock[1],
+                                framework=presentation.framework_stamp(), stamp=presentation.fingerprint(ship.file))
+        saved = json.loads(status_snapshot.path(ship.runtime).read_text())
+        assert 'inotify_headroom' not in saved['reading']
+        public = json.loads(status_snapshot.path(ship.runtime, status_snapshot.PUBLIC).read_text())
+        assert 'inotify_headroom' not in public['reading']
+
+        seats = {role: SimpleNamespace(role=role, name=role) for role in ('systems', 'desk')}
+        svc = Service.__new__(Service)
+        svc.runtime = ship.runtime
+        svc.ship = SimpleNamespace(runtime=ship.runtime, seats=seats)
+        svc.store = post.Store(ship.runtime)
+        svc._up = lambda name: True
+        state = SimpleNamespace(now=0, count=pressure.Reading(105, 4))
+
+        def tick():
+            return state.now
+
+        def ns():
+            return (1 + tick()) * 10**9
+
+        monkeypatch.setattr(notices, 'writer_start', lambda pid: '123')
+        monkeypatch.setattr(notices, 'time', SimpleNamespace(time_ns=ns, monotonic_ns=ns))
+        monkeypatch.setattr(pressure, 'census', lambda *args, **kwargs: state.count)
+        monkeypatch.setattr(pressure, 'read_limit', lambda: 128)
+        monkeypatch.setattr(cli, 'load_ship', lambda args: ship)
+        monkeypatch.setattr(cli.Tmux, 'for_ship', lambda ship: SimpleNamespace())
+        svc.inotify_monitor = pressure.Monitor(clock=tick)
+        state.now = pressure.PERIOD
+        svc.inotify_headroom()
+        low = 'inotify 105 descriptors observed, 4 processes unreadable, limit 128, 19 estimated free'
+        state.count = None
+        state.now += pressure.PERIOD
+        svc.inotify_headroom()
+
+        cold = watch.status_reading(ship, SimpleNamespace())
+        assert cold['inotify_headroom'] == pressure.UNKNOWN_TEXT
+        assert low in cold['facts'].operational_notices
+        assert low in cold['facts'].line()
+        assert pressure.UNKNOWN_TEXT not in cold['facts'].line()
+        assert pressure.UNKNOWN_TEXT in watch.render_table(cold)
+        served, reason = status_snapshot.served_result(ship)
+        assert reason is None and served['inotify_headroom'] == pressure.UNKNOWN_TEXT
+        on_disk = json.loads(status_snapshot.path(ship.runtime).read_text())
+        assert on_disk == saved and 'inotify_headroom' not in on_disk['reading']
+        public_now = json.loads(status_snapshot.path(ship.runtime, status_snapshot.PUBLIC).read_text())
+        assert 'inotify_headroom' not in public_now['reading']
+        detailed = cli.cmd_status(SimpleNamespace(json=False, line=False))
+        assert detailed.data['inotify_headroom'] == pressure.UNKNOWN_TEXT
+        assert pressure.UNKNOWN_TEXT in detailed.render(detailed.data)
+        served_command = cli.cmd_status(SimpleNamespace(json=True, line=False))
+        assert served_command.data['inotify_headroom'] == pressure.UNKNOWN_TEXT
+        line = cli.cmd_status(SimpleNamespace(json=False, line=True))
+        rendered = line.render(line.data)
+        text = rendered if isinstance(rendered, str) else '\n'.join(rendered)
+        assert low in text and pressure.UNKNOWN_TEXT not in text
+
+        state.count = pressure.Reading(104, 4)
+        state.now += pressure.PERIOD
+        svc.inotify_headroom()
+        recovered = watch.status_reading(ship, SimpleNamespace())
+        assert 'inotify_headroom' not in recovered
+        assert 'inotify' not in recovered['facts'].line()
+    finally:
+        lock.close()
 
 
 def test_only_a_slow_pass_counts_and_renewal_uses_the_saved_reading(world):
