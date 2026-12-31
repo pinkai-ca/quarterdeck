@@ -259,6 +259,13 @@ def test_a_stop_deferred_or_failed_leaves_the_reply_as_found_and_its_retry_carri
     old = r.seat.launched()
     monkeypatch.setattr(compaction, '_ending_launch', lambda seat: dict(pane=old.pane, pid=old.pid, at=old.at,
                                                                         start=old.start))
+    # Readiness armed before the stop: the clearance waits on a screen the ship cannot read, with nothing started.
+    r.live['text'] = ''
+    r.live['screens'] = [Screen('synthetic', '', working=None, unknown=UNREAD)]
+    compaction.tick(r.seat)
+    armed = compaction.load(runtime, 'worker')
+    assert armed['attestation'] is not None and armed['attestation'].get('waiting') and r.launches == []
+    original = compaction.path(runtime, 'worker').read_bytes()
     held, reserved = delivery_hold.path(runtime, 'worker').read_bytes(), reservation(runtime)
     assert reserved[0] == reply.id and reply.id not in reserved[2]
     with monkeypatch.context() as fault:
@@ -295,6 +302,12 @@ def test_a_stop_deferred_or_failed_leaves_the_reply_as_found_and_its_retry_carri
     assert override_stop.counts(runtime, 'worker', reply) and override_stop.counts(runtime, 'worker', note)
     assert delivery_hold.path(runtime, 'worker').read_bytes() == held
     assert reservation(runtime) == reserved
+    data = compaction.load(runtime, 'worker')
+    if where == 'busy before the act':  # before admission: the journal exactly as it was, readiness included
+        assert compaction.path(runtime, 'worker').read_bytes() == original
+    else:  # after the disarm: the original valid reservation and digest back, and no automatic start armed again
+        assert (data['reserved'], data['handoff_digest']) == (armed['reserved'], armed['handoff_digest'])
+        assert data['ready'] is None and data['attestation'] is None and data.get('transition') is None
     public, why = handoff_refresh.explicit_handoff(r.seat, store, expected=reply.id)
     assert why is None and public[1].id == reply.id
     r.seat.down(caller=SYSTEMS, override=FOR_FRESH, cleared_by='qd down by spock', handoff=reply.id)  # the retry
