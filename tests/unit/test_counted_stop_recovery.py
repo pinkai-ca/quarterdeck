@@ -95,6 +95,17 @@ def disarm_trace(r, monkeypatch, handoff_id, rejected=None):
     return seen
 
 
+def outcome_reports(runtime, seat='worker'):
+    """The outcome reports filed from ship to ship for the seat's acts, as the act records them: (act, report)."""
+    store = post.Store(runtime)
+    found = []
+    for act in (override_stop.load(runtime, seat) or {}).get('acts', ()):
+        published = (act.get('outcome') or {}).get('published')
+        if published:
+            found.append((act, store.get(published)))
+    return found
+
+
 def reserved_before(step, reply_id):
     assert step['before']['reserved'] == reply_id and reply_id not in step['before']['used']
 
@@ -286,7 +297,13 @@ def test_an_override_records_before_the_stop_keeps_the_current_handoff_and_tells
     told = [m for m in store.for_seat('kirk') if m.sender == post.SHIP]
     assert len(told) == 1 and 'was requested by spock' in told[0].body and 'a runaway loop' in told[0].body
     assert 'stopped' not in told[0].body.split('Reason:')[0]
-    assert 'Still current' in told[0].body and 'needs a new handoff' not in told[0].body
+    for decision in ('Kept', 'Still current', 'needs a new handoff', 'voided', 'Not kept'):  # who, which, why alone
+        assert decision not in told[0].body
+    assert f'act {act["id"]}' in told[0].body and 'override-stop/worker.json' in told[0].body
+    [(reported, report)] = outcome_reports(runtime)
+    assert reported['id'] == act['id'] and (report.kind, report.sender, report.to, report.re) == (
+        'report', post.SHIP, post.SHIP, told[0].id)
+    assert report.body == override_stop.outcome('worker', act) and f'Kept: {reply.id};' in report.body
     assert override_stop.status(runtime, r.ship.seats) == [override_stop.line('worker', act)]
     hold = delivery_hold.load(runtime, 'worker')
     assert hold['state'] == 'holding' and hold['handoff'] == reply.id

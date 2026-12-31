@@ -32,7 +32,7 @@ from quarterdeck.harness.base import Screen
 from quarterdeck.seat import BUSY_WORDS, TransitionBusy
 from quarterdeck.ship import ShipError
 
-from .test_counted_stop_recovery import PROOF, SYSTEMS, codex, counted, fresh_opening, refused
+from .test_counted_stop_recovery import PROOF, SYSTEMS, codex, counted, fresh_opening, outcome_reports, refused
 from .test_cross_program_failover import running, usage  # noqa: F401 - the staged seat's fixtures
 from .test_record_size_refusal import reported, staged  # noqa: F401
 from .test_restart_input_proof import direct_fresh, publish_reply, went_ahead
@@ -140,7 +140,9 @@ def test_a_counted_reply_outlives_its_hold_and_the_named_stop_keeps_and_carries_
     assert act['state'] == 'stopped' and act['preserved'] == [reply.id] and act['unkept'] is None
     assert reply.id not in recorded['voided'] and override_stop.counts(runtime, 'worker', reply)
     told = [m for m in store.for_seat('kirk') if m.sender == post.SHIP]
-    assert len(told) == 1 and 'Still current' in told[0].body and 'Not kept' not in told[0].body
+    assert len(told) == 1 and 'Kept' not in told[0].body and 'Not kept' not in told[0].body
+    [(_, report)] = outcome_reports(runtime)
+    assert report.re == told[0].id and f'Kept: {reply.id};' in report.body and 'Not kept' not in report.body
     opening = fresh_opening(r)
     assert opening.count(reply.body) == 1
 
@@ -182,6 +184,8 @@ def test_a_refresh_reply_lapsed_on_its_refused_start_is_kept_by_a_plain_stop_and
     assert act['state'] == 'stopped' and act['preserved'] == [reply.id] and act['unkept'] is None
     assert reply.id not in recorded['voided'] and override_stop.counts(runtime, 'worker', reply)
     assert delivery_hold.load(runtime, 'worker')['state'] == 'expired', 'the stop reopened no delivery'
+    [(_, report)] = outcome_reports(runtime)
+    assert f'Kept: {reply.id};' in report.body and act['outcome']['published'] == report.id
     opening = fresh_opening(r)
     assert opening.count(reply.body) == 1, 'its body, not only an index line'
 
@@ -219,7 +223,8 @@ def test_true_later_work_and_a_newer_request_still_decide(tmp_path, monkeypatch,
     recorded = override_stop.load(runtime, 'worker')
     act = recorded['acts'][-1]
     assert act['preserved'] == [] and reply.id in recorded['voided'] and act['unkept'] == PROOF
-    assert f'Not kept: {PROOF}.' in override_stop.notice('worker', act)
+    assert f'Not kept: {PROOF}.' in override_stop.outcome('worker', act)
+    assert 'Not kept' not in override_stop.notice('worker', act)
     assert f'(not kept: {PROOF})' in override_stop.line('worker', act)
 
 
@@ -469,4 +474,4 @@ def test_a_stop_named_for_a_record_size_handoff_is_refused_before_anything_chang
     act = recorded['acts'][-1]
     assert act['preserved'] == [] and handoff.id in recorded['voided']
     assert act['unkept'] == handoff_refresh.keep_words(act['unkept']) and act['unkept']
-    assert f'Not kept: {act["unkept"]}' in override_stop.notice('worker', act)
+    assert f'Not kept: {act["unkept"]}' in override_stop.outcome('worker', act)

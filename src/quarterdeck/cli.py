@@ -817,6 +817,8 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
             # The person's word stands: the intent is cleared under the seat's claim, once its guard has passed.
             proof = seat_of(ship, args.seat).down(caller=caller, override=override,
                                                   cleared_by=f'qd down by {caller_of(ship)}', handoff=handoff)
+            if override is not None:
+                proof = _override_where(ship, args.seat, proof)
         if root is None:
             return proof
         return [proof, *_carried(args, ship, root, [args.seat])]
@@ -834,6 +836,18 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
         from . import server_recovery
         server_recovery.retire_after_down(ship, tmux)  # only once every seat and the service are proved down
     return proofs
+
+
+def _override_where(ship, name: str, proof):
+    """The override down's result, with its act's id and where its saved outcome is read."""
+    from . import override_stop
+    try:
+        data = override_stop.load(ship.runtime, name)
+    except ShipError:
+        return proof
+    if not data or not data['acts'] or not isinstance(proof, str):
+        return proof
+    return f"{proof}\noverride {override_stop.where(name, data['acts'][-1])}"
 
 
 def _carried(args: argparse.Namespace, ship, root: Path, names: list[str] | None) -> list[str]:

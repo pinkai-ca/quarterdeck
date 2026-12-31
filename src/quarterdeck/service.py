@@ -2632,6 +2632,7 @@ class Service:
         paths = [path for path in request_queue.arrival_paths(self.runtime) if path is not None]
         self._requests(paths)
         Service.refusal_notices(self)
+        Service.override_outcomes(self)
         if getattr(self, 'rest', None) is not None:
             for path in paths:
                 try:
@@ -2863,6 +2864,38 @@ class Service:
                 self.log('error', step='refresh-attempt-notice', seat=name, attempt=attempt, error=type(error).__name__)
                 continue
             pending.discard((name, attempt))
+
+    def override_outcomes(self):
+        """Report the outcomes still owed by systems seats' override stops (override_stop.deliver_outcomes): the same
+        report under its saved id, never a second, whether the stop's own path failed to post it, the seat stays down,
+        or the stop was made by a direct qd down after this service started. Each pass stats each declared seat's
+        record alone; a record is read only when its stamp changed since this service last read it in full, or while
+        it still owes a report. No post folder is listed. Under the seat's lifecycle claim, taken without waiting: a
+        busy seat is looked at on a later pass. A failure is logged by seat alone and stays owed."""
+        from . import lifecycle, override_stop
+        declared = getattr(getattr(self, 'ship', None), 'seats', None)
+        if not declared or getattr(self, 'runtime', None) is None:
+            return
+        seen = getattr(self, 'override_seen', None)
+        if seen is None:
+            seen = self.override_seen = {}
+        for name in sorted(declared):
+            try:
+                stamp = override_stop.stamp(self.runtime, name)
+            except OSError as error:
+                self.log('error', step='override-outcome', seat=name, error=type(error).__name__)
+                continue
+            if stamp is None or seen.get(name) == stamp:
+                continue
+            try:
+                with lifecycle.claim(self.runtime, name, wait=0):
+                    override_stop.deliver_outcomes(self.runtime, name)
+                    if not override_stop.owed(self.runtime, name):
+                        seen[name] = override_stop.stamp(self.runtime, name)
+            except lifecycle.Busy:
+                continue
+            except (ShipError, OSError, ValueError) as error:
+                self.log('error', step='override-outcome', seat=name, error=type(error).__name__)
 
     def prune_request_notices(self):
         """After a later canonical launch, terminal receipts no longer carry any evidence."""

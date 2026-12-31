@@ -10,7 +10,12 @@ launch's span (counts). A stop deferred, cut short, failed or of unknown outcome
 none voided, its delivery hold as it was, and a reservation this stop released given back (Seat.down); its retry
 continues the same act. The kept reply's delivery hold stays. The seat's next start is ordinary recovery,
 recorded once a new launch has started (recovered). The status names every act until that recovery, and the captain
-is told once. An old record with no preserved list loads as keeping none.
+is told once, before the stop, only who asked to stop which seat and why (notice). The decision is reported once the
+stop is certain: the same save that persists it records the report owed (outcome), and one report from ship to ship,
+linked to that notice where there is one, then states exactly the saved decision (deliver_outcomes: prepared with its
+id first, published in those bytes, marked after). The stop, its retry, and the service's pass deliver it; a post
+failure changes no stop. An act asked, failed or of unknown outcome owes none: its retry is the same act. An act
+written before this owes none either. An old record with no preserved list loads as keeping none.
 
 One file per seat, written only under that seat's lifecycle claim: runtime/post/override-stop/<seat>.json.
 """
@@ -85,6 +90,11 @@ def load(runtime, seat) -> dict | None:
                     raise ValueError(key)
             if act.get('unkept') is not None and not isinstance(act['unkept'], str):
                 raise ValueError('unkept')  # absent on a record written before the reason was named
+            outcome = act.get('outcome')  # absent on a record written before the decision was reported
+            if outcome is not None and (not isinstance(outcome, dict) or set(outcome) != {'message', 'published'}
+                                        or not all(item is None or isinstance(item, str)
+                                                   for item in outcome.values())):
+                raise ValueError('outcome')
     except (ValueError, TypeError, KeyError, AttributeError) as error:
         raise ShipError(UNREADABLE) from error
     return data
@@ -165,9 +175,30 @@ def begin(runtime, seat, *, caller, why, launch, handoffs, preserved=(), indexed
         act = dict(id=secrets.token_hex(8), caller=caller, reason=why, at=now, until=now, launch=identity,
                    handoffs=sorted(found), preserved=kept, indexed=indexed, attempts=[], state='asked',
                    notified=None, recovery=None, unkept=None if kept else unkept)
-        data['acts'] = (data['acts'] + [act])[-KEPT:]
+        data['acts'] = _pruned(data['acts'] + [act])
     _save(runtime, seat, data)  # nothing is voided before the stop is certain (settle, void_unkept)
     return act
+
+
+def _owes(act) -> bool:
+    """Whether the act owes its outcome report: certain, and its report not yet published."""
+    outcome = act.get('outcome')
+    return isinstance(outcome, dict) and outcome.get('published') is None and act.get('state') in CERTAIN
+
+
+def _pruned(acts) -> list:
+    """The newest KEPT acts, and any older act whose outcome report is still owed: an unpaid report is never pruned."""
+    keep = acts[-KEPT:]
+    return [act for act in acts[:-KEPT] if _owes(act)] + keep
+
+
+def _certain(act, state) -> None:
+    """The act is certain: its state, its end, and the outcome report owed, all in the save that persists the
+    decision, so an interruption before the report is prepared cannot lose it. Never owed twice."""
+    act['state'] = state
+    act['ended_at'] = _now().isoformat()
+    act['detail'] = None
+    act.setdefault('outcome', dict(message=None, published=None))
 
 
 def _update(runtime, seat, act_id, **fields) -> dict | None:
@@ -247,6 +278,7 @@ def settle(runtime, seat, act_id, found, preserved, unkept=None) -> str | None:
     if not keep or keep not in previous:
         act['indexed'] = []
     data['voided'] = sorted({*data['voided'], *(found - set(act['preserved']))})
+    _certain(act, 'stopped')
     _save(runtime, seat, data)
     return keep
 
@@ -258,26 +290,19 @@ def void_unkept(runtime, seat, act_id) -> set:
     act = next(act for act in data['acts'] if act['id'] == act_id)
     voided = set(act['handoffs']) - set(_kept(act))
     data['voided'] = sorted({*data['voided'], *voided})
+    _certain(act, 'still ending')
     _save(runtime, seat, data)
     return voided
 
 
 def ended(runtime, seat, act_id, state, detail=None) -> None:
+    """The act's end. A certain act keeps the end its decision was saved with (_certain); an uncertain end never
+    replaces a certain one."""
+    data = load(runtime, seat)
+    act = next((act for act in (data or {}).get('acts', ()) if act['id'] == act_id), None)
+    if act is None or (act['state'] in CERTAIN and 'outcome' in act):
+        return
     _update(runtime, seat, act_id, state=state, detail=detail, ended_at=_now().isoformat())
-
-
-def _decision(act) -> str:
-    """What the notice and the status say was voided, and what still counts. The reason's own words are not in it."""
-    kept = _kept(act)
-    named = list(act['handoffs'])
-    if kept:
-        voided = ', '.join(item for item in named if item not in kept) or 'none'
-        current = ', '.join(kept)
-        return (f'Handoffs voided once it has stopped: {voided}. Still current: {current}; it counts for the fresh '
-                f'start that follows the stop while it stays the current reply.')
-    handoffs = ', '.join(named) or 'none could be named'
-    return (f'Handoffs voided once it has stopped: {handoffs}; none of them counts for a fresh start again, and a stop '
-            f'that does not complete leaves each as it was.{_why_unkept(act)}')
 
 
 def _unkept(act) -> str | None:
@@ -299,15 +324,117 @@ def _why_unkept(act) -> str:
     return f' Not kept: {words}' + ('' if words.endswith('.') else '.')
 
 
+def where(seat, act) -> str:
+    """Where the act's saved outcome is read, by any seat, after any recovery: its record, and the status meanwhile."""
+    return (f'act {act["id"]}; its outcome is reported from ship once the stop is certain, and saved with the '
+            f"report's id in runtime/post/override-stop/{seat}.json; qd status shows it while it stands")
+
+
 def notice(seat, act) -> str:
-    """Sent before the stop: it says what was asked, never that the seat stopped, and points to the status."""
+    """Sent before the stop: who asked to stop which seat and why, and where its outcome will be read. No decision,
+    no claim that a handoff is current or void, no refusal reason and no promise of a next start."""
     again = (f' This is attempt {len(act["attempts"]) + 1} of the same stop; no notice of an earlier attempt is '
              'known to have reached you.' if act['attempts'] else '')
-    fresh = '' if _kept(act) else (' If it stops, its next fresh start needs a new handoff; until it stops, every '
-                                   'handoff stands as it was.')
     return (f'A stop of {seat} over its handoff was requested by {act["caller"]} with --override. Reason: '
-            f'{act["reason"]}. {_decision(act)} Whether and when {seat} ended is not known yet: qd status shows the '
-            f'outcome until its next start, which is ordinary recovery.{fresh}{again}')
+            f'{act["reason"]}. Its outcome is not known yet: {where(seat, act)}.{again}')
+
+
+def outcome(seat, act) -> str:
+    """The outcome report's words, from the act's saved decision alone, for a certain act: stopped, or its window
+    closed while its program still ends (no exit is claimed). The kept reply, or none with the fixed reason where one
+    is saved, and the handoffs voided."""
+    kept = _kept(act)
+    voided = ', '.join(item for item in act['handoffs'] if item not in kept) or 'none'
+    how = ('it stopped' if act['state'] == 'stopped' else
+           'its window was closed while its program was still ending; whether the program has exited is not stated')
+    decision = (f'Kept: {kept[0]}; it counts for the fresh start that follows while it stays the current reply.'
+                if kept else f'Kept: none; its next fresh start needs a new handoff.{_why_unkept(act)}')
+    return (f'The stop of {seat} requested by {act["caller"]} with --override (act {act["id"]}) is certain: {how}. '
+            f'{decision} Voided: {voided}.')
+
+
+def _outcome_message(seat, act):
+    """The act's saved outcome report, exactly as its decision composes it: ship's report to ship, linked to the
+    notice it names or to nothing, in the exact bytes a post of it writes. Anything else raises ShipError."""
+    from . import post
+    saved = act['outcome']['message']
+    refused = ShipError(f'{seat}: override act {act["id"]}: its saved outcome report is out of form; not posted')
+    try:
+        message = post.Message.from_json(saved)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise refused from None
+    link = act['notified'] if isinstance(act.get('notified'), str) else None
+    if (message.to_json() != saved or (message.kind, message.sender, message.to) != ('report', post.SHIP, post.SHIP)
+            or message.re not in (None, link) or message.body != outcome(seat, act)
+            or (message.subject, message.due, message.speed) != (None, None, None)):
+        raise refused
+    return message
+
+
+def owed(runtime, seat) -> list[str]:
+    """The ids of the seat's acts that owe their outcome report. ShipError where the record cannot be read."""
+    data = load(runtime, seat)
+    return [act['id'] for act in (data or {}).get('acts', ()) if _owes(act)]
+
+
+def deliver_outcomes(runtime, seat) -> list[str]:
+    """Report each owed outcome once, under the caller's lifecycle claim of the seat: prepared with its id and saved
+    first where it is not yet, then published in exactly those bytes (post.fixed_report), then marked, after reading
+    the record again, only where the act still holds that same saved report. A report the store already holds under
+    its id is that same post when its bytes are the saved ones, and is only marked; other bytes there raise and
+    publish nothing. Returns the report ids published or found published now. Raises ShipError or OSError, leaving
+    the act owed; a later look tries it again. No stop is changed here."""
+    from . import post
+    done = []
+    for act_id in owed(runtime, seat):
+        data = load(runtime, seat)
+        act = next((item for item in data['acts'] if item['id'] == act_id), None)
+        if act is None or not _owes(act):
+            continue
+        if act['outcome']['message'] is None:
+            link = act['notified'] if isinstance(act.get('notified'), str) else None
+            message = post.Store(runtime).prepare('report', post.SHIP, post.SHIP, outcome(seat, act), re=link)
+            act['outcome']['message'] = message.to_json()
+            _save(runtime, seat, data)
+        message = _outcome_message(seat, act)
+        store = post.Store(runtime)
+        target = store.dir / f'{message.id}.json'
+        with post.admission(runtime, post.SHIP):
+            try:
+                existing = target.read_text()
+            except FileNotFoundError:
+                existing = None
+            if existing is None:
+                with post.fixed_report(store, message):
+                    store.new(message.kind, message.sender, message.to, message.body)
+            elif existing != act['outcome']['message']:
+                raise ShipError(f'{seat}: override act {act_id}: another post holds its outcome report\'s id')
+        data = load(runtime, seat)
+        current = next((item for item in data['acts'] if item['id'] == act_id), None)
+        if current is not None and _owes(current) and current['outcome']['message'] == act['outcome']['message']:
+            current['outcome']['published'] = message.id
+            _save(runtime, seat, data)
+            done.append(message.id)
+    return done
+
+
+def report_outcomes(runtime, seat) -> str | None:
+    """deliver_outcomes for the stop's own path: a failure is returned in words, never raised, so the stop stands."""
+    try:
+        deliver_outcomes(runtime, seat)
+    except (ShipError, OSError, ValueError) as error:
+        return str(error).splitlines()[0][:200] if str(error) else type(error).__name__
+    return None
+
+
+def stamp(runtime, seat):
+    """The record's file stamp (inode, size, modification time), or None where there is no record: the service reads
+    a record again only once its stamp changes, or while it still owes a report."""
+    try:
+        info = path(runtime, seat).stat()
+    except FileNotFoundError:
+        return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns)
 
 
 def tell_captain(ship, seat, act) -> None:
@@ -371,12 +498,16 @@ def line(seat, act) -> str:
             text += f' (not kept: {words.rstrip(".")})'
     if not act.get('notified'):
         text += '; the captain was not told'
+    report = act.get('outcome')
+    if isinstance(report, dict):
+        text += (f'; outcome reported in {report["published"]}' if report.get('published')
+                 else '; outcome report pending' if act['state'] in CERTAIN else '')
     return text
 
 
 def status(runtime, names) -> list[str]:
-    """One line for each seat whose latest override act has no recorded recovery yet, or whose record is
-    unreadable."""
+    """One line for each seat whose latest override act has no recorded recovery yet, for each act whose outcome
+    report is still owed, or whose record is unreadable. An act recovered and reported leaves the status."""
     lines = []
     for name in sorted(names):
         try:
@@ -384,7 +515,11 @@ def status(runtime, names) -> list[str]:
         except ShipError:
             lines.append(f'{name}: {UNREADABLE}')
             continue
-        if data and data['acts'] and data['acts'][-1].get('recovery') is None \
-                and data['acts'][-1]['state'] != 'superseded':
-            lines.append(line(name, data['acts'][-1]))
+        if not data or not data['acts']:
+            continue
+        latest = data['acts'][-1]
+        if latest.get('recovery') is None and latest['state'] != 'superseded':
+            lines.append(line(name, latest))
+        lines.extend(line(name, act) for act in data['acts']
+                     if _owes(act) and not (act is latest and latest.get('recovery') is None))
     return lines

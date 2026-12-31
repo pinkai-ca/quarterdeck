@@ -3132,12 +3132,14 @@ class Seat:
             override_stop.void_unkept(self.ship.runtime, self.name, act_id)
             self._cancel_unkept_hold(found, guard.get('preserved'))
             override_stop.ended(self.ship.runtime, self.name, act_id, 'still ending')
+            override_stop.report_outcomes(self.ship.runtime, self.name)  # a failure stays owed: the service retries
             return True
         if launched is None and not self.is_up:
             found, keep = guard.get('settle', (guard.get('found', ()), guard.get('preserved')))
             kept = override_stop.settle(self.ship.runtime, self.name, act_id, found, keep, guard.get('unkept'))
             self._cancel_unkept_hold(found, kept)
             override_stop.ended(self.ship.runtime, self.name, act_id, 'stopped')
+            override_stop.report_outcomes(self.ship.runtime, self.name)  # a failure stays owed: the service retries
             return True
         override_stop.ended(self.ship.runtime, self.name, act_id, 'unknown', proof.splitlines()[0][:200])
         return False
