@@ -203,11 +203,21 @@ def checked(why):
     return words('unknown')
 
 
-def failure(error, default):
-    """A later preflight may have wrapped a refusal. Preserve only a complete known explanation."""
+def at_stop(seat, why):
+    """An approved act's fixed reason as a refusal before the stop words it: in the stop's own words around it
+    (end_proof.words, as Seat._require_counted_handoff words every other act's), the one form an attempt reads its
+    cause from (refresh_attempts._final_form). Fixed words and the seat's name alone."""
+    from . import end_proof
+    return end_proof.words(seat, 'fresh', why.rstrip('.'), look=False)
+
+
+def failure(error, default, seat=None):
+    """A later preflight may have wrapped a refusal. Preserve only a complete known explanation: one of the fixed
+    reasons, or, given the SEAT, one of them in that seat's words at the stop (at_stop)."""
     from .carriage_plan import ImpossibleBudget
     from .compaction import ReplyHeld
     if isinstance(error.__cause__, (ImpossibleBudget, ReplyHeld)):
         return words('carriage')
-    return next((str(exc) for exc in (error, error.__cause__) if exc is not None and str(exc) in _SAFE),
+    safe = _SAFE if seat is None else _SAFE | {at_stop(seat, why) for why in _SAFE}
+    return next((str(exc) for exc in (error, error.__cause__) if exc is not None and str(exc) in safe),
                 words(default))

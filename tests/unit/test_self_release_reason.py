@@ -79,6 +79,16 @@ def final_line(monkeypatch, why, name=SEAT, *, inner=None, look=False, tail=Fals
     return served(line, wrappers)
 
 
+def approved_final(monkeypatch, why, name=SEAT, *, seat=None):
+    """An approved act's start refused at the stop's own last check: the check's fixed reason WHY in the stop's words
+    (approval_words.at_stop, as Seat._require_counted_handoff raises it), kept by the approved act's filter for SEAT
+    (approval_words.failure, as handoff_refresh._claimed_act calls it), inside the act's refusal, under the service's
+    one wrapper."""
+    error = end_proof.Held(approval_words.at_stop(SimpleNamespace(name=name), why))
+    detail = approval_words.failure(error, 'preflight', SimpleNamespace(name=seat or name))
+    return served(act_line(monkeypatch, f'{compaction.PREFLIGHT_REFUSED} ({detail})', name))
+
+
 NO_FORM = 'synthetic words of no fixed form'
 # Every fixed reason the ship names, as the stop's last check would carry it (handoff_refresh.check, and the grouped
 # reading changed at the stop), with its label: those matched whole, those a reader composes, those matched by head.
@@ -161,6 +171,9 @@ CASES = [
     # In form with a reason of no fixed form: the stop's check, its cause unknown. The words that ask a person to look
     # are in form too: the wrapper and the seat identify the check, but the optional guidance leaves no exact cause.
     # The real path words its refusal with look=False.
+    # An approved act's refusal there: the same one form, its fixed reason read by its approval label, each one.
+    *[(lambda m, key=key: approved_final(m, approval_words.words(key)), 'act-check', f'approval-{key}')
+      for key in approval_words.REASONS],
     (lambda m: final_line(m, NO_FORM), 'act-check', None),
     (lambda m: final_line(m, counted_reply.NOT_ENABLED, look=True), 'act-check', None),
     # Out of form, each read as before this form existed: another seat inside and an unrelated detail, under the
@@ -222,6 +235,8 @@ def test_each_refusing_check_names_itself_in_both_outcomes_and_the_one_notice(ru
     ('its counted handoff turn has not ended', 'service.py'),
     ('its grouped restart reading changed at the stop', 'seat.py'),
     ("raise end_proof.Held(end_proof.words(self, 'fresh', why, look=False))", 'seat.py'),
+    ('raise end_proof.Held(approval_words.at_stop(self, why))', 'seat.py'),
+    ("approval_words.failure(error, 'preflight', seat) if approved else str(error)", 'handoff_refresh.py'),
     ("if proof.startswith('refused:'):\n            raise end_proof.Held(proof)", 'seat.py'),
     ('answer = f"refused: {error}"  # a refusal is an answer: its asker reads why', 'service.py'),
     (f"not_started(f'{compaction.PREFLIGHT_REFUSED} ({{detail}})', earlier=True)", 'handoff_refresh.py'),
@@ -268,14 +283,43 @@ def test_only_the_services_one_wrapper_around_the_acts_own_line_is_the_final_for
     assert expected[1] != 'not-enabled', 'no shape but the one form is credited with the reason'
 
 
-def test_an_approved_acts_refusal_at_the_stop_reads_as_it_did(monkeypatch):
-    """The approved act keeps its fixed reason bare through the last check (approval_words.failure): never end_proof's
-    words, so the final form does not take it, and the service's answer reads exactly as it did before this form: no
-    earlier form takes the wrapped line, so the outcome decides."""
-    error = end_proof.Held(approval_words.words('publication'))
-    line = served(act_line(monkeypatch, f"{compaction.PREFLIGHT_REFUSED} ({approval_words.failure(error, 'preflight')})"))
-    assert refresh_attempts._final_form().fullmatch(line) is None
-    assert refresh_attempts._ACT.match(line) is None and refresh_attempts._HELD.fullmatch(line) is None
+def test_an_approved_acts_refusal_at_the_stop_names_its_approval_cause(monkeypatch):
+    """The approved act's fixed reason at the stop's last check is worded as every other act's there (one form, never
+    a second for one fact): the final form takes it and names its approval label; the reason itself is the approved
+    act's words, unchanged inside the stop's."""
+    why = approval_words.words('publication')
+    line = approved_final(monkeypatch, why)
+    assert refresh_attempts._final_form().fullmatch(line).group('seat', 'why') == (SEAT, why.rstrip('.'))
+    assert why in line, "the approved act's own words, whole"
+    _, outcome = refresh_attempts.classify(line, seat=SEAT, counted_request=ORDER, was_started=False)
+    assert refresh_attempts.refusal_reason(line, outcome) == ('act-check', 'approval-publication')
+
+
+@pytest.mark.parametrize('name', ['a seat with spaces', 'a: seat'])
+def test_an_approved_acts_refusal_at_the_stop_reads_whatever_the_seat_is_named(monkeypatch, name):
+    line = approved_final(monkeypatch, approval_words.words('turn'), name)
+    assert refresh_attempts.refusal_reason(line, 'refused') == ('act-check', 'approval-turn')
+
+
+def test_the_approved_filter_keeps_the_stop_form_only_for_its_own_seat_and_a_fixed_reason(monkeypatch):
+    """approval_words.failure keeps the stop's words only around a fixed reason, and only for the seat it is given:
+    another seat's, a reason of no fixed form, or no seat at all reads its default, as before; that default is not
+    the final form, so it reads by the outcome, as it did."""
+    seat = SimpleNamespace(name=SEAT)
+    why = approval_words.words('publication')
+    stop = approval_words.at_stop(seat, why)
+    assert approval_words.failure(end_proof.Held(stop), 'preflight', seat) == stop
+    for error, given in ((end_proof.Held(stop), None),
+                         (end_proof.Held(stop), SimpleNamespace(name='other')),
+                         (end_proof.Held(approval_words.at_stop(seat, 'its grouped restart reading changed at the '
+                                                                'stop')), seat),
+                         (end_proof.Held(approval_words.at_stop(seat, PRIVATE)), seat)):
+        assert approval_words.failure(error, 'preflight', given) == approval_words.words('preflight')
+    problem = ShipError(PRIVATE)
+    problem.__cause__ = end_proof.Held(stop)  # a later preflight wrapping it keeps it, as it keeps a bare reason
+    assert approval_words.failure(problem, 'preflight', seat) == stop
+    line = approved_final(monkeypatch, why, seat='other')
+    assert approval_words.words('preflight') in line and refresh_attempts._final_form().fullmatch(line) is None
     _, outcome = refresh_attempts.classify(line, seat=SEAT, counted_request=ORDER, was_started=False)
     assert refresh_attempts.refusal_reason(line, outcome) == (
         refresh_attempts._BY_OUTCOME.get(outcome, refresh_attempts.OTHER), None)

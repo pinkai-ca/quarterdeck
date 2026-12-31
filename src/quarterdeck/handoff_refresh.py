@@ -2901,7 +2901,7 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
                     intact = not proof_state['ended'] or not proof_state.get('retired') and intact
         except Exception:
             intact = False
-        detail = approval_words.failure(error, 'preflight') if approved else str(error)
+        detail = approval_words.failure(error, 'preflight', seat) if approved else str(error)
         if intact:
             return not_started(f'its start was refused before the stop ({detail})', earlier=True)
         if approved:

@@ -17,7 +17,8 @@ A refused attempt also keeps its first refusing check as one label of REASON_WOR
 carried one of the ship's own fixed reasons, that reason's label too (cause): read from the refusal's fixed forms
 alone (refusal_reason), never its text, so nothing of a record, a screen or an error is kept. A refusal at the stop's
 own last check, which the act carries in end_proof's words inside its own and the service records under its one
-wrapper, names its fixed reason the same way (one form, _final_form). A form this version does not know reads OTHER. A record written before these fields stays valid
+wrapper, names its fixed reason the same way (one form, _final_form); an approved act's refusal there carries its
+approval reason in that same form (approval_words.at_stop). A form this version does not know reads OTHER. A record written before these fields stays valid
 without them.
 
 The seat is told the refusal of its own request by one report from the ship, in those fixed words and ids alone. The
@@ -385,8 +386,9 @@ def _cause(text: str) -> str | None:
     if text in _READER_CAUSES:
         return _READER_CAUSES[text]
     from .approval_words import REASONS, words
-    approval = {variant: f'approval-{key}' for key, reason in REASONS.items() for variant in (reason, words(key))}
-    if text in approval:  # the reason alone, or as the approved act words it (approval_words.words)
+    approval = {variant: f'approval-{key}' for key, reason in REASONS.items()
+                for variant in (reason, words(key), words(key).rstrip('.'))}
+    if text in approval:  # the reason alone, as the approved act words it (approval_words.words), or at the stop (at_stop)
         return approval[text]
     for prefix, carried in (('its last turn is not proved complete: ', UNPROVED_END),
                             ('its tools are open or cannot all be read', None)):

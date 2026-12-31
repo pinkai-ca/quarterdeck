@@ -1776,7 +1776,11 @@ def test_admission_recheck_preserves_only_known_approval_words(world, monkeypatc
     monkeypatch.setattr(handoff_refresh, 'check', lambda *args, **kwargs: (None, why))
     with pytest.raises(end_proof.Held) as error:
         seat._require_counted_handoff(dict(order='ord-request', acting=acting))
-    assert approval_words.failure(error.value, 'preflight') == why
+    # In the stop's own words around the fixed reason, the one form its attempt reads; kept for this seat alone.
+    assert str(error.value) == approval_words.at_stop(seat, why) == end_proof.words(seat, 'fresh', why.rstrip('.'),
+                                                                                      look=False)
+    assert approval_words.failure(error.value, 'preflight', seat) == approval_words.at_stop(seat, why)
+    assert approval_words.failure(error.value, 'preflight') == approval_words.words('preflight')
     problem = FreshPreflight('private-sentinel')
     problem.__cause__ = ShipError(why)
     assert approval_words.failure(problem, 'preflight') == why
