@@ -55,6 +55,13 @@ adds these fields from current evidence. The saved reading and public
 dashboard contain neither field. Evidence write failures appear in
 `facts.operational_notices`.
 
+An unknown inotify headroom reading adds `inotify_headroom`, the fixed line
+`inotify estimated headroom unknown`, to that same private status. The status
+command and a served reading copy it from the service's saved record and do not
+walk processes. It is absent from the status line while no low episode is open.
+While a low episode is open the low notice stays on the line and this field
+stays beside it. A known reading omits the field. The public dashboard omits it.
+
 The ordinary status table shows a scratch line only when there is an issue.
 Detailed seat rows show `scratch` for managed Claude scratch and
 null otherwise. Its `bytes` is the allocated size of the seat's scratch tree, or null

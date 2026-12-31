@@ -292,6 +292,8 @@ def served_result(ship):
             return None, 'accounting-unknown' if accounting == accounting_health.UNKNOWN else 'accounting-changed'
         reading['facts']['operational_notices'] = operational_notices.readings(ship.runtime)
         reading['facts']['grading_panel'] = grading_panel.alerts(ship.runtime, time.time_ns() / 1e9)
+        from . import inotify_pressure
+        inotify_pressure.attach(reading, ship.runtime)
         if reason := _clock_refusal(data, MAX_AGE_NS):
             return None, f'snapshot-{reason}-after-checks'
         return labelled(reading, 'served', data['wall']), None

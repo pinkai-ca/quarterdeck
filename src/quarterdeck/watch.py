@@ -567,6 +567,8 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
     from . import release_chain
     if closures := release_chain.expiry_lines(ship.runtime):
         data['rehearsal_closures'] = closures
+    from . import inotify_pressure
+    inotify_pressure.attach(data, ship.runtime)
     return data
 
 
@@ -603,6 +605,8 @@ def render_table(data: dict) -> list[str]:
     recovery_lines.extend(file_watch.words(issue, detail=True) for issue in data.get('file_watches', ()))
     if 'inotify_instances' in data:
         recovery_lines.append(f"inotify instance limit: {data['inotify_instances']['limit']}")
+    if isinstance(data.get('inotify_headroom'), str):
+        recovery_lines.append(data['inotify_headroom'])
     rows = [head, *recovery_lines, f"{'seat':<10} {'activity':<24} {'door':<40} {'order':<10} {'tokens today':>12}  harness · provider · pool · model · effort"]
     if accounting := getattr(facts, 'accounting', None):
         rows.insert(1, accounting)
