@@ -12,7 +12,11 @@ import pytest
 
 from quarterdeck import auth_failure, human_wake, post, post_index, recovery, service, turn_failure
 from quarterdeck.service import Service
-from tests.watch_standin import Watches, scarce_host
+from tests.watch_standin import host_proof, standin_watches  # noqa: F401 - fixture
+
+# Every watch in this file is the host-free stand-in (tests/watch_standin.py), and the host has no inotify instance to
+# give, so no case depends on how busy the machine is. human_delivery, which other files import, requests the same one.
+pytestmark = pytest.mark.usefixtures('standin_watches')
 
 
 def world(tmp_path):
@@ -296,7 +300,10 @@ def test_human_wake_stays_outside_the_crew_reading_scope(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def human_delivery(tmp_path, request):
+def human_delivery(tmp_path, request, standin_watches):
+    """A delivery world on the stand-in watch: other files import this fixture, and wherever it goes the shared
+    standin_watches comes with it, once (tests/watch_standin.py). A file that imports it imports standin_watches too,
+    since pytest finds a fixture's own fixtures by name in the file of the test."""
     from quarterdeck import ship, trusted_files
     from quarterdeck.harness.synthetic_record import PiShape
     from quarterdeck.seat import Launched
@@ -826,15 +833,6 @@ def test_walk_rechecks_deliveries_served_at_its_own_checkpoint(human_delivery, m
     journal = post.Attempts(svc.runtime)
     for message in messages:
         assert [attempt.result for attempt in journal.for_message(message.id)] == ['delivered']
-
-
-@pytest.fixture
-def standin_watches(monkeypatch):
-    """The host-free stand-in watch (tests/watch_standin.py) on a host with no inotify instance to give."""
-    scarce_host(monkeypatch)
-    watches = Watches.install(monkeypatch)
-    yield watches
-    watches.close_all()
 
 
 @pytest.mark.parametrize('watch', ['quiet', 'no instance'])
@@ -1480,3 +1478,8 @@ def test_the_closure_changes_no_delivery_and_reads_the_post_no_more(tmp_path, mo
         outcomes.append((len(listed), [len(ids) for ids in listed], delivered, reads,
                          latest.get(taken.id), latest.get(held.id), latest.get(still.id), latest.get(closed.id)))
     assert outcomes[0] == outcomes[1]
+
+
+def test_the_host_has_no_inotify_instance_to_give_for_this_file(tmp_path):
+    """The shim and the stand-in this file runs under (watch_standin.host_proof)."""
+    host_proof(tmp_path)

@@ -22,16 +22,20 @@ from unittest.mock import Mock
 import pytest
 
 from quarterdeck import post, post_append, post_index, post_notices, service_inbox, servicectl
+from tests.watch_standin import FIRST, host_proof, standin_watches  # noqa: F401 - fixture
 from .test_delivery_notice_eligibility import accepted_once, crew, delivery  # noqa: F401 - fixtures
 from .test_delivery_reading import human_delivery  # noqa: F401 - fixture
 
-pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+# Every watch here is the host-free stand-in (tests/watch_standin.py), and the host has no inotify instance to give, so
+# no case depends on how busy the machine is: the kept store's watch, its recovery among them. The cost cases put
+# their own publication queues (cost_watches) in front of it, and hand it whatever they did not open.
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room', 'standin_watches')
 
 
 @pytest.fixture(autouse=True)
 def closed_inventories(monkeypatch):
     """Every kept inventory a test makes, the service's replaced stores among them, is closed at teardown: no test
-    holds an inotify instance past its end, and none depends on how many the machine has left beyond its own."""
+    holds a watch past its end."""
     made = []
     init = post._Inventory.__init__
 
@@ -664,21 +668,27 @@ def filing(svc):
 @pytest.fixture
 def cost_watches(delivery, monkeypatch):
     """Feed DirectoryChanges the JSON publications in these single-writer cases, without a host watch.
-    Each open has its own queue. Keep the real event parser, stamps, validation and delivery reads."""
+    Each open has its own queue. Keep the real event parser, stamps, validation and delivery reads. A watch opened
+    before these queues (the file's stand-in, standin_watches) is read and closed by the stand-in still: its
+    descriptors and these never meet."""
     store = delivery.svc.store.dir
     projection_folders(delivery.svc.runtime)
     info = store.stat()
     identity = info.st_dev, info.st_ino
     routes = max(item.changed for item in service_inbox.projection(delivery.svc.runtime))
     mode = SimpleNamespace(loss=None, published=False, young=max(info.st_mtime_ns, info.st_ctime_ns, routes), log=[])
-    first = 1 << 40  # disjoint from real descriptors
+    first = FIRST << 8  # disjoint from real descriptors and from the stand-in's
     serial = count(first)
     queues = {}
+    opened = set()
+    beneath = post_index.os  # the stand-in's read and close, for every descriptor not opened here
 
     def instance(flags):
         if mode.loss == 'instance':
             return -1
-        return next(serial)
+        descriptor = next(serial)
+        opened.add(descriptor)
+        return descriptor
 
     def register(fd, path, mask):
         info = os.fstat(int(os.path.basename(path)))  # the directory passed as /proc/self/fd/<fd>
@@ -692,16 +702,19 @@ def cost_watches(delivery, monkeypatch):
         return 1
 
     def read(fd, size):
+        if fd not in opened:
+            return beneath.read(fd, size)
         if fd not in queues:
-            return os.read(fd, size)
+            return os.read(fd, size)  # closed here: the descriptor is no longer an instance
         events = queues[fd][1]
         if not events:
             raise BlockingIOError
         return events.pop(0)
 
     def close(fd):
-        if fd < first:
-            return os.close(fd)
+        if fd not in opened:
+            return beneath.close(fd)
+        opened.discard(fd)
         queues.pop(fd, None)  # registration failure also closes the instance
 
     replace = post.post_dir._replace_bytes
@@ -1112,3 +1125,38 @@ def test_the_service_says_once_when_its_store_watch_is_unsupported_and_when_it_r
     for _ in range(2):
         Service.observe_store_watch(service)
     assert logged[1:] == [('store-watch-recovered', {})] and operational_notices.readings(runtime) == []
+
+
+def test_the_host_has_no_inotify_instance_to_give_for_this_file(tmp_path):
+    """The shim and the stand-in this file runs under (watch_standin.host_proof)."""
+    host_proof(tmp_path)
+
+
+@crew
+def test_the_cost_queues_hand_the_stand_ins_watches_back_to_it(delivery, monkeypatch, cost_watches, standin_watches):
+    """A watch the stand-in opened before cost_watches stays the stand-in's: read through it and closed by it, never
+    a cost queue's; and a cost queue's descriptor never reaches the stand-in."""
+    store = delivery.svc.store.dir
+
+    def opened():
+        directory = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            info = os.fstat(directory)
+            return post_index.DirectoryChanges(directory, (info.st_dev, info.st_ino))
+        finally:
+            os.close(directory)
+
+    library = SimpleNamespace(inotify_init1=standin_watches.instance, inotify_add_watch=standin_watches.register)
+    with monkeypatch.context() as before:  # as a watch opened before cost_watches was
+        before.setattr(post_index, 'ctypes', SimpleNamespace(CDLL=lambda *a, **kw: library, get_errno=lambda: 0))
+        earlier = opened()
+    assert earlier.fd in standin_watches.registered and earlier.fd in standin_watches.instances
+    queued = opened()  # a cost queue's
+    assert queued.fd is not None and queued.fd not in standin_watches.instances
+    name = 'ord-20320405-0005-synthetic-zzzzaf.json'
+    (store / name).write_text('{}')  # written by hand: no publication reaches the cost queue
+    assert earlier.names() == {name} and queued.names() == set()
+    descriptor = earlier.fd
+    earlier.close()
+    queued.close()
+    assert descriptor not in standin_watches.registered and descriptor not in standin_watches.instances

@@ -12,7 +12,12 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import cli, durable, post, post_lookup, post_reads, post_threads, ship as shipmod, trusted_files
+from tests.watch_standin import host_proof, standin_watches  # noqa: F401 - fixture
 from .test_post_repeat import operator  # noqa: F401
+
+# The holders' store watch is the host-free stand-in (tests/watch_standin.py), and the host has no inotify instance to
+# give, so no case depends on how busy the machine is.
+pytestmark = pytest.mark.usefixtures('standin_watches')
 
 
 @pytest.fixture
@@ -491,3 +496,8 @@ def test_candidate_whole_and_numbered_output_keep_the_same_receipts(
         assert capsys.readouterr() == off
         assert receipts[-1] == receipt
     assert calls == [(root.short, 'captain')] * len(commands)
+
+
+def test_the_host_has_no_inotify_instance_to_give_for_this_file(tmp_path):
+    """The shim and the stand-in this file runs under (watch_standin.host_proof)."""
+    host_proof(tmp_path)

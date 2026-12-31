@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import fleet_post, pending, post, post_notices, seat_exit
+from tests.watch_standin import host_proof, standin_watches  # noqa: F401 - fixture
 from .test_delivery_reading import human_delivery
 from .test_door_one_look import ready_to_retype, retyped_once, setup
 from .test_fleet_post import pair
@@ -17,7 +18,9 @@ from .test_post_forwarding import forward
 from .test_held_restart_notices_settle import finish, held, store
 from .test_terminal_notice_carriage import group_notice
 
-pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+# Every watch here is the host-free stand-in (tests/watch_standin.py), and the host has no inotify instance to give, so
+# no case depends on how busy the machine is: the notice watch of the ordinary cases and the loss cases among them.
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room', 'standin_watches')
 
 
 BRIEF = 'brief changed · read runtime/brief/reader.md'
@@ -369,3 +372,8 @@ def test_scheduled_exit_shares_selection_until_an_alarm_changes_the_store(delive
     # Draining the alarm event while reloading cannot give the next seat a clean watch.
     assert w.reads == ([False, True] if alarm else [])
     accepted_once(w, message)
+
+
+def test_the_host_has_no_inotify_instance_to_give_for_this_file(tmp_path):
+    """The shim and the stand-in this file runs under (watch_standin.host_proof)."""
+    host_proof(tmp_path)

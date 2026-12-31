@@ -16,7 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from quarterdeck import alarms, file_watch, pending, post, post_append, post_index, turn_failure
-from tests.watch_standin import Watches, scarce_host
+from tests.watch_standin import host_proof, standin_watches  # noqa: F401 - fixture
 from .test_delivery_notice_eligibility import BRIEF, accepted_once, crew, delivery
 from .test_delivery_reading import human_delivery
 
@@ -24,12 +24,10 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 
 @pytest.fixture(autouse=True)
-def watches(monkeypatch):
-    """The stand-in watch for every case, on a host with no instance to give (watch_standin)."""
-    scarce_host(monkeypatch)
-    standin = Watches.install(monkeypatch)
-    yield standin
-    standin.close_all()
+def watches(standin_watches):
+    """The stand-in watch for every case, on a host with no instance to give: the one shared fixture
+    (watch_standin.standin_watches), so the fixtures this file imports from other files never install a second."""
+    return standin_watches
 
 
 @pytest.fixture
@@ -316,16 +314,11 @@ def test_no_proof_uses_the_ordinary_inventory(warmed, monkeypatch, watches, case
     accepted_once(w, w.new)
 
 
-def test_the_host_has_no_inotify_instance_to_give_for_this_file():
+def test_the_host_has_no_inotify_instance_to_give_for_this_file(tmp_path):
     """The host shim this file runs under (watch_standin.scarce_host): the real C library's own inotify_init1, as
-    any module but post_index would call it, answers -1 with EMFILE, so no case here can lean on the host's."""
-    import ctypes
-    library = ctypes.CDLL(None, use_errno=True)
-    initialize = library.inotify_init1
-    initialize.argtypes, initialize.restype = (ctypes.c_int,), ctypes.c_int  # as service_wait sets them
-    ctypes.set_errno(0)
-    assert initialize(os.O_NONBLOCK | os.O_CLOEXEC) == -1 and ctypes.get_errno() == errno.EMFILE
-    assert library.getpid() == os.getpid(), 'every other function is the real library\'s'
+    any module but post_index would call it, answers -1 with EMFILE, so no case here can lean on the host's; and
+    post_index's watch is the stand-in."""
+    host_proof(tmp_path)
 
 
 @crew
