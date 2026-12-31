@@ -1,5 +1,6 @@
 """Generated plain screens, native turns and process trees. No live process or pane reads."""
 
+from copy import copy
 from dataclasses import replace
 import json
 import os
@@ -493,12 +494,80 @@ def test_same_door_forgets_refusal_and_only_the_owner_changes_readiness(crew, tm
     door.screen()
     assert door.census_reason is None and refusals(crew) == ['children']
     assert idle.reading(seat).hold.dimension == 'tools-unknown'
-    assert refusals(crew) == ['children', 'children']
+    assert refusals(crew) == ['children']
     assert compaction.load(crew.runtime, seat.name) is None
     helper(live)
     assert idle.at_rest(compaction._readiness_screen(door, state, data))
     assert door.crew_rest and door.census_reason is None and 'census' not in data
-    assert refusals(crew) == ['children', 'children']
+    monkeypatch.setattr(census, 'read', lambda *args: 'children')
+    compaction._readiness_screen(door, state, data)
+    assert data['census'] == dict(seat=seat.name, reason='children')
+    assert refusals(crew) == ['children']  # neither the ordinary screen nor success resets the log
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_changed_reason_logs_once_but_each_attempt_reaches_the_observer(crew, tmp_path, monkeypatch):
+    live = scene(crew, SIZES[1], tmp_path, monkeypatch)
+    complete(live.native)
+    seat = crew.seat
+    state = seat.harness.state(live.native.path)
+    observed = []
+
+    def observe(event, **fields):
+        if event == 'census-refused':
+            observed.append(fields)
+
+    # Each pass has a fresh Seat and Door. The frame failure and the returned
+    # refusal must use the same launch, without another launch observation.
+    launch = seat.launched()
+    attempts = iter(['children', 'children', 'frame', 'frame', 'children', 'children'])
+    launches = iter([launch] * 5 + [replace(launch, start='2')])
+    monkeypatch.setattr(seat, 'launched', lambda: next(launches))
+
+    def screen(door, *, census):
+        door.census_reason = next(attempts)
+        if door.census_reason == 'frame':
+            raise OSError('unavailable frame')
+        return None
+
+    monkeypatch.setattr(Door, 'screen', screen)
+    for _ in range(6):
+        _, hold, _ = idle.second(copy(seat), state, idle.check(state), census=True, observe=observe)
+        assert hold.dimension == 'tools-unknown'
+    assert refusals(crew) == ['children', 'frame', 'children', 'children']
+    assert observed == [dict(seat=seat.name, reason=word) for word in
+                        ('children', 'children', 'frame', 'frame', 'children', 'children')]
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_refusal_marker_is_bounded_private_to_the_ship_and_seat_and_survives_restart(crew, tmp_path):
+    seat = crew.seat
+    launch = seat.launched()
+    idle._census_refused(seat, launch, 'private text', None)
+    idle._census_refused(seat, launch, 'witness', None)
+    assert refusals(crew) == ['witness']
+    marker = seat.trusted / 'census-refused.sha256'
+    saved = marker.read_bytes()
+    assert len(saved) == 64
+
+    other = SimpleNamespace(name=seat.name, ship=SimpleNamespace(runtime=tmp_path / 'another'))
+    idle._census_refused(other, launch, 'witness', None)
+    assert refusals(SimpleNamespace(runtime=other.ship.runtime, seat=other)) == ['witness']
+    peer = SimpleNamespace(name='systems', ship=seat.ship)
+    idle._census_refused(peer, launch, 'witness', None)
+    idle._census_refused(seat, launch, 'witness', None)
+    rows = (crew.runtime / 'log/service.jsonl').read_text().splitlines()
+    assert [r['seat'] for r in map(json.loads, rows) if r['event'] == 'census-refused'] == [seat.name, peer.name]
+
+    # Only the saved marker is available to a new service. No prior log or in-memory identity.
+    restored = SimpleNamespace(name=seat.name, ship=SimpleNamespace(runtime=tmp_path / 'restored'))
+    folder = restored.ship.runtime / 'trusted' / seat.name
+    folder.mkdir(parents=True)
+    (folder / marker.name).write_bytes(saved)
+    idle._census_refused(restored, replace(launch), 'witness', None)
+    assert not (restored.ship.runtime / 'log/service.jsonl').exists()
+    idle._census_refused(restored, replace(launch, pid=456), 'witness', None)
+    assert refusals(SimpleNamespace(runtime=restored.ship.runtime, seat=restored)) == ['witness']
 
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)
@@ -532,7 +601,10 @@ def test_waiting_rearm_replaces_its_reason_even_if_the_log_is_unavailable(crew, 
         patch.setattr(servicectl, 'append_log', unavailable)
         crew.svc.compactions()
     assert not crew.calls and compaction.load(crew.runtime, crew.seat.name)['census']['reason'] == 'host-image'
+    assert refusals(crew) == ['children']
+    crew.svc.compactions()
+    assert not crew.calls and refusals(crew) == ['children', 'host-image']
     live.host.touch()
     crew.svc.compactions()
-    assert crew.calls == ['down', 'fresh'] and refusals(crew) == ['children']
+    assert crew.calls == ['down', 'fresh'] and refusals(crew) == ['children', 'host-image']
     assert 'census' not in compaction.load(crew.runtime, crew.seat.name)

@@ -194,13 +194,37 @@ CENSUS_REASONS = frozenset({'frame', 'size', 'launch', 'pin', 'record', 'input',
                             'host-birth', 'host-image', 'edges', 'recapture', 'bracket', 'witness'})
 
 
-def _census_refused(seat, reason, observe):
-    """One event for the actual attempt, before any fallback. Only the readiness owner saves its journal."""
+def _log_census_change(seat, launched, reason):
+    """Remember only the last successful append, across callers and service restarts."""
+    import hashlib
+    import json
+
+    from . import durable, ship_locks, trusted_files
+    from .servicectl import append_log
+    from .turn_failure import metadata
+
+    runtime = seat.ship.runtime
+    identity = (launched.pane, launched.pid, launched.start, launched.at, reason)
+    mark = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    folder = trusted_files.make(runtime, seat.name)
+    path = folder / 'census-refused.sha256'
+    # Serialize only the comparison and publication. Never take a readiness or launch lock here.
+    with ship_locks.held(ship_locks.for_seat_file(folder, path.name), 'census diagnostic', wait=0.1):
+        try:
+            if metadata(path) == mark:
+                return
+        except (OSError, ValueError):
+            pass  # a missing or unreadable marker cannot prove that this reason was logged
+        append_log(runtime, CENSUS_REFUSED, seat=seat.name, reason=reason)
+        durable.replace_file(path, mark)
+
+
+def _census_refused(seat, launched, reason, observe):
+    """Observe every refusal before fallback, even when the service log is unchanged or unavailable."""
     if type(reason) is not str or reason not in CENSUS_REASONS:
         reason = 'witness'
     try:
-        from .servicectl import append_log
-        append_log(seat.ship.runtime, CENSUS_REFUSED, seat=seat.name, reason=reason)
+        _log_census_change(seat, launched, reason)
     except Exception:
         pass
     try:
@@ -287,10 +311,10 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
                 try:
                     screen = door.screen(census=(launched, state))
                 except (OSError, TmuxError):
-                    _census_refused(seat, 'frame', observe)
+                    _census_refused(seat, launched, 'frame', observe)
                     raise
                 if not door.crew_rest:
-                    _census_refused(seat, door.census_reason, observe)
+                    _census_refused(seat, launched, door.census_reason, observe)
             else:
                 screen = door.screen()
     except (OSError, TmuxError):
