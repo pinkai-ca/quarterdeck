@@ -653,6 +653,22 @@ def published_reply(data) -> str | None:
     return handoff
 
 
+def lapsed_reply(data) -> str | None:
+    """The reply an expired hold that no start took last published, when that is an ordinary publication: the
+    top-level handoff, or the nested same-launch proof that replaced it. None for any other hold, and for a
+    compaction-resume proof, which current_resume reads. This reopens no delivery and extends no window: it names
+    only what the stop's own check may still keep (handoff_refresh.still_current)."""
+    if not isinstance(data, dict) or data.get('state') != 'expired' or data.get('started'):
+        return None
+    proof = data.get('publication', data)
+    if not isinstance(proof, dict) or proof.get('kind') == RESUME_KIND:
+        return None
+    handoff = proof.get('handoff')
+    if not isinstance(handoff, str) or not handoff or publication(data, handoff) is None:
+        return None
+    return handoff
+
+
 def _replace_publication(runtime, store, seat, message, request, owner, turn, *, now):
     """Record a new proof on the still-current request, keeping the first delivery window and its history."""
     from . import compaction, handoff_refresh
@@ -964,6 +980,32 @@ def for_successor(runtime, store, seat) -> set[str]:
     attempted = post.Attempts(runtime).latest()
     return {message.id for message in store.for_seat(seat)
             if ordinary(message, data) and message.id != data['handoff'] and message.id not in attempted}
+
+
+def unreached(runtime, store, seat) -> set[str]:
+    """The ordinary posts this seat's hold of its current launch keeps, or kept, from that launch: never attempted, so
+    none of them has reached it. compaction.incoming leaves them out of a readiness binding (for_successor says what
+    a running hold still keeps for the successor; this set is the binding's alone).
+
+    It is read against the hold's own fixed bounds: its original deadline, and the ship's routine notices counted as
+    held, as they are while it holds. So it changes only when a post is attempted or a new post arrives, never by the
+    hold's own expiry or a refusal of its request: a binding made while the hold held stays valid across that expiry,
+    and a post delivered afterwards, a routine notice released at the deadline included, still makes it stale. A hold
+    that is holding, taken over, or expired with no start taking it counts, on the boot and the launch it names. Any
+    other hold (cancelled, done, failed, one a start took, another launch's or boot's) and an unreadable one keep
+    nothing. Delivery never reads this set: holds() and in_force() alone decide what waits."""
+    try:
+        data = load(runtime, seat)
+    except ShipError:
+        return set()
+    if (data is None or data.get('started') or data['state'] not in ('holding', 'taken', 'expired')
+            or data['boot'] == '' or data['boot'] != (boot() or '') or data['launch'] != launch(runtime, seat)):
+        return set()
+    reading = {**data, ROUTINE: True, DEADLINE: _moment(data['until']).isoformat()}
+    from . import post
+    attempted = post.Attempts(runtime).latest()
+    return {message.id for message in store.for_seat(seat)
+            if ordinary(message, reading) and message.id != data['handoff'] and message.id not in attempted}
 
 
 def handoffs(runtime, seat) -> set[str]:

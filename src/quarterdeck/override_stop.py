@@ -81,6 +81,8 @@ def load(runtime, seat) -> dict | None:
                 if key in act and (not isinstance(act[key], list)
                                    or any(not isinstance(item, str) for item in act[key])):
                     raise ValueError(key)
+            if act.get('unkept') is not None and not isinstance(act['unkept'], str):
+                raise ValueError('unkept')  # absent on a record written before the reason was named
     except (ValueError, TypeError, KeyError, AttributeError) as error:
         raise ShipError(UNREADABLE) from error
     return data
@@ -129,11 +131,12 @@ def _now():
     return post.now()
 
 
-def begin(runtime, seat, *, caller, why, launch, handoffs, preserved=(), indexed=()) -> dict:
+def begin(runtime, seat, *, caller, why, launch, handoffs, preserved=(), indexed=(), unkept=None) -> dict:
     """Record the act before anything of the seat changes. Void what it found, except a reply that still counts:
     that one is named on the act and is not added to the void list. A second override of the same launch, after one
     cut short, continues that act: its attempt is added, its first words and notice kept, and the kept reply is the
-    one this call names."""
+    one this call names. UNKEPT, where nothing is kept, is the selection check that refused the reply, in fixed words
+    (handoff_refresh.keep_words), so that the notice and the status say why the void."""
     data = load(runtime, seat) or dict(version=VERSION, seat=seat, voided=[], acts=[])
     now = _now().isoformat()
     identity = {key: launch.get(key) for key in ('pane', 'pid', 'at', 'start')}
@@ -144,13 +147,13 @@ def begin(runtime, seat, *, caller, why, launch, handoffs, preserved=(), indexed
     if act is not None and act.get('recovery') is None and act['launch'] == identity and act['state'] != 'superseded':
         act['attempts'].append(dict(at=now, caller=caller, reason=why))
         act['handoffs'] = sorted({*act['handoffs'], *found})
-        act.update(until=now, state='asked', preserved=kept, indexed=indexed)
+        act.update(until=now, state='asked', preserved=kept, indexed=indexed, unkept=None if kept else unkept)
     else:
         if act is not None and act.get('recovery') is None:
             act['state'] = 'superseded'  # its launch is gone, by no recorded start: kept for audit
         act = dict(id=secrets.token_hex(8), caller=caller, reason=why, at=now, until=now, launch=identity,
                    handoffs=sorted(found), preserved=kept, indexed=indexed, attempts=[], state='asked',
-                   notified=None, recovery=None)
+                   notified=None, recovery=None, unkept=None if kept else unkept)
         data['acts'] = (data['acts'] + [act])[-KEPT:]
     data['voided'] = sorted({*data['voided'], *(found - set(kept))})
     _save(runtime, seat, data)
@@ -209,9 +212,10 @@ def kept_for(runtime, seat, ending) -> tuple[set, set]:
     return preserved, indexed
 
 
-def settle(runtime, seat, act_id, found, preserved) -> str | None:
+def settle(runtime, seat, act_id, found, preserved, unkept=None) -> str | None:
     """The stop ended the seat. Keep ``preserved`` when it is still one of the handoffs found; void every other
-    handoff the act names. Returns the id kept, or None."""
+    handoff the act names. Where nothing is kept, UNKEPT (fixed words) replaces the act's reason, else that stands.
+    Returns the id kept, or None."""
     data = load(runtime, seat)
     act = next(act for act in data['acts'] if act['id'] == act_id)
     found = set(found) | set(act['handoffs'])
@@ -219,6 +223,7 @@ def settle(runtime, seat, act_id, found, preserved) -> str | None:
     previous = set(_kept(act))
     act['handoffs'] = sorted(found)
     act['preserved'] = [keep] if keep else []
+    act['unkept'] = None if keep else (unkept or act.get('unkept'))
     if not keep or keep not in previous:
         act['indexed'] = []
     data['voided'] = sorted({*data['voided'], *(found - set(act['preserved']))})
@@ -240,7 +245,15 @@ def _decision(act) -> str:
         return (f'Handoffs voided: {voided}. Still current: {current}; it counts for the fresh start that follows '
                 f'the stop while it stays the current reply.')
     handoffs = ', '.join(named) or 'none could be named'
-    return f'Handoffs voided: {handoffs}; none of them counts for a fresh start again.'
+    return f'Handoffs voided: {handoffs}; none of them counts for a fresh start again.{_why_unkept(act)}'
+
+
+def _why_unkept(act) -> str:
+    """' Not kept: WORDS.' where the act names the selection check that refused its reply; '' on an older record."""
+    words = act.get('unkept')
+    if not isinstance(words, str) or not words:
+        return ''
+    return f' Not kept: {words}' + ('' if words.endswith('.') else '.')
 
 
 def notice(seat, act) -> str:
@@ -307,6 +320,8 @@ def line(seat, act) -> str:
         text += '; its current handoff still counts for the fresh start that follows while it stays current'
     else:
         text += '; its next start is ordinary recovery and its next fresh start needs a new handoff'
+        if isinstance(act.get('unkept'), str) and act['unkept']:
+            text += f' (not kept: {act["unkept"].rstrip(".")})'
     if not act.get('notified'):
         text += '; the captain was not told'
     return text

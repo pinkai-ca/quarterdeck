@@ -1,0 +1,234 @@
+"""A counted reply outlives its delivery hold's expiry; a systems seat's stop for a fresh start names its reply.
+
+Worker8's sequence of 31 Dec 08:44 to 08:58, on the Codex stand-in of test_counted_stop_recovery:
+- an earlier self-handoff of the same launch, never attempted;
+- the threshold request and its counted reply, with the clearance, in one closed turn;
+- the clearance waiting on a screen the ship cannot read;
+- the hold's window ending with no start taking it, through the hold's own expiry (_expire_locked);
+- the ship's refresh refused;
+- `qd down --override --handoff` keeping that reply, which the next fresh start then carries.
+The turn is genuinely unchanged throughout: the record proves the reply and its report in its last turn, and no
+later turn. Before this change the expiry alone brought the never-attempted posts back into the clearance's binding
+(compaction.incoming), so the tick released the reply and the ship asked again over it. Controls: a post actually
+delivered still makes the binding stale; a newer request refuses the named stop before anything changes; a check
+failing at the last binding refuses there and voids nothing; and the unnamed stop voids as before, saying why.
+
+The record-size case, on test_record_size_refusal's staged seat: a stop named for that handoff is refused before
+anything changes, since fresh_handoff's start alone carries it; the unnamed stop is unchanged.
+
+Generated stand-ins only: no live seat, program, account or tmux server is touched, and no message text of any seat
+is used.
+"""
+
+from datetime import timedelta
+import hashlib
+import json
+
+import pytest
+
+from quarterdeck import compaction, delivery_hold, handoff_refresh, override_stop, post
+from quarterdeck.caller_seat import Caller
+from quarterdeck.harness.base import Screen
+from quarterdeck.ship import ShipError
+
+from .test_counted_stop_recovery import PROOF, SYSTEMS, codex, counted, fresh_opening, refused
+from .test_cross_program_failover import running, usage  # noqa: F401 - the staged seat's fixtures
+from .test_record_size_refusal import reported, staged  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+UNREAD = 'synthetic unread form'  # a screen whose form is not read at all, as Codex 0.180.0's was at the crew size
+FOR_FRESH = 'fresh on its handoff after the refresh was refused (screen unread)'
+
+
+def old_incoming(runtime, store, name, request):
+    """compaction.incoming as f0d8ee8d read it: posts held for the successor left out only while the hold holds."""
+    excluded = {post.Message.from_json(request).id}
+    data = compaction.load(runtime, name)
+    if data and data.get('reserved'):
+        excluded.add(data['reserved'])
+    held = delivery_hold.in_force(runtime, store, name)
+    if held is not None:
+        attempted = post.Attempts(runtime).latest()
+        excluded |= {m.id for m in store.for_seat(name)
+                     if delivery_hold.ordinary(m, held) and m.id != held['handoff'] and m.id not in attempted}
+    ids = [m.id for m in store.for_seat(name) if m.kind != 'ack' and m.id not in excluded]
+    return hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+
+
+def unchanged_turn(r, reply, report):
+    """The record proves the reply and its report in its last, closed turn, and no turn after the report."""
+    state = r.seat.harness.state(r.source.path)
+    assert state.turn_open is False
+    assert compaction.posted_in_last_turn(state, reply.at, report.at)
+    assert not compaction.later_turn(state, report.at)
+
+
+def until_expiry(r, monkeypatch):
+    """Worker8 from 08:44 to 08:54:35: the earlier self-handoff, the counted reply and clearance, the wait on an unread
+    screen, then the hold's own expiry with no start taking it. Returns what the rest of the sequence reads."""
+    runtime = r.ship.runtime
+    store = post.Store(runtime)
+    earlier = store.new('order', 'worker', 'worker', 'Synthetic earlier handoff', subject='Synthetic earlier')
+    order, reply = counted(r, monkeypatch)
+    report = next(m for m in store.replies(order) if (m.kind, m.sender, m.to) == ('report', 'worker', post.SHIP))
+    r.live['text'] = ''
+    r.live['screens'] = [Screen('synthetic', '', working=None, unknown=UNREAD)]
+    compaction.tick(r.seat)  # 08:46: the clearance arms on the unread screen and waits within the hold
+    data = compaction.load(runtime, 'worker')
+    intent = data['attestation']
+    assert data['reserved'] == reply.id and intent['form'] == 'clearance' and intent.get('waiting'), data
+    assert earlier.id in delivery_hold.unreached(runtime, store, 'worker')
+    assert old_incoming(runtime, store, 'worker', data['request']) == intent['binding']['incoming']
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold['state'] == 'holding' and hold['handoff'] == reply.id
+    shift = delivery_hold._moment(hold['until']) - post.now() + timedelta(seconds=15)
+    real_now = post.now
+    monkeypatch.setattr(post, 'now', lambda: real_now() + shift)
+    with post.admission(runtime, 'worker'):  # 08:54:20, as Service.deliveries settles it (settle_expiry)
+        delivery_hold._expire_locked(runtime, 'worker', delivery_hold.load(runtime, 'worker'), now=post.now())
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold['state'] == 'expired' and not hold.get('started') and delivery_hold.published_reply(hold) is None
+    assert delivery_hold.lapsed_reply(hold) == reply.id
+    unchanged_turn(r, reply, report)
+    return store, earlier, order, reply, report, intent['binding']
+
+
+def new_requests(store, order):
+    return [m for m in store.for_seat('worker') if m.sender == post.SHIP and m.kind == 'order' and m.id != order.id
+            and m.at > order.at]
+
+
+def test_worker8s_reply_outlives_the_expiry_and_the_named_stop_keeps_and_carries_it(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    store, earlier, order, reply, report, binding = until_expiry(r, monkeypatch)
+
+    # The old failure, with the turn unchanged: the expiry alone brought the earlier self-handoff back into the
+    # binding, so the tick released the reply and the next one asked again over it.
+    data = compaction.load(runtime, 'worker')
+    assert old_incoming(runtime, store, 'worker', data['request']) != binding['incoming']
+    assert compaction.incoming(runtime, 'worker', data['request']) == binding['incoming']
+    assert earlier.id in delivery_hold.unreached(runtime, store, 'worker')
+
+    for _ in range(2):  # 08:55 and 08:56: no release, no replacement request
+        compaction.tick(r.seat)
+    data = compaction.load(runtime, 'worker')
+    assert data['reserved'] == reply.id and reply.id not in data['used']
+    assert compaction.decode(data['request']).id == order.id and new_requests(store, order) == []
+    assert data['attestation'] is None  # the wait itself ended with its hold: refused once, the reservation kept
+
+    # 08:57:35: the ship's refresh refused before any start, as its route records it (handoff_refresh, settled).
+    handoff_refresh._save(runtime, dict(version=1, seat='worker', order=order.id, handoff=reply.id, phase='refused',
+                                        at=post.now().isoformat(), launch=compaction.launch_key(r.seat),
+                                        why='compactions', state='its screen cannot be read', unspent=True))
+    compaction.tick(r.seat)
+    data = compaction.load(runtime, 'worker')
+    assert data['reserved'] == reply.id and new_requests(store, order) == []
+    unchanged_turn(r, reply, report)
+
+    # 08:58:22: the stop named for the fresh start keeps exactly that reply; the next fresh start carries it.
+    old = r.seat.launched()
+    monkeypatch.setattr(compaction, '_ending_launch', lambda seat: dict(pane=old.pane, pid=old.pid, at=old.at,
+                                                                        start=old.start))
+    r.seat.down(caller=SYSTEMS, override=FOR_FRESH, cleared_by='qd down by spock', handoff=reply.short)
+    assert r.live['killed'] == ['%1']
+    recorded = override_stop.load(runtime, 'worker')
+    act = recorded['acts'][-1]
+    assert act['state'] == 'stopped' and act['preserved'] == [reply.id] and act['unkept'] is None
+    assert reply.id not in recorded['voided'] and override_stop.counts(runtime, 'worker', reply)
+    told = [m for m in store.for_seat('kirk') if m.sender == post.SHIP]
+    assert len(told) == 1 and 'Still current' in told[0].body and 'Not kept' not in told[0].body
+    opening = fresh_opening(r)
+    assert opening.count(reply.body) == 1
+
+
+@pytest.mark.parametrize('case', ['delivered', 'newer request'])
+def test_true_later_work_and_a_newer_request_still_decide(tmp_path, monkeypatch, case):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    store, earlier, order, reply, report, binding = until_expiry(r, monkeypatch)
+    if case == 'delivered':
+        # A post actually delivered to the launch is work that reached it: the binding is stale, as ever.
+        launched = r.seat.launched()
+        attempts = post.Attempts(runtime)
+        attempts.close(attempts.open(earlier, 'worker', launched.pane, launched.pid, launched.at), 'delivered')
+        data = compaction.load(runtime, 'worker')
+        assert compaction.incoming(runtime, 'worker', data['request']) != binding['incoming']
+        compaction.tick(r.seat)
+        data = compaction.load(runtime, 'worker')
+        assert data['reserved'] is None and reply.id in data['used']
+        compaction.tick(r.seat)
+        assert len(new_requests(store, order)) == 1, 'the ship asks again once, after true later work'
+        return
+    # 09:0x: the journal moved on to a newer request (here by the retirement the f0d8ee8d tick made).
+    data = compaction.load(runtime, 'worker')
+    compaction.release(data, 'synthetic stale clearance')
+    compaction.retire_request(r.seat, data)
+    compaction.save(runtime, 'worker', data)
+    compaction.tick(r.seat)
+    [newer] = new_requests(store, order)
+    words = refused(r, caller=SYSTEMS, override=FOR_FRESH, handoff=reply.id)
+    assert f'its named handoff {reply.id}' in words and f'the newer request {newer.id} stands' in words
+    assert 'Nothing was ended' in words and override_stop.load(runtime, 'worker') is None
+    # The emergency stop without --handoff is as before, and now says which check refused the reply.
+    r.seat.down(caller=SYSTEMS, override='a runaway loop', cleared_by='qd down by spock')
+    recorded = override_stop.load(runtime, 'worker')
+    act = recorded['acts'][-1]
+    assert act['preserved'] == [] and reply.id in recorded['voided'] and act['unkept'] == PROOF
+    assert f'Not kept: {PROOF}.' in override_stop.notice('worker', act)
+    assert f'(not kept: {PROOF})' in override_stop.line('worker', act)
+
+
+def test_a_named_reply_lost_at_the_last_check_is_refused_there_and_voids_nothing(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _store, _earlier, _order, reply, _report, _binding = until_expiry(r, monkeypatch)
+    real = r.seat._disarm_compaction
+
+    def disarm_then_lose():
+        real()
+        monkeypatch.setattr(handoff_refresh, 'still_current', lambda seat, handoff_id: False)
+    monkeypatch.setattr(r.seat, '_disarm_compaction', disarm_then_lose)
+    with pytest.raises(ShipError) as error:
+        r.seat.down(caller=SYSTEMS, override=FOR_FRESH, cleared_by='qd down by spock', handoff=reply.id)
+    assert handoff_refresh.KEEP_LAST_CHECK in str(error.value) and 'Nothing was ended' in str(error.value)
+    assert r.live['killed'] == [] and r.launches == []
+    recorded = override_stop.load(runtime, 'worker')
+    act = recorded['acts'][-1]
+    assert act['state'] == 'failed' and act['preserved'] == [reply.id] and reply.id not in recorded['voided']
+    assert override_stop.counts(runtime, 'worker', reply)
+
+
+def test_handoff_is_given_with_an_override_alone_and_names_one_handoff_of_the_launch(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    _order, reply = counted(r, monkeypatch)
+    assert '--override alone' in refused(r, caller=SYSTEMS, handoff=reply.id)
+    assert 'does not name one handoff' in refused(r, caller=SYSTEMS, override=FOR_FRESH, handoff='ord-000000')
+
+
+# -- the record-size reply -------------------------------------------------------------------------------------------
+
+def test_a_stop_named_for_a_record_size_handoff_is_refused_before_anything_changes(staged):
+    r = staged
+    handoff = reported(r)
+    caller = Caller('seat', 'spock', 'QD_SEAT names it')
+    paths = [r.seat.trusted / 'launch.json', override_stop.path(r.svc.runtime, 'worker'),
+             r.svc.runtime / 'post' / 'fresh-handoff' / 'worker.json', compaction.path(r.svc.runtime, 'worker')]
+    before = [path.read_bytes() if path.exists() else None for path in paths]
+    with pytest.raises(ShipError) as error:
+        r.seat.down(caller=caller, override=FOR_FRESH, cleared_by='qd down by spock', handoff=handoff.id)
+    words = str(error.value)
+    assert handoff_refresh.KEEP_RECORD_SIZE in words and 'Nothing was ended' in words
+    assert [path.read_bytes() if path.exists() else None for path in paths] == before
+    assert r.seat.launched() is not None and r.launches == []
+    assert handoff_refresh.record_size_reply(r.svc.store, handoff.id)
+    # Control: the guard sees it as its launch's own handoff, and the unnamed stop voids it as before, saying why.
+    found = r.seat.current_handoffs(r.seat.launched())
+    assert handoff.id in found and handoff_refresh.preserved_selection(r.seat, found)[:2] == (None, None)
+    r.seat.down(caller=caller, override='a runaway loop', cleared_by='qd down by spock')
+    recorded = override_stop.load(r.svc.runtime, 'worker')
+    act = recorded['acts'][-1]
+    assert act['preserved'] == [] and handoff.id in recorded['voided']
+    assert act['unkept'] == handoff_refresh.keep_words(act['unkept']) and act['unkept']
+    assert f'Not kept: {act["unkept"]}' in override_stop.notice('worker', act)

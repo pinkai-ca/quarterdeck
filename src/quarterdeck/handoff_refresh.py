@@ -917,20 +917,88 @@ def _explicit_handoff(seat, store, *, expected, own, uses=None, released_authori
         return None, 'its counted handoff evidence cannot be read'
 
 
-def preserved_candidate(seat, found):
-    """The reply a recorded override may keep, and its request: the one ``_explicit_handoff`` would select, when
-    that reply is among ``found``. ``(None, None)`` when the proof is missing, stale, unsettled or unreadable.
-    The raising wrapper is not called, so the stop is not held by the ordinary notice."""
+KEEP_NOT_GIVEN = 'its selected handoff is not one this launch gave'
+KEEP_RECORD_SIZE = 'its handoff answers a record-size request, whose carriage no override can prove'
+KEEP_UNREADABLE = 'its handoffs could not be read'
+KEEP_LAST_CHECK = 'its kept reply was no longer current at the last check before the stop'
+KEEP_UNKNOWN = 'its counted handoff could not be selected'
+
+
+def keep_words(why) -> str:
+    """Why a stop kept no reply, in fixed words alone: the selection check's own sentence where it is one of
+    _explicit_handoff's fixed refusals or this module's KEEP_ words, else KEEP_UNKNOWN. An error's text, a path or
+    anything read from a record never passes, so the stop's notice and the status can name it."""
+    from . import approval_words
+    fixed = {
+        'its counted handoff is stale: the posting launch is no longer current',
+        'its counted handoff has already been used or released',
+        'its counted handoff no longer has the exact posting proof',
+        'its counted handoff no longer has the exact posting proof: a different handoff is current',
+        'its counted handoff has already been used',
+        'its delivery proof is bound to another handoff or launch',
+        'its counted handoff has no proved publication after its post',
+        'its counted handoff evidence cannot be read',
+        COUNTED_UNSETTLED, KEEP_NOT_GIVEN, KEEP_RECORD_SIZE, KEEP_UNREADABLE, KEEP_LAST_CHECK,
+        approval_words.TRANSITION, approval_words.NEW_SESSION, approval_words.SESSION_UNPROVED,
+        approval_words.RESUME_CHANGED, approval_words.RESUME_UNPROVED}
+    return why if isinstance(why, str) and why in fixed else KEEP_UNKNOWN
+
+
+def preserved_selection(seat, found):
+    """``(handoff, request, why)``: the reply a recorded override may keep and its request, the one
+    ``_explicit_handoff`` would select when that reply is among ``found``; or ``(None, None, why)``, WHY being the
+    selection check that refused, in keep_words' fixed words. The raising wrapper is not called, so the stop is not
+    held by the ordinary notice."""
     try:
         candidate, why = _explicit_handoff(seat, None, expected=None, own=None)
     except (OSError, ValueError, ShipError):
-        return None, None
+        return None, None, KEEP_UNKNOWN
     if why is not None or not candidate:
-        return None, None
+        return None, None, keep_words(why)
     order, handoff, _evidence = candidate
     if handoff.id not in found:
-        return None, None
-    return handoff.id, order.id
+        return None, None, KEEP_NOT_GIVEN
+    return handoff.id, order.id, None
+
+
+def preserved_candidate(seat, found):
+    """The reply a recorded override may keep, and its request (preserved_selection, without its reason).
+    ``(None, None)`` when the proof is missing, stale, unsettled or unreadable."""
+    handoff, order, _why = preserved_selection(seat, found)
+    return handoff, order
+
+
+def named_refusal(seat, store, launched, handoff_id, why) -> str:
+    """The refusal of ``qd down --override --handoff HANDOFF_ID`` when that reply cannot be kept: which check refused
+    it (keep_words), and the newer request for the seat's handoff that stands in its place, or that none does. Ids
+    and fixed words only. Nothing was ended."""
+    from . import compaction
+    newer = None
+    try:
+        handoff = store.get(handoff_id)
+        own = store.get(handoff.re) if handoff.re else None
+        requests = compaction._candidates(store, seat, launched).values()
+        later = [request for request in requests
+                 if own is None or (request.id != own.id and (request.at, request.id) > (own.at, own.id))]
+        newest = compaction._newest(later)
+        newer = newest.id if newest is not None else None
+    except (OSError, ValueError, TypeError, KeyError, ShipError):
+        newer = None
+    instead = (f'the newer request {newer} stands in its place' if newer is not None
+               else 'no newer request for its handoff stands')
+    return (f'{seat.name}: not stopped; its named handoff {handoff_id} is not the reply a fresh start would carry '
+            f'({keep_words(why)}), and {instead}. Nothing was ended; qd down {seat.name} --override without '
+            f'--handoff stops it whatever its handoff.')
+
+
+def record_size_reply(store, handoff_id) -> bool:
+    """Whether HANDOFF_ID answers one of the ship's record-size requests (ship_request): a staged handoff that
+    fresh_handoff's own start carries, which no override can keep. False where it cannot be read."""
+    try:
+        handoff = store.get(handoff_id)
+        return bool(handoff.re) and ship_request(store.get(handoff.re)) == 'record-size'
+    except (OSError, ValueError, TypeError, KeyError, ShipError):
+        return False
 
 
 def accepted_keep(seat, handoff_id):
@@ -1017,10 +1085,11 @@ def still_current(seat, handoff_id) -> bool:
     """Whether ``handoff_id`` is the hold's current published reply, still open on its posting turn.
 
     The reply is ``published_reply``: the nested publication when the hold has one, otherwise the top-level
-    handoff. An older id that a publication replaced is not current. A replacement counts only when its
-    message is later than the one the hold first armed. ``same_posting`` None raises, so a stop is held
-    rather than voiding the reply or keeping the older one; False is not current. An unreadable hold is
-    not current. Carriage reads the same proof again."""
+    handoff; for a hold that expired with no start taking it, ``lapsed_reply`` names it the same way, or
+    ``current_resume`` for a compaction-resume proof. An older id that a publication replaced is not current. A
+    replacement counts only when its message is later than the one the hold first armed. ``same_posting`` None
+    raises, so a stop is held rather than voiding the reply or keeping the older one; False is not current. An
+    unreadable hold is not current. Carriage reads the same proof again."""
     from . import delivery_hold
 
     runtime = seat.ship.runtime
@@ -1038,9 +1107,12 @@ def still_current(seat, handoff_id) -> bool:
     if published == handoff_id:
         pass
     elif published is None:
-        # An expired nested proof still names the reply. Expiry is not a delivery hold.
+        # An expired nested proof still names the reply. Expiry is not a delivery hold. So does an ordinary
+        # publication whose hold expired with no start taking it: its reservation outlives the window
+        # (delivery_hold.for_successor), and the stop's own check reads it here, reopening no delivery.
         resume = delivery_hold.current_resume(hold)
-        if not isinstance(resume, dict) or resume.get('handoff') != handoff_id:
+        if not ((isinstance(resume, dict) and resume.get('handoff') == handoff_id)
+                or delivery_hold.lapsed_reply(hold) == handoff_id):
             return False
     else:
         return False

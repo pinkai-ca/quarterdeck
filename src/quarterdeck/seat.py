@@ -2775,13 +2775,19 @@ class Seat:
                         f"{bound:g} s; its pane stays for a look, and qd up {self.name} "
                         f"tries again")
 
-    def down(self, *, caller=None, override: str | None = None, cleared_by: str | None = None) -> str:
+    def down(self, *, caller=None, override: str | None = None, cleared_by: str | None = None,
+             handoff: str | None = None) -> str:
         """End this seat. ``caller`` (caller_seat.Caller) is who asked through qd down: a seat's or an unproved
         caller's down of this seat while it is live and holds a handoff from its current launch is refused, before
         its relaunch intent is cleared (``cleared_by``) or its compaction readiness disarmed, unless a systems seat
-        gives ``override`` (override_stop). The operator's own down, and every internal one (caller None), are as
-        ever."""
+        gives ``override`` (override_stop). ``handoff``, given with ``override`` alone, names the reply that stop is
+        made to keep for the fresh start that follows: where that reply is not the one the stop's selection keeps,
+        the down is refused before anything changes, and again at its last check before the seat ends. The
+        operator's own down, and every internal one (caller None), are as ever."""
         guarded = caller is not None and caller.kind != 'terminal'
+        if handoff is not None and override is None:
+            raise ShipError('--handoff names the reply an --override stop keeps, and is given with --override alone; '
+                            'nothing was ended')
         if override is not None:
             from . import override_stop
             override = override_stop.reason(override)
@@ -2791,7 +2797,7 @@ class Seat:
         with self._lifecycle(wait=True, disarm=False), ExitStack() as owned:
             guard = None
             if guarded:
-                guard = self._down_guard_under_claim(owned, caller, override)
+                guard = self._down_guard_under_claim(owned, caller, override, handoff)
             if cleared_by is not None:
                 from . import relaunch_intent
                 relaunch_intent.clear(self.ship.runtime, self.name, cleared_by)
@@ -2818,11 +2824,12 @@ class Seat:
             return (f'{self.name}{start_attempt.CANCELLED}\n{proof}' if cancelled
                     else proof)
 
-    def _down_guard_under_claim(self, owned, caller, override) -> dict | None:
+    def _down_guard_under_claim(self, owned, caller, override, handoff=None) -> dict | None:
         """Under the lifecycle claim and this seat's own post admission, before anything changes: read whether the
         live seat holds a handoff from its current launch. With one (or with a reading that cannot tell) and no
         override, refuse with the fresh start's own reason; with an override, record the act and void what was found
-        before anything else. Returns the binding the last check in _end_down compares, or None for a seat not live."""
+        before anything else. With HANDOFF named, refuse unless the stop's selection keeps exactly that reply, before
+        the act is recorded. Returns the binding the last check in _end_down compares, or None for a seat not live."""
         from . import override_stop, ship_locks
         launched = self.launched()
         pane = self.pane()
@@ -2849,11 +2856,12 @@ class Seat:
             raise ShipError(self._down_refusal(uncertain))
         if uncertain is not None:
             found |= self._open_own_orders()  # void every open order to itself as well, since none can be told apart
+        from . import handoff_refresh
         preserved, request = (None, None)
         indexed = []
+        unkept = handoff_refresh.KEEP_UNREADABLE
         if uncertain is None:
-            from . import handoff_refresh
-            preserved, request = handoff_refresh.preserved_candidate(self, found)
+            preserved, request, unkept = handoff_refresh.preserved_selection(self, found)
             if preserved is None:
                 # The reservation may already name nothing: a cut-short attempt disarmed it, or a later
                 # proof replaced it. The act of this launch still names the reply that attempt proved.
@@ -2879,14 +2887,41 @@ class Seat:
                         indexed = [request]
                 except (OSError, ValueError, TypeError, KeyError, ShipError):
                     indexed = []  # the reply can still be kept; carriage proves the index from the attempt itself
+        if preserved is not None:
+            unkept = None
+        named = None
+        if handoff is not None:
+            named = self._named_keep(handoff, found, launched, preserved, unkept)  # refuses: nothing has changed
         act = override_stop.begin(self.ship.runtime, self.name, caller=caller.name, why=override,
                                   launch=identity, handoffs=found,
-                                  preserved=() if preserved is None else (preserved,), indexed=indexed)
+                                  preserved=() if preserved is None else (preserved,), indexed=indexed, unkept=unkept)
         override_stop.tell_captain(self.ship, self.name, act)
         # A reply that still counts keeps its hold. One that does not is cancelled now, so a cut-short stop voids
         # it the same as a finished one. Cancelling the kept hold would strand it if the stop then failed.
         self._cancel_unkept_hold(found, preserved)
-        return dict(launch=identity, found=found, act=act['id'], preserved=preserved)
+        return dict(launch=identity, found=found, act=act['id'], preserved=preserved, named=named)
+
+    def _named_keep(self, handoff, found, launched, preserved, unkept) -> str:
+        """The full id of the reply ``qd down --override --handoff HANDOFF`` names, where it is exactly the reply this
+        stop's selection keeps; else ShipError, before the act is recorded or anything disarmed. HANDOFF is a full id,
+        its short form or its hash, among the handoffs this launch gave. A record-size handoff is refused in its own
+        words: fresh_handoff's start alone carries it, so no override can prove its carriage."""
+        from . import handoff_refresh
+        store = post.Store(self.ship.runtime)
+        matches = sorted(item for item in found
+                         if handoff in (item, post.short_of(item), item.rsplit('-', 1)[-1]))
+        if len(matches) != 1:
+            raise ShipError(f'{self.name}: not stopped; {handoff} does not name one handoff of its current launch. '
+                            'Nothing was ended.')
+        named = matches[0]
+        if handoff_refresh.record_size_reply(store, named):
+            raise ShipError(handoff_refresh.named_refusal(self, store, launched, named,
+                                                          handoff_refresh.KEEP_RECORD_SIZE))
+        if preserved != named:
+            why = unkept if preserved is None else ('its counted handoff no longer has the exact posting proof: '
+                                                    'a different handoff is current')
+            raise ShipError(handoff_refresh.named_refusal(self, store, launched, named, why))
+        return named
 
     def current_handoffs(self, launched) -> set[str]:
         """Every handoff the current launch has given, counted or not: its compaction reservation, the handoffs of
@@ -3020,8 +3055,14 @@ class Seat:
             if kept is None:
                 kept, _request = handoff_refresh.published_keep(self, self._published_handoff(), found)
             keep = kept
+            if guard.get('named') is not None and keep != guard['named']:
+                # The reply this stop was named for is no longer the one it keeps: refused before the seat ends,
+                # before note_found voids anything. The act ends failed, its kept reply still kept.
+                raise ShipError(handoff_refresh.named_refusal(self, post.Store(self.ship.runtime), launched,
+                                                              guard['named'], handoff_refresh.KEEP_LAST_CHECK))
             override_stop.note_found(self.ship.runtime, self.name, guard['act'], found, keep)
             guard['settle'] = (set(found), keep)
+            guard['unkept'] = handoff_refresh.KEEP_LAST_CHECK if keep is None and guard.get('preserved') else None
             return
         if found is None or found - guard['found']:
             raise ShipError(f'{self.name}: not stopped; a handoff from its current launch appeared, or could not be '
@@ -3065,7 +3106,7 @@ class Seat:
             override_stop.ended(self.ship.runtime, self.name, act_id, 'still ending')
         elif launched is None and not self.is_up:
             found, keep = guard.get('settle', (guard.get('found', ()), guard.get('preserved')))
-            kept = override_stop.settle(self.ship.runtime, self.name, act_id, found, keep)
+            kept = override_stop.settle(self.ship.runtime, self.name, act_id, found, keep, guard.get('unkept'))
             self._cancel_unkept_hold(found, kept)
             override_stop.ended(self.ship.runtime, self.name, act_id, 'stopped')
         else:

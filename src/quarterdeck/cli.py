@@ -348,6 +348,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--override", metavar="REASON",
                    help="a systems seat's stop of one live seat whatever its current handoff, which then never counts; "
                         "recorded before the stop, named in the status and to the captain")
+    p.add_argument("--handoff", metavar="ID",
+                   help="with --override, for a stop made for a fresh start: the reply it must keep. Refused before "
+                        "anything changes, naming the newer request, when that reply is not the current one")
     p = verb("restart", cmd_restart, "relaunch a seat with resume: the conversation continues")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p.add_argument('--cancel', nargs='?', const='*', metavar='REQUEST', help='cancel this request id, or all pending relaunches of the seat')
@@ -795,6 +798,10 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
     from . import scratch_teardown
     root = scratch_teardown.bound_root(ship)  # a throwaway's down proves its renewals carried; an ordinary one is as was
     override = getattr(args, 'override', None)
+    handoff = getattr(args, 'handoff', None)
+    if handoff is not None and override is None:
+        raise ShipError('--handoff names the reply an --override stop keeps, and is given with --override alone; '
+                        'nothing was ended')
     if override is not None and (not args.seat or '@' in args.seat or args.seat not in getattr(ship, 'seats', {})
                                  or seatmod.is_leftover(ship, args.seat) or seatmod.is_check_scratch(ship, args.seat)):
         raise ShipError('--override stops one live declared seat of this ship, named; nothing was ended')
@@ -809,7 +816,7 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
             caller = caller_seat.read(ship, [seat_of(ship, name) for name in getattr(ship, 'seats', ())])
             # The person's word stands: the intent is cleared under the seat's claim, once its guard has passed.
             proof = seat_of(ship, args.seat).down(caller=caller, override=override,
-                                                  cleared_by=f'qd down by {caller_of(ship)}')
+                                                  cleared_by=f'qd down by {caller_of(ship)}', handoff=handoff)
         if root is None:
             return proof
         return [proof, *_carried(args, ship, root, [args.seat])]

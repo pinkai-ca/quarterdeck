@@ -830,8 +830,8 @@ def incoming(runtime, name, request):
     if data and data.get('reserved'):
         excluded.add(data['reserved'])
     store = post.Store(runtime)
-    from . import delivery_hold  # held for the successor, a post neither reached nor can reach this launch
-    excluded |= delivery_hold.for_successor(runtime, store, name)
+    from . import delivery_hold  # held from this launch by its hold, a post that has not reached it
+    excluded |= delivery_hold.unreached(runtime, store, name)
     ids = [m.id for m in store.for_seat(name) if m.kind != 'ack' and m.id not in excluded]
     return hashlib.sha256(json.dumps(ids).encode()).hexdigest()
 
