@@ -1,6 +1,7 @@
 """Unchanged presentation rests; changed hints request fresh facts, never an action."""
 
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -487,8 +488,10 @@ def test_resting_wait_returns_for_a_real_arrival(tmp_path):
     waiter = service_wait.Arrivals(runtime)
     waiter.refresh([])
     try:
-        if waiter.fd is None and str(waiter.problem).startswith(file_watch.STAGES['instance']):
+        if waiter.fd is None and waiter.problem in (file_watch.reason('instance', errno.EMFILE),
+                                                    file_watch.reason('instance', errno.ENFILE)):
             # A real kernel wake is the subject here: a busy machine's want of an instance is named, never failed on.
+            # Every other failure, a refused flag or an unclassified one among them, stays a failure.
             pytest.skip(f'the real arrival this case needs could not be had: {waiter.problem}')
         assert waiter.fd is not None and waiter.watched
         ready = threading.Event()
