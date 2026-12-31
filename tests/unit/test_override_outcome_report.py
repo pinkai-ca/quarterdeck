@@ -12,9 +12,11 @@ service started after the stop, or the report was filed before a crash left it u
 Generated stand-ins only, on the Codex world of test_counted_stop_recovery: no live seat, program or tmux server.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
-from quarterdeck import override_stop, post
+from quarterdeck import compaction, override_stop, post
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
 
@@ -36,6 +38,11 @@ def stop(r):
     return override_stop.load(r.ship.runtime, 'worker')['acts'][-1]
 
 
+def service(r):
+    """The service's own pass, on a stand-in holding only what the pass reads: a service that has not looked yet."""
+    return SimpleNamespace(ship=r.ship, runtime=r.ship.runtime, log=lambda *args, **fields: None)
+
+
 def failing_publication(monkeypatch):
     """Publication fails until the returned switch is turned off: the stop's own report raises inside its path."""
     state = dict(fail=True)
@@ -54,6 +61,9 @@ def test_one_report_after_the_stop_found_by_both_readers_after_recovery_and_neve
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     _, reply = counted(r, monkeypatch)
+    old = r.seat.launched()
+    monkeypatch.setattr(compaction, '_ending_launch', lambda seat: dict(pane=old.pane, pid=old.pid, at=old.at,
+                                                                        start=old.start))
     act = stop(r)
     [notice] = to_captain(runtime)
     assert f'act {act["id"]}' in notice.body and 'Kept' not in notice.body
@@ -69,7 +79,7 @@ def test_one_report_after_the_stop_found_by_both_readers_after_recovery_and_neve
         assert post.Store(runtime).get(report.id).body == report.body
     assert post.Attempts(runtime).for_message(report.id) == [], 'filed, never delivered'
     assert to_captain(runtime) == [notice] and ship_reports(runtime) == [report]
-    Service.override_outcomes(r.svc)
+    Service.override_outcomes(service(r))
     assert ship_reports(runtime) == [report], 'the service posts no second report'
 
 
@@ -83,15 +93,16 @@ def test_a_failed_post_leaves_the_stop_and_the_service_reports_it_while_the_seat
     assert act['outcome']['published'] is None and act['outcome']['message'] is not None
     assert ship_reports(runtime) == [] and override_stop.owed(runtime, 'worker') == [act['id']]
     assert 'outcome report pending' in override_stop.status(runtime, r.ship.seats)[0]
-    Service.override_outcomes(r.svc)  # still failing: logged, still owed
+    svc = service(r)
+    Service.override_outcomes(svc)  # still failing: logged, still owed
     assert override_stop.owed(runtime, 'worker') == [act['id']]
     switch['fail'] = False
-    Service.override_outcomes(r.svc)
+    Service.override_outcomes(svc)
     [(reported, report)] = outcome_reports(runtime)
     assert report.id == post.Message.from_json(act['outcome']['message']).id, 'its saved id, not a new one'
     assert override_stop.owed(runtime, 'worker') == [] and r.seat.launched() is None
     assert 'outcome reported in' in override_stop.status(runtime, r.ship.seats)[0]
-    Service.override_outcomes(r.svc)
+    Service.override_outcomes(svc)
     assert ship_reports(runtime) == [report]
 
 
@@ -102,9 +113,7 @@ def test_a_service_started_after_the_stop_reports_what_is_owed(tmp_path, monkeyp
     switch = failing_publication(monkeypatch)
     act = stop(r)
     switch['fail'] = False
-    for attribute in ('override_seen',):
-        r.svc.__dict__.pop(attribute, None)  # a service that has not looked yet: its first pass after a start
-    Service.override_outcomes(r.svc)
+    Service.override_outcomes(service(r))  # a service that has not looked yet: its first pass after a start
     [(reported, _)] = outcome_reports(runtime)
     assert reported['id'] == act['id'] and override_stop.owed(runtime, 'worker') == []
 
@@ -128,7 +137,7 @@ def test_a_report_filed_before_a_crash_is_only_marked(tmp_path, monkeypatch):
     assert calls == ['worker'] and act['outcome']['published'] is None
     saved = post.Message.from_json(act['outcome']['message'])
     assert [m.id for m in ship_reports(runtime)] == [saved.id], 'filed under its saved id'
-    Service.override_outcomes(r.svc)
+    Service.override_outcomes(service(r))
     [(_, report)] = outcome_reports(runtime)
     assert report.id == saved.id and ship_reports(runtime) == [report], 'marked, not posted again'
 
@@ -173,7 +182,7 @@ def test_an_uncertain_stop_owes_no_report_and_its_retry_reports_once(tmp_path, m
     assert act['state'] == 'failed' and 'outcome' not in act and ship_reports(runtime) == []
     line = override_stop.status(runtime, r.ship.seats)[0]
     assert 'failed' in line and 'outcome report' not in line, 'the status stays factual'
-    Service.override_outcomes(r.svc)
+    Service.override_outcomes(service(r))
     assert ship_reports(runtime) == []
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     again = stop(r)
@@ -194,7 +203,7 @@ def test_an_unknown_outcome_owes_no_report_and_says_no_failure(tmp_path, monkeyp
     assert act['state'] == 'unknown' and 'outcome' not in act and override_stop.owed(runtime, 'worker') == []
     line = override_stop.line('worker', act)
     assert 'failed' not in line and 'outcome report' not in line and 'cannot be read' in line
-    Service.override_outcomes(r.svc)
+    Service.override_outcomes(service(r))
     assert ship_reports(runtime) == []
 
 
@@ -221,8 +230,7 @@ def test_a_legacy_act_is_never_reported_late(tmp_path, monkeypatch):
     [(_, report)] = outcome_reports(runtime)
     data['acts'][-1].pop('outcome')  # as a record written before this change reads
     override_stop._save(runtime, 'worker', data)
-    r.svc.__dict__.pop('override_seen', None)
-    Service.override_outcomes(r.svc)
+    Service.override_outcomes(service(r))
     assert override_stop.owed(runtime, 'worker') == [] and ship_reports(runtime) == [report]
     assert 'outcome' not in override_stop.line('worker', override_stop.load(runtime, 'worker')['acts'][-1])
     assert act['id'] == data['acts'][-1]['id']
@@ -236,8 +244,9 @@ def test_an_unpaid_report_is_never_pruned(tmp_path, monkeypatch):
 
 
 def other_launch(r):
-    launched = r.seat.launched()
-    return dict(pane='%9', pid=launched.pid + 1, at=launched.at, start=str(int(launched.start) + 1))
+    """Another launch than the one the seat's latest act names (the seat itself is down by then)."""
+    recorded = override_stop.load(r.ship.runtime, 'worker')['acts'][-1]['launch']
+    return dict(pane='%9', pid=recorded['pid'] + 1, at=recorded['at'], start=str(int(recorded['start']) + 1))
 
 
 def test_a_certain_unpaid_act_keeps_its_decision_and_report_through_a_later_act(tmp_path, monkeypatch):
@@ -260,7 +269,7 @@ def test_a_certain_unpaid_act_keeps_its_decision_and_report_through_a_later_act(
     assert override_stop._pruned([kept] + [dict(id=str(i), state='stopped') for i in range(override_stop.KEPT)])[0] \
         is kept
     switch['fail'] = False
-    Service.override_outcomes(r.svc)
+    Service.override_outcomes(service(r))
     [(reported, report)] = outcome_reports(runtime)
     assert reported['id'] == first['id'] and report.body == override_stop.outcome('worker', kept)
 

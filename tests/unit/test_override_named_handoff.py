@@ -167,7 +167,7 @@ def test_a_refresh_reply_lapsed_on_its_refused_start_is_kept_by_a_plain_stop_and
     # Its fresh start refused before any start, as its route records it; the unused publication ends expired early.
     handoff_refresh._save(runtime, dict(version=1, seat='worker', order=request.id, handoff=reply.id, phase='refused',
                                         at=post.now().isoformat(), launch=compaction.launch_key(r.seat),
-                                        why='screen', state='its screen cannot be read', unspent=True))
+                                        why='asked', state='its screen cannot be read', unspent=True))
     delivery_hold.release_refused_refresh(runtime, 'worker', request.id, now=post.now(), filed=reply.id)
     hold = delivery_hold.load(runtime, 'worker')
     assert hold['state'] == 'expired' and post.now() < delivery_hold._moment(hold['until']), 'expired before its time'
