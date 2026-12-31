@@ -144,7 +144,7 @@ def test_a_bare_index_a_late_attempt_or_another_seats_attempt_does_not_count(tmp
     trace = disarm_trace(r, monkeypatch, reply.id)
     stop(r, monkeypatch, launched)
     step = trace['steps'][0]
-    voided_before(step, reply.id)
+    voided_before(step, reply.id, INDEX_UNPROVED)  # the bare index, a late or another's receipt: the index refuses it
     assert step['after']['proved'] is False and step['after']['why'] == USED
     assert step['after']['published'] == (None, None) and reply.id in step['after']['used']
     recorded = override_stop.load(r.ship.runtime, 'worker')

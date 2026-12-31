@@ -99,12 +99,13 @@ def reserved_before(step, reply_id):
     assert step['before']['reserved'] == reply_id and reply_id not in step['before']['used']
 
 
-def voided_before(step, reply_id):
+def voided_before(step, reply_id, why=PROOF):
     """``begin`` has not kept ``reply_id`` and the reservation still names it. No candidate remains. Its void waits for
-    the certain stop, so it is not on the void list yet."""
+    the certain stop, so it is not on the void list yet. ``why`` is the check that refused it, in its own fixed words:
+    the proof's by default, or the case's own reason where its state refuses it first."""
     reserved_before(step, reply_id)
     assert step['before']['proved'] is False and reply_id not in step['before']['voided']
-    assert step['before']['why'] == PROOF
+    assert step['before']['why'] == why
     assert step['before']['accepted'] == (None, None) and step['before']['published'] == (None, None)
 
 
@@ -440,7 +441,7 @@ def test_an_unsettled_reply_is_not_preserved(tmp_path, monkeypatch):
     monkeypatch.setattr(r.seat, '_final_down_binding', binding)
     r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
     step = trace['steps'][0]
-    voided_before(step, reply.id)
+    voided_before(step, reply.id, handoff_refresh.COUNTED_UNSETTLED)  # its unsettled fresh start refuses it first
     assert step['after']['proved'] is False and step['after']['published'] == (None, None)
     assert step['after']['why'] == USED and reply.id in step['after']['used']
     found, keep = seen['settle']

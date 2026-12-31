@@ -2568,7 +2568,7 @@ def _choose_reply(seat, store, roots, refused, data, unknown, *, hold=LIVE):
     try:
         stopped = override_stop.stopped(runtime, name, ending)
         kept, _indexed = override_stop.kept_for(runtime, name, ending) if stopped else (set(), set())
-        named = override_stop.kept_named(runtime, name, ending)  # its proof is read again below, never a filter
+        override_kept = override_stop.kept_named(runtime, name, ending)  # its proof is read again below, never a filter
     except ShipError as error:
         raise held(str(error)) from None
     void_note = 'its handoff was voided when a systems seat stopped it; its open messages are indexed'
@@ -2685,7 +2685,7 @@ def _choose_reply(seat, store, roots, refused, data, unknown, *, hold=LIVE):
     # enough, including where the turn is still open. None holds. False voids a certainly kept reply and refuses
     # any other.
     from . import handoff_refresh
-    if (stopped and reply.id in kept) or reply.id in named or request.at < datetime.fromisoformat(launch['at']):
+    if (stopped and reply.id in kept) or reply.id in override_kept or request.at < datetime.fromisoformat(launch['at']):
         verdict = handoff_refresh.same_posting(seat, reply, evidence)
         if verdict is None:
             raise held(f'{about} cannot be read against the joined record and last turn of its publication')
