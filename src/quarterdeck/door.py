@@ -731,10 +731,9 @@ class Door:
         task_complete or turn_aborted after it), the turn this launch's:
         - on a launch that resumed nothing, the record began at or after the launch, so every turn in it is this
           launch's;
-        - on a resumed launch, the program's own reader names the instant of the task_started that opened the open
-          turn (capabilities.resumed_turn_reader, Codex alone: codex.open_turn), as that row gave it and never a
-          substituted time, and it is at or after this launch's start. A turn left open from before the relaunch
-          keeps the screen route.
+        - on a resumed launch, the program's own reader, through capabilities.resumed_turn_reader, names the instant
+          of the task_started that opened the open turn, as that row gave it and never a substituted time, and it is
+          at or after this launch's start. A turn left open from before the relaunch keeps the screen route.
         The launch and the record are read again after the record and must be those read before it, unchanged.
         Anything unproved (no joined record, a record that cannot be read or that began before a fresh launch, a
         resumed launch's open turn with no start or one before the launch, a program with no such reader, a changing
