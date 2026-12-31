@@ -97,6 +97,15 @@ def _owners(real_open):
     return owners, open_hook
 
 
+def _same_open_file(fd, saved):
+    """The open file is `saved`, even after the kernel reuses the number."""
+    try:
+        current = os.fstat(fd)
+    except OSError:
+        return False
+    return os.path.samestat(current, saved)
+
+
 def test_a_denied_descriptor_directory_is_counted_and_skipped(tmp_path, monkeypatch):
     (process(tmp_path) / '1').symlink_to('anon_inode:inotify')
     folder = process(tmp_path, 102)
@@ -137,25 +146,36 @@ def test_one_reserve_covers_193_refusals_and_three_closed_directories(tmp_path, 
     for pid in (202, 203, 204):
         process(tmp_path, pid)
     (process(tmp_path, 205) / '1').symlink_to('anon_inode:inotify')
+    heavy_dir = os.stat(heavy)
+    closed_dirs = [os.stat(tmp_path / str(pid)) for pid in (202, 203, 204)]
     real_open, real_link = os.open, os.readlink
-    owners, open_hook = _owners(real_open)
+    link_denials = 0
+    dir_denials = 0
 
     def blocked_open(path, flags, mode=0o777, *, dir_fd=None):
-        if dir_fd is not None and path == 'fd' and owners.get(dir_fd) in {'202', '203', '204'}:
+        nonlocal dir_denials
+        if dir_fd is not None and path == 'fd' and any(
+                _same_open_file(dir_fd, saved) for saved in closed_dirs):
+            dir_denials += 1
             raise PermissionError(errno.EACCES, 'Permission denied', path)
-        fd = open_hook(path, flags, mode, dir_fd=dir_fd)
-        if path == 'fd' and owners.get(dir_fd) == '201':
-            owners[fd] = '201'
-        return fd
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
 
     def blocked_link(name, dir_fd=None):
-        if owners.get(dir_fd) == '201':
+        nonlocal link_denials
+        if dir_fd is not None and _same_open_file(dir_fd, heavy_dir):
+            link_denials += 1
             raise PermissionError(errno.EACCES, 'Permission denied', name)
+        if dir_fd is None:
+            return real_link(name)
         return real_link(name, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, 'open', blocked_open)
     monkeypatch.setattr(os, 'readlink', blocked_link)
     reading = pressure.census(tmp_path, clock=lambda: 0)
+    assert link_denials == 193
+    assert dir_denials == 3
     assert reading == pressure.Reading(1, 4)
     assert pressure.headroom(128, reading) == 123
     assert pressure.headroom(128, pressure.Reading(0, 4)) == 124
@@ -190,28 +210,20 @@ def test_a_vanished_entry_is_skipped(tmp_path, monkeypatch):
 def test_a_vanished_status_read_is_skipped(tmp_path, monkeypatch, code):
     (process(tmp_path) / '1').symlink_to('anon_inode:inotify')
     process(tmp_path, 102)
-    real_open, real_read = os.open, os.read
-    owners, status_fds = {}, set()
-
-    def open_hook(path, flags, mode=0o777, *, dir_fd=None):
-        if dir_fd is None:
-            fd = real_open(path, flags, mode)
-            if str(path).endswith('/102'):
-                owners[fd] = '102'
-            return fd
-        fd = real_open(path, flags, mode, dir_fd=dir_fd)
-        if path == 'status' and owners.get(dir_fd) == '102':
-            status_fds.add(fd)
-        return fd
+    saved = os.stat(tmp_path / '102' / 'status')
+    real_read = os.read
+    fires = 0
 
     def read_hook(fd, size):
-        if fd in status_fds:
+        nonlocal fires
+        if _same_open_file(fd, saved):
+            fires += 1
             raise OSError(code, 'gone', 'status')
         return real_read(fd, size)
 
-    monkeypatch.setattr(os, 'open', open_hook)
     monkeypatch.setattr(os, 'read', read_hook)
     assert pressure.census(tmp_path, clock=lambda: 0) == pressure.Reading(1, 0)
+    assert fires == 1
 
 
 def test_an_unlistable_process_table_is_cut_short(tmp_path, monkeypatch):
