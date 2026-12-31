@@ -2785,6 +2785,7 @@ class Seat:
         the down is refused before anything changes, and again at its last check before the seat ends. The
         operator's own down, and every internal one (caller None), are as ever."""
         guarded = caller is not None and caller.kind != 'terminal'
+        self.override_act = None  # this call's own act, read by its caller (qd down's result): never another's
         if handoff is not None and override is None:
             raise ShipError('--handoff names the reply an --override stop keeps, and is given with --override alone; '
                             'nothing was ended')
@@ -2799,6 +2800,8 @@ class Seat:
             if guarded:
                 guard = self._down_guard_under_claim(owned, caller, override, handoff)
             acting = guard is not None and guard.get('act') is not None
+            if acting:
+                self.override_act = guard['act']  # under the claim: the act this stop recorded or continued
             # Until the stop is certain, every reply stays as this override found it: a reservation its own disarm
             # releases is given back if the stop defers, fails or ends unknown (_give_back_reservation).
             found_reserved = self._valid_reservation() if acting else None

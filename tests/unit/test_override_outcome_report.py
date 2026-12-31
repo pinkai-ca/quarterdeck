@@ -233,3 +233,121 @@ def test_an_unpaid_report_is_never_pruned(tmp_path, monkeypatch):
             for i in range(override_stop.KEPT + 3)]
     kept = override_stop._pruned(acts)
     assert kept[0]['id'] == 'a0' and len(kept) == override_stop.KEPT + 1
+
+
+def other_launch(r):
+    launched = r.seat.launched()
+    return dict(pane='%9', pid=launched.pid + 1, at=launched.at, start=str(int(launched.start) + 1))
+
+
+def test_a_certain_unpaid_act_keeps_its_decision_and_report_through_a_later_act(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _, reply = counted(r, monkeypatch)
+    switch = failing_publication(monkeypatch)
+    first = stop(r)
+    assert first['state'] == 'stopped' and first['recovery'] is None and override_stop.owed(runtime, 'worker')
+    # No recovery recorded (a missed save), then another act: on another launch, and again on the same one.
+    later = override_stop.begin(runtime, 'worker', caller='spock', why='another stall', launch=other_launch(r),
+                                handoffs=[])
+    same = override_stop.begin(runtime, 'worker', caller='spock', why='a third stall', launch=first['launch'],
+                               handoffs=[])
+    data = override_stop.load(runtime, 'worker')
+    kept = next(act for act in data['acts'] if act['id'] == first['id'])
+    assert later['id'] != first['id'] and same['id'] not in (first['id'],)
+    assert kept['state'] == 'stopped' and kept['preserved'] == [reply.id] and kept['attempts'] == []
+    assert kept['outcome'] == first['outcome'] and override_stop.owed(runtime, 'worker') == [first['id']]
+    assert override_stop._pruned([kept] + [dict(id=str(i), state='stopped') for i in range(override_stop.KEPT)])[0] \
+        is kept
+    switch['fail'] = False
+    Service.override_outcomes(r.svc)
+    [(reported, report)] = outcome_reports(runtime)
+    assert reported['id'] == first['id'] and report.body == override_stop.outcome('worker', kept)
+
+
+def test_one_conflicting_report_does_not_starve_a_later_one(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    counted(r, monkeypatch)
+    switch = failing_publication(monkeypatch)
+    first = stop(r)
+    saved = post.Message.from_json(first['outcome']['message'])
+    with post.admission(runtime, post.SHIP):  # other bytes under the first report's id
+        post.Store(runtime)._write(post.Message.from_json(first['outcome']['message'].replace('is certain', 'odd')))
+    second = override_stop.begin(runtime, 'worker', caller='spock', why='another stall', launch=other_launch(r),
+                                 handoffs=[])
+    override_stop.settle(runtime, 'worker', second['id'], [], None)
+    switch['fail'] = False
+    with pytest.raises(ShipError, match='another post holds'):
+        override_stop.deliver_outcomes(runtime, 'worker')
+    data = override_stop.load(runtime, 'worker')
+    reports = {act['id']: act['outcome']['published'] for act in data['acts']}
+    assert reports[first['id']] is None and reports[second['id']] is not None
+    assert override_stop.owed(runtime, 'worker') == [first['id']] and saved.id != reports[second['id']]
+
+
+def test_the_down_result_names_this_downs_act_and_never_a_later_one(tmp_path, monkeypatch):
+    from quarterdeck import cli
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    counted(r, monkeypatch)
+    proof = r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    own = r.seat.override_act
+    later = override_stop.begin(runtime, 'worker', caller='spock', why='later', launch=other_launch(r), handoffs=[])
+    assert override_stop.load(runtime, 'worker')['acts'][-1]['id'] == later['id'] != own
+    words = cli._override_where('worker', proof, r.seat.override_act)
+    assert f'act {own};' in words and later['id'] not in words and 'override-stop/worker.json' in words
+    assert cli._override_where('worker', 'proof', None) == 'proof', 'a down with no act of its own names none'
+
+
+@pytest.mark.parametrize('notice', ['absent', 'unreadable'])
+def test_an_absent_notice_leaves_the_report_unlinked_and_an_unreadable_one_waits(tmp_path, monkeypatch, notice):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    counted(r, monkeypatch)
+    switch = failing_publication(monkeypatch)
+    act = stop(r)
+    # The report was prepared before the notice changed; prepare it again from the act, as an interruption before
+    # preparation would have it.
+    data = override_stop.load(runtime, 'worker')
+    data['acts'][-1]['outcome']['message'] = None
+    override_stop._save(runtime, 'worker', data)
+    target = post.Store(runtime).dir / f'{act["notified"]}.json'
+    if notice == 'absent':
+        target.unlink()
+    else:
+        target.write_text('not a message')
+    switch['fail'] = False
+    if notice == 'absent':
+        override_stop.deliver_outcomes(runtime, 'worker')
+        [(_, report)] = outcome_reports(runtime)
+        assert report.re is None
+    else:
+        with pytest.raises((ShipError, ValueError)):
+            override_stop.deliver_outcomes(runtime, 'worker')
+        assert override_stop.owed(runtime, 'worker') == [act['id']]
+        assert override_stop.load(runtime, 'worker')['acts'][-1]['outcome']['message'] is None, 'nothing prepared'
+
+
+@pytest.mark.parametrize('flaw', ['id', 'naive time', 'extra field'])
+def test_a_saved_report_out_of_form_is_never_posted(tmp_path, monkeypatch, flaw):
+    import json
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    counted(r, monkeypatch)
+    switch = failing_publication(monkeypatch)
+    act = stop(r)
+    saved = json.loads(act['outcome']['message'])
+    if flaw == 'id':
+        saved['id'] = 'rep-synthetic-ship-0000'
+    elif flaw == 'naive time':
+        saved['at'] = saved['at'][:19]
+    else:
+        saved['extra'] = 1
+    data = override_stop.load(runtime, 'worker')
+    data['acts'][-1]['outcome']['message'] = json.dumps(saved)
+    override_stop._save(runtime, 'worker', data)
+    switch['fail'] = False
+    with pytest.raises(ShipError, match='out of form'):
+        override_stop.deliver_outcomes(runtime, 'worker')
+    assert ship_reports(runtime) == [] and override_stop.owed(runtime, 'worker') == [act['id']]

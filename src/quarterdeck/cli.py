@@ -815,10 +815,11 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
             from . import caller_seat
             caller = caller_seat.read(ship, [seat_of(ship, name) for name in getattr(ship, 'seats', ())])
             # The person's word stands: the intent is cleared under the seat's claim, once its guard has passed.
-            proof = seat_of(ship, args.seat).down(caller=caller, override=override,
-                                                  cleared_by=f'qd down by {caller_of(ship)}', handoff=handoff)
+            target = seat_of(ship, args.seat)
+            proof = target.down(caller=caller, override=override, cleared_by=f'qd down by {caller_of(ship)}',
+                                handoff=handoff)
             if override is not None:
-                proof = _override_where(ship, args.seat, proof)
+                proof = _override_where(args.seat, proof, getattr(target, 'override_act', None))
         if root is None:
             return proof
         return [proof, *_carried(args, ship, root, [args.seat])]
@@ -838,16 +839,13 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
     return proofs
 
 
-def _override_where(ship, name: str, proof):
-    """The override down's result, with its act's id and where its saved outcome is read."""
+def _override_where(name: str, proof, act_id):
+    """The override down's result, with the id of the act this very down recorded under its claim (Seat.down's
+    override_act) and where its saved outcome is read. The record is not read again: a later act never shows here."""
     from . import override_stop
-    try:
-        data = override_stop.load(ship.runtime, name)
-    except ShipError:
+    if not isinstance(act_id, str) or not act_id or not isinstance(proof, str):
         return proof
-    if not data or not data['acts'] or not isinstance(proof, str):
-        return proof
-    return f"{proof}\noverride {override_stop.where(name, data['acts'][-1])}"
+    return f"{proof}\noverride {override_stop.where(name, dict(id=act_id))}"
 
 
 def _carried(args: argparse.Namespace, ship, root: Path, names: list[str] | None) -> list[str]:

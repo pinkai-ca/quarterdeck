@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import re
 import secrets
 
 from . import durable
@@ -165,12 +166,15 @@ def begin(runtime, seat, *, caller, why, launch, handoffs, preserved=(), indexed
     kept = sorted(item for item in set(preserved) if item in found and item not in data['voided'])
     indexed = sorted(set(indexed)) if kept else []
     act = data['acts'][-1] if data['acts'] else None
-    if act is not None and act.get('recovery') is None and act['launch'] == identity and act['state'] != 'superseded':
+    # Only an uncertain act is continued or superseded. A certain one (stopped, or still ending) keeps its state, its
+    # decision and any report it owes through every later begin, recorded recovery or not: a new act follows it.
+    uncertain = act is not None and act['state'] not in (*CERTAIN, 'superseded')
+    if uncertain and act.get('recovery') is None and act['launch'] == identity:
         act['attempts'].append(dict(at=now, caller=caller, reason=why))
         act['handoffs'] = sorted({*act['handoffs'], *found})
         act.update(until=now, state='asked', preserved=kept, indexed=indexed, unkept=None if kept else unkept)
     else:
-        if act is not None and act.get('recovery') is None:
+        if uncertain and act.get('recovery') is None:
             act['state'] = 'superseded'  # its launch is gone, by no recorded start: kept for audit
         act = dict(id=secrets.token_hex(8), caller=caller, reason=why, at=now, until=now, launch=identity,
                    handoffs=sorted(found), preserved=kept, indexed=indexed, attempts=[], state='asked',
@@ -360,15 +364,40 @@ def _outcome_message(seat, act):
     saved = act['outcome']['message']
     refused = ShipError(f'{seat}: override act {act["id"]}: its saved outcome report is out of form; not posted')
     try:
+        data = json.loads(saved)
+        if not isinstance(data, dict) or set(data) != _MESSAGE_KEYS:
+            raise refused
         message = post.Message.from_json(saved)
     except (ValueError, TypeError, KeyError, AttributeError):
         raise refused from None
     link = act['notified'] if isinstance(act.get('notified'), str) else None
-    if (message.to_json() != saved or (message.kind, message.sender, message.to) != ('report', post.SHIP, post.SHIP)
+    if (message.to_json() != saved or _REPORT_ID.fullmatch(message.id) is None or message.at.tzinfo is None
+            or (message.kind, message.sender, message.to) != ('report', post.SHIP, post.SHIP)
             or message.re not in (None, link) or message.body != outcome(seat, act)
             or (message.subject, message.due, message.speed) != (None, None, None)):
         raise refused
     return message
+
+
+_MESSAGE_KEYS = frozenset({'id', 'kind', 'from', 'to', 'at', 'body', 're', 'subject', 'due', 'speed'})
+_REPORT_ID = re.compile(r'rep-[0-9]{8}-[0-9]{4}-ship-[0-9a-f]{4,12}')
+
+
+def _link(runtime, act):
+    """The notice the outcome report is linked to: the act's notice where the store holds it. None where no notice
+    was sent (no receipt) and None where the notice it names is genuinely absent from the store, so that neither
+    prevents the one outcome; a notice that is there but cannot be read raises, and the report waits."""
+    from . import post
+    notified = act.get('notified')
+    if not isinstance(notified, str) or not notified:
+        return None
+    store = post.Store(runtime)
+    try:
+        return store.get(notified).id
+    except ShipError:
+        if not (store.dir / f'{notified}.json').exists():
+            return None
+        raise
 
 
 def owed(runtime, seat) -> list[str]:
@@ -384,38 +413,49 @@ def deliver_outcomes(runtime, seat) -> list[str]:
     its id is that same post when its bytes are the saved ones, and is only marked; other bytes there raise and
     publish nothing. Returns the report ids published or found published now. Raises ShipError or OSError, leaving
     the act owed; a later look tries it again. No stop is changed here."""
-    from . import post
-    done = []
+    done, errors = [], []
     for act_id in owed(runtime, seat):
-        data = load(runtime, seat)
-        act = next((item for item in data['acts'] if item['id'] == act_id), None)
-        if act is None or not _owes(act):
-            continue
-        if act['outcome']['message'] is None:
-            link = act['notified'] if isinstance(act.get('notified'), str) else None
-            message = post.Store(runtime).prepare('report', post.SHIP, post.SHIP, outcome(seat, act), re=link)
-            act['outcome']['message'] = message.to_json()
-            _save(runtime, seat, data)
-        message = _outcome_message(seat, act)
-        store = post.Store(runtime)
-        target = store.dir / f'{message.id}.json'
-        with post.admission(runtime, post.SHIP):
-            try:
-                existing = target.read_text()
-            except FileNotFoundError:
-                existing = None
-            if existing is None:
-                with post.fixed_report(store, message):
-                    store.new(message.kind, message.sender, message.to, message.body)
-            elif existing != act['outcome']['message']:
-                raise ShipError(f'{seat}: override act {act_id}: another post holds its outcome report\'s id')
-        data = load(runtime, seat)
-        current = next((item for item in data['acts'] if item['id'] == act_id), None)
-        if current is not None and _owes(current) and current['outcome']['message'] == act['outcome']['message']:
-            current['outcome']['published'] = message.id
-            _save(runtime, seat, data)
-            done.append(message.id)
+        try:
+            if (published := _deliver_one(runtime, seat, act_id)) is not None:
+                done.append(published)
+        except (ShipError, OSError, ValueError) as error:  # one bad report never starves the seat's later ones
+            errors.append(error)
+    if errors:
+        raise errors[0]
     return done
+
+
+def _deliver_one(runtime, seat, act_id) -> str | None:
+    from . import post
+    data = load(runtime, seat)
+    act = next((item for item in data['acts'] if item['id'] == act_id), None)
+    if act is None or not _owes(act):
+        return None
+    if act['outcome']['message'] is None:
+        message = post.Store(runtime).prepare('report', post.SHIP, post.SHIP, outcome(seat, act),
+                                              re=_link(runtime, act))
+        act['outcome']['message'] = message.to_json()
+        _save(runtime, seat, data)
+    message = _outcome_message(seat, act)
+    store = post.Store(runtime)
+    target = store.dir / f'{message.id}.json'
+    with post.admission(runtime, post.SHIP):
+        try:
+            existing = target.read_text()
+        except FileNotFoundError:
+            existing = None
+        if existing is None:
+            with post.fixed_report(store, message):
+                store.new(message.kind, message.sender, message.to, message.body)
+        elif existing != act['outcome']['message']:
+            raise ShipError(f'{seat}: override act {act_id}: another post holds its outcome report\'s id')
+    data = load(runtime, seat)
+    current = next((item for item in data['acts'] if item['id'] == act_id), None)
+    if current is not None and _owes(current) and current['outcome']['message'] == act['outcome']['message']:
+        current['outcome']['published'] = message.id
+        _save(runtime, seat, data)
+        return message.id
+    return None
 
 
 def report_outcomes(runtime, seat) -> str | None:
