@@ -484,8 +484,13 @@ def stale(state, turns, handoff_at, report_at) -> bool:
             or not (last.started <= given <= handoff_at <= report_at <= last.ended))
 
 
-def _later_input(seat, launched, record, handoff_at, store, attempts, *, waiting_input_lifted=False) -> str | None:
-    """Check classified person input and exact accepted or consumed receipts on this launch's owned record."""
+def _later_input(seat, launched, record, handoff_at, store, attempts, *, waiting_input_lifted=False,
+                 counted_lift=False) -> str | None:
+    """Check classified person input and exact accepted or consumed receipts on this launch's owned record.
+    ``counted_lift``: the seat posted the handoff that counts and its turn end is proved (the counted and explicit
+    routes): the check on waiting input is lifted, person input unread or later and pending ship input alike, and only
+    the deliveries' own launch and seat are checked. A later turn is not decided here: the turn-end proof that made
+    the lift excludes any row after that turn but its own bookkeeping."""
     from . import input_receipt, person_quiet
 
     launch = (launched.pane, launched.pid, launched.at)
@@ -495,6 +500,8 @@ def _later_input(seat, launched, record, handoff_at, store, attempts, *, waiting
     messages = {identifier: store.get(identifier) for identifier in {one.message for one in confirmed}}
     if any(message.to != seat.name for message in messages.values()):
         return 'its ship delivery does not name this seat'
+    if counted_lift:
+        return None
     if not waiting_input_lifted:  # this classification includes input still waiting in the program
         transports = person_quiet.transport_lines(messages.values())
         try:
@@ -1793,7 +1800,10 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     return None, why
                 ordinary_refusal = ordinary_refusal or tool_doubt
             if ordinary_refusal is None:
-                why = _later_input(seat, launched, record, handoff.at, store, current, **waiting)
+                # The counted and explicit routes, the counted handoff standing and its turn end proved above: the
+                # orders lift the check on waiting input for such a seat (counted_lift). The plain route keeps it.
+                lift = acting is not None and selected is not None
+                why = _later_input(seat, launched, record, handoff.at, store, current, **waiting, counted_lift=lift)
                 ordinary_input_unknown = acting is None and measured_human and why == INPUT_UNPROVED
                 if why is not None and not ordinary_input_unknown:
                     return None, why

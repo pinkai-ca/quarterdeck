@@ -178,9 +178,11 @@ def single_turn():
             end(60, 'handoff-end', 'answer'), last_prompt('handoff-end'), dict(COST)]
 
 
-def gate(tmp_path, monkeypatch, rows, *, counted=True, harness=None, working=False, hold=None):
-    """_check itself, on a generated record, post and screen; ``counted``: the counted handoff stands (its
-    publication's posting turn is selected), as the counted and explicit routes give it."""
+def gate(tmp_path, monkeypatch, rows, *, route='counted', human=False, pending=False, harness=None, working=False,
+         hold=None):
+    """_check itself, on a generated record, post and screen. ``route``: 'plain', with no counted handoff selected and
+    no act; 'counted', the counted act on its selected publication; 'explicit', qd fresh naming that handoff.
+    ``pending``: a ship delivery after the handoff that the record does not show taken, input still waiting."""
     record = tmp_path / f'{SESSION}.jsonl'
     runtime = tmp_path / 'runtime'
     store = post.Store(runtime)
@@ -190,34 +192,67 @@ def gate(tmp_path, monkeypatch, rows, *, counted=True, harness=None, working=Fal
     monkeypatch.setattr(post, 'now', lambda: at(54))
     handoff = store.new('order', name, name, 'Synthetic handoff.', re=order.id)
     monkeypatch.setattr(post, 'now', lambda: at(55))
-    store.new('report', name, post.SHIP, f'Handoff: {handoff.id}\nProtected work: none open\nHanded on: none',
-              re=order.id)
+    statement = ('\n'.join(f'{kind}: none open' for kind in handoff_refresh.OFFICE) if human else
+                 'Protected work: none open\nHanded on: none')
+    store.new('report', name, post.SHIP, f'Handoff: {handoff.id}\n{statement}', re=order.id)
     write_rows(record, rows)
     launch = SimpleNamespace(at=stamp(-1), pane='%synthetic', pid=123456789, version=VERSION)
-    seat = SimpleNamespace(name=name, spec=SimpleNamespace(refresh=True), session=SimpleNamespace(human=False),
+    seat = SimpleNamespace(name=name, spec=SimpleNamespace(refresh=True), session=SimpleNamespace(human=human),
                            ship=SimpleNamespace(runtime=runtime, seats={}), is_up=True, launched=lambda: launch,
                            newest_handoff=lambda *_: handoff, record=lambda: record, tmux=None,
                            harness=harness or claude.ClaudeHarness())
     service = SimpleNamespace(runtime=runtime, attempts=post.Attempts(runtime))
-    monkeypatch.setattr(Door, 'screen', lambda _: SimpleNamespace(working=working))
+    if pending:
+        monkeypatch.setattr(post, 'now', lambda: at(57))
+        waiting = store.new('answer', 'operator', name, 'Synthetic waiting input.')
+        attempt = service.attempts.open(waiting, name, launch.pane, launch.pid, launch.at)
+        service.attempts.close(attempt, 'delivered')
+    monkeypatch.setattr(Door, 'screen', lambda _: SimpleNamespace(working=working, starting=False, interruption=None))
     if hold == 'recovery':
         monkeypatch.setattr(recovery, 'held', lambda who: 'synthetic recovery' if who is seat else None)
     elif hold == 'write-bound':
         path = write_bound.path(runtime, name)
         path.parent.mkdir(parents=True)
         path.touch()
-    selected = (order, handoff, dict(owner='refresh', turn=publication(record))) if counted else None
-    return handoff, handoff_refresh._check(service, seat, order.id, store, own=None, acting=None, evidence=None,
-                                           explicit=None, selected=selected, inventory=[])
+    selected = acting = explicit = None
+    if route != 'plain':
+        selected = (order, handoff, dict(owner='refresh', turn=publication(record), at=handoff.at.isoformat()))
+        acting = SimpleNamespace(handoff=handoff.id) if route == 'explicit' else SimpleNamespace()
+        explicit = handoff.id if route == 'explicit' else None
+    return handoff, handoff_refresh._check(service, seat, order.id, store, own=None, acting=acting, evidence=None,
+                                           explicit=explicit, selected=selected, inventory=[])
 
 
-def test_the_gate_takes_the_proved_turn_end_where_the_counted_handoff_stands(tmp_path, monkeypatch):
-    handoff, (got, why) = gate(tmp_path, monkeypatch, single_turn())
+def measured(**fields):
+    """A data-flow row of the measured metadata form, with no time of its own: bookkeeping every reader skips."""
+    return dict(type='data-flow-records', sessionId=SESSION, v=1,
+                records=[dict(listed=[], response_id='msg_staging_synthetic')], **fields)
+
+
+def measured_turn():
+    """Measured untimed data-flow rows before the prompt and inside the turn; after its end its last-prompt alone,
+    which the ordinary close proof's tail takes."""
+    return [measured(), user_prompt(50, 'handoff', None), measured(), assistant(51, 'answer', 'handoff'),
+            end(60, 'handoff-end', 'answer'), last_prompt('handoff-end')]
+
+
+def unmeasured_turn():
+    """The same with one data-flow row of an unmeasured form inside the turn: the ordinary close proof gives no
+    close, and the person-input reader cannot read every row."""
+    rows = measured_turn()
+    rows.insert(3, unplaced())
+    return rows
+
+
+ROUTES = ('plain', 'counted', 'explicit')
+@pytest.mark.parametrize('route', ['counted', 'explicit'])
+def test_the_gate_takes_the_proved_turn_end_where_the_counted_handoff_stands(tmp_path, monkeypatch, route):
+    handoff, (got, why) = gate(tmp_path, monkeypatch, single_turn(), route=route)
     assert (got, why) == (handoff, None)
 
 
 def test_without_the_counted_handoff_the_ordinary_refusal_stands(tmp_path, monkeypatch):
-    _, (got, why) = gate(tmp_path, monkeypatch, single_turn(), counted=False)
+    _, (got, why) = gate(tmp_path, monkeypatch, single_turn(), route='plain')
     assert got is None and why in (handoff_refresh.TAIL_UNPROVED,
                                    f'its last turn is not proved complete: {handoff_refresh.UNPROVED_END}')
 
@@ -227,16 +262,46 @@ def test_a_row_after_the_end_keeps_the_ordinary_refusal(tmp_path, monkeypatch):
     assert got is None and why is not None
 
 
-def test_the_person_input_hold_still_reads_every_row(tmp_path, monkeypatch):
-    """The proved turn end lifts no other reader: an unplaced row anywhere still leaves the person-input evidence
-    unread, and that hold stands (its own rule, not this proof's)."""
-    _, (got, why) = gate(tmp_path, monkeypatch, [unplaced()] + single_turn())
-    assert got is None and why == handoff_refresh.INPUT_UNPROVED
+@pytest.mark.parametrize('human', [False, True], ids=['crew seat', "a person's session"])
+@pytest.mark.parametrize('route', ROUTES)
+def test_the_measured_shape_starts_on_every_route(tmp_path, monkeypatch, route, human):
+    handoff, (got, why) = gate(tmp_path, monkeypatch, measured_turn(), route=route, human=human)
+    assert (got, why) == (handoff, None)
 
 
+@pytest.mark.parametrize('human', [False, True], ids=['crew seat', "a person's session"])
+@pytest.mark.parametrize('route', ROUTES)
+def test_the_unmeasured_shape_starts_where_the_counted_handoff_stands_and_holds_on_the_plain_route(
+        tmp_path, monkeypatch, route, human):
+    handoff, (got, why) = gate(tmp_path, monkeypatch, unmeasured_turn(), route=route, human=human)
+    if route == 'plain':
+        assert got is None and why is not None, 'the plain route keeps its proof and its input hold'
+    else:
+        assert (got, why) == (handoff, None), 'the waiting-input check is lifted; the turn end is proved'
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_input_still_waiting_is_lifted_only_where_the_counted_handoff_stands(tmp_path, monkeypatch, route):
+    handoff, (got, why) = gate(tmp_path, monkeypatch, measured_turn(), route=route, pending=True)
+    if route == 'plain':
+        assert got is None and 'ship delivery' in why
+    else:
+        assert (got, why) == (handoff, None)
+
+
+@pytest.mark.parametrize('route', ['counted', 'explicit'])
+def test_a_later_turn_is_never_lifted(tmp_path, monkeypatch, route):
+    """Waiting input is lifted; a later turn is not: a typed prompt after the handoff's turn holds every route."""
+    rows = measured_turn() + [user_prompt(62, 'later', 'handoff-end'), assistant(63, 'later-answer', 'later'),
+                              end(64, 'later-end', 'later-answer')]
+    _, (got, why) = gate(tmp_path, monkeypatch, rows, route=route)
+    assert got is None and why is not None
+
+
+@pytest.mark.parametrize('route', ['counted', 'explicit'])
 @pytest.mark.parametrize('hold', ['working', 'recovery', 'write-bound'])
-def test_every_other_hold_still_refuses_the_proved_shape(tmp_path, monkeypatch, hold):
-    _, (got, why) = gate(tmp_path, monkeypatch, single_turn(), working=hold == 'working',
+def test_every_other_hold_still_refuses_the_proved_shape(tmp_path, monkeypatch, hold, route):
+    _, (got, why) = gate(tmp_path, monkeypatch, unmeasured_turn(), route=route, working=hold == 'working',
                          hold=None if hold == 'working' else hold)
     assert got is None and why is not None
 
