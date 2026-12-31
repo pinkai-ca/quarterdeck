@@ -310,9 +310,12 @@ def classify(proof: str, *, seat: str, counted_request, was_started: bool) -> tu
     from .request_queue import STALE_CLAIM_ENDED
     if first.startswith('unknown:') or 'outcome unknown' in lowered or STALE_CLAIM_ENDED in proof:
         return 'unknown', 'unknown'  # a dead claim, cancelled or settled after its owner ended: its use is unknown
-    if 'superseded' in lowered:
+    # The stop's own last-check refusal (_final_form) is the act's: no other request superseded or cancelled it, and
+    # the fixed reason inside it may carry those words (an approved act's 'options' names a cancellation).
+    stop = _final_form().fullmatch(first) is not None
+    if 'superseded' in lowered and not stop:
         return 'refused', 'refused-superseded'
-    if 'cancel' in lowered:
+    if 'cancel' in lowered and not stop:
         return 'refused', 'refused-cancelled'
     if first.startswith('refused:') or not was_started:
         if COUNTED_UNSETTLED in proof or 'unsettled' in lowered:

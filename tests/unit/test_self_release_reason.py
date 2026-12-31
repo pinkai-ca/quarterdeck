@@ -295,6 +295,20 @@ def test_an_approved_acts_refusal_at_the_stop_names_its_approval_cause(monkeypat
     assert refresh_attempts.refusal_reason(line, outcome) == ('act-check', 'approval-publication')
 
 
+def test_the_stops_form_is_never_read_as_superseded_or_cancelled_by_the_words_of_its_reason(monkeypatch):
+    """The approved 'options' reason names a cancellation: inside the stop's own form it is the act's refusal, read as
+    such, not as a request another one cancelled; a request that was cancelled or superseded still reads so."""
+    line = approved_final(monkeypatch, approval_words.words('options'))
+    assert 'cancellation' in line
+    _, outcome = refresh_attempts.classify(line, seat=SEAT, counted_request=ORDER, was_started=False)
+    assert outcome == 'refused'
+    assert refresh_attempts.refusal_reason(line, outcome) == ('act-check', 'approval-options')
+    for decided, word in ((f'refused: {SEAT}: relaunch request x was cancelled; never applied', 'refused-cancelled'),
+                          (f'{SEAT}: relaunch request x superseded by y; never applied by this request',
+                           'refused-superseded')):
+        assert refresh_attempts.classify(decided, seat=SEAT, counted_request=ORDER, was_started=False)[1] == word
+
+
 @pytest.mark.parametrize('name', ['a seat with spaces', 'a: seat'])
 def test_an_approved_acts_refusal_at_the_stop_reads_whatever_the_seat_is_named(monkeypatch, name):
     line = approved_final(monkeypatch, approval_words.words('turn'), name)
