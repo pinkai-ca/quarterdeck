@@ -235,6 +235,7 @@ class Door:
         self.capture_failed = False
         self.capture_busy = False  # read before any capture (reading(None), initial_obstruction(None)): not busy
         self.crew_rest = False
+        self.census_reason = None
         self.capture_witness = None  # the launch and retained record unchanged across the last capture, or None
         self.first_capture = self.first_blocked = None
         self.first_paste = self.first_payload = None
@@ -255,13 +256,23 @@ class Door:
     def screen(self, *, census=None) -> Screen | None:
         """Only idle.second can request a census, bound to its own launch and record state."""
         self.crew_rest = False
+        self.census_reason = None
         found = self._screen()
-        if census is not None and found is not None and self.capture_witness:
-            reader = crew_census_reader(self.harness.name, self.capture_witness[0][3])
-            if reader and reader(self, found, self.capture_witness) == census:
-                self.crew_rest = True
-                self.composer_check = None
-                found = replace(found, box='', working=False)
+        if census is not None:
+            if found is None:
+                self.census_reason = 'frame'
+            elif not self.capture_witness:
+                self.census_reason = 'witness'
+            else:
+                reader = crew_census_reader(self.harness.name, self.capture_witness[0][3])
+                result = reader(self, found, self.capture_witness) if reader else 'launch'
+                if type(result) is tuple and result == census:
+                    self.crew_rest = True
+                    self.composer_check = None
+                    found = replace(found, box='', working=False)
+                else:
+                    # A valid proof for another launch or record state is unusable here.
+                    self.census_reason = result if type(result) is str else 'witness'
         self.last_frame = (True, found)  # the frame every reading of this door was last made on (refused_frame)
         return found
 

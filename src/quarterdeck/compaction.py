@@ -119,6 +119,7 @@ def release(data, reason):
         data['used'].append(data['reserved'])
     data.update(reserved=None, handoff_digest=None, ready=None, attestation=None, reason=reason)
     data.pop('witness', None)
+    data.pop('census', None)
     data.pop('manual_revision', None)  # the notification itself can outlive the arm
 
 
@@ -1607,6 +1608,18 @@ def _at_rest(reading, screen) -> bool:
             and settling(screen, rested=record_rest(reading)) is None)
 
 
+def _readiness_screen(door, state, data):
+    """Keep only this reading's refusal for the owner's existing save, without re-reading or locking."""
+    from . import idle
+
+    def observe(event, **fields):
+        if event == idle.CENSUS_REFUSED:
+            data['census'] = fields
+
+    data.pop('census', None)
+    return idle.refresh_screen(door, state, observe=observe)
+
+
 def rearm_waiting(seat, data, record, reading, *, launched=None, notes=None) -> None:
     """A readiness kept waiting (_waits), decided again on this pass under the seat's post, before the tick's gate.
     Its binding was checked just before (the tick releases a stale one) and is checked again here. On one screen
@@ -1615,7 +1628,6 @@ def rearm_waiting(seat, data, record, reading, *, launched=None, notes=None) -> 
     one at rest after its turn's end arms it, so that the gate takes it on this same pass. Its hold gone or its
     deadline passed refuses it once in its last word. A refusal keeps the explicit attestation's word on it and
     withdraws a clearance (withdraw_clearance). Nothing here starts, stops or types into the seat."""
-    from . import idle
     from .door import Door
     intent = data.get('attestation')
     if (seat.session.human or not isinstance(intent, dict) or not isinstance(intent.get('waiting'), dict)
@@ -1623,11 +1635,12 @@ def rearm_waiting(seat, data, record, reading, *, launched=None, notes=None) -> 
         return
     if not valid_binding(seat, data, reading, intent['binding']):
         return  # stale: the tick's own release decides it, never a wait
+    data.pop('census', None)
     word = intent['waiting'].get('word')
     uncertain = word if word in TRANSIENT else GATE_WORD
     if _within(seat, data, intent):
         door = Door(seat)
-        screen = idle.refresh_screen(door, reading.state)
+        screen = _readiness_screen(door, reading.state, data)
         found, lift = _arm_reading(seat, data, record, reading, screen)
         # The hold and the deadline again at the decision itself, after the reading: a pass that began inside the
         # wait but proved rest only after its deadline, or after its hold ended, arms nothing and is refused below.
@@ -1805,10 +1818,9 @@ def _arm_locked(seat, data, record, reading, intent, bound, *, trace=None):
     waiting-input lift only where _counted_turn proves this turn, then arm_uncertainty. The word that refused it, kept
     against this exact attestation (which stays unarmed), or None once armed. TRACE, where given, receives that
     decision's own door, screen and lift, for its wait line alone."""
-    from . import idle
     from .door import Door
     door = Door(seat)
-    screen = idle.refresh_screen(door, reading.state)
+    screen = _readiness_screen(door, reading.state, data)
     uncertain, lift = _arm_reading(seat, data, record, reading, screen)
     if trace is not None:
         try:
@@ -2187,6 +2199,7 @@ def obstruction(seat, data, record, reading, *, own=None, keep=None):
     manual fresh; where it settles it, rest or work, the manual reading clears."""
     from . import idle, pending, recovery, relaunch_intent
     from .door import Door
+    data.pop('census', None)
     if seat.session.human:
         return 'human-owned session; manual fresh only'
     if (hold := resting_failover.hold_state(seat)) is not resting_failover.Hold.CLEAR:
@@ -2250,6 +2263,8 @@ def obstruction(seat, data, record, reading, *, own=None, keep=None):
         nonlocal record_hold
         if event == 'record':
             record_hold = fields['hold']
+        elif event == idle.CENSUS_REFUSED:
+            data['census'] = fields
 
     proved = idle.reading(seat, observe=observe)
     hold, witness = proved.hold, proved.witness
@@ -2268,7 +2283,7 @@ def obstruction(seat, data, record, reading, *, own=None, keep=None):
     data.pop('manual_revision', None)
     data['witness'] = witness
     door = Door(seat)
-    screen = idle.refresh_screen(door, reading.state)
+    screen = _readiness_screen(door, reading.state, data)
     # An unmeasured working sign stands beside rest only where the record proves it alone (record_rest); a sign that
     # shows work, an unread screen and every composer, queue, interruption and start keep their holds.
     rested = witness == idle.RECORD and record_rest(reading)

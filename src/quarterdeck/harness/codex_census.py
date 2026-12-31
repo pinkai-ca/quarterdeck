@@ -1,5 +1,6 @@
 """One plain crew rest on a pinned Linux launch. No process evidence survives the Door reading."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import os
@@ -49,16 +50,29 @@ def empty(screen, width, height):
     return len(clocks) == 1 and clocks[0] < p-3
 
 
-def _require(condition):
+class _Refused(Exception):
+    """Only the fixed word crosses the adapter boundary."""
+
+
+@contextmanager
+def _stage(word):
+    """A failed requirement and an unreadable value at that step give the same word."""
+    try:
+        yield
+    except (OSError, ValueError, TypeError, IndexError, AttributeError, StopIteration, ShipError, TmuxError):
+        raise _Refused(word) from None
+
+
+def _require(condition, word):
     if not condition:
-        raise ValueError('incomplete crew census')
+        raise _Refused(word)
 
 
 def _identity(pid):
     # comm can itself contain a ')' or a newline. Read no command line or environment.
     data = (_PROC / str(pid) / 'stat').read_bytes()
     fields = data.rsplit(b') ', 1)[1].split()
-    _require(data.startswith(f'{pid} ('.encode()) and fields[1].isdigit() and fields[19].isdigit())
+    _require(data.startswith(f'{pid} ('.encode()) and fields[1].isdigit() and fields[19].isdigit(), 'sample-pid')
     return int(fields[1]), int(fields[19]), fields[0]
 
 
@@ -66,22 +80,22 @@ def _children(pid):
     """Every task, including non-leader threads. A vanished task invalidates this sample."""
     tasks = _PROC / str(pid) / 'task'
     tids = frozenset(os.listdir(tasks))
-    _require(str(pid) in tids and all(t.isdecimal() for t in tids))
+    _require(str(pid) in tids and all(t.isdecimal() for t in tids), 'children')
     result = {}
     for tid in tids:
         for child in (tasks / tid / 'children').read_bytes().split():
-            _require(child.isdigit() and int(child) > 0 and int(child) not in result)
+            _require(child.isdigit() and int(child) > 0 and int(child) not in result, 'children')
             result[int(child)] = tid
-    _require(frozenset(os.listdir(tasks)) == tids)
+    _require(frozenset(os.listdir(tasks)) == tids, 'children')
     return tids, result
 
 
-def _image(pid, path):
+def _image(pid, path, word):
     folder = _PROC / str(pid)
     exe = folder / 'exe'
     info = exe.stat()
     _require(folder.stat().st_uid == os.getuid() and exe.readlink() == path
-             and os.path.samestat(info, path.lstat()))
+             and os.path.samestat(info, path.lstat()), word)
     return info.st_dev, info.st_ino
 
 
@@ -89,7 +103,7 @@ def _clock():
     early = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     wall = time.time_ns()
     late = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    _require(early <= late)
+    _require(early <= late, 'bracket')
     return early, wall - late, wall - early
 
 
@@ -100,43 +114,56 @@ def _sample(launch, program, input_at):
     from task/children during reaping. Only a vanished stat in the independent
     scan can be skipped. Both members and both full task listings must still agree.
     """
-    boundary, low, high = _clock()
-    pid = launch.pid
-    _require(type(pid) is int and pid > 0)
-    parent, start, status = _identity(pid)
-    _require(status in (b'R', b'S') and str(start) == launch.start and start > 0)
-    first = _children(pid)
-    _require(len(first[1]) == 1)
-    host = next(iter(first[1]))
-    owner, born, status = _identity(host)
-    _require(owner == pid and born > start and status in (b'R', b'S'))
+    with _stage('bracket'):
+        boundary, low, high = _clock()
+    with _stage('sample-pid'):
+        pid = launch.pid
+        _require(type(pid) is int and pid > 0, 'sample-pid')
+        parent, start, status = _identity(pid)
+        _require(status in (b'R', b'S') and str(start) == launch.start and start > 0, 'sample-pid')
+    with _stage('children'):
+        first = _children(pid)
+        _require(len(first[1]) == 1, 'children')
+        host = next(iter(first[1]))
+    with _stage('sample-pid'):
+        owner, born, status = _identity(host)
+        _require(owner == pid and born > start and status in (b'R', b'S'), 'sample-pid')
     # stat starttime is in whole boot ticks. Its entire tick must follow a
     # recorded input on this launch and precede the sample (including on reuse).
-    hz = os.sysconf('SC_CLK_TCK')
-    _require(hz > 0 and born * _NS // hz + low > input_at and (born + 1) * _NS < boundary * hz)
-    images = _image(pid, program), _image(host, program.with_name('codex-code-mode-host'))
-    leaf = _children(host)
-    _require(not leaf[1] and images[0] != images[1])
-    edges = {}
-    seen = set()
-    for name in os.listdir(_PROC):
-        if name.isdecimal():
-            other = int(name)
-            try:
-                ppid, tick, _ = _identity(other)
-            except (FileNotFoundError, ProcessLookupError):
-                # ENOENT or ESRCH between listdir and stat. A missing member
-                # fails the seen/edges checks, and task reads never skip losses.
-                continue
-            if other in (pid, host):
-                seen.add(other)
-            if ppid in (pid, host):
-                edges[other] = ppid, tick
-    _require(seen == {pid, host} and edges == {host: (pid, born)}
-             and _children(pid) == first and _children(host) == leaf)
-    for member, expected in ((pid, (parent, start)), (host, (pid, born))):
-        ppid, tick, status = _identity(member)
-        _require((ppid, tick) == expected and status in (b'R', b'S'))
+    with _stage('host-birth'):
+        hz = os.sysconf('SC_CLK_TCK')
+        _require(hz > 0 and born * _NS // hz + low > input_at and (born + 1) * _NS < boundary * hz, 'host-birth')
+    with _stage('pin'):
+        image = _image(pid, program, 'pin')
+    with _stage('host-image'):
+        images = image, _image(host, program.with_name('codex-code-mode-host'), 'host-image')
+    with _stage('children'):
+        leaf = _children(host)
+        _require(not leaf[1], 'children')
+    _require(images[0] != images[1], 'host-image')
+    with _stage('edges'):
+        edges = {}
+        seen = set()
+        for name in os.listdir(_PROC):
+            if name.isdecimal():
+                other = int(name)
+                try:
+                    ppid, tick, _ = _identity(other)
+                except (FileNotFoundError, ProcessLookupError):
+                    # ENOENT or ESRCH between listdir and stat. A missing member
+                    # fails the seen/edges checks, and task reads never skip losses.
+                    continue
+                if other in (pid, host):
+                    seen.add(other)
+                if ppid in (pid, host):
+                    edges[other] = ppid, tick
+        _require(seen == {pid, host} and edges == {host: (pid, born)}, 'edges')
+    with _stage('children'):
+        _require(_children(pid) == first and _children(host) == leaf, 'children')
+    with _stage('sample-pid'):
+        for member, expected in ((pid, (parent, start)), (host, (pid, born))):
+            ppid, tick, status = _identity(member)
+            _require((ppid, tick) == expected and status in (b'R', b'S'), 'sample-pid')
     return (parent, start, first, host, born, leaf, images), (low, high)
 
 
@@ -147,39 +174,57 @@ def _input(state, launch):
     _require(turns and turns[-1].successful is True and turns[-1].failure is None and state.failure is None
              and turns[-1].started >= launch.when and state.open_tool is None and state.active_tools == ()
              and not state.ended_at_limit and state.pending_tools in (None, ())
-             and check(replace(state, pending_tools=(), completed_turns=turns[-1:])) is None)
+             and check(replace(state, pending_tools=(), completed_turns=turns[-1:])) is None, 'record')
     # task_started follows submission. Only count a timed turn with a recorded input.
-    first = next(turn for turn in turns if turn.timed and turn.input and turn.started is not None
-                 and turn.started >= launch.when)
-    submitted = state.last_input_at if first is turns[-1] else first.started
-    return (submitted - datetime(1970, 1, 1, tzinfo=timezone.utc)) // datetime.resolution * 1000
+    with _stage('input'):
+        first = next(turn for turn in turns if turn.timed and turn.input and turn.started is not None
+                     and turn.started >= launch.when)
+        submitted = state.last_input_at if first is turns[-1] else first.started
+        return (submitted - datetime(1970, 1, 1, tzinfo=timezone.utc)) // datetime.resolution * 1000
 
 
 def read(door, screen, witness):
-    """Use the first frame only to select a candidate. Bracket an identical fresh capture."""
+    """Return the proved (launch, state) or the first failed check's fixed word."""
     try:
-        seat, pane = door.seat, door.captured_pane
-        if seat.spec.role == 'hand' or not empty(screen, pane.width, pane.height):
-            return None
-        launch = seat.launched()
-        pin = door.harness.program_pin
-        _require(launch.harness == 'codex' and launch.version == BACKGROUND_180_VERSION
-                 and (launch.pane, launch.pid, launch.at, launch.version) == witness[0]
-                 and screen.text == door.captured_text
-                 and (pane.id, pane.pid) == (launch.pane, launch.pid) and launch.start
-                 and pane.dead is False and pane.in_mode is False and door.past_start_bound()
-                 and not door.pane_obstruction() and not unread_screen.sign('codex', screen.text)
-                 and pin.path.is_absolute() and pin.path == pin.bundle / 'bin/codex'
-                 and sandbox.program_argv(launch.argv)[:1] == (str(pin.path),))
-        state = door.harness.state(Path(witness[1]))
-        submitted = _input(state, launch)
-        _require(door.closed_witness() == witness and door._fresh_pane() == pane)
-        before, (low, high) = _sample(launch, pin.path, submitted)
-        _require(door._capture(seat.read_pane) == (pane, door.captured_text))
-        after, (later_low, later_high) = _sample(launch, pin.path, submitted)
-        _require(before == after and max(low, later_low) <= min(high, later_high)
-                 and seat.launched() == launch and door._fresh_pane() == pane
-                 and door.closed_witness() == witness)
+        with _stage('launch'):
+            seat, pane = door.seat, door.captured_pane
+            _require(seat.spec.role != 'hand', 'launch')
+        with _stage('size'):
+            width, height = pane.width, pane.height
+            _require((width, height) in CREW_180_GEOMETRIES, 'size')
+        with _stage('frame'):
+            _require(empty(screen, width, height), 'frame')
+        with _stage('launch'):
+            launch = seat.launched()
+        with _stage('pin'):
+            pin = door.harness.program_pin
+        with _stage('launch'):
+            _require(launch.harness == 'codex' and launch.version == BACKGROUND_180_VERSION
+                     and (launch.pane, launch.pid, launch.at, launch.version) == witness[0], 'launch')
+            _require(screen.text == door.captured_text, 'frame')
+            _require((pane.id, pane.pid) == (launch.pane, launch.pid) and launch.start
+                     and pane.dead is False and pane.in_mode is False and door.past_start_bound(), 'launch')
+        with _stage('frame'):
+            _require(not door.pane_obstruction() and not unread_screen.sign('codex', screen.text), 'frame')
+        with _stage('pin'):
+            _require(pin.path.is_absolute() and pin.path == pin.bundle / 'bin/codex'
+                     and sandbox.program_argv(launch.argv)[:1] == (str(pin.path),), 'pin')
+        with _stage('record'):
+            state = door.harness.state(Path(witness[1]))
+            submitted = _input(state, launch)
+        with _stage('witness'):
+            _require(door.closed_witness() == witness and door._fresh_pane() == pane, 'witness')
+        with _stage('sample-pid'):
+            before, (low, high) = _sample(launch, pin.path, submitted)
+        with _stage('recapture'):
+            _require(door._capture(seat.read_pane) == (pane, door.captured_text), 'recapture')
+        with _stage('sample-pid'):
+            after, (later_low, later_high) = _sample(launch, pin.path, submitted)
+        with _stage('bracket'):
+            _require(before == after and max(low, later_low) <= min(high, later_high), 'bracket')
+        with _stage('witness'):
+            _require(seat.launched() == launch and door._fresh_pane() == pane
+                     and door.closed_witness() == witness, 'witness')
         return launch, state
-    except (OSError, ValueError, TypeError, IndexError, AttributeError, StopIteration, ShipError, TmuxError):
-        return None
+    except _Refused as error:
+        return error.args[0]

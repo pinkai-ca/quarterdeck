@@ -189,7 +189,27 @@ def _tell(observe, event, **fields):
         observe(event, **fields)
 
 
-def refresh_screen(door, state):
+CENSUS_REFUSED = 'census-refused'
+CENSUS_REASONS = frozenset({'frame', 'size', 'launch', 'pin', 'record', 'input', 'sample-pid', 'children',
+                            'host-birth', 'host-image', 'edges', 'recapture', 'bracket', 'witness'})
+
+
+def _census_refused(seat, reason, observe):
+    """One event for the actual attempt, before any fallback. Only the readiness owner saves its journal."""
+    if type(reason) is not str or reason not in CENSUS_REASONS:
+        reason = 'witness'
+    try:
+        from .servicectl import append_log
+        append_log(seat.ship.runtime, CENSUS_REFUSED, seat=seat.name, reason=reason)
+    except Exception:
+        pass
+    try:
+        _tell(observe, CENSUS_REFUSED, seat=seat.name, reason=reason)
+    except Exception:
+        pass  # neither diagnostic can change the decision
+
+
+def refresh_screen(door, state, *, observe=None):
     """A fresh check at a refresh gate. Only the idle proof can read a census-dependent rest.
 
     Preserve the gate's own Door and its wait diagnostics. All other programs, open
@@ -202,7 +222,7 @@ def refresh_screen(door, state):
             and crew_census_reader(seat.harness.name, getattr(seat.launched(), 'version', None))
             and (hold := check(state)) is not None and hold.dimension == 'tools-unknown'
             and check(replace(state, pending_tools=())) is None):
-        _, remaining, _ = second(seat, state, hold, census=True, _refresh_door=door)
+        _, remaining, _ = second(seat, state, hold, census=True, _refresh_door=door, observe=observe)
         if door.crew_rest and remaining is not None:
             return None
         return door.refused_frame()[1]
@@ -264,7 +284,13 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
                     and state.open_tool is None
                     and getattr(seat.harness, 'program_pin', None) is not None
                     and crew_census_reader(seat.harness.name, version)):
-                screen = door.screen(census=(launched, state))
+                try:
+                    screen = door.screen(census=(launched, state))
+                except (OSError, TmuxError):
+                    _census_refused(seat, 'frame', observe)
+                    raise
+                if not door.crew_rest:
+                    _census_refused(seat, door.census_reason, observe)
             else:
                 screen = door.screen()
     except (OSError, TmuxError):

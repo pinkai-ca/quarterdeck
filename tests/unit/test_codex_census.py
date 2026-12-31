@@ -1,6 +1,7 @@
 """Generated plain screens, native turns and process trees. No live process or pane reads."""
 
 from dataclasses import replace
+import json
 import os
 from types import SimpleNamespace
 
@@ -349,6 +350,7 @@ def test_delivery_and_status_never_request_the_idle_census(crew, size, tmp_path,
     assert idle.reading(seat).hold is None
     assert len(samples) == 2 and len(captures) == 4
     assert door.screen() == ordinary and len(captures) == 5 and len(samples) == 2
+    assert refusals(crew) == []
 
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)
@@ -379,3 +381,158 @@ def test_missing_stat_during_parent_scan_only_spares_unrelated_exits(crew, membe
     proved = idle.reading(crew.seat)
     assert len(calls) == (2 if member else 1)
     assert (proved.hold is None) == (not member and error is not PermissionError)
+
+
+def refusals(w):
+    path = w.runtime / 'log' / 'service.jsonl'
+    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    entries = []
+    for row in rows:
+        if row.get('event') == 'census-refused':
+            assert set(row) == {'event', 'at', 'seat', 'reason'}
+            assert row['seat'] == w.seat.name
+            entries.append(row['reason'])
+    return entries
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('case,word', [
+    ('count', 'frame'), ('no-screen', 'frame'), ('size', 'size'), ('startup', 'launch'),
+    ('pin', 'pin'), ('unfinished', 'record'), ('no-input', 'input'), ('stat', 'sample-pid'),
+    ('task', 'children'), ('early', 'host-birth'), ('image', 'host-image'), ('extra', 'edges'),
+    ('capture-error', 'recapture'), ('clock', 'bracket'), ('no-witness', 'witness'),
+    ('other-state', 'witness'),
+])
+def test_one_fixed_refusal_in_service_log_and_saved_readiness(crew, tmp_path, monkeypatch, case, word):
+    live = scene(crew, SIZES[1], tmp_path, monkeypatch)
+    helper(live)
+    request = threshold(crew)
+    complete(live.native, crew, request)
+    seat = crew.seat
+    captures = []
+
+    def capture(*args, **kwargs):
+        captures.append(True)
+        if case == 'no-screen' or (case == 'capture-error' and len(captures) == 2):
+            raise OSError('private error with a command and path')
+        return live.text
+
+    monkeypatch.setattr(crew.svc.tmux, 'capture', capture)
+    if case == 'count':
+        live.text = frame(SIZES[1], 1)
+    elif case == 'size':
+        live.pane.width -= 1
+    elif case == 'startup':
+        monkeypatch.setattr(Door, 'past_start_bound', lambda self: False)
+    elif case == 'pin':
+        monkeypatch.setattr(seat.harness.program_pin, 'bundle', tmp_path)
+    elif case in ('unfinished', 'no-input', 'other-state'):
+        state = seat.harness.state(live.native.path)
+        last = state.completed_turns[-1]
+        if case == 'other-state':
+            changed = replace(state, model='another model')
+        else:
+            turn = replace(last, successful=None) if case == 'unfinished' else replace(last, input='')
+            changed = replace(state, completed_turns=(turn,))
+        monkeypatch.setattr(seat.harness, 'state', lambda record: changed)
+    elif case == 'stat':
+        (live.root / '123/stat').unlink()
+    elif case == 'task':
+        (live.root / '125/task/126/children').unlink()
+    elif case == 'early':
+        process(live.root, 125, 123, 3 * HZ)
+    elif case == 'image':
+        live.host.unlink()
+    elif case == 'extra':
+        process(live.root, 128, 125, 8 * HZ)
+    elif case == 'clock':
+        when, low, high = census._clock()
+        monkeypatch.setattr(census, '_clock', lambda: (when, low, high) if len(captures) == 1 else
+                            (when, high + 1, high + 2))
+    elif case == 'no-witness':
+        monkeypatch.setattr(Door, 'closed_witness', lambda self: None)
+    crew.svc.compactions()
+    assert not crew.calls and refusals(crew) == [word]
+    assert compaction.load(crew.runtime, seat.name)['census'] == dict(seat=seat.name, reason=word)
+    assert len(captures) == (2 if case in ('capture-error', 'clock', 'other-state') else 1)
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('attempt', [2, 3])
+def test_gate_uses_its_own_refused_reading_after_successful_arm(crew, tmp_path, monkeypatch, attempt):
+    live = scene(crew, SIZES[1], tmp_path, monkeypatch)
+    helper(live)
+    request = threshold(crew)
+    complete(live.native, crew, request)
+    reads = []
+    read = census.read
+
+    def checked(*args):
+        reads.append(True)
+        if len(reads) == attempt:  # shared idle proof, then the gate's independent screen
+            live.host.unlink()
+        return read(*args)
+
+    monkeypatch.setattr(census, 'read', checked)
+    crew.svc.compactions()
+    assert len(reads) == attempt and not crew.calls
+    assert refusals(crew) == ['host-image']
+    assert compaction.load(crew.runtime, crew.seat.name)['census'] == dict(seat=crew.seat.name, reason='host-image')
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_same_door_forgets_refusal_and_only_the_owner_changes_readiness(crew, tmp_path, monkeypatch):
+    live = scene(crew, SIZES[1], tmp_path, monkeypatch)
+    complete(live.native)
+    seat = crew.seat
+    state = seat.harness.state(live.native.path)
+    door = Door(seat)
+    data = compaction.new()
+    compaction._readiness_screen(door, state, data)
+    assert data['census'] == dict(seat=seat.name, reason='children') and door.census_reason == 'children'
+    door.screen()
+    assert door.census_reason is None and refusals(crew) == ['children']
+    assert idle.reading(seat).hold.dimension == 'tools-unknown'
+    assert refusals(crew) == ['children', 'children']
+    assert compaction.load(crew.runtime, seat.name) is None
+    helper(live)
+    assert idle.at_rest(compaction._readiness_screen(door, state, data))
+    assert door.crew_rest and door.census_reason is None and 'census' not in data
+    assert refusals(crew) == ['children', 'children']
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_fallback_does_not_repeat_or_leak_a_census_diagnostic(crew, tmp_path, monkeypatch):
+    live = scene(crew, SIZES[1], tmp_path, monkeypatch)
+    complete(live.native)
+    monkeypatch.setattr(census, 'read', lambda *args: 'private text')
+    # Give the ordinary background reader an idle frame independently of the refused proof.
+    monkeypatch.setattr(Door, '_crew_composer', lambda self, screen, witness: replace(screen, box='', working=False))
+    events = []
+    result = idle.reading(crew.seat, observe=lambda event, **fields: events.append(event))
+    assert result.hold.dimension == 'tools-unknown' and 'plain-rest' in events
+    assert events.count('census-refused') == 1 and refusals(crew) == ['witness']
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_waiting_rearm_replaces_its_reason_even_if_the_log_is_unavailable(crew, tmp_path, monkeypatch):
+    from quarterdeck import servicectl
+    live = scene(crew, SIZES[1], tmp_path, monkeypatch)
+    request = threshold(crew)
+    complete(live.native, crew, request)
+    crew.svc.compactions()
+    assert compaction.load(crew.runtime, crew.seat.name)['census']['reason'] == 'children'
+    helper(live)
+    live.host.unlink()
+
+    def unavailable(*args, **kwargs):
+        raise OSError('private log failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(servicectl, 'append_log', unavailable)
+        crew.svc.compactions()
+    assert not crew.calls and compaction.load(crew.runtime, crew.seat.name)['census']['reason'] == 'host-image'
+    live.host.touch()
+    crew.svc.compactions()
+    assert crew.calls == ['down', 'fresh'] and refusals(crew) == ['children']
+    assert 'census' not in compaction.load(crew.runtime, crew.seat.name)
