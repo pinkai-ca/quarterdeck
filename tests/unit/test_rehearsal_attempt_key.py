@@ -27,6 +27,7 @@ PROGRAMS = release_sources.REHEARSALS
 
 CODEX_VERDICT = (
     'check.py', 'daily_live.py', 'door.py', 'harness/capabilities.py', 'harness/codex_cases.py',
+    'harness/codex_census.py',
     'harness/codex_editor.py', 'harness/codex_linebreak_0177.py', 'harness/codex_linebreak_0177_source.py',
     'harness/codex_program.py', 'harness/codex_qualification_diagnostics.py', 'harness/codex_rehearsal.py',
     'harness/codex_release.py', 'harness/codex_screen_forms.py', 'harness/codex_signature.py',
