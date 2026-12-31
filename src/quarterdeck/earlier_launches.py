@@ -22,6 +22,9 @@ of this module); this module proves the rest, and claims nothing ended:
      them; its ancestry reaches its own seat's current launched program, as that ship's trusted launch record names it
      by pid and start, and that program's own environment is readable and carries the same two labels; a watch with
      no label, the ship's label alone, a partial or unreadable one holds;
+   - each process is read between two readings of its ids and of the program it runs (by device and inode): an exec
+     keeps the ids, so a changed program voids the census, and a process whose program will not show, or whose
+     environment reads empty, as one does inside an exec, has its labels unreadable;
    - this seat's current program carries both of its labels and is found by pid and start, and the one watch labelled
      as this seat is exactly the registered one, found by pid and start, inside that program's tree;
    - a process with a partial label (QD_SEAT without QD_SHIP, or either out of form) holds wherever it is; the ship's
@@ -100,8 +103,9 @@ def keys(stream):
     """The two seat keys of one environment, projected while it is read: (folder, name) where both are present and in
     form; NONE where neither is; (folder, SHIP_ONLY) where QD_SHIP alone is, as the ship's own service and its tmux
     session carry it (servicectl, Seat._open_window); PARTIAL where QD_SEAT alone is, or either appears twice or out
-    of form; UNREADABLE where the environment is over its bound or ends inside an entry. No other entry's value is
-    kept."""
+    of form; UNREADABLE where the environment is over its bound, ends inside an entry, or is empty: a process caught
+    inside an exec shows zero bytes while its new image is set up, so an empty environment proves no absence of keys.
+    No other entry's value is kept."""
     found, pending, keep, size = {}, b'', None, 0
     while chunk := stream.read(8192):
         size += len(chunk)
@@ -129,7 +133,7 @@ def keys(stream):
                 found[key] = pending[len(key):]
             pending, keep = b'', None
             start = end + 1
-    if pending or keep:
+    if pending or keep or size == 0:
         return UNREADABLE
     if not found:
         return NONE
@@ -207,14 +211,34 @@ def _arguments(directory: Path):
         return stream.read(ARGUMENTS_BOUND + 1)
 
 
+def _executable(directory: Path) -> tuple[int, int] | None:
+    """The program the process runs, by the device and inode /proc/<pid>/exe resolves to; None where it will not show
+    (a process that is not dumpable). Raises FileNotFoundError where the process is gone."""
+    try:
+        found = os.stat(directory / 'exe')
+    except FileNotFoundError:
+        if not directory.exists():
+            raise
+        return None
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino
+
+
 def _read(directory: Path, uid: int):
     """One live process of this user, all four of its ids this user's: (pid, start, parent, seat keys, watch target),
     its keys UNREADABLE or PARTIAL and its target None where they cannot be read or told; None where it is another
     user's (a setuid helper among them), has exited or is gone. Raises ValueError where its identity changes while it
-    is read."""
+    is read: its ids, or the program it runs, read before and after both reads, since an exec keeps the ids and changes
+    only the program. Where that program will not show, an exec between the reads cannot be excluded, so its keys
+    are UNREADABLE."""
     before = inventory_processes._identity(directory, uid)
     if before is None:
         return None  # another user's, a process whose ids are not all this user's, an exited one, or gone
+    try:
+        program = _executable(directory)
+    except FileNotFoundError:
+        return None
     try:
         with (directory / 'environ').open('rb') as stream:
             seat = keys(stream)
@@ -228,11 +252,17 @@ def _read(directory: Path, uid: int):
         return None
     except OSError:
         watch = None
+    try:
+        program_after = _executable(directory)
+    except FileNotFoundError:
+        return None
     after = inventory_processes._identity(directory, uid)
     if after is None and not directory.exists():
         return None
-    if after != before:
+    if after != before or program_after != program:
         raise ValueError('a process of this user changed while it was read')
+    if program is None:
+        seat = UNREADABLE  # its program will not show: an exec between the two reads cannot be excluded
     return int(directory.name), str(before[0]), before[1], seat, watch
 
 

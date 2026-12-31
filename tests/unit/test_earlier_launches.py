@@ -1,6 +1,7 @@
 """The proof behind the automatic counted decision's set-aside (earlier_launches): the seat keys, the inbox watch's
-whole command line, the census on a stand-in process table, the order of launches, and the keys as a real launch,
-its children and a stand-in bare watch carry them (generated files and this test's own child processes only)."""
+whole command line, the census on a stand-in process table and on a generated process folder (an exec caught between
+the reads), the order of launches, and the keys as a real launch, its children and a stand-in bare watch carry them
+(generated files and this test's own child processes only)."""
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -10,6 +11,8 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+
+import shutil
 
 import pytest
 
@@ -43,6 +46,7 @@ def test_the_two_seat_keys_are_read_and_nothing_else_is_kept(entries, expected):
 
 def test_an_environment_cut_inside_an_entry_or_past_its_bound_is_unreadable():
     assert earlier_launches.keys(io.BytesIO(b'QD_SHIP=/s/ship\0QD_SEAT=qu')) == earlier_launches.UNREADABLE
+    assert earlier_launches.keys(io.BytesIO(b'')) == earlier_launches.UNREADABLE  # zero bytes, as inside an exec
     bound = earlier_launches.inventory_processes.MAX_ENVIRONMENT
     assert earlier_launches.keys(io.BytesIO(b'A=' + b'x' * bound + b'\0')) == earlier_launches.UNREADABLE
 
@@ -285,11 +289,32 @@ def keys_of(pid):
         return earlier_launches.keys(stream)
 
 
+def program_identity(path):
+    found = os.stat(path)
+    return found.st_dev, found.st_ino
+
+
+def exec_into(pid, path, bound=10.0):
+    """Whether PID runs PATH, by the exact device and inode /proc/<pid>/exe resolves to, within BOUND seconds: the
+    test asserts only once the exec has happened, and the bound only ends a wait that failed."""
+    wanted, deadline = program_identity(path), time.monotonic() + bound
+    while time.monotonic() < deadline:
+        try:
+            if program_identity(f'/proc/{pid}/exe') == wanted:
+                return True
+        except OSError:
+            pass
+        time.sleep(.01)
+    return False
+
+
 def test_an_ordinary_child_inherits_both_keys_from_the_launched_program(tmp_path):
     env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'QD_SHIP': str(tmp_path), 'QD_SEAT': NAME}
+    sleep = shutil.which('sleep', path=env['PATH'])
     program = child(['sh', '-c', 'sleep 30 & echo $!; wait'], env, stdout=subprocess.PIPE, text=True)
     try:
         grandchild = int(program.stdout.readline())
+        assert exec_into(grandchild, sleep), 'the grandchild never ran sleep within the bound'
         assert keys_of(program.pid) == keys_of(grandchild) == (tmp_path, NAME)
     finally:
         ended(program)
@@ -312,3 +337,99 @@ def test_a_bare_watch_carries_both_keys_and_reads_as_a_watch(tmp_path):
         assert (pid, label, target) == (watch.pid, (tmp_path, NAME), (None, None))
     finally:
         ended(watch)
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    """A generated process folder in /proc's form, read by the census's own reader: this seat's program and its
+    registered watch, each running a program file of its own."""
+    runtime = tmp_path / 'ship' / 'runtime'
+    trusted = trusted_files.path(runtime, NAME, trusted_files.LAUNCH)
+    trusted.parent.mkdir(parents=True)
+    trusted.write_text(json.dumps(dict(pid=3456, start='733', at=stamp(-5))))
+    proc, programs = tmp_path / 'proc', tmp_path / 'programs'
+    programs.mkdir()
+    labels = (b'PATH=/bin', b'QD_SHIP=' + os.fsencode(runtime.parent), f'QD_SEAT={NAME}'.encode())
+    watch = b'/usr/bin/python3\0' + os.fsencode(runtime / 'bin' / 'qd') + b'\0inbox\0--wait\0'
+
+    def process(pid, start, parent, environment, arguments, program):
+        directory = proc / str(pid)
+        directory.mkdir(parents=True)
+        uid = os.getuid()
+        (directory / 'status').write_text(f'Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
+        fields = ['S', str(parent), str(parent), str(parent)] + ['0'] * 15 + [start] + ['0'] * 5
+        (directory / 'stat').write_text(f'{pid} (x) ' + ' '.join(fields) + '\n')
+        (directory / 'environ').write_bytes(b''.join(entry + b'\0' for entry in environment))
+        (directory / 'cmdline').write_bytes(arguments)
+        (programs / program).write_bytes(program.encode())
+        (directory / 'exe').symlink_to(programs / program)
+        return directory
+
+    process(3456, '733', 1, labels, b'program\0', 'program')
+    process(197, '732', 3456, labels, watch, 'python')
+    monkeypatch.setattr(earlier_launches.inventory_processes, 'PROC', proc)
+    return SimpleNamespace(runtime=runtime, process=process, labels=labels, watch=watch, programs=programs)
+
+
+def census_of(folder):
+    return earlier_launches.census(folder.runtime, NAME, (3456, '733'), (197, '732'))
+
+
+def test_the_generated_folder_alone_is_proved(folder):
+    assert {(pid, seat) for pid, _, _, seat, _ in census_of(folder)} == {(197, NAME)}
+
+
+def test_an_empty_environment_inside_the_tree_voids_the_census(folder):
+    """A second watch of this seat caught inside its exec: its environment reads zero bytes and its command line is
+    still the shell's. Read as no labels it would pass as an ordinary child; it is unreadable, and inside this seat's
+    tree that voids the census."""
+    directory = folder.process(198, '799', 3456, (), b'sh\0-c\0qd inbox --wait\0', 'shell')
+    assert earlier_launches._read(directory, os.getuid())[3] == earlier_launches.UNREADABLE
+    assert census_of(folder) is None
+
+
+def test_an_exec_between_the_reads_voids_the_census(folder, monkeypatch):
+    """The ids stay through an exec; the program does not. A process whose program changes between the readings
+    before and after its environment and command line is a changed process, and the census holds."""
+    directory = folder.process(198, '799', 3456, folder.labels, b'sh\0-c\0sleep 30\0', 'shell')
+    (folder.programs / 'sleep').write_bytes(b'sleep')
+    original = earlier_launches.keys
+
+    def exec_while_read(stream):
+        if os.fspath(stream.name) == os.fspath(directory / 'environ'):
+            (directory / 'exe').unlink()
+            (directory / 'exe').symlink_to(folder.programs / 'sleep')
+        return original(stream)
+    monkeypatch.setattr(earlier_launches, 'keys', exec_while_read)
+    with pytest.raises(ValueError):
+        earlier_launches._read(directory, os.getuid())
+    assert census_of(folder) is None
+
+
+def test_a_program_that_will_not_show_leaves_the_labels_unreadable(folder):
+    """Where /proc/<pid>/exe cannot be resolved, an exec between the reads cannot be excluded: the labels read as
+    unreadable, which inside this seat's tree voids the census, and outside it holds only a watch."""
+    directory = folder.process(198, '799', 3456, folder.labels, b'sh\0-c\0sleep 30\0', 'shell')
+    (folder.programs / 'shell').unlink()  # the link resolves to nothing while the process stands
+    assert earlier_launches._read(directory, os.getuid())[3] == earlier_launches.UNREADABLE
+    assert census_of(folder) is None
+    outside = folder.process(199, '800', 1, folder.labels, b'agent\0', 'agent')
+    (folder.programs / 'agent').unlink()
+    (directory / 'exe').unlink()
+    (directory / 'exe').symlink_to(folder.programs / 'program')
+    assert earlier_launches._read(outside, os.getuid())[3] == earlier_launches.UNREADABLE
+    assert census_of(folder) is not None
+
+
+def test_a_program_that_shows_only_after_the_reads_is_a_changed_process(folder, monkeypatch):
+    directory = folder.process(198, '799', 3456, folder.labels, b'sh\0-c\0sleep 30\0', 'shell')
+    (folder.programs / 'shell').unlink()
+    original = earlier_launches.keys
+
+    def appears_while_read(stream):
+        if os.fspath(stream.name) == os.fspath(directory / 'environ'):
+            (folder.programs / 'shell').write_bytes(b'shell')
+        return original(stream)
+    monkeypatch.setattr(earlier_launches, 'keys', appears_while_read)
+    with pytest.raises(ValueError):
+        earlier_launches._read(directory, os.getuid())
