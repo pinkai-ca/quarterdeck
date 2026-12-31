@@ -992,37 +992,64 @@ def test_a_checkpoint_not_due_drains_nothing_and_a_due_one_delivers_once(deliver
     accepted_once(w, new)
 
 
+FIRST_SLICE, SLOW_SLICE = 0.001, 0.011  # seconds per reading of the scanner's clock; its slice's budget is 20 ms
+
+
+def scanner_clock(monkeypatch, step):
+    """The filing scanner's own monotonic clock (post.time.monotonic), advancing ``step`` seconds a reading, every other
+    clock real. FIRST_SLICE lets one slice file the drop; SLOW_SLICE spends the slice's budget in its two first steps,
+    at the folder and before the drop, as a slow runner may, so the drop waits for the next advance. A slice yields by
+    this count, never by the runner's speed."""
+    monkeypatch.setattr(post, 'time', Mock(wraps=time, monotonic=count(0.0, step).__next__))
+
+
 @crew
-def test_a_checkpoint_inside_a_pass_reads_fresh_and_the_pass_resumes_fresh(delivery, monkeypatch, counted):
+@pytest.mark.parametrize('slow', [False, True], ids=['first-slice', 'slow-slice'])
+def test_a_checkpoint_inside_a_pass_reads_fresh_and_the_pass_resumes_fresh(delivery, monkeypatch, counted, slow):
     w = delivery
     svc = served(w, monkeypatch, inventory=True, aged=False)
     checkpoint_ready(svc, monkeypatch)
     new = svc.store.prepare('order', 'worker', w.seat.name, 'Work filed during an inbox walk')
     counts = counted(svc.store.dir)
+    scanner_clock(monkeypatch, SLOW_SLICE if slow else FIRST_SLICE)
     with filing(svc), post.reading_pass(store=svc.store):
         before = [m.id for m in svc.store.all()]
-        post.write_drop(svc.runtime, new)
+        drop = post.write_drop(svc.runtime, new)
         svc.mail_checkpoint('inboxes')  # suspends the walk's view: its drains read fresh
+        if slow:  # the slice yielded before filing: the drop waits, unfiled and undelivered, and nothing is tried
+            assert svc.drop_filer.steps is not None and drop.is_file() and not (svc.store.dir / drop.name).exists()
+            assert not svc.attempts.for_message(new.id) and not svc.filed_recipients
+            assert counts.checkpoints == 1 and counts.drains == 0
+            svc.next_mail_check = 0  # the next due checkpoint, inside the same outer pass, resumes the same scan
+            svc.mail_checkpoint('inboxes')
+        assert not drop.exists()
         assert svc.attempts.for_message(new.id), 'the nested drain delivered it'
         after = [m.id for m in svc.store.all()]  # the resumed walk reads afresh, not its old view
     assert new.id not in before and after == before + [new.id]
-    assert counts.checkpoints == 1 and counts.drains == 1 and counts.listings == 0
+    assert counts.checkpoints == (2 if slow else 1) and counts.drains == 1 and counts.listings == 0
     accepted_once(w, new)
 
 
 @crew
-def test_an_act_checkpoint_leaves_the_active_seat_to_its_act(delivery, monkeypatch, counted):
+@pytest.mark.parametrize('slow', [False, True], ids=['first-slice', 'slow-slice'])
+def test_an_act_checkpoint_leaves_the_active_seat_to_its_act(delivery, monkeypatch, counted, slow):
     w = delivery
     svc = served(w, monkeypatch, inventory=True, aged=False)
     checkpoint_ready(svc, monkeypatch)
     new = svc.store.prepare('order', 'worker', w.seat.name, 'Work for the seat whose act is under way')
     checks = len(w.checks)
     counts = counted(svc.store.dir)
+    scanner_clock(monkeypatch, SLOW_SLICE if slow else FIRST_SLICE)
     with filing(svc):
-        post.write_drop(svc.runtime, new)
+        drop = post.write_drop(svc.runtime, new)
         svc.act_checkpoint(w.seat)  # files the drop, and drains every address but the active seat's
+        if slow:  # the slice yielded before filing: nothing filed, nothing tried, the act's seat untouched
+            assert svc.drop_filer.steps is not None and drop.is_file() and not svc.filed_recipients
+            assert counts.checkpoints == 1 and counts.drains == 0 and len(w.checks) == checks
+            svc.act_checkpoint(w.seat)  # the act's next checkpoint resumes the same scan
+        assert not drop.exists()
         assert list(svc.filed_recipients) == [w.seat.name] and not svc.attempts.for_message(new.id)
-        assert counts.checkpoints == 1 and counts.drains == 0 and len(w.checks) == checks
+        assert counts.checkpoints == (2 if slow else 1) and counts.drains == 0 and len(w.checks) == checks
         svc.drain_deliveries()  # after the act
     assert counts.drains == 1 and counts.listings == 0
     accepted_once(w, new)
