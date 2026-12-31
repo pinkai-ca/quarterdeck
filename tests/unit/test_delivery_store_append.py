@@ -312,8 +312,20 @@ def test_no_proof_uses_the_ordinary_inventory(warmed, monkeypatch, watches, case
     if case in ('unavailable', 'unregistered'):
         stage, code = ('instance', errno.EMFILE) if case == 'unavailable' else ('registration', errno.ENOSPC)
         assert opened and all(watch.fd is None and watch.cause == file_watch.reason(stage, code) for watch in opened)
-        assert not watches.registered, 'a refused registration also closes its instance'
+        assert watches.outstanding() == (set(), set()), 'a refused registration also closes its instance'
     accepted_once(w, w.new)
+
+
+def test_the_host_has_no_inotify_instance_to_give_for_this_file():
+    """The host shim this file runs under (watch_standin.scarce_host): the real C library's own inotify_init1, as
+    any module but post_index would call it, answers -1 with EMFILE, so no case here can lean on the host's."""
+    import ctypes
+    library = ctypes.CDLL(None, use_errno=True)
+    initialize = library.inotify_init1
+    initialize.argtypes, initialize.restype = (ctypes.c_int,), ctypes.c_int  # as service_wait sets them
+    ctypes.set_errno(0)
+    assert initialize(os.O_NONBLOCK | os.O_CLOEXEC) == -1 and ctypes.get_errno() == errno.EMFILE
+    assert library.getpid() == os.getpid(), 'every other function is the real library\'s'
 
 
 @crew

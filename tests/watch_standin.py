@@ -11,7 +11,8 @@ itself is gone. Every file the test changes is changed for real; only the kernel
 temporary name that is gone before the read is not reported (the readers here only explain names they see).
 
 `refuse(stage, code)` makes the next instances ('instance') or registrations ('registration') fail with that errno
-through post_index's own code, so the unavailable path is the real one, until `allow()`; `refused` counts them. `scarce_host` makes every other inotify
+through post_index's own code, so the unavailable path is the real one, until `allow()`; `refused` counts them, and
+`outstanding()` names the stand-in instances and registrations opened since the refusal and still open. `scarce_host` makes every other inotify
 instance this process asks the real C library for fail with EMFILE, so no case can quietly depend on the host's."""
 import ctypes
 import errno
@@ -45,6 +46,7 @@ class Watches:
     def __init__(self):
         self.refusal = None  # (stage, errno) while refusing
         self.refused = 0
+        self.before_refusal = frozenset()
         self.errno = 0
         self.serial = itertools.count(FIRST)
         self.instances = set()
@@ -62,6 +64,11 @@ class Watches:
 
     def refuse(self, stage, code):
         self.refusal = stage, code
+        self.before_refusal = frozenset(self.instances | self.registered.keys())
+
+    def outstanding(self):
+        """(instances, registrations) opened since the last refusal and not closed."""
+        return self.instances - self.before_refusal, self.registered.keys() - self.before_refusal
 
     def allow(self):
         self.refusal = None
@@ -81,7 +88,12 @@ class Watches:
             self.refused += 1
             return -1
         directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        self.registered[descriptor] = [directory, _children(directory)]
+        try:
+            snapshot = _children(directory)
+        except BaseException:
+            _close(directory)  # a snapshot that fails keeps no handle on the directory
+            raise
+        self.registered[descriptor] = [directory, snapshot]
         return 1
 
     def read(self, descriptor, size):
