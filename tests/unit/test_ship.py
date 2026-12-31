@@ -73,6 +73,30 @@ def test_ship_loading_derives_untitled_sessions_and_keeps_an_explicit_title(tmp_
     }
 
 
+def test_window_size_is_per_session_with_either_kind_of_title(tmp_path):
+    (tmp_path / "ship.toml").write_text(
+        '[ship]\nname = "Test"\n'
+        '[sessions.crew]\nwindow_size = "318x71"\n'
+        '[sessions.radio]\ntitle = "Radio Control"\nwindow_size = "91x29"\n'
+        '[sessions.quiet]\nhuman = true\n'
+    )
+    sessions = shipmod.load(tmp_path).sessions
+    assert (sessions["crew"].title, sessions["crew"].window_size) == ("Test Crew", (318, 71))
+    assert (sessions["radio"].title, sessions["radio"].window_size) == ("Radio Control", (91, 29))
+    assert sessions["quiet"].window_size is None
+
+
+@pytest.mark.parametrize("value", [
+    'true', '318', '[318, 71]', '""', '"318"', '"318x"', '"x71"', '"318X71"', '"318x71x1"',
+    '"0x71"', '"318x0"', '"-1x71"', '"318x-1"', '"0318x71"', '"318x071"', '"318 x71"', '"318x71 "',
+    '"10001x71"', '"318x10001"', '"３１８x71"',
+])
+def test_bad_window_sizes_are_refused_on_load(tmp_path, value):
+    (tmp_path / "ship.toml").write_text(f'[sessions.crew]\ntitle = "Crew"\nwindow_size = {value}\n')
+    with pytest.raises(ShipError, match=r"sessions\.crew\.window_size"):
+        shipmod.load(tmp_path)
+
+
 @pytest.mark.parametrize('declaration,expected', [
     ('[sessions.crew]\n', ()),
     ('[ship]\noperator = "Coordinator"\n', ()),

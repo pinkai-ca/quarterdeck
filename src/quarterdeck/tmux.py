@@ -752,7 +752,7 @@ class Tmux:
 
     def new_window(
         self, session: str, name: str, cwd: Path, command: list[str], env: dict[str, str] | None = None,
-        *, retain_clean_exit: bool = False,
+        *, retain_clean_exit: bool = False, window_size: tuple[int, int] | None = None,
     ) -> Pane:
         """Open ``command`` in a new window of ``session`` and retain failed exits, or all exits when requested.
 
@@ -761,11 +761,11 @@ class Tmux:
         variable in ``env`` reaches it as given. The command line is short: tmux refuses
         one over 16 KiB, so a seat's long command goes in a script the command names.
 
-        When a terminal is attached to the session, the window takes the size of the window
-        the session shows before the command starts; tmux would otherwise size a new detached
-        window by the most recently active terminal anywhere, which may be another session's.
+        A declared size stays manual. Otherwise, when a terminal is attached to the session,
+        the window takes the size of the window in view before the command starts. Left to
+        itself, tmux may take the size from the most recently active terminal in another session.
         """
-        size = self._watched_size(session)
+        size = window_size if window_size is not None else self._watched_size(session)
         args = ["new-window", "-d", "-P", "-F", _FORMAT, "-t", _session(session), "-n", name, "-c", str(cwd)]
         for key, value in (env or {}).items():
             args += ["-e", f"{key}={value}"]
@@ -775,9 +775,9 @@ class Tmux:
         args = []
         if size is not None:
             # Sized while only the placeholder runs, before the command can draw or the door read it.
-            # resize-window pins the window to manual sizing, so its own option is unset again at once.
-            args += ["resize-window", "-t", pane.id, "-x", str(size[0]), "-y", str(size[1]), ";",
-                     "set-option", "-wu", "-t", pane.id, "window-size", ";"]
+            args += ["resize-window", "-t", pane.id, "-x", str(size[0]), "-y", str(size[1]), ";"]
+            if window_size is None:  # Only a declared size keeps resize-window's manual mode.
+                args += ["set-option", "-wu", "-t", pane.id, "window-size", ";"]
         args += ["respawn-pane", "-k", "-t", pane.id, "-c", str(cwd)]
         for key, value in (env or {}).items():
             args += ["-e", f"{key}={value}"]

@@ -271,6 +271,7 @@ class Session:
     name: str
     title: str
     human: bool = False
+    window_size: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -605,8 +606,16 @@ def load(folder: Path) -> Ship:
 
 def _session(name: str, table: dict, ship_name: str) -> Session:
     human = bool(table.get("human", False))
+    size = None
+    if "window_size" in table:
+        value = table["window_size"]
+        dimension = r"([1-9][0-9]{0,3}|10000)"
+        match = re.fullmatch(f"{dimension}x{dimension}", value) if isinstance(value, str) else None
+        if not match:
+            raise ShipError(f"sessions.{name}.window_size must be columns x rows like '318x71', each from 1 to 10000")
+        size = (int(match[1]), int(match[2]))
     if "title" in table:
-        return Session(name, table["title"], human)
+        return Session(name, table["title"], human, size)
     capital = name[:1].upper() + name[1:]
     if not human:
         for char in (".", ":"):
@@ -616,7 +625,7 @@ def _session(name: str, table: dict, ship_name: str) -> Session:
     for char in (".", ":"):
         if char in capital:
             raise ShipError(f"session key {name!r} contains {char!r}; cannot derive its tmux title; use an explicit title")
-    return Session(name, title, human)
+    return Session(name, title, human, size)
 
 
 _TOML_PLACE = re.compile(r"\(at line (\d+), column (\d+)\)\Z")  # the parser's own suffix; its lineno is 3.14 only

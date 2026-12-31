@@ -131,7 +131,7 @@ The service reports seat/reason from ship to up systems seats. Person-only cases
 
 When a record moves from closed to open after the service baseline, a nonhuman session can select that seat's window. Restart's first reading is a baseline, never a start. Selection checks the ship's session ownership and the launch pane/process. It refuses if any pane is in a mode, an attached client typed or used a mouse within thirty seconds, or selection would resize the target. Nothing is typed, closed or resized.
 
-New seat windows copy the shown window's size while their placeholder runs when that session has a viewer, then unset the temporary size option. This lets later follow preserve size without pinning windows. With no viewer or uncertain sizing, normal tmux sizing applies. Existing windows are never resized. Human sessions are never followed.
+A new seat window takes its session's [declared window size](ship-file.md#seats-sessions-and-pools) while its placeholder runs and keeps manual sizing. Without a declaration, a new window copies the shown window's size when that session has a viewer, then unsets the temporary size option. With no viewer or uncertain sizing, normal tmux sizing applies to undeclared windows. Existing windows are never resized by selection. Human sessions are never followed.
 
 ### Independent status presentation
 

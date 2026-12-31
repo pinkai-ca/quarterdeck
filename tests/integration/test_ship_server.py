@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -117,7 +118,43 @@ def test_new_detached_crew_windows_use_the_session_default(ship, whole_ship):
         server.kill_session_id(ordinary)
 
 
-def test_an_existing_crew_session_keeps_its_window_default(ship):
+@pytest.mark.parametrize("whole_ship", [False, True])
+def test_declared_size_precedes_the_first_program_in_a_new_crew_window(ship, whole_ship, monkeypatch):
+    file = ship.folder / "ship.toml"
+    file.write_text(shipmod.edit(file.read_text(), "sessions.crew", "window_size", "318x71"))
+    ship = shipmod.load(ship.folder)
+    server = Tmux.for_ship(ship)
+    worker = seatmod.Seat(ship, ship.seat("worker-1"), server)
+    observed = ship.folder / "first-size"
+    launch = seatmod.launch_script
+
+    def measure(name, words):
+        script = launch(name, words)
+        if name == worker.name:
+            return f"stty size > {shlex.quote(str(observed))}\n" + script
+        return script
+
+    monkeypatch.setattr(seatmod, "launch_script", measure)
+    try:
+        if whole_ship:
+            seatmod.bring_up(ship, server)
+        else:
+            worker.up(resume=False)
+        pane = worker.pane()
+        assert observed.read_text().strip() == "71 318"
+        assert (pane.width, pane.height) == (318, 71)
+        assert server.run("show-options", "-wv", "-t", pane.id, "window-size").strip() == "manual"
+        assert server.run("show-options", "-v", "-t", pane.id, "default-size").strip() == "120x30"
+    finally:
+        seatmod.bring_down(ship, server)
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_an_existing_crew_session_keeps_its_window_default(ship, fixed):
+    if fixed:
+        file = ship.folder / "ship.toml"
+        file.write_text(shipmod.edit(file.read_text(), "sessions.bridge", "window_size", "318x71"))
+        ship = shipmod.load(ship.folder)
     server = Tmux.for_ship(ship)
     captain = seatmod.Seat(ship, ship.seat("captain"), server)
     session = server.new_session(captain.session.title, env={"QD_SHIP": str(ship.folder)}, default_size="91x29")
@@ -126,8 +163,9 @@ def test_an_existing_crew_session_keeps_its_window_default(ship):
         server.run("resize-window", "-t", existing.id, "-x", "65", "-y", "13")
         captain.up(resume=False)
         assert server.run("show-options", "-qv", "-t", session.id, "default-size").strip() == "91x29"
+        expected = "318x71" if fixed else "91x29"
         assert server.run("display-message", "-p", "-t", captain.pane().id,
-                          "#{session_attached} #{pane_width}x#{pane_height}").strip() == "0 91x29"
+                          "#{session_attached} #{pane_width}x#{pane_height}").strip() == f"0 {expected}"
         assert server.run("display-message", "-p", "-t", existing.id,
                           "#{pane_width}x#{pane_height}").strip() == "65x13"
     finally:

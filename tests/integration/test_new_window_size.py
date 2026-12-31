@@ -1,14 +1,15 @@
-"""A seat's window opens at the size its session shows when a terminal is attached there; otherwise as before."""
+"""New seat windows with a declared size or a size taken from the attached terminal."""
 from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import replace
 import shutil
+import termios
 
 import pytest
 
 from quarterdeck import seat as seatmod, service, ship as shipmod
-from .waiting import attached_client
+from .waiting import attached_client, wait_for
 
 pytestmark = pytest.mark.skipif(shutil.which('script') is None, reason='no pty helper to attach a client')
 
@@ -38,6 +39,31 @@ def ship_with_terminals(drydock, tmux, monkeypatch):
             yield ship, seats, clients, svc
         finally:
             svc.ledger.close()
+
+
+def test_fixed_windows_keep_their_size_across_attach_resize_and_another_launch(ship_with_terminals, tmux):
+    ship, seats, clients, svc = ship_with_terminals
+    ship.sessions['crew'] = replace(ship.sessions['crew'], window_size=(318, 71))
+    seats['worker-1'].up(False)
+    first = seats['worker-1'].pane()
+    attach(tmux, clients, 'Crew', 100, 30)
+    assert window_size(tmux, first.id) == (318, 71)
+
+    tty = tmux.run('list-clients', '-F', '#{client_tty}').strip()
+    with open(tty, 'rb', buffering=0) as terminal:
+        termios.tcsetwinsize(terminal, (90, 360))
+    wait_for(lambda: tmux.run('list-clients', '-F', '#{client_width}x#{client_height}').strip() == '360x90')
+    assert window_size(tmux, first.id) == (318, 71)
+
+    # Leave a different size in view so copying the watched window would be visible.
+    other = tmux.new_window('Crew', 'other', ship.folder, ['cat'], window_size=(97, 25))
+    tmux.select_window(other.id, expected_pid=other.pid)
+    assert window_size(tmux, other.id) == (97, 25)
+    seats['worker-2'].up(False)
+    for pane in (first, seats['worker-2'].pane()):
+        assert window_size(tmux, pane.id) == (318, 71)
+        assert tmux.run('show-options', '-wv', '-t', pane.id, 'window-size').strip() == 'manual'
+    assert window_size(tmux, other.id) == (97, 25)
 
 
 def test_a_window_opens_at_its_watched_sessions_size_and_follow_needs_no_resize(ship_with_terminals, tmux, monkeypatch):

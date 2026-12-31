@@ -1062,6 +1062,19 @@ A human session is where the person types. Its seats receive messages through th
 
 An omitted human-session title is its capital-first key (`office` becomes `Office`). An omitted nonhuman title is the ship name followed by the capital-first session key. Explicit titles win. A derived nonhuman title refuses `.` or `:` in the ship name. The existing exact-title session guard checks `QD_SHIP`: a different owner refuses with its folder, and an unproved owner remains unknown. Changing derived titles on an existing ship requires bringing it down before sync.
 
+To give each new seat window in a session a fixed size, add `window_size = "318x71"`
+under its session heading, for example `[sessions.crew]`. Write columns then rows,
+each from 1 to 10000 in decimal, separated by a lowercase `x` with no spaces or
+leading zeros. The setting works with either an explicit or a derived session title.
+
+`qd up` sets the new window to that size before its program starts, even in an
+existing session with an attached client. The window stays in tmux manual sizing
+mode as clients attach or resize. A smaller terminal shows a viewport onto the
+window and a larger terminal shows margins. Existing windows and session and
+server defaults stay as they were. Without the setting, a new window takes the
+size of the window being viewed when a client is attached. Otherwise tmux sizes
+it as usual, with a 120×30 default for new nonhuman sessions on the ship's own server.
+
 ### Service and ship selection
 
 One plain service process belongs to whoever ran `qd up`, outlives that shell and is restarted by up when dead. It renders inboxes, delivers messages, records attempts, applies deferred controls, moves seats at limits, writes its heartbeat and samples the machine. A ship may run it under a user unit; the framework installs none.

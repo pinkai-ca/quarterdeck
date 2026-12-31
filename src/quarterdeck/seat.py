@@ -2729,8 +2729,9 @@ class Seat:
             durable.replace_file(script, launch_script(self.name, words))
         else:
             attempt.write_script(launch_script(self.name, words))
+        window = {"window_size": session.window_size} if session.window_size is not None else {}
         return self.tmux.new_window(session.title, self.spec.display, cwd, ["sh", str(script)], env,
-                                    retain_clean_exit=not self.spec.temporary)
+                                    retain_clean_exit=not self.spec.temporary, **window)
 
     def _survives(self, pane_id: str, program: str, seconds: float = 0.5) -> None:
         """A program that exits as soon as it starts is a refusal, not an "up"; its pane stays for a look.
