@@ -35,7 +35,7 @@ from quarterdeck.ship import ShipError
 from .test_counted_stop_recovery import PROOF, SYSTEMS, codex, counted, fresh_opening, refused
 from .test_cross_program_failover import running, usage  # noqa: F401 - the staged seat's fixtures
 from .test_record_size_refusal import reported, staged  # noqa: F401
-from .test_restart_input_proof import direct_fresh, went_ahead
+from .test_restart_input_proof import direct_fresh, publish_reply, went_ahead
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -143,6 +143,47 @@ def test_a_counted_reply_outlives_its_hold_and_the_named_stop_keeps_and_carries_
     assert len(told) == 1 and 'Still current' in told[0].body and 'Not kept' not in told[0].body
     opening = fresh_opening(r)
     assert opening.count(reply.body) == 1
+
+
+def test_a_refresh_reply_lapsed_on_its_refused_start_is_kept_by_a_plain_stop_and_carried(tmp_path, monkeypatch):
+    """The lapsed-hold shape: another seat's refresh request and the seat's own current reply to it, in one launch and
+    its closed last turn; the reply's top-level publication, owner refresh, never started and with no nested proof;
+    its fresh start refused before anything was spent, so release_refused_refresh(filed=) ends the unused publication
+    expired before its deadline; no crossing or later request, no deferred stop. A plain systems override, naming no
+    reply, then keeps exactly that reply, the certain stop leaves it kept and not voided, and the separate fresh
+    opening that follows carries its body. The expiry stands: nothing reopens the delivery."""
+    r = codex(tmp_path, monkeypatch, refresh=True)
+    runtime = r.ship.runtime
+    store = post.Store(runtime)
+    request = store.new('order', 'desk', 'worker', handoff_refresh.request_text(False), subject=handoff_refresh.SUBJECT)
+    reply = publish_reply(r, store, request, monkeypatch)
+    r.source.end('Synthetic final answer')
+    hold = delivery_hold.load(runtime, 'worker')
+    assert (hold['owner'], hold['state'], hold['request'], hold['handoff']) == ('refresh', 'holding', request.id,
+                                                                                 reply.id)
+    assert 'publication' not in hold and not hold.get('started') and hold.get('turn')
+    # Its fresh start refused before any start, as its route records it; the unused publication ends expired early.
+    handoff_refresh._save(runtime, dict(version=1, seat='worker', order=request.id, handoff=reply.id, phase='refused',
+                                        at=post.now().isoformat(), launch=compaction.launch_key(r.seat),
+                                        why='screen', state='its screen cannot be read', unspent=True))
+    delivery_hold.release_refused_refresh(runtime, 'worker', request.id, now=post.now(), filed=reply.id)
+    hold = delivery_hold.load(runtime, 'worker')
+    assert hold['state'] == 'expired' and post.now() < delivery_hold._moment(hold['until']), 'expired before its time'
+    assert delivery_hold.published_reply(hold) is None and delivery_hold.current_resume(hold) is None
+    assert delivery_hold.lapsed_reply(hold) == reply.id
+    assert handoff_refresh.still_current(r.seat, reply.id)
+    old = r.seat.launched()
+    monkeypatch.setattr(compaction, '_ending_launch', lambda seat: dict(pane=old.pane, pid=old.pid, at=old.at,
+                                                                        start=old.start))
+    r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')  # no --handoff
+    assert r.live['killed'] == ['%1']
+    recorded = override_stop.load(runtime, 'worker')
+    act = recorded['acts'][-1]
+    assert act['state'] == 'stopped' and act['preserved'] == [reply.id] and act['unkept'] is None
+    assert reply.id not in recorded['voided'] and override_stop.counts(runtime, 'worker', reply)
+    assert delivery_hold.load(runtime, 'worker')['state'] == 'expired', 'the stop reopened no delivery'
+    opening = fresh_opening(r)
+    assert opening.count(reply.body) == 1, 'its body, not only an index line'
 
 
 @pytest.mark.parametrize('case', ['delivered', 'newer request'])
