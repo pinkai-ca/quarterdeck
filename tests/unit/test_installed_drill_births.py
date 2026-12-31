@@ -337,7 +337,12 @@ def fake_birth(tmp_path):
 
 
 @pytest.mark.parametrize('answer', ['confirmed', 'refused', 'silent', 'partial'])
-def test_the_drill_waits_for_its_parents_confirmation(tmp_path, monkeypatch, answer):
+def test_the_drill_waits_for_its_parents_confirmation(short_test_folder, monkeypatch, answer):
+    with short_test_folder() as temporary:  # a socket path inside the AF_UNIX bound, whatever the run's scratch is
+        waits_for_confirmation(Path(temporary), monkeypatch, answer)
+
+
+def waits_for_confirmation(tmp_path, monkeypatch, answer):
     owned, held_locks, descriptors = fake_birth(tmp_path)
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     monkeypatch.setattr(drill, 'BIRTH_CONFIRM_SECONDS', 0.5)

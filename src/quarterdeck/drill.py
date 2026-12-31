@@ -864,7 +864,8 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
         raise ShipError(f'{BIRTH_CHANNEL_VARIABLE} is for the temporary drydock alone; nothing was started')
     if private:
         try:
-            ship, tmux, folder = temporary_drydock(report)
+            # Without a channel the drydock is made exactly as it always was; the channel alone is passed when given.
+            ship, tmux, folder = temporary_drydock() if report is None else temporary_drydock(report)
         except BaseException:
             if report is not None:
                 report.close()
