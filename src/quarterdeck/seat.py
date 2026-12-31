@@ -2798,27 +2798,36 @@ class Seat:
             guard = None
             if guarded:
                 guard = self._down_guard_under_claim(owned, caller, override, handoff)
-            if cleared_by is not None:
-                from . import relaunch_intent
-                relaunch_intent.clear(self.ship.runtime, self.name, cleared_by)
-            self._disarm_compaction()  # reentrant under the admission the guard owns
-            from . import seat_migration
-            if (lifted := seat_migration.close_unconfirmed(self.ship, self.name, self.tmux)) is not None:
-                return lifted  # a person's down on a seat its files move held: its own window alone
-            cancelled = self._cancel_undecided_start() or getattr(self, '_start_cancelled', False)
-            self._down_guard = guard
+            acting = guard is not None and guard.get('act') is not None
+            # Until the stop is certain, every reply stays as this override found it: a reservation its own disarm
+            # releases is given back if the stop defers, fails or ends unknown (_give_back_reservation).
+            found_reserved = self._valid_reservation() if acting else None
+            certain = False
             try:
-                proof = self._down()
-            except BaseException as error:
-                if guard is not None and guard.get('act') is not None:
-                    from . import override_stop
-                    override_stop.ended(self.ship.runtime, self.name, guard['act'],
-                                        'failed', (str(error).splitlines() or [type(error).__name__])[0][:200])
-                raise
+                if cleared_by is not None:
+                    from . import relaunch_intent
+                    relaunch_intent.clear(self.ship.runtime, self.name, cleared_by)
+                self._disarm_compaction()  # reentrant under the admission the guard owns
+                from . import seat_migration
+                if (lifted := seat_migration.close_unconfirmed(self.ship, self.name, self.tmux)) is not None:
+                    return lifted  # a person's down on a seat its files move held: its own window alone
+                cancelled = self._cancel_undecided_start() or getattr(self, '_start_cancelled', False)
+                self._down_guard = guard
+                try:
+                    proof = self._down()
+                except BaseException as error:
+                    if acting:
+                        from . import override_stop
+                        override_stop.ended(self.ship.runtime, self.name, guard['act'],
+                                            'failed', (str(error).splitlines() or [type(error).__name__])[0][:200])
+                    raise
+                finally:
+                    self._down_guard = None
+                if acting:
+                    certain = self._override_outcome(guard, proof)
             finally:
-                self._down_guard = None
-            if guard is not None and guard.get('act') is not None:
-                self._override_outcome(guard, proof)
+                if acting and not certain:
+                    self._give_back_reservation(found_reserved)
             (self.trusted / LOCAL_ENDPOINT_HELD).unlink(missing_ok=True)
             from . import start_attempt
             return (f'{self.name}{start_attempt.CANCELLED}\n{proof}' if cancelled
@@ -2887,6 +2896,16 @@ class Seat:
                         indexed = [request]
                 except (OSError, ValueError, TypeError, KeyError, ShipError):
                     indexed = []  # the reply can still be kept; carriage proves the index from the attempt itself
+        if preserved is not None and handoff is None:
+            # The selection leaves a later turn to the publication's own proof: read it here too, so that the act
+            # never names as kept a reply already stale. Evidence that cannot be read is left to the last check
+            # before the seat ends, which holds the stop in its own words.
+            try:
+                current = handoff_refresh.still_current(self, preserved)
+            except ShipError:
+                current = True
+            if not current:
+                preserved, request, indexed, unkept = None, None, [], handoff_refresh.KEEP_NOT_CURRENT
         if preserved is not None:
             unkept = None
         named = None
@@ -2896,9 +2915,8 @@ class Seat:
                                   launch=identity, handoffs=found,
                                   preserved=() if preserved is None else (preserved,), indexed=indexed, unkept=unkept)
         override_stop.tell_captain(self.ship, self.name, act)
-        # A reply that still counts keeps its hold. One that does not is cancelled now, so a cut-short stop voids
-        # it the same as a finished one. Cancelling the kept hold would strand it if the stop then failed.
-        self._cancel_unkept_hold(found, preserved)
+        # No hold is cancelled here: a reply's hold ends only once the stop is certain (_override_outcome), so a stop
+        # deferred or failed after this point leaves every hold as it found it.
         return dict(launch=identity, found=found, act=act['id'], preserved=preserved, named=named)
 
     def _named_keep(self, handoff, found, launched, preserved, unkept) -> str:
@@ -3102,21 +3120,57 @@ class Seat:
             return None
         return delivery_hold.published_reply(hold)
 
-    def _override_outcome(self, guard, proof) -> None:
+    def _override_outcome(self, guard, proof) -> bool:
+        """The stop's outcome on its act; True where the stop is certain, so its voids and hold ends now apply."""
         from . import override_stop
         act_id = guard['act']
         launched = self.launched()
         if 'process still ending' in proof:
-            # The seat has not ended. Leave the reply begin kept: settling it now would either void a current
-            # reply or promise a carriage the unfinished stop has not earned.
+            # Its window is closed and its program ending: certain. The reply begin kept stays kept (settling it now
+            # would promise a carriage the unfinished stop has not earned); every other handoff it found is void.
+            found = set(guard.get('settle', (guard.get('found', ()), None))[0])
+            override_stop.void_unkept(self.ship.runtime, self.name, act_id)
+            self._cancel_unkept_hold(found, guard.get('preserved'))
             override_stop.ended(self.ship.runtime, self.name, act_id, 'still ending')
-        elif launched is None and not self.is_up:
+            return True
+        if launched is None and not self.is_up:
             found, keep = guard.get('settle', (guard.get('found', ()), guard.get('preserved')))
             kept = override_stop.settle(self.ship.runtime, self.name, act_id, found, keep, guard.get('unkept'))
             self._cancel_unkept_hold(found, kept)
             override_stop.ended(self.ship.runtime, self.name, act_id, 'stopped')
-        else:
-            override_stop.ended(self.ship.runtime, self.name, act_id, 'unknown', proof.splitlines()[0][:200])
+            return True
+        override_stop.ended(self.ship.runtime, self.name, act_id, 'unknown', proof.splitlines()[0][:200])
+        return False
+
+    def _valid_reservation(self):
+        """The compaction reservation as this stop found it, while it is a valid one (reserved, not yet used): what a
+        stop that does not complete gives back. None where there is none or the journal cannot be read."""
+        from . import compaction
+        try:
+            data = compaction.load(self.ship.runtime, self.name)
+        except ShipError:
+            return None
+        if not data or not data.get('reserved') or data['reserved'] in data['used']:
+            return None
+        return dict(reserved=data['reserved'], handoff_digest=data.get('handoff_digest'))
+
+    def _give_back_reservation(self, found) -> None:
+        """A stop deferred, failed or of unknown outcome after its disarm: the reservation that disarm released is
+        reserved again, exactly as found, under the post admission the guard still owns. Only where the journal holds
+        no other reservation and the reply sits in used as this disarm left it; nothing else of the journal (its
+        readiness, its request, its intents) is touched, so no automatic start is armed again and no post is made."""
+        if found is None:
+            return
+        from . import compaction
+        try:
+            data = compaction.load(self.ship.runtime, self.name)
+            if not data or data.get('reserved') is not None or data['used'][-1:] != [found['reserved']]:
+                return
+            data['used'] = data['used'][:-1]
+            data.update(reserved=found['reserved'], handoff_digest=found['handoff_digest'])
+            compaction.save(self.ship.runtime, self.name, data)
+        except (OSError, ShipError):
+            pass  # the reply stays released; its own selection names that, never a guess
 
     def _cancel_undecided_start(self) -> bool:
         """qd down's first step: a start not yet decided gets 'cancel'. When cancel wins, that program can never start:

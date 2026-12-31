@@ -3,10 +3,12 @@
 A crew seat's down of a live seat that holds a handoff from its current launch is refused (Seat.down), so that the
 handoff is used only by qd fresh, with the fresh start's own checks. A seat that must stop whatever its handoff (a
 stall, a loop, a refused conversation, a runaway) is stopped by a systems seat with this override. The act is
-written here before anything of the seat changes. A handoff that no longer counts is void from that moment
-(counts): by its id, and by the stopped launch's span, on any path, even when the act was cut short. The one reply
-that still counts is kept (preserved), not voided, and its delivery hold stays; a stop that does not end the seat
-does not take that back. Every other handoff the stop finds is void. The seat's next start is ordinary recovery,
+written here before anything of the seat changes, and names the handoffs it found and the one reply that still
+counts (preserved). Nothing is voided until the stop is certain: once the seat has stopped (settle) or its window is
+closed and its program ending (void_unkept), every other handoff it found is void, by its id and by the stopped
+launch's span (counts). A stop deferred, cut short, failed or of unknown outcome leaves every reply as it found it:
+none voided, its delivery hold as it was, and a reservation this stop released given back (Seat.down); its retry
+continues the same act. The kept reply's delivery hold stays. The seat's next start is ordinary recovery,
 recorded once a new launch has started (recovered). The status names every act until that recovery, and the captain
 is told once. An old record with no preserved list loads as keeping none.
 
@@ -98,11 +100,15 @@ def _kept(act) -> list:
     return [item for item in act.get('preserved', ()) if isinstance(item, str)]
 
 
+CERTAIN = ('stopped', 'still ending')  # a stop that ended its seat, or closed its window over a program still ending
+
+
 def counts(runtime, seat, handoff) -> bool:
     """Whether this handoff may still count for a fresh start: not one an override voided, by its id or as posted
-    by a launch an override stopped (between that launch's start and the act's last attempt). A reply the act kept
-    still counts, until a finished stop voids it. An unreadable record voids every handoff of the seat: uncertainty
-    never lets one count."""
+    by a launch an override certainly stopped (between that launch's start and the act's last attempt). A reply the
+    act kept still counts, until a finished stop voids it. A stop still asked, cut short, failed, superseded or of
+    unknown outcome voids nothing by its span: every reply stays as it was found. An unreadable record voids every
+    handoff of the seat: uncertainty never lets one count."""
     try:
         data = load(runtime, seat)
     except ShipError:
@@ -114,7 +120,8 @@ def counts(runtime, seat, handoff) -> bool:
     if any(handoff.id in _kept(act) for act in data['acts']):
         return True
     at = handoff.at
-    return not any(_moment(act['launch']['at']) <= at <= _moment(act['until']) for act in data['acts'])
+    return not any(act['state'] in CERTAIN and _moment(act['launch']['at']) <= at <= _moment(act['until'])
+                   for act in data['acts'])
 
 
 def stopped(runtime, seat, launch) -> bool:
@@ -155,8 +162,7 @@ def begin(runtime, seat, *, caller, why, launch, handoffs, preserved=(), indexed
                    handoffs=sorted(found), preserved=kept, indexed=indexed, attempts=[], state='asked',
                    notified=None, recovery=None, unkept=None if kept else unkept)
         data['acts'] = (data['acts'] + [act])[-KEPT:]
-    data['voided'] = sorted({*data['voided'], *(found - set(kept))})
-    _save(runtime, seat, data)
+    _save(runtime, seat, data)  # nothing is voided before the stop is certain (settle, void_unkept)
     return act
 
 
@@ -171,29 +177,23 @@ def _update(runtime, seat, act_id, **fields) -> dict | None:
 
 
 def extend(runtime, seat, act_id, handoffs) -> None:
-    """A handoff found at the act's last check, before the window closes: void it too, unless the act kept it."""
+    """A handoff found at the act's last check, before the window closes: named on the act, so that the stop voids it
+    too once it is certain, unless the act kept it."""
     data = load(runtime, seat)
     act = next(act for act in data['acts'] if act['id'] == act_id)
-    found = set(handoffs)
-    act['handoffs'] = sorted({*act['handoffs'], *found})
+    act['handoffs'] = sorted({*act['handoffs'], *set(handoffs)})
     act['until'] = _now().isoformat()
-    data['voided'] = sorted({*data['voided'], *(found - set(_kept(act)))})
     _save(runtime, seat, data)
 
 
 def note_found(runtime, seat, act_id, found, keep=None) -> None:
-    """Handoffs seen at the last check. Void every one except the reply begin kept and ``keep``, the reply the last
-    check still calls current. Neither is dropped until a stop that ends the seat settles: a failed stop must not
-    void the current reply or cancel its hold."""
+    """Handoffs seen at the last check, named on the act for the void the certain stop makes (settle, void_unkept).
+    Nothing is voided here: a stop that fails after this check leaves every reply as it found it. ``keep``, the reply
+    the last check still calls current, is settle's to keep."""
     data = load(runtime, seat)
     act = next(act for act in data['acts'] if act['id'] == act_id)
-    found = set(found)
-    act['handoffs'] = sorted({*act['handoffs'], *found})
+    act['handoffs'] = sorted({*act['handoffs'], *set(found)})
     act['until'] = _now().isoformat()
-    protected = set(_kept(act))
-    if isinstance(keep, str):
-        protected.add(keep)
-    data['voided'] = sorted({*data['voided'], *(found - protected)})
     _save(runtime, seat, data)
 
 
@@ -231,6 +231,17 @@ def settle(runtime, seat, act_id, found, preserved, unkept=None) -> str | None:
     return keep
 
 
+def void_unkept(runtime, seat, act_id) -> set:
+    """The stop is certain without having settled: its window closed and its program still ending. Every handoff the
+    act names, except the reply it kept, is void now; the kept reply stays kept. Returns the handoffs voided."""
+    data = load(runtime, seat)
+    act = next(act for act in data['acts'] if act['id'] == act_id)
+    voided = set(act['handoffs']) - set(_kept(act))
+    data['voided'] = sorted({*data['voided'], *voided})
+    _save(runtime, seat, data)
+    return voided
+
+
 def ended(runtime, seat, act_id, state, detail=None) -> None:
     _update(runtime, seat, act_id, state=state, detail=detail, ended_at=_now().isoformat())
 
@@ -242,10 +253,11 @@ def _decision(act) -> str:
     if kept:
         voided = ', '.join(item for item in named if item not in kept) or 'none'
         current = ', '.join(kept)
-        return (f'Handoffs voided: {voided}. Still current: {current}; it counts for the fresh start that follows '
-                f'the stop while it stays the current reply.')
+        return (f'Handoffs voided once it has stopped: {voided}. Still current: {current}; it counts for the fresh '
+                f'start that follows the stop while it stays the current reply.')
     handoffs = ', '.join(named) or 'none could be named'
-    return f'Handoffs voided: {handoffs}; none of them counts for a fresh start again.{_why_unkept(act)}'
+    return (f'Handoffs voided once it has stopped: {handoffs}; none of them counts for a fresh start again, and a stop '
+            f'that does not complete leaves each as it was.{_why_unkept(act)}')
 
 
 def _unkept(act) -> str | None:

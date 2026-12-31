@@ -359,13 +359,13 @@ def test_a_cut_short_resume_keeps_the_reply_until_the_retry_stops(tmp_path, monk
     assert override_stop.counts(runtime, 'worker', reply)
     assert delivery_hold.load(runtime, 'worker')['state'] == 'holding'
     assert handoff_refresh.still_current(r.seat, reply.id)
-    public, why = handoff_refresh.explicit_handoff(r.seat, post.Store(runtime), expected=reply.id)
-    assert public is None and why == USED
+    data = compaction.load(runtime, 'worker')
+    assert data['reserved'] == reply.id and reply.id not in data['used'], 'given back, as the stop found it'
     assert handoff_refresh.published_keep(r.seat, reply.id, {reply.id})[0] == reply.id
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     ending(monkeypatch, launched)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
-    assert trace['steps'][1]['before']['reserved'] is None and reply.id in trace['steps'][1]['before']['used']
+    reserved_before(trace['steps'][1], reply.id)
     kept_across(trace['steps'][1], reply.id)
     recorded = override_stop.load(runtime, 'worker')
     assert len(recorded['acts']) == 1 and recorded['acts'][0]['state'] == 'stopped'
@@ -425,7 +425,8 @@ def test_a_replaced_publication_is_the_reply_the_fresh_opening_carries(tmp_path,
     assert trace['steps'][0]['after']['rejected'] == (None, None)
     recorded = override_stop.load(runtime, 'worker')
     assert second.id in recorded['acts'][-1]['preserved'] and first.id not in recorded['acts'][-1]['preserved']
-    assert first.id in recorded['voided'] and second.id not in recorded['voided']
+    # A stop that did not complete voids nothing: the replaced reply stays as found (spent, never revived).
+    assert first.id not in recorded['voided'] and second.id not in recorded['voided']
     assert handoff_refresh.still_current(r.seat, second.id) is True
     assert handoff_refresh.still_current(r.seat, first.id) is False
     hold = delivery_hold.load(runtime, 'worker')
@@ -434,7 +435,7 @@ def test_a_replaced_publication_is_the_reply_the_fresh_opening_carries(tmp_path,
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     ending(monkeypatch, launched)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
-    assert trace['steps'][1]['before']['reserved'] is None and second.id in trace['steps'][1]['before']['used']
+    reserved_before(trace['steps'][1], second.id)
     assert first.id in trace['steps'][1]['before']['used']
     kept_across(trace['steps'][1], second.id)
     assert trace['steps'][1]['before']['rejected'] == (None, None)

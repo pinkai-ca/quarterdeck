@@ -26,9 +26,10 @@ import json
 
 import pytest
 
-from quarterdeck import compaction, delivery_hold, handoff_refresh, override_stop, post
+from quarterdeck import compaction, delivery_hold, handoff_refresh, override_stop, post, ship_locks
 from quarterdeck.caller_seat import Caller
 from quarterdeck.harness.base import Screen
+from quarterdeck.seat import BUSY_WORDS, TransitionBusy
 from quarterdeck.ship import ShipError
 
 from .test_counted_stop_recovery import PROOF, SYSTEMS, codex, counted, fresh_opening, refused
@@ -230,12 +231,94 @@ def test_a_named_reply_stale_by_a_later_turn_is_refused_before_anything_changes_
     assert handoff_refresh.published_keep(r.seat, reply.id, found) == (None, None)
     again = refused(r, caller=SYSTEMS, override=FOR_FRESH, handoff=reply.short)
     assert handoff_refresh.KEEP_NOT_CURRENT in again and override_stop.load(runtime, 'worker') is None
-    # The unnamed stop still ends the seat; its last check, which reads the same proof, voids the reply.
+    # The unnamed stop still ends the seat; its own check reads the same proof, keeps nothing and voids the reply.
     r.seat.down(caller=SYSTEMS, override='a runaway loop', cleared_by='qd down by spock')
     recorded = override_stop.load(runtime, 'worker')
     act = recorded['acts'][-1]
     assert act['preserved'] == [] and reply.id in recorded['voided']
-    assert act['unkept'] == handoff_refresh.KEEP_LAST_CHECK and not override_stop.counts(runtime, 'worker', reply)
+    assert act['unkept'] == handoff_refresh.KEEP_NOT_CURRENT and not override_stop.counts(runtime, 'worker', reply)
+
+
+# -- a stop deferred or failed leaves the reply as it found it; its retry carries it in full ------------------------
+
+def reservation(runtime):
+    data = compaction.load(runtime, 'worker')
+    return data['reserved'], data['handoff_digest'], list(data['used'])
+
+
+@pytest.mark.parametrize('where', ['busy before the act', 'busy after the disarm', 'cut at the window',
+                                   'outcome unknown'])
+def test_a_stop_deferred_or_failed_leaves_the_reply_as_found_and_its_retry_carries_it_in_full(
+        tmp_path, monkeypatch, where):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    store = post.Store(runtime)
+    order, reply = counted(r, monkeypatch)
+    note = store.new('order', 'worker', 'worker', 'Synthetic note to itself')  # within the act's window, never found
+    old = r.seat.launched()
+    monkeypatch.setattr(compaction, '_ending_launch', lambda seat: dict(pane=old.pane, pid=old.pid, at=old.at,
+                                                                        start=old.start))
+    held, reserved = delivery_hold.path(runtime, 'worker').read_bytes(), reservation(runtime)
+    assert reserved[0] == reply.id and reply.id not in reserved[2]
+    with monkeypatch.context() as fault:
+        if where == 'busy before the act':  # the post busy at the guard, before anything is recorded
+            def busy(*args, **kwargs):
+                raise ship_locks.Busy('synthetic busy post')
+            fault.setattr(post, 'own_admission', busy)
+        elif where == 'busy after the disarm':  # a later step deferred once the act is recorded and disarmed
+            disarm = r.seat._disarm_compaction
+
+            def disarmed_then_busy():
+                disarm()
+                raise TransitionBusy(BUSY_WORDS.format(seat='worker'))
+            fault.setattr(r.seat, '_disarm_compaction', disarmed_then_busy)
+        elif where == 'cut at the window':
+            fault.setattr(r.seat, '_retire_window', lambda launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
+        else:  # the stop returns, but whether the seat ended cannot be read
+            fault.setattr(r.seat, '_down', lambda: 'worker: synthetic stop whose end cannot be read')
+        if where == 'outcome unknown':
+            r.seat.down(caller=SYSTEMS, override=FOR_FRESH, cleared_by='qd down by spock', handoff=reply.id)
+        else:
+            with pytest.raises(ShipError):
+                r.seat.down(caller=SYSTEMS, override=FOR_FRESH, cleared_by='qd down by spock', handoff=reply.id)
+    assert r.live['killed'] == [] and r.launches == []
+    recorded = override_stop.load(runtime, 'worker')
+    if where == 'busy before the act':
+        assert recorded is None, 'nothing recorded, voided or told'
+    else:
+        act = recorded['acts'][-1]
+        assert act['state'] in ('asked', 'failed', 'unknown') and act['preserved'] == [reply.id]
+        assert recorded['voided'] == [], 'a stop that did not complete voids nothing'
+    # As found: the reply counts, its hold is byte for byte as it was, its reservation given back, and it is as
+    # eligible as before; a handoff posted inside the act's window is not voided by its span.
+    assert override_stop.counts(runtime, 'worker', reply) and override_stop.counts(runtime, 'worker', note)
+    assert delivery_hold.path(runtime, 'worker').read_bytes() == held
+    assert reservation(runtime) == reserved
+    public, why = handoff_refresh.explicit_handoff(r.seat, store, expected=reply.id)
+    assert why is None and public[1].id == reply.id
+    r.seat.down(caller=SYSTEMS, override=FOR_FRESH, cleared_by='qd down by spock', handoff=reply.id)  # the retry
+    recorded = override_stop.load(runtime, 'worker')
+    assert len(recorded['acts']) == 1 and recorded['acts'][0]['state'] == 'stopped'
+    assert recorded['acts'][0]['preserved'] == [reply.id] and reply.id not in recorded['voided']
+    assert not override_stop.counts(runtime, 'worker', note), 'the certain stop voids by its span'
+    assert len([m for m in store.for_seat('kirk') if m.sender == post.SHIP]) == 1, 'told once'
+    assert fresh_opening(r).count(reply.body) == 1, 'the retry carries the reply in full'
+
+
+def test_a_window_closed_over_a_program_still_ending_is_certain(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _order, reply = counted(r, monkeypatch)
+    note = post.Store(runtime).new('order', 'worker', 'worker', 'Synthetic note to itself')
+    held = delivery_hold.path(runtime, 'worker').read_bytes()
+    monkeypatch.setattr(r.seat, '_down', lambda: 'worker: window closed; process still ending')
+    r.seat.down(caller=SYSTEMS, override=FOR_FRESH, cleared_by='qd down by spock', handoff=reply.id)
+    recorded = override_stop.load(runtime, 'worker')
+    act = recorded['acts'][-1]
+    assert act['state'] == 'still ending' and act['preserved'] == [reply.id] and reply.id not in recorded['voided']
+    assert override_stop.counts(runtime, 'worker', reply) and not override_stop.counts(runtime, 'worker', note)
+    assert delivery_hold.path(runtime, 'worker').read_bytes() == held, 'the kept reply keeps its hold'
+    assert reservation(runtime)[0] is None and reply.id in reservation(runtime)[2], 'certain: nothing given back'
 
 
 # -- the record-size reply -------------------------------------------------------------------------------------------

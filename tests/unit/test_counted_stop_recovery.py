@@ -359,20 +359,18 @@ def test_a_cut_short_override_is_continued_without_a_second_notice(tmp_path, mon
     assert act['state'] == 'failed' and override_stop.counts(runtime, 'worker', reply)
     assert reply.id in act['preserved'] and delivery_hold.load(runtime, 'worker')['state'] == 'holding'
     assert 'failed' in override_stop.status(runtime, r.ship.seats)[0]
-    # After the cut, before the continuation: Seat.fresh and check name this id and must refuse it.
-    # The stop's own check still keeps it.
+    # After the cut, before the continuation: every reply as the stop found it, the reservation its disarm released
+    # given back, so the reply is as eligible as it was. The stop's own check still keeps it.
+    data = compaction.load(runtime, 'worker')
+    assert data['reserved'] == reply.id and reply.id not in data['used']
     store = post.Store(runtime)
     public, why = handoff_refresh.explicit_handoff(r.seat, store, expected=reply.id)
-    assert public is None and why == USED
-    checked, refused = handoff_refresh.check(
-        SimpleNamespace(runtime=runtime), r.seat, order.id, store,
-        acting=SimpleNamespace(request=None, handoff=reply.id, counted_record=None, direct=True))
-    assert checked is None and refused == USED
+    assert why is None and public[1].id == reply.id and public[0].id == order.id
     assert handoff_refresh.still_current(r.seat, reply.id) is True
     assert handoff_refresh.published_keep(r.seat, reply.id, {reply.id})[0] == reply.id
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
-    assert trace['steps'][1]['before']['reserved'] is None and reply.id in trace['steps'][1]['before']['used']
+    reserved_before(trace['steps'][1], reply.id)
     kept_across(trace['steps'][1], reply.id)
     data = override_stop.load(runtime, 'worker')
     assert len(data['acts']) == 1 and len(data['acts'][0]['attempts']) == 1
@@ -382,7 +380,8 @@ def test_a_cut_short_override_is_continued_without_a_second_notice(tmp_path, mon
     assert len([m for m in post.Store(runtime).for_seat('kirk') if m.sender == post.SHIP]) == 1
 
 
-def test_a_released_later_turn_is_voided_including_when_the_stop_is_cut_short(tmp_path, monkeypatch):
+def test_a_released_later_turn_stays_as_found_when_the_stop_is_cut_short_and_its_retry_voids_it(tmp_path,
+                                                                                                monkeypatch):
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     _, reply = counted(r, monkeypatch)
@@ -391,12 +390,21 @@ def test_a_released_later_turn_is_voided_including_when_the_stop_is_cut_short(tm
     data = compaction.load(runtime, 'worker')
     compaction.release(data, 'a later turn took input')
     compaction.save(runtime, 'worker', data)
+    held = delivery_hold.load(runtime, 'worker')
+    retire = r.seat._retire_window
     monkeypatch.setattr(r.seat, '_retire_window', lambda launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
     with pytest.raises(ShipError, match='synthetic cut'):
         r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
     recorded = override_stop.load(runtime, 'worker')
     act = recorded['acts'][-1]
-    assert act['state'] == 'failed' and reply.id in recorded['voided'] and reply.id not in act['preserved']
+    # As found: not voided by a stop that did not complete, its hold as it was; still stale, never revived.
+    assert act['state'] == 'failed' and reply.id not in recorded['voided'] and reply.id not in act['preserved']
+    assert delivery_hold.load(runtime, 'worker') == held
+    assert handoff_refresh.explicit_handoff(r.seat, post.Store(runtime), expected=reply.id) == (None, USED)
+    monkeypatch.setattr(r.seat, '_retire_window', retire)
+    r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
+    recorded = override_stop.load(runtime, 'worker')
+    assert recorded['acts'][-1]['state'] == 'stopped' and reply.id in recorded['voided']
     assert not override_stop.counts(runtime, 'worker', reply)
     hold = delivery_hold.load(runtime, 'worker')
     assert hold is None or hold['state'] != 'holding'
@@ -469,8 +477,8 @@ def test_a_reply_released_before_selection_is_not_revived(tmp_path, monkeypatch)
 
 
 def test_a_later_turn_on_continuation_is_not_kept(tmp_path, monkeypatch):
-    """A cut keeps the reply disarm released. A different turn before the continuation is rechecked, and the
-    reply the act still names is not kept."""
+    """A cut gives back the reservation its disarm released. A different turn before the continuation is
+    rechecked, and the reply the act still names is not kept."""
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     _, reply = counted(r, monkeypatch)
@@ -486,8 +494,7 @@ def test_a_later_turn_on_continuation_is_not_kept(tmp_path, monkeypatch):
     assert reply.id in override_stop.load(runtime, 'worker')['acts'][-1]['preserved']
     assert handoff_refresh._reply_proved_before_disarm(r.seat, reply.id) is True
     assert handoff_refresh.still_current(r.seat, reply.id) is False
-    public, why = handoff_refresh.explicit_handoff(r.seat, post.Store(runtime), expected=reply.id)
-    assert public is None and why == USED
+    assert compaction.load(runtime, 'worker')['reserved'] == reply.id, 'given back, as the stop found it'
     assert handoff_refresh.published_keep(r.seat, reply.id, {reply.id}) == (None, None)
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
@@ -502,8 +509,8 @@ def test_a_later_turn_on_continuation_is_not_kept(tmp_path, monkeypatch):
 
 
 def test_an_open_use_on_continuation_is_not_kept(tmp_path, monkeypatch):
-    """A cut keeps the reply disarm released. An open use before the continuation is rechecked, and that reply
-    is not kept."""
+    """A cut gives back the reservation its disarm released. An open use before the continuation is rechecked, and
+    that reply is not kept."""
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     _, reply = counted(r, monkeypatch)
@@ -520,7 +527,7 @@ def test_an_open_use_on_continuation_is_not_kept(tmp_path, monkeypatch):
     assert reply.id in override_stop.load(runtime, 'worker')['acts'][-1]['preserved']
     assert handoff_refresh._reply_proved_before_disarm(r.seat, reply.id) is True
     public, why = handoff_refresh.explicit_handoff(r.seat, post.Store(runtime), expected=reply.id)
-    assert public is None and why == USED
+    assert public is None and why == handoff_refresh.COUNTED_UNSETTLED
     _candidate, stop_why = handoff_refresh._explicit_handoff(
         r.seat, None, expected=reply.id, own=None, released_authority=True)
     assert _candidate is None and stop_why == handoff_refresh.COUNTED_UNSETTLED
@@ -528,7 +535,7 @@ def test_an_open_use_on_continuation_is_not_kept(tmp_path, monkeypatch):
     monkeypatch.setattr(r.seat, '_retire_window', retire)
     r.seat.down(caller=SYSTEMS, override='a stall, again', cleared_by='qd down by spock')
     step = trace['steps'][1]
-    assert step['before']['proved'] is False and step['before']['why'] == USED
+    assert step['before']['proved'] is False and step['before']['why'] == handoff_refresh.COUNTED_UNSETTLED
     assert step['before']['published'] == (None, None)
     assert step['after']['published'] == (None, None)
     recorded = override_stop.load(runtime, 'worker')
