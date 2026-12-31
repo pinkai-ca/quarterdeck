@@ -44,7 +44,8 @@ FAILURE_EVIDENCE_VARIABLE = "QD_DRILL_FAILURE_EVIDENCE"  # the synthetic subset 
 # (BirthReport). The parent publishes it to its run's record of the container, so an interrupted run's leftover is
 # retired on proof. No registry, checkout or test code is reached from here.
 BIRTH_CHANNEL_VARIABLE = "QD_DRILL_BIRTH_CHANNEL"
-BIRTH_PACKET_VERSION = 1
+BIRTH_PACKET_VERSION = 2  # 2: the namespace, lock and socket by birth identity where it is proved (file_birth)
+BIRTH_SETTLE_SECONDS = 2.0  # the bound on waiting for the filesystem's clock to pass the births it reports
 BIRTH_CONFIRM_SECONDS = 30.0  # the parent's bound to check and publish one birth
 BIRTH_REPLY_BYTES = 512
 DRAWING_BOX = frozenset({
@@ -613,11 +614,60 @@ class Drill:
             wait_for(lambda: watch.reading(seat).door.open or seat.session.human, self.patience)
 
 
+_STATX_INO, _STATX_BTIME, _AT_EMPTY_PATH = 0x100, 0x800, 0x1000
+_statx = None
+
+
+def file_birth(descriptor: int) -> list | None:
+    """The birth identity of the open file ``descriptor``: device, inode and uid, and the birth time's seconds and
+    nanoseconds by the kernel's statx, or None where the kernel, the C library or the filesystem gives no birth time.
+    A filesystem may give a freed inode number to the next file, so device, inode and uid alone cannot tell a file from
+    its replacement; the birth time is set once, when the inode is made, and no change of mode, owner, times or
+    entries moves it. The test tool reads it the same way (tests/testrunner/layout.born)."""
+    global _statx
+    import ctypes
+    import struct
+    if _statx is None:
+        try:
+            call = ctypes.CDLL(None, use_errno=True).statx
+        except (OSError, AttributeError):
+            return None
+        call.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p)
+        call.restype = ctypes.c_int
+        _statx = call
+    info = os.fstat(descriptor)
+    buffer = ctypes.create_string_buffer(256)  # struct statx: mask at 0, ino at 32, btime (s64, u32) at 80
+    if _statx(descriptor, b'', _AT_EMPTY_PATH, _STATX_INO | _STATX_BTIME, buffer) != 0:
+        return None
+    mask, = struct.unpack_from('=I', buffer, 0)
+    found, = struct.unpack_from('=Q', buffer, 32)
+    seconds, nanoseconds = struct.unpack_from('=qI', buffer, 80)
+    if mask & (_STATX_INO | _STATX_BTIME) != _STATX_INO | _STATX_BTIME or found != info.st_ino:
+        return None
+    return [info.st_dev, info.st_ino, info.st_uid, seconds, nanoseconds]
+
+
+def probe_birth(directory: int) -> list | None:
+    """The filesystem's own clock now, as the birth time [seconds, nanoseconds] of an unnamed file made in
+    ``directory`` (O_TMPFILE) and dropped at once: no entry appears and nothing is left. None where it cannot be made
+    or read."""
+    try:
+        probe = os.open('.', os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=directory)
+    except (OSError, AttributeError):
+        return None
+    try:
+        born = file_birth(probe)
+    finally:
+        os.close(probe)
+    return None if born is None else born[3:]
+
+
 class BirthReport:
     """One temporary drydock's channel to the test parent that started it: Tmux.birth_report. Each report is one line
     of JSON, bounded, with the creator's and the server's process identities, the boot, the server's owner nonce, the
     endpoint's place relative to its session container (the namespace folder and the socket's name) and the identities
-    of the namespace folder, its lock and the socket, read from the held descriptors, and the network namespace. The
+    of the namespace folder, its lock and the socket, read from the held descriptors (birth identities where proved:
+    identities), and the network namespace. The
     drill waits for the parent's one-line confirmation, which it gives only after publishing the birth; anything else,
     a timeout included, fails the server's start (OwnershipError)."""
 
@@ -628,17 +678,46 @@ class BirthReport:
     def _identity(info) -> list:
         return [info.st_dev, info.st_ino, info.st_uid]
 
+    @staticmethod
+    def _births(owned, held) -> dict:
+        from .tmux_socket import LOCK
+        lock = os.open(LOCK, os.O_PATH | os.O_NOFOLLOW, dir_fd=held.directory)
+        try:
+            return dict(directories=[file_birth(held.directory)], lock=file_birth(lock),
+                        socket=file_birth(owned.socket_fd))
+        finally:
+            os.close(lock)
+
+    def identities(self, owned, held) -> dict:
+        """The namespace folder's, its lock's and its socket's identities, read from the held descriptors. Each is a
+        birth identity (file_birth) only once it is proved that no later file can share it, whatever the filesystem's
+        timestamp precision: read once; wait, within BIRTH_SETTLE_SECONDS, until the filesystem's own clock
+        (probe_birth) is past every birth read; read again, the same. A file made after that has a later birth time,
+        so a replacement, even one that reuses an inode, never matches. Anything short of that (no birth time, no
+        probe, the bound passed, a change between the reads) reports all three by device, inode and uid alone: an
+        unproved birth, which the test tool publishes and never retires."""
+        from .tmux_socket import LOCK
+        first = self._births(owned, held)
+        found = [*first['directories'], first['lock'], first['socket']]
+        if all(item is not None for item in found):
+            latest = max(item[3:] for item in found)
+            deadline = time.monotonic() + BIRTH_SETTLE_SECONDS
+            while (now := probe_birth(held.directory)) is not None and now <= latest and time.monotonic() < deadline:
+                time.sleep(.002)
+            if now is not None and now > latest and self._births(owned, held) == first:
+                return first
+        return dict(directories=[self._identity(os.fstat(held.directory))],
+                    lock=self._identity(os.stat(LOCK, dir_fd=held.directory, follow_symlinks=False)),
+                    socket=self._identity(os.fstat(owned.socket_fd)))
+
     def packet(self, owned, held) -> bytes:
-        from .tmux_socket import LOCK, process_state
+        from .tmux_socket import process_state
         creator = process_state(os.getpid())
         packet = dict(version=BIRTH_PACKET_VERSION,
                       creator=dict(pid=os.getpid(), start=creator[19] if creator else None),
                       server=dict(pid=owned.pid, start=owned.start),
                       boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(), owner=owned.nonce,
-                      parts=[owned.namespace.folder.name, owned.name],
-                      directories=[self._identity(os.fstat(held.directory))],
-                      lock=self._identity(os.stat(LOCK, dir_fd=held.directory, follow_symlinks=False)),
-                      socket=self._identity(os.fstat(owned.socket_fd)),
+                      parts=[owned.namespace.folder.name, owned.name], **self.identities(owned, held),
                       netns=self._identity(os.stat('/proc/self/ns/net')))
         return (json.dumps(packet, sort_keys=True) + "\n").encode()
 

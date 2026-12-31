@@ -26,7 +26,7 @@ from quarterdeck import drill
 from quarterdeck.ship import ShipError
 from quarterdeck.tmux_socket import HEADER as NAMESPACE_HEADER, OWNER, OwnershipError
 from tests.testrunner import births as birthmod, procs, servers, sessions
-from tests.testrunner.layout import RESULTS, RUN_SOCKETS, Root, identity
+from tests.testrunner.layout import RESULTS, RUN_SOCKETS, Root, born, identity
 
 RUN = '20260101-010101-c3e5'
 NONCE = '0123456789abcdef0123456789abcdef'
@@ -55,6 +55,25 @@ def ended_state(groups=()):
     """A run's recorded state once it has ended: this boot, its runner gone, its step groups empty."""
     pid, start = ended_process()
     return {'boot': procs.boot_id(), 'pid': pid, 'pid_start': start, 'groups': [list(group) for group in groups]}
+
+
+def born_of(path):
+    """The birth identity of the file at ``path``, not followed (layout.born), as the drill reports it."""
+    descriptor = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        found = born(descriptor)
+    finally:
+        os.close(descriptor)
+    assert found is not None, 'this filesystem gives birth times'
+    return found
+
+
+def reused(found):
+    """``found``'s device, inode and uid with a birth time it does not have: what the record of an earlier file holds
+    when a replacement reuses its inode. A stand-in for a filesystem's reuse, which nothing here can force or wait
+    for."""
+    seconds, nanoseconds = found[3:]
+    return [*found[:3], *([seconds, nanoseconds - 1] if nanoseconds else [seconds - 1, 999_999_999])]
 
 
 def listing(path):
@@ -106,8 +125,8 @@ def world(monkeypatch, short_test_folder, *, installed=True):
         def birth(path, endpoint='s', *, server=None, creator=None):
             server = server or ended_process()
             creator = creator or ended_process()
-            return {'parts': [path.name, endpoint], 'directories': [identity(path.lstat())],
-                    'socket': identity((path / endpoint).lstat()), 'lock': identity((path / servers.LOCK).lstat()),
+            return {'parts': [path.name, endpoint], 'directories': [born_of(path)],
+                    'socket': born_of(path / endpoint), 'lock': born_of(path / servers.LOCK),
                     'pid': server[0], 'start': server[1], 'boot': procs.boot_id(), 'owner': NONCE,
                     'creator': {'pid': creator[0], 'start': creator[1]}, 'netns': servers.netns()}
 
@@ -152,8 +171,9 @@ def test_a_dead_drill_server_with_its_published_birth_is_retired_whole(monkeypat
 
 
 @pytest.mark.parametrize('case', ['listening', 'flocked', 'server-live', 'creator-live', 'socket-replaced',
-                                  'lock-replaced', 'unborn-socket', 'unnamed-sibling', 'token', 'holder',
-                                  'other-netns', 'incomplete'])
+                                  'lock-replaced', 'socket-inode-reused', 'lock-inode-reused',
+                                  'namespace-inode-reused', 'older-birth', 'unborn-socket', 'unnamed-sibling', 'token',
+                                  'holder', 'other-netns', 'incomplete'])
 def test_anything_short_of_the_four_facts_holds_and_changes_nothing(monkeypatch, short_test_folder, case):
     with world(monkeypatch, short_test_folder) as w, contextlib_exit() as later:
         path = w.namespace(listen=case == 'listening')
@@ -173,13 +193,29 @@ def test_anything_short_of_the_four_facts_holds_and_changes_nothing(monkeypatch,
             lock = os.open(path / servers.LOCK, os.O_RDONLY)
             later.callback(os.close, lock)
             fcntl.flock(lock, fcntl.LOCK_EX)
-        elif case == 'socket-replaced':
+        elif case in ('socket-replaced', 'socket-inode-reused'):
             (path / 's').unlink()
-            w.namespace()  # a new socket inode at the same name
-        elif case == 'lock-replaced':
+            w.namespace()  # a new socket at the same name, whatever inode the filesystem gives it
+            # The replacement has the recorded socket's inode, never its birth time: the drill reports a birth only
+            # once the filesystem's clock has passed it (BirthReport.identities), which this record skipped.
+            if case == 'socket-inode-reused' or born_of(path / 's') == born['socket']:
+                born['socket'] = reused(born_of(path / 's'))
+                w.publish_births(born)
+        elif case in ('lock-replaced', 'lock-inode-reused'):
             (path / servers.LOCK).unlink()
             (path / servers.LOCK).write_bytes(NAMESPACE_HEADER)
             (path / servers.LOCK).chmod(0o600)
+            if case == 'lock-inode-reused' or born_of(path / servers.LOCK) == born['lock']:
+                born['lock'] = reused(born_of(path / servers.LOCK))
+                w.publish_births(born)
+        elif case == 'namespace-inode-reused':
+            born['directories'] = [reused(born_of(path))]
+            w.publish_births(born)
+        elif case == 'older-birth':  # recorded by device, inode and uid alone, as before birth identities
+            for field in ('socket', 'lock'):
+                born[field] = born[field][:3]
+            born['directories'] = [born['directories'][0][:3]]
+            w.publish_births(born)
         elif case == 'unborn-socket':
             w.namespace(endpoint='s-unborn')
         elif case == 'unnamed-sibling':
@@ -194,6 +230,57 @@ def test_anything_short_of_the_four_facts_holds_and_changes_nothing(monkeypatch,
         outcome = w.retire()
         assert outcome['outcome'] == 'held', outcome
         assert tree(w.folder) == before, 'left byte for byte'
+
+
+def test_an_older_birth_is_held_by_name(monkeypatch, short_test_folder):
+    """A birth recorded by device, inode and uid alone, by an older drill or one that could not prove a birth time, is
+    published but never retired: a replacement that reused an inode would match it."""
+    with world(monkeypatch, short_test_folder) as w:
+        path = w.namespace()
+        born = w.birth(path)
+        born.update(directories=[born['directories'][0][:3]], lock=born['lock'][:3], socket=born['socket'][:3])
+        assert not servers.complete_birth(f'{path.name}/s', born)
+        assert servers.complete_birth(f'{path.name}/s', born, born=False)
+        w.publish_births(born)
+        before = tree(w.folder)
+        held(w.retire(), 'no birth time')
+        assert tree(w.folder) == before
+
+
+def test_ordinary_metadata_changes_keep_a_birth(monkeypatch, short_test_folder):
+    """What a live namespace legitimately goes through after its birth moves no birth identity: the server marks its
+    socket's mode when clients attach, and entries come and go in the namespace folder, changing its times."""
+    with world(monkeypatch, short_test_folder) as w:
+        path = w.namespace()
+        w.publish_births(w.birth(path))
+        (path / 's').chmod(0o700)
+        (path / 'passing').write_bytes(b'')
+        (path / 'passing').unlink()
+        os.utime(path, ns=(1, 1))
+        os.utime(path / servers.LOCK, ns=(1, 1))
+        outcome = w.retire()
+        assert outcome['outcome'] == 'complete', outcome
+        assert not w.folder.exists()
+
+
+def test_a_birth_identity_is_read_from_the_file_itself(short_test_folder):
+    """layout.matches: five values compare the birth time too, three compare device, inode and uid alone, and anything
+    else matches nothing. The birth time is the inode's own, unmoved by a change of mode or times."""
+    with short_test_folder() as temporary:
+        target = Path(temporary) / 'file'
+        target.write_bytes(b'')
+        found = born_of(target)
+        descriptor = os.open(target, os.O_RDONLY)
+        try:
+            assert found[:3] == identity(os.fstat(descriptor))
+            os.chmod(target, 0o640)
+            os.utime(target, ns=(1, 1))
+            assert born(descriptor) == found
+            assert servers.matches(found, descriptor) and servers.matches(found[:3], descriptor)
+            assert not servers.matches(reused(found), descriptor)
+            assert not servers.matches(found[:4], descriptor) and not servers.matches(None, descriptor)
+        finally:
+            os.close(descriptor)
 
 
 @contextmanager
@@ -236,7 +323,7 @@ def test_the_holder_scan_counts_unrelated_unreadable_processes_apart(tmp_path):
 def packet_for(w, path, server, *, creator=None, nonce=NONCE):
     creator = creator or (os.getpid(), procs.start_time(os.getpid()))
     born = w.birth(path, server=server, creator=creator)
-    return dict(version=1, creator={'pid': creator[0], 'start': creator[1]},
+    return dict(version=2, creator={'pid': creator[0], 'start': creator[1]},
                 server={'pid': server[0], 'start': server[1]}, boot=born['boot'], owner=nonce,
                 parts=born['parts'], directories=born['directories'], lock=born['lock'], socket=born['socket'],
                 netns=born['netns'])
@@ -255,8 +342,9 @@ def test_a_reported_birth_is_published_once_and_a_retry_is_the_same(monkeypatch,
         assert w.record()['servers'] == {f'{path.name}/s': birth}
 
 
-@pytest.mark.parametrize('case', ['other-creator', 'unmarked', 'socket-differs', 'lock-differs', 'no-nonce',
-                                  'other-boot', 'conflict', 'bad-parts'])
+@pytest.mark.parametrize('case', ['other-creator', 'unmarked', 'socket-differs', 'lock-differs', 'socket-reborn',
+                                  'lock-reborn', 'namespace-reborn', 'no-nonce', 'other-boot', 'conflict',
+                                  'bad-parts', 'five-in-version-1'])
 def test_a_birth_that_does_not_prove_itself_is_not_published(monkeypatch, short_test_folder, case):
     with world(monkeypatch, short_test_folder, installed=case != 'unmarked') as w, \
             live_process(nonce=NONCE if case != 'no-nonce' else 'f' * 32) as server:
@@ -269,6 +357,13 @@ def test_a_birth_that_does_not_prove_itself_is_not_published(monkeypatch, short_
             packet['socket'] = [packet['socket'][0], packet['socket'][1] + 1, packet['socket'][2]]
         elif case == 'lock-differs':
             packet['lock'] = [packet['lock'][0], packet['lock'][1] + 1, packet['lock'][2]]
+        elif case in ('socket-reborn', 'lock-reborn'):  # the same inode, born at another time
+            field = case.split('-')[0]
+            packet[field] = reused(packet[field])
+        elif case == 'namespace-reborn':
+            packet['directories'] = [reused(packet['directories'][0])]
+        elif case == 'five-in-version-1':  # a birth identity is a version 2 packet's
+            packet['version'] = 1
         elif case == 'other-boot':
             packet['boot'] = 'synthetic-other-boot'
         elif case == 'bad-parts':
@@ -375,8 +470,71 @@ def waits_for_confirmation(tmp_path, monkeypatch, answer):
     packet = json.loads(received[0])
     assert packet['parts'] == ['qd-pt-larch', 's'] and packet['owner'] == NONCE
     assert packet['creator']['pid'] == os.getpid() and packet['server']['pid'] == os.getpid()
-    assert packet['socket'] == identity((tmp_path / 'qd-pt-larch' / 's').lstat())
-    assert packet['lock'] == identity((tmp_path / 'qd-pt-larch' / servers.LOCK).lstat())
+    assert packet['version'] == drill.BIRTH_PACKET_VERSION == 2
+    assert packet['socket'] == born_of(tmp_path / 'qd-pt-larch' / 's')
+    assert packet['lock'] == born_of(tmp_path / 'qd-pt-larch' / servers.LOCK)
+    assert packet['directories'] == [born_of(tmp_path / 'qd-pt-larch')]
+
+
+def identities_of(folder):
+    return {'directories': [identity(folder.lstat())], 'lock': identity((folder / servers.LOCK).lstat()),
+            'socket': identity((folder / 's').lstat())}
+
+
+def test_a_birth_identity_waits_for_the_filesystems_clock_to_pass_it(short_test_folder, monkeypatch):
+    """The drill reports birth identities only once the filesystem's own clock is past every birth it read, so that no
+    later file can share one, whatever the timestamp precision; the files are read again, unchanged."""
+    with short_test_folder() as temporary:
+        folder = Path(temporary) / 'qd-pt-larch'
+        owned, held_locks, descriptors = fake_birth(Path(temporary))
+        latest = max(born_of(path)[3:] for path in (folder, folder / servers.LOCK, folder / 's'))
+        real, seen = drill.probe_birth, []
+
+        def probe(directory):
+            seen.append(directory)
+            return list(latest) if len(seen) < 3 else real(directory)  # the same tick twice, then the clock moves
+
+        monkeypatch.setattr(drill, 'probe_birth', probe)
+        try:
+            found = drill.BirthReport(None).identities(owned, held_locks)
+        finally:
+            for descriptor in descriptors:
+                os.close(descriptor)
+        assert len(seen) >= 3 and seen[0] == held_locks.directory
+        assert found == {'directories': [born_of(folder)], 'lock': born_of(folder / servers.LOCK),
+                         'socket': born_of(folder / 's')}
+        assert sorted(os.listdir(folder)) == [servers.LOCK, 's'], 'the probe leaves nothing'
+
+
+@pytest.mark.parametrize('case', ['no-probe', 'clock-stays', 'changed', 'no-birth-time'])
+def test_an_unproved_birth_is_reported_by_device_inode_and_uid(short_test_folder, monkeypatch, case):
+    """No birth time, no probe, a clock that never passes within the bound, or a file that changed between the two
+    reads: all three files are reported by device, inode and uid alone, a birth the test tool never retires."""
+    with short_test_folder() as temporary:
+        folder = Path(temporary) / 'qd-pt-larch'
+        owned, held_locks, descriptors = fake_birth(Path(temporary))
+        if case == 'no-probe':
+            monkeypatch.setattr(drill, 'probe_birth', lambda directory: None)
+        elif case == 'clock-stays':
+            monkeypatch.setattr(drill, 'probe_birth', lambda directory: [0, 0])
+            monkeypatch.setattr(drill, 'BIRTH_SETTLE_SECONDS', 0.0)
+        elif case == 'changed':
+            real, calls = drill.BirthReport._births, []
+
+            def births(owned, held):
+                found = real(owned, held)
+                calls.append(found)
+                return {**found, 'lock': reused(found['lock'])} if len(calls) == 2 else found
+
+            monkeypatch.setattr(drill.BirthReport, '_births', staticmethod(births))
+        else:
+            monkeypatch.setattr(drill, 'file_birth', lambda descriptor: None)
+        try:
+            found = drill.BirthReport(None).identities(owned, held_locks)
+        finally:
+            for descriptor in descriptors:
+                os.close(descriptor)
+        assert found == identities_of(folder)
 
 
 def test_the_parent_answers_every_packet_and_keeps_each_refusal():

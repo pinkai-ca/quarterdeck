@@ -48,6 +48,59 @@ def identity(info: os.stat_result) -> list:
     return [info.st_dev, info.st_ino, info.st_uid]
 
 
+# -- birth identities: device, inode and uid, and the inode's birth time ------------------------------------------
+# A filesystem may give a freed inode number to the next file made, so device, inode and uid alone cannot tell a file
+# from its replacement. The birth time is set once, when the inode is made, and no later change of mode, owner, times or
+# entries moves it, so a replacement cannot keep it. Read by the kernel's statx on an open descriptor; where the kernel,
+# the C library or the filesystem gives none, there is no birth identity, which proves nothing.
+
+_STATX_INO, _STATX_BTIME, _AT_EMPTY_PATH = 0x100, 0x800, 0x1000
+_statx = None
+
+
+def birth_time(descriptor: int, ino: int) -> list | None:
+    """The birth time of the open file ``descriptor``, [seconds, nanoseconds], or None where none is given or the answer
+    is not for inode ``ino``."""
+    global _statx
+    import ctypes
+    import struct
+    if _statx is None:
+        try:
+            call = ctypes.CDLL(None, use_errno=True).statx
+        except (OSError, AttributeError):
+            return None
+        call.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p)
+        call.restype = ctypes.c_int
+        _statx = call
+    buffer = ctypes.create_string_buffer(256)  # struct statx: mask at 0, ino at 32, btime (s64, u32) at 80
+    if _statx(descriptor, b'', _AT_EMPTY_PATH, _STATX_INO | _STATX_BTIME, buffer) != 0:
+        return None
+    mask, = struct.unpack_from('=I', buffer, 0)
+    found, = struct.unpack_from('=Q', buffer, 32)
+    seconds, nanoseconds = struct.unpack_from('=qI', buffer, 80)
+    if mask & (_STATX_INO | _STATX_BTIME) != _STATX_INO | _STATX_BTIME or found != ino:
+        return None
+    return [seconds, nanoseconds]
+
+
+def born(descriptor: int) -> list | None:
+    """The birth identity of the open file ``descriptor``: [device, inode, uid, birth seconds, birth nanoseconds], or
+    None where its birth time cannot be read."""
+    info = os.fstat(descriptor)
+    when = birth_time(descriptor, info.st_ino)
+    return None if when is None else [*identity(info), *when]
+
+
+def matches(recorded, descriptor: int) -> bool:
+    """Whether the open file ``descriptor`` is the recorded one: by its birth identity where five values are recorded,
+    and by device, inode and uid alone where an older record holds three. Anything else matches nothing."""
+    if isinstance(recorded, (list, tuple)) and len(recorded) == 5:
+        return born(descriptor) == list(recorded)
+    if isinstance(recorded, (list, tuple)) and len(recorded) == 3:
+        return identity(os.fstat(descriptor)) == list(recorded)
+    return False
+
+
 def private_directory(info: os.stat_result, where, device=None) -> None:
     if not stat.S_ISDIR(info.st_mode):
         raise Refused(f'{where} is not a directory (a link or a file stands there); nothing touched')
