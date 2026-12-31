@@ -281,25 +281,49 @@ def test_alarm_once_until_recovery_including_service_restart(world):
     assert low in world.advance()
     first, = svc.store.all()
     assert (first.sender, first.to, first.kind, first.body) == (post.SHIP, 'systems', 'report', low)
+    world.count = 108
+    assert '20 estimated free' in world.advance()
     world.count = 110
     assert '18 estimated free' in world.advance()
+    world.count = 103
+    assert '25 estimated free' in world.advance()
+    filed, = svc.store.all()
+    assert filed.id == first.id and filed.body == low
+    assert alarms.load(svc.runtime, post.SHIP, 'inotify')['body'].endswith('25 estimated free')
+    world.restart()
+    world.count = 99
+    assert '29 estimated free' in world.advance()
+    assert [m.id for m in svc.store.all()] == [first.id]
+    assert alarms.load(svc.runtime, post.SHIP, 'inotify')['key'] == 'low'
     world.restart()
     world.count = None
     line = world.advance()
     assert 'unknown' not in line
-    assert low in line
+    assert '29 estimated free' in line
     assert pressure.unknown_text(svc.runtime) == pressure.UNKNOWN_TEXT
     assert alarms.load(svc.runtime, post.SHIP, 'inotify')['key'] == 'low'
     world.count = 140
     assert '0 estimated free' in world.advance()
     assert [m.id for m in svc.store.all()] == [first.id]
-    world.count = 108
+    world.count = 98
     assert 'inotify' not in world.advance()
     assert pressure.unknown_text(svc.runtime) is None
     assert alarms.load(svc.runtime, post.SHIP, 'inotify')['key'] is None
     world.count = 109
     assert low in world.advance()
     assert len({m.id for m in svc.store.all()}) == 2
+
+
+def test_middle_range_without_a_previous_low_stays_quiet(world):
+    world.count = 108
+    assert 'inotify' not in world.advance()
+    world.count = 99
+    assert 'inotify' not in world.advance()
+    assert not world.service.store.all()
+    assert alarms.load(world.service.runtime, post.SHIP, 'inotify')['key'] is None
+    world.count = 109
+    assert '19 estimated free' in world.advance()
+    assert len(world.service.store.all()) == 1
 
 
 def test_unknown_with_no_episode_publishes_nothing(world):
@@ -322,17 +346,29 @@ def test_unknown_with_no_episode_publishes_nothing(world):
     assert pressure.unknown_text(world.service.runtime) is None
 
 
-def test_one_reserve_warns_at_105_and_clears_at_104(world):
+def test_one_reserve_holds_through_104_and_clears_at_94(world):
     world.count = pressure.Reading(0, 4)
     assert 'inotify' not in world.advance()
+    world.count = pressure.Reading(104, 4)
+    assert 'inotify' not in world.advance()
+    assert not world.service.store.all()
     world.count = pressure.Reading(105, 4)
     line = world.advance()
     assert '105 descriptors observed, 4 processes unreadable' in line
     assert '19 estimated free' in line
-    low = world.count
+    first, = world.service.store.all()
     world.count = pressure.Reading(104, 4)
-    assert low.unreadable == world.count.unreadable == 4
+    line = world.advance()
+    assert '104 descriptors observed, 4 processes unreadable' in line
+    assert '20 estimated free' in line
+    assert [m.id for m in world.service.store.all()] == [first.id]
+    world.count = pressure.Reading(95, 4)
+    assert '29 estimated free' in world.advance()
+    assert [m.id for m in world.service.store.all()] == [first.id]
+    world.count = pressure.Reading(94, 4)
     assert 'inotify' not in world.advance()
+    assert [m.id for m in world.service.store.all()] == [first.id]
+    assert alarms.load(world.service.runtime, post.SHIP, 'inotify')['key'] is None
 
 
 def test_saved_detail_reaches_status_through_the_real_readers(tmp_path, monkeypatch):
@@ -407,11 +443,52 @@ def test_saved_detail_reaches_status_through_the_real_readers(tmp_path, monkeypa
         state.count = pressure.Reading(104, 4)
         state.now += pressure.PERIOD
         svc.inotify_headroom()
+        held = watch.status_reading(ship, SimpleNamespace())
+        held_notice = 'inotify 104 descriptors observed, 4 processes unreadable, limit 128, 20 estimated free'
+        assert 'inotify_headroom' not in held
+        assert held_notice in held['facts'].operational_notices
+        assert held_notice in held['facts'].line()
+        assert len(svc.store.all()) == 1
+
+        state.count = pressure.Reading(94, 4)
+        state.now += pressure.PERIOD
+        svc.inotify_headroom()
         recovered = watch.status_reading(ship, SimpleNamespace())
         assert 'inotify_headroom' not in recovered
         assert 'inotify' not in recovered['facts'].line()
     finally:
         lock.close()
+
+
+def test_unreadable_journal_preserves_unknown(world, monkeypatch):
+    world.count = 109
+    assert '19 estimated free' in world.advance()
+    ids = [m.id for m in world.service.store.all()]
+
+    def broken(*args, **kwargs):
+        raise alarms.JournalError('alarm journal unreadable; reports held')
+
+    monkeypatch.setattr(alarms, 'load', broken)
+    world.count = None
+    line = world.advance()
+    assert pressure.unknown_text(world.service.runtime) == pressure.UNKNOWN_TEXT
+    assert '19 estimated free' in line
+    assert pressure.UNKNOWN_TEXT not in line
+    assert [m.id for m in world.service.store.all()] == ids
+    world.count = 110
+    with pytest.raises(alarms.JournalError):
+        world.advance()
+    assert world.service.inotify_monitor.pending is True
+    assert [m.id for m in world.service.store.all()] == ids
+    world.restart()
+    world.count = None
+    world.advance()
+    assert pressure.unknown_text(world.service.runtime) == pressure.UNKNOWN_TEXT
+    assert [m.id for m in world.service.store.all()] == ids
+    world.count = 103
+    assert 'inotify' not in world.advance()
+    assert world.service.inotify_monitor.pending is False
+    assert [m.id for m in world.service.store.all()] == ids
 
 
 def test_only_a_slow_pass_counts_and_renewal_uses_the_saved_reading(world):

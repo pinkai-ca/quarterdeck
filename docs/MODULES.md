@@ -244,7 +244,7 @@ The modules that the framework table does not list, the module of each part amon
 | `stalled_turn.py` | a person's seat whose open turn has had no new step for `[ship] stalled_turn` with its inbox watch off: the service's kept fact of turn progress, dated by the reader's own last measured step where it gives one (Claude's `claude.Progress`) and by the digest of the turn's state otherwise, marked unread from a failed reading, the status line's words and the one alarm report, which starts nothing; a turn whose open call is its program's question to its person reads as waiting on that person, never as stalled (the status line's needs-a-person words, the screen read second, a contradiction reported in words of its own) |
 | `post.py` | Post: orders, reports, questions, answers and acknowledgments as immutable files; the store, the inbox, the attempts and the watch. The delivery duty can share candidate history while a complete same-pass inventory remains covered. |
 | `file_watch.py` | current watch fallback evidence and fixed diagnostics for private status |
-| `inotify_pressure.py` | bounded inotify limit and descriptor readings, headroom with one reserved instance per unreadable process, and the Systems alarm |
+| `inotify_pressure.py` | bounded inotify limit and descriptor readings, headroom with one reserved instance per unreadable process, a warning held until thirty estimated free, and the Systems alarm |
 | `post_append.py` | watches one local filing and verifies its inbox and delivery reads against the last complete store inventory |
 | `post_index.py` | disposable metadata index for exact post references and recipient inboxes |
 | `post_lookup.py` | optional bounded candidate reads for ordinary reply references and threads |

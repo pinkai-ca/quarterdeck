@@ -31,6 +31,7 @@ def read_limit(path=LIMIT):
 
 
 MARGIN = 20
+CLEAR = 30
 PERIOD = 180
 NOTICE = 'inotify-headroom.json'
 DETAIL = 'inotify-reading.json'
@@ -252,7 +253,11 @@ def attach(reading, runtime):
 
 
 class Monitor:
-    """Keep a low episode through unknown readings. An unknown reading with no episode stays off the status line."""
+    """Keep a low episode from under 20 free until 30 are free, and through an unknown reading.
+
+    A reading from 20 through 29 publishes nothing unless an episode is already open.
+    An unknown reading with no episode stays off the status line.
+    """
 
     def __init__(self, *, clock=time.monotonic):
         self.clock = clock
@@ -281,6 +286,20 @@ class Monitor:
             return body
         return None
 
+    def _remember(self, service):
+        """Store the latest low sentence. The Systems report keeps the first one.
+
+        ``alarms.notify`` leaves the journal body alone when the key is unchanged,
+        and its own save would overwrite a body written before it returns.
+        """
+        from . import alarms, post
+
+        prior = alarms.load(service.runtime, post.SHIP, 'inotify')
+        if prior.get('key') != 'low' or prior.get('body') == self.text:
+            return
+        prior['body'] = self.text
+        alarms.save(service.runtime, post.SHIP, 'inotify', prior)
+
     def step(self, service):
         from . import alarms, operational_notices, post
 
@@ -305,13 +324,26 @@ class Monitor:
                     self.text = None
             else:
                 self._unknown = False
-                self._hold_notice = False
                 parts = _coerce(reading)
-                if free < MARGIN:
-                    self.key = 'low'
-                    self.text = notice_text(parts.observed, parts.unreadable, limit, free)
-                else:
+                sentence = notice_text(parts.observed, parts.unreadable, limit, free)
+                if free >= CLEAR:
+                    self._hold_notice = False
                     self.key = self.text = None
+                elif free < MARGIN:
+                    self._hold_notice = False
+                    self.key = 'low'
+                    self.text = sentence
+                else:
+                    standing = self._standing_low(service)
+                    if standing is _KEEP:
+                        self._hold_notice = True
+                    elif standing is not None:
+                        self._hold_notice = False
+                        self.key = 'low'
+                        self.text = sentence
+                    else:
+                        self._hold_notice = False
+                        self.key = self.text = None
             self.pending = True
         elif now < self.refresh_at:
             return
@@ -331,11 +363,21 @@ class Monitor:
             if self.pending:
                 # The ship is the subject. An explicit audience and no human flag keep a low episode Systems-only.
                 # Unknown notifies with no audience, so a new episode does not open and an open one stays.
-                if self._unknown:
-                    alarms.notify(service, post.SHIP, None, alarms.UNKNOWN, None, channel='inotify', up=[])
+                # An unreadable journal is not a closed episode: leave it, and leave the unknown record, alone.
+                if self._hold_notice:
+                    self.pending = False
+                elif self._unknown:
+                    try:
+                        alarms.notify(service, post.SHIP, None, alarms.UNKNOWN, None, channel='inotify', up=[])
+                    except alarms.JournalError:
+                        pass
+                    else:
+                        self.pending = False
                 else:
                     recipients = alarms.systems(service, dormant=True) if self.key == 'low' else []
                     alarms.notify(service, post.SHIP, None, self.key, self.text, channel='inotify', up=recipients)
-                self.pending = False
+                    if self.key == 'low' and isinstance(self.text, str):
+                        self._remember(service)
+                    self.pending = False
         if self.text is None and not self._hold_notice:
             self.refresh_at = self.sample_at
