@@ -101,12 +101,9 @@ def crew_working_holds(screen, version) -> bool:
 
 
 def crew_turn_holds(screen, version) -> bool:
-    """Whether a crew seat's screen of this release defers to its record's open turn before anything is typed: the
-    plain composer of 0.180.0 (type Screen, never a FramedScreen or another capture), its box read or unread, and
-    whatever working sign the frame shows. A frame can miss the working sign while the turn runs, and a delivery pasted
-    on such a frame was left in the box; so the record is read first (law: record-first) and the screen second
-    (Door.record_turn_holds)."""
-    return version == BACKGROUND_180_VERSION and type(screen) is Screen
+    """Every crew capture on 0.180.0 can miss the working sign, including a framed composer.
+    Door.record_turn_holds checks the launch's open turn before a paste (law: record-first)."""
+    return version == BACKGROUND_180_VERSION and isinstance(screen, Screen)
 
 
 @dataclass(frozen=True)

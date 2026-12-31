@@ -1,7 +1,7 @@
-"""The door reads the crew's plain 0.180.0 record before its screen.
+"""The door reads the crew's 0.180.0 record before every screen layout.
 
 One frame can miss the working sign while a turn runs, and a delivery pasted on such a frame was left in the box. So
-for that release's plain screen (capabilities.crew_turn_hold), a reading that would admit is held for time as
+for every screen of that release (capabilities.crew_turn_hold), a reading that would admit is held for time as
 'working, program does not queue', with the diagnostic RECORD_TURN, when the seat's retained record, joined to this
 very launch, shows a turn open by the program's own reader (task_started with no task_complete or turn_aborted after
 it) and that turn is this launch's: on a launch that resumed nothing, the record began at or after the launch; on a
@@ -10,7 +10,7 @@ resumed launch, Codex's own reader names the instant of the task_started that op
 (Door.record_turn_holds). Nothing is pasted, and the service retries after the turn. A closed or aborted turn, a record
 that cannot be read, a record joined to another launch, a fresh launch's record begun before it, a resumed launch's
 turn left open from before it or whose start carried no time, and a changing record keep the screen route as before.
-Named holds come first; a person's session, hands, the framed composer, other releases and other programs are
+Named holds come first. A person's session, hands, other releases and other programs are
 unchanged. Generated layouts and records on test_codex_crew_composer's stand-in pane; no live data.
 """
 
@@ -23,8 +23,8 @@ import pytest
 from quarterdeck import post
 from quarterdeck.door import RECORD_TURN, Door
 from quarterdeck.harness import capabilities
-from quarterdeck.harness.codex import FramedScreen
-from quarterdeck.harness.codex_screen_forms import crew_turn_holds
+from quarterdeck.harness.codex import FramedScreen, PLACEHOLDER, UNFRAMED_FOOTER
+from quarterdeck.harness.codex_screen_forms import BackgroundCapture, FramedRestCapture, PlainRestCapture, crew_turn_holds
 from quarterdeck.harness.types import Screen
 
 from .test_codex_crew_composer import INLINE, FOLDED, plain, setup  # noqa: F401
@@ -93,6 +93,69 @@ def screen_route(seat, monkeypatch):
 def typed_as_before(seat, live):
     delivery = Door(seat).deliver(INLINE, confirm=False)
     assert live['pasted'] == 1 and delivery.result != 'withheld', str(delivery)
+
+
+@pytest.fixture
+def framed(plain):
+    """Keep the launch, record and paste stand-in. Draw a 120 by 30 framed composer through the real reader."""
+    svc, seat, live, record = plain
+    live['pane'] = replace(live['pane'], width=120, height=30)
+    rule = '─' * 120
+
+    def capture(*args, **kwargs):
+        rows = [''] * 25 + [rule, '› ' + (live['box'] or PLACEHOLDER), rule,
+                            '  GPT-6.3 Astra high · /generated/workspace', UNFRAMED_FOOTER]
+        return '\n'.join(rows) + '\n'
+
+    svc.tmux.capture = capture
+    shown = Door(seat).screen()
+    assert isinstance(shown, FramedScreen) and shown.frame_width == 120 and len(shown.text.splitlines()) == 30
+    assert shown.box == '' and shown.working is False
+    return plain
+
+
+@pytest.mark.parametrize('resume', [False, True])
+@pytest.mark.parametrize('speed', [None, 'fast', 'now'])
+def test_framed_open_turn_holds_before_paste_then_delivers_once_closed(framed, resume, speed):
+    svc, seat, live, record = framed
+    if resume:
+        resumed(seat)
+        predating(seat, record)
+    turn_of_this_launch(record)
+    payload = 'synthetic delivery'
+    held_on_the_record(seat, live, payload, speed)
+    end_turn(record)
+    delivery = Door(seat).deliver(payload, speed=speed, confirm=False)
+    assert delivery.result == 'typed' and live['pasted'] == live['submitted'] == 1
+
+
+def test_framed_turn_opening_between_admission_and_final_capture_stops_the_paste(framed):
+    svc, seat, live, record = framed
+
+    def after_admission():
+        turn_of_this_launch(record)
+        return True
+
+    delivery = Door(seat).deliver('synthetic delivery', confirm=False, verify=after_admission)
+    assert delivery.result == 'withheld' and RECORD_TURN in delivery.detail
+    assert live['pasted'] == live['submitted'] == 0
+
+
+@pytest.mark.parametrize('case', ['unreadable', 'missing-witness', 'before-resume'])
+def test_framed_unproved_open_turn_keeps_the_screen_route(framed, case, monkeypatch):
+    svc, seat, live, record = framed
+    if case == 'before-resume':
+        resumed(seat)
+        turn_started(record, at=launch_when(seat) - timedelta(minutes=1))
+    else:
+        turn_of_this_launch(record)
+        if case == 'missing-witness':
+            monkeypatch.setattr(Door, 'closed_witness', lambda self: None)
+        else:
+            def unreadable(*args, **kwargs):
+                raise OSError('generated: unreadable')
+            monkeypatch.setattr(type(seat.harness), 'state', unreadable)
+    screen_route(seat, monkeypatch)
 
 
 @pytest.mark.parametrize('speed', [None, 'fast', 'now'])
@@ -406,13 +469,15 @@ def test_another_release_keeps_its_readings(plain):
     assert not Door(seat).record_turn_holds(Screen('generated', box='', working=False))
 
 
-def test_the_policy_is_the_plain_screen_of_that_release_alone():
+def test_the_record_policy_covers_every_capture_of_that_release_alone():
     idle, unread, working = (Screen('generated', box=''), Screen('generated', box=None),
                              Screen('generated', box='', working=True))
     framed = FramedScreen('generated', box='', working=False, frame_width=318, shown_model='generated')
-    assert all(crew_turn_holds(screen, '0.180.0') for screen in (idle, unread, working))
-    assert not crew_turn_holds(framed, '0.180.0')
-    assert not crew_turn_holds(idle, '0.177.1') and not crew_turn_holds(idle, '0.178.0')
+    for screen in (idle, unread, working, framed, PlainRestCapture(**vars(idle)),
+                   FramedRestCapture(**vars(framed)), BackgroundCapture(**vars(framed))):
+        assert crew_turn_holds(screen, '0.180.0')
+        assert not crew_turn_holds(screen, '0.177.1') and not crew_turn_holds(screen, '0.178.0')
+    assert not crew_turn_holds(None, '0.180.0')
 
 
 @pytest.mark.parametrize('harness, version', [('codex', '0.177.1'), ('codex', '0.178.0'), ('claude', '0.180.0'),
