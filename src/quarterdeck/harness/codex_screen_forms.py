@@ -340,23 +340,26 @@ def _crew_box(rows, raw):
 
 # The editor's cursor row after an inline message whose last line fills the plain box, measured at 318 by 71 on
 # 30 Dec 2026: that line is the prefix and exactly the box's 315 columns (317 cells) with one cell of padding, and the
-# row under it is the whole width in spaces, the cursor's own row, which the message does not contain.
-CREW_180_WIDTH = 318
-CREW_180_FULL_ROW = 317  # the two-cell prefix and the box's 315 columns (CodexHarness.box_columns(318))
+# row under it is the whole width in spaces, the cursor's own row, which the message does not contain. The first
+# draft showed the same form at both crew sizes on 31 Dec 2026 (318 by 71 and 319 by 77, the box's 315 and 316
+# columns), so first_composer passes its pane's width; the later plain reading stays at 318 alone.
+CREW_180_WIDTH = 318  # the full line is the two-cell prefix and the box's columns, WIDTH less three: 317 cells here
 
 
-def _crew_final_edge(raw, start, box):
+def _crew_final_edge(raw, start, box, width=CREW_180_WIDTH):
     """BOX without the cursor row that follows a full final line, in exactly the measured form; BOX unchanged in every
-    other case. The full line must be the prefix and 315 columns with exactly one padding space; the row after it,
-    the box's last, must be exactly CREW_180_WIDTH spaces. Nothing is trimmed or compared loosely: a shorter or longer
-    line, other padding, or another blank row keeps the box as it is, so the comparison decides as before."""
+    other case. The full line must be the prefix and the box's columns (WIDTH less three) with exactly one padding
+    space; the row after it, the box's last, must be exactly WIDTH spaces. WIDTH is one of the measured crew widths:
+    318 for the later plain reading, the pane's for the first draft; each caller has fixed its geometry. Nothing is
+    trimmed or compared loosely: a shorter or longer line, other padding, or another blank row keeps the box as it is,
+    so the comparison decides as before."""
     lines = box.split('\n')
     last = start + len(lines) - 1
-    if len(lines) < 2 or last >= len(raw) or raw[last] != ' ' * CREW_180_WIDTH:
+    if len(lines) < 2 or last >= len(raw) or raw[last] != ' ' * width:
         return box
     full = raw[last - 1]
-    if (_crew_cells(full) != CREW_180_WIDTH or not full.endswith(' ') or full.endswith('  ')
-            or _crew_cells(full[:-1]) != CREW_180_FULL_ROW):
+    if (_crew_cells(full) != width or not full.endswith(' ') or full.endswith('  ')
+            or _crew_cells(full[:-1]) != width - 1):
         return box
     return '\n'.join(lines[:-1])
 
@@ -566,8 +569,12 @@ def first_launch(launch, argv, home, pane):
 
 def first_composer(screen, pane, payload):
     """The plain initial rest and, only during its own delivery, the draft replacing it.
-    The initial captures establish the shortcut and total width. The right field and the
-    movement of history on paste are inferred from later composers and the editor source."""
+    The initial captures establish the shortcut and total width. The first drafts measured at
+    both crew sizes (31 Dec 2026) establish the draft: the 19-cell row and its gaps move up
+    with the prompt while the display above stays, the right field stays without shortcuts,
+    a wrapped body shows its rows, and a body that fills the box shows that row with one cell
+    of padding and then the cursor's own row of spaces, which the box leaves out
+    (_crew_final_edge) before the ordinary comparison."""
     from .codex import PLACEHOLDER, UNFRAMED_FOOTER
     if (type(screen) is not Screen or screen.box is not None or screen.working is not None
             or screen.unknown is not None or screen.interruption is not None or screen.starting
@@ -608,6 +615,10 @@ def first_composer(screen, pane, payload):
             return None
     elif start == end:
         return None
+    elif end - 2 > start and raw[end - 2].startswith('  '):
+        # The measured form only: the cursor row after a full final body row, indented two, below the prompt. A full
+        # prompt row alone above a blank is unmeasured here and keeps its box.
+        box = _crew_final_edge(raw, start, box, width)
     return box, (rows[start - 3], rows[-2], right)
 
 

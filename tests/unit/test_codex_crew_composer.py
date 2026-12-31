@@ -1232,3 +1232,164 @@ def test_private_start_bound_and_prepared_probe_order(initial, monkeypatch, jail
     assert reading.open and not reading.unread and d.first_capture
     assert d.deliver(text, proof=proof).result == 'pending'
     assert live['pasted'] == live['submitted'] == 1 and not d.unread and not d.unseen
+
+
+# The first draft as measured on 31 Dec 2026 at both crew sizes, one paste of each form, its rows generated here from
+# the saved captures' structure alone (classes, cells and padding; no text of theirs): a banner of three indented rows
+# and a seventeen-row block far above, the 19-cell row three rows above the prompt, and the editor at the bottom.
+# A body that wraps shows its two rows (314 and 53 cells); a body that fills the box (its columns, the width less
+# three) shows that row with one cell of padding and then the cursor's own row of spaces, before the ordinary blank.
+FIRST_HEAD = 'qd > ' + 'h' * 46  # the measured 53-cell prompt row
+FIRST_WRAP = [' '.join(['a' * 12] * 24) + ' bb', ' '.join(['c' * 8] * 6)]  # 314 and 53 cells; 'c' * 8 cannot fit
+FIRST_BANNER = [(2, 28), (5, 68), (2, 24)]  # each row's indent and its cells, indent included
+FIRST_BLOCK = [(154, 159), (151, 168), (149, 171), (149, 172), (145, 173), (144, 173), (143, 174), (143, 175),
+               (143, 175), (143, 176), (145, 175), (145, 175), (145, 174), (146, 171), (147, 169), (150, 168),
+               (158, 166)]
+FIRST_BLOCK_TOP = {71: 27, 77: 30}  # its first row, counted from zero
+assert [len(row) for row in FIRST_WRAP] == [314, 53]
+
+
+def first_full(width):
+    body = ' '.join(['abcdefg'] * 39) + ' ' + 'wxyz'[:width - 315]  # the box's columns exactly
+    assert len(body) == width - 3
+    return body
+
+
+def measured_first(size, box_rows=None, changes=None):
+    """The measured first screen at SIZE: the rest, or the draft whose editor rows are BOX_ROWS (unpadded)."""
+    width, height = size
+    rows = [' '] * height
+    rows[1:4] = [' ' * indent + 'b' * (cells - indent) for indent, cells in FIRST_BANNER]
+    top = FIRST_BLOCK_TOP[height]
+    rows[top:top + len(FIRST_BLOCK)] = [' ' * indent + 'm' * (cells - indent) for indent, cells in FIRST_BLOCK]
+    end = start = height - 4
+    if box_rows is None:
+        rows[end] = '› ' + PLACEHOLDER
+    else:
+        start = end - len(box_rows)
+        rows[start:end + 1] = [*box_rows, '']
+    rows[start - 3] = INITIAL
+    rows[-2] = FIRST_STATUS
+    rows[-1] = ('' if box_rows else UNFRAMED_FOOTER).ljust(width - 25) + RIGHT
+    for at in range(start - 1, height - 1):
+        rows[at] = rows[at].ljust(width)
+    for at, text in (changes or {}).items():
+        rows[at] = text
+    return '\n'.join(rows) + '\n'
+
+
+def first_read(size, box_rows, payload):
+    from types import SimpleNamespace
+    from quarterdeck.harness import codex_screen_forms as forms
+    width, height = size
+    return forms.first_composer(Screen(measured_first(size, box_rows), None),
+                                SimpleNamespace(width=width, height=height), payload)
+
+
+def first_matches(payload, box, width):
+    from quarterdeck.harness.codex import CodexHarness
+    return CodexHarness().box(payload).matches(box, width - 3)
+
+
+@pytest.mark.parametrize('size', [(318, 71), (319, 77)], ids=['318x71', '319x77'])
+@pytest.mark.parametrize('form', ['wrap', 'full'])
+def test_first_draft_measured_forms_read_and_match(size, form):
+    width, height = size
+    assert first_read(size, None, None)[0] == ''  # the measured rest
+    body_rows = FIRST_WRAP if form == 'wrap' else [first_full(width)]
+    payload = FIRST_HEAD + '\n' + ' '.join(body_rows) + '\n'
+    shown = ['› ' + FIRST_HEAD, *['  ' + row for row in body_rows], *([''] if form == 'full' else [])]
+    screen = measured_first(size, shown).removesuffix('\n').split('\n')
+    assert screen[-8].strip() == '' and screen[-9] == ' ' and screen[-10] == INITIAL  # the group moved to -10..-8
+    assert screen[-7].startswith('› ') and len(screen[-7].rstrip(' ')) == 53
+    if form == 'full':
+        assert len(screen[-6]) == width and screen[-6] == '  ' + first_full(width) + ' '
+        assert screen[-5] == screen[-4] == ' ' * width
+    box, chrome = first_read(size, shown, payload)
+    assert len(box.split('\n')) == 1 + len(body_rows), 'only the one cursor row after a full final line goes'
+    assert first_matches(payload, box, width)
+    assert chrome == (INITIAL, FIRST_STATUS, RIGHT)
+
+
+@pytest.mark.parametrize('size', [(318, 71), (319, 77)], ids=['318x71', '319x77'])
+@pytest.mark.parametrize('case', ['short', 'no-pad', 'short-cursor', 'two-blank', 'changed', 'wrap-cursor',
+                                  'interior-missing'])
+def test_first_draft_cursor_row_is_taken_only_in_the_measured_form(size, case):
+    width, height = size
+    full = first_full(width)
+    body, rows = full, ['› ' + FIRST_HEAD, '  ' + full, '']
+    if case == 'short':
+        body = full[:-1]
+        rows[1] = '  ' + body
+    elif case == 'no-pad':
+        body = full + 'q'
+        rows[1] = '  ' + body
+    elif case == 'two-blank':
+        rows.append('')
+    elif case == 'changed':
+        rows[1] = '  ' + full[:100] + 'Z' + full[101:]
+    elif case == 'wrap-cursor':
+        body, rows = ' '.join(FIRST_WRAP), ['› ' + FIRST_HEAD, *['  ' + row for row in FIRST_WRAP], '']
+    elif case == 'interior-missing':
+        body, rows = full + '\nqd > generated footer', ['› ' + FIRST_HEAD, '  ' + full, '  qd > generated footer']
+    payload = FIRST_HEAD + '\n' + body + '\n'
+    if case == 'short-cursor':
+        found = first_read(size, rows, payload)
+        assert found is not None
+        text = measured_first(size, rows, {height - 5: ' ' * (width - 1)})
+        from types import SimpleNamespace
+        from quarterdeck.harness import codex_screen_forms as forms
+        assert forms.first_composer(Screen(text, None), SimpleNamespace(width=width, height=height), payload) is None
+        return
+    found = first_read(size, rows, payload)
+    assert found is not None, 'the reader still reads the draft; only the comparison decides'
+    assert not first_matches(payload, found[0], width)
+
+
+@pytest.mark.parametrize('size', [(318, 71), (319, 77)], ids=['318x71', '319x77'])
+def test_first_draft_interior_full_line_keeps_its_ordinary_blank_row(size):
+    width, height = size
+    full = first_full(width)
+    payload = FIRST_HEAD + '\n' + full + '\nqd > generated footer\n'
+    rows = ['› ' + FIRST_HEAD, '  ' + full, '', '  qd > generated footer']
+    box, _ = first_read(size, rows, payload)
+    assert len(box.split('\n')) == 4 and first_matches(payload, box, width)
+
+
+@pytest.mark.parametrize('size', [(318, 71), (319, 77)], ids=['318x71', '319x77'])
+def test_first_draft_fold_and_other_widths_are_not_the_cursor_rule(size):
+    from quarterdeck.harness import codex_screen_forms as forms
+    width, height = size
+    payload = FIRST_HEAD + '\n' + 'x' * 1000 + '\n'
+    chip = f'› [Pasted Content {len(payload)} chars]'
+    assert first_read(size, [chip], payload) is None  # a chip stands at the prompt's own row, never above it
+    text = measured_first(size, None, {height - 4: chip.ljust(width), height - 1: ' ' * (width - 25) + RIGHT})
+    from types import SimpleNamespace
+    found = forms.first_composer(Screen(text, None), SimpleNamespace(width=width, height=height), payload)
+    assert found[0] == chip[2:].ljust(width - 2), 'the fold proves its count alone, unchanged'
+    rows = measured_first(size, ['› ' + FIRST_HEAD, '  ' + first_full(width), '']).removesuffix('\n').split('\n')
+    start = height - 7
+    box = '\n'.join(row[2:] for row in rows[start:height - 4])
+    assert forms._crew_final_edge(rows, start, box, width) == box.rsplit('\n', 1)[0]
+    assert forms._crew_final_edge(rows, start, box, width + 2) == box  # an unmeasured width
+    if width == 319:  # the later plain reading's own width stays 318 alone
+        assert forms._crew_final_edge(rows, start, box) == box
+
+
+@pytest.mark.parametrize('size', [(318, 71), (319, 77)], ids=['318x71', '319x77'])
+def test_first_draft_full_prompt_alone_is_unmeasured(size):
+    """A message of one line that fills the prompt row, then a blank: never measured in the first draft, so the box
+    keeps that row and the comparison refuses it. The later plain reading's own helper is unchanged at 318."""
+    from quarterdeck.harness import codex_screen_forms as forms
+    width, height = size
+    header = 'qd > ' + 'p' * (width - 8)  # the prompt row is the mark, a space and the box's columns
+    payload = header + '\n'
+    rows = ['› ' + header, '']
+    box, _ = first_read(size, rows, payload)
+    assert len(box.split('\n')) == 2 and not first_matches(payload, box, width)
+    screen = measured_first(size, rows).removesuffix('\n').split('\n')
+    start = height - 6
+    kept = '\n'.join(row[2:] for row in screen[start:height - 4])
+    assert box == kept
+    if width == 318:  # the later helper, called as the later reading calls it, still takes this row as before
+        assert forms._crew_final_edge(screen, start, kept) == kept.rsplit('\n', 1)[0]
