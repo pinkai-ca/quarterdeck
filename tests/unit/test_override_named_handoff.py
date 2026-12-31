@@ -1,6 +1,6 @@
 """A counted reply outlives its delivery hold's expiry; a systems seat's stop for a fresh start names its reply.
 
-Worker8's sequence of 31 Dec 08:44 to 08:58, on the Codex stand-in of test_counted_stop_recovery:
+The sequence, on the Codex stand-in of test_counted_stop_recovery:
 - an earlier self-handoff of the same launch, never attempted;
 - the threshold request and its counted reply, with the clearance, in one closed turn;
 - the clearance waiting on a screen the ship cannot read;
@@ -37,12 +37,12 @@ from .test_record_size_refusal import reported, staged  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
-UNREAD = 'synthetic unread form'  # a screen whose form is not read at all, as Codex 0.180.0's was at the crew size
+UNREAD = 'synthetic unread form'  # a screen whose form is not read at all
 FOR_FRESH = 'fresh on its handoff after the refresh was refused (screen unread)'
 
 
 def old_incoming(runtime, store, name, request):
-    """compaction.incoming as f0d8ee8d read it: posts held for the successor left out only while the hold holds."""
+    """compaction.incoming as it read before this change: held posts left out only while the hold holds."""
     excluded = {post.Message.from_json(request).id}
     data = compaction.load(runtime, name)
     if data and data.get('reserved'):
@@ -65,7 +65,7 @@ def unchanged_turn(r, reply, report):
 
 
 def until_expiry(r, monkeypatch):
-    """Worker8 from 08:44 to 08:54:35: the earlier self-handoff, the counted reply and clearance, the wait on an unread
+    """The sequence up to the expiry: the earlier self-handoff, the counted reply and clearance, the wait on an unread
     screen, then the hold's own expiry with no start taking it. Returns what the rest of the sequence reads."""
     runtime = r.ship.runtime
     store = post.Store(runtime)
@@ -74,7 +74,7 @@ def until_expiry(r, monkeypatch):
     report = next(m for m in store.replies(order) if (m.kind, m.sender, m.to) == ('report', 'worker', post.SHIP))
     r.live['text'] = ''
     r.live['screens'] = [Screen('synthetic', '', working=None, unknown=UNREAD)]
-    compaction.tick(r.seat)  # 08:46: the clearance arms on the unread screen and waits within the hold
+    compaction.tick(r.seat)  # the clearance arms on the unread screen and waits within the hold
     data = compaction.load(runtime, 'worker')
     intent = data['attestation']
     assert data['reserved'] == reply.id and intent['form'] == 'clearance' and intent.get('waiting'), data
@@ -85,7 +85,7 @@ def until_expiry(r, monkeypatch):
     shift = delivery_hold._moment(hold['until']) - post.now() + timedelta(seconds=15)
     real_now = post.now
     monkeypatch.setattr(post, 'now', lambda: real_now() + shift)
-    with post.admission(runtime, 'worker'):  # 08:54:20, as Service.deliveries settles it (settle_expiry)
+    with post.admission(runtime, 'worker'):  # the hold's own expiry, as Service.deliveries settles it (settle_expiry)
         delivery_hold._expire_locked(runtime, 'worker', delivery_hold.load(runtime, 'worker'), now=post.now())
     hold = delivery_hold.load(runtime, 'worker')
     assert hold['state'] == 'expired' and not hold.get('started') and delivery_hold.published_reply(hold) is None
@@ -99,7 +99,7 @@ def new_requests(store, order):
             and m.at > order.at]
 
 
-def test_worker8s_reply_outlives_the_expiry_and_the_named_stop_keeps_and_carries_it(tmp_path, monkeypatch):
+def test_a_counted_reply_outlives_its_hold_and_the_named_stop_keeps_and_carries_it(tmp_path, monkeypatch):
     r = codex(tmp_path, monkeypatch, threshold=True)
     runtime = r.ship.runtime
     store, earlier, order, reply, report, binding = until_expiry(r, monkeypatch)
@@ -111,14 +111,14 @@ def test_worker8s_reply_outlives_the_expiry_and_the_named_stop_keeps_and_carries
     assert compaction.incoming(runtime, 'worker', data['request']) == binding['incoming']
     assert earlier.id in delivery_hold.unreached(runtime, store, 'worker')
 
-    for _ in range(2):  # 08:55 and 08:56: no release, no replacement request
+    for _ in range(2):  # the next two ticks: no release, no replacement request
         compaction.tick(r.seat)
     data = compaction.load(runtime, 'worker')
     assert data['reserved'] == reply.id and reply.id not in data['used']
     assert compaction.decode(data['request']).id == order.id and new_requests(store, order) == []
     assert data['attestation'] is None  # the wait itself ended with its hold: refused once, the reservation kept
 
-    # 08:57:35: the ship's refresh refused before any start, as its route records it (handoff_refresh, settled).
+    # The ship's refresh refused before any start, as its route records it (handoff_refresh, settled).
     handoff_refresh._save(runtime, dict(version=1, seat='worker', order=order.id, handoff=reply.id, phase='refused',
                                         at=post.now().isoformat(), launch=compaction.launch_key(r.seat),
                                         why='compactions', state='its screen cannot be read', unspent=True))
@@ -127,7 +127,7 @@ def test_worker8s_reply_outlives_the_expiry_and_the_named_stop_keeps_and_carries
     assert data['reserved'] == reply.id and new_requests(store, order) == []
     unchanged_turn(r, reply, report)
 
-    # 08:58:22: the stop named for the fresh start keeps exactly that reply; the next fresh start carries it.
+    # The stop named for the fresh start keeps exactly that reply; the next fresh start carries it.
     old = r.seat.launched()
     monkeypatch.setattr(compaction, '_ending_launch', lambda seat: dict(pane=old.pane, pid=old.pid, at=old.at,
                                                                         start=old.start))
@@ -161,7 +161,7 @@ def test_true_later_work_and_a_newer_request_still_decide(tmp_path, monkeypatch,
         compaction.tick(r.seat)
         assert len(new_requests(store, order)) == 1, 'the ship asks again once, after true later work'
         return
-    # 09:0x: the journal moved on to a newer request (here by the retirement the f0d8ee8d tick made).
+    # The journal moved on to a newer request, here by the retirement the tick made before this change.
     data = compaction.load(runtime, 'worker')
     compaction.release(data, 'synthetic stale clearance')
     compaction.retire_request(r.seat, data)
@@ -169,7 +169,7 @@ def test_true_later_work_and_a_newer_request_still_decide(tmp_path, monkeypatch,
     compaction.tick(r.seat)
     [newer] = new_requests(store, order)
     words = refused(r, caller=SYSTEMS, override=FOR_FRESH, handoff=reply.id)
-    assert f'its named handoff {reply.id}' in words and f'the newer request {newer.id} stands' in words
+    assert f'its named handoff {reply.id}' in words and f'request {newer.id} stands for its handoff' in words
     assert 'Nothing was ended' in words and override_stop.load(runtime, 'worker') is None
     # The emergency stop without --handoff is as before, and now says which check refused the reply.
     r.seat.down(caller=SYSTEMS, override='a runaway loop', cleared_by='qd down by spock')
@@ -205,6 +205,37 @@ def test_handoff_is_given_with_an_override_alone_and_names_one_handoff_of_the_la
     _order, reply = counted(r, monkeypatch)
     assert '--override alone' in refused(r, caller=SYSTEMS, handoff=reply.id)
     assert 'does not name one handoff' in refused(r, caller=SYSTEMS, override=FOR_FRESH, handoff='ord-000000')
+
+
+def test_a_named_reply_stale_by_a_later_turn_is_refused_before_anything_changes_and_never_revived(tmp_path,
+                                                                                                  monkeypatch):
+    """The selection alone still picks the reply after a later turn (it leaves that turn to the publication's proof):
+    the named stop proves the publication current first, so it refuses with nothing recorded, notified, cleared or
+    disarmed, and no later check brings the reply back."""
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _order, reply = counted(r, monkeypatch)
+    r.source.begin('Synthetic later input', 'synthetic-model', 'high')  # a genuine later turn on the record
+    r.source.end('Synthetic later reply')
+    state = r.seat.harness.state(r.source.path)
+    assert compaction.later_turn(state, reply.at)
+    found = r.seat.current_handoffs(r.seat.launched())
+    assert handoff_refresh.preserved_selection(r.seat, found)[0] == reply.id, 'the selection alone would keep it'
+    assert handoff_refresh.named_keep_refusal(r.seat, reply.id) == handoff_refresh.KEEP_NOT_CURRENT
+    told_before = [m.id for m in post.Store(runtime).for_seat('kirk')]
+    words = refused(r, caller=SYSTEMS, override=FOR_FRESH, handoff=reply.id)  # every file as it was, nothing killed
+    assert handoff_refresh.KEEP_NOT_CURRENT in words and 'Nothing was ended' in words
+    assert override_stop.load(runtime, 'worker') is None
+    assert [m.id for m in post.Store(runtime).for_seat('kirk')] == told_before, 'no notice'
+    assert handoff_refresh.published_keep(r.seat, reply.id, found) == (None, None)
+    again = refused(r, caller=SYSTEMS, override=FOR_FRESH, handoff=reply.short)
+    assert handoff_refresh.KEEP_NOT_CURRENT in again and override_stop.load(runtime, 'worker') is None
+    # The unnamed stop still ends the seat; its last check, which reads the same proof, voids the reply.
+    r.seat.down(caller=SYSTEMS, override='a runaway loop', cleared_by='qd down by spock')
+    recorded = override_stop.load(runtime, 'worker')
+    act = recorded['acts'][-1]
+    assert act['preserved'] == [] and reply.id in recorded['voided']
+    assert act['unkept'] == handoff_refresh.KEEP_LAST_CHECK and not override_stop.counts(runtime, 'worker', reply)
 
 
 # -- the record-size reply -------------------------------------------------------------------------------------------

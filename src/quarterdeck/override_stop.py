@@ -248,10 +248,21 @@ def _decision(act) -> str:
     return f'Handoffs voided: {handoffs}; none of them counts for a fresh start again.{_why_unkept(act)}'
 
 
-def _why_unkept(act) -> str:
-    """' Not kept: WORDS.' where the act names the selection check that refused its reply; '' on an older record."""
+def _unkept(act) -> str | None:
+    """The act's reason for keeping nothing, in fixed words alone: read through handoff_refresh.keep_words again,
+    so that a saved record, edited or written by anything else, never puts its own text in a notice or the status.
+    None on an older record that names none."""
     words = act.get('unkept')
     if not isinstance(words, str) or not words:
+        return None
+    from .handoff_refresh import keep_words
+    return keep_words(words)
+
+
+def _why_unkept(act) -> str:
+    """' Not kept: WORDS.' where the act names the selection check that refused its reply; '' on an older record."""
+    words = _unkept(act)
+    if words is None:
         return ''
     return f' Not kept: {words}' + ('' if words.endswith('.') else '.')
 
@@ -320,8 +331,8 @@ def line(seat, act) -> str:
         text += '; its current handoff still counts for the fresh start that follows while it stays current'
     else:
         text += '; its next start is ordinary recovery and its next fresh start needs a new handoff'
-        if isinstance(act.get('unkept'), str) and act['unkept']:
-            text += f' (not kept: {act["unkept"].rstrip(".")})'
+        if (words := _unkept(act)) is not None:
+            text += f' (not kept: {words.rstrip(".")})'
     if not act.get('notified'):
         text += '; the captain was not told'
     return text

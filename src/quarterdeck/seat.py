@@ -2904,7 +2904,9 @@ class Seat:
     def _named_keep(self, handoff, found, launched, preserved, unkept) -> str:
         """The full id of the reply ``qd down --override --handoff HANDOFF`` names, where it is exactly the reply this
         stop's selection keeps; else ShipError, before the act is recorded or anything disarmed. HANDOFF is a full id,
-        its short form or its hash, among the handoffs this launch gave. A record-size handoff is refused in its own
+        its short form or its hash, among the handoffs this launch gave. Kept means the selection's choice and the
+        final binding's own proof alike: its publication current on its record with no later turn, and the carriage's
+        selection accepting it (handoff_refresh.named_keep_refusal). A record-size handoff is refused in its own
         words: fresh_handoff's start alone carries it, so no override can prove its carriage."""
         from . import handoff_refresh
         store = post.Store(self.ship.runtime)
@@ -2920,6 +2922,10 @@ class Seat:
         if preserved != named:
             why = unkept if preserved is None else ('its counted handoff no longer has the exact posting proof: '
                                                     'a different handoff is current')
+            raise ShipError(handoff_refresh.named_refusal(self, store, launched, named, why))
+        # The selection leaves a later turn to the publication's own proof: a named stop proves the whole of what its
+        # final binding reads, here, before the act, the notice, the intent's clear or the disarm.
+        if (why := handoff_refresh.named_keep_refusal(self, named)) is not None:
             raise ShipError(handoff_refresh.named_refusal(self, store, launched, named, why))
         return named
 

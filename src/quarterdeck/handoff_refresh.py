@@ -921,6 +921,9 @@ KEEP_NOT_GIVEN = 'its selected handoff is not one this launch gave'
 KEEP_RECORD_SIZE = 'its handoff answers a record-size request, whose carriage no override can prove'
 KEEP_UNREADABLE = 'its handoffs could not be read'
 KEEP_LAST_CHECK = 'its kept reply was no longer current at the last check before the stop'
+KEEP_NOT_CURRENT = ('its publication is not current on its record: a later turn, a closed reply or another '
+                    'publication followed it')
+KEEP_EVIDENCE = 'its publication cannot be read against its record and last turn'
 KEEP_UNKNOWN = 'its counted handoff could not be selected'
 
 
@@ -938,7 +941,8 @@ def keep_words(why) -> str:
         'its delivery proof is bound to another handoff or launch',
         'its counted handoff has no proved publication after its post',
         'its counted handoff evidence cannot be read',
-        COUNTED_UNSETTLED, KEEP_NOT_GIVEN, KEEP_RECORD_SIZE, KEEP_UNREADABLE, KEEP_LAST_CHECK,
+        COUNTED_UNSETTLED, KEEP_NOT_GIVEN, KEEP_RECORD_SIZE, KEEP_UNREADABLE, KEEP_LAST_CHECK, KEEP_NOT_CURRENT,
+        KEEP_EVIDENCE,
         approval_words.TRANSITION, approval_words.NEW_SESSION, approval_words.SESSION_UNPROVED,
         approval_words.RESUME_CHANGED, approval_words.RESUME_UNPROVED}
     return why if isinstance(why, str) and why in fixed else KEEP_UNKNOWN
@@ -968,27 +972,48 @@ def preserved_candidate(seat, found):
     return handoff, order
 
 
+def named_keep_refusal(seat, handoff_id) -> str | None:
+    """Why the stop's own check would not keep HANDOFF_ID now, in fixed words, or None where it would: its
+    publication current on the record, with no later turn after it (still_current, the same posting proof the final
+    binding reads), and the selection, the carriage's own, accepting exactly that reply (accepted_keep). A named stop
+    asks this before anything changes, since _explicit_handoff leaves a later turn to still_current."""
+    try:
+        if not still_current(seat, handoff_id):
+            return KEEP_NOT_CURRENT
+    except ShipError:
+        return KEEP_EVIDENCE
+    kept, _order = accepted_keep(seat, handoff_id)
+    return None if kept == handoff_id else KEEP_UNKNOWN
+
+
 def named_refusal(seat, store, launched, handoff_id, why) -> str:
     """The refusal of ``qd down --override --handoff HANDOFF_ID`` when that reply cannot be kept: which check refused
-    it (keep_words), and the newer request for the seat's handoff that stands in its place, or that none does. Ids
-    and fixed words only. Nothing was ended."""
+    it (keep_words), and what is known of a newer request for the seat's handoff. A request that stands by
+    compaction.standing_request's own rule (read only, with no record read: an unread record proves nothing stale) is
+    named as standing; else a newer one in the one form, posted after the reply's own request, is named only as
+    posted, since it may be closed, declined or retired; else none is known; and a reading that fails says so. Ids and
+    fixed words only. Nothing was ended."""
     from . import compaction
-    newer = None
     try:
         handoff = store.get(handoff_id)
         own = store.get(handoff.re) if handoff.re else None
-        requests = compaction._candidates(store, seat, launched).values()
-        later = [request for request in requests
+        data = compaction.load(seat.ship.runtime, seat.name) or compaction.new()
+        standing = compaction.standing_request(store, seat, launched, data, exclude=own.id if own else None)
+        later = [request for request in compaction._candidates(store, seat, launched).values()
                  if own is None or (request.id != own.id and (request.at, request.id) > (own.at, own.id))]
         newest = compaction._newest(later)
-        newer = newest.id if newest is not None else None
-    except (OSError, ValueError, TypeError, KeyError, ShipError):
-        newer = None
-    instead = (f'the newer request {newer} stands in its place' if newer is not None
-               else 'no newer request for its handoff stands')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ShipError):
+        known = 'whether a newer request for its handoff stands could not be read'
+    else:
+        if standing is not None:
+            known = f'request {standing[0].id} stands for its handoff'
+        elif newest is not None:
+            known = f'a newer request {newest.id} was posted after its own, and none is proved to stand'
+        else:
+            known = 'no newer request for its handoff is known'
     return (f'{seat.name}: not stopped; its named handoff {handoff_id} is not the reply a fresh start would carry '
-            f'({keep_words(why)}), and {instead}. Nothing was ended; qd down {seat.name} --override without '
-            f'--handoff stops it whatever its handoff.')
+            f'({keep_words(why)}); {known}. Nothing was ended; qd down {seat.name} --override without --handoff '
+            f'stops it whatever its handoff.')
 
 
 def record_size_reply(store, handoff_id) -> bool:
