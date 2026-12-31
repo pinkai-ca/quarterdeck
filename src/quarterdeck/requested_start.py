@@ -224,7 +224,7 @@ def hold(seat, order, record, reading, *, displaced=False):
     state = reading.state
     kept = state.queue_error if idle.unlifted_queue_error(state) else None
     read = replace(state, queued=(), queue_error=kept) if displaced else state
-    if (uncertain := compaction.arm_uncertainty(read, recovery.held(seat), Door(seat).screen())) is not None:
+    if (uncertain := compaction.arm_uncertainty(read, recovery.held(seat), idle.refresh_screen(Door(seat), state))) is not None:
         return uncertain
     if recovery.held(seat):
         return RECOVERY_RECHECK
@@ -270,7 +270,7 @@ def hold(seat, order, record, reading, *, displaced=False):
         found, _ = compaction.counted_idle(seat, proved, record_hold)
     if found is not None:
         return IDLE_WORDS.get(found.dimension, IDLE_OTHER)
-    screen = Door(seat).screen()
+    screen = idle.refresh_screen(Door(seat), state)
     if screen is None:
         return SCREEN_MISSING
     if (working := screen.working) is not False:

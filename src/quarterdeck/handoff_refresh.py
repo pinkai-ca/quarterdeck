@@ -1387,7 +1387,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
 
 def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None,
            projected=False):
-    from . import pending, refusal, resting_failover
+    from . import idle, pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
     _section('request')
@@ -1568,7 +1568,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     except OSError:
         return None, 'its record changed while it was read'
     _section('screen')
-    screen = Door(seat).screen()
+    screen = idle.refresh_screen(Door(seat), state) if requested is not None else Door(seat).screen()
     if screen is None or screen.working is not False:
         return None, 'its screen cannot be read, or shows a turn'
     if explicit is not None and (screen.starting or screen.interruption):

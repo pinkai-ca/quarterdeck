@@ -282,7 +282,9 @@ def test_no_reuse_or_change_across_capture(crew, tmp_path, monkeypatch, change):
     live = scene(crew, SIZES[0], tmp_path, monkeypatch)
     helper(live)
     complete(live.native)
-    screen = Door(seat).screen()
+    frames = []
+    idle.reading(seat, observe=lambda event, **fields: frames.append(fields['screen']) if event == 'screen' else None)
+    [screen] = frames
     assert idle.at_rest(screen)
     state = seat.harness.state(live.native.path)
     assert idle.second(seat, state, idle.check(state), screen=screen)[1] is not None
@@ -313,3 +315,67 @@ def test_no_reuse_or_change_across_capture(crew, tmp_path, monkeypatch, change):
 
     monkeypatch.setattr(crew.svc.tmux, 'capture', capture)
     assert idle.reading(seat).hold is not None and len(reads) == 2
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('size', SIZES)
+def test_delivery_and_status_never_request_the_idle_census(crew, size, tmp_path, monkeypatch):
+    from quarterdeck import watch
+    seat = crew.seat
+    live = scene(crew, size, tmp_path, monkeypatch)
+    helper(live)
+    complete(live.native)
+    state = seat.harness.state(live.native.path)
+    samples, captures = [], []
+    sample = census._sample
+
+    def counted(*args):
+        samples.append(True)
+        return sample(*args)
+
+    def capture(*args, **kwargs):
+        captures.append(True)
+        return live.text
+
+    monkeypatch.setattr(census, '_sample', counted)
+    monkeypatch.setattr(crew.svc.tmux, 'capture', capture)
+    door = Door(seat)
+    ordinary = door.screen()
+    assert ordinary.box is None and ordinary.working is None
+    watch.tool_reading(seat, state, screen=ordinary)
+    assert not samples and len(captures) == 1
+    watch.tool_reading(seat, state)
+    assert not samples and len(captures) == 2
+    assert idle.reading(seat).hold is None
+    assert len(samples) == 2 and len(captures) == 4
+    assert door.screen() == ordinary and len(captures) == 5 and len(samples) == 2
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('error', [FileNotFoundError, ProcessLookupError, PermissionError])
+@pytest.mark.parametrize('member', [False, True])
+def test_missing_stat_during_parent_scan_only_spares_unrelated_exits(crew, member, error, tmp_path, monkeypatch):
+    live = scene(crew, SIZES[1], tmp_path, monkeypatch)
+    helper(live)
+    complete(live.native)
+    process(live.root, 201, 10, 9 * HZ)
+    identity = census._identity
+    target = 125 if member else 201
+    calls = []
+
+    def disappear(pid):
+        if pid == target:
+            calls.append(pid)
+            # The host has already been bound by the time the parent scan starts.
+            if len(calls) == (2 if member else 1):
+                if error is not PermissionError:
+                    (live.root / str(pid)).rename(tmp_path / 'gone')
+                    if member:
+                        thread(live.root, 123, 124)
+                raise error
+        return identity(pid)
+
+    monkeypatch.setattr(census, '_identity', disappear)
+    proved = idle.reading(crew.seat)
+    assert len(calls) == (2 if member else 1)
+    assert (proved.hold is None) == (not member and error is not PermissionError)

@@ -189,8 +189,28 @@ def _tell(observe, event, **fields):
         observe(event, **fields)
 
 
+def refresh_screen(door, state):
+    """A fresh check at a refresh gate. Only the idle proof can read a census-dependent rest.
+
+    Preserve the gate's own Door and its wait diagnostics. All other programs, open
+    turns and known work take their ordinary screen reading without a census.
+    """
+    from .harness.capabilities import crew_census_reader
+    seat = getattr(door, 'seat', None)
+    if (getattr(getattr(seat, 'harness', None), 'program_pin', None) is not None
+            and getattr(state, 'pending_tools', ()) is None and state.turn_open is False
+            and crew_census_reader(seat.harness.name, getattr(seat.launched(), 'version', None))
+            and (hold := check(state)) is not None and hold.dimension == 'tools-unknown'
+            and check(replace(state, pending_tools=())) is None):
+        _, remaining, _ = second(seat, state, hold, census=True, _refresh_door=door)
+        if door.crew_rest and remaining is not None:
+            return None
+        return door.refused_frame()[1]
+    return door.screen()
+
+
 def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_watch_only=False,
-           handoff_closed_at: datetime | None = None, observe=None):
+           handoff_closed_at: datetime | None = None, observe=None, census=False, _refresh_door=None):
     """The screen, read second, where the record cannot say whether a tool is open (law: record-first).
 
     Returns the state, its hold and what the screen showed, in words, or None where it was not read. The screen
@@ -205,6 +225,8 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
     read for it. A caller that has already proved a single own watch from its exact native response can ask
     for only the measured single-watch witness, including on a version whose footer cannot prove general rest.
     A requested refresh can supply its already-proved native handoff closure for that single-watch reading.
+    Only an idle decision or an automatic refresh gate opts into the launch-bound census.
+    A status reading or a caller supplying a screen never uses it.
     """
     if hold.dimension != 'tools-unknown' or state is None or state.pending_tools is not None:
         _tell(observe, 'skip', reason='not-tools-unknown')
@@ -236,8 +258,15 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
             return state, hold, None
         door = None
         if screen is None:
-            door = Door(seat)
-            screen = door.screen()
+            from .harness.capabilities import crew_census_reader
+            door = _refresh_door if _refresh_door is not None else Door(seat)
+            if (census and not own_watch_only and left is None and not state.active_tools
+                    and state.open_tool is None
+                    and getattr(seat.harness, 'program_pin', None) is not None
+                    and crew_census_reader(seat.harness.name, version)):
+                screen = door.screen(census=(launched, state))
+            else:
+                screen = door.screen()
     except (OSError, TmuxError):
         # The capture goes through the tmux wrapper: a pane gone between the check and the capture, a server that
         # does not answer or a line it cannot parse is that wrapper's own error. It never leaves the proof and it
@@ -254,7 +283,7 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
         # A measured plain, empty rest the adapter reads only with the record beside it (capabilities), never from
         # the screen alone: the record must show everything else at rest, its last input completed included.
         from .harness.capabilities import plain_rest_reader
-        if not own_watch_only and door is not None and getattr(door, 'crew_rest', None) == (launched, state):
+        if door is not None and getattr(door, 'crew_rest', False) is True:
             # Neither a saved screen nor a different (including queue-lifted) state can reuse a census.
             names = ()
             _tell(observe, 'plain-rest', names=names)
@@ -606,7 +635,7 @@ def reading(seat, *, explicit=False, relaunch=False, observe=None, _inbox_move_r
             hold = published_hold = InboxHold(hold.dimension, 'inbox move exception requires a human seat')
         elif hold is not None and hold.dimension == 'tools-unknown':
             # The screen says the same of the launch-scoped view and of the ordinary one: what runs now.
-            state, hold, saw = second(seat, state, hold, explicit=explicit, observe=observe)
+            state, hold, saw = second(seat, state, hold, explicit=explicit, observe=observe, census=True)
             if hold is None or hold.dimension == 'tools-pending':
                 witness = RECORD_AND_SCREEN
                 if published_hold is not None and published_hold.dimension == 'tools-unknown':

@@ -234,6 +234,7 @@ class Door:
         self.captured_text: str | None = None
         self.capture_failed = False
         self.capture_busy = False  # read before any capture (reading(None), initial_obstruction(None)): not busy
+        self.crew_rest = False
         self.capture_witness = None  # the launch and retained record unchanged across the last capture, or None
         self.first_capture = self.first_blocked = None
         self.first_paste = self.first_payload = None
@@ -251,8 +252,16 @@ class Door:
         self.observation_seconds: float | None = None
         self.since = datetime.now(timezone.utc)
 
-    def screen(self) -> Screen | None:
+    def screen(self, *, census=None) -> Screen | None:
+        """Only idle.second can request a census, bound to its own launch and record state."""
+        self.crew_rest = False
         found = self._screen()
+        if census is not None and found is not None and self.capture_witness:
+            reader = crew_census_reader(self.harness.name, self.capture_witness[0][3])
+            if reader and reader(self, found, self.capture_witness) == census:
+                self.crew_rest = True
+                self.composer_check = None
+                found = replace(found, box='', working=False)
         self.last_frame = (True, found)  # the frame every reading of this door was last made on (refused_frame)
         return found
 
@@ -267,7 +276,6 @@ class Door:
         self.capture_failed = False  # the pane is there but its frame could not be read: not an absent program
         self.capture_busy = False  # that capture itself refused for one try by a private namespace's exclusive holder
         self.capture_witness = None
-        self.crew_rest = None  # launch and record state, for idle.second on this capture alone
         # Where an unseen activity could be admitted (a crew seat whose program has its reader), the launch and the
         # retained record are witnessed just before the capture and again just after it; only an unchanged witness
         # binds the frame to them. Every other seat's capture is as before.
@@ -281,11 +289,6 @@ class Door:
             self.capture_witness = before if self.closed_witness() == before else None
             if self.capture_witness and screen.box is None:
                 screen = self._crew_composer(screen, before)
-            if self.capture_witness and (reader := crew_census_reader(self.harness.name, before[0][3])):
-                self.crew_rest = reader(self, screen, before)
-                if self.crew_rest is not None:
-                    self.composer_check = None
-                    screen = replace(screen, box='', working=False)
         if initial is not None and screen is not None and screen.box is None and self.captured_pane is not None:
             return self._first_composer(screen, initial)
         return screen

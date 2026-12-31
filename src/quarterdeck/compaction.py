@@ -1615,6 +1615,7 @@ def rearm_waiting(seat, data, record, reading, *, launched=None, notes=None) -> 
     one at rest after its turn's end arms it, so that the gate takes it on this same pass. Its hold gone or its
     deadline passed refuses it once in its last word. A refusal keeps the explicit attestation's word on it and
     withdraws a clearance (withdraw_clearance). Nothing here starts, stops or types into the seat."""
+    from . import idle
     from .door import Door
     intent = data.get('attestation')
     if (seat.session.human or not isinstance(intent, dict) or not isinstance(intent.get('waiting'), dict)
@@ -1626,7 +1627,7 @@ def rearm_waiting(seat, data, record, reading, *, launched=None, notes=None) -> 
     uncertain = word if word in TRANSIENT else GATE_WORD
     if _within(seat, data, intent):
         door = Door(seat)
-        screen = door.screen()
+        screen = idle.refresh_screen(door, reading.state)
         found, lift = _arm_reading(seat, data, record, reading, screen)
         # The hold and the deadline again at the decision itself, after the reading: a pass that began inside the
         # wait but proved rest only after its deadline, or after its hold ended, arms nothing and is refused below.
@@ -1804,9 +1805,10 @@ def _arm_locked(seat, data, record, reading, intent, bound, *, trace=None):
     waiting-input lift only where _counted_turn proves this turn, then arm_uncertainty. The word that refused it, kept
     against this exact attestation (which stays unarmed), or None once armed. TRACE, where given, receives that
     decision's own door, screen and lift, for its wait line alone."""
+    from . import idle
     from .door import Door
     door = Door(seat)
-    screen = door.screen()
+    screen = idle.refresh_screen(door, reading.state)
     uncertain, lift = _arm_reading(seat, data, record, reading, screen)
     if trace is not None:
         try:
@@ -2266,7 +2268,7 @@ def obstruction(seat, data, record, reading, *, own=None, keep=None):
     data.pop('manual_revision', None)
     data['witness'] = witness
     door = Door(seat)
-    screen = door.screen()
+    screen = idle.refresh_screen(door, reading.state)
     # An unmeasured working sign stands beside rest only where the record proves it alone (record_rest); a sign that
     # shows work, an unread screen and every composer, queue, interruption and start keep their holds.
     rested = witness == idle.RECORD and record_rest(reading)

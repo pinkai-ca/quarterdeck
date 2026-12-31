@@ -97,7 +97,8 @@ def _sample(launch, program, input_at):
     """Only the native program and one direct, fixed, childless companion.
 
     Cross-check children against independent parent edges. Linux can omit a sibling
-    from task/children during reaping. Any failed read or disagreement costs the proof.
+    from task/children during reaping. Only a vanished stat in the independent
+    scan can be skipped. Both members and both full task listings must still agree.
     """
     boundary, low, high = _clock()
     pid = launch.pid
@@ -121,7 +122,12 @@ def _sample(launch, program, input_at):
     for name in os.listdir(_PROC):
         if name.isdecimal():
             other = int(name)
-            ppid, tick, _ = _identity(other)
+            try:
+                ppid, tick, _ = _identity(other)
+            except (FileNotFoundError, ProcessLookupError):
+                # ENOENT or ESRCH between listdir and stat. A missing member
+                # fails the seen/edges checks, and task reads never skip losses.
+                continue
             if other in (pid, host):
                 seen.add(other)
             if ppid in (pid, host):
