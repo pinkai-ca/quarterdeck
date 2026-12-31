@@ -17,7 +17,8 @@ of this module); this module proves the rest, and claims nothing ended:
    - every process's arguments are read whole (watch_target): a qd inbox watch, by its interpreter, its entry (an
      absolute .../qd or -m quarterdeck), qd's global options (--ship FOLDER, --json) and its own (a seat, --wait, --all,
      --json); a qd or Python process whose arguments cannot be read whole, run past their bound, or take a form not
-     classified here holds;
+     classified here holds, and so does a live process of this user whose arguments read empty, as they do inside an
+     exec: zero bytes cannot show it is no watch, so the census holds wherever it stands;
    - every watch carries both seat keys (keys), and its actual target (its --ship and seat, where given) agrees with
      them; its ancestry reaches its own seat's current launched program, as that ship's trusted launch record names it
      by pid and start, and that program's own environment is readable and carries the same two labels; a watch with
@@ -154,9 +155,10 @@ def target(arguments: bytes):
     told: a Python or qd command line cut short or past its bound, or a qd one in a form not classified here.
 
     A command line that does not end in NUL was cut short or rewritten in place: a program that names itself so (a
-    title) is no watch unless its first word is a Python interpreter, which then holds."""
+    title) is no watch unless its first word is a Python interpreter, which then holds. Empty arguments are no watch
+    here; _read, which knows the process still stands and is this user's, reads them as unknown instead."""
     if not arguments:
-        return False  # a kernel thread or a process that has exited: no arguments, no watch
+        return False  # empty arguments: _read alone decides what they mean for a live process
     over = len(arguments) > ARGUMENTS_BOUND
     whole = not over and arguments.endswith(b'\0')
     words = arguments[:ARGUMENTS_BOUND].split(b'\0')
@@ -247,7 +249,10 @@ def _read(directory: Path, uid: int):
     except OSError:
         seat = UNREADABLE  # a process that will not show its environment (one not dumpable, as an agent keeps itself)
     try:
-        watch = target(_arguments(directory))
+        arguments = _arguments(directory)
+        # A process of this user that has not exited (its ids were read above, and again below) showing no arguments
+        # is inside an exec, or hid them: zero bytes cannot show it runs no watch, so its target is unknown.
+        watch = target(arguments) if arguments else None
     except FileNotFoundError:
         return None
     except OSError:

@@ -352,12 +352,12 @@ def folder(tmp_path, monkeypatch):
     labels = (b'PATH=/bin', b'QD_SHIP=' + os.fsencode(runtime.parent), f'QD_SEAT={NAME}'.encode())
     watch = b'/usr/bin/python3\0' + os.fsencode(runtime / 'bin' / 'qd') + b'\0inbox\0--wait\0'
 
-    def process(pid, start, parent, environment, arguments, program):
+    def process(pid, start, parent, environment, arguments, program, *, state='S', uid=None):
         directory = proc / str(pid)
         directory.mkdir(parents=True)
-        uid = os.getuid()
+        uid = os.getuid() if uid is None else uid
         (directory / 'status').write_text(f'Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
-        fields = ['S', str(parent), str(parent), str(parent)] + ['0'] * 15 + [start] + ['0'] * 5
+        fields = [state, str(parent), str(parent), str(parent)] + ['0'] * 15 + [start] + ['0'] * 5
         (directory / 'stat').write_text(f'{pid} (x) ' + ' '.join(fields) + '\n')
         (directory / 'environ').write_bytes(b''.join(entry + b'\0' for entry in environment))
         (directory / 'cmdline').write_bytes(arguments)
@@ -433,3 +433,26 @@ def test_a_program_that_shows_only_after_the_reads_is_a_changed_process(folder, 
     monkeypatch.setattr(earlier_launches, 'keys', appears_while_read)
     with pytest.raises(ValueError):
         earlier_launches._read(directory, os.getuid())
+
+
+def test_a_live_process_showing_no_arguments_holds_the_census_anywhere(folder):
+    """Outside this seat's tree, with its program steady across the reads: a live process of this user whose command
+    line reads zero bytes cannot be shown to run no watch, so the census holds. The same process with a readable
+    command line that is no watch is the control, and proves."""
+    control = folder.process(600, '601', 1, (b'PATH=/bin',), b'agent\0--serve\0', 'agent')
+    assert earlier_launches._read(control, os.getuid())[4] is False
+    assert census_of(folder) is not None
+    (control / 'cmdline').write_bytes(b'')
+    read = earlier_launches._read(control, os.getuid())
+    assert read[4] is None and read[3] == earlier_launches.NONE  # its environment reads, its target cannot be told
+    assert census_of(folder) is None
+
+
+@pytest.mark.parametrize('kind', ['exited', 'another-user'])
+def test_an_exited_or_another_user_s_process_with_no_arguments_is_still_passed_over(folder, kind):
+    """The filters before the reads are kept: an exited process, or one whose ids are not this user's, is not read at
+    all, so its empty command line holds nothing."""
+    options = dict(state='Z') if kind == 'exited' else dict(uid=os.getuid() + 1)
+    directory = folder.process(600, '601', 1, (), b'', 'gone', **options)
+    assert earlier_launches._read(directory, os.getuid()) is None
+    assert census_of(folder) is not None
