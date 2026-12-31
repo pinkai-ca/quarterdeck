@@ -58,6 +58,16 @@ def resumed(seat):
     file.write_text(json.dumps(dict(json.loads(file.read_text()), resume='synthetic')))
 
 
+def predating(seat, record):
+    """A resumed conversation as it stands: the record began before this launch, an earlier turn in it closed then, at
+    its own distinct time. Prepended, so the record's first row is older than the launch."""
+    early = launch_when(seat) - timedelta(hours=1)
+    old = (row('event_msg', {'type': 'task_started'}, early)
+           + row('event_msg', {'type': 'task_complete'}, early + timedelta(seconds=30)))
+    record.write_text(old + record.read_text())
+    assert seat.harness.first_timestamp(record) < launch_when(seat), 'the record itself predates the launch'
+
+
 def launch_when(seat):
     return seat.launched().when
 
@@ -187,7 +197,8 @@ def test_an_open_turn_from_before_a_resumed_launch_keeps_the_screen_route(plain,
 def test_a_turn_opened_after_a_resumed_launch_holds_before_any_paste(plain, speed, payload):
     svc, seat, live, record = plain
     resumed(seat)
-    turn_of_this_launch(record)  # opened after the launch
+    predating(seat, record)
+    turn_of_this_launch(record)  # opened after the launch, at a time distinct from the earlier turn's
     d = Door(seat)
     shown = d.screen()
     assert shown is not None and shown.working is not True and d.record_turn_holds(shown)
@@ -200,6 +211,7 @@ def test_a_turn_opened_exactly_at_a_resumed_launch_holds(plain):
     """At or after: equality holds."""
     svc, seat, live, record = plain
     resumed(seat)
+    predating(seat, record)
     turn_started(record, at=launch_when(seat))
     held_on_the_record(seat, live)
 
@@ -207,6 +219,7 @@ def test_a_turn_opened_exactly_at_a_resumed_launch_holds(plain):
 def test_a_resumed_launch_s_new_turn_with_no_input_yet_holds(plain):
     svc, seat, live, record = plain
     resumed(seat)
+    predating(seat, record)
     turn_started(record)  # after the launch; no user row, or only metadata
     input_row(record, '<environment_context>generated</environment_context>', post.now())
     held_on_the_record(seat, live)
@@ -215,6 +228,7 @@ def test_a_resumed_launch_s_new_turn_with_no_input_yet_holds(plain):
 def test_a_stale_turn_from_before_a_resumed_launch_keeps_the_screen_route_whatever_came_after(plain, monkeypatch):
     svc, seat, live, record = plain
     resumed(seat)
+    predating(seat, record)
     turn_started(record, at=launch_when(seat) - timedelta(minutes=1))  # before the launch, never ended
     input_row(record, 'a generated input consumed after the launch', post.now())
     screen_route(seat, monkeypatch)
@@ -237,6 +251,7 @@ def test_a_resumed_turn_whose_start_carried_no_time_keeps_the_screen_route(plain
 def test_a_closed_turn_after_a_resumed_launch_delivers_as_before(plain, kind):
     svc, seat, live, record = plain
     resumed(seat)
+    predating(seat, record)
     turn_of_this_launch(record)
     end_turn(record, kind)
     d = Door(seat)
@@ -247,6 +262,7 @@ def test_a_closed_turn_after_a_resumed_launch_delivers_as_before(plain, kind):
 def test_a_turn_opening_after_a_resumed_launch_just_before_the_paste_holds_at_the_final_reading(plain):
     svc, seat, live, record = plain
     resumed(seat)
+    predating(seat, record)
     live['during'] = lambda *args: turn_of_this_launch(record)  # after the admission capture, before the final one
     held_on_the_record(seat, live)
 
@@ -298,6 +314,22 @@ def test_a_resumed_launch_on_a_program_without_the_reader_keeps_the_screen_route
     turn_of_this_launch(record)
     monkeypatch.setattr(door, 'resumed_turn_reader', lambda harness: None)
     screen_route(seat, monkeypatch)
+
+
+def test_successive_turn_starts_after_a_resumed_launch_name_the_latest(plain):
+    """Distinct times: a turn opened and closed after the launch, then another opened later: the open one's own start."""
+    from quarterdeck.harness import codex
+    svc, seat, live, record = plain
+    resumed(seat)
+    predating(seat, record)
+    first = launch_when(seat) + timedelta(seconds=1)
+    second = launch_when(seat) + timedelta(seconds=3)
+    turn_started(record, at=first)
+    with record.open('a') as stream:
+        stream.write(row('event_msg', {'type': 'task_complete'}, first + timedelta(seconds=1)))
+    turn_started(record, at=second)
+    assert codex.open_turn(record)[1] == second != first
+    held_on_the_record(seat, live)
 
 
 def test_only_codex_names_an_open_turn_s_start():

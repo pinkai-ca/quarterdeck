@@ -122,6 +122,46 @@ def test_open_turn_reads_again_and_after_appends_as_the_ordinary_reading_does(tm
     assert codex._OPENED.get() is None, 'the capture never outlives its reading'
 
 
+def test_open_turn_s_pair_is_the_reading_s_own_after_the_same_reader_advances_after_unlock(tmp_path, monkeypatch):
+    """The start is captured as the reader gives its state, inside the read lock: advancing that very reader the moment
+    the lock is released (as a concurrent appended reading of a cached reader would) leaves the pair as it was read."""
+    from quarterdeck.harness import json_record
+    path = tmp_path / 'rollout-test.jsonl'
+    seed(path)
+    append(path, line('event_msg', type='task_started', turn_id='two'))
+    monkeypatch.setattr(record_file, 'LINES_BOUND', 1 << 20)
+    later = datetime(2030, 1, 1, 0, 5, tzinfo=timezone.utc)
+    givers = []
+    original_state = codex._Reader.state
+
+    def giving(self):
+        givers.append(self)
+        return original_state(self)
+    monkeypatch.setattr(codex._Reader, 'state', giving)
+    real = json_record._read_lock
+    depth = [0]
+
+    class Advancing:
+        """The read lock, which advances every reader that gave a state the instant its outermost hold is released."""
+        def __enter__(self):
+            real.acquire()
+            depth[0] += 1
+            return self
+
+        def __exit__(self, *exc):
+            depth[0] -= 1
+            real.release()
+            if depth[0] == 0:
+                for reader in givers:
+                    reader.take(dict(type='event_msg', timestamp=later.isoformat(),
+                                     payload=dict(type='task_started', turn_id='three')))
+            return False
+    monkeypatch.setattr(json_record, '_read_lock', Advancing())
+    state, started = codex.open_turn(path)
+    assert givers and all(reader.open_started() == later for reader in givers), 'the very reader advanced after unlock'
+    assert state.turn_open is True and started == AT, 'the pair is the one read under the lock'
+
+
 def test_partial_row_and_late_newline(record):
     before = record.stat().st_size
     data = turn('second', 'two')

@@ -607,7 +607,7 @@ def _root_turn_id(payload: dict) -> str | None:
     return identifier
 
 
-# open_reading's capture of the one reader that gives a reading's state; None outside it.
+# open_reading's capture of the open turn's start as the one reader gives that reading's state; None outside it.
 _OPENED: ContextVar[list | None] = ContextVar('codex_open_reading', default=None)
 
 
@@ -650,8 +650,10 @@ class _Reader(JsonLinesReader):
     @classmethod
     def open_reading(cls, record):
         """One reading of RECORD by this reader, through json_record's own read_snapshot, so that a held snapshot's
-        reader is reused and fed only the rows appended since, as every ordinary reading is: its state and the instant
-        its open turn began, both from the one reader that made that state (captured as it gives its state)."""
+        reader is reused and fed only the rows appended since (complete, partial or uncached snapshots alike), as every
+        ordinary reading is: its state and the instant its open turn began, that instant captured, immutable, by the
+        reader as it gives that very state, inside the read lock. No reader is kept past that point, so a later reading
+        that advances the same cached reader cannot change the pair. Exactly one capture, or no reading."""
         sink = []
         token = _OPENED.set(sink)
         try:
@@ -659,9 +661,9 @@ class _Reader(JsonLinesReader):
                 state, _ = cls.read_snapshot(record, cls.parse_snapshot(record))
         finally:
             _OPENED.reset(token)
-        if not sink or any(reader is not sink[0] for reader in sink):
+        if len(sink) != 1:
             raise RecordError('Codex reader gave no single reading of its open turn')
-        return state, sink[0].open_started()
+        return state, sink[0]
 
     def open_started(self):
         """The instant of the task_started that opened the open turn, exactly as that row gave it: None where no turn is
@@ -681,7 +683,7 @@ class _Reader(JsonLinesReader):
 
     def state(self):
         if (sink := _OPENED.get()) is not None:
-            sink.append(self)  # open_reading's capture: the reader that made this state (no effect otherwise)
+            sink.append(self.open_started())  # open_reading's capture: this state's start, immutable (else nothing)
         state = super().state()
         if self.orphan_failure is not None and self.open is None:
             from dataclasses import replace
@@ -2029,7 +2031,6 @@ class CodexHarness(Harness):
     records = staticmethod(records)
     first_timestamp = staticmethod(first_timestamp)
     session_id = staticmethod(session_id)
-    open_turn = staticmethod(open_turn)  # Codex only: the open turn's start, for a resumed launch's record-first hold
     reader = staticmethod(read)
 
     @classmethod
