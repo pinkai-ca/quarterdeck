@@ -365,13 +365,16 @@ def _outcome_message(seat, act):
     refused = ShipError(f'{seat}: override act {act["id"]}: its saved outcome report is out of form; not posted')
     try:
         data = json.loads(saved)
-        if not isinstance(data, dict) or set(data) != _MESSAGE_KEYS:
+        if (not isinstance(data, dict) or set(data) != _MESSAGE_KEYS or not isinstance(data['id'], str)
+                or not isinstance(data['at'], str)):
             raise refused
         message = post.Message.from_json(saved)
+        if not isinstance(message.id, str) or getattr(message.at, 'tzinfo', None) is None:
+            raise refused
     except (ValueError, TypeError, KeyError, AttributeError):
         raise refused from None
     link = act['notified'] if isinstance(act.get('notified'), str) else None
-    if (message.to_json() != saved or _REPORT_ID.fullmatch(message.id) is None or message.at.tzinfo is None
+    if (message.to_json() != saved or _REPORT_ID.fullmatch(message.id) is None
             or (message.kind, message.sender, message.to) != ('report', post.SHIP, post.SHIP)
             or message.re not in (None, link) or message.body != outcome(seat, act)
             or (message.subject, message.due, message.speed) != (None, None, None)):
@@ -393,11 +396,10 @@ def _link(runtime, act):
         return None
     store = post.Store(runtime)
     try:
-        return store.get(notified).id
-    except ShipError:
-        if not (store.dir / f'{notified}.json').exists():
-            return None
-        raise
+        (store.dir / f'{notified}.json').stat()
+    except FileNotFoundError:
+        return None  # genuinely absent; any other error to reach it raises below and the report waits
+    return store.get(notified).id
 
 
 def owed(runtime, seat) -> list[str]:
@@ -420,6 +422,9 @@ def deliver_outcomes(runtime, seat) -> list[str]:
                 done.append(published)
         except (ShipError, OSError, ValueError) as error:  # one bad report never starves the seat's later ones
             errors.append(error)
+        except (TypeError, KeyError, AttributeError) as error:  # out of form past its checks: refused, as ShipError
+            errors.append(ShipError(f'{seat}: override act {act_id}: its outcome report cannot be read '
+                                    f'({type(error).__name__}); not posted'))
     if errors:
         raise errors[0]
     return done
@@ -441,13 +446,13 @@ def _deliver_one(runtime, seat, act_id) -> str | None:
     target = store.dir / f'{message.id}.json'
     with post.admission(runtime, post.SHIP):
         try:
-            existing = target.read_text()
+            existing = target.read_bytes()  # bytes: a text read would normalize line endings
         except FileNotFoundError:
             existing = None
         if existing is None:
             with post.fixed_report(store, message):
                 store.new(message.kind, message.sender, message.to, message.body)
-        elif existing != act['outcome']['message']:
+        elif existing != act['outcome']['message'].encode():
             raise ShipError(f'{seat}: override act {act_id}: another post holds its outcome report\'s id')
     data = load(runtime, seat)
     current = next((item for item in data['acts'] if item['id'] == act_id), None)

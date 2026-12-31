@@ -329,7 +329,7 @@ def test_an_absent_notice_leaves_the_report_unlinked_and_an_unreadable_one_waits
         assert override_stop.load(runtime, 'worker')['acts'][-1]['outcome']['message'] is None, 'nothing prepared'
 
 
-@pytest.mark.parametrize('flaw', ['id', 'naive time', 'extra field'])
+@pytest.mark.parametrize('flaw', ['id', 'id not a string', 'naive time', 'extra field'])
 def test_a_saved_report_out_of_form_is_never_posted(tmp_path, monkeypatch, flaw):
     import json
     r = codex(tmp_path, monkeypatch, threshold=True)
@@ -340,6 +340,8 @@ def test_a_saved_report_out_of_form_is_never_posted(tmp_path, monkeypatch, flaw)
     saved = json.loads(act['outcome']['message'])
     if flaw == 'id':
         saved['id'] = 'rep-synthetic-ship-0000'
+    elif flaw == 'id not a string':
+        saved['id'] = 20261231
     elif flaw == 'naive time':
         saved['at'] = saved['at'][:19]
     else:
@@ -347,7 +349,12 @@ def test_a_saved_report_out_of_form_is_never_posted(tmp_path, monkeypatch, flaw)
     data = override_stop.load(runtime, 'worker')
     data['acts'][-1]['outcome']['message'] = json.dumps(saved)
     override_stop._save(runtime, 'worker', data)
+    later = override_stop.begin(runtime, 'worker', caller='spock', why='another stall', launch=other_launch(r),
+                                handoffs=[])
+    override_stop.settle(runtime, 'worker', later['id'], [], None)  # a later valid report of the same seat
     switch['fail'] = False
-    with pytest.raises(ShipError, match='out of form'):
+    with pytest.raises(ShipError, match='out of form|cannot be read'):
         override_stop.deliver_outcomes(runtime, 'worker')
-    assert ship_reports(runtime) == [] and override_stop.owed(runtime, 'worker') == [act['id']]
+    [(reported, report)] = outcome_reports(runtime)
+    assert reported['id'] == later['id'] and ship_reports(runtime) == [report], 'the bad one starves nothing'
+    assert override_stop.owed(runtime, 'worker') == [act['id']]
