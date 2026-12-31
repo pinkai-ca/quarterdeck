@@ -172,9 +172,9 @@ def test_only_claude_has_the_reader():
 # -- in the refresh gate ---------------------------------------------------------------------------------------------
 
 def single_turn():
-    """One closed turn, an unplaced row before it, and after its end its own last-prompt and cost-state: the ordinary
-    close proof's tail cannot say, since its measured bookkeeping does not take the cost-state."""
-    return [unplaced(), user_prompt(50, 'handoff', None), assistant(51, 'answer', 'handoff'),
+    """One closed turn, and after its end its own last-prompt and cost-state: the ordinary close proof's tail cannot
+    say, since its measured bookkeeping does not take the cost-state."""
+    return [user_prompt(50, 'handoff', None), assistant(51, 'answer', 'handoff'),
             end(60, 'handoff-end', 'answer'), last_prompt('handoff-end'), dict(COST)]
 
 
@@ -227,6 +227,13 @@ def test_a_row_after_the_end_keeps_the_ordinary_refusal(tmp_path, monkeypatch):
     assert got is None and why is not None
 
 
+def test_the_person_input_hold_still_reads_every_row(tmp_path, monkeypatch):
+    """The proved turn end lifts no other reader: an unplaced row anywhere still leaves the person-input evidence
+    unread, and that hold stands (its own rule, not this proof's)."""
+    _, (got, why) = gate(tmp_path, monkeypatch, [unplaced()] + single_turn())
+    assert got is None and why == handoff_refresh.INPUT_UNPROVED
+
+
 @pytest.mark.parametrize('hold', ['working', 'recovery', 'write-bound'])
 def test_every_other_hold_still_refuses_the_proved_shape(tmp_path, monkeypatch, hold):
     _, (got, why) = gate(tmp_path, monkeypatch, single_turn(), working=hold == 'working',
@@ -236,7 +243,7 @@ def test_every_other_hold_still_refuses_the_proved_shape(tmp_path, monkeypatch, 
 
 def test_the_window_still_binds_the_proved_turn(tmp_path, monkeypatch):
     rows = single_turn()
-    rows[3] = end(53, 'handoff-end', 'answer')  # the turn ended before the handoff was posted
+    rows[2] = end(53, 'handoff-end', 'answer')  # the turn ended before the handoff was posted
     _, (got, why) = gate(tmp_path, monkeypatch, rows)
     assert got is None and why is not None
 
