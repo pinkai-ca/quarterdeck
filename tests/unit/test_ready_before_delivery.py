@@ -558,10 +558,11 @@ def test_a_composer_beside_an_unmeasured_sign_without_its_lift_is_refused_once_a
 
 def crossing(w, monkeypatch, moment):
     """The screen at rest, and the clock moved to MOMENT during the waiting readiness's own reading of it, once: the
-    reading the arm decides on (compaction._arm_word, called by rearm_waiting with the screen it has just read)
-    returns only after MOMENT, so the pass began inside the wait and proves rest at MOMENT."""
+    reading the arm decides on (compaction._arm_reading, called by rearm_waiting with the screen it has just read, and
+    by the first arm's _arm_locked) returns only after MOMENT, so the pass began inside the wait and proves rest at
+    MOMENT. The hold and the deadline are read again after it, at the decision, as before."""
     screen(w, monkeypatch, working=False)
-    real, done = compaction._arm_word, []
+    real, done = compaction._arm_reading, []
 
     def read(*args, **kwargs):
         found = real(*args, **kwargs)
@@ -569,7 +570,7 @@ def crossing(w, monkeypatch, moment):
             done.append(moment)
             w.clock.pin(moment)
         return found
-    monkeypatch.setattr(compaction, '_arm_word', read)
+    monkeypatch.setattr(compaction, '_arm_reading', read)
     return done
 
 

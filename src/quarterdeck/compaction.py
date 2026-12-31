@@ -1494,9 +1494,9 @@ RECORD_DIMENSIONS = frozenset({'record', 'turn-unknown', 'turn-open', 'queue-unk
                                'error-unmeasured'})
 WITNESSES = {'record': 'record', 'record and screen': 'record-and-screen', 'record and its own word': 'record-and-word'}
 WINDOW_LIMIT = 10000
-# The measured condition of the crew's plain Codex composer that declined this capture, as the reader decided it
-# (codex_screen_forms.CREW_180_CHECKS), or 'record-rest' where its resting layout matched and the record did not prove
-# rest (door.Door._crew_composer). Present only where the decision's own capture named one.
+# The measured condition of the plain crew composer that declined this capture, as its reader decided it (the
+# reader's own CREW_180_CHECKS), or 'record-rest' where its resting layout matched and the record did not prove rest
+# (door.Door._crew_composer). Present only where the decision's own capture named one.
 COMPOSER_CHECKS = ('size', 'status-row', 'right-field', 'placeholder', 'widths', 'activity', 'clock', 'gap',
                    'record-rest')
 
