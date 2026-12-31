@@ -35,6 +35,7 @@ from quarterdeck.ship import ShipError
 from .test_counted_stop_recovery import PROOF, SYSTEMS, codex, counted, fresh_opening, refused
 from .test_cross_program_failover import running, usage  # noqa: F401 - the staged seat's fixtures
 from .test_record_size_refusal import reported, staged  # noqa: F401
+from .test_restart_input_proof import direct_fresh, went_ahead
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -319,6 +320,75 @@ def test_a_window_closed_over_a_program_still_ending_is_certain(tmp_path, monkey
     assert override_stop.counts(runtime, 'worker', reply) and not override_stop.counts(runtime, 'worker', note)
     assert delivery_hold.path(runtime, 'worker').read_bytes() == held, 'the kept reply keeps its hold'
     assert reservation(runtime)[0] is None and reply.id in reservation(runtime)[2], 'certain: nothing given back'
+
+
+# -- an uncertain act stopped nothing: the launch's next opening carries a later valid reply ---------------------------
+
+def reply_to(r, store, request, body):
+    """The seat's own handoff on REQUEST with BODY, and its clearance, in one closed turn (as publish_reply posts)."""
+    r.source.begin('Generated handoff posting turn', 'synthetic-model', 'high')
+    handoff = store.prepare('order', 'worker', 'worker', body, re=request.id)
+    assert delivery_hold.prove(r.ship, handoff) is not None
+    store.write(handoff)
+    report = store.prepare('report', 'worker', post.SHIP, f'Handoff: {handoff.short}\nProtected work: none open',
+                           re=request.id)
+    assert delivery_hold.prove(r.ship, report) is not None
+    store.write(report)
+    r.source.end('Synthetic final answer')
+    return handoff
+
+
+@pytest.mark.parametrize('earlier', ['none kept', 'an earlier reply kept'])
+def test_a_failed_act_drops_no_later_valid_reply_from_the_next_fresh_opening(tmp_path, monkeypatch, earlier):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    store = post.Store(runtime)
+    _order, first = counted(r, monkeypatch)
+    if earlier == 'none kept':  # a later turn: the stop's own check keeps nothing
+        r.source.begin('Synthetic later input', 'synthetic-model', 'high')
+        r.source.end('Synthetic later reply')
+    with monkeypatch.context() as fault:  # the unnamed stop fails before its window closes
+        fault.setattr(r.seat, '_retire_window', lambda launched: (_ for _ in ()).throw(ShipError('synthetic cut')))
+        with pytest.raises(ShipError, match='synthetic cut'):
+            r.seat.down(caller=SYSTEMS, override='a stall', cleared_by='qd down by spock')
+    recorded = override_stop.load(runtime, 'worker')
+    act = recorded['acts'][-1]
+    assert act['state'] == 'failed' and recorded['voided'] == []
+    assert act['preserved'] == ([] if earlier == 'none kept' else [first.id])
+    launched = r.seat.launched()
+    assert not override_stop.stopped(runtime, 'worker', dict(pane=launched.pane, pid=launched.pid, at=launched.at,
+                                                             start=launched.start)), 'an uncertain act stopped nothing'
+    assert 'needs a new handoff' not in override_stop.line('worker', act)
+    # The still-live launch moves on: the journal asks again, and the seat posts a new, valid counted reply.
+    data = compaction.load(runtime, 'worker')
+    compaction.release(data, 'synthetic: the journal moved on')
+    compaction.retire_request(r.seat, data)
+    compaction.save(runtime, 'worker', data)
+    delivery_hold.end(runtime, 'worker', 'expired', handoff=first.id)
+    compaction.tick(r.seat)
+    request = compaction.decode(compaction.load(runtime, 'worker')['request'])
+    second = reply_to(r, store, request, 'Generated later handoff')
+    monkeypatch.setattr(compaction, '_ending_launch', lambda seat: dict(pane=launched.pane, pid=launched.pid,
+                                                                        at=launched.at, start=launched.start))
+    assert went_ahead(second) in direct_fresh(r)(), 'its first fresh start, with no retry of the stop between'
+    opening = r.launches[-1][-1]
+    assert opening.count(second.body) == 1 and first.body not in opening
+
+
+def test_voids_persisted_by_an_earlier_failed_act_still_hold(tmp_path, monkeypatch):
+    r = codex(tmp_path, monkeypatch, threshold=True)
+    runtime = r.ship.runtime
+    _order, reply = counted(r, monkeypatch)
+    launched = r.seat.launched()
+    identity = dict(pane=launched.pane, pid=launched.pid, at=launched.at, start=launched.start)
+    act = override_stop.begin(runtime, 'worker', caller='spock', why='a stall', launch=identity, handoffs={reply.id})
+    override_stop.ended(runtime, 'worker', act['id'], 'failed', 'synthetic cut')
+    data = override_stop.load(runtime, 'worker')
+    data['voided'] = [reply.id]  # what a failed act wrote before voids waited for a certain stop
+    override_stop.path(runtime, 'worker').write_text(json.dumps(data, sort_keys=True) + '\n')
+    assert not override_stop.counts(runtime, 'worker', reply), 'a persisted void stays void'
+    assert not override_stop.stopped(runtime, 'worker', identity)
+    assert handoff_refresh.explicit_handoff(r.seat, post.Store(runtime), expected=reply.id)[0] is None
 
 
 # -- the record-size reply -------------------------------------------------------------------------------------------

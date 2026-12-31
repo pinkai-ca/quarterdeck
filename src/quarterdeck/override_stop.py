@@ -125,12 +125,15 @@ def counts(runtime, seat, handoff) -> bool:
 
 
 def stopped(runtime, seat, launch) -> bool:
-    """Whether an override stopped this launch (pane, pid, at, start); ShipError when the record cannot be read."""
+    """Whether an override certainly stopped this launch (pane, pid, at, start): an act of it that stopped the seat or
+    closed its window over a program still ending (CERTAIN). An act still asked, failed or of unknown outcome stopped
+    nothing, so the launch's next opening chooses its reply by the ordinary rules, real voids still excluded (counts).
+    ShipError when the record cannot be read."""
     data = load(runtime, seat)
     if not data or not launch:
         return False
     identity = {key: launch.get(key) for key in ('pane', 'pid', 'at', 'start')}
-    return any(act['launch'] == identity for act in data['acts'])
+    return any(act['launch'] == identity and act['state'] in CERTAIN for act in data['acts'])
 
 
 def _now():
@@ -139,11 +142,12 @@ def _now():
 
 
 def begin(runtime, seat, *, caller, why, launch, handoffs, preserved=(), indexed=(), unkept=None) -> dict:
-    """Record the act before anything of the seat changes. Void what it found, except a reply that still counts:
-    that one is named on the act and is not added to the void list. A second override of the same launch, after one
-    cut short, continues that act: its attempt is added, its first words and notice kept, and the kept reply is the
-    one this call names. UNKEPT, where nothing is kept, is the selection check that refused the reply, in fixed words
-    (handoff_refresh.keep_words), so that the notice and the status say why the void."""
+    """Record the act before anything of the seat changes: the handoffs it found and the one reply that still counts,
+    named on the act. Nothing is voided here; the stop voids the rest only once it is certain (settle, void_unkept). A
+    second override of the same launch, after one cut short, failed or of unknown outcome, continues that act: its
+    attempt is added, its first words and notice kept, and the kept reply is the one this call names. UNKEPT, where
+    nothing is kept, is the selection check that refused the reply, in fixed words (handoff_refresh.keep_words), so
+    that the notice and the status say why."""
     data = load(runtime, seat) or dict(version=VERSION, seat=seat, voided=[], acts=[])
     now = _now().isoformat()
     identity = {key: launch.get(key) for key in ('pane', 'pid', 'at', 'start')}
@@ -198,13 +202,14 @@ def note_found(runtime, seat, act_id, found, keep=None) -> None:
 
 
 def kept_for(runtime, seat, ending) -> tuple[set, set]:
-    """The preserved handoffs and indexed requests of the act that stopped this launch. Empty when none did, or the
-    record cannot be read."""
+    """The preserved handoffs and indexed requests of the act that certainly stopped this launch (stopped). Empty when
+    none did, an uncertain act included, or the record cannot be read."""
     data = load(runtime, seat)
     if not data or not ending:
         return set(), set()
     identity = {key: ending.get(key) for key in ('pane', 'pid', 'at', 'start')}
-    act = next((act for act in reversed(data['acts']) if act['launch'] == identity), None)
+    act = next((act for act in reversed(data['acts']) if act['launch'] == identity and act['state'] in CERTAIN),
+               None)
     if act is None:
         return set(), set()
     preserved = {item for item in _kept(act) if item not in data['voided']}
@@ -283,7 +288,8 @@ def notice(seat, act) -> str:
     """Sent before the stop: it says what was asked, never that the seat stopped, and points to the status."""
     again = (f' This is attempt {len(act["attempts"]) + 1} of the same stop; no notice of an earlier attempt is '
              'known to have reached you.' if act['attempts'] else '')
-    fresh = '' if _kept(act) else ' Its next fresh start needs a new handoff.'
+    fresh = '' if _kept(act) else (' If it stops, its next fresh start needs a new handoff; until it stops, every '
+                                   'handoff stands as it was.')
     return (f'A stop of {seat} over its handoff was requested by {act["caller"]} with --override. Reason: '
             f'{act["reason"]}. {_decision(act)} Whether and when {seat} ended is not known yet: qd status shows the '
             f'outcome until its next start, which is ordinary recovery.{fresh}{again}')
@@ -341,8 +347,10 @@ def line(seat, act) -> str:
         text = f'{seat}: stopped by {who} over its handoff{retried}'
     if _kept(act):
         text += '; its current handoff still counts for the fresh start that follows while it stays current'
-    else:
+    elif state in CERTAIN:
         text += '; its next start is ordinary recovery and its next fresh start needs a new handoff'
+    else:  # an uncertain act voided nothing: its handoffs stand as they were until a stop completes
+        text += '; until a stop completes, its handoffs stand as they were'
         if (words := _unkept(act)) is not None:
             text += f' (not kept: {words.rstrip(".")})'
     if not act.get('notified'):
