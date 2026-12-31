@@ -318,6 +318,29 @@ def _crew_box(rows, raw):
     return start, '\n'.join(row[2:] for row in raw[start:67]), (-3,)
 
 
+# The editor's cursor row after an inline message whose last line fills the plain box, measured at 318 by 71 on
+# 30 Dec 2026: that line is the prefix and exactly the box's 315 columns (317 cells) with one cell of padding, and the
+# row under it is the whole width in spaces, the cursor's own row, which the message does not contain.
+CREW_180_WIDTH = 318
+CREW_180_FULL_ROW = 317  # the two-cell prefix and the box's 315 columns (CodexHarness.box_columns(318))
+
+
+def _crew_final_edge(raw, start, box):
+    """BOX without the cursor row that follows a full final line, in exactly the measured form; BOX unchanged in every
+    other case. The full line must be the prefix and 315 columns with exactly one padding space; the row after it,
+    the box's last, must be exactly CREW_180_WIDTH spaces. Nothing is trimmed or compared loosely: a shorter or longer
+    line, other padding, or another blank row keeps the box as it is, so the comparison decides as before."""
+    lines = box.split('\n')
+    last = start + len(lines) - 1
+    if len(lines) < 2 or last >= len(raw) or raw[last] != ' ' * CREW_180_WIDTH:
+        return box
+    full = raw[last - 1]
+    if (_crew_cells(full) != CREW_180_WIDTH or not full.endswith(' ') or full.endswith('  ')
+            or _crew_cells(full[:-1]) != CREW_180_FULL_ROW):
+        return box
+    return '\n'.join(lines[:-1])
+
+
 def _crew_activity(rows, start, offsets, *, empty):
     """A single live heading in place, or no activity. An inline terminal note belongs only
     to a live heading, never to the resting composer. A count elsewhere remains ambiguous."""
@@ -389,6 +412,7 @@ def _crew_plain_rows(raw):
     if found is None:
         return None
     start, box, offsets = found
+    box = _crew_final_edge(raw, start, box) if box and not box.startswith('[Pasted') else box
     if (any(_crew_cells(line) != 318 for line in raw[start - 1:70])
             or any(rows[start - 2:start]) or rows.count('› ' + PLACEHOLDER) != int(not box)):
         return None
