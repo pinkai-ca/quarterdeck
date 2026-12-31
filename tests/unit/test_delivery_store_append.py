@@ -1,8 +1,13 @@
-"""Generated targeted delivery, compared with the ordinary inventory path."""
+"""Generated targeted delivery, compared with the ordinary inventory path.
+
+Every watch here is the host-free stand-in (tests/watch_standin.py), and the host itself has no inotify instance to
+give for the file's length, so no case depends on how busy the machine is. The unavailable cases meet a refused
+instance or registration through post_index's own code."""
 
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
+import errno
 import os
 import time
 from types import SimpleNamespace
@@ -10,11 +15,21 @@ from unittest.mock import Mock
 
 import pytest
 
-from quarterdeck import alarms, pending, post, post_append, post_index, turn_failure
+from quarterdeck import alarms, file_watch, pending, post, post_append, post_index, turn_failure
+from tests.watch_standin import Watches, scarce_host
 from .test_delivery_notice_eligibility import BRIEF, accepted_once, crew, delivery
 from .test_delivery_reading import human_delivery
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
+@pytest.fixture(autouse=True)
+def watches(monkeypatch):
+    """The stand-in watch for every case, on a host with no instance to give (watch_standin)."""
+    scarce_host(monkeypatch)
+    standin = Watches.install(monkeypatch)
+    yield standin
+    standin.close_all()
 
 
 @pytest.fixture
@@ -258,16 +273,27 @@ def test_backdated_reply_does_not_mutate_the_old_reading(warmed):
 
 
 @crew
-@pytest.mark.parametrize('case', ['young', 'unavailable', 'two drops', 'links', 'changed before watch'])
-def test_no_proof_uses_the_ordinary_inventory(warmed, monkeypatch, case):
+@pytest.mark.parametrize('case', ['young', 'unavailable', 'unregistered', 'two drops', 'links',
+                                  'changed before watch'])
+def test_no_proof_uses_the_ordinary_inventory(warmed, monkeypatch, watches, case):
     w = warmed
     svc, store = w.svc, w.svc.store
+    opened = []
+    original = post_index.DirectoryChanges.__init__
+
+    def observed(self, *args):
+        original(self, *args)
+        opened.append(self)
+
+    monkeypatch.setattr(post_index.DirectoryChanges, '__init__', observed)
     if case == 'young':
         post.time.time_ns = lambda: store.dir.stat().st_mtime_ns
         assert store.all() == [w.message] and store._cache_at is None
         w.inventories.clear()
-    elif case == 'unavailable':
-        monkeypatch.setattr(post_index.DirectoryChanges, '__init__', lambda self, *_: setattr(self, 'fd', None))
+    elif case == 'unavailable':  # no instance to give, through post_index's own code
+        watches.refuse('instance', errno.EMFILE)
+    elif case == 'unregistered':  # an instance, but no watch on the store
+        watches.refuse('registration', errno.ENOSPC)
     elif case == 'links':
         monkeypatch.setattr(post, '_single_link', lambda info: False)
     elif case == 'changed before watch':
@@ -283,6 +309,10 @@ def test_no_proof_uses_the_ordinary_inventory(warmed, monkeypatch, case):
             assert watch.fd is None
         svc.drain_deliveries()
     assert not w.hits and w.inventories and w.alarms == [w.seat.name]
+    if case in ('unavailable', 'unregistered'):
+        stage, code = ('instance', errno.EMFILE) if case == 'unavailable' else ('registration', errno.ENOSPC)
+        assert opened and all(watch.fd is None and watch.cause == file_watch.reason(stage, code) for watch in opened)
+        assert not watches.registered, 'a refused registration also closes its instance'
     accepted_once(w, w.new)
 
 

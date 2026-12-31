@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import accounting_health, request_queue, service as servicemod
+from quarterdeck import accounting_health, file_watch, request_queue, service as servicemod
 from quarterdeck import service_status, service_wait, ship as shipmod
 from quarterdeck.service_timing import StatusMetadataSource, StatusTrigger
 from quarterdeck.service import Service
@@ -487,6 +487,9 @@ def test_resting_wait_returns_for_a_real_arrival(tmp_path):
     waiter = service_wait.Arrivals(runtime)
     waiter.refresh([])
     try:
+        if waiter.fd is None and str(waiter.problem).startswith(file_watch.STAGES['instance']):
+            # A real kernel wake is the subject here: a busy machine's want of an instance is named, never failed on.
+            pytest.skip(f'the real arrival this case needs could not be had: {waiter.problem}')
         assert waiter.fd is not None and waiter.watched
         ready = threading.Event()
         def arrive():

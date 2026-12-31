@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
+import errno
 import json
 import os
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ import pytest
 
 from quarterdeck import auth_failure, human_wake, post, post_index, recovery, service, turn_failure
 from quarterdeck.service import Service
+from tests.watch_standin import Watches, scarce_host
 
 
 def world(tmp_path):
@@ -826,8 +828,39 @@ def test_walk_rechecks_deliveries_served_at_its_own_checkpoint(human_delivery, m
         assert [attempt.result for attempt in journal.for_message(message.id)] == ['delivered']
 
 
-def test_stable_pass_shares_one_inventory_across_crew_wake_and_alarm(human_delivery, monkeypatch):
+@pytest.fixture
+def standin_watches(monkeypatch):
+    """The host-free stand-in watch (tests/watch_standin.py) on a host with no inotify instance to give."""
+    scarce_host(monkeypatch)
+    watches = Watches.install(monkeypatch)
+    yield watches
+    watches.close_all()
+
+
+@pytest.mark.parametrize('watch', ['quiet', 'no instance'])
+def test_stable_pass_shares_one_inventory_across_crew_wake_and_alarm(standin_watches, human_delivery, monkeypatch,
+                                                                     watch):
+    """One complete attempt inventory for the pass's crew, wake and alarm, while the pass's attempt watches stay
+    quiet. Where they cannot be had (no inotify instance), each selection reads the inventory again and nothing
+    else changes: the fallback, never a failure."""
     w = human_delivery
+    calls = []
+    results, arm = post._DeliveryAttemptPass.results, post._DeliveryAttemptPass._arm
+
+    def counted(self):
+        calls.append(True)
+        return results(self)
+
+    def refused(self):
+        standin_watches.refuse('instance', errno.EMFILE)
+        try:
+            return arm(self)
+        finally:
+            standin_watches.allow()
+
+    monkeypatch.setattr(post._DeliveryAttemptPass, 'results', counted)
+    if watch == 'no instance':
+        monkeypatch.setattr(post._DeliveryAttemptPass, '_arm', refused)
     crew = w.svc.seat('worker')
     w.svc.resolved_seats = lambda: [crew, w.seat]
     (w.svc.runtime / 'post/retired/index').mkdir(parents=True)
@@ -869,7 +902,10 @@ def test_stable_pass_shares_one_inventory_across_crew_wake_and_alarm(human_deliv
         selections.clear()
         w.svc.deliveries()
         assert len(complete_reads) == len(folds) == 1
-        assert len(metadata_reads) == count
+        if watch == 'quiet':
+            assert len(metadata_reads) == count
+        else:  # one inventory per selection's reading, each refused its watch at the first folder
+            assert len(metadata_reads) == len(calls) > count and standin_watches.refused == len(calls)
         assert [seat for seat, _ in selections] == [crew.name, w.seat.name, w.seat.name]
         first = selections[0][1]
         assert first is not None and all(results is first for _, results in selections)
