@@ -91,6 +91,15 @@ PLAIN_REST_VERSION = '0.177.1'
 PLAIN_REST_GEOMETRY = (319, 77)  # the Door's pane width and height, both as measured
 
 
+def crew_working_holds(screen, version) -> bool:
+    """Whether a crew seat's screen of this release, read working, waits for its turn's end before anything is typed:
+    the plain composer (type Screen, never a FramedScreen or another capture) with its working sign positively seen,
+    whether its box is read (the plain crew reader's or the adapter's own plain reading) or unread, on 0.180.0 alone.
+    How this composer takes typed input during a turn is not measured: the hint under its box names a queue key of
+    its own, and a delivery typed into it once stayed in the box. So it is not treated as queueing as the door types."""
+    return version == BACKGROUND_180_VERSION and type(screen) is Screen and screen.working is True
+
+
 @dataclass(frozen=True)
 class PlainRestCapture(Screen):
     """A plain, empty, not-working composer the Door captured from a pane of exactly the measured geometry, in a

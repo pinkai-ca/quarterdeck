@@ -48,8 +48,13 @@ def test_the_measured_rows(plain):
 def test_a_full_final_line_is_delivered_and_matched_at_the_look_and_the_submit(plain, active):
     svc, seat, live, record = plain
     live.update(active=active, visual=[FULL, ''])
-    if active:
+    if active:  # a working composer takes nothing by the submit key: held, and its draft still reads the same
         open_turn(record)
+        from .test_codex_crew_composer import drafted, held
+        held(seat, live, PAYLOAD)
+        frame = drafted(seat, live, PAYLOAD)
+        assert frame.box.split('\n')[1:] == [FULL + ' '] and seat.harness.box(PAYLOAD).matches(frame.box, 315)
+        return
     d = Door(seat)
     assert d.deliver(PAYLOAD, confirm=False).result == 'typed'
     assert not d.unread and live['pasted'] == live['submitted'] == 1

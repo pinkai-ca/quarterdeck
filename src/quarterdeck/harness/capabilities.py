@@ -64,6 +64,16 @@ def crew_composer_reader(harness: str, version: str):
     return None
 
 
+def crew_working_hold(harness: str, version: str, screen) -> bool:
+    """Whether a crew seat's SCREEN, read working on this release, waits for its turn's end before anything is typed
+    (codex_screen_forms.crew_working_holds): the Door's one policy for its readable, unread and pre-submit readings.
+    False for every other program."""
+    if harness == "codex":
+        from .codex_screen_forms import crew_working_holds
+        return crew_working_holds(screen, version)
+    return False
+
+
 def first_composer_reader(harness: str, version: str):
     """An optional first-input form and the native evidence needed on both sides of its capture."""
     if harness == "codex" and version == "0.180.0":

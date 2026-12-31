@@ -95,6 +95,25 @@ def layout(live):
     return '\n'.join(lines) + '\n'
 
 
+def held(seat, live, payload, speed=None):
+    """A working plain crew composer is not treated as queueing: the delivery is withheld for time before any paste,
+    with nothing typed, and the service retries it on its tick."""
+    d = Door(seat)
+    delivery = d.deliver(payload, speed=speed, confirm=False)
+    assert delivery.result == 'withheld' and 'working, program does not queue' in delivery.detail, str(delivery)
+    assert live['pasted'] == live['submitted'] == 0, 'nothing pasted, no key sent'
+    return d
+
+
+def drafted(seat, live, payload):
+    """The same working layout with PAYLOAD drawn in its box (no paste): the reader's own reading of that draft."""
+    live['box'] = payload.rstrip('\n')
+    shown = Door(seat).screen()
+    assert type(shown) is Screen and shown.working is True and shown.box
+    assert not Door(seat).reading(shown).open
+    return shown
+
+
 @pytest.fixture
 def plain(setup, monkeypatch):  # noqa: F811 -- imported stand-in fixture
     svc, seat, live, record = setup
@@ -147,6 +166,13 @@ def test_eight_pastes_read_before_and_after_and_again_at_submit(plain, active, p
     before = d.screen()
     assert type(before) is Screen and before.box == '' and before.working is active and not before.shows
     assert seat.harness.screen(before.text).box is None
+    if active:  # held before any paste; the reader still reads the working draft forms
+        held(seat, live, payload)
+        shown = drafted(seat, live, payload)
+        assert seat.harness.box(payload).matches(shown.box, 315)
+        if 'visual' in options:
+            assert [len(part.rstrip(' ')) for part in shown.box.splitlines()] == [51, 305, 310, 34]
+        return
     assert d.deliver(payload, confirm=False).result == 'typed'
     assert not d.unread and not d.unseen
     assert live['pasted'] == live['submitted'] == 1 and live['reads'] >= 2
@@ -162,12 +188,15 @@ def test_eight_pastes_read_before_and_after_and_again_at_submit(plain, active, p
 
 @pytest.mark.parametrize('case', ['fits', 'count', 'header', 'body', 'missing', 'changed', 'note', 'resized', 'launch'])
 def test_read_admission_never_submits_a_mismatch_or_falls_back_to_unread(plain, case):
+    """Read at rest at admission; the turn begins with the paste, so every frame after it is the measured working
+    layout with the case's change. A mismatch there is held at the reading after the paste, before the submit check;
+    a draft that changes only at the submit frame meets the working hold there. Neither falls back to unread."""
     svc, seat, live, record = plain
     parts = [*WRAP[:2], 'abcd ' + 'q' * 29] if case == 'fits' else WRAP
-    live.update(active=True, visual=parts, fold=case in ('count', 'note'), short=True, gap=1)
-    open_turn(record)
+    live.update(visual=parts, fold=case in ('count', 'note'), short=True, gap=1)
 
     def change(frame):
+        frame['active'] = True  # the turn begins with the paste; the record's own witness is unchanged across a capture
         if case == 'header':
             frame['changes'][63] = ('› qd > ' + 'j' * 46).ljust(318)
         if case == 'body' or (case == 'changed' and frame['reads'] == 2):
@@ -185,13 +214,34 @@ def test_read_admission_never_submits_a_mismatch_or_falls_back_to_unread(plain, 
             frame['changes'][64] = (WORKING + ONE[:-1]).ljust(318)
 
     live['after'] = change
+    payload = FOLDED if live['fold'] else wrapped(parts)
     d = Door(seat)
-    assert d.deliver(FOLDED if live['fold'] else wrapped(parts), confirm=False).result == 'blind'
+    delivery = d.deliver(payload, confirm=False)
+    assert delivery.result == 'blind', str(delivery)
     assert live['pasted'] == 1 and not live['submitted'] and not d.unread and not d.unseen
     if case == 'changed':
         assert d.submit_frame.box != d.after_paste.box
+        assert 'working, program does not queue; no submit key sent' in delivery.detail, str(delivery)
+    else:
+        assert d.submit_frame is None, 'held at the reading after the paste: the submit check is never reached'
     if case == 'fits':
-        assert d.after_paste.box and not seat.harness.box(wrapped(parts)).matches(d.after_paste.box, 315)
+        assert d.after_paste.box and not seat.harness.box(payload).matches(d.after_paste.box, 315)
+
+
+def test_a_draft_that_changes_before_the_submit_key_is_not_submitted(plain):
+    """At rest throughout, the check before the submit key still compares the draft with the reading after the paste:
+    a draft that changed between them is held, nothing submitted."""
+    svc, seat, live, record = plain
+
+    def change(frame):
+        if frame['reads'] == 2:
+            frame['changes'][66] = '  different'.ljust(318)  # INLINE's one body row on the resting layout
+    live['after'] = change
+    d = Door(seat)
+    delivery = d.deliver(INLINE, confirm=False)
+    assert delivery.result == 'blind' and 'composer changed before submit' in delivery.detail, str(delivery)
+    assert live['pasted'] == 1 and not live['submitted'] and not d.unread and not d.unseen
+    assert d.submit_frame.box != d.after_paste.box
 
 
 @pytest.mark.parametrize('active', (True, False))
@@ -206,6 +256,10 @@ def test_inline_rows_are_message_content_at_any_measured_offset(plain, active, b
         open_turn(record)
     # Two visual rows here are one logical line. The four-row body has hard newlines.
     payload = HEADER + '\n' + (' ' if len(body) == 2 else '\n').join(body) + '\n'
+    if active:
+        held(seat, live, payload)
+        assert seat.harness.box(payload).matches(drafted(seat, live, payload).box, 315)
+        return
     d = Door(seat)
     assert d.deliver(payload, confirm=False).result == 'typed'
     assert d.after_paste.working is active and d.submit_frame.box == d.after_paste.box
@@ -348,13 +402,11 @@ def test_other_measured_inline_cuts_and_activity(plain, status, parts, options):
     hyphen = parts[0].endswith('-')
     header = HEADER + ('hh' if hyphen or status == 63 else 'h')
     payload = header + '\n' + ('' if hyphen else ' ').join(parts) + '\n'
-    d = Door(seat)
-    assert d.deliver(payload, confirm=False).result == 'typed'
-    assert not d.unread and live['pasted'] == live['submitted'] == 1
-    assert d.after_paste.working and d.submit_frame.box == d.after_paste.box
+    held(seat, live, payload)
+    shown = drafted(seat, live, payload)
+    assert seat.harness.box(payload).matches(shown.box, 315)
     if hyphen:
-        assert not seat.harness.box(header + '\n' + ''.join(parts).replace('-', '') + '\n').matches(
-            d.after_paste.box, 315)
+        assert not seat.harness.box(header + '\n' + ''.join(parts).replace('-', '') + '\n').matches(shown.box, 315)
 
 
 @pytest.mark.parametrize('status, lines, history, note', [
@@ -368,8 +420,12 @@ def test_other_measured_folds_and_transcript_extent(plain, status, lines, histor
         open_turn(record)
     live.update(active=not history, fold=True, status=status, note=note)
     live['after'] = lambda frame: frame.update(history=history)
-    d = Door(seat)
     payload = FOLDED + 'another line\n' * (lines - 2)
+    if not history:  # working: held, and the drafted fold still reads its whole count
+        held(seat, live, payload)
+        assert drafted(seat, live, payload).box.strip() == f'[Pasted Content {len(payload)} chars]'
+        return
+    d = Door(seat)
     assert d.deliver(payload, confirm=False).result == 'typed'
     assert not d.unread and live['pasted'] == live['submitted'] == 1
     assert d.after_paste.working is (not history)
@@ -414,9 +470,14 @@ def test_turn_finishing_between_empty_and_fold_needs_its_own_record_proof(plain)
         live.update(active=False, history=114)
 
     svc.tmux.paste = finish
+    assert Door(seat).screen().working
+    held(seat, live, FOLDED)  # while it works nothing is pasted
+    with record.open('a') as stream:
+        stream.write(row('event_msg', {'type': 'task_complete'}, post.now()))
+    live.update(active=False, history=114)
+    svc.tmux.paste = paste
     d = Door(seat)
-    assert d.screen().working
-    assert d.deliver(FOLDED, confirm=False).result == 'typed'
+    assert d.deliver(FOLDED, confirm=False).result == 'typed'  # the turn ended: delivered once, by its own record proof
     assert d.after_paste.working is False and d.submit_frame.box == d.after_paste.box
     assert not d.unread and live['submitted'] == live['pasted'] == 1
 

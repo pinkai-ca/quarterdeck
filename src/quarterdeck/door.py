@@ -37,7 +37,7 @@ from pathlib import Path
 from . import durable, ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
 from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rules, complete_box_wrap_slack,
-                                   activity_unseen_reader, crew_composer_reader, first_composer_reader,
+                                   activity_unseen_reader, crew_composer_reader, crew_working_hold, first_composer_reader,
                                    held_box_wrap_rule, known_holds,
                                    persistent_screen_queue, plain_capture_reader, provider_wait_reader, screen_forms,
                                    startup_animation_reader)
@@ -749,6 +749,8 @@ class Door:
             return Reading(False, "first composer lacks stable launch and record evidence", "needs a human")
         if screen.working is not False and not self.harness.queues_while_working(self.seat.spec):
             return Reading(False, "screen not read, and the program takes no input while it works", "needs a human")
+        if screen.working is True and not self.queues_while_working(screen):  # the crew release's policy, for time
+            return Reading(False, "working, program does not queue", "time", working=True)
         return Reading(True, UNREAD, working=screen.working, unread=True)
 
     def unseen_admission(self, screen: Screen | None, base: Reading) -> Reading | None:
@@ -889,11 +891,28 @@ class Door:
             return Reading(False, "text in the box", "needs a human")
         if screen.working is None:
             return Reading(False, ACTIVITY_UNKNOWN, "time")
-        if screen.working is True and not self.harness.queues_while_working(self.seat.spec):
+        if screen.working is True and not self.queues_while_working(screen):
             return Reading(False, "working, program does not queue", "time", working=True)
         if not self.harness.startup_ready(getattr(self.seat, 'home', None)):
             return Reading(False, "starting, waiting for the program's startup choice", "time")
         return Reading(True, working=screen.working)
+
+    def queues_while_working(self, screen) -> bool:
+        """Whether a message typed into SCREEN during a turn is taken as the door types it: the adapter's answer for the
+        seat, and, for a crew seat (never a person's session, a waking line or a hand), its program's policy for the
+        launch's release on this very screen (capabilities.crew_working_hold), read only where its working sign is
+        positively seen. A launch that cannot be read keeps the adapter's answer."""
+        if not self.harness.queues_while_working(self.seat.spec):
+            return False
+        if (screen is None or screen.working is not True or not self.witnessing()
+                or getattr(getattr(self.seat, 'spec', None), 'role', None) == 'hand'):
+            return True
+        try:
+            launched = self.seat.launched()
+        except Exception:
+            return True
+        version = getattr(launched, 'version', None) if launched is not None else None
+        return not (isinstance(version, str) and crew_working_hold(self.harness.name, version, screen))
 
     def past_start_bound(self) -> bool:
         """The launch is proved past its start-up bound; a launch that cannot be read is not."""
@@ -1738,7 +1757,7 @@ class Door:
         unread = self.unread and current is not None and current.box is None and current.interruption is None
         if current is None or (current.working is None and not unread and not self.unseen):
             return "current activity unknown before submit; no key sent"
-        if current.working is True and not self.harness.queues_while_working(self.seat.spec):
+        if current.working is True and not self.queues_while_working(current):
             return "working, program does not queue; no submit key sent"
         before = self.before_submit
         if before is not None and (current.box != before.box
