@@ -101,6 +101,16 @@ def resumed_turn_reader(harness: str):
     return None
 
 
+def counted_turn_end_reader(harness: str):
+    """The proof that a counted handoff's own turn ended with only its own bookkeeping after it, read from the record
+    alone (handoff_refresh._check, where the program's ordinary close proof cannot say): claude_turn_end. None for every
+    other program, whose start keeps its ordinary proof."""
+    if harness == "claude":
+        from .claude_turn_end import counted_turn_end
+        return counted_turn_end
+    return None
+
+
 def first_composer_reader(harness: str, version: str):
     """An optional first-input form and the native evidence needed on both sides of its capture."""
     if harness == "codex" and version == "0.180.0":

@@ -1482,6 +1482,27 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     return found, why
 
 
+def _counted_end(seat, record, selected, earliest, handoff, report_at) -> bool:
+    """Whether a counted handoff's own turn is proved ended from its record alone, where the program's ordinary close
+    proof cannot say (capabilities.counted_turn_end_reader; claude_turn_end). Only where the counted handoff stands: its
+    publication's posting turn on the joined record. The proved turn must hold the handoff's window: the request (or
+    the launch) before its prompt, its prompt before the posting turn's input, that input before the handoff, the
+    handoff before its report, and the report before the turn's end. False for every other program, and wherever the
+    proof holds: the ordinary refusal then stands. Every other hold of _check is unchanged."""
+    from .harness import capabilities
+    reader = capabilities.counted_turn_end_reader(seat.harness.name)
+    posting = selected[2].get('turn') if selected is not None and isinstance(selected[2], dict) else None
+    if reader is None or not isinstance(posting, dict) or posting.get('record') != str(record):
+        return False
+    try:
+        input_at = datetime.fromisoformat(posting['input_at'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    found, why = reader(record, posting)
+    return (why is None and found is not None
+            and earliest <= found.started <= input_at <= handoff.at <= report_at <= found.ended)
+
+
 def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None,
            projected=False):
     from . import idle, pending, refusal, resting_failover
@@ -1634,30 +1655,40 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     ordinary_refusal = None
     from .harness import after_turn
     waiting = {'waiting_input_lifted': True} if counted_turn else {}
+    proved = []
+
+    def counted_end() -> bool:
+        """Read once, where the program's ordinary close proof cannot say: the counted turn end (_counted_end)."""
+        if not proved:
+            proved.append(_counted_end(seat, record, selected, earliest, handoff, report_at))
+        return proved[0]
+
     if close is not NotImplemented:
         if measured_human and state.failure is not None:
             return None, f'its last turn ended with a {state.failure.kind}'
         if close is None:
-            ordinary_refusal = f'its last turn is not proved complete: {UNPROVED_END}'
+            if not counted_end():
+                ordinary_refusal = f'its last turn is not proved complete: {UNPROVED_END}'
         elif not (earliest <= close.turn.started <= close.input_at <= handoff.at <= report_at <= close.turn.ended):
             return None, STALE_HANDOFF
         elif explicit is not None and (not turns or (turns[-1].index, turns[-1].started, turns[-1].ended) !=
                                        (close.turn.index, close.turn.started, close.turn.ended)):
             return None, 'its counted handoff is stale or its latest turn is unproved'
         elif not close.tail_clear and (not counted_turn or after_turn.later_work(
-                seat.harness.name, record, close.turn.ended, waiting_input_lifted=True) is not None):
+                seat.harness.name, record, close.turn.ended, waiting_input_lifted=True) is not None) \
+                and not counted_end():
             ordinary_refusal = TAIL_UNPROVED
         if ordinary_refusal is not None and not measured_human:
             return None, ordinary_refusal
     else:
         if not state.completed_turns:
             return None, 'its turn is open or its record cannot be read'
-        if (why := unproved(state, turns)) is not None:
+        if (why := unproved(state, turns)) is not None and not counted_end():
             return None, f'its last turn is not proved complete: {why}'
         if stale(state, turns, handoff.at, report_at):
             return None, STALE_HANDOFF
         if (later := after_turn.later_work(seat.harness.name, record, state.completed_turns[-1].ended,
-                                          **waiting)) is not None:
+                                          **waiting)) is not None and not counted_end():
             return None, f'its handoff is stale or unproved: {later}'
     try:
         if _identity(record) != before:
