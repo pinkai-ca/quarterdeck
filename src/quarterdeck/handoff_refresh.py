@@ -1802,8 +1802,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
             if ordinary_refusal is None:
                 # The counted and explicit routes, the counted handoff standing and its turn end proved above: the
                 # orders lift the check on waiting input for such a seat (counted_lift). The plain route keeps it.
-                lift = acting is not None and selected is not None
-                why = _later_input(seat, launched, record, handoff.at, store, current, **waiting, counted_lift=lift)
+                lift = {'counted_lift': True} if acting is not None and selected is not None else {}
+                why = _later_input(seat, launched, record, handoff.at, store, current, **waiting, **lift)
                 ordinary_input_unknown = acting is None and measured_human and why == INPUT_UNPROVED
                 if why is not None and not ordinary_input_unknown:
                     return None, why
