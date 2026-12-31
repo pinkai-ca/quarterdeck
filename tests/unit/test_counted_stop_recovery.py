@@ -100,9 +100,10 @@ def reserved_before(step, reply_id):
 
 
 def voided_before(step, reply_id):
-    """``begin`` has voided ``reply_id`` and the reservation still names it. No candidate remains."""
+    """``begin`` has not kept ``reply_id`` and the reservation still names it. No candidate remains. Its void waits for
+    the certain stop, so it is not on the void list yet."""
     reserved_before(step, reply_id)
-    assert step['before']['proved'] is False and reply_id in step['before']['voided']
+    assert step['before']['proved'] is False and reply_id not in step['before']['voided']
     assert step['before']['why'] == PROOF
     assert step['before']['accepted'] == (None, None) and step['before']['published'] == (None, None)
 

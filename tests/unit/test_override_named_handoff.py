@@ -206,7 +206,7 @@ def test_handoff_is_given_with_an_override_alone_and_names_one_handoff_of_the_la
     r = codex(tmp_path, monkeypatch, threshold=True)
     _order, reply = counted(r, monkeypatch)
     assert '--override alone' in refused(r, caller=SYSTEMS, handoff=reply.id)
-    assert 'does not name one handoff' in refused(r, caller=SYSTEMS, override=FOR_FRESH, handoff='ord-000000')
+    assert 'does not name one handoff' in refused(r, caller=SYSTEMS, override=FOR_FRESH, handoff='no-such-handoff')
 
 
 def test_a_named_reply_stale_by_a_later_turn_is_refused_before_anything_changes_and_never_revived(tmp_path,

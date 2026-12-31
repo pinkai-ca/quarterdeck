@@ -217,6 +217,21 @@ def kept_for(runtime, seat, ending) -> tuple[set, set]:
     return preserved, indexed
 
 
+def kept_named(runtime, seat, ending) -> set:
+    """The reply the latest act of this launch named as kept, whatever its outcome, minus any void. Not a stop and
+    not a filter: the carriage reads such a reply's publication proof again before it types it, so an uncertain act's
+    kept reply meets the same proof a certain one does. Empty where no act names one or the record cannot be read."""
+    try:
+        data = load(runtime, seat)
+    except ShipError:
+        return set()
+    if not data or not ending:
+        return set()
+    identity = {key: ending.get(key) for key in ('pane', 'pid', 'at', 'start')}
+    act = next((act for act in reversed(data['acts']) if act['launch'] == identity), None)
+    return set() if act is None else {item for item in _kept(act) if item not in data['voided']}
+
+
 def settle(runtime, seat, act_id, found, preserved, unkept=None) -> str | None:
     """The stop ended the seat. Keep ``preserved`` when it is still one of the handoffs found; void every other
     handoff the act names. Where nothing is kept, UNKEPT (fixed words) replaces the act's reason, else that stands.
@@ -347,10 +362,11 @@ def line(seat, act) -> str:
         text = f'{seat}: stopped by {who} over its handoff{retried}'
     if _kept(act):
         text += '; its current handoff still counts for the fresh start that follows while it stays current'
-    elif state in CERTAIN:
-        text += '; its next start is ordinary recovery and its next fresh start needs a new handoff'
-    else:  # an uncertain act voided nothing: its handoffs stand as they were until a stop completes
-        text += '; until a stop completes, its handoffs stand as they were'
+    else:
+        if state in CERTAIN:
+            text += '; its next start is ordinary recovery and its next fresh start needs a new handoff'
+        else:  # an uncertain act voided nothing: its handoffs stand as they were until a stop completes
+            text += '; until a stop completes, its handoffs stand as they were'
         if (words := _unkept(act)) is not None:
             text += f' (not kept: {words.rstrip(".")})'
     if not act.get('notified'):

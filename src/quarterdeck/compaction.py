@@ -2568,6 +2568,7 @@ def _choose_reply(seat, store, roots, refused, data, unknown, *, hold=LIVE):
     try:
         stopped = override_stop.stopped(runtime, name, ending)
         kept, _indexed = override_stop.kept_for(runtime, name, ending) if stopped else (set(), set())
+        named = override_stop.kept_named(runtime, name, ending)  # its proof is read again below, never a filter
     except ShipError as error:
         raise held(str(error)) from None
     void_note = 'its handoff was voided when a systems seat stopped it; its open messages are indexed'
@@ -2678,12 +2679,13 @@ def _choose_reply(seat, store, roots, refused, data, unknown, *, hold=LIVE):
     carried = next((m for m in roots if m.id == reply.id), None)
     if carried is None:
         raise held(f'{about} is not among the open messages this start carries')
-    # The stop's last check used this same proof. Carriage reads it again for a reply the override kept, and
-    # for a request posted before this launch (a resume). An ordinary reply posted in the launch now ending
-    # is unchanged: its publication proof above is enough, including where the turn is still open.
-    # None holds. False voids a kept reply and refuses any other.
+    # The stop's last check used this same proof. Carriage reads it again for a reply an override named as kept
+    # (by a certain stop, or by an act that did not complete), and for a request posted before this launch (a
+    # resume). An ordinary reply posted in the launch now ending is unchanged: its publication proof above is
+    # enough, including where the turn is still open. None holds. False voids a certainly kept reply and refuses
+    # any other.
     from . import handoff_refresh
-    if (stopped and reply.id in kept) or request.at < datetime.fromisoformat(launch['at']):
+    if (stopped and reply.id in kept) or reply.id in named or request.at < datetime.fromisoformat(launch['at']):
         verdict = handoff_refresh.same_posting(seat, reply, evidence)
         if verdict is None:
             raise held(f'{about} cannot be read against the joined record and last turn of its publication')
