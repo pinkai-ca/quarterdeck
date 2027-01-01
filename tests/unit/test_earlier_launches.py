@@ -261,7 +261,7 @@ def test_the_launched_window_carries_both_seat_keys(tmp_path, monkeypatch):
     tmux = SimpleNamespace(ship=False, has_session=lambda title: True,
                            session_environment=lambda title, key: str(folder),
                            new_window=lambda title, display, cwd, argv, env, **_: opened.append(env) or 'pane')
-    stub = SimpleNamespace(name=NAME, tmux=tmux, session=SimpleNamespace(title='crew', human=False),
+    stub = SimpleNamespace(name=NAME, tmux=tmux, session=SimpleNamespace(title='crew', human=False, window_size=None),
                            ship=SimpleNamespace(folder=folder, runtime=folder / 'runtime', cwd_of=lambda spec: tmp_path),
                            spec=SimpleNamespace(display=NAME, temporary=False), harness=SimpleNamespace(synthetic=True),
                            _launch_words=lambda argv, env, path: ['true'])
@@ -390,15 +390,19 @@ def test_an_empty_environment_inside_the_tree_voids_the_census(folder):
 
 def test_an_exec_between_the_reads_voids_the_census(folder, monkeypatch):
     """The ids stay through an exec; the program does not. A process whose program changes between the readings
-    before and after its environment and command line is a changed process, and the census holds."""
+    before and after its environment and command line is a changed process, and the census holds. The stand-in execs
+    during every read of that environment, into whichever program it does not run, so each independent reading (this
+    one and the census's own) crosses an exec."""
     directory = folder.process(198, '799', 3456, folder.labels, b'sh\0-c\0sleep 30\0', 'shell')
     (folder.programs / 'sleep').write_bytes(b'sleep')
     original = earlier_launches.keys
 
     def exec_while_read(stream):
         if os.fspath(stream.name) == os.fspath(directory / 'environ'):
-            (directory / 'exe').unlink()
-            (directory / 'exe').symlink_to(folder.programs / 'sleep')
+            link = directory / 'exe'
+            into = 'shell' if Path(os.readlink(link)).name == 'sleep' else 'sleep'
+            link.unlink()
+            link.symlink_to(folder.programs / into)
         return original(stream)
     monkeypatch.setattr(earlier_launches, 'keys', exec_while_read)
     with pytest.raises(ValueError):
