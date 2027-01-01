@@ -262,13 +262,21 @@ def checks(reader, current, lower, boot, rows, history=None, record=None):
         check(f'{index}: other evidence at a carrier', task.other_evidence_at in times)
         check(f'{index}: latest at its acknowledgement, a carrier or before the boot', task.latest is not None
               and (task.latest == task.acknowledged_at or task.latest in times or task.latest < boot))
-        carrier_lines = {entry[0] for entry in carriers}
-        strangers = [number for number, row in lines
-                     if number > rows and number not in carrier_lines and _names(row, {call, identity})]
-        fact['other rows after the cut naming it'] = len(strangers)
-        check(f'{index}: after the cut only its carriers', not strangers)
         native = background.native
         seen = native.get(('call', call)), native.get(('ack', call)), native.get(('task', identity))
+        # After the cut a row may name the task where the reader places nothing by it (a restatement, a copy, the
+        # notice's own bookkeeping): not the task's native evidence, at none of its times, no stopped-list place.
+        placed = {ordinal for entry in seen if entry is not None
+                  for ordinal in (entry.place, entry.callback_place, entry.contrary) if ordinal is not None}
+        stopped_places = set(places)
+        carrier_lines = {entry[0] for entry in carriers}
+        naming = [(ordinal, number, row) for ordinal, (number, row) in enumerate(lines, 1)
+                  if number > rows and number not in carrier_lines and _names(row, {call, identity})]
+        placing = [number for ordinal, number, row in naming
+                   if ordinal in placed or ordinal in stopped_places or _when(row.get('timestamp')) in times]
+        fact.update({'other rows after the cut naming it': len(naming),
+                     'of them placing something': len(placing)})
+        check(f'{index}: after the cut nothing else placed', not placing)
         if None not in seen:
             fact.update(call_count=seen[0].count, ack_count=seen[1].count, notices=seen[2].notices,
                         callbacks=seen[2].callbacks, texts=len(seen[2].texts),
@@ -283,7 +291,14 @@ def checks(reader, current, lower, boot, rows, history=None, record=None):
         check(f'{index}: one acknowledgement row', ack_seen.count == 1 and ack_seen.place == task.ack_index
               and ack_seen.names == {identity} and not ack_seen.void)
         check(f'{index}: task evidence not void', not task_seen.void)
-        check(f'{index}: task evidence without a contrary', task_seen.contrary is None)
+        # A contrary (a stop asked of the task, or its status seen) inside the prefix and dated before the boot is
+        # the earlier launch's; one after the cut holds.
+        contrary = line(task_seen.contrary) if task_seen.contrary is not None else None
+        contrary_row = next((row for number, row in lines if number == contrary), None) if contrary else None
+        fact['contrary inside the prefix'] = None if task_seen.contrary is None else bool(contrary and contrary <= rows)
+        check(f'{index}: no contrary after the cut', task_seen.contrary is None or (
+            contrary is not None and contrary <= rows and contrary_row is not None
+            and (moment := _when(contrary_row.get('timestamp'))) is not None and moment < boot))
         check(f'{index}: task evidence names only its call', task_seen.names == {call})
         check(f'{index}: one callback at the notice', task_seen.callbacks == 1 and task_seen.callback_place == place)
         check(f'{index}: notice carriers', 1 <= task_seen.notices <= 2 + len(killed))
