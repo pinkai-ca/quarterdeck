@@ -260,6 +260,28 @@ def counted(refresh, monkeypatch, **options):  # noqa: F811 - the fixture is pas
                    **options)
 
 
+class _Refused(Exception):
+    """The claimed act refused at its first check: it saved no use record, which the shared fixture cannot unpack."""
+
+
+def counted_refused(refresh, monkeypatch):  # noqa: F811 - the fixture is passed in
+    """The answer of a counted act refused at its first check, which returns before any use record is saved
+    (handoff_refresh._claimed_act), with the runtime's use records read at once: none, so nothing started."""
+    from quarterdeck import handoff_refresh
+    real, seen = handoff_refresh._claimed, []
+
+    def claimed(service, *args, **kwargs):
+        answer = real(service, *args, **kwargs)
+        seen.append((answer, handoff_refresh.records(service.runtime)))
+        raise _Refused()
+
+    monkeypatch.setattr(handoff_refresh, '_claimed', claimed)
+    with pytest.raises(_Refused):
+        counted(refresh, monkeypatch)
+    (answer, uses), = seen
+    return answer, uses
+
+
 def words(*texts):
     return sum(str(text).count(claude_restart.WORDS) for text in texts)
 
@@ -316,12 +338,12 @@ def test_where_the_ordinary_decision_refuses_on_the_notice_the_settlement_admits
 @SHIP
 def test_without_the_settlement_the_ordinary_refusal_stands(refresh, monkeypatch):  # noqa: F811
     from quarterdeck import handoff_refresh
-    stand_in_proof(monkeypatch, [False])
-    decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL)
-    answer, use, staged, _, _, notices = counted(refresh, monkeypatch)
-    assert not answer.startswith('quill started fresh') and not staged, answer
-    assert handoff_refresh.NO_SETTLEMENT not in answer, 'the ordinary refusal is the one given'
-    assert words(answer, *notices, *use['notices']) == 0
+    calls = stand_in_proof(monkeypatch, [False])
+    passes = decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL)
+    answer, uses = counted_refused(refresh, monkeypatch)
+    assert not answer.startswith('quill started fresh') and uses == [], answer
+    assert claude_restart.REFUSAL in answer and handoff_refresh.NO_SETTLEMENT not in answer, 'the ordinary refusal'
+    assert calls and True in passes and words(answer) == 0, 'decided again, the settlement read and not proved'
 
 
 @SHIP
@@ -329,10 +351,10 @@ def test_without_the_settlement_the_ordinary_refusal_stands(refresh, monkeypatch
                                      f'its last turn is not proved complete: {STOPPED_RESUME}'])  # not the fixed form
 def test_any_other_refusal_stands_and_the_settlement_is_never_read(refresh, monkeypatch, refused):  # noqa: F811
     calls, passes = stand_in_proof(monkeypatch, [True]), decisions(monkeypatch, ordinary_refuses=refused)
-    answer, use, staged, _, _, notices = counted(refresh, monkeypatch)
-    assert not answer.startswith('quill started fresh') and not staged, answer
-    assert calls == [] and True not in passes, 'never decided again on the settlement'
-    assert words(answer, *notices, *use['notices']) == 0
+    answer, uses = counted_refused(refresh, monkeypatch)
+    assert not answer.startswith('quill started fresh') and uses == [] and refused in answer, answer
+    assert calls == [] and passes and True not in passes, 'never decided again on the settlement'
+    assert words(answer) == 0
 
 
 @SHIP
@@ -340,10 +362,10 @@ def test_a_reading_changed_since_the_ordinary_refusal_keeps_that_refusal(refresh
     calls = stand_in_proof(monkeypatch, [True])
     passes = decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL, between=lambda: append(
         SimpleNamespace(record=refresh.record), forms.row('system', 40, forms.NEW, subtype='turn_duration')))
-    answer, use, staged, _, _, notices = counted(refresh, monkeypatch)
-    assert not answer.startswith('quill started fresh') and not staged, answer
+    answer, uses = counted_refused(refresh, monkeypatch)
+    assert not answer.startswith('quill started fresh') and uses == [] and claude_restart.REFUSAL in answer, answer
     assert calls == [] and True in passes, 'the settled pass stopped at the changed record, before any settlement'
-    assert words(answer, *notices, *use['notices']) == 0
+    assert words(answer) == 0
 
 
 @SHIP
