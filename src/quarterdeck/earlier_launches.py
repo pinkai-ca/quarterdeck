@@ -25,11 +25,15 @@ of this module); this module proves the rest, and claims nothing ended:
    A missing, unmatched or unproved prefix, a row after it dated earlier or not readable, an unreadable boot time, or
    a start inside the margin holds.
 3. One live watch. A census of every process of this user, whatever its scope, taken twice and read the same:
-   - every process's arguments are read whole (watch_target): a qd inbox watch, by its interpreter, its entry (an
+   - every process's arguments are read whole (target): a qd inbox watch, by its interpreter, its entry (an
      absolute .../qd or -m quarterdeck), qd's global options (--ship FOLDER, --json) and its own (a seat, --wait, --all,
      --json); a qd or Python process whose arguments cannot be read whole, run past their bound, or take a form not
      classified here holds, and so does a live process of this user whose arguments read empty, as they do inside an
-     exec: zero bytes cannot show it is no watch, so the census holds wherever it stands;
+     exec: zero bytes cannot show it is no watch, so the census holds wherever it stands. Any other Python process is
+     no watch only where none of its words names qd (a relative script path, a link, a wrapper's argument), names the
+     package (save the module of -m where it is on the exact list of the package's known non-watch modules, such as
+     the persistent accounting worker) or is an inbox word: an interpreter flag not on the list before any of those,
+     an unlisted package module, or an inbox word outside its classified place holds;
    - every watch carries both seat keys (keys), and its actual target (its --ship and seat, where given) agrees with
      them; its ancestry reaches its own seat's current launched program, as that ship's trusted launch record names it
      by pid and start, and that program's own environment is readable and carries the same two labels; a watch with
@@ -68,6 +72,12 @@ NONE, SHIP_ONLY, PARTIAL, UNREADABLE = 'none', 'ship only', 'partial', 'unreadab
 ARGUMENTS_BOUND = 4 * inventory_processes.MAX_ARGV  # a whole command line, read at once; more holds
 INTERPRETER_FLAGS = frozenset({b'-I', b'-E', b'-s', b'-S', b'-u', b'-B', b'-P', b'-O', b'-OO'})
 INBOX_FLAGS = frozenset({b'--wait', b'--all', b'--json'})
+# The package's own modules that the package starts with -m and that run no watch: the persistent accounting worker
+# (accounting_slices), the status reader (status_worker), the allowance reading (usage_poll), the jail's environment
+# and relay launchers (sandbox) and the key launcher (key_launch). Exact: any other package module holds.
+KNOWN_MODULES = frozenset({b'quarterdeck.accounting_slices', b'quarterdeck.status_worker',
+                           b'quarterdeck.harness.allowance', b'quarterdeck.jail_environment',
+                           b'quarterdeck.endpoint_relay', b'quarterdeck.key_launch'})
 BOOT_MARGIN = timedelta(seconds=60)  # against a clock step: a launch this close before the boot proves nothing by it
 STAT_BOUND = 1 << 20
 
@@ -166,7 +176,9 @@ def keys(stream):
 def target(arguments: bytes):
     """What one whole command line (ARGUMENTS, NUL-separated as the kernel gives it) runs: False where it is no qd inbox
     watch; (ship folder or None, seat or None) for a watch, its --ship and its seat as given; None where it cannot be
-    told: a Python or qd command line cut short or past its bound, or a qd one in a form not classified here.
+    told: a Python or qd command line cut short or past its bound, a qd one in a form not classified here, or any other
+    Python command line that may be a watch (_other). The classified entries are an absolute .../qd and -m quarterdeck
+    after the listed interpreter flags: inbox there is a watch, another verb none, unless an inbox word follows it.
 
     A command line that does not end in NUL was cut short or rewritten in place: a program that names itself so (a
     title) is no watch unless its first word is a Python interpreter, which then holds. Empty arguments are no watch
@@ -186,14 +198,12 @@ def target(arguments: bytes):
     index = 1
     while index < len(words) and words[index] in INTERPRETER_FLAGS:
         index += 1
-    if index < len(words) and words[index] == b'-m':
-        if words[index + 1:index + 2] != [b'quarterdeck']:
-            return False  # another module
+    if words[index:index + 2] == [b'-m', b'quarterdeck']:
         index += 2
     elif index < len(words) and Path(os.fsdecode(words[index])).is_absolute() and Path(os.fsdecode(words[index])).name == 'qd':
         index += 1
     else:
-        return False  # Python running something that is not qd
+        return _other(words, index)
     folder = None
     while index < len(words) and words[index].startswith(b'-'):
         word = words[index]
@@ -208,17 +218,35 @@ def target(arguments: bytes):
         else:
             return None  # a global option this reading does not classify
     if index >= len(words) or words[index] != b'inbox':
-        return False  # another verb, or none
+        return None if b'inbox' in words[index:] else False  # another verb, or none; an inbox word past it holds
     seat = None
     for word in words[index + 1:]:
         if word in INBOX_FLAGS:
             continue
         name = os.fsdecode(word)
-        if seat is None and not word.startswith(b'-') and inventory_processes.seat_name(name):
+        if seat is None and word != b'inbox' and not word.startswith(b'-') and inventory_processes.seat_name(name):
             seat = name
             continue
-        return None  # a second seat or an option this reading does not classify
+        return None  # a second seat, a second inbox word or an option this reading does not classify
     return folder, seat
+
+
+def _other(words, index):
+    """A whole Python command line whose words from INDEX on are neither an absolute qd entry nor -m quarterdeck
+    after the listed interpreter flags: False where it is proved no qd at all, None where it may be a watch. A word
+    that names qd (a script path, relative, through a link or passed to a wrapper), names the package (a module, or
+    -m joined to one) or is an inbox word holds; so does everything after a flag not on the list, where one of those
+    follows it. The one word passed over is the module of -m itself, where it is on the exact list of the package's
+    known non-watch modules."""
+    rest = words[index:]
+    if rest[:1] == [b'-m'] and rest[1:2] and rest[1] in KNOWN_MODULES:
+        rest = rest[2:]  # a known non-watch module of the package: its other words are still read
+    for word in rest:
+        module = word[2:] if word.startswith(b'-m') else word
+        if (word == b'inbox' or Path(os.fsdecode(word)).name == 'qd'
+                or module == b'quarterdeck' or module.startswith(b'quarterdeck.')):
+            return None
+    return False  # no qd entry, no package module and no inbox word: proved no watch
 
 
 def _arguments(directory: Path):

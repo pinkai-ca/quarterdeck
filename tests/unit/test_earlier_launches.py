@@ -61,16 +61,34 @@ def words(*parts):
     (words('python3', '-I', '-m', 'quarterdeck', '--ship', '/s/ship', 'inbox', 'quill', '--wait'),
      (Path('/s/ship'), 'quill')),
     (words('python3.12', '/s/ship/runtime/bin/qd', '--ship=/s/ship', '--json', 'inbox', '--all'), (Path('/s/ship'), None)),
+    (words('python3', '-m', 'quarterdeck', 'inbox'), (None, None)),
     (words('/usr/bin/bash', '-c', 'qd inbox --wait'), False),
-    (words('python3', '/tmp/other.py', 'inbox'), False),
     (words('python3', '-m', 'http.server'), False),
+    (words('python3', '-m', 'quarterdeck', 'post', 'report'), False),
     (words('python3', '/s/ship/runtime/bin/qd', 'post', 'report'), False),
     (words('python3', '/s/ship/runtime/bin/qd'), False),
+    (words('python3', '-m'), False),
+    (words('python3'), False),
+    (words('python3', 'script.py'), False),
+    (words('python3', '-X', 'dev', 'script.py', '--out', 'x'), False),  # an unlisted flag before no qd at all
+    (words('python3', '-I', '-c', 'import sys', '/s/ship'), False),
     (b'', False),
     (b'sshd: person [priv]', False),
 ])
 def test_a_watch_is_told_from_its_whole_command_line(arguments, expected):
     assert earlier_launches.target(arguments) == expected
+
+
+ACCOUNTING_WORKER = words('/s/ship/runtime/venv/bin/python', '-m', 'quarterdeck.accounting_slices', '--worker', '812')
+
+
+@pytest.mark.parametrize('arguments', [
+    ACCOUNTING_WORKER,
+    words('python3', '-I', '-B', '-m', 'quarterdeck.harness.allowance', '/s/ship', 'pool'),
+    *(words('python3', '-I', '-m', module.decode()) for module in sorted(earlier_launches.KNOWN_MODULES)),
+])
+def test_a_known_non_watch_module_of_the_package_is_no_watch(arguments):
+    assert earlier_launches.target(arguments) is False
 
 
 @pytest.mark.parametrize('arguments', [
@@ -81,6 +99,19 @@ def test_a_watch_is_told_from_its_whole_command_line(arguments, expected):
     b'python3\0/s/ship/runtime/bin/qd\0inbox',  # cut short
     b'/venv/bin/python /s/ship/runtime/bin/qd inbox --wait',  # rewritten in place, its first word Python
     b'python3\0' + b'x' * earlier_launches.ARGUMENTS_BOUND + b'\0',  # past its bound
+    words('python3', './qd', 'inbox', '--wait'),  # a relative script path naming qd
+    words('python3', 'qd', 'status'),  # a relative qd with another verb: not the classified absolute form
+    words('python3', '/s/link/qd-link', 'inbox'),  # through a link under another name: its inbox word
+    words('python3', '-X', 'dev', '/s/ship/runtime/bin/qd', 'inbox'),  # an unlisted flag before the qd entry
+    words('python3', '-W', 'ignore', '-m', 'quarterdeck', 'inbox'),  # an unlisted flag before the package
+    words('python3', '-Im', 'quarterdeck', 'inbox'),  # joined flags: not on the list
+    words('python3', '-m', 'quarterdeck.cli', 'status'),  # a package module not on the known list
+    words('python3', '-mquarterdeck.accounting_slices', '--worker', '812'),  # -m joined to a module: not the listed form
+    words('python3', '-m', 'pdb', '/s/ship/runtime/bin/qd', 'inbox'),  # a wrapper around qd
+    words('python3', '-m', 'quarterdeck.key_launch', '--', 'python3', './qd', 'status'),  # a known launcher of qd
+    words('python3', 'script.py', 'inbox'),  # an inbox word outside its classified place
+    words('python3', '/s/ship/runtime/bin/qd', 'post', 'report', 'inbox'),  # an inbox word past another verb
+    words('python3', '/s/ship/runtime/bin/qd', 'inbox', 'inbox'),  # a second inbox word where the seat stands
 ])
 def test_a_command_line_that_cannot_be_told_holds(arguments):
     assert earlier_launches.target(arguments) is None
@@ -481,6 +512,25 @@ def census_of(folder):
 
 def test_the_generated_folder_alone_is_proved(folder):
     assert {(pid, seat) for pid, _, _, seat, _ in census_of(folder)} == {(197, NAME)}
+
+
+def test_the_persistent_accounting_worker_leaves_the_census_proved(folder):
+    """The service's accounting worker waits between jobs as a same-user Python -m of the package, with the seat keys
+    taken out of its environment: a known non-watch module, it reads as no watch, and the census stands with it."""
+    folder.process(812, '900', 1, (b'PATH=/bin',), ACCOUNTING_WORKER, 'worker')
+    assert {(pid, seat) for pid, _, _, seat, _ in census_of(folder)} == {(197, NAME)}
+
+
+@pytest.mark.parametrize('arguments', [
+    words('/usr/bin/python3', './qd', 'inbox', '--wait'),
+    words('/usr/bin/python3', '-X', 'dev', '/s/ship/runtime/bin/qd', 'inbox'),
+    words('/usr/bin/python3', '-m', 'quarterdeck.unlisted'),
+])
+def test_a_python_line_that_may_be_a_watch_holds_the_census_anywhere(folder, arguments):
+    """Outside every seat's tree and with no label, a Python command line that may be a watch and cannot be
+    classified whole holds the census: a second watch it cannot see would otherwise pass."""
+    folder.process(813, '901', 1, (b'PATH=/bin',), arguments, 'other')
+    assert census_of(folder) is None
 
 
 def test_an_empty_environment_inside_the_tree_voids_the_census(folder):
