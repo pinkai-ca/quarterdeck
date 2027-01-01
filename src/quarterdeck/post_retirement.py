@@ -139,11 +139,11 @@ def _watch_candidates(folder, attempts, archive, progress):
     fallback's accepted_prints), so the evidence of a member whose message is a fresh start's request stays, the whole
     printed batch with it, while that request is in use: named by the seat's delivery hold while it holds or a start
     has taken it, or while a counted publication on that hold can still be retried (_retryable: its reply still the
-    seat's current one on the same launch, through a refusal and an expired hold), or by a refresh use not yet settled
-    (handoff_refresh._open_use: a starting, failed or unreadable use that is not proved over). Read afresh here, under
-    the attempts lock the caller holds; what cannot be read keeps the evidence, and an absent hold or use keeps nothing.
-    Ordinary pruning resumes once the hold has ended, its reply is stale or its launch has changed, and the use is
-    settled."""
+    seat's current one on its publication's launch, through a refusal and an expired hold), or by a refresh use not
+    yet settled (handoff_refresh._open_use: a starting, failed or unreadable use that is not proved over). Read afresh
+    here, under the attempts lock the caller holds; what cannot be read keeps the evidence, and an absent hold or use
+    keeps nothing. Ordinary pruning resumes once the hold has ended, its reply is stale or its launch has changed, and
+    the use is settled."""
     from . import inbox_watch
 
     generation = folder.name
@@ -223,26 +223,33 @@ def _hold_may_be_current(runtime, seat, hold, *, now) -> bool:
 def _retryable(runtime, service, seat, hold) -> bool:
     """Whether a counted publication on SEAT's hold can still be retried, for keeping its request's print
     (_refresh_in_use): the reply the hold publishes, or the one it last published before it expired with no start
-    taking it (a refused refresh's expiry included), or its compaction-resume proof, still the seat's current reply on
-    the hold's own boot and launch (handoff_refresh.still_current, the stop's own check). A hold that names no such
-    reply keeps nothing. A boot or a launch read and proved other, or a reply proved stale, lets the evidence go, as
-    before; a seat, a reply or a launch that cannot be read keeps it."""
+    taking it (a refused refresh's expiry included), still the seat's current reply on the publication's own launch
+    and the hold's boot (handoff_refresh.retry_standing, the stop's own check with its read failures told apart). A
+    boot or the publication's launch read and proved other, or a reply proved stale, lets the evidence go, as before; a
+    seat, a reply, a launch or a record that cannot be read keeps it.
+
+    A compaction-resume proof keeps nothing here: its request reaches the later launch it names by that launch's own
+    index receipt (handoff_refresh.resume_carried), and a start's fallback reads only prints of its current launch
+    (inbox_watch.accepted_prints), so no print of the request can prove it. Such a hold keeps what the holding and
+    taken rule keeps, as before.
+
+    Nothing here takes the attempts lock that the sweep holds, or a registry's: the reply, the hold and the launch are
+    read, and the record only through its pinned join (Seat.lookup_record)."""
     from . import delivery_hold, handoff_refresh
-    resume = delivery_hold.current_resume(hold)
-    reply = (delivery_hold.published_reply(hold) or delivery_hold.lapsed_reply(hold)
-             or (resume.get('handoff') if isinstance(resume, dict) else None))
-    if not isinstance(reply, str) or not reply:
+    reply = delivery_hold.published_reply(hold) or delivery_hold.lapsed_reply(hold)
+    evidence = delivery_hold.publication(hold, reply) if isinstance(reply, str) and reply else None
+    if not isinstance(evidence, dict) or evidence.get('kind') == delivery_hold.RESUME_KIND:
         return False
     boot = delivery_hold.boot()
     if isinstance(boot, str) and boot and hold['boot'] and boot != hold['boot']:
         return False  # the machine started again since: no start can retry it
-    saved, current = _launch_identity(hold['launch']), _launch_identity(delivery_hold.launch(runtime, seat))
+    saved, current = _launch_identity(evidence.get('launch')), _launch_identity(delivery_hold.launch(runtime, seat))
     if saved is not None and current is not None and saved != current:
-        return False  # the seat runs another launch now: its publication is over
+        return False  # the seat runs another launch than the one that published it: its publication is over
     if service is None:
         return True  # no seat to prove the reply stale: kept
     try:
-        return handoff_refresh.still_current(service.seat(seat), reply) is True
+        return handoff_refresh.retry_standing(service.seat(seat), reply) is not False
     except Exception:
         return True  # the reply cannot be judged now: kept, never pruned on a guess
 

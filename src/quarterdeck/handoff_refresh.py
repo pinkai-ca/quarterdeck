@@ -1056,7 +1056,7 @@ def accepted_keep(seat, handoff_id):
     return handoff_id, order.id
 
 
-def same_posting(seat, handoff, evidence) -> bool | None:
+def same_posting(seat, handoff, evidence, *, read_only=False) -> bool | None:
     """Whether ``handoff`` is still open on the record and closed last turn its publication names.
 
     True when that reading matches. False when the reading proves it does not: the reply is closed, the record
@@ -1065,7 +1065,8 @@ def same_posting(seat, handoff, evidence) -> bool | None:
     identity changes while it is read. None is missing evidence: the caller holds, and does not treat the reply
     as stale. A missing file id is not filled in from the file now on disk. A seat that is down has no live
     join; the publication's own record is read only when that file's identity is still the one it recorded.
-    The identity is read again after the record, as ``check`` does, and a change across that read is None."""
+    The identity is read again after the record, as ``check`` does, and a change across that read is None.
+    READ_ONLY reads only an already-pinned join (Seat.lookup_record), discovering and publishing none."""
     if not isinstance(evidence, dict):
         return None
     posting = evidence.get('turn')
@@ -1080,7 +1081,7 @@ def same_posting(seat, handoff, evidence) -> bool | None:
     try:
         if not post.Store(seat.ship.runtime).is_open(handoff):
             return False
-        record = seat.record()
+        record = seat.lookup_record() if read_only else seat.record()
         if record is None:
             candidate = Path(record_name)
             if list(_identity(candidate)[:2]) == list(file_id[:2]):
@@ -1113,6 +1114,9 @@ def same_posting(seat, handoff, evidence) -> bool | None:
     return True
 
 
+UNREAD = 'unread'  # _reply_standing: a read the verdict rests on failed, so nothing is proved either way
+
+
 def still_current(seat, handoff_id) -> bool:
     """Whether ``handoff_id`` is the hold's current published reply, still open on its posting turn.
 
@@ -1122,6 +1126,23 @@ def still_current(seat, handoff_id) -> bool:
     replacement counts only when its message is later than the one the hold first armed. ``same_posting`` None
     raises, so a stop is held rather than voiding the reply or keeping the older one; False is not current. An
     unreadable hold is not current. Carriage reads the same proof again."""
+    verdict = _reply_standing(seat, handoff_id)
+    if verdict is None:
+        raise ShipError(f'{seat.name}: its publication cannot be read against the joined record and last turn')
+    return verdict is True  # UNREAD is not current here, as ever
+
+
+def retry_standing(seat, handoff_id) -> bool | None:
+    """still_current's own verdict for keeping evidence (post_retirement._retryable): True while the reply is
+    current, False where it is proved not to be (another or no publication, a stale turn, another launch, a closed
+    reply), and None wherever a read it rests on failed (the handoff, the hold, the launch, the record), where the stop
+    reads False or raises. The record is read through the pinned join alone, publishing none."""
+    verdict = _reply_standing(seat, handoff_id, read_only=True)
+    return None if verdict is None or verdict == UNREAD else verdict
+
+
+def _reply_standing(seat, handoff_id, *, read_only=False):
+    """True, False, UNREAD (a read failed) or None (same_posting could not read): still_current's one body."""
     from . import delivery_hold
 
     runtime = seat.ship.runtime
@@ -1130,9 +1151,9 @@ def still_current(seat, handoff_id) -> bool:
         hold = delivery_hold.load(runtime, seat.name)
         launched = seat.launched()
     except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
-        return False
+        return UNREAD
     if launched is None or hold is None:
-        return False
+        return UNREAD
     if (handoff.kind, handoff.sender, handoff.to) != ('order', seat.name, seat.name):
         return False
     published = delivery_hold.published_reply(hold)
@@ -1159,7 +1180,7 @@ def still_current(seat, handoff_id) -> bool:
             journal = compaction.load(runtime, seat.name)
             request = post.Store(runtime).get(handoff.re)
         except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
-            return False
+            return UNREAD
         if (evidence.get('prior_launch') != hold.get('launch')
                 or not resume_carried(seat, launched, request, handoff)
                 or not resume_transition(runtime, seat.name, journal, launch, request, handoff)):
@@ -1168,13 +1189,13 @@ def still_current(seat, handoff_id) -> bool:
         try:
             original = post.Store(runtime).get(hold.get('handoff'))
         except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
-            return False
+            return UNREAD
         if not handoff.at > original.at:
             return False
-    verdict = same_posting(seat, handoff, evidence)
-    if verdict is None:
-        raise ShipError(f'{seat.name}: its publication cannot be read against the joined record and last turn')
-    return verdict is True
+    # The stop's own call is the one it always made; only the evidence keeper reads through the pinned join.
+    verdict = (same_posting(seat, handoff, evidence, read_only=True) if read_only
+               else same_posting(seat, handoff, evidence))
+    return None if verdict is None else verdict is True
 
 
 def published_keep(seat, handoff_id, found):
