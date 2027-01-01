@@ -473,9 +473,9 @@ def test_the_execution_reading_reads_the_settled_notices_the_check_read():
     view = SimpleNamespace(tools_known=True, state=reading)
     pairs = frozenset({(0, RESTART_CALL)})
     assert claude._counted_execution_refusal(view, COMPLETE, state, LAUNCH, keep_registered, pairs) is None
-    assert seen == [dict(read_history_note=True, restart=pairs)]
+    assert seen == [dict(read_history_note=True, restart=pairs, lift_remote=False)]
     claude._counted_execution_refusal(view, COMPLETE, state, LAUNCH)
-    assert seen[-1] == dict(read_history_note=True, restart=None), 'the ordinary reading, without the settlement'
+    assert seen[-1] == dict(read_history_note=True, restart=None, lift_remote=False), 'the ordinary reading'
 
 
 # -- the service's execution recheck on the settled reading ----------------------------------------------------------
@@ -751,3 +751,108 @@ def test_the_childrens_doubt_keeps_pending_unknown_unless_the_boot_settled_it():
     assert not pending_reader([unknown_task('toolu_Settled')], doubt=True)(frozenset({'toolu_Settled'}))
     assert not pending_reader([], doubt=True, attributed=True)(), 'no settlement read: the rule as before'
     assert not pending_reader([unknown_task('toolu_Settled')], root_pending=None)(frozenset({'toolu_Settled'}))
+
+
+# -- the measured Remote Control rows ----------------------------------------------------------------------------------
+#
+# The one unknown element of these rows is a Remote Control input, the person's phone: an undated data-flow-records
+# row of version 1 and of the record's own session, with exactly one such input and beside it one response (the plain
+# mixed row, form A) or only the restated kinds of a compaction snapshot (form B). The reader keeps such a row apart:
+# every reading still reads the tools unknown, save the counted decision's own under a settlement (lift_remote). The
+# forms are the two measured shapes: the first record's plain row with a listed response and two snapshots; the
+# second's plain row with a sent response and one snapshot with web searches.
+
+REMOTE_EVENT = 'event_00000000-0000-4000-8000-{:012d}'
+
+
+def remote_input(number=1):
+    return dict(tool_name='RemoteControlInput', event_id=REMOTE_EVENT.format(number))
+
+
+def data_flow(*items, snapshot=False, **fields):
+    row = dict(type='data-flow-records', v=1, sessionId=forms.SESSION, records=list(items))
+    if snapshot:
+        row['snapshot'] = True
+    row.update(fields)
+    return row
+
+
+LISTED_RESPONSE = dict(listed=[], response_id='msg_SyntheticListed')
+SENT_RESPONSE = dict(listed=[], mark_sent_by=forms.SESSION, response_id='msg_SyntheticSent')
+
+
+def restated(*, web=False, references=3):
+    items = [dict(tool_name='RemoteControlLinked', event_id=REMOTE_EVENT.format(90)), remote_input(91),
+             dict(tool_name='Read', event_id=REMOTE_EVENT.format(92)),
+             dict(event_id=REMOTE_EVENT.format(93), touched=dict(action='write', kind='memory',
+                                                                   id=('synthetic_memory_' * 3)[:42])),
+             dict(response_id='msg_SyntheticRestated'),
+             *(dict(tool_name='Bash', tool_use_id=f'toolu_Restated{n}') for n in range(references))]
+    if web:
+        items += [dict(tool_name='WebSearch', tool_use_id=f'toolu_Search{n}', web=[[n]]) for n in range(2)]
+    return data_flow(*items, snapshot=True)
+
+
+FIRST_SHAPE_ROWS = (data_flow(remote_input(1), LISTED_RESPONSE), restated(), restated(references=4))
+SECOND_SHAPE_ROWS = (data_flow(remote_input(2), SENT_RESPONSE), restated(web=True))
+
+
+@pytest.mark.parametrize('row', [*FIRST_SHAPE_ROWS, *SECOND_SHAPE_ROWS],
+                         ids=['first-plain', 'first-snapshot', 'first-snapshot-2', 'second-plain',
+                              'second-snapshot'])
+def test_both_seats_measured_forms_are_the_counted_remote_rows(row):
+    assert claude.counted_remote_row(row, forms.SESSION)
+
+
+@pytest.mark.parametrize('row', [
+    data_flow(remote_input(1), LISTED_RESPONSE, timestamp=forms.stamp(1)),
+    data_flow(remote_input(1), LISTED_RESPONSE, sessionId='another-session'),
+    data_flow(remote_input(1), LISTED_RESPONSE, v=2),
+    data_flow(remote_input(1), remote_input(2), LISTED_RESPONSE),
+    data_flow(LISTED_RESPONSE),
+    data_flow(remote_input(1), LISTED_RESPONSE, dict(tool_name='Bash', tool_use_id='toolu_Extra')),
+    data_flow(remote_input(1), dict(unmeasured=True)),
+    data_flow(*restated()['records'], dict(unmeasured=True), snapshot=True),
+    data_flow(*restated()['records'], remote_input(95), snapshot=True),
+    data_flow(*restated()['records'], LISTED_RESPONSE, snapshot=True),
+    data_flow(*restated()['records'], snapshot=True, extra=True),
+], ids=['dated', 'another-session', 'version-2', 'two-inputs', 'no-input', 'plain-with-a-reference',
+        'plain-unmeasured-item', 'snapshot-unmeasured-item', 'snapshot-two-inputs', 'snapshot-listed-response',
+        'another-field'])
+def test_any_other_row_is_no_counted_remote_row(row):
+    assert not claude.counted_remote_row(row, forms.SESSION)
+
+
+def closed_turn():
+    given = forms.typed(0, 'prompt-remote', 'Synthetic.')
+    given.update(uuid='prompt-remote', parentUuid=None)
+    answer = forms.row('assistant', 1, forms.NEW, parentUuid='prompt-remote', uuid='remote-answer',
+                       message=dict(role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Done')]))
+    duration = forms.row('system', 2, forms.NEW, parentUuid='remote-answer', uuid='remote-duration',
+                         subtype='turn_duration', durationMs=2000)
+    return [given, answer, duration]
+
+
+@pytest.mark.parametrize('rows', [FIRST_SHAPE_ROWS, SECOND_SHAPE_ROWS], ids=['first-shape', 'second-shape'])
+def test_the_rows_keep_the_tools_unknown_save_in_a_lifted_reading(tmp_path, rows):
+    baseline = claude._Reader(forms.record(tmp_path, closed_turn()))
+    expected = baseline.state().pending_tools
+    snapshot_rows = [row for row in rows if row.get('snapshot')]
+    reader = claude._Reader(forms.record(tmp_path, [*closed_turn(), *snapshot_rows]))
+    assert len(reader.counted_remote_rows) == len(snapshot_rows)
+    assert not reader.tools_known and reader.known_apart_from_remote()
+    assert reader.state().pending_tools is None, 'every other reading keeps the tools unknown'
+    assert reader.state(lift_remote=True).pending_tools == expected
+    assert not reader.tools_known and len(reader.counted_remote_rows) == len(snapshot_rows), 'the lift is one reading'
+
+
+def test_the_plain_mixed_row_is_kept_apart_and_still_held_as_the_persons_input(tmp_path):
+    reader = claude._Reader(forms.record(tmp_path, [*closed_turn(), FIRST_SHAPE_ROWS[0]]))
+    assert len(reader.counted_remote_rows) == 1 and not reader.tools_known and reader.mixed_remote
+
+
+def test_an_unmeasured_row_keeps_the_tools_unknown_even_when_lifted(tmp_path):
+    rows = [*closed_turn(), data_flow(*restated()['records'], dict(unmeasured=True), snapshot=True)]
+    reader = claude._Reader(forms.record(tmp_path, rows))
+    assert reader.counted_remote_rows == [] and not reader.known_apart_from_remote()
+    assert reader.state(lift_remote=True).pending_tools is None

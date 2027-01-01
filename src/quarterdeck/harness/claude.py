@@ -282,6 +282,36 @@ def mixed_remote_input(row) -> bool:
             and all(_data_flow_response(item) or _data_flow_event(item, ('RemoteControlInput',)) for item in items))
 
 
+# The restated kinds of a compaction snapshot beside its one Remote Control input, measured by structure on two seats'
+# records: each restates the conversation and places nothing (counted_remote_row).
+RESTATED_KINDS = frozenset({'tool reference', 'web search', 'Read event', 'memory write 42', 'response',
+                            'Remote Control link'})
+
+
+def counted_remote_row(row, session) -> bool:
+    """Whether ROW is one of the two measured forms whose one unknown element is a Remote Control input, the person's
+    phone, for the counted decision alone, where its counted handoff lifts waiting input: an undated data-flow-records
+    row of version 1 and of SESSION, the record's own, carrying exactly one Remote Control input, and beside it either
+    exactly one response (a plain row: the mixed row) or only RESTATED_KINDS (a compaction snapshot). The reader
+    keeps such a row apart (_Reader.counted_remote_rows); it makes the tools unknown to every reading but the counted
+    decision's own under a settlement (state's LIFT_REMOTE). A row with another input, another item, a time or
+    another session is no such row."""
+    if (not isinstance(row, dict) or row.get('type') != 'data-flow-records' or 'timestamp' in row
+            or type(row.get('v')) is not int or row['v'] != 1 or row.get('sessionId') != session
+            or not isinstance(row.get('records'), list)):
+        return False
+    items = row['records']
+    inputs = [index for index, item in enumerate(items) if _data_flow_event(item, ('RemoteControlInput',))]
+    if len(inputs) != 1:
+        return False
+    rest = [item for index, item in enumerate(items) if index != inputs[0]]
+    if row.keys() == {'type', 'v', 'sessionId', 'records'}:
+        return len(rest) == 1 and (_listed_response(rest[0]) or _data_flow_response(rest[0]))
+    if row.keys() == {'type', 'v', 'sessionId', 'records', 'snapshot'} and row['snapshot'] is True:
+        return all(_data_flow_item_kind(item) in RESTATED_KINDS for item in rest)
+    return False
+
+
 # For the quiet time alone (person_inputs), measured on one desk record of Claude Code 2.1.331 (27 Dec 2026, by
 # structure): the mixed row (mixed_remote_input), exactly one Remote Control input then one response, closes one
 # unbroken stretch of rows that opens with a typed root prompt. In order, with nothing else between:
@@ -4212,9 +4242,10 @@ def _counted_projection(record, snapshot, reader, state, earlier, since, restart
     notices the check's own STATE was read with (claude_restart.settle), read the same way here."""
     view = _Reader(record, snapshot, reader.binding)
     counted = (earlier, since) if boot is None else (earlier, since, boot)
-    observed = view.state(read_history_note=True, counted=counted, restart=restart)
+    observed = view.state(read_history_note=True, counted=counted, restart=restart, lift_remote=boot is not None)
     mark = getattr(observed, '_counted_background', None)
-    if (mark is None or not view.tools_known or observed.turn_open is not False or observed.open_tool is not None
+    known = view.known_apart_from_remote() if boot is not None else view.tools_known
+    if (mark is None or not known or observed.turn_open is not False or observed.open_tool is not None
             or state.turn_open is not False or state.open_tool is not None
             or observed.active_tools != state.active_tools or mark[0] != state.active_tools
             or observed.last_input_at != state.last_input_at or observed.queued != state.queued
@@ -4224,15 +4255,16 @@ def _counted_projection(record, snapshot, reader, state, earlier, since, restart
     return mark
 
 
-def _counted_execution_refusal(view, snapshot, state, launch, set_aside=None, restart=None):
+def _counted_execution_refusal(view, snapshot, state, launch, set_aside=None, restart=None, boot=None):
     """Explain the first failed check on the separate reading of the posting turn. SET_ASIDE, given on the explicit
     counted route with the earlier launches' proof alone (refresh_handoff_turn), is a function of the full reading that
     sets aside the tools its counted projection proved the seat's own unfinished background work, as the automatic
     route does; every check above runs on the full reading first, and only the rest is judged as counted background.
     RESTART: the machine restart's settled notices the check's own STATE was read with (claude_restart.settle), read
-    the same way here, so that every check compares the same settled reading."""
-    observed = view.state(read_history_note=True, restart=restart)
-    if not view.tools_known:
+    the same way here, so that every check compares the same settled reading. BOOT, given with RESTART where the
+    decision read that settlement, lifts the measured Remote Control rows in this reading as in the projection."""
+    observed = view.state(read_history_note=True, restart=restart, lift_remote=boot is not None)
+    if not (view.known_apart_from_remote() if boot is not None else view.tools_known):
         return 'the ship cannot classify all tool activity, so it cannot rule out unfinished foreground work'
     if not snapshot.ends_newline or snapshot.skipped:
         return 'the ship cannot prove that every record row is complete and readable'
@@ -4611,6 +4643,9 @@ class _Reader(JsonLinesReader):
         self.opening = _RestartOpeningInput(record.stem, binding)
         self.opening_events = set()
         self.mixed_remote = False  # the measured mixed Remote Control input row: a named hold for the record's life
+        # The record lines of the measured Remote Control rows (counted_remote_row): the tools stay unknown for every
+        # reading while any stands (tools_known), save the counted decision's own under a settlement (LIFT_REMOTE).
+        self.counted_remote_rows = []
         self.walls = []
         self.extra_usage = []
         # Usage outside any open turn, by its step's key in first-seen order: (tokens, time, model). An unreadable line
@@ -4665,13 +4700,38 @@ class _Reader(JsonLinesReader):
         self.refresh_suffix = duration, snapshot.line_count
         return True
 
-    def state(self, *, launched_at=None, read_history_note=False, counted=None, restart=None):
-        """The state, where an event held for a restart opening's proof reads as unknown tools unless its launch
+    @property
+    def tools_known(self) -> bool:
+        """Whether every tool activity of the record is classified: false where any part leaves it unknown, a measured
+        Remote Control row kept apart (counted_remote_rows) among them, unless a lifted reading suspends those."""
+        return self.__dict__.get('_tools_known', True) and not self.__dict__.get('counted_remote_rows')
+
+    @tools_known.setter
+    def tools_known(self, value) -> None:
+        self._tools_known = value
+
+    def known_apart_from_remote(self) -> bool:
+        """Whether every tool activity is classified but for the measured Remote Control rows (counted_remote_rows)."""
+        return self.__dict__.get('_tools_known', True)
+
+    def state(self, *, launched_at=None, read_history_note=False, counted=None, restart=None, lift_remote=False):
+        """LIFT_REMOTE, given by the counted decision's own disposable readings alone where a settlement was read,
+        reads the measured Remote Control rows (counted_remote_rows) as waiting input that its counted handoff lifts:
+        they do not make the tools unknown in that one reading. Every other reading is unchanged.
+
+        The state, where an event held for a restart opening's proof reads as unknown tools unless its launch
         window proves it the opening's own (restart_opening_verdicts), read fresh at each reading. Where ordinary
         bookkeeping stands unproved (OrdinaryBookkeeping), the tools read as unknown too. COUNTED is for the automatic
         counted decision's own disposable reading alone (_counted_owned). RESTART, for the move's and the counted
         decision's own disposable reading alone, names the stopped notices a machine restart settles
         (claude_restart.settle): never given to a shared reading."""
+        if lift_remote and self.counted_remote_rows:
+            kept, self.counted_remote_rows = self.counted_remote_rows, []
+            try:
+                return self.state(launched_at=launched_at, read_history_note=read_history_note, counted=counted,
+                                  restart=restart)
+            finally:
+                self.counted_remote_rows = kept
         held = self.tools_known and bool(self.opening_events)
         if held:
             found = SimpleNamespace(opening=(tuple(self.opening.candidates), tuple(self.opening.activity), ()))
@@ -5629,7 +5689,12 @@ class _Reader(JsonLinesReader):
                 return
             if (not (data_flow_metadata(entry) or self.marked_read_bookkeeping(entry))
                     or self.metadata_session not in (None, entry['sessionId'])):
-                self.tools_known = False
+                if (entry is not self.unterminated and type(line) is int
+                        and self.metadata_session in (None, entry['sessionId'])
+                        and counted_remote_row(entry, self.record.stem)):
+                    self.counted_remote_rows.append(line)  # unknown tools still, unless a lifted reading (state)
+                else:
+                    self.tools_known = False
                 if mixed_remote_input(entry) and entry['sessionId'] == self.remote_input.session:
                     self.mixed_remote = True
             else:
@@ -7561,7 +7626,8 @@ class ClaudeHarness(Harness):
                         if observed.active_tools != state.active_tools:
                             return observed, 'the two readings disagree about which tools are active'
                         return counted_aside(reader.background, observed, counted)
-                why = _counted_execution_refusal(view, snapshot, state, launch, set_aside, restart)
+                why = _counted_execution_refusal(view, snapshot, state, launch, set_aside, restart,
+                                                 boot if restart is not None else None)
                 if why is not None:
                     return _counted_notice_refusal(state, why, restart), ()
                 return None, positions

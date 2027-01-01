@@ -2104,6 +2104,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                 elif restart is not None and options.get('counted_reply'):
                     # The explicit counted execution reading reads what this decision read: the settled notices.
                     options['restart'] = restart.pairs
+                    options['boot'] = (restart.boot, restart.rows)
                 if standalone:
                     options.update(self_turn=selected[2]['turn'], asked_at=report_at)
                 why, remote_events = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
