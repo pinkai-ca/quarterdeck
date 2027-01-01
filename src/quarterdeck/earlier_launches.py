@@ -74,10 +74,11 @@ INTERPRETER_FLAGS = frozenset({b'-I', b'-E', b'-s', b'-S', b'-u', b'-B', b'-P', 
 INBOX_FLAGS = frozenset({b'--wait', b'--all', b'--json'})
 # The package's own modules that the package starts with -m and that run no watch: the persistent accounting worker
 # (accounting_slices), the status reader (status_worker), the allowance reading (usage_poll), the jail's environment
-# and relay launchers (sandbox) and the key launcher (key_launch). Exact: any other package module holds.
+# and relay launchers (sandbox), the key launcher (key_launch) and the test adapter's own program
+# (see its launch method, line 73). Exact: any other package module holds.
 KNOWN_MODULES = frozenset({b'quarterdeck.accounting_slices', b'quarterdeck.status_worker',
                            b'quarterdeck.harness.allowance', b'quarterdeck.jail_environment',
-                           b'quarterdeck.endpoint_relay', b'quarterdeck.key_launch'})
+                           b'quarterdeck.endpoint_relay', b'quarterdeck.key_launch', b'quarterdeck.fakeharness'})
 BOOT_MARGIN = timedelta(seconds=60)  # against a clock step: a launch this close before the boot proves nothing by it
 STAT_BOUND = 1 << 20
 

@@ -80,10 +80,15 @@ def test_a_watch_is_told_from_its_whole_command_line(arguments, expected):
 
 
 ACCOUNTING_WORKER = words('/s/ship/runtime/venv/bin/python', '-m', 'quarterdeck.accounting_slices', '--worker', '812')
+# A test run's seat on the fake program, in FakeHarness.launch's whole shape (harness/fake.py).
+FAKE_PROGRAM = words('/usr/bin/python3', '-m', 'quarterdeck.fakeharness', '--as', 'claude', '--brief',
+                     '/t/ship/runtime/seats/quill/brief.md', '--model', 'generated', '--effort', 'high',
+                     '--resume', 'generated-session', '--first', 'Synthetic first message')
 
 
 @pytest.mark.parametrize('arguments', [
     ACCOUNTING_WORKER,
+    FAKE_PROGRAM,
     words('python3', '-I', '-B', '-m', 'quarterdeck.harness.allowance', '/s/ship', 'pool'),
     *(words('python3', '-I', '-m', module.decode()) for module in sorted(earlier_launches.KNOWN_MODULES)),
 ])
@@ -518,6 +523,13 @@ def test_the_persistent_accounting_worker_leaves_the_census_proved(folder):
     """The service's accounting worker waits between jobs as a same-user Python -m of the package, with the seat keys
     taken out of its environment: a known non-watch module, it reads as no watch, and the census stands with it."""
     folder.process(812, '900', 1, (b'PATH=/bin',), ACCOUNTING_WORKER, 'worker')
+    assert {(pid, seat) for pid, _, _, seat, _ in census_of(folder)} == {(197, NAME)}
+
+
+def test_a_test_run_s_fake_program_leaves_the_census_proved(folder):
+    """A builder run's seat on the package's fake program, labelled with its own test ship and seat and outside this
+    seat's tree: a known non-watch module, it reads as no watch, and the census stands with it."""
+    folder.process(814, '902', 1, (b'PATH=/bin', b'QD_SHIP=/t/ship', b'QD_SEAT=quill'), FAKE_PROGRAM, 'fake')
     assert {(pid, seat) for pid, _, _, seat, _ in census_of(folder)} == {(197, NAME)}
 
 
