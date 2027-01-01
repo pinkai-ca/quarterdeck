@@ -81,8 +81,12 @@ def empty_framed(screen, width, height):
     """The framed ended form alone, at the one measured geometry. The screen's own reader must have matched the frame
     at the pane's width, with an empty box and the measured display; rows 67 to 71 stand exactly as measured; above
     them the last completion clock is in view and only the last reply follows it. The whole-screen checks of the plain
-    form stand, the two rules excepted at their own rows. A reply row where a count could stand proves nothing of
-    tools: the record, process and final evidence still decide."""
+    form stand, the two rules excepted at their own rows, with one exception: a count or terminal word is read only
+    from the last clock through the upper rule, where a live note or a background count would stand; the rows above
+    it are finished turns whose prose can say anything, and the rows below are the box, status and footer, each
+    checked by its own measured form. Activity, an elapsed time, a queue hint or preview and a second status, footer
+    or rule are still read on every row. A reply row where a count could stand proves nothing of tools: the record,
+    process and final evidence still decide."""
     from .codex import FramedScreen
     if ((width, height) != FRAMED_GEOMETRY or type(screen) is not FramedScreen or screen.frame_width != width
             or screen.shown_model != FRAMED_MODEL or screen.shows != FRAMED_SHOWS
@@ -111,7 +115,7 @@ def empty_framed(screen, width, height):
             or _crew_cells(raw[-1]) != width - 1
             or any('tab to queue message' in row or 'Messages to be submitted' in row
                    or re.search(r'\((?:\d+h )?(?:\d+m )?\d+s(?:\)| • )', row) for row in rows)
-            or _crew_activity(unruled, p, (), empty=True) is not False):
+            or _crew_activity(unruled, p, (), empty=True, words=range(clock, p)) is not False):
         return False
     return _reply_tail(rows, raw, clock, p - 2, width)
 

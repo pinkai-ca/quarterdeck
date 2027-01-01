@@ -361,9 +361,12 @@ def _crew_final_edge(raw, start, box, width=CREW_180_WIDTH):
     return '\n'.join(lines[:-1])
 
 
-def _crew_activity(rows, start, offsets, *, empty):
+def _crew_activity(rows, start, offsets, *, empty, words=None):
     """A single live heading in place, or no activity. An inline terminal note belongs only
-    to a live heading, never to the resting composer. A count elsewhere remains ambiguous."""
+    to a live heading, never to the resting composer. A count elsewhere remains ambiguous.
+    WORDS, where given, is the one range of rows read for a count or terminal word: the framed
+    census gives its last completion clock through its upper rule. None reads every row, as
+    every other caller does. Every other check reads every row."""
     from .codex import (ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, LIVE_ROW, NOTE_TAIL,
                         QUEUE_HINT, UNFRAMED_FOOTER, _COMPOSER_STATUS, _live_row)
     from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
@@ -390,7 +393,7 @@ def _crew_activity(rows, start, offsets, *, empty):
             if at == start - 4 and observed_class(rows[at + 1]) != 'indented-2':
                 return None
             active = True
-        elif COUNT_FRAGMENT.search(row) or TERMINAL_WORD.search(row):
+        elif (words is None or at in words) and (COUNT_FRAGMENT.search(row) or TERMINAL_WORD.search(row)):
             return None
     return active
 

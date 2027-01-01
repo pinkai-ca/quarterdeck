@@ -901,3 +901,103 @@ def test_the_framed_rest_proves_only_with_the_record_and_the_process_census(crew
     process(live.root, 131, 123, 8 * HZ)
     thread(live.root, 123, 123, '131 ')
     assert idle.reading(crew.seat).hold is not None
+
+
+# A framed rest with four turns in view, rebuilt as structure only: completion clocks at rows 9, 29, 40 and 62, the
+# last reply after 62 (a blank row, a bullet, a padded blank), and on row 36 a continuation row of the reply two turns
+# back. Only those positions are measured; every other row is generated filler. Rows above the last clock are finished
+# turns: a count or terminal word there is history. From the last clock down it holds, and live signs hold anywhere.
+FRAMED_TURNS = ('c300 c150 _ _ u60 c200 c90 _ _ k29 _ b120 _ c140 _ _ u53 c310 c312 c300 c311 c309 c250 c120 c40 c30 '
+                'c20 _ _ k29 _ b140 _ c300 c310 c250 c180 _ u40 _ k28 _ b90 _ c200 _ _ u53 c314 c313 c314 c250 c200 '
+                'c150 c100 c80 c60 c40 c20 c10 _ _ k29 _ b95 s315')
+TERMINAL_PROSE = '  ' + 'x' * 80 + ' terminal ' + 'x' * 88
+COUNT_PROSE = '  ' + 'x' * 80 + ' 2 background ' + 'x' * 84
+
+
+def framed_turns(**rows):
+    """The four-turn framed rest with the rows given (row number to its text) in place, padded to the width."""
+    width, _ = FRAMED
+    lines = framed(FRAMED_TURNS).splitlines()
+    assert [at for at, line in enumerate(lines) if line.startswith('▸ Worked for')] == [9, 29, 40, 62]
+    assert lines[36].startswith('  x') and lines[64].startswith('• ') and lines[66] == '─' * width
+    for at, text in rows.items():
+        lines[int(at.removeprefix('r'))] = text.ljust(width)
+    return '\n'.join(lines) + '\n'
+
+
+def test_the_four_turn_framed_rest_is_the_framed_ended_form():
+    assert census.empty_framed(read_framed(framed_turns()), *FRAMED)
+
+
+@pytest.mark.parametrize('rows', [
+    {'r36': TERMINAL_PROSE},
+    {'r36': TERMINAL_PROSE.replace('terminal', 'Terminals')},
+    {'r36': COUNT_PROSE},
+    {'r44': TERMINAL_PROSE, 'r13': COUNT_PROSE, 'r17': TERMINAL_PROSE},
+    {'r11': '• ' + 'x' * 40 + ' terminal'},
+], ids=['terminal-word', 'terminal-plural', 'count', 'several-turns', 'earlier-bullet'])
+def test_a_count_or_terminal_word_in_an_earlier_turn_is_history(rows):
+    screen = read_framed(framed_turns(**rows))
+    assert type(screen) is codex.FramedScreen and screen.working is False and screen.unknown is None
+    assert census.empty_framed(screen, *FRAMED)
+
+
+@pytest.mark.parametrize('rows', [
+    {'r64': '• ' + 'x' * 40 + ' terminal ' + 'x' * 40},
+    {'r64': '• ' + 'x' * 40 + ' 1 background ' + 'x' * 40},
+    {'r63': forms.BACKGROUND_180_COUNTS[1]},
+    {'r65': forms.BACKGROUND_180_COUNTS[2]},
+    {'r36': TERMINAL_PROSE, 'r64': '• ' + 'x' * 40 + ' terminals'},
+], ids=['terminal-in-reply', 'count-in-reply', 'count-row-after-clock', 'count-row-above-rule', 'earlier-and-last'])
+def test_a_count_or_terminal_word_from_the_last_clock_down_holds(rows):
+    assert not census.empty_framed(read_framed(framed_turns(**rows)), *FRAMED)
+
+
+def test_an_earlier_count_row_in_its_measured_form_still_holds_by_the_screen_reading():
+    """The screen's own reading places a standalone count row only at its measured position: that hold is not the
+    census's, and stays."""
+    screen = read_framed(framed_turns(r36=forms.BACKGROUND_180_COUNTS[1]))
+    assert screen.working is None and not census.empty_framed(screen, *FRAMED)
+
+
+@pytest.mark.parametrize('at', ['r36', 'r20', 'r9', 'r64'])
+@pytest.mark.parametrize('sign', [
+    '• Working (12s • esc to interrupt)', 'esc to interrupt', '• Ran generated (3s)', 'tab to queue message',
+    'Queued follow-up inputs', 'Messages to be submitted at end of turn', '↳ generated',
+    '  GPT-6.3 Astra high · ~/generated · label', codex.UNFRAMED_FOOTER, '─' * FRAMED[0],
+], ids=['live-heading', 'interrupt', 'elapsed', 'queue-hint', 'preview', 'preview-submitted', 'queue-item',
+        'second-status', 'second-footer', 'rule'])
+def test_a_live_sign_anywhere_on_the_framed_screen_holds(at, sign):
+    assert not census.empty_framed(read_framed(framed_turns(**{at: sign})), *FRAMED)
+
+
+def framed_status(folder, label='label'):
+    return '  GPT-6.3 Astra high · ~/' + folder + ' · ' + label
+
+
+def test_a_valid_status_row_holding_a_terminal_word_or_count_is_read_by_the_status_form_alone():
+    """Below the upper rule the status row is checked by its measured pattern and width, not for words: a folder
+    named for a terminal, or a label holding a count without a terminal word, is still the framed rest."""
+    for status in (framed_status('terminal'), framed_status('generated', '2 background')):
+        assert census._STATUS.fullmatch(status)
+        assert census.empty_framed(read_framed(framed(FRAMED_TURNS, status_text=status)), *FRAMED)
+
+
+def test_the_plain_scan_still_reads_every_row_for_counts_and_terminal_words():
+    """The default range is every row: the plain form and every other caller are unchanged, a status row included."""
+    rows = [''] * 71
+    rows[67] = '› ' + codex.PLACEHOLDER
+    rows[3] = TERMINAL_PROSE
+    assert forms._crew_activity(rows, 67, (), empty=True) is None
+    assert forms._crew_activity(rows, 67, (), empty=True, words=range(4, 67)) is False
+    rows[3] = COUNT_PROSE
+    assert forms._crew_activity(rows, 67, (), empty=True) is None
+    rows[3] = ''
+    rows[69] = '  ' + 'x' * 20 + ' terminal'
+    assert forms._crew_activity(rows, 67, (), empty=True) is None
+    assert forms._crew_activity(rows, 67, (), empty=True, words=range(4, 67)) is False
+    plain = frame((318, 71)).splitlines()
+    plain[-2] = framed_status('generated', 'x' * 60).ljust(318)
+    assert census.empty(Screen('\n'.join(plain) + '\n', None), 318, 71)
+    plain[-2] = framed_status('terminal', 'x' * 60).ljust(318)
+    assert not census.empty(Screen('\n'.join(plain) + '\n', None), 318, 71)
