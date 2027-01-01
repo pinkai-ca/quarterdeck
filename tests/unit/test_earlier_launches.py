@@ -251,20 +251,21 @@ BOOT = AT + timedelta(seconds=-20)  # the current boot's start: between the laun
 
 def booted(seat, monkeypatch, *, boot=BOOT, rows=7, teardown=None, ended=stamp(-120), before=-120):
     """The launch before at BEFORE, on this record, the current launch at -5 after the boot, and the current launch's
-    own prefix proved (handoff_prefix._old_rows stood in by ROWS: its own checks are test_handoff_prefix's)."""
+    own prefix proved as the restart's cut (handoff_prefix.restart_cut stood in by ROWS: its own checks are
+    test_handoff_prefix's)."""
     record = seat.record_path
     seat.write([(stamp(-300), record), (stamp(before), record), (stamp(-5), record)], teardown=teardown, ended=ended)
     boots = boot if callable(boot) else (lambda: boot)
     monkeypatch.setattr(earlier_launches, 'boot_time', boots)
     asked = []
 
-    def old_rows(seat_, launched, path):
-        asked.append((seat_, launched, str(path)))
+    def restart_cut(seat_, launched, path, start):
+        asked.append((seat_, launched, str(path), start))
         if isinstance(rows, Exception):
             raise rows
         return rows
 
-    monkeypatch.setattr(handoff_prefix, '_old_rows', old_rows)
+    monkeypatch.setattr(handoff_prefix, 'restart_cut', restart_cut)
     return asked
 
 
@@ -276,7 +277,8 @@ def test_a_restart_proves_the_launch_before_ended_where_no_teardown_names_it(sea
     assert proof.ended == (AT + timedelta(seconds=-120), BOOT)  # its window ends at the boot
     assert proof.windows == ((AT + timedelta(seconds=-300), AT + timedelta(seconds=-120)),
                              (AT + timedelta(seconds=-120), AT + timedelta(seconds=-5)))
-    assert asked and all(entry == (seat, seat.launched, seat.record_path) for entry in asked)
+    current = AT + timedelta(seconds=-5)  # the tail is dated from the current launch's own journal start
+    assert asked and all(entry == (seat, seat.launched, seat.record_path, current) for entry in asked)
 
 
 def test_the_strengthened_teardown_still_decides_where_it_names_the_launch_before(seat, monkeypatch):

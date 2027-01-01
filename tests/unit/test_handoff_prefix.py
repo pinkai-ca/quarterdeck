@@ -585,3 +585,108 @@ def test_a_restart_without_the_exact_prefix_or_order_holds(person, monkeypatch, 
     monkeypatch.setattr(earlier_launches, 'boot_time', lambda: boot)
     history = earlier_launches._history(person.seat.trusted) or history
     assert earlier_launches.ended_by_boot(person.seat, launch, str(record), history) is None
+
+
+# -- every row after the cut dates itself at or after the current launch's start (restart_cut) -----------------------
+
+def after_start(launch, seconds):
+    from datetime import datetime, timedelta
+    return (datetime.fromisoformat(launch.at) + timedelta(seconds=seconds)).isoformat()
+
+
+def consumer_row(source, when, session):
+    """A row written after the cut, of each kind the counted projection takes a time from, dated WHEN by its own
+    'timestamp' (or, for the attachment, inside it)."""
+    base = dict(sessionId=session, isSidechain=False, uuid=f'synthetic-{source}', parentUuid=None, timestamp=when)
+    call = dict(type='tool_use', id='toolu_SyntheticCall', name='Bash', input=dict(command='true'))
+    result = dict(type='tool_result', tool_use_id='toolu_SyntheticCall', content='done')
+    return {
+        'call (called_at)': dict(base, type='assistant', message=dict(role='assistant', content=[call])),
+        'acknowledgement (started, acknowledged_at)': dict(base, type='user', message=dict(role='user',
+                                                                                           content=[result])),
+        'queue (exit times, latest)': dict(type='queue-operation', operation='enqueue', sessionId=session,
+                                           timestamp=when, content='<task-notification>synthetic</task-notification>'),
+        'notice (other_evidence_at)': dict(base, type='user', origin=dict(kind='task-notification'),
+                                           message=dict(role='user', content='<task-notification>synthetic'
+                                                                             '</task-notification>')),
+        'agent call (agent.started)': dict(base, type='assistant', message=dict(role='assistant', content=[
+            dict(call, id='toolu_SyntheticAgent', name='Agent', input=dict(prompt='synthetic'))])),
+        'agent result (agent.acknowledged)': dict(base, type='user', toolUseResult=dict(
+            isAsync=True, status='async_launched', agentId='synthetic-child', outputFile='/synthetic/output'),
+            message=dict(role='user', content=[dict(result, tool_use_id='toolu_SyntheticAgent')])),
+    }[source]
+
+
+SOURCES = ['call (called_at)', 'acknowledgement (started, acknowledged_at)', 'queue (exit times, latest)',
+           'notice (other_evidence_at)', 'agent call (agent.started)', 'agent result (agent.acknowledged)']
+
+
+def cut(world, launch, history, boot, monkeypatch):
+    from quarterdeck import earlier_launches
+    monkeypatch.setattr(earlier_launches, 'boot_time', lambda: boot)
+    return earlier_launches.ended_by_boot(world.seat, launch, str(world.record), history)
+
+
+def append(world, *lines):
+    with world.record.open('ab') as stream:
+        for line in lines:
+            stream.write(line if isinstance(line, bytes) else (json.dumps(line) + '\n').encode())
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_row_after_the_cut_dated_from_the_start_keeps_the_proof(person, monkeypatch, source):
+    launch, history, boot = restarted(person)
+    append(person, consumer_row(source, after_start(launch, 0), person.record.stem),
+           consumer_row(source, after_start(launch, 30), person.record.stem))
+    assert cut(person, launch, history, boot, monkeypatch) == (history[0][0], boot)
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('dated', ['in the earlier window', 'between the boot and the start'])
+def test_a_row_after_the_cut_dated_before_the_start_holds_whatever_the_consumer_takes_from_it(
+        person, monkeypatch, source, dated):
+    launch, history, boot = restarted(person)
+    seconds = -3600 if dated == 'in the earlier window' else -60  # the boot is ten minutes before the start
+    append(person, consumer_row(source, after_start(launch, seconds), person.record.stem))
+    assert cut(person, launch, history, boot, monkeypatch) is None
+
+
+@pytest.mark.parametrize('fault', ['nested attachment time', 'naive time', 'unparseable time', 'numeric time',
+                                   'row still being written', 'not an object', 'not JSON', 'carriage return',
+                                   'tail past its bound'])
+def test_a_tail_not_whole_or_dated_in_one_clock_holds(person, monkeypatch, fault):
+    launch, history, boot = restarted(person)
+    session, good = person.record.stem, after_start(launch, 5)
+    row = consumer_row('call (called_at)', good, session)
+    if fault == 'nested attachment time':
+        append(person, dict(type='attachment', sessionId=session, timestamp=good,
+                            attachment=dict(type='queued_command', timestamp=after_start(launch, -3600))))
+    elif fault == 'naive time':
+        append(person, dict(row, timestamp=good[:19]))
+    elif fault == 'unparseable time':
+        append(person, dict(row, timestamp='not a time'))
+    elif fault == 'numeric time':
+        append(person, dict(row, timestamp=1234567890))
+    elif fault == 'row still being written':
+        append(person, json.dumps(row).encode())
+    elif fault == 'not an object':
+        append(person, b'[1]\n')
+    elif fault == 'not JSON':
+        append(person, b'{\n')
+    elif fault == 'carriage return':
+        append(person, (json.dumps(row) + '\r\n').encode())
+    else:
+        append(person, row)
+        monkeypatch.setattr(boundary, 'TAIL_BOUND', 8)
+    assert cut(person, launch, history, boot, monkeypatch) is None
+
+
+def test_the_ordinary_old_rows_reading_is_unchanged_by_the_tail_rule(person):
+    """The receipt exemption's own count (_old_rows) reads no tail: a row after the prefix dated earlier changes it
+    not at all; only the restart's cut holds on it."""
+    launch = join(person, person.earlier)
+    rows = boundary._old_rows(person.seat, launch, person.record)
+    append(person, consumer_row('call (called_at)', after_start(launch, -3600), person.record.stem))
+    assert rows > 0 and boundary._old_rows(person.seat, launch, person.record) == rows
+    assert boundary.restart_cut(person.seat, launch, person.record,
+                                __import__('datetime').datetime.fromisoformat(launch.at)) == 0

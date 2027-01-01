@@ -18,9 +18,12 @@ of this module); this module proves the rest, and claims nothing ended:
    kernel's btime), by its own journal time; the current launch began strictly after that boot; and the current
    launch's own pre-gate prefix of this record (harness.handoff_prefix: saved on its route, or referenced beside its
    program evidence, after the earlier writer's exit and before the gate) is remeasured now, unchanged, under its
-   unique join, saved launch and route. No process of an earlier boot survives it, and every row that launch wrote
-   lies inside that prefix; its window for an unresolved exit ends at the boot, so no row written after it is ever
-   mapped to it. A missing, unmatched or unproved prefix, an unreadable boot time, or a start inside the margin holds.
+   unique join, saved launch and route, and every row after that prefix dates itself at or after the current launch's
+   start (handoff_prefix.restart_cut). No process of an earlier boot survives it, and every row that launch wrote
+   lies inside that prefix; no row after the cut can be placed inside any earlier window by its time, since every
+   such window ends at or before the current launch's start, and its window for an unresolved exit ends at the boot.
+   A missing, unmatched or unproved prefix, a row after it dated earlier or not readable, an unreadable boot time, or
+   a start inside the margin holds.
 3. One live watch. A census of every process of this user, whatever its scope, taken twice and read the same:
    - every process's arguments are read whole (watch_target): a qd inbox watch, by its interpreter, its entry (an
      absolute .../qd or -m quarterdeck), qd's global options (--ship FOLDER, --json) and its own (a seat, --wait, --all,
@@ -425,7 +428,8 @@ def ended_by_boot(seat, launched, record: str, history) -> tuple | None:
     """The window of the launch before the current one, where a machine restart proves it ended (part 2 above): (its
     start, the current boot's start), else None. HISTORY is the seat's launch history, its current launch the latest
     on RECORD; LAUNCHED is that current launch. The current launch's prefix is the Claude reader's own proof
-    (handoff_prefix._old_rows: every check there, remeasured now); any other program has none, and holds."""
+    (handoff_prefix.restart_cut: _old_rows' every check, remeasured now, and its tail dated from the current launch's
+    journal start); any other program has none, and holds."""
     if len(history) < 2:
         return None
     (earlier, joined), (current, latest) = history[-2], history[-1]
@@ -436,8 +440,8 @@ def ended_by_boot(seat, launched, record: str, history) -> tuple | None:
         return None
     from .harness import handoff_prefix
     try:
-        rows = handoff_prefix._old_rows(seat, launched, Path(record))
-    except Exception:  # an unreadable or changing prefix, journal or route proves nothing
+        rows = handoff_prefix.restart_cut(seat, launched, Path(record), current)
+    except Exception:  # an unreadable or changing prefix, tail, journal or route proves nothing
         return None
     if not rows or boot_time() != btime:
         return None

@@ -126,11 +126,18 @@ def _joined(raw, launched, record):
 
 
 def _old_rows(seat, launched, record):
+    proved = _proved_prefix(seat, launched, record)
+    return 0 if proved is None else proved[1]
+
+
+def _proved_prefix(seat, launched, record):
+    """(the launch's own pre-gate prefix, its row count), remeasured now under its unique join, saved launch and route
+    (_old_rows' whole proof); None wherever any part is not proved. Errors of a reading propagate, as ever."""
     from . import admission_keys, claude_admission
 
     if (seat.harness.name != 'claude' or launched.harness != 'claude' or not launched.start
             or not launched.resume or launched.route_unproved):
-        return 0
+        return None
     prefix = launched.handoff_prefix
     evidence = launched.program_evidence
     if evidence is not None:
@@ -144,15 +151,89 @@ def _old_rows(seat, launched, record):
             or not claude_admission.valid_digest(prefix['sha256'])
             or any(type(prefix[key]) is not int for key in ('device', 'inode', 'length'))
             or (evidence is not None and prefix['length'] > admission_keys.MAX_RECORD_PROOF)):
-        return 0
+        return None
     journal = seat.trusted / trusted_files.LAUNCHES
     raw, info = record_file.read_bytes(journal, JOURNAL_LIMIT)
     if not _saved(seat.trusted, launched, record) or not _joined(raw, launched, record):
-        return 0
+        return None
     measured, rows = _measure(record, launched.resume, prefix['length'])
     if measured != prefix or trusted_cache.link_stamp(journal) != trusted_cache.stamp_of(info):
+        return None
+    return prefix, rows
+
+
+# The rows after a restart's cut, read whole. A day of a busy seat's launch writes far less; the whole record the
+# Claude reader streams is bounded at record_file.CLAUDE_STREAM_BOUND (1 GiB), eight times this, and the executable
+# proof's own prefix at admission_keys.MAX_RECORD_PROOF (8 MiB), a sixteenth of it. A longer tail holds.
+TAIL_BOUND = 128 * record_file.MiB
+
+
+def restart_cut(seat, launched, record, start):
+    """The current launch's pre-gate prefix as the physical cut of a machine restart (earlier_launches.ended_by_boot):
+    its row count where _old_rows' whole proof holds, where every row after the prefix dates itself at or after START
+    (the current launch's journal start, zoned) by every value under a 'timestamp' key at any depth, and where the
+    prefix reads the same again after that tail; else 0. Every time the counted projection places by is a row's own
+    'timestamp' (its call, acknowledgement, start, exit, notice and later evidence, and an agent's start and result),
+    so no row written after the cut can be placed inside any earlier launch's window. An undated row places nothing.
+    A naive or unreadable time, a line that is not whole JSON, a tail past TAIL_BOUND, or a record that changes while
+    it is read holds. Errors of a reading propagate."""
+    if not isinstance(start, datetime) or start.utcoffset() is None:
         return 0
-    return rows
+    proved = _proved_prefix(seat, launched, record)
+    if proved is None or not _dated_from(record, proved[0], start):
+        return 0
+    if _measure(record, launched.resume, proved[0]['length'])[0] != proved[0]:
+        return 0  # the prefix read again after the tail, the same
+    return proved[1]
+
+
+def _dated_from(record, prefix, start):
+    """Every row of RECORD after PREFIX, whole, each 'timestamp' value at any depth zoned and at or after START."""
+    from .claude_record import OTHER_LINES
+
+    with record_file.Opened(record, TAIL_BOUND) as source:
+        info = source.stat
+        if [info.st_dev, info.st_ino] != [prefix['device'], prefix['inode']] or info.st_size < prefix['length']:
+            return False
+        if info.st_size - prefix['length'] > TAIL_BOUND:
+            return False
+        source.seek(prefix['length'])
+        left, tail = info.st_size - prefix['length'], bytearray()
+        while left:
+            block = source.read(min(left, record_file.MiB))
+            if not block:
+                return False
+            left -= len(block)
+            tail += block
+        stamp = trusted_cache.stamp_of(info)
+        if (trusted_cache.stamp_of(os.fstat(source.descriptor)) != stamp
+                or trusted_cache.link_stamp(record) != stamp):
+            return False
+    if not tail:
+        return True
+    if not tail.endswith(b'\n'):
+        return False  # a row still being written: its time is not yet read
+    text = tail.decode('utf-8')  # strict: an undecodable tail is not whole
+    if OTHER_LINES.search(text):
+        return False
+    for line in text.split('\n')[:-1]:
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            return False
+        pending = [row]
+        while pending:
+            value = pending.pop()
+            items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+            for key, item in items:
+                if key == 'timestamp':
+                    if not isinstance(item, str):
+                        return False
+                    moment = datetime.fromisoformat(item.replace('Z', '+00:00'))
+                    if moment.utcoffset() is None or moment < start:
+                        return False
+                if isinstance(item, (dict, list)):
+                    pending.append(item)
+    return True
 
 
 def receipts_readable(seat, launched, record, inputs):
