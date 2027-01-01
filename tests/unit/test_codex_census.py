@@ -1001,3 +1001,119 @@ def test_the_plain_scan_still_reads_every_row_for_counts_and_terminal_words():
     assert census.empty(Screen('\n'.join(plain) + '\n', None), 318, 71)
     plain[-2] = framed_status('terminal', 'x' * 60).ljust(318)
     assert not census.empty(Screen('\n'.join(plain) + '\n', None), 318, 71)
+
+
+# A framed rest whose finished turns' prose says 'esc to interrupt', rebuilt as structure only: completion clocks at
+# rows 8, 24, 36 and 56, the last reply after 56 (bullets, a continuation, blanks, the padded spacer), and on rows 14
+# and 17 continuation rows of an earlier reply holding the phrase. Only those positions are measured; every other row
+# is generated filler. The screen reader leaves the activity unknown; only old markers cause it.
+FRAMED_MARKED = ('c300 c200 _ _ u60 c150 _ _ k29 _ b120 _ c300 c310 c200 c250 _ c180 _ _ u53 c300 _ _ k29 _ b100 _ '
+                 'c200 _ _ u53 c310 c200 _ _ k28 _ b90 _ c140 _ _ u60 c300 c312 c310 c200 c150 c100 c80 c60 c40 c20 _ '
+                 '_ k29 _ b120 _ c140 _ b90 _ b25 s315')
+MARKER_PROSE = '  ' + 'x' * 60 + ' press esc to interrupt ' + 'x' * 80
+
+
+def framed_marked(**rows):
+    """The marked framed rest with the rows given (row number to its text) in place, padded to the width."""
+    width, _ = FRAMED
+    lines = framed(FRAMED_MARKED).splitlines()
+    assert [at for at, line in enumerate(lines) if line.startswith('▸ Worked for')] == [8, 24, 36, 56]
+    assert lines[14].startswith('  x') and lines[17].startswith('  x') and lines[64].startswith('• ')
+    for at, text in {'r14': MARKER_PROSE, 'r17': MARKER_PROSE, **rows}.items():
+        lines[int(at.removeprefix('r'))] = text.ljust(width)
+    return '\n'.join(lines) + '\n'
+
+
+def test_old_markers_above_the_last_clock_leave_the_reader_unknown_and_the_framed_rest_stands():
+    screen = read_framed(framed_marked())
+    assert type(screen) is codex.FramedScreen and screen.working is None and screen.box == ''
+    assert forms.activity_class(screen) == forms.MENTION
+    assert census.framed_history(screen, *FRAMED) and census.history_rest(screen)
+    assert census.empty_framed(screen, *FRAMED)
+    assert not census.empty(screen, *FRAMED)  # the plain form stays exactly as it was
+
+
+@pytest.mark.parametrize('rows', [
+    {'r60': MARKER_PROSE},
+    {'r62': '• Working (12s • esc to interrupt)'},
+    {'r62': '• Ran generated (3s • esc to interrupt)'},
+    {'r60': '  ' + 'x' * 40 + ' (4s)'},
+    {'r30': '• Working (3s • esc to interrupt)'},
+    {'r14': '  ' + 'x' * 40 + ' (esc to interrupt'},
+    {'r63': 'tab to queue message'},
+    {'r40': 'Queued follow-up inputs'},
+    {'r40': '  GPT-6.3 Astra high · ~/generated · label'},
+], ids=['phrase-after-clock', 'live-heading-after-clock', 'live-row-after-clock', 'elapsed-after-clock',
+        'live-heading-in-history', 'wrapped-marker', 'queue-hint', 'preview', 'second-status'])
+def test_every_live_sign_after_the_clock_and_every_whole_screen_sign_still_holds(rows):
+    screen = read_framed(framed_marked(**rows))
+    assert not census.framed_history(screen, *FRAMED) or not census.empty_framed(screen, *FRAMED)
+    assert not census.empty_framed(screen, *FRAMED)
+
+
+def test_a_scrolled_off_clock_holds():
+    lines = framed_marked().splitlines()
+    for at, line in enumerate(lines):
+        if line.startswith('▸ Worked for'):
+            lines[at] = ' ' * FRAMED[0]
+    screen = read_framed('\n'.join(lines) + '\n')
+    assert not census.framed_history(screen, *FRAMED) and not census.empty_framed(screen, *FRAMED)
+
+
+def test_the_proof_holds_off_the_measured_form():
+    screen = read_framed(framed_marked())
+    assert not census.framed_history(screen, 319, 77)
+    assert not census.framed_history(replace(screen, box='generated'), *FRAMED)
+    assert not census.framed_history(Screen(screen.text, ''), *FRAMED)
+    quiet = read_framed(framed(FRAMED_SEATS['two-bullets'][0]))
+    assert quiet.working is False and not census.framed_history(quiet, *FRAMED)  # nothing to prove: no marker
+
+
+@pytest.mark.parametrize('size', SIZES)
+def test_the_plain_forms_keep_every_marker_as_a_hold(size):
+    rows = frame(size).splitlines()
+    rows[3] = MARKER_PROSE.ljust(size[0])
+    screen = Screen('\n'.join(rows) + '\n', None)
+    assert not census.empty(screen, *size) and not census.history_rest(screen)
+
+
+def history_seat(harness='codex', version='0.180.0'):
+    launch = SimpleNamespace(version=version)
+    return SimpleNamespace(harness=SimpleNamespace(name=harness, program_pin=None), launched=lambda: launch)
+
+
+@pytest.mark.parametrize('case', ['closed', 'open', 'unknown-turn', 'after-clock', 'plain', 'other-program',
+                                  'other-release', 'known'])
+def test_the_refresh_and_readiness_screen_check_takes_the_same_reading_on_a_closed_turn(case):
+    """idle.history_rest, which the refresh gate and the plain refresh route read the screen through: not working only
+    where the record shows the turn closed and the framed proof holds; every other screen exactly as it is."""
+    from quarterdeck import idle
+    text = framed_marked(**({'r60': MARKER_PROSE} if case == 'after-clock' else {}))
+    screen = Screen(text, '') if case == 'plain' else read_framed(text)
+    if case == 'known':
+        screen = read_framed(framed(FRAMED_SEATS['two-bullets'][0]))
+    state = SimpleNamespace(turn_open={'open': True, 'unknown-turn': None}.get(case, False), pending_tools=())
+    changed = {'other-program': dict(harness='claude'), 'other-release': dict(version='0.177.1')}.get(case, {})
+    seat = history_seat(**changed)
+    read = idle.history_rest(seat, state, screen)
+    if case == 'closed':
+        assert read == replace(screen, working=False)
+    else:
+        assert read is screen
+    door = SimpleNamespace(seat=seat, screen=lambda: screen)
+    assert idle.refresh_screen(door, state) == read  # the gate's own ordinary reading, no census asked
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_the_marked_framed_rest_proves_only_with_the_record_and_the_process_census(crew, tmp_path, monkeypatch):
+    """The old markers' proof admits the census as the quiet framed rest does; the ended record and the pinned process
+    tree still decide, and a live child of the program holds."""
+    live = scene(crew, FRAMED, tmp_path, monkeypatch)
+    live.text = framed_marked()
+    helper(live)
+    complete(live.native)
+    proved = idle.reading(crew.seat)
+    assert proved.hold is None and proved.witness == idle.RECORD_AND_SCREEN
+    process(live.root, 131, 123, 8 * HZ)
+    thread(live.root, 123, 123, '131 ')
+    assert idle.reading(crew.seat).hold is not None

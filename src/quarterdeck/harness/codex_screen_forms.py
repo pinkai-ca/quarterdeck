@@ -361,12 +361,14 @@ def _crew_final_edge(raw, start, box, width=CREW_180_WIDTH):
     return '\n'.join(lines[:-1])
 
 
-def _crew_activity(rows, start, offsets, *, empty, words=None):
+def _crew_activity(rows, start, offsets, *, empty, words=None, live=None):
     """A single live heading in place, or no activity. An inline terminal note belongs only
     to a live heading, never to the resting composer. A count elsewhere remains ambiguous.
     WORDS, where given, is the one range of rows read for a count or terminal word: the framed
-    census gives its last completion clock through its upper rule. None reads every row, as
-    every other caller does. Every other check reads every row."""
+    census gives its last completion clock through its upper rule. LIVE, where given, is the
+    one range read for a live sign (an interrupt marker or an elapsed time): the framed census
+    gives its last completion clock down, since a running turn's heading stands only there.
+    None reads every row, as every other caller does. Every other check reads every row."""
     from .codex import (ACTIVITY_ELAPSED, COMPOSER_RULE, COUNT_FRAGMENT, LIVE_ROW, NOTE_TAIL,
                         QUEUE_HINT, UNFRAMED_FOOTER, _COMPOSER_STATUS, _live_row)
     from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
@@ -380,6 +382,8 @@ def _crew_activity(rows, start, offsets, *, empty, words=None):
                 or (at != end + 3 and (QUEUE_HINT.strip() in row or UNFRAMED_FOOTER.strip() in row))):
             return None
         if 'esc to interrupt' in row or ACTIVITY_ELAPSED.search(row):
+            if live is not None and at not in live:
+                continue  # a finished turn's row, above the framed census's last clock: history, not a live sign
             if active or at - start not in offsets or not _live_row(row):
                 return None
             live = LIVE_ROW.fullmatch(row)

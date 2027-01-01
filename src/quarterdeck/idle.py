@@ -238,11 +238,28 @@ def _census_refused(seat, launched, reason, observe, *, door=None, screen=None):
         pass  # private evidence is independent of the log, the observer and the decision
 
 
+def history_rest(seat, state, screen):
+    """SCREEN, read as not working where the record shows the turn closed and the program's own history reader
+    (capabilities.history_rest_reader) proves its activity unknown only through old activity markers above its last
+    completion clock, with no live sign from that clock down; every other screen exactly as it is. It settles only the
+    screen's activity: tools, the queue and every other hold are the caller's to read."""
+    if screen is None or screen.working is not None or state is None or getattr(state, 'turn_open', None) is not False:
+        return screen
+    from .harness.capabilities import history_rest_reader
+    harness = getattr(getattr(seat, 'harness', None), 'name', None)
+    launched = seat.launched() if callable(getattr(seat, 'launched', None)) else None
+    reader = history_rest_reader(harness, getattr(launched, 'version', None)) if isinstance(harness, str) else None
+    if reader is None or not reader(screen):
+        return screen
+    return replace(screen, working=False)
+
+
 def refresh_screen(door, state, *, observe=None):
     """A fresh check at a refresh gate. Only the idle proof can read a census-dependent rest.
 
     Preserve the gate's own Door and its wait diagnostics. All other programs, open
-    turns and known work take their ordinary screen reading without a census.
+    turns and known work take their ordinary screen reading without a census, read through
+    history_rest: old activity markers above a closed turn's last clock are not a running turn.
     """
     from .harness.capabilities import crew_census_reader
     seat = getattr(door, 'seat', None)
@@ -255,7 +272,7 @@ def refresh_screen(door, state, *, observe=None):
         if door.crew_rest and remaining is not None:
             return None
         return door.refused_frame()[1]
-    return door.screen()
+    return history_rest(seat, state, door.screen())
 
 
 def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_watch_only=False,

@@ -1780,7 +1780,10 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     except OSError:
         return None, 'its record changed while it was read'
     _section('screen')
-    screen = idle.refresh_screen(Door(seat), state) if requested is not None else Door(seat).screen()
+    # The plain route reads the screen as the refresh gate does, through idle.history_rest: old activity markers
+    # above a closed turn's last clock are not a running turn.
+    screen = (idle.refresh_screen(Door(seat), state) if requested is not None
+              else idle.history_rest(seat, state, Door(seat).screen()))
     if screen is None or screen.working is not False:
         return None, 'its screen cannot be read, or shows a turn'
     if explicit is not None and (screen.starting or screen.interruption):

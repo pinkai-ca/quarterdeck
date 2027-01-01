@@ -77,20 +77,61 @@ def _reply_tail(rows, raw, clock, end, width):
     return bullet
 
 
+_ELAPSED = re.compile(r'\((?:\d+h )?(?:\d+m )?\d+s(?:\)| • )')  # an elapsed time as the crew's rows draw it
+
+
+def framed_history(screen, width, height):
+    """The framed rest's activity is unknown only through old interrupt markers: the screen reader left it unknown
+    (working None) with an empty box, at the one measured geometry, because finished turns' prose above the last
+    completion clock says 'esc to interrupt'. It holds where the door's own transcript reading (activity_class) names
+    those markers unequivocal history prose (MENTION) and nothing else, every marker stands above the last clock, that
+    clock is in view above the reply, and no live sign (an interrupt marker or an elapsed time) stands from the clock
+    down. It says nothing of tools or of the turn: the caller's closed record and its own checks still decide."""
+    from .codex import ACTIVITY_ELAPSED, FramedScreen
+    from .codex_screen_forms import MARKER, MENTION, activity_class
+    if ((width, height) != FRAMED_GEOMETRY or type(screen) is not FramedScreen or screen.frame_width != width
+            or screen.working is not None or screen.box != '' or activity_class(screen) != MENTION):
+        return False
+    raw = screen.text.removesuffix('\n').split('\n')
+    if len(raw) != height:
+        return False
+    rows = [line.rstrip(' ') for line in raw]
+    clocks = [i for i, row in enumerate(rows) if _CLOCK.fullmatch(row)]
+    if not clocks or clocks[-1] >= height - 6:
+        return False  # the last clock scrolled out of view, or none above the reply
+    clock = clocks[-1]
+    marked = [i for i, row in enumerate(rows) if MARKER in row]
+    return bool(marked) and all(i < clock for i in marked) and not any(
+        ACTIVITY_ELAPSED.search(row) or _ELAPSED.search(row) for row in rows[clock:])
+
+
+def history_rest(screen) -> bool:
+    """framed_history on the screen's own matched frame width and row count: the refresh and readiness screen checks'
+    reading (capabilities.history_rest_reader), which have no pane size of their own."""
+    width = getattr(screen, 'frame_width', None)
+    text = getattr(screen, 'text', None)
+    if type(width) is not int or not isinstance(text, str):
+        return False
+    return framed_history(screen, width, len(text.removesuffix('\n').split('\n')))
+
+
 def empty_framed(screen, width, height):
     """The framed ended form alone, at the one measured geometry. The screen's own reader must have matched the frame
     at the pane's width, with an empty box and the measured display; rows 67 to 71 stand exactly as measured; above
     them the last completion clock is in view and only the last reply follows it. The whole-screen checks of the plain
-    form stand, the two rules excepted at their own rows, with one exception: a count or terminal word is read only
-    from the last clock through the upper rule, where a live note or a background count would stand; the rows above
-    it are finished turns whose prose can say anything, and the rows below are the box, status and footer, each
-    checked by its own measured form. Activity, an elapsed time, a queue hint or preview and a second status, footer
-    or rule are still read on every row. A reply row where a count could stand proves nothing of tools: the record,
-    process and final evidence still decide."""
+    form stand, the two rules excepted at their own rows, with two exceptions, both because the rows above the last
+    clock are finished turns whose prose can say anything: a count or terminal word is read only from the last clock
+    through the upper rule, where a live note or a background count would stand, the rows below being the box, status
+    and footer, each checked by its own measured form; and a live sign (an interrupt marker or an elapsed time) is read
+    only from the last clock down. Where the screen reader left the activity unknown only through such old markers
+    (framed_history) the form stands on that proof. A queue hint or preview and a second status, footer or rule are
+    still read on every row. A reply row where a count could stand proves nothing of tools: the record, process and
+    final evidence still decide."""
     from .codex import FramedScreen
     if ((width, height) != FRAMED_GEOMETRY or type(screen) is not FramedScreen or screen.frame_width != width
             or screen.shown_model != FRAMED_MODEL or screen.shows != FRAMED_SHOWS
-            or screen.box != '' or screen.working is not False or screen.unknown is not None
+            or screen.box != '' or screen.working is not False and not framed_history(screen, width, height)
+            or screen.unknown is not None
             or screen.interruption is not None or screen.starting or screen.fresh is not None
             or screen.queued or screen.echoes or screen.quota):
         return False
@@ -113,9 +154,10 @@ def empty_framed(screen, width, height):
             or _crew_cells(raw[-2]) != width
             or not len(FRAMED_STATUS_SHORTEST) <= _crew_cells(rows[-2]) <= width
             or _crew_cells(raw[-1]) != width - 1
-            or any('tab to queue message' in row or 'Messages to be submitted' in row
-                   or re.search(r'\((?:\d+h )?(?:\d+m )?\d+s(?:\)| • )', row) for row in rows)
-            or _crew_activity(unruled, p, (), empty=True, words=range(clock, p)) is not False):
+            or any('tab to queue message' in row or 'Messages to be submitted' in row for row in rows)
+            or any(_ELAPSED.search(row) for row in rows[clock:])
+            or _crew_activity(unruled, p, (), empty=True, words=range(clock, p), live=range(clock, len(unruled)))
+            is not False):
         return False
     return _reply_tail(rows, raw, clock, p - 2, width)
 

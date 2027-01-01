@@ -164,6 +164,16 @@ def activity_unseen_reader(harness: str):
     return None
 
 
+def history_rest_reader(harness: str, version: str | None):
+    """Optional reading, for the refresh and readiness screen checks (idle.history_rest), of a screen whose activity the
+    screen reader left unknown only through old activity markers above its last completion clock: a callable taking the
+    screen and returning True on that proof alone. None where the program has none, which holds as before."""
+    if harness == "codex" and version == "0.180.0":
+        from .codex_census import history_rest
+        return history_rest
+    return None
+
+
 def supports_program_pin(adapter) -> bool:
     return adapter.name in ('opencode', 'codex', 'antigravity') or hasattr(adapter, 'with_program_pin')
 
