@@ -3,8 +3,11 @@
 The native fallback of a person's seat's fresh start proves its request taken by the accepted print of the watch that
 printed it (inbox_watch.accepted_prints). Retirement moves that print's attempt as ever, but keeps the whole printed
 batch's evidence while the request is in use: named by the seat's delivery hold while it holds or a start has taken
-it, or by a refresh use not yet settled (handoff_refresh._open_use). Unreadable state keeps it; an absent hold and an
-absent use keep nothing, and pruning resumes once both are over. Synthetic stores only (test_post_retirement's)."""
+it, or while a counted publication on that hold can still be retried (its reply still the seat's current one on the
+same boot and launch, through a refused first try and an expired hold), or by a refresh use not yet settled
+(handoff_refresh._open_use). Unreadable state keeps it; an absent hold and an absent use keep nothing, and pruning
+resumes once both are over: the hold ended, its reply stale or its launch changed. Synthetic stores only
+(test_post_retirement's)."""
 
 from datetime import timedelta
 import json
@@ -95,12 +98,91 @@ def test_a_live_or_taken_hold_alone_keeps_its_requests_batch(s, state):
     assert retirement.run(s) == dict(attempts=0, journals=0, watch_evidence=2)
 
 
-def test_an_expired_hold_keeps_nothing(s, monkeypatch):
+def current_reply(monkeypatch, answer=True):
+    """Stand in the stop's own check (handoff_refresh.still_current) and note what it was asked."""
+    asked = []
+
+    def still_current(seat, handoff):
+        asked.append((seat, handoff))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(handoff_refresh, 'still_current', still_current)
+    return asked
+
+
+def test_an_expired_hold_whose_reply_is_stale_keeps_nothing(s, monkeypatch):
     (request, _), _, companions = printed(s)
     hold(s, request.id)
     later = post.now() + timedelta(minutes=11)
     monkeypatch.setattr(post, 'now', lambda: later)
+    asked = current_reply(monkeypatch, False)
     assert retirement.run(s) == dict(attempts=2, journals=0, watch_evidence=2)
+    assert asked == [('builder', 'ord-synthetic-handoff')]
+
+
+# -- a counted publication that can still be retried keeps its request's print ------------------------------------
+
+@pytest.mark.parametrize('lapse', ['refused', 'overdue'])
+def test_a_refused_or_lapsed_publication_keeps_its_print_while_its_reply_is_current(s, monkeypatch, lapse):
+    """The refusal of a first try ends its hold expired (delivery_hold.release_refused_refresh) and settles its use;
+    a hold past its deadline not yet settled reads the same. While the handoff is still the seat's current reply on
+    the same launch a second try may need the print, so the whole batch stays; once the reply is stale it goes."""
+    (request, _), attempts, companions = printed(s)
+    if lapse == 'refused':
+        hold(s, request.id, state='expired')
+        use(s, request.id, 'refused')
+    else:
+        hold(s, request.id)
+        later = post.now() + timedelta(minutes=11)
+        monkeypatch.setattr(post, 'now', lambda: later)
+    asked = current_reply(monkeypatch)
+    assert retirement.run(s) == dict(attempts=2, journals=0), 'the attempts move as ever'
+    assert kept(companions) and accepted(s, companions) == {a.path.name for a in attempts}, 'the whole batch stays'
+    assert retirement.run(s) == dict(attempts=0, journals=0) and kept(companions)
+    assert set(asked) == {('builder', 'ord-synthetic-handoff')}
+
+    current_reply(monkeypatch, False)  # a later turn: the reply is stale
+    assert retirement.run(s) == dict(attempts=0, journals=0, watch_evidence=2)
+    assert not companions[0].parent.exists()
+
+
+@pytest.mark.parametrize('change', ['another boot', 'another launch'])
+def test_a_retryable_publication_lets_its_print_go_once_its_launch_or_boot_changes(s, monkeypatch, change):
+    (request, _), _, companions = printed(s)
+    hold(s, request.id, state='expired')
+    asked = current_reply(monkeypatch)
+    if change == 'another boot':
+        monkeypatch.setattr(delivery_hold, 'boot', lambda: 'synthetic-other-boot')
+    else:
+        monkeypatch.setattr(delivery_hold, 'launch', lambda runtime, seat: dict(LAUNCH, pid=101))
+    assert retirement.run(s) == dict(attempts=2, journals=0, watch_evidence=2)
+    assert asked == [], 'a proved change settles it before the reply is read'
+
+
+def test_a_reply_that_cannot_be_judged_keeps_the_print(s, monkeypatch):
+    (request, _), _, companions = printed(s)
+    hold(s, request.id, state='expired')
+    current_reply(monkeypatch, RuntimeError('synthetic unreadable record'))
+    assert retirement.run(s) == dict(attempts=2, journals=0) and kept(companions)
+
+
+@pytest.mark.parametrize('state', ['cancelled', 'done', 'failed'])
+def test_a_hold_that_publishes_nothing_retryable_keeps_nothing(s, monkeypatch, state):
+    (request, _), _, companions = printed(s)
+    hold(s, request.id, state=state)
+    asked = current_reply(monkeypatch)
+    assert retirement.run(s) == dict(attempts=2, journals=0, watch_evidence=2)
+    assert asked == []
+
+
+def test_a_retryable_publication_for_another_request_keeps_nothing(s, monkeypatch):
+    printed(s)
+    hold(s, 'ord-20991231-2359-lead-5a17c3e', state='expired')
+    asked = current_reply(monkeypatch)
+    assert retirement.run(s) == dict(attempts=2, journals=0, watch_evidence=2)
+    assert asked == []
 
 
 def test_a_hold_for_another_request_keeps_nothing(s):

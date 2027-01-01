@@ -138,9 +138,11 @@ def _watch_candidates(folder, attempts, archive, progress):
     A seat's fresh start may still prove a request taken by the accepted print of this very generation (the native
     fallback's accepted_prints), so the evidence of a member whose message is a fresh start's request stays, the whole
     printed batch with it, while that request is in use: named by the seat's delivery hold while it holds or a start
-    has taken it, or by a refresh use not yet settled (handoff_refresh._open_use: a starting, failed or unreadable use
-    that is not proved over). Read afresh here, under the attempts lock the caller holds; what cannot be read keeps the
-    evidence, and an absent hold or use keeps nothing. Ordinary pruning resumes once the hold has ended and the use is
+    has taken it, or while a counted publication on that hold can still be retried (_retryable: its reply still the
+    seat's current one on the same launch, through a refusal and an expired hold), or by a refresh use not yet settled
+    (handoff_refresh._open_use: a starting, failed or unreadable use that is not proved over). Read afresh here, under
+    the attempts lock the caller holds; what cannot be read keeps the evidence, and an absent hold or use keeps nothing.
+    Ordinary pruning resumes once the hold has ended, its reply is stale or its launch has changed, and the use is
     settled."""
     from . import inbox_watch
 
@@ -218,6 +220,33 @@ def _hold_may_be_current(runtime, seat, hold, *, now) -> bool:
     return True  # current, or its identity cannot be read now: kept
 
 
+def _retryable(runtime, service, seat, hold) -> bool:
+    """Whether a counted publication on SEAT's hold can still be retried, for keeping its request's print
+    (_refresh_in_use): the reply the hold publishes, or the one it last published before it expired with no start
+    taking it (a refused refresh's expiry included), or its compaction-resume proof, still the seat's current reply on
+    the hold's own boot and launch (handoff_refresh.still_current, the stop's own check). A hold that names no such
+    reply keeps nothing. A boot or a launch read and proved other, or a reply proved stale, lets the evidence go, as
+    before; a seat, a reply or a launch that cannot be read keeps it."""
+    from . import delivery_hold, handoff_refresh
+    resume = delivery_hold.current_resume(hold)
+    reply = (delivery_hold.published_reply(hold) or delivery_hold.lapsed_reply(hold)
+             or (resume.get('handoff') if isinstance(resume, dict) else None))
+    if not isinstance(reply, str) or not reply:
+        return False
+    boot = delivery_hold.boot()
+    if isinstance(boot, str) and boot and hold['boot'] and boot != hold['boot']:
+        return False  # the machine started again since: no start can retry it
+    saved, current = _launch_identity(hold['launch']), _launch_identity(delivery_hold.launch(runtime, seat))
+    if saved is not None and current is not None and saved != current:
+        return False  # the seat runs another launch now: its publication is over
+    if service is None:
+        return True  # no seat to prove the reply stale: kept
+    try:
+        return handoff_refresh.still_current(service.seat(seat), reply) is True
+    except Exception:
+        return True  # the reply cannot be judged now: kept, never pruned on a guess
+
+
 def _refresh_in_use(runtime, service, seat, message) -> bool:
     """Whether MESSAGE to SEAT is a fresh start's request still in use (_watch_candidates): True keeps its evidence.
     Names are checked before any path is built from them; an unreadable or inconsistent reading keeps it."""
@@ -231,6 +260,8 @@ def _refresh_in_use(runtime, service, seat, message) -> bool:
             return True  # unreadable hold: never pruned on a guess
         if (hold is not None and hold['state'] in ('holding', 'taken') and hold['request'] == message
                 and _hold_may_be_current(runtime, seat, hold, now=post.now())):
+            return True
+        if hold is not None and hold['request'] == message and _retryable(runtime, service, seat, hold):
             return True
     if post.id_sender(message) is None or Path(message).name != message:
         return False  # no use file is named so: a refresh use bears its request's own post id
