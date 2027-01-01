@@ -145,11 +145,13 @@ def current(seat, *, expected=None, worker=False, limit_reading=None):
 
 
 @contextmanager
-def carrying(seat, handoff, *, historical=False):
+def carrying(seat, handoff, *, historical=False, departure=None):
     previous = getattr(seat, 'bound_handoff', None)
     if previous and previous != handoff:
         raise ShipError('another handoff is bound to this start')
     previous_history = getattr(seat, '_historical_handoff', False)
+    previous_request = getattr(seat, '_spent_request', None)
+    seat._spent_request = departure.unanswered if departure else None
     seat._historical_handoff = historical
     seat.bound_handoff = handoff
     try:
@@ -157,6 +159,7 @@ def carrying(seat, handoff, *, historical=False):
     finally:
         seat.bound_handoff = previous
         seat._historical_handoff = previous_history
+        seat._spent_request = previous_request
 
 
 def home(seat, *, worker=False, book=None):
@@ -221,6 +224,7 @@ class Departure:
 
     handoff: str | None
     absence: tuple | None = None
+    unanswered: dict | None = None
 
     @property
     def notice(self):
@@ -256,16 +260,26 @@ def _absence(seat, launch, record, last_start):
         historical = seat._historical_reply(store, roots, selection.refused)
         if historical and historical.at >= last_start:
             return None
+        from . import spent_request
+        unanswered = None
         for order in roots:
             if (order.kind == 'order' and order.to == name and order.sender != name
                     and order.subject == handoff_refresh.SUBJECT):
-                return None  # an outstanding request is still awaiting its answer
+                if unanswered is not None:
+                    return None
+                unanswered = spent_request.unanswered(seat, launch, store, order)
+                if unanswered is None:
+                    return None
             if (order.sender == name and order.kind == 'order' and order.re
                     and reference(store, order.re) is MISSING):
                 return MISSING
         requests = [o for o in store.for_seat(name)
                     if (o.kind, o.to, o.subject) == ('order', name, handoff_refresh.SUBJECT)
                     and o.sender != name and o.at >= datetime.fromisoformat(launch.at)]
+        if unanswered:
+            if len(requests) != 1 or requests[0].id != unanswered['request']:
+                return None
+            requests = []
         request = max(requests, key=lambda o: (o.at, o.id), default=None)
         if request:
             reports = [m for m in store.replies(request) if m.kind == 'report']
@@ -292,7 +306,7 @@ def _absence(seat, launch, record, last_start):
         elif held and (held['launch'] == dict(pane=launch.pane, pid=launch.pid, at=launch.at)
                        or delivery_hold.current_resume(held)):
             return None
-        return historical and delivery_hold.digest(historical), request and request.id, held
+        return (historical and delivery_hold.digest(historical), request and request.id, held), unanswered
 
 
 def _spent(seat, book):
@@ -354,7 +368,8 @@ def departure(seat, launch, *, previous=None, service=None, limit_reading=None):
     if (limit_dialog.delivery_hold_reason(reader, seat, launch) or not spent_work.clear(seat, launch)
             or seat.record() != record or record_fingerprint(record) != stamp):
         return None
-    result = Departure(None, (record, stamp, absent))
+    evidence, unanswered = absent
+    result = Departure(None, (record, stamp, evidence), unanswered)
     return result if previous is None or result == previous else None
 
 
@@ -378,7 +393,7 @@ def wall_departure(seat, launch, target, proof):
             raise ShipError('subscription departure evidence changed before retirement')
         return True
 
-    with (carrying(seat, proof.handoff, historical=proof.absence is not None),
+    with (carrying(seat, proof.handoff, historical=proof.absence is not None, departure=proof),
           relaunch_intent.selecting_pool(seat, None, departure='limit', target=target)):
         seat._pool_recheck = recheck
         try:

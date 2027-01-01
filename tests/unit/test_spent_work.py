@@ -253,3 +253,220 @@ def test_old_reply_needs_an_expired_match_and_a_later_complete_turn(running, idl
     opening = r.launches[0][-1]
     assert reply.body in opening and newer.body not in opening and newer.id in opening
     assert any(subscription_break.SPENT in m.body for m in r.svc.store.for_seat('worker'))
+
+
+@pytest.mark.parametrize('case', ['idle', 'shell', 'similar', 'short read', 'unreadable', 'changed'])
+def test_only_the_idle_adapter_helper_can_stay(running, idle_crew, monkeypatch, case):
+    table = {101: (1, '1'), 102: (101, '2')}
+    if case == 'shell':
+        table[103] = (102, '3')
+    monkeypatch.setattr(process_tree, 'observe', lambda: table)
+    seen = []
+
+    def command(pid):
+        if pid == 103:
+            return b'/bin/sh\0'
+        assert pid == 102
+        seen.append(pid)
+        if case == 'unreadable':
+            raise PermissionError
+        if case == 'changed' and len(seen) > 1:
+            return b'codex\0'
+        return {'similar': b'codex-code-mode-host-other\0', 'short read': b'codex-code-mode-host\0partial'}.get(
+            case, b'/bin/codex-code-mode-host\0')
+
+    monkeypatch.setattr(spent_work, '_command', command)
+    move = subscription_choice.at_limit(running.svc, running.seat, 'second')
+    assert move.ready() == (case == 'idle')
+    if case == 'idle':
+        assert not spent_work._program(102, 'claude')
+        move.apply()
+        assert len(running.launches) == 1 and running.seat.pool.name == 'second'
+
+
+def test_helper_owner_must_match(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    child = tmp_path / '102'
+    child.mkdir()
+    (child / 'cmdline').write_bytes(b'codex-code-mode-host\0')
+    monkeypatch.setattr(spent_work, 'Path', lambda root: tmp_path)
+    assert spent_work._program(102, 'codex')
+    monkeypatch.setattr(spent_work, 'os', SimpleNamespace(getuid=lambda: -1, path=spent_work.os.path))
+    assert not spent_work._program(102, 'codex')
+
+
+@pytest.fixture
+def asked(running, idle_crew, monkeypatch):
+    from quarterdeck import compaction, shutdown
+    r = running
+    controller = shutdown.Stop(r.svc.runtime)
+    controller.owner = dict(pid=999999999, start='1')
+    monkeypatch.setattr(shutdown, '_controller', controller)
+    r.request = r.svc.store.new('order', post.SHIP, r.seat.name, compaction.threshold_body(),
+                                subject=handoff_refresh.SUBJECT)
+    journal = compaction.new()
+    journal.update(request=r.request.to_json(), source_launch=compaction.launch_key(r.seat),
+                   protocol_requests=[r.request.id])
+    compaction.save(r.svc.runtime, r.seat.name, journal)
+    r.move = subscription_choice.at_limit(r.svc, r.seat, 'second')
+    assert r.svc.store.is_open(r.request) and r.move.ready()
+    return r
+
+
+def _partial(r, case):
+    store = r.svc.store
+    reply = store.prepare('order', r.seat.name, r.seat.name, 'partial', re=r.request)
+    report = store.prepare('report', r.seat.name, post.SHIP,
+                           f'Handoff: {reply.id}\nProtected work: none open\nHanded on: none', re=r.request)
+    message = reply if case.endswith('reply') else report
+    if case.startswith('pending'):
+        post.write_drop(r.svc.runtime, message)
+    else:
+        store.write(message)
+
+
+@pytest.mark.parametrize('case', ['reply', 'report', 'pending reply', 'pending report', 'unreadable', 'open turn',
+                                  'other request', 'other launch', 'incomplete store'])
+def test_only_a_wholly_unanswered_ship_request_can_be_overtaken(asked, case, monkeypatch):
+    r = asked
+    launch = r.seat.launched()
+    if case == 'open turn':
+        r.source.begin('subsequent input', r.seat.spec.model, 'high')
+    elif case == 'other request':
+        r.svc.store.new('order', 'issuer', r.seat.name, r.request.body, subject=handoff_refresh.SUBJECT)
+    elif case == 'unreadable':
+        folder = post.drop_dir(r.svc.runtime, r.seat.name)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'unreadable.json').write_text('{')
+    elif case == 'other launch':
+        from quarterdeck import compaction
+        journal = compaction.load(r.svc.runtime, r.seat.name)
+        journal['source_launch']['pid'] += 1
+        compaction.save(r.svc.runtime, r.seat.name, journal)
+    elif case == 'incomplete store':
+        monkeypatch.setattr(post.Store, 'reply_inventory_complete', lambda self: False)
+    else:
+        _partial(r, case)
+    # A new choice must also hold, independently of the earlier proof.
+    assert not subscription_choice.at_limit(r.svc, r.seat, 'second').ready()
+    r.move.apply()
+    assert not r.launches and r.seat.launched() == launch
+
+
+def _intent(r):
+    from quarterdeck import relaunch_intent
+    return relaunch_intent.read(r.svc.runtime, relaunch_intent.path(r.svc.runtime, r.seat.name).name, {r.seat.name})
+
+
+def test_ship_request_closed_only_between_retirement_and_opening(asked, monkeypatch):
+    from quarterdeck import relaunch_intent, spent_request
+    r = asked
+    store = r.svc.store
+    other = store.new('order', 'issuer', r.seat.name, 'still to do')
+    retire, up = r.seat._retire_window, r.seat._up
+    expected = []
+
+    def stopping(launch):
+        assert post.admission_owner(r.svc.runtime, r.seat.name) and store.is_open(r.request)
+        expected.append(post.Message.from_json(_intent(r)['spent']['report']))
+        return retire(launch)
+
+    def opening(**kwargs):
+        assert post.admission_owner(r.svc.runtime, r.seat.name) and not store.is_open(r.request)
+        assert store.replies(r.request) == expected
+        return up(**kwargs)
+
+    monkeypatch.setattr(r.seat, '_retire_window', stopping)
+    monkeypatch.setattr(r.seat, '_up', opening)
+    r.move.apply()
+    assert len(expected) == 1 and len(r.launches) == 1 and not relaunch_intent.pending(r.seat)
+    assert expected[0].body == spent_request.OVERTAKEN
+    assert (expected[0].sender, expected[0].to, expected[0].kind) == (r.seat.name, post.SHIP, 'report')
+    assert r.request.id not in r.launches[0][-1] and other.id in r.launches[0][-1]
+
+
+@pytest.mark.parametrize('case', ['before stop', 'failed stop', 'during stop'])
+def test_no_early_settlement_or_opening_on_doubt(asked, monkeypatch, case):
+    from quarterdeck import relaunch_intent
+    from quarterdeck.ship import ShipError
+    r = asked
+    check, retire = r.seat._final_down_binding, r.seat._retire_window
+    launch = r.seat.launched()
+
+    def checking(current):
+        assert post.admission_owner(r.svc.runtime, r.seat.name)
+        _partial(r, 'pending report')
+        return check(current)
+
+    def stopping(current):
+        assert r.svc.store.is_open(r.request)
+        if case == 'failed stop':
+            raise ShipError('stop failed')
+        _partial(r, 'pending reply')
+        return retire(current)
+
+    if case == 'before stop':
+        monkeypatch.setattr(r.seat, '_final_down_binding', checking)
+        r.move.apply()
+        assert not r.seat._retirement_attempted
+    else:
+        monkeypatch.setattr(r.seat, '_retire_window', stopping)
+        with pytest.raises(ShipError):
+            r.move.apply()
+        assert relaunch_intent.status(r.svc.ship)
+    assert not r.launches and r.svc.store.is_open(r.request)
+    assert r.seat.launched() == (None if case == 'during stop' else launch)
+
+
+@pytest.mark.parametrize('case', ['before filing', 'after filing', 'pending reply', 'report', 'changed retirement',
+                                  'changed intent', 'changed journal'])
+def test_recovery_requires_the_same_retirement_request_and_report(asked, monkeypatch, case):
+    from quarterdeck import compaction, launch_teardown, relaunch_intent, shutdown, spent_request
+    r = asked
+    launch = r.seat.launched()
+    settle = spent_request.settle
+
+    class Cut(BaseException):
+        pass
+
+    def interrupt(seat, intent):
+        assert seat.launched() is None and seat.retiring() is None and r.svc.store.is_open(r.request)
+        # The fixture has no live program. Supply its teardown record at the proved end.
+        assert launch_teardown.record(seat.trusted, replace(launch, pid=102) if case == 'changed retirement' else launch)
+        if case == 'after filing':
+            settle(seat, intent)
+        raise Cut
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spent_request, 'settle', interrupt)
+        with pytest.raises(Cut):
+            r.move.apply()
+    data = _intent(r)
+    expected = post.Message.from_json(data['spent']['report'])
+    assert not r.launches and r.svc.store.is_open(r.request) == (case != 'after filing')
+    if case in ('pending reply', 'report'):
+        _partial(r, case)
+    elif case == 'changed intent':
+        del data['spent']
+        relaunch_intent._write(r.svc.runtime, data)
+    elif case == 'changed journal':
+        compaction.save(r.svc.runtime, r.seat.name, compaction.new())
+    monkeypatch.setattr(shutdown, '_controller', None)
+    monkeypatch.setattr(relaunch_intent, '_gone', lambda owner: True)
+    monkeypatch.setattr(r.svc, 'seat', lambda name: r.seat)
+    opening = r.seat._up_on_recorded_pool
+
+    def recovered(**kwargs):
+        assert post.admission_owner(r.svc.runtime, r.seat.name)
+        assert r.svc.store.replies(r.request) == [expected]
+        return opening(**kwargs)
+
+    monkeypatch.setattr(r.seat, '_up_on_recorded_pool', recovered)
+    relaunch_intent.finish(r.svc)
+    relaunch_intent.finish(r.svc)
+    if case in ('before filing', 'after filing'):
+        assert len(r.launches) == 1 and r.request.id not in r.launches[0][-1]
+        assert not relaunch_intent.pending(r.seat) and r.svc.store.replies(r.request) == [expected]
+    else:
+        assert not r.launches and relaunch_intent.status(r.svc.ship)
+        assert expected not in r.svc.store.replies(r.request)

@@ -17,6 +17,11 @@ class ProviderWaitScreen(Screen):
     launch_key: tuple[str, int, str, str]
 
 
+def resident_helper(harness: str, command: bytes) -> bool:
+    """Exact companion basename observed under an idle program. Its children still need their own proof."""
+    return harness == 'codex' and command == b'codex-code-mode-host'
+
+
 def provider_wait_reader(harness: str):
     if harness == "codex":
         from .codex_screen_forms import provider_wait

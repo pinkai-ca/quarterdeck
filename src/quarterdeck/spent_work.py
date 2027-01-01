@@ -8,6 +8,7 @@ import stat
 import subprocess
 
 from . import check_capacity, process_tree, service_processes
+from .harness import capabilities
 from .ship import ShipError
 
 
@@ -52,16 +53,19 @@ def slots_clear(seat):
 
 
 def _command(pid):
-    return (Path('/proc') / str(pid) / 'cmdline').read_bytes()
+    folder = Path('/proc') / str(pid)
+    if folder.stat().st_uid != os.getuid():
+        return b''
+    return (folder / 'cmdline').read_bytes()
 
 
 def _program(pid, harness):
-    # A launcher can have the actual program as a child. Accept only that program.
-    # No shell, test tool or unclassified child proves an idle tree. Never log arguments.
+    # Compare only classified names across observations. Never keep arguments.
     data = _command(pid)
     command = os.path.basename(data.partition(b'\0')[0])
-    return (data.endswith(b'\0') and command in service_processes.PROGRAM_COMMANDS
-            and command == harness.encode())
+    if data.endswith(b'\0') and ((command in service_processes.PROGRAM_COMMANDS and command == harness.encode())
+                                  or capabilities.resident_helper(harness, command)):
+        return command
 
 
 def _tree(launch):
@@ -69,9 +73,10 @@ def _tree(launch):
     if table is None or table.get(launch.pid, (None, None))[1] != launch.start:
         return None
     under = process_tree.descendants(table, launch.pid)
-    if not all(_program(pid, launch.harness) for pid in under):
+    programs = {pid: _program(pid, launch.harness) for pid in under}
+    if not all(programs.values()):
         return None
-    return table[launch.pid], under
+    return table[launch.pid], under, programs
 
 
 def clear(seat, launch):

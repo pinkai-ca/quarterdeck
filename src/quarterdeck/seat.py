@@ -3272,7 +3272,15 @@ class Seat:
             raise ShipError(f"{self.name}{holds[0]}; nothing was ended")
         with self._transition():
             self._admit_transition()
-            return self._relaunch_down_admitted()
+            spent = None
+            if getattr(self, '_spent_request', None):
+                from . import relaunch_intent
+                spent = relaunch_intent.spent_intent(self)
+            stopped = self._relaunch_down_admitted()
+            if spent is not None:
+                from . import spent_request
+                spent_request.settle(self, spent)
+            return stopped
 
     def _relaunch_down_admitted(self) -> str:
         self._relaunching = True

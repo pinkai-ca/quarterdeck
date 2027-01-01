@@ -176,6 +176,7 @@ class Move:
                                       selected_pool=self.requested, automatic=automatic,
                                       departure='limit' if automatic and self.crossing_proof else departure,
                                       departure_pool=pool),
-              subscription_break.carrying(seat, self.handoff, historical=self.handoff is None)
+              subscription_break.carrying(seat, self.handoff, historical=self.handoff is None,
+                                          departure=self.crossing_proof)
               if self.handoff or self.crossing_proof else nullcontext()):
             return seat.failover_to(pool, ready=self.ready, recheck=True, key_rule=True)

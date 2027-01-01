@@ -44,7 +44,7 @@ ending, a stopped ship-server recovery, or a hold registered in ``HOLDS``. The s
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
@@ -214,6 +214,10 @@ def read(runtime, name: str, seats) -> dict:
         datetime.fromisoformat(data['at'])
     except ValueError:
         raise ShipError(f'relaunch intent {name}: its time is unreadable; refused') from None
+    if 'spent' in data or 'spent_digest' in data:
+        from . import spent_request
+        if not spent_request.valid(data):
+            raise ShipError(spent_request.HELD)
     return data
 
 
@@ -516,10 +520,25 @@ def record_destination(seat, resume: bool, *, pool: str | None = None, harness: 
             current['target'] = dict(id=target.id, record=str(target.record))
         else:
             current.pop('target', None)
+        if getattr(seat, '_spent_request', None):
+            from . import spent_request
+            spent_request.bind(seat, current)
         _write(runtime, current)
         if mine:
             _counted.set((seat, counted[1], json.loads(json.dumps(current))))  # exactly what it wrote, never re-read
         intent.update(current)
+
+
+def spent_intent(seat):
+    """Only the exact destination and report written by this transition, still on file."""
+    from . import spent_request
+    active = _active.get()
+    if active is not None and active[0] is seat:
+        intent = active[1]
+        current = read(seat.ship.runtime, path(seat.ship.runtime, seat.name).name, {seat.name})
+        if (_strictly_equal(current, intent) and current.get('spent', {}).get('source') == seat._spent_request):
+            return current
+    raise ShipError(spent_request.HELD)
 
 
 def destination_recorded(seat) -> bool:
@@ -639,7 +658,7 @@ def _section(service, seat, kind: str, *, resume, automatic, operation=None, cou
                 _hold_resting(runtime, intent)
             elif kind == REFRESH and _act_start(seat, intent) in ('undecided', 'unreadable'):
                 retain = True  # its start is not decided or cannot be read: the warning must stay
-            elif automatic:
+            elif automatic or 'spent' in intent:
                 retain = True
                 if not isinstance(error, Exception):
                     # An interruption leaves the original intent for the next service to finish once.
@@ -1038,13 +1057,19 @@ def _finish(service) -> None:
                             raise ShipError(left_down(kept['pool'], 'its readings changed before the start',
                                                       destination['harness']))
                         selected = destination['pool'] if explicit else None
-                        with selecting_pool(seat, selected, once=data.get('pool_once', False),
-                                            departure=data.get('departure'), target=destination['pool']):
+                        from . import spent_request
+                        with (selecting_pool(seat, selected, once=data.get('pool_once', False),
+                                             departure=data.get('departure'), target=destination['pool']),
+                              spent_request.recovering(seat, data) if 'spent' in data else nullcontext()):
                             proof = seat._up_on_recorded_pool(**destination, resume=data['resume'], expected=expected)
                     if destination is not None and not data['resume'] and data['kind'] in ('failover', 'select', 'server-recovery',
                                                                                          'exit-recovery'):
+                        notice = ''
+                        if 'spent' in data:
+                            from . import subscription_break
+                            notice = f' · {subscription_break.SPENT}'
                         service.store.new('report', 'ship', seat.name,
-                                          f"Moved to pool {destination['pool']} and {resume_target.NEW_CONVERSATION}.")
+                                          f"Moved to pool {destination['pool']} and {resume_target.NEW_CONVERSATION}.{notice}")
                 except TransitionBusy:
                     # Its post was busy before anything began: nothing was launched or ended, so the finish was not
                     # cut short. The intent goes back exactly as it was read, and the next pass finishes it.

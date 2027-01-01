@@ -249,7 +249,8 @@ class Move:
             return
         with (relaunch_intent.section(service, seat, 'failover', resume=not self.crossing, automatic=True,
                                       departure=self.departure if self.crossing else None, departure_pool=pool),
-              subscription_break.carrying(seat, self.handoff, historical=self.handoff is None)
+              subscription_break.carrying(seat, self.handoff, historical=self.handoff is None,
+                                          departure=self.crossing_proof)
               if self.crossing else nullcontext()):
             proof = seat.failover_to(pool, ready=self.ready, recheck=True)
         if proof is not None:
