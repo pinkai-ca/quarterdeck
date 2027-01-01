@@ -307,18 +307,17 @@ def test_the_reader_reads_only_exact_pairs(person, monkeypatch):  # noqa: F811
 
 # -- the move reading ---------------------------------------------------------------------------------------------
 
-class AtRest:
-    """A stand-in screen at rest: its box read and empty, not working, nothing queued, unknown, interrupted, starting or
-    fresh (idle.at_rest); any other field reads as absent."""
-    box, working = '', False
-
-    def __getattr__(self, name):
-        return None
+def at_rest():
+    """A stand-in screen at rest, the real harness Screen with every field it has: an empty text, its box read and
+    empty, not working, and each other field at its own default (nothing queued, unknown, interrupted, starting or
+    fresh; no quota, shows or echoes)."""
+    from quarterdeck.harness.types import Screen
+    return Screen(text='', box='', working=False)
 
 
 def move_seat(person, monkeypatch, published):  # noqa: F811
     from quarterdeck import door, move_hold
-    monkeypatch.setattr(door.Door, 'screen', lambda _: AtRest())
+    monkeypatch.setattr(door.Door, 'screen', lambda _, **__: at_rest())
     monkeypatch.setattr(move_hold, 'generation', lambda seat: None)
     monkeypatch.setattr(move_hold, 'publish', lambda seat, binding, hold: published.append(hold))
     monkeypatch.setattr(idle, 'execution', lambda seat, state: state)
