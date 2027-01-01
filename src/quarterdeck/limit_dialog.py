@@ -117,15 +117,29 @@ class Move:
             return 'requested pool is not the next eligible destination'
         if self.target is not None and self.target != chosen:
             return 'eligible destination changed'
-        if self.requested is None and quota.between_subscriptions(seat, chosen):
+        if quota.between_subscriptions(seat, chosen):
             from . import subscription_break, subscription_choice
-            if subscription_choice.program(seat, chosen) != seat.spec.harness:
-                if subscription_choice.program(seat, seat.spec.pools[0]) == subscription_choice.program(seat, chosen):
+            automatic = self.requested is None
+            program_name = subscription_choice.program(seat, chosen)
+            if program_name != seat.spec.harness:
+                if automatic and subscription_choice.program(seat, seat.spec.pools[0]) == program_name:
                     return 'return waits for a fresh start or worker break'
-                self.handoff = subscription_break.current(seat, expected=self.handoff, limit_reading=(state, turns))
-                if not self.handoff:
-                    return 'a current handoff is required to change programs'
-            elif not service.resumes_on(seat, chosen):
+                expected = self.handoff
+                if not automatic:
+                    # A queued choice can carry the same current reply as the move it displaced.
+                    # Bind it before apply, never picking up a new publication at final admission.
+                    held = delivery_hold.active(runtime, service.store, seat.name, now=post.now())
+                    expected = delivery_hold.published_reply(held)
+                    if held and not expected:
+                        return 'handoff delivery held'
+                    if self.target is not None and expected != self.handoff:
+                        return 'handoff changed during the move'
+                if automatic or expected:
+                    handoff = subscription_break.current(seat, expected=expected, limit_reading=(state, turns))
+                    if not handoff:
+                        return 'a current handoff is required to change programs'
+                    self.handoff = handoff
+            elif automatic and not service.resumes_on(seat, chosen):
                 return 'the subscription switch cannot keep this conversation'
         if reason := delivery_hold_reason(service, seat, self.launch, handoff=self.handoff):
             return reason
@@ -145,6 +159,7 @@ class Move:
         with (relaunch_intent.section(service, seat, 'failover' if automatic else 'select',
                                       resume=lambda: service.resumes_on(seat, pool),
                                       selected_pool=self.requested, automatic=automatic,
-                                      departure='limit' if self.handoff else departure, departure_pool=pool),
+                                      departure='limit' if automatic and self.handoff else departure,
+                                      departure_pool=pool),
               subscription_break.carrying(seat, self.handoff) if self.handoff else nullcontext()):
             return seat.failover_to(pool, ready=self.ready, recheck=True, key_rule=True)

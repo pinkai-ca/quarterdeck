@@ -274,8 +274,8 @@ pool=["first", {pool="second",harness="codex",model="synthetic-target"}, {pool="
     svc.ledger.close()
 
 
-def request(r):
-    data = dict(seat=r.seat.name, pool='second', departure='limit', origin=request_queue.launch_binding(r.seat))
+def request(r, *, departure='limit'):
+    data = dict(seat=r.seat.name, pool='second', departure=departure, origin=request_queue.launch_binding(r.seat))
     return request_queue.enqueue(r.svc.runtime, 'select', data)
 
 
@@ -395,23 +395,61 @@ def test_waiting_selection_keeps_its_place_until_native_completion(route):
     assert plan.departure == dict(home='grok', away='codex', reason='limit')
 
 
-def test_selection_arrives_during_automatic_admission(route, monkeypatch):
+@pytest.mark.parametrize('departure', ['limit', 'safeguard'])
+def test_selection_arrives_during_automatic_admission(route, monkeypatch, departure):
     r = route
-    handoff_on_last_turn(r.seat)
+    handoff = handoff_on_last_turn(r.seat)
     original = r.seat._admit_transition
+    queued = []
 
     def concurrent():
         assert post.admission_owner(r.svc.runtime, 'worker') is None
-        request(r)
+        queued.append(request(r, departure=departure))
         return original()
 
     monkeypatch.setattr(r.seat, '_admit_transition', concurrent)
     r.svc.failover()
     unmoved(r)
+    [choice] = queued
+    assert request_queue.load(choice)['pool'] == 'second' and not choice.with_suffix('.done').exists()
+    assert pool_plan.read(r.seat) == pool_plan.Plan()
     monkeypatch.setattr(r.seat, '_admit_transition', original)
     r.svc.requests()
+    moved(r)
+    assert not choice.exists() and not request_queue.pending(r.svc.runtime)
+    assert choice.with_suffix('.done').read_text().startswith('worker moved to second from first at its limit')
+    expected = dict(home='grok', away='codex', reason=departure)
+    assert pool_plan.read(r.seat) == pool_plan.Plan('second', departure=expected)
+    assert handoff.id in r.launches[0][-1]
     r.svc.failover()
     moved(r)
+
+
+@pytest.mark.parametrize('when', ['before', 'final'])
+def test_selection_waits_if_the_held_reply_is_no_longer_current(route, monkeypatch, when):
+    from quarterdeck import delivery_hold
+    r = route
+    handoff = handoff_on_last_turn(r.seat)
+    choice = request(r)
+    original = r.seat._final_down_binding
+    bindings = []
+
+    def changed(launch):
+        bindings.append(launch)
+        assert r.seat.bound_handoff == handoff.id
+        monkeypatch.setattr(r.seat, 'newest_handoff', lambda *args, **kwargs: None)
+        original(launch)
+
+    monkeypatch.setattr(r.seat, '_final_down_binding', changed)
+    if when == 'before':
+        monkeypatch.setattr(r.seat, 'newest_handoff', lambda *args, **kwargs: None)
+    r.svc.requests()
+    assert len(bindings) == (1 if when == 'final' else 0)
+    unmoved(r)
+    assert choice.exists() and request_queue.metadata(choice)['select_wait']
+    assert not choice.with_suffix('.done').exists() and pool_plan.read(r.seat) == pool_plan.Plan()
+    held = delivery_hold.active(r.svc.runtime, r.svc.store, r.seat.name, now=post.now())
+    assert delivery_hold.published_reply(held) == handoff.id
 
 
 @pytest.mark.parametrize('requested', [False, True])

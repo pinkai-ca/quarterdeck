@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import cli, install, ledger, seat as seatmod
+from quarterdeck.harness.codex import CodexHarness
+from quarterdeck.harness.types import Screen
 from quarterdeck.seat import EXPLICIT, Seat, SelectionError, read_seat
 from quarterdeck.ship import ShipError
 from .test_own_copy_modes import fact, inert_copy, state, vessel  # noqa: F401 (fixtures)
@@ -297,11 +299,29 @@ def test_a_relaunch_off_a_walled_pool_takes_the_first_declared_choice_with_room(
     r = migrated
     walled_now(monkeypatch, 'first')
     assert r.worker.is_up and r.worker.launched().pool == 'first'
-    current_handoff(SimpleNamespace(seat=r.worker, source=r.source))
+    # program_at_rest covers the ordinary input proof. The subscription crossing
+    # also reads the actual composer at final admission.
+    monkeypatch.setattr(CodexHarness, 'screen', lambda *a: Screen('', '', working=False))
+    handoff = current_handoff(SimpleNamespace(seat=r.worker, source=r.source))
     proof = getattr(r.worker, how)()
     assert 'worker: relaunched on second, not on its walled first' in proof
     after = Seat(r.ship, r.ship.seat('worker'), r.tmux)
     assert after.pool.name == 'second' and after.launched().pool == 'second'
+    [(program, pool, argv)] = r.launches
+    assert (program, pool) == ('claude', 'second') and handoff.id in argv[-1]
+
+
+@pytest.mark.parametrize('how', ['restart', 'fresh'])
+@pytest.mark.usefixtures('program_at_rest')
+def test_a_program_change_with_unknown_activity_keeps_the_old_launch(migrated, monkeypatch, how):
+    r = migrated
+    walled_now(monkeypatch, 'first')
+    launch = r.worker.launched()
+    current_handoff(SimpleNamespace(seat=r.worker, source=r.source))
+    with pytest.raises(ShipError, match='subscription departure evidence changed before retirement'):
+        getattr(r.worker, how)()
+    assert r.worker.is_up and r.worker.launched() == launch and not r.launches
+    assert not r.worker._retirement_attempted
 
 
 @pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
