@@ -872,7 +872,7 @@ def test_an_unmeasured_row_keeps_the_tools_unknown_even_when_lifted(tmp_path):
 # the history note after the close. The settlement is stood in with its boot and prefix; the rest is the real
 # ordinary pass, the real settled check, the adapter's counted execution reading and the service's recheck on the act.
 #
-# The live shape, as both measured records have it: the seat's launch a resumed launch (resumed), the stopped
+# The live shape, as both measured records have it: the seat's launch a resumed launch (RESUMED), the stopped
 # notice in its live form, which holds its task in phase unknown as the real settlement requires of every task it
 # settles, and a compaction snapshot naming the remaining Agent and that settled task, calls of this record alone.
 # The other shape (test_restart_settlement's restart_shape: the measured notice that never reaches its task, and a
@@ -885,6 +885,9 @@ import json  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 PATH_BOOT = when(-10)
+# The ship's request on a resumed launch of the record, its launch written as a resumed launch writes it, once and
+# before any watch binds to it (the shared fixture's own parameter).
+RESUMED = pytest.mark.parametrize('refresh', ['ship-resumed'], indirect=True)
 RESTART_TASK = 'taskrestartshell'
 
 
@@ -1216,21 +1219,8 @@ def probe_record(passes, probe):
     return '\n'.join(lines)
 
 
-def resumed(refresh):  # noqa: F811 - the fixture is passed in
-    """The seat's launch as a resumed launch writes it, as the live records' seats were after the machine restart:
-    the saved launch names the record as its resume, and the trusted record file names the record. The journal's
-    joins stand as prepared. Without them the reader's launch scope is never proved, and no restart pair applies."""
-    from quarterdeck import trusted_files
-    from tests.unit.test_counted_earlier_launches import NAME
-    folder = trusted_files.folder(refresh.seat.ship.runtime, NAME)
-    saved = json.loads((folder / trusted_files.LAUNCH).read_text())
-    (folder / trusted_files.LAUNCH).write_text(json.dumps(dict(saved, resume=Path(refresh.record).stem)))
-    (folder / trusted_files.RECORD).write_text(f'{refresh.record}\n')
-
-
 def whole_path(refresh, monkeypatch, *, fault=None, probe=None, shape='live'):  # noqa: F811 - the fixture is passed in
     prepared(refresh, monkeypatch)
-    resumed(refresh)
     acting = posted(refresh, monkeypatch)
     found = {}
     edit = whole_path_shape(found, fault=fault, shape=shape)
@@ -1244,7 +1234,7 @@ def whole_path(refresh, monkeypatch, *, fault=None, probe=None, shape='live'):  
     return actual, why, handoff, acting, passes, calls
 
 
-@SHIP
+@RESUMED
 @pytest.mark.parametrize('shape', ['live', 'other'], ids=['live-shape', 'other-shape'])
 def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ended(refresh, monkeypatch,  # noqa: F811
                                                                                   request, shape):
@@ -1289,7 +1279,7 @@ def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ende
         'a record changed since the settlement holds at execution'
 
 
-@SHIP
+@RESUMED
 @pytest.mark.parametrize(('fault', 'where', 'words'), [
     ('second-input', 'settled', 'Remote Control row'),
     ('two-responses', 'settled', 'Remote Control row'),

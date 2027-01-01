@@ -35,17 +35,24 @@ def receipt(name, at, parent, *, tool='Bash', prompt='prompt-refresh'):
 @pytest.fixture
 def refresh(tmp_path, monkeypatch, request):
     # Indirectly, 'ship': the ship's own fixed request to the person's seat (auto_refresh), not a person's.
-    sender = post.SHIP if getattr(request, 'param', None) == 'ship' else 'operator'
+    # 'ship-resumed': the same, on a resumed launch of the record, written as a resumed launch writes it, once and
+    # before any watch binds to it: its saved launch names the record as its resume, beside the trusted record file.
+    param = getattr(request, 'param', None)
+    sender = post.SHIP if param in ('ship', 'ship-resumed') else 'operator'
     runtime = tmp_path / 'runtime'
     store, attempts = post.Store(runtime), post.Attempts(runtime)
     here = forms.AT
     name = 'quill'
     # The ship's own request is the automatic route, whose census reads the program by its process start too.
     started = {'start': '733'} if sender == post.SHIP else {}
-    launch = SimpleNamespace(version=forms.NEW, pane='%3456', pid=3456, at=forms.stamp(-5), pool='synthetic', **started)
+    resumed = dict(resume=forms.record_path(tmp_path).stem) if param == 'ship-resumed' else {}
+    launch = SimpleNamespace(version=forms.NEW, pane='%3456', pid=3456, at=forms.stamp(-5), pool='synthetic', **started,
+                             **resumed)
     trusted = trusted_files.path(runtime, name, trusted_files.LAUNCH)
     trusted.parent.mkdir(parents=True)
     trusted.write_text(json.dumps(dict(vars(launch), harness='claude')))
+    if resumed:
+        (trusted.parent / trusted_files.RECORD).write_text(f'{forms.record_path(tmp_path)}\n')
     monkeypatch.setattr(post, 'now', lambda: here - timedelta(seconds=1))
     order = store.new('order', sender, name, handoff_refresh.request_text(True), subject=handoff_refresh.SUBJECT)
     monkeypatch.setattr(post, 'now', lambda: here - timedelta(milliseconds=500))
