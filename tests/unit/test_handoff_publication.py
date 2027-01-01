@@ -173,8 +173,8 @@ def test_reservation_replaced_while_rejoining_cannot_confirm(posting, monkeypatc
     w = posting
     original = delivery_hold.open_turn
 
-    def replace_during_read(seat):
-        turn = original(seat)
+    def replace_during_read(seat, *answered):
+        turn = original(seat, *answered)
         handoff(w, proof=False)
         return turn
 
@@ -707,13 +707,13 @@ def test_indeterminate_publication_never_licenses_a_repost(posting, monkeypatch,
     elif damage == 'inventory':
         (w.svc.store.dir / 'other.json').write_text(old.to_json())
     elif damage == 'turn':
-        monkeypatch.setattr(delivery_hold, 'open_turn', lambda _: None)
+        monkeypatch.setattr(delivery_hold, 'open_turn', lambda seat, *answered: None)
     else:
         original = delivery_hold.open_turn
 
-        def change(seat):
+        def change(seat, *answered):
             compaction.disarm(seat)
-            return original(seat)
+            return original(seat, *answered)
 
         monkeypatch.setattr(delivery_hold, 'open_turn', change)
     monkeypatch.setattr(delivery_hold, 'prove', lambda *_: pytest.fail('unverified replacement proof'))

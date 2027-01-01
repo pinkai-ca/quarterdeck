@@ -194,7 +194,7 @@ def test_a_post_that_waited_into_another_turn_is_not_bound_to_it(held):
 def test_unreadable_turn_evidence_holds_nothing(held, monkeypatch):
     w = held
     message = w.svc.store.prepare('order', w.seat.name, w.seat.name, 'Synthetic handoff', re=w.request.id)
-    monkeypatch.setattr(delivery_hold, 'open_turn', lambda seat: None)
+    monkeypatch.setattr(delivery_hold, 'open_turn', lambda seat, *answered: None)
     assert delivery_hold.prove(w.svc.ship, message) is None, 'no proof without its open turn'
     w.svc.store.write(message)
     assert state(w) is None
