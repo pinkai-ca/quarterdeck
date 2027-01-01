@@ -1215,7 +1215,7 @@ def test_the_refresh_screen_check_reads_the_quoted_shape_on_a_closed_turn():
     screen = read_framed(framed_quoted())
     state = SimpleNamespace(turn_open=False, pending_tools=())
     assert idle.history_rest(history_seat(), state, screen) == replace(screen, working=False)
-    assert idle.history_rest(history_seat(), replace(state, turn_open=True), screen) is screen
+    assert idle.history_rest(history_seat(), SimpleNamespace(turn_open=True, pending_tools=()), screen) is screen
 
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)
