@@ -43,10 +43,14 @@ def posted(refresh, monkeypatch, *, approval=None, posted_reply=True):  # noqa: 
 
 
 @SHIP
-@pytest.mark.parametrize('approval', [None, 'synthetic approval'], ids=['qd-fresh-or-refresh', 'approval-route'])
-def test_the_desk_shaped_history_passes_the_explicit_counted_check(refresh, monkeypatch, approval):  # noqa: F811
+def test_the_desk_shaped_history_passes_the_explicit_counted_check(refresh, monkeypatch):  # noqa: F811
+    """qd fresh or qd refresh on the seat's counted posting. There is no approval variant of this positive path: the
+    approval route starts the ship's sole systems seat, a crew seat, on its bound compaction request and reserved
+    reply (counted_approval), while this route takes a person's seat on the ship's counted request and no threshold
+    (handoff_refresh._counted_route). An approval act on a person's seat is refused by the approval checks later in
+    the check, whatever its filing."""
     prepared(refresh, monkeypatch)
-    acting = posted(refresh, monkeypatch, approval=approval)
+    acting = posted(refresh, monkeypatch)
     actual, handoff = refresh('armed', watched_request=True, edit=desk_shape(), acting=acting)
     assert actual == (handoff, None)
     registered = at(8)
@@ -118,6 +122,7 @@ def route(**changes):
 
 def test_the_explicit_counted_route_and_the_automatic_one_alone_take_the_proof():
     assert route()
+    # A shape check of the predicate alone: no approval act reaches it on a person's seat (see the desk-shaped test).
     assert route(acting=SimpleNamespace(handoff='ord-synthetic-handoff', posted_reply=True, approval='synthetic'))
     assert route(automatic=True, acting=None, explicit=None, posted=False)
 
@@ -311,6 +316,7 @@ def settle_route(**changes):
 def test_the_settlement_takes_both_counted_routes_of_a_persons_seat_and_no_measurement_of_it():
     assert settle_route()
     assert settle_route(automatic=True, acting=None, explicit=None, posted=False)
+    # A shape check of the predicate alone: no approval act reaches it on a person's seat (see the desk-shaped test).
     assert settle_route(acting=SimpleNamespace(handoff='ord-synthetic-handoff', posted_reply=True, approval='words'))
 
 
@@ -359,18 +365,18 @@ def two_passes(monkeypatch, *, ordinary, settled, acting, reading=NOTICE_READING
     publishes its own proved tools, set-aside and settlement. Returns (found, why, passes)."""
     passes = []
 
-    def decide(service, seat, order_id, store, *, evidence, settle_notice=None, settled=None, observed=None,
-               published=None, **options):
+    def decide(service, seat, order_id, store, *, evidence, pass_out, settle_notice=None, settled=None,
+               observed=None, **options):
         assert options['acting'] is acting and options['explicit'] == acting.handoff
         assert acting.counted_aside == () and acting.restart_settlement is None, 'each pass starts with none'
         if settle_notice is None:
             passes.append('ordinary pass')
             observed.update(reading)
-            published.update(proved_tools=('ordinary tools',), counted_aside=('ordinary aside',))
+            pass_out.update(proved_tools=('ordinary tools',), counted_aside=('ordinary aside',))
             return ('synthetic handoff', None) if ordinary is None else (None, ordinary)
         passes.append('settled pass')
         assert settle_notice == reading
-        published.update(proved_tools=('settled tools',), counted_aside=('settled aside',),
+        pass_out.update(proved_tools=('settled tools',), counted_aside=('settled aside',),
                          restart_settlement=SETTLEMENT)
         if verdict == 'admits':
             return 'synthetic handoff', None
@@ -914,13 +920,26 @@ def path_settlement(monkeypatch, found, *, proved=True):
     return calls
 
 
+def observe_passes(monkeypatch):
+    """Each real pass of the counted decision (handoff_refresh._check), observed and never replaced: (the pass,
+    'ordinary' or 'settled', and its own refusal or None), in order."""
+    real, seen = handoff_refresh._check, []
+
+    def observed(*args, settle_notice=None, **kwargs):
+        found, why = real(*args, settle_notice=settle_notice, **kwargs)
+        seen.append(('settled' if settle_notice is not None else 'ordinary', why))
+        return found, why
+    monkeypatch.setattr(handoff_refresh, '_check', observed)
+    return seen
+
+
 def whole_path(refresh, monkeypatch, *, fault=None):  # noqa: F811 - the fixture is passed in
     prepared(refresh, monkeypatch)
     acting = posted(refresh, monkeypatch)
     found = {}
     edit = whole_path_shape(found, fault=fault)
     calls = path_settlement(monkeypatch, found, proved=fault != 'no-settlement')
-    passes = decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL)
+    passes = observe_passes(monkeypatch)
     child_record(refresh.record, -50)
     child = next(Path(refresh.record).with_suffix('').glob('subagents/agent-*.jsonl'))
     with child.open('a') as stream:
@@ -932,8 +951,10 @@ def whole_path(refresh, monkeypatch, *, fault=None):  # noqa: F811 - the fixture
 @SHIP
 def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ended(refresh, monkeypatch):  # noqa: F811
     actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch)
-    assert (actual, why) == (handoff, None), why
-    assert passes == [False, True] and calls, 'the ordinary pass refused on the notice; the settled pass admitted'
+    assert [kind for kind, _ in passes] == ['ordinary', 'settled'], passes
+    assert passes[0][1] is not None and claude_restart.notice_refusal(passes[0][1]), passes
+    assert passes[1][1] is None, passes  # the settled pass's own refusal, kept in the failure where it is not None
+    assert (actual, why) == (handoff, None) and calls, passes
     assert isinstance(acting.restart_settlement, claude_restart.Settlement)
     assert ActiveTool('Agent', when(-49.9)) in acting.counted_aside, 'the Agent the machine ended is set aside'
     assert all(item.inbox_watch_started is None for item in acting.counted_aside), 'never the registered watch'
@@ -947,12 +968,25 @@ def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ende
 
 
 @SHIP
-@pytest.mark.parametrize('fault', ['second-input', 'unmeasured-item', 'two-responses', 'agent-after-the-cut',
-                                   'no-settlement'])
-def test_the_whole_path_keeps_every_other_hold(refresh, monkeypatch, fault):  # noqa: F811
-    actual, why, _, acting, _, _ = whole_path(refresh, monkeypatch, fault=fault)
-    assert actual is None and why, fault
+@pytest.mark.parametrize(('fault', 'where', 'words'), [
+    ('second-input', 'settled', 'Remote Control row'),
+    ('two-responses', 'settled', 'Remote Control row'),
+    ('unmeasured-item', 'ordinary', 'Remote Control row'),
+    ('agent-after-the-cut', 'settled', 'background work'),
+    ('no-settlement', 'settled', handoff_refresh.NO_SETTLEMENT),
+])
+def test_the_whole_path_keeps_every_other_hold(refresh, monkeypatch, fault, where, words):  # noqa: F811
+    """Each fault holds at the condition it is made for: the settled pass's own refusal, after the ordinary pass
+    refused on exactly the notice, or, for a row the turn proof never places, the ordinary pass's own."""
+    actual, why, _, acting, passes, _ = whole_path(refresh, monkeypatch, fault=fault)
+    assert actual is None and why, passes
     assert acting.restart_settlement is None and acting.counted_aside == ()
+    if where == 'settled':
+        assert [kind for kind, _ in passes] == ['ordinary', 'settled'], passes
+        assert claude_restart.notice_refusal(passes[0][1]), passes
+        assert passes[1][1] is not None and words in passes[1][1], passes
+    else:
+        assert [kind for kind, _ in passes] == ['ordinary'] and words in passes[0][1], passes
 
 
 # -- the rows the native proof places, under a settlement ------------------------------------------------------------
