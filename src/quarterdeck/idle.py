@@ -31,6 +31,7 @@ class Reading(_Pair):
     def __new__(cls, state, hold, witness=RECORD):
         self = super().__new__(cls, state, hold)
         self.witness = witness
+        self.settled = None  # a move's reading that admitted on a machine restart's settled notice (restart_settled)
         return self
 
     @property
@@ -658,17 +659,42 @@ def release(seat, state: State | None, hold: Hold | None, asked, *, ignore_waiti
     return None if at_rest(screen) else BOX
 
 
+def restart_settled(seat, launched, record, state):
+    """((state, turns), Settlement) of the settled reading, for the subscription move and the automatic counted
+    decision alone, where STATE, the ordinary reading, holds on exactly the stopped notice a machine restart settles
+    and the program's own proof holds (harness capability restart_settlement); else None, and STATE stands. The one
+    form both consumers take; never a general reading."""
+    from .harness import capabilities
+    proof = capabilities.restart_settlement(getattr(seat.harness, 'name', None))
+    if proof is None or state is None or state.queue_error != proof.HOLD:
+        return None
+    settlement = proof.settle(seat, launched, record, seat.harness.binding(record))
+    if settlement is None:
+        return None
+    read = proof.settled_read(seat.harness, record, settlement)
+    return None if read is None else (read, settlement)
+
+
 def reading(seat, *, explicit=False, relaunch=False, observe=None, _inbox_move_requested=False):
-    """Read the shared proof. A move's own inbox witness must precede the final generation check and publication."""
+    """Read the shared proof. A move's own inbox witness must precede the final generation check and publication.
+    A move's reading alone may read a machine restart's settled notice (restart_settled): every rule below then judges
+    that reading, the Reading carries the settlement it used, and the published hold stays the ordinary reading's."""
     from . import move_hold
     binding = move_hold.generation(seat)
     state = None
     witness = RECORD
+    settled = ordinary_hold = None
     try:
         record = seat.record()
         person = _inbox_move_requested and getattr(getattr(seat, 'session', None), 'human', False)
         extent = inbox_extent(seat, record) if person and record is not None else None
         state = original = seat.harness.state(record) if record is not None else None
+        if _inbox_move_requested and state is not None:
+            found = restart_settled(seat, seat.launched(), record, state)
+            if found is not None:
+                ordinary_hold = check(execution(seat, state), explicit=explicit)
+                (state, _), settled = found
+                original = state
         if state is not None:
             state = execution(seat, state)
         published_hold = check(state, seat=seat if state is None else None, explicit=explicit)
@@ -718,6 +744,11 @@ def reading(seat, *, explicit=False, relaunch=False, observe=None, _inbox_move_r
         state = None
         hold = published_hold = Hold('identity', REASONS['identity'])
         witness = RECORD
+        settled = None
+    elif settled is not None:
+        published_hold = ordinary_hold  # a settled notice is the move's alone: the status keeps the ordinary hold
     # A relaunch allowance must not clear the ordinary move/status hold.
     move_hold.publish(seat, binding, published_hold)
-    return Reading(state, hold, witness)
+    result = Reading(state, hold, witness)
+    result.settled = settled if hold is None else None  # only a reading that admits carries the settlement it used
+    return result

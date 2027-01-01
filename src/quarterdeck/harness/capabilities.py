@@ -589,6 +589,16 @@ def progress_reader(harness: str | None):
     return None
 
 
+def restart_settlement(harness: str | None):
+    """The program's own proof that a machine restart settles a resumed launch's stopped notice (claude_restart: its
+    HOLD, WORDS, settle and settled_read), for the subscription move and the automatic counted decision alone; None
+    where the program keeps none. No gate reads it for anything else."""
+    if harness == 'claude':
+        from . import claude_restart
+        return claude_restart
+    return None
+
+
 def unrelated_record_holds(harness: str | None) -> tuple[str, ...]:
     """The exact queue reasons an adapter establishes for notices of the program's own background work, which no
     person typed: where the record proves the turn completed, these alone do not hold a person's waking line, and

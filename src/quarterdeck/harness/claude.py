@@ -4181,15 +4181,16 @@ _COUNTED_ROW_REASONS = {
 }
 
 
-def _counted_projection(record, snapshot, reader, state, earlier, since):
+def _counted_projection(record, snapshot, reader, state, earlier, since, restart=None):
     """For the automatic counted decision alone (refresh_handoff_turn with EARLIER, earlier_launches.Proof): the
     reader's own background projection recomputed on SNAPSHOT, the disposable one whose placed Remote Control rows the
     turn's proof replaced (or the record's own where it placed none), on a reading of its own that is never kept or
     shown, with the earlier launches' own unfinished work positively proved (_Reader._counted_owned). Returns
     (the tools it projects, those set aside) where that reading proves them and agrees with the check's own STATE on
-    the turn, its tools, its queue and its last input; None otherwise."""
+    the turn, its tools, its queue and its last input; None otherwise. RESTART: the machine restart's settled
+    notices the check's own STATE was read with (claude_restart.settle), read the same way here."""
     view = _Reader(record, snapshot, reader.binding)
-    observed = view.state(read_history_note=True, counted=(earlier, since))
+    observed = view.state(read_history_note=True, counted=(earlier, since), restart=restart)
     mark = getattr(observed, '_counted_background', None)
     if (mark is None or not view.tools_known or observed.turn_open is not False or observed.open_tool is not None
             or state.turn_open is not False or state.open_tool is not None
@@ -4604,11 +4605,13 @@ class _Reader(JsonLinesReader):
         self.refresh_suffix = duration, snapshot.line_count
         return True
 
-    def state(self, *, launched_at=None, read_history_note=False, counted=None):
+    def state(self, *, launched_at=None, read_history_note=False, counted=None, restart=None):
         """The state, where an event held for a restart opening's proof reads as unknown tools unless its launch
         window proves it the opening's own (restart_opening_verdicts), read fresh at each reading. Where ordinary
         bookkeeping stands unproved (OrdinaryBookkeeping), the tools read as unknown too. COUNTED is for the automatic
-        counted decision's own disposable reading alone (_counted_owned)."""
+        counted decision's own disposable reading alone (_counted_owned). RESTART, for the move's and the counted
+        decision's own disposable reading alone, names the stopped notices a machine restart settles
+        (claude_restart.settle): never given to a shared reading."""
         held = self.tools_known and bool(self.opening_events)
         if held:
             found = SimpleNamespace(opening=(tuple(self.opening.candidates), tuple(self.opening.activity), ()))
@@ -4616,10 +4619,11 @@ class _Reader(JsonLinesReader):
         held = held or self.tools_known and bool(self.ordinary.held())
         if not held:
             return self.with_progress(self._state(launched_at=launched_at, read_history_note=read_history_note,
-                                                  counted=counted))
+                                                  counted=counted, restart=restart))
         self.tools_known = False
         try:
-            state = self._state(launched_at=launched_at, read_history_note=read_history_note, counted=counted)
+            state = self._state(launched_at=launched_at, read_history_note=read_history_note, counted=counted,
+                                restart=restart)
         finally:
             self.tools_known = True
         return self.with_progress(state)
@@ -4644,7 +4648,7 @@ class _Reader(JsonLinesReader):
                   else frozenset())
         return _grouped_causes(grouped.pending or grouped.failures, grouped.completed, proved)
 
-    def _state(self, *, launched_at=None, read_history_note=False, counted=None):
+    def _state(self, *, launched_at=None, read_history_note=False, counted=None, restart=None):
         # A root queue item a child carried is proved from the child records, read stably beside the record at each
         # reading and only where a held item was removed so (TaskNoticeQueue.child_delivery_span).
         self.task_queue.child_deliveries = (
@@ -4670,7 +4674,15 @@ class _Reader(JsonLinesReader):
                             if facts else set())
                 if joined() != scope:
                     boundary, settled, settled_calls, restarts = None, set(), set(), set()
-        unsettled_stops = len(notices) - len(settled)
+        # A machine restart's settled notices (claude_restart.settle), each (its index in NOTICES, its call), all or
+        # none, and only where the launch scope above was proved: their notices count as settled and their tasks
+        # leave this reading's tool projection. No task, notice or other settlement is changed.
+        restart_stops, restart_calls = set(), set()
+        if (restart and boundary is not None
+                and all(type(index) is int and 0 <= index < len(notices) and notices[index][1] == call
+                        and index not in settled for index, call in restart)):
+            restart_stops, restart_calls = {index for index, _ in restart}, {call for _, call in restart}
+        unsettled_stops = len(notices) - len(settled) - len(restart_stops)
         stopped = unsettled_stops != 0
         bash_unknown = self.bash_relaunch.unresolved(boundary, settled_calls, restarts) or bool(grouped)
         root = super().state()
@@ -4690,11 +4702,12 @@ class _Reader(JsonLinesReader):
         absorbed_calls = self.absorbed_bash_calls(expiry_scope)
         if absorbed_calls or any(self.background.native_ended(task) for task in self.background.tasks.values()):
             base, native = self.children.project(root, self.background, INPUT_IGNORED, ai_title,
-                                                 launched_at=launched_at, settled_watches=settled_calls, pair=True,
+                                                 launched_at=launched_at, settled_watches=settled_calls | restart_calls,
+                                                 pair=True,
                                                  absorbed_calls=absorbed_calls, sources=counted is not None)
         else:
             base, native = self.children.project(root, self.background, INPUT_IGNORED, ai_title,
-                                                 launched_at=launched_at, settled_watches=settled_calls,
+                                                 launched_at=launched_at, settled_watches=settled_calls | restart_calls,
                                                  sources=counted is not None), None
         child_doubt = self.children.added_doubt  # this projection's own, before any other projection runs
         state = replace(base, walls=tuple(self.walls), input_id=self.watch_input_id)
@@ -7386,8 +7399,9 @@ class ClaudeHarness(Harness):
     @staticmethod
     def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest,
                              ordinary_input_unknown=False, allow_remote=False, counted_reply=False,
-                             self_turn=None, asked_at=None, earlier=None):
-        """A human-owned seat's handoff and report must fall in its own linked native turn."""
+                             self_turn=None, asked_at=None, earlier=None, restart=None):
+        """A human-owned seat's handoff and report must fall in its own linked native turn. RESTART: the machine
+        restart's settled notices STATE was read with, given with EARLIER alone (claude_restart.settle)."""
         since = datetime.fromisoformat(launch.at)
         report_at = report.at if self_turn is None else asked_at
         if launch.version != LINKED_VERSION or not since <= order.at <= handoff.at < report_at:
@@ -7467,7 +7481,7 @@ class ClaudeHarness(Harness):
                     options = {}
                     if earlier is not None:
                         options['counted'] = _counted_projection(record, projected or snapshot, reader, state, earlier,
-                                                                 since)
+                                                                 since, restart)
                     why = watch_rest(reader.background, candidates[0], state, closed_at, **options)
                     return why, ((), ()) if why is not None else positions
             if (state.open_tool is not None or state.active_tools or state.pending_tools != ()

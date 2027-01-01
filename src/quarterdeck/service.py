@@ -5146,10 +5146,12 @@ class Service:
         if proof is not None:
             self._report_failover(seat, pool, source, proof, returning=returning, cause=cause, allowance=allowance)
 
-    def _report_failover(self, seat, pool, source, proof, *, returning, cause=None, allowance=None):
+    def _report_failover(self, seat, pool, source, proof, *, returning, cause=None, allowance=None, settled=None):
         notice = (f'moved back to pool {pool} from its key {source}: the subscription has room'
                   if returning else f'moved to pool {pool} from {source}: {cause}' if cause
                   else f'moved to pool {pool} from {source} at its wall')
+        if settled:
+            notice += f'; {settled}'  # the final admission read a machine restart's settled notice (idle.Reading)
         if isinstance(allowance, str) and allowance.startswith(f'{BACKGROUND_NOTICES}: '):
             # Fixed kinds and counts alone (_background_notices_proved): no text, id or position of any item.
             notice += ('; background notices that may not reach the new process, kept in the old conversation: '
@@ -5628,10 +5630,10 @@ class Service:
                 return None
             return f'{seat.name} not moved: {reason}'
         seat._accept_pool(seat.declaration.for_pool(pool), self.ship.pool(pool))
-        proved_record = proved_inbox = None
+        proved_record = proved_inbox = proved_settled = None
 
         def ready():
-            nonlocal proved_record, proved_inbox
+            nonlocal proved_record, proved_inbox, proved_settled
             if request_queue.launch_binding(seat) != origin or not seat.is_up:
                 raise ShipError(f'{seat.name}: its launch changed or ended before the pool move')
             if reason := relaunch_intent.held(seat):
@@ -5644,6 +5646,9 @@ class Service:
                 inbox = reading.witness if isinstance(reading.witness, idle.InboxProof) else None
                 if proved_record is not None and proved_inbox != inbox:
                     return wait('identity', 'the inbox move proof changed')
+                settled = None if reading.settled is None else reading.settled.pairs
+                if proved_record is not None and proved_settled != settled:
+                    return wait('identity', 'the restart settlement changed')
                 if inbox is not None and not self.resumes_on(seat, pool):
                     return wait('resume-unproved', 'the destination cannot resume this conversation')
                 if pending_delivery.active(seat):
@@ -5658,9 +5663,10 @@ class Service:
                     return wait('identity', 'launch or record changed during the idle proof')
             except (OSError, TmuxError):
                 return wait('idle-unknown', 'the record, delivery or composer could not be read')
-            proved_record, proved_inbox = record, inbox
-            # A true reading with an inbox witness also requests the pre-teardown recheck.
-            return inbox if inbox is not None else True
+            proved_record, proved_inbox, proved_settled = record, inbox, settled
+            ready.settled = reading.settled  # the latest admission's own: select reads it after the final recheck
+            # A true reading with an inbox witness or a settled notice also requests the pre-teardown recheck.
+            return inbox if inbox is not None else reading.settled if reading.settled is not None else True
 
         try:
             if dialog is None:
@@ -5723,6 +5729,7 @@ class Service:
         admission = ready() if ready is not None else True
         if not admission:
             return None
+        settling = admission is not True and getattr(ready, 'settled', None) is admission  # idle.restart_settled
         came_from = seat.pool.name
         binding = move_hold.generation(seat)
         from . import relaunch_intent
@@ -5738,7 +5745,7 @@ class Service:
         with relaunch_intent.section(self, seat, 'select', resume=lambda: self.resumes_on(seat, pool),
                                      selected_pool=pool, departure=departure):
             try:
-                if isinstance(admission, idle.InboxProof):
+                if isinstance(admission, idle.InboxProof) or settling:
                     proof = seat.failover_to(pool, ready=ready, recheck=True)
                 else:
                     proof = seat.failover_to(pool) if ready is None else seat.failover_to(pool, ready=ready)
@@ -5748,9 +5755,12 @@ class Service:
                 return self._fresh_unproved_select(seat, error, pool, came_from, binding=binding, ready=ready)
         if proof is None:
             return None
-        self.report_pool_move(seat, f"moved to pool {pool} from {came_from} by qd set")
+        # The words only where the final admission itself read the settled notice, never from the first reading.
+        final = getattr(ready, 'settled', None) if settling else None
+        settled = f"; {final.words}" if final is not None else ""
+        self.report_pool_move(seat, f"moved to pool {pool} from {came_from} by qd set{settled}")
         self.log("select", seat=seat.name, pool=pool, came_from=came_from, usage_unknown=unknown, proof=proof)
-        note = f"; {pool} usage unknown; moved on the explicit act" if unknown else ""
+        note = (f"; {pool} usage unknown; moved on the explicit act" if unknown else "") + settled
         return f"{seat.name} moved to {pool} from {came_from}{note}\n{proof}"
 
     def select_destination(self, seat: Seat, pool: str) -> tuple[str | None, bool]:

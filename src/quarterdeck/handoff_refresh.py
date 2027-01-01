@@ -1520,7 +1520,7 @@ def _displaced_act(seat, order_id, handoff_id, requested) -> bool:
 
 
 def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None, requested=None, projected=False,
-          automatic=False):
+          automatic=False, settled=None):
     """(handoff, why) for this request: why is None only when every check passes. ``own`` is this act's own saved
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
     whose own relaunch intent and request (lifecycle_hold) do not count against it. The act's evidence list
@@ -1563,7 +1563,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     if why is None:
         found, why = _check(service, seat, order_id, store, own=own, acting=acting, evidence=evidence, requested=requested,
                             projected=projected, automatic=automatic,
-                            explicit=explicit, selected=selected, inventory=inventory)
+                            explicit=explicit, selected=selected, inventory=inventory, settled=settled)
     if why is not None and getattr(acting, 'approval', None):
         from .approval_words import checked
         return found, checked(why)
@@ -1592,7 +1592,7 @@ def _counted_end(seat, record, selected, earliest, handoff, report_at) -> bool:
 
 
 def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None,
-           projected=False, automatic=False):
+           projected=False, automatic=False, settled=None):
     from . import idle, pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
@@ -1692,6 +1692,16 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         state, turns = seat.harness.read(record)  # one reading: the state and every turn it closed
     except (OSError, ValueError, ShipError):
         before, state, turns = None, None, []
+    restart = None
+    if (state is not None and automatic and acting is None and requested is None and explicit is None
+            and not standalone and not threshold and seat.session.human and report is not None
+            and report.to == post.SHIP and order.re is None
+            and (order.sender, order.body) == (post.SHIP, request_text(True))):
+        # The automatic counted decision alone, on the ship's own request: a machine restart's stopped notice may be
+        # settled (idle.restart_settled), and the whole decision then reads that one settled reading.
+        found = idle.restart_settled(seat, launched, record, state)
+        if found is not None:
+            (state, turns), restart = found
     if explicit is not None:
         if state is not None:
             later = next((turn for turn in state.completed_turns
@@ -1939,6 +1949,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                 options = {'counted_reply': True} if posted and hasattr(seat.harness, 'counted_background') else {}
                 if earlier is not None:
                     options['earlier'] = earlier
+                    if restart is not None:
+                        options['restart'] = restart.pairs
                 if standalone:
                     options.update(self_turn=selected[2]['turn'], asked_at=report_at)
                 why, remote_events = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
@@ -1967,6 +1979,15 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     _section('identity')
     if explicit is not None and (seat.launched() != launched or seat.record() != record or _identity(record) != before):
         return None, 'its launch or record changed during its counted handoff check'
+    if restart is not None:
+        # The settled reading decided: the record and launch it was proved on stand, and the caller is told it was used.
+        from .harness import capabilities
+        proof = capabilities.restart_settlement(seat.harness.name)
+        if (proof is None or seat.launched() != launched or seat.record() != record
+                or not proof.unchanged(record, launched, restart)):
+            return None, 'its launch or record changed after its restart settlement was proved'
+        if settled is not None:
+            settled.append(restart)
     return handoff, None
 
 
@@ -3083,9 +3104,10 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
     _end('notice')
     _begin('recheck')
     rechecked = []
+    restart_used = []  # the final admission's own word that it read a machine restart's settled notice (_check)
     try:
         _, why = check(service, seat, order_id, store, own=order_id, evidence=rechecked, requested=requested, **options,
-                       **counted_options)
+                       **counted_options, settled=restart_used)
     except Exception as error:
         why = approval_words.failure(error, 'unknown') if approved_act else f'a check could not be made ({error})'
     _end('recheck')
@@ -3172,6 +3194,9 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         seat.counted_start = False
     first = (proof or '').splitlines()[0] if (proof or '').strip() else 'the start gave no proof line'
     after = started_unconfirmed(name, start, post.now(), remote_input=remote_input)
+    restart = restart_used[-1].words if restart_used else None  # the final admission read the settled notice
+    if restart:
+        after = f'{after} It went ahead on {restart}.'
     use['notices'] = [*use['notices'], after]
     try:
         _save(service.runtime, {**use, 'phase': 'done'})
@@ -3190,7 +3215,8 @@ def _claimed_act(service, seat, store, desk, name, order_id, reason, *, count=No
         with post.shared_limit(POST_LIMIT):
             _tell(store, issuer, f'{after} (request {order_id}, {words}) {first}')
     from .end_proof import on_handoff  # the hand fresh start's own words for going ahead on a counting handoff
-    return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip() + f'\n{name}: {on_handoff(handoff.id)}'
+    return (f'{started_line(name, order_id)}\n{proof or ""}'.rstrip() + f'\n{name}: {on_handoff(handoff.id)}'
+            + (f'\n{name}: it went ahead on {restart}.' if restart else ''))
 
 
 def _state(seat, store, handoff) -> str:

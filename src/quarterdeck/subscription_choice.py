@@ -150,6 +150,7 @@ class Move:
     hold: str | None = None
     crossing_proof: object = None
     refusal: str | None = None
+    settled: object = None  # the last admission's machine restart settlement (idle.restart_settled), if it used one
 
     @property
     def crossing(self):
@@ -216,6 +217,9 @@ class Move:
         # A routine switch cannot end a tool, even that watch.
         original = seat.harness.state(record)
         reading = idle.move_reading(seat)
+        settled = reading.settled
+        if settled is not None:
+            original = reading.state  # the settled reading decides, by every check below (idle.restart_settled)
         if original is None or original.open_tool:
             return False
         if self.refusal is not None:
@@ -235,7 +239,7 @@ class Move:
                 return False
         elif idle.check(original) or original.active_tools:
             return False
-        evidence = record, stamp, reading.witness
+        evidence = record, stamp, reading.witness, None if settled is None else settled.pairs
         if self.evidence is not None and self.evidence != evidence:
             return False
         if not self.crossing and limit_dialog.delivery_hold_reason(service, seat, self.launch):
@@ -251,6 +255,7 @@ class Move:
         if seat.launched() != self.launch or seat.record() != record or record_fingerprint(record) != stamp:
             return False
         self.evidence = evidence
+        self.settled = settled
         return True
 
     def apply(self):
@@ -269,7 +274,8 @@ class Move:
         if proof is not None:
             service._report_failover(seat, pool, self.launch.pool, proof, returning=False,
                                      cause=(self.crossing_proof and self.crossing_proof.notice)
-                                     if self.mode == 'limit' else self.choice.reason)
+                                     if self.mode == 'limit' else self.choice.reason,
+                                     settled=None if self.settled is None else self.settled.words)
 
 
 def manual_reason(seat, pool, reason):
