@@ -996,6 +996,34 @@ def projection_conditions(record, snapshot, reader, state, earlier, since, resta
                 (base is not None and base.pending_tools is not None)
                 or view._counted_pending_known(root, get('mapped', ()), settled)),
         })
+        # The parts of that pending condition (_counted_pending_known), reconstruction only: the base's and the root's
+        # own pending, and each root task in phase unknown as settled, mapped or neither, with each other one's kind
+        # and the place of its call row against the prefix (names, booleans and counts alone).
+        mapped = set(get('mapped', ()) or ())
+        unknown = [task for task in view.background.task_states() if task.phase == 'unknown']
+        calls = {}
+        for line, row in snapshot.rows:
+            content = row.get('message', {}).get('content') if row.get('type') == 'assistant' else None
+            for block in content if isinstance(content, list) else ():
+                if isinstance(block, dict) and block.get('type') == 'tool_use':
+                    calls.setdefault(block.get('id'), line)
+        rows = boot[1] if boot is not None else None
+        others = [task for task in unknown if task.call not in settled and task.call not in mapped]
+        out.update({
+            'part: base pending known': base is not None and base.pending_tools is not None,
+            'part: root pending known': root is not None and root.pending_tools is not None,
+            'part: unknown-phase tasks': len(unknown),
+            'part: of them settled': sum(task.call in settled for task in unknown),
+            'part: of them mapped': sum(task.call in mapped for task in unknown),
+            'part: of them neither': len(others),
+        })
+        for number, task in enumerate(others, 1):
+            line = calls.get(task.call)
+            kind = 'watch shell' if task.inbox_watch_started is not None else (
+                'shell' if task.kind == 'Bash' else 'other')
+            out[f'part: other #{number} kind'] = kind
+            out[f'part: other #{number} call row inside the prefix'] = (
+                None if line is None or rows is None else line <= rows)
     return out
 
 
