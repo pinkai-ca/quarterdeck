@@ -81,16 +81,22 @@ _ELAPSED = re.compile(r'\((?:\d+h )?(?:\d+m )?\d+s(?:\)| • )')  # an elapsed t
 
 
 def framed_history(screen, width, height):
-    """The framed rest's activity is unknown only through old interrupt markers: the screen reader left it unknown
-    (working None) with an empty box, at the one measured geometry, because finished turns' prose above the last
-    completion clock says 'esc to interrupt'. It holds where the door's own transcript reading (activity_class) names
-    those markers unequivocal history prose (MENTION) and nothing else, every marker stands above the last clock, that
-    clock is in view above the reply, and no live sign (an interrupt marker or an elapsed time) stands from the clock
-    down. It says nothing of tools or of the turn: the caller's closed record and its own checks still decide."""
-    from .codex import ACTIVITY_ELAPSED, FramedScreen
-    from .codex_screen_forms import MARKER, MENTION, activity_class
+    """The framed rest's activity is unknown only through old activity signs: the screen reader left it unknown
+    (working None, never True) with an empty box, at the one measured geometry, because finished turns above the last
+    completion clock say 'esc to interrupt' or quote a live row's form. A running turn's live heading is transient and
+    never enters the transcript, so any such sign above a completion clock is history. The proof, by that clock alone:
+    the clock is in view above the reply; above it stands at least one interrupt marker or live form, the reader's
+    only cause; from it down stands no marker, live form, elapsed time or count fragment; and nowhere stands a
+    standalone terminal row, a queue hint, pending messages, a preview header or a queue item. The door's transcript
+    reading (activity_class) is not this proof and is unchanged. It says nothing of tools or of the turn: the caller's
+    closed record and its own checks still decide."""
+    from .codex import (ACTIVITY, ACTIVITY_ELAPSED, COUNT_FRAGMENT, QUEUE_HINT, TERMINAL_ROW, WORKING, FramedScreen,
+                        _live_row)
+    from .codex_screen_forms import LIVE_TAIL, MARKER
+    from .queue_witness import CODEX_ITEM, CODEX_PREVIEW
     if ((width, height) != FRAMED_GEOMETRY or type(screen) is not FramedScreen or screen.frame_width != width
-            or screen.working is not None or screen.box != '' or activity_class(screen) != MENTION):
+            or screen.working is not None or screen.box != '' or screen.unknown is not None
+            or screen.interruption is not None or screen.starting or screen.fresh is not None or screen.queued):
         return False
     raw = screen.text.removesuffix('\n').split('\n')
     if len(raw) != height:
@@ -100,9 +106,18 @@ def framed_history(screen, width, height):
     if not clocks or clocks[-1] >= height - 6:
         return False  # the last clock scrolled out of view, or none above the reply
     clock = clocks[-1]
-    marked = [i for i, row in enumerate(rows) if MARKER in row]
-    return bool(marked) and all(i < clock for i in marked) and not any(
-        ACTIVITY_ELAPSED.search(row) or _ELAPSED.search(row) for row in rows[clock:])
+
+    def live_form(row):
+        return (_live_row(row) or bool(WORKING.search(row)) or bool(ACTIVITY.match(row))
+                or bool(LIVE_TAIL.search(row)))
+
+    if any(TERMINAL_ROW.match(row) or QUEUE_HINT.strip() in row or 'Messages to be submitted' in row
+           or any(header in row for header in CODEX_PREVIEW) or row.lstrip().startswith(CODEX_ITEM) for row in raw):
+        return False
+    if any(MARKER in row or live_form(row) or ACTIVITY_ELAPSED.search(row) or _ELAPSED.search(row)
+           or COUNT_FRAGMENT.search(row) for row in rows[clock:]):
+        return False
+    return any(MARKER in row or live_form(row) for row in rows[:clock])
 
 
 def history_rest(screen) -> bool:
