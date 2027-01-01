@@ -188,6 +188,10 @@ def render(result: dict, console: str, failures: list[dict]) -> str:
         tally = kept.get('counts') or {}
         out.append(f"- case timing: {tally.get('collected')} collected, {tally.get('complete')} complete, "
                    f"{tally.get('incomplete')} incomplete; bounded, by hash and ordinal, in result.json evidence.timing.cases")
+        if 'over' in kept:
+            over = kept['over']
+            out.append(f"- Complete cases strictly over {over['seconds']} seconds ({len(over['cases'])}) "
+                       "have unrounded phase times and totals in evidence.timing.cases.over.cases")
     guard = git_guard_line(result.get('git_guard'))
     if guard:
         out.insert(out.index(jail_line(result.get('jail'))) + 1, guard)

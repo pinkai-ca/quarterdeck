@@ -133,6 +133,73 @@ def test_the_flag_is_off_by_default_and_on_by_name():
     parser = cli.parser()
     assert parser.parse_args(['run']).case_timing is False
     assert parser.parse_args(['run', '--case-timing']).case_timing is True
+    assert parser.parse_args(['run', '--case-timing']).case_timing_over is None
+    assert parser.parse_args(['run', '--case-timing', '--case-timing-over', '0.25']).case_timing_over == 0.25
+
+
+def test_threshold_requires_case_timing_and_finite_nonnegative_seconds(monkeypatch, capsys):
+    admitted = []
+    monkeypatch.setattr(cli.run.Runner, 'main', lambda self: admitted.append(self.args.case_timing_over))
+    assert cli.main(['run', '--case-timing-over', '0'], []) == 2
+    assert '--case-timing-over requires --case-timing' in capsys.readouterr().err
+    for value in ('-1', 'nan', 'inf', '1e999'):
+        assert cli.main(['run', '--case-timing', '--case-timing-over', value], []) == 2
+        assert '--case-timing-over must be finite and nonnegative' in capsys.readouterr().err
+    for tail in ([], ['five']):
+        with pytest.raises(SystemExit) as refused:
+            cli.parser().parse_args(['run', '--case-timing', '--case-timing-over', *tail])
+        assert refused.value.code == 2
+    cli.main(['run', '--case-timing', '--case-timing-over', '0'], [])
+    assert admitted == [0]
+
+
+def test_threshold_keeps_every_qualifying_case_beyond_both_bounds():
+    path = 'tests/unit/test_many.py'
+    ids = [f'{path}::test_duration[private-{i}]' for i in range(65)]
+    main = [event for i, nodeid in enumerate(ids) for event in case(nodeid, 0, i, 0)]
+    bounded = evidence.cases(main, [ids])
+    found = evidence.cases(main, [ids], over=0)
+    selected = found.pop('over')
+    assert found == bounded and 'over' not in bounded
+    assert len(found['longest']) == 50 and len(found['files'][path]['longest']) == 1
+    assert selected['seconds'] == 0
+    assert [row['ordinal'] for row in selected['cases']] == list(range(64, 0, -1))
+    assert 'private-' not in json.dumps(selected) and 'test_duration' not in json.dumps(selected)
+
+
+def test_threshold_compares_and_keeps_raw_phase_totals_before_rounding():
+    ids = ORDER[:3]
+    # All three totals display as 5.000. The setup and teardown together put only the last one above five.
+    step = 2 ** -13
+    main = [event for i, nodeid in enumerate(ids) for event in case(nodeid, step, 5 - (3 - i) * step, step)]
+    found = evidence.cases(main, [ids], over=5)
+    assert [row['total'] for row in found['longest']] == [5, 5, 5]
+    assert found['over'] == dict(seconds=5, cases=[
+        dict(path='tests/unit/test_b.py', case=digest(ids[2]), ordinal=2,
+             setup=step, call=5 - step, teardown=step, total=5 + step)])
+    assert evidence.cases(main, [ids], over=6)['over'] == dict(seconds=6, cases=[])
+
+
+def test_threshold_excludes_ambiguous_uncollected_and_incomplete_cases():
+    other = [ORDER[1], ORDER[0], *ORDER[2:]]
+    for collections, expected in (([ORDER, other], [2]), ([ORDER + [ORDER[1]]], [2, 0])):
+        found = evidence.cases(main_events(), collections, over=0)
+        assert [row['ordinal'] for row in found.pop('over')['cases']] == expected
+        assert found == evidence.cases(main_events(), collections)
+
+
+def test_threshold_receipt_preserves_skips_coverage_and_private_identity(tmp_path):
+    ids = ORDER[:2]
+    write(tmp_path / 'e', 'main', START, dict(kind='collected', nodeids=ids, complete=True),
+          *case(ids[0], setup=9, skipped=True), *case(ids[1], 1, 4, 1), dict(kind='finish', exitstatus=0))
+    found = evidence.analyse(tmp_path / 'e', 0, case_timing=True, case_timing_over=5.0)
+    timing = found['timing']['cases']
+    assert timing['identity_check']['complete'] and timing['counts']['skipped'] == 1
+    text = report.render(dict(BASE, evidence=found), '', [])
+    assert 'Complete cases strictly over 5.0 seconds (1)' in text
+    assert 'secret-word' not in text + json.dumps(timing)
+    assert [row['case'] for row in timing.pop('over')['cases']] == [digest(ids[1])]
+    assert found == evidence.analyse(tmp_path / 'e', 0, case_timing=True)
 
 
 def test_a_case_another_workers_collection_alone_lists_is_kept_and_flagged_never_lost():

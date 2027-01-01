@@ -116,6 +116,12 @@ This check depends on CPython's import machinery. Transient imports before confi
 
 Both soft/hard per-process `RLIMIT_AS` are lowered to 8 GiB or a tighter inherited bound, before tool-launched pytest or direct collection. Fork/exec/spawn children inherit it. `--memory-mib` or direct `TESTRUNS_MEMORY_MIB` can only lower it. This bounds virtual address space per process, not aggregate resident memory. `OPENBLAS_NUM_THREADS=1` must be set before Python/plugins start; the tool fixes it early, while direct authors supply it. A later conftest observation cannot prove earlier imports saw it. MemoryError reports the effective bound.
 
+#### Timing individual tests
+
+For a non-signing run, `--case-timing` records the 50 longest complete cases, the longest in each file, up to 50 incomplete cases and the full counts in `result.json` under `evidence.timing.cases`. A complete timing requires an agreed collection ordinal and one valid duration each for setup, call and teardown. Skipped cases stay in the counts and have no ranked time.
+
+Use `run --case-timing --case-timing-over 5` to additionally retain every complete case taking strictly more than five seconds. The threshold requires `--case-timing` and accepts finite, nonnegative seconds. The runner compares the sum of the three original durations before rounding. Under `evidence.timing.cases.over`, `seconds` records the threshold and `cases` lists matches by decreasing unrounded total, with the original phase durations. Each entry identifies the test by file, the first 16 hex digits of its node ID's SHA-256 and its collection ordinal. This list can grow to the size of the suite. A case may also appear in the bounded rankings. Count it only once.
+
 #### Whole runs during a quiet reservation
 
 Signing stays at eight. Only use `run --whole --quiet-machine` for a non-signing trial in a confirmed quiet reservation covering setup through cleanup, including work that can run outside the slot pool. A seat name, idle process list or inherited environment grants no reservation. The option takes no `-n` and cannot be combined with named, fast, jail, map or CI runs.

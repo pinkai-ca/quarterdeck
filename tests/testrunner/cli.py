@@ -39,6 +39,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--case-timing', action='store_true',
                    help='also keep a bounded summary of case timing (setup, call, teardown: the longest cases and '
                         'every count) in result.json evidence.timing.cases (opt in; never for signing)')
+    p.add_argument('--case-timing-over', type=float, metavar='SECONDS',
+                   help='with --case-timing, also keep every complete case whose unrounded total exceeds '
+                        'this finite, nonnegative number of seconds')
     p.add_argument('--claude-standing', action='store_true',
                    help='fast and named runs on Claude (the signing run): also take the Claude-only standing files; '
                         'every run records them as selected, covered, partial, omitted or absent')
@@ -159,6 +162,11 @@ def main(argv: list[str] | None, runner_files: list[Path]) -> int:
                 raise Refused('choose either --jail or --ci-layout. Jailed runs lack the markers needed to verify the CI layout')
             if not math.isfinite(args.timeout) or args.timeout <= 0:
                 raise Refused('--timeout must be finite and greater than zero')
+            if args.case_timing_over is not None:
+                if not args.case_timing:
+                    raise Refused('--case-timing-over requires --case-timing')
+                if not math.isfinite(args.case_timing_over) or args.case_timing_over < 0:
+                    raise Refused('--case-timing-over must be finite and nonnegative')
             args.builder_site = None if args.builder_checks is None else builder_checks.site(args.builder_checks)
             return run.Runner(args, runner_files).main()
         if args.verb == 'catalogue':

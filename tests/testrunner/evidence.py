@@ -309,7 +309,7 @@ def identity_check(events, workers, node_sets, complete):
     return dict(proof, complete=True, outcomes=_fingerprint(reports.items()))
 
 
-def cases(main: list[dict], collections: list[list[str]]) -> dict:
+def cases(main: list[dict], collections: list[list[str]], *, over: float | None = None) -> dict:
     """Per-case setup, call and teardown seconds from the controller's own reports, the same ones timing() sums; opt
     in only (run --case-timing). ``collections`` is each recorded collection in its order: every worker's, or the one
     of a serial run.
@@ -321,7 +321,8 @@ def cases(main: list[dict], collections: list[list[str]]) -> dict:
     case keeps its flags: 'unreported' (collected, never reported), 'missing phase', 'duplicate' (a phase reported
     more than once), 'invalid' (a duration missing, negative or not finite, or a phase that is not setup, call or
     teardown, such as a crash's) and 'skipped'. A report for a case no collection lists is 'uncollected'. The lists
-    are bounded (CASE_LONGEST, CASE_PER_FILE, CASE_INCOMPLETE); the counts are whole."""
+    are bounded (CASE_LONGEST, CASE_PER_FILE, CASE_INCOMPLETE); the counts are whole. The optional over list
+    retains every qualifying case with its original phase durations and total, before display rounding."""
     def valid(value):
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
@@ -355,6 +356,7 @@ def cases(main: list[dict], collections: list[list[str]]) -> dict:
                   duplicate=0, missing_phase=0, unreported=0, collection_disagrees=0, repeated_in_collection=0,
                   uncollected=len([nodeid for nodeid in reported if nodeid not in universe]))
     complete, incomplete, files = [], [], {}
+    selected = []
     for nodeid in [*universe, *sorted(n for n in reported if n not in universe)]:
         identity = case_identity(nodeid, ordinals.get(nodeid))
         row = files.setdefault(identity['path'], {'cases': 0, 'complete': 0, 'incomplete': 0, 'longest': []})
@@ -388,19 +390,26 @@ def cases(main: list[dict], collections: list[list[str]]) -> dict:
             if len(incomplete) < CASE_INCOMPLETE:
                 incomplete.append({**identity, 'flags': flags})
             continue
-        seconds = {name: round(phases[name][0]['duration'], 3) for name in CASE_PHASES}
-        entry = {**identity, **seconds, 'total': round(sum(phases[name][0]['duration'] for name in CASE_PHASES), 3)}
+        raw = {name: phases[name][0]['duration'] for name in CASE_PHASES}
+        raw['total'] = sum(raw.values())
+        if over is not None and raw['total'] > over:
+            selected.append({**identity, **raw})
+        seconds = {name: round(value, 3) for name, value in raw.items()}
+        entry = {**identity, **seconds}
         counts['complete'] += 1
         row['complete'] += 1
         complete.append(entry)
         within = {key: value for key, value in entry.items() if key != 'path'}
         row['longest'] = sorted([*row['longest'], within], key=_longest)[:CASE_PER_FILE]
-    return {'identity': 'path, sha256(node id)[:16], collection ordinal',
-            'bounds': {'longest': CASE_LONGEST, 'per_file': CASE_PER_FILE, 'incomplete': CASE_INCOMPLETE},
-            'counts': counts,
-            'longest': sorted(complete, key=_longest)[:CASE_LONGEST],
-            'files': dict(sorted(files.items())),
-            'incomplete': incomplete}
+    result = {'identity': 'path, sha256(node id)[:16], collection ordinal',
+              'bounds': {'longest': CASE_LONGEST, 'per_file': CASE_PER_FILE, 'incomplete': CASE_INCOMPLETE},
+              'counts': counts,
+              'longest': sorted(complete, key=_longest)[:CASE_LONGEST],
+              'files': dict(sorted(files.items())),
+              'incomplete': incomplete}
+    if over is not None:
+        result['over'] = {'seconds': over, 'cases': sorted(selected, key=_longest)}
+    return result
 
 
 def _longest(entry: dict):
@@ -408,7 +417,8 @@ def _longest(entry: dict):
     return (-entry['total'], ordinal is None, ordinal if ordinal is not None else 0, entry['case'])
 
 
-def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None, case_timing: bool = False) -> dict:
+def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None, case_timing: bool = False,
+            case_timing_over: float | None = None) -> dict:
     events, problems = load(folder, parent_fd=parent_fd)
     main = events.get('main', [])
     starts = [event for role in events.values() for event in role if event['kind'] == 'start']
@@ -517,7 +527,7 @@ def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None, case_timin
     found_timing = timing(main, events)
     if case_timing:  # opt in only: the default receipt is unchanged
         recorded = list(node_sets.values()) if node_sets else [collected[-1]['nodeids']] if collected else []
-        found_timing['cases'] = cases(main, recorded)  # every worker's collection, compared, never one alone
+        found_timing['cases'] = cases(main, recorded, over=case_timing_over)
         found_timing['cases']['identity_check'] = identity_check(
             events, workers, node_sets, complete and not deselected and collection_known)
     return {
