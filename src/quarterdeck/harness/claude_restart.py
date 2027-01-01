@@ -33,7 +33,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 
-from .claude_background import STOPPED_RESUME, notification
+from .claude_background import RESUME_NOTES, STOPPED_RESUME, notification
 
 HOLD = STOPPED_RESUME  # the one queue reason this proof may settle
 WORDS = 'the notice settled by the restart proof'  # the fixed words of an outcome that used it
@@ -104,7 +104,7 @@ def settle(seat, launched, record, binding) -> Settlement | None:
         if not rows:
             return None
         reader = _Reader(record, binding=binding)
-        pairs = _proved(reader, current, lower, boot, rows)
+        pairs = _proved(reader, current, lower, boot, rows, history, record)
         if pairs is None:
             return None
         if (_identity(record) != before or seat.launched() != launched or seat.record() != record
@@ -115,51 +115,145 @@ def settle(seat, launched, record, binding) -> Settlement | None:
         return None
 
 
-def _proved(reader, current, lower, boot, rows) -> frozenset | None:
-    """The proved (index, call) of every stopped notice READER holds (parts 2 and 3 above), or None."""
+def _proved(reader, current, lower, boot, rows, history=None, record=None) -> frozenset | None:
+    """The proved (index, call) of every stopped notice READER holds (parts 2 and 3 above), or None: every check of
+    checks() holds."""
+    pairs, results, _ = checks(reader, current, lower, boot, rows, history, record)
+    return pairs if results and all(ok for _, ok in results) else None
+
+
+def _carriers(lines, call, identity):
+    """(line, kind, status, note, time) of every row of LINES that carries a task notification naming CALL and
+    IDENTITY, by the reader's own carriers (BackgroundBash's queue operation, transcript row and queued command)."""
+    found = []
+    for number, row in lines:
+        kind, text = row.get('type'), None
+        if kind == 'queue-operation' and row.get('operation') in ('enqueue', 'remove'):
+            text = row.get('content')
+        elif kind == 'user' and isinstance(row.get('origin'), dict) and row['origin'].get('kind') == 'task-notification':
+            message = row.get('message')
+            text = message.get('content') if isinstance(message, dict) else None
+        elif (kind == 'attachment' and isinstance(row.get('attachment'), dict)
+              and row['attachment'].get('type') == 'queued_command'):
+            text = row['attachment'].get('prompt')
+        fields = notification(text) if isinstance(text, str) else None
+        if fields is not None and fields[:2] == (call, identity):
+            found.append((number, kind, fields[2], fields[3], _when(row.get('timestamp'))))
+    return found
+
+
+def _when(value):
+    try:
+        moment = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return moment if moment is not None and moment.utcoffset() is not None else None
+
+
+def _window(task, lower, boot, history, record):
+    """The earlier launch window on RECORD that holds the task's call and acknowledgement, ending at the next launch's
+    start and in any case before the boot's start less its margin (earlier_launches.BOOT_MARGIN); None where none does.
+    The launch just before the current one (LOWER) ends at the boot less the margin."""
+    from ..earlier_launches import BOOT_MARGIN
+    limit = boot - BOOT_MARGIN
+    spans = [(lower, limit)]
+    if history is not None and record is not None:
+        spans = [(at, min(history[index + 1][0], limit)) for index, (at, joined) in enumerate(history[:-1])
+                 if joined == str(record)]
+    if task.called_at is None or task.acknowledged_at is None:
+        return None
+    held = [span for span in spans if span[0] <= task.called_at <= task.acknowledged_at < span[1]]
+    return held[0] if len(held) == 1 else None
+
+
+def checks(reader, current, lower, boot, rows, history=None, record=None):
+    """(pairs, [(name, holds)], native counts) of parts 2 and 3 for every stopped notice READER holds, each check
+    named, all of them evaluated (a later check never raises for an earlier one that failed). A notice lies after the
+    cut (written by the current launch) or inside the prefix (written by an earlier resumed launch); either way its
+    task's call and acknowledgement lie inside the prefix, in an earlier launch's window on this record before the
+    boot less its margin. Beside the stopped notice's own carriers, exactly one 'killed' notice of the same task with
+    no note may stand, its carrier inside the prefix and dated inside that same window: the earlier process's own end
+    of that task before the restart. Any other notice of the task holds."""
     queue, background = reader.task_queue, reader.background
     notices, places = list(queue.stopped), list(queue.stopped_rows)
-    if not notices or len(notices) != len(places) or background.unbound or background.early:
-        return None
+    results, counts, pairs, calls = [], [], set(), set()
+
+    def check(name, holds):
+        results.append((name, bool(holds)))
+        return bool(holds)
+
+    check('notices', notices and len(notices) == len(places))
+    check('no unbound or early task', not background.unbound and not background.early)
     snapshot = queue._snapshot() if queue._snapshot is not None else None
-    if (snapshot is None or snapshot.skipped or not snapshot.ends_newline
-            or len(snapshot.rows) != queue.ledger.count or background.native_rows != queue.ledger.count):
-        return None
-    lines = snapshot.rows
+    whole = check('whole snapshot', snapshot is not None and not snapshot.skipped and snapshot.ends_newline
+                  and len(snapshot.rows) == queue.ledger.count and background.native_rows == queue.ledger.count)
+    lines = snapshot.rows if whole else []
 
     def line(ordinal):
         return lines[ordinal - 1][0] if type(ordinal) is int and 0 < ordinal <= len(lines) else None
 
-    pairs, calls = set(), set()
     for index, ((at, call, identity), place) in enumerate(zip(notices, places)):
         task = background.tasks.get(call)
-        if (at is None or at.utcoffset() is None or at < current or call in calls or task is None
-                or task.call != call or task.task != identity or background.task_calls.get(identity) != call
-                or task.kind != 'Bash' or task.watch is not None or call in background.unknown_calls
-                or task.phase != 'unknown' or not task.invalid or task.evidence_errors != NOTICE_INVALIDATION
-                or task.undated_evidence or task.latest != task.acknowledged_at
-                or task.running_seen or task.called_at is None or task.acknowledged_at is None
-                or task.started != task.acknowledged_at or task.other_evidence_at != at
-                or not lower <= task.called_at <= task.acknowledged_at < boot):
-            return None
+        known = check(f'{index}: task known', task is not None and call not in calls)
+        check(f'{index}: named once', sum(1 for _, _, other in notices if other == identity) == 1)
+        if not known:
+            continue
+        check(f'{index}: ids', task.call == call and task.task == identity
+              and background.task_calls.get(identity) == call)
+        check(f'{index}: shell task', task.kind == 'Bash' and task.watch is None
+              and call not in background.unknown_calls)
+        check(f'{index}: invalidated', task.phase == 'unknown' and task.invalid
+              and task.evidence_errors == NOTICE_INVALIDATION)
+        check(f'{index}: no other evidence', not task.undated_evidence and not task.running_seen
+              and task.latest == task.acknowledged_at)
+        check(f'{index}: started at its acknowledgement', task.called_at is not None
+              and task.started == task.acknowledged_at is not None)
+        check(f'{index}: evidence at the notice', at is not None and task.other_evidence_at == at)
+        span = _window(task, lower, boot, history, record)
+        check(f'{index}: earlier window', span is not None)
         called, acknowledged, noticed = line(task.call_index), line(task.ack_index), line(place)
-        if (called is None or acknowledged is None or noticed is None
-                or not called < acknowledged <= rows < noticed):
-            return None
+        placed = called is not None and acknowledged is not None and noticed is not None
+        check(f'{index}: call and acknowledgement in the prefix', placed and called < acknowledged <= rows)
+        after = placed and noticed > rows
+        check(f'{index}: notice after its acknowledgement', placed and noticed > acknowledged)
+        check(f'{index}: notice dated', at is not None and at.utcoffset() is not None
+              and (at >= current if after else (task.acknowledged_at is not None and task.acknowledged_at <= at
+                                                 < current)))
+        carriers = _carriers(lines, call, identity)
+        killed = [entry for entry in carriers if entry[2] == 'killed']
+        stopped = [entry for entry in carriers if entry[2] == 'stopped']
+        check(f'{index}: only stopped notices and one killed', len(killed) + len(stopped) == len(carriers)
+              and len(killed) <= 1 and stopped)
+        check(f'{index}: stopped notices carry the resume note', stopped
+              and all(entry[3] in RESUME_NOTES for entry in stopped))
+        if killed:
+            number, kind, _, note, when = killed[0]
+            check(f'{index}: killed without a note, in the prefix, in the window', note is None
+                  and kind == 'queue-operation' and number <= rows and span is not None and when is not None
+                  and span[0] <= when < span[1])
         native = background.native
-        call_seen, ack_seen, task_seen = (native.get(('call', call)), native.get(('ack', call)),
-                                          native.get(('task', identity)))
-        if (call_seen is None or ack_seen is None or task_seen is None
-                or call_seen.count != 1 or call_seen.place != task.call_index or call_seen.void
-                or ack_seen.count != 1 or ack_seen.place != task.ack_index or ack_seen.names != {identity}
-                or ack_seen.void or task_seen.void or task_seen.contrary is not None or task_seen.names != {call}
-                or task_seen.callbacks != 1 or task_seen.callback_place != place or not 1 <= task_seen.notices <= 2
-                or not task_seen.texts or any((fields := notification(text)) is None or fields[:3] != (
-                    call, identity, 'stopped') for text in task_seen.texts)):
-            return None  # its queue enqueue and its transcript row at most, both this very stopped notice
+        seen = native.get(('call', call)), native.get(('ack', call)), native.get(('task', identity))
+        counts.append(dict(index=index, **({} if None in seen else dict(
+            call_count=seen[0].count, ack_count=seen[1].count, notices=seen[2].notices, callbacks=seen[2].callbacks,
+            texts=len(seen[2].texts), callback_at_notice=seen[2].callback_place == place))))
+        if not check(f'{index}: native rows seen', None not in seen):
+            continue
+        call_seen, ack_seen, task_seen = seen
+        check(f'{index}: one call row', call_seen.count == 1 and call_seen.place == task.call_index
+              and not call_seen.void)
+        check(f'{index}: one acknowledgement row', ack_seen.count == 1 and ack_seen.place == task.ack_index
+              and ack_seen.names == {identity} and not ack_seen.void)
+        check(f'{index}: task evidence whole', not task_seen.void and task_seen.contrary is None
+              and task_seen.names == {call})
+        check(f'{index}: one callback at the notice', task_seen.callbacks == 1 and task_seen.callback_place == place)
+        check(f'{index}: notice carriers', 1 <= task_seen.notices <= 2 + len(killed))
+        check(f'{index}: texts are this task\'s', task_seen.texts and all(
+            (fields := notification(text)) is not None and fields[:2] == (call, identity)
+            and (fields[2] == 'stopped' and fields[3] in RESUME_NOTES or fields[2] == 'killed' and fields[3] is None)
+            for text in task_seen.texts))
         pairs.add((index, call))
         calls.add(call)
-    return frozenset(pairs)
+    return frozenset(pairs), results, counts
 
 
 def settled_read(harness, record, settlement):
