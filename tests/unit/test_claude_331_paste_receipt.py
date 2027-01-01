@@ -56,9 +56,18 @@ def test_wrapped_idle_user_paste_confirms_all_three_measured_changes(tmp_path):
     ('a\nfile.md\t2030-01-01 x\nz', 'a\nfile.md    2030-01-01 x\nz'),
     ('a\nshown in <pasted_content>. z', 'a\nshown in <\\pasted_content>. z'),
     ('a <pasted_content id="example">\nz', 'a <\\pasted_content id="example">\nz'),
+    # Measured in a delivered message: a literal opening tag with the unquoted three-dot id, its closing tag as typed.
+    ("a\nwrapped as '<pasted_content id=...>' ... '</pasted_content id=...>' z",
+     "a\nwrapped as '<\\pasted_content id=...>' ... '</pasted_content id=...>' z"),
+    ('a <pasted_content id=...>\nz', 'a <\\pasted_content id=...>\nz'),
 ])
 def test_each_measured_change_can_confirm_a_paste(tmp_path, typed, recorded):
     assert receipt(record(tmp_path, pasted(recorded)), typed) == 'delivered'
+
+
+def test_the_three_dot_literal_recorded_as_typed_keeps_its_literal_receipt(tmp_path):
+    typed = 'a <pasted_content id=...>\nz'
+    assert receipt(record(tmp_path, pasted(typed)), typed) == 'delivered'
 
 
 @pytest.mark.parametrize('typed', [
@@ -84,6 +93,12 @@ def test_unmeasured_changes_do_not_confirm_the_witness_row(tmp_path, typed):
     ('a\n<pasted_content_example>\nz', 'a\n<\\pasted_content_example>\nz'),
     ('a <pasted_content class="x">\nz', 'a <\\pasted_content class="x">\nz'),
     ('a </pasted_content>\nz', 'a <\\/pasted_content>\nz'),
+    # Only the three measured opening shapes: no other unquoted id, and no closing tag.
+    ('a <pasted_content id=abc>\nz', 'a <\\pasted_content id=abc>\nz'),
+    ('a <pasted_content id=....>\nz', 'a <\\pasted_content id=....>\nz'),
+    ('a <pasted_content id=..>\nz', 'a <\\pasted_content id=..>\nz'),
+    ('a </pasted_content id=...>\nz', 'a <\\/pasted_content id=...>\nz'),
+    ('a <pasted_content id=...>\nz', 'a <\\pasted_content id=...>\nzz'),  # any further byte refuses
 ])
 def test_unmeasured_tab_tag_and_zws_renderings_stay_unconfirmed(tmp_path, typed, recorded):
     assert receipt(record(tmp_path, pasted(recorded)), typed) is None

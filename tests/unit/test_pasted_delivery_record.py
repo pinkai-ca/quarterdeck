@@ -310,3 +310,58 @@ def test_the_measured_chain_reads_each_row_in_its_own_form(tmp_path):
     assert input_receipt.confirmed(claude, late, (first,), SINCE) is None, 'the retype is not a first delivery'
     assert input_receipt.confirmed(claude, early, (first,), SINCE) == 'delivered'
     assert input_receipt.confirmed(claude, late, (again,), SINCE) == 'delivered'
+
+
+# -- the unquoted three-dot literal: the initial receipt and the door's one more look -----------------------------
+# A generated body holding the third measured opening form: a literal opening tag with the unquoted three-dot id,
+# its closing tag as typed. 2.1.331 records the opening one escaped with a backslash after '<', and nothing else.
+DOTTED = ('Generated question for the record check.\n'
+          "In the record the input appears wrapped as '<pasted_content id=...>' ... '</pasted_content id=...>'.\n"
+          'Confirm it once.\n')
+
+
+def recorded_dotted(payload):
+    return payload.replace('<pasted_content id=...>', '<\\pasted_content id=...>')
+
+
+def journal_data(path):
+    """The delivery journal's fields the one more look reads, as the door wrote them before it typed."""
+    info = path.stat()
+    return dict(since=SINCE.isoformat(), record=str(path),
+                record_window=dict(device=info.st_dev, inode=info.st_ino, size=info.st_size))
+
+
+@pytest.mark.parametrize('second', [False, True], ids=['first delivery', 'second delivery'])
+def test_the_dotted_literal_confirms_on_the_receipt_and_on_the_one_more_look(tmp_path, second):
+    sent = message(body=DOTTED)
+    payload = post.typed([sent], second=(sent.id,) if second else ())
+    path = record(tmp_path, pasted(recorded_dotted(payload)))
+    assert recorded_dotted(payload) != payload
+    assert input_receipt.confirmed('claude', path, post.delivered_forms(sent), SINCE) == 'delivered'
+    assert pending._in_record(reader_seat(path), sent, SINCE.isoformat()) == 'delivered'
+    # The one more look reads the record first and confirms on that receipt: it types nothing, and no absence check
+    # (the append-only argument no Claude reader makes) is reached.
+    assert pending._record_look(reader_seat(path), sent, journal_data(path)) == ('delivered', None, False)
+
+
+@pytest.mark.parametrize('change', [
+    lambda text: text.replace('Confirm it once.', 'Confirm it twice.'),  # a payload byte
+    lambda text: text.replace('</pasted_content id=...>', '<\\/pasted_content id=...>'),  # the closing tag escaped
+], ids=['payload byte', 'closing escaped'])
+def test_any_other_difference_beside_the_dotted_literal_refuses_both(tmp_path, change):
+    sent = message(body=DOTTED)
+    text = change(recorded_dotted(post.typed([sent])))
+    path = record(tmp_path, pasted(text))
+    assert pending._in_record(reader_seat(path), sent, SINCE.isoformat()) is None
+    seen, reason, _ = pending._record_look(reader_seat(path), sent, journal_data(path))
+    assert seen != 'delivered' and reason is not None
+
+
+def test_the_admitted_receipt_reads_the_dotted_literal_alike(tmp_path):
+    sent = message(body=DOTTED)
+    path = record(tmp_path, pasted(recorded_dotted(post.typed([sent]))))
+    claude = harness.get('claude')
+    [item] = [i for i in claude.inputs(path) if i.at is not None and i.at >= SINCE]
+    admitted = admission_keys.ReceiptReader(claude, frozenset({(item.text, item.at)}),
+                                            admission_keys._record_stamp(path.lstat()))
+    assert input_receipt.confirmed(admitted, path, post.delivered_forms(sent), SINCE) == 'delivered'

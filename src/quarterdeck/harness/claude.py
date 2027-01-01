@@ -82,9 +82,11 @@ PASTED = re.compile(r'^\s*<pasted_content id="[^"]*">\n?(.*?)\n?</pasted_content
 TYPED_PASTE = re.compile(r'\n*<pasted_content id="([^"\n]+)">\n.*\n</pasted_content id="\1">\n*', re.S)
 # 2.1.331's measured paste changes, wherever they stand in a line: a single tab before a character of its line (at
 # the line's start in the qualification witness, between words in a delivered message), and a literal opening tag in
-# its two measured shapes, bare (inline in a delivered message) or with an id (on its own line in the witness).
+# its three measured shapes, each recorded with a backslash after '<': bare (inline in a delivered message), with a
+# quoted id (on its own line in the witness), or with the unquoted three-dot id (inline in a delivered message).
+# Nothing else is escaped: no other unquoted id, and no other text.
 PASTE_TAB = re.compile(r'(?<!\t)\t(?=[^\t\n])')
-PASTED_OPENING_TAG = re.compile(r'<pasted_content(?=>| id="[^"\n]+">)')
+PASTED_OPENING_TAG = re.compile(r'<pasted_content(?=>| id="[^"\n]+">| id=\.\.\.>)')
 DATA_FLOW_ROWS = ('data-flow-records', 'data-flow-incomplete', 'derived-from')
 RESPONSE_ID = re.compile(r'msg_(?:staging_|local_)?[A-Za-z0-9]{1,64}')
 TOOL_USE_ID = re.compile(r'toolu_[A-Za-z0-9]{1,64}')
