@@ -920,12 +920,15 @@ def path_settlement(monkeypatch, found, *, proved=True):
     return calls
 
 
-def observe_passes(monkeypatch):
+def observe_passes(monkeypatch, marks=None):
     """Each real pass of the counted decision (handoff_refresh._check), observed and never replaced: (the pass,
-    'ordinary' or 'settled', and its own refusal or None), in order."""
+    'ordinary' or 'settled', and its own refusal or None), in order. MARKS, where given, receives a mark as each pass
+    begins, so that the steps a probe records there fall under their pass."""
     real, seen = handoff_refresh._check, []
 
     def observed(*args, settle_notice=None, **kwargs):
+        if marks is not None:
+            marks.append({'step': 'pass begins', 'pass': 'settled' if settle_notice is not None else 'ordinary'})
         found, why = real(*args, settle_notice=settle_notice, **kwargs)
         seen.append(('settled' if settle_notice is not None else 'ordinary', why))
         return found, why
@@ -1035,13 +1038,33 @@ def probe_counted(monkeypatch):
     return seen
 
 
-def whole_path(refresh, monkeypatch, *, fault=None):  # noqa: F811 - the fixture is passed in
+def probe_record(passes, probe):
+    """The probe's whole record in one fixed form, names and booleans only, beside each pass's own fixed refusal words:
+    first what the actual passes did, then what a separate reading reconstructed, then an end marker."""
+    lines = ['OBSERVED: the actual passes of the counted decision']
+    lines += [f'  pass {kind}: ' + ('admitted' if why is None else f'refused: {why}') for kind, why in passes]
+    lines.append('OBSERVED: the adapter\'s counted steps in those passes, in order')
+    for entry in probe:
+        if entry['step'] == 'pass begins':
+            lines.append(f"  -- {entry['pass']} pass --")
+            continue
+        facts = ', '.join(f'{name}={value}' for name, value in entry.items() if name not in ('step', 'conditions'))
+        lines.append(f"  {entry['step']}: {facts}")
+    for number, entry in enumerate(e for e in probe if 'conditions' in e):
+        lines.append(f'RECONSTRUCTED (a separate disposable reading of the same snapshot, not the actual pass), '
+                     f'projection without proof #{number + 1}: settled={entry["settled"]}')
+        lines += [f'  {name}={value}' for name, value in entry['conditions'].items()]
+    lines.append('END OF PROBE RECORD')
+    return '\n'.join(lines)
+
+
+def whole_path(refresh, monkeypatch, *, fault=None, probe=None):  # noqa: F811 - the fixture is passed in
     prepared(refresh, monkeypatch)
     acting = posted(refresh, monkeypatch)
     found = {}
     edit = whole_path_shape(found, fault=fault)
     calls = path_settlement(monkeypatch, found, proved=fault != 'no-settlement')
-    passes = observe_passes(monkeypatch)
+    passes = observe_passes(monkeypatch, probe)
     child_record(refresh.record, -50)
     child = next(Path(refresh.record).with_suffix('').glob('subagents/agent-*.jsonl'))
     with child.open('a') as stream:
@@ -1051,14 +1074,19 @@ def whole_path(refresh, monkeypatch, *, fault=None):  # noqa: F811 - the fixture
 
 
 @SHIP
-def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ended(refresh, monkeypatch):  # noqa: F811
+def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ended(refresh, monkeypatch,  # noqa: F811
+                                                                                  request):
     probe = probe_counted(monkeypatch)
-    actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch)
-    assert [kind for kind, _ in passes] == ['ordinary', 'settled'], (passes, probe)
-    assert passes[0][1] is not None and claude_restart.notice_refusal(passes[0][1]), (passes, probe)
-    # The settled pass's own refusal and the probe's steps (names and booleans) stay in the failure where it refuses.
-    assert passes[1][1] is None, (passes, probe)
-    assert (actual, why) == (handoff, None) and calls, (passes, probe)
+    actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch, probe=probe)
+    record = probe_record(passes, probe)
+    request.node.add_report_section('call', 'counted probe', record)  # kept whole beside the failure, always
+    if [kind for kind, _ in passes] != ['ordinary', 'settled']:
+        pytest.fail('not the ordinary pass then the settled pass\n' + record, pytrace=False)
+    if passes[0][1] is None or not claude_restart.notice_refusal(passes[0][1]):
+        pytest.fail('the ordinary pass did not refuse on exactly the notice\n' + record, pytrace=False)
+    if passes[1][1] is not None:
+        pytest.fail('the settled pass refused\n' + record, pytrace=False)
+    assert (actual, why) == (handoff, None) and calls, record
     assert isinstance(acting.restart_settlement, claude_restart.Settlement)
     assert ActiveTool('Agent', when(-49.9)) in acting.counted_aside, 'the Agent the machine ended is set aside'
     assert all(item.inbox_watch_started is None for item in acting.counted_aside), 'never the registered watch'
