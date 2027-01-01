@@ -103,24 +103,48 @@ def running(tmp_path, monkeypatch, request):
 
 
 def current_handoff(r, *, protected=False):
+    from quarterdeck import delivery_hold
+    from quarterdeck.harness import synthetic_record
+    seat = r.seat
+    source = r.source if seat.pool.name == 'first' else r.created[-1]
+    # A fixture can freeze the usage clock. Post within the writer's actual turn.
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(post, 'now', synthetic_record.now)
+        source.begin('prepare a handoff', seat.spec.model, seat.spec.effort or 'none')
+        turn = delivery_hold.open_turn(seat)
+        assert turn
+        handoff = publish_handoff(seat, turn, protected=protected)
+        source.end('prepared')
+    return handoff
+
+
+def handoff_on_last_turn(seat):
+    """The simulator or native fixture has already written the whole turn, including its end."""
+    record = seat.record()
+    state = seat.harness.state(record)
+    info = record.stat()
+    turn = dict(record=str(record), conversation=record.stem, turn='synthetic',
+                input_at=state.last_input_at.isoformat(), file=[info.st_dev, info.st_ino],
+                start=seat.launched().start)
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(post, 'now', lambda: state.completed_turns[-1].ended)
+        return publish_handoff(seat, turn)
+
+
+def publish_handoff(seat, turn, *, protected=False):
     from quarterdeck import delivery_hold, handoff_refresh
-    seat, store = r.seat, r.svc.store
     person = seat.session.human
+    store = post.Store(seat.ship.runtime)
     request = store.new('order', 'issuer', seat.name, handoff_refresh.request_text(person),
                         subject=handoff_refresh.SUBJECT)
-    source = r.source if seat.pool.name == 'first' else r.created[-1]
-    source.begin('prepare a handoff', seat.spec.model, seat.spec.effort or 'none')
-    turn = delivery_hold.open_turn(seat)
-    assert turn
     handoff = store.new('order', seat.name, seat.name, 'synthetic handoff', re=request.id)
-    delivery_hold.arm(seat.ship.runtime, store, handoff, request, owner='refresh', operator='issuer',
-                      now=post.now(), turn=turn)
+    assert delivery_hold.arm(seat.ship.runtime, store, handoff, request, owner='refresh', operator='issuer',
+                             now=post.now(), turn=turn)
     lines = [f'{k}: none open' for k in handoff_refresh.OFFICE] if person else [
         'Protected work: none open', 'Handed on: none']
     if protected:
         lines[-1 if person else 0] = lines[-1 if person else 0].replace('none open', 'open')
     store.new('report', seat.name, post.SHIP, '\n'.join([f'Handoff: {handoff.id}', *lines]), re=request.id)
-    source.end('prepared')
     return handoff
 
 
@@ -242,7 +266,12 @@ def test_unproved_subscription_resume_holds_crew_and_person(running, known, monk
     attempt = resting_failover.attempt_for(r.seat)
     assert r.seat.pool.name == 'second' and len(r.launches) == 1 and attempt is None
     assert r.svc.store.is_open(order)
-    assert 'resume held' in r.seat.route_resume_hold()
+    if r.seat.session.human:
+        assert 'resume held' in r.seat.route_resume_hold()
+    elif known:
+        assert any('conversation resume unproved' in line for line in watch.service_holds(r.svc.runtime))
+    else:
+        assert not resting_failover.attempts(r.svc.runtime)
 
 
 def test_unknown_or_missing_saved_selection_does_not_choose_the_first_program(running):

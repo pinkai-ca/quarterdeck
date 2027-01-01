@@ -1,7 +1,7 @@
 """A person's seat moves between its pools while its own inbox watch is armed, or has completed with its notice waiting.
 
 Both moves, by hand (qd set pool: select_request) and at a limit (failover: _wall_idle_hold), read one proof,
-idle.move_reading. A watch still armed is infrastructure in every reading (idle.execution). A watch that completed
+idle.move_reading. A registered watch can be set aside by idle.execution. An automatic subscription switch also checks the original tools. A watch that completed
 leaves the program's notice of it in the queue: the record must name that form exactly, measured on 2.1.331
 (own_watch_completion), and the watch's own registration must prove it was this launch's latest arm, now ended
 (inbox_watch.completed). Every other unknown still holds: a crew seat, a person's queued typing, a second shell, an
@@ -661,6 +661,8 @@ def test_inbox_move_rechecks_before_retirement_and_resumes_the_joined_record(
     monkeypatch.setattr(svc, 'seat', lambda name: seat)
     monkeypatch.setattr(svc, 'resolved_seats', lambda **kwargs: [seat])
     monkeypatch.setattr(svc, 'known_open', lambda *_: True)
+    from tests.unit.test_cross_program_failover import usage
+    usage(svc, 'second', 0.1)  # the final admission rereads room from the ledger
     try:
         if entry == 'select':
             request = request_queue.enqueue(ship.runtime, 'select', dict(
@@ -671,7 +673,10 @@ def test_inbox_move_rechecks_before_retirement_and_resumes_the_joined_record(
         else:
             svc.failover()
         assert not hasattr(seat, '_pool_recheck')
-        if changed:
+        if entry == 'failover' and form.endswith('armed'):
+            assert not actions and live.pane == pane
+            assert seat.pool.name == 'first' and seat.launched() == before
+        elif changed:
             assert actions == ['check'] and live.pane == pane
             assert seat.pool.name == 'first' and seat.launched().pid == pane.pid
         else:

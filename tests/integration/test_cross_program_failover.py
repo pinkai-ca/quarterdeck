@@ -17,6 +17,7 @@ from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.seat import Seat
 from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship
+from tests.unit.test_cross_program_failover import handoff_on_last_turn
 from tests.unit.test_pool_choices import declaration
 from .waiting import wait_for
 
@@ -65,11 +66,15 @@ def test_private_process_moves_fresh_with_full_messages_and_destination_program(
             svc.ledger.record_usage(name, Usage((Window('5h', used, now+timedelta(hours=1)),), now))
         svc.account()
         svc.failover()
+        assert seat.launched() == original_launch
+        handoff = handoff_on_last_turn(seat)
+        svc.failover()
         current = Seat(ship, ship.seat('worker'), tmux)
         assert current.harness.name == 'claude' and current.pool.name == 'second'
         assert current.launched().resume is None and current.launched().pid != original_launch.pid
         assert '--resume' not in current.launched().argv
         first = current.launched().argv[current.launched().argv.index('--first')+1]
+        assert handoff.id in first
         rows = {row['id']: row for line in first.splitlines() if line.startswith('{')
                 for row in [json.loads(line)]}
         for message in (order, question):

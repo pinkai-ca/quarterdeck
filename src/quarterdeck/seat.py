@@ -3909,9 +3909,10 @@ class Seat:
         if returning := subscription_break.home(self):
             with subscription_break.fresh_return(self, returning) as pool:
                 return self._fresh_on_pool(pool)
+        # Check a departure against its publication before taking the delivery hold.
+        if moved := self._relaunch_off_wall(resume=False, fresh=True):
+            return moved
         with self._fresh_delivery():
-            if moved := self._relaunch_off_wall(resume=False):
-                return moved
             from . import program_holds, relaunch_intent
             if reason := program_holds.policy(self).blocked(self.name, self.spec.harness):
                 raise program_holds.Blocked(reason)
@@ -4116,7 +4117,7 @@ class Seat:
                     self._require_resume(selected, pool=pool)
 
     @_transitional
-    def _relaunch_off_wall(self, *, resume: bool) -> str | None:
+    def _relaunch_off_wall(self, *, resume: bool, fresh=False) -> str | None:
         """A relaunch never lands on a walled pool while a declared choice has room: it takes the launch's choice.
 
         A one-launch override also ends here. Ordinary seats with room relaunch where they are.
@@ -4130,7 +4131,9 @@ class Seat:
         observation = self._observe_selection(selected, self.ship.pool(target))
         same_program = selected.harness == self.spec.harness
         departure = nullcontext()
-        if not same_program and self.spec.pool_choices and not pool_plan.read(self).once:
+        from . import quota
+        if (not same_program and self.spec.pool_choices and not pool_plan.read(self).once
+                and quota.between_subscriptions(self, target)):
             from . import subscription_break
             if selected.harness == self.declaration.for_pool(self.spec.pools[0]).harness:
                 return None  # home is decided at a fresh start or a worker break
@@ -4141,7 +4144,7 @@ class Seat:
         resume = resume and same_program and self.resumable()
         prepared = self._require_resume(selected, pool=target) if resume else None
         from . import relaunch_intent
-        with departure:
+        with departure, self._fresh_delivery() if fresh else nullcontext():
             relaunch_intent.record_destination(self, resume, pool=target, harness=selected.harness, target=prepared)
             if self._key_admission(target, running=True) is not None:
                 # Read again the step before the source is retired: the key waits, and the seat relaunches where it is.

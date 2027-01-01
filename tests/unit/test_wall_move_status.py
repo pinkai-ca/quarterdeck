@@ -10,7 +10,7 @@ from quarterdeck import lifecycle, post, quota, service, trusted_files, watch
 from quarterdeck.harness.limits import Usage, Window
 
 from .test_claude_model_allowances import model, scoped, windows  # noqa: F401
-from .test_cross_program_failover import current_handoff, running  # noqa: F401
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401
 
 
 def test_cached_room_does_not_turn_unreadable_source_into_a_move(scoped, monkeypatch):
@@ -80,7 +80,11 @@ def test_failed_move_delays_only_that_seat_and_clears_after_retry(running, monke
     first = r.seat
     current_handoff(r)
     sibling = copy(first)
-    sibling.spec = replace(sibling.spec, name='sibling')
+    # The sibling can resume within its own program and needs no handoff from the first seat.
+    room = 'sibling-room'
+    sibling.spec = replace(sibling.spec, name='sibling', pools=('first', room), pool_choices={})
+    monkeypatch.setitem(r.svc.ship.pools, room, replace(first.pool, name=room))
+    usage(r.svc, room, .2)
     # Keep the sibling's idle reading independent of the failing launch.
     monkeypatch.setattr(r.svc, 'resolved_seats', lambda: [first, sibling])
     monkeypatch.setattr(r.svc, '_wall_idle_hold', lambda seat: None)

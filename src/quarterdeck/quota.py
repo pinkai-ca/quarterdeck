@@ -75,6 +75,12 @@ def subscriptions(seat) -> list[str]:
     return [name for name in seat.spec.pools if getattr(_declared(seat, name), 'kind', None) == 'subscription']
 
 
+def between_subscriptions(seat, target):
+    """Key and endpoint routes keep their own selection and admission policies."""
+    names = subscriptions(seat)
+    return target in names and seat.pool.name in names
+
+
 def fallback_keys(seat) -> list[str]:
     """The keys a seat lists after a subscription: fallbacks. A key listed before every subscription is the seat's
     own first choice, and a launch takes it as before."""
@@ -106,7 +112,8 @@ def destination(book, seat, is_open, *, now: datetime | None = None,
     from . import subscription_choice
     from functools import cache
     is_open = cache(is_open)
-    members = set(subscriptions(seat)).intersection(ordered)
+    names = subscriptions(seat)
+    members = set(names).intersection(ordered) if seat.pool.name in names else set()
     if members and getattr(seat.spec, 'pool_choices', None):
         # Exhaust this program before crossing programs. A return to the
         # first program after a limit belongs to a separate fresh decision.

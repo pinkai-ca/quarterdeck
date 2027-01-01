@@ -18,7 +18,7 @@ from quarterdeck.harness.grok import GrokHarness
 from quarterdeck.harness.synthetic_record import CodexShape
 from quarterdeck.seat import Launched, Seat
 from quarterdeck.tmux import Pane
-from .test_cross_program_failover import usage
+from .test_cross_program_failover import handoff_on_last_turn, usage
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -275,7 +275,7 @@ pool=["first", {pool="second",harness="codex",model="synthetic-target"}, {pool="
 
 
 def request(r):
-    data = dict(seat=r.seat.name, pool='second', origin=request_queue.launch_binding(r.seat))
+    data = dict(seat=r.seat.name, pool='second', departure='limit', origin=request_queue.launch_binding(r.seat))
     return request_queue.enqueue(r.svc.runtime, 'select', data)
 
 
@@ -348,9 +348,14 @@ def test_automatic_move_carries_open_work_once_without_an_answer_key(route):
     order = r.svc.store.new('order', 'sender', 'worker', 'synthetic open work')
     before = r.record.read_bytes()
     r.svc.failover()
+    unmoved(r)
+    handoff = handoff_on_last_turn(r.seat)
+    r.svc.failover()
     r.svc.failover()
     moved(r)
     assert r.record.read_bytes() == before
+    assert pool_plan.read(r.seat).departure == dict(home='grok', away='codex', reason='limit')
+    assert handoff.id in r.launches[0][-1]
     assert order.id in r.launches[0][-1]
     assert [a.result for a in r.svc.attempts.for_message(order.id)] == ['launch']
     assert watch.limit_state(r.svc.ship, [r.seat]) == ([], [], [])
@@ -358,6 +363,7 @@ def test_automatic_move_carries_open_work_once_without_an_answer_key(route):
 
 def test_next_eligible_or_hold_without_room(route):
     r = route
+    handoff_on_last_turn(r.seat)
     usage(r.svc, 'second', 1)
     usage(r.svc, 'third', 1)
     r.svc.failover()
@@ -384,11 +390,14 @@ def test_waiting_selection_keeps_its_place_until_native_completion(route):
     r.svc.failover()
     moved(r)
     assert not choice.exists() and not request_queue.pending(r.svc.runtime)
-    assert pool_plan.read(r.seat).saved == 'second'
+    plan = pool_plan.read(r.seat)
+    assert plan.saved == 'second'
+    assert plan.departure == dict(home='grok', away='codex', reason='limit')
 
 
 def test_selection_arrives_during_automatic_admission(route, monkeypatch):
     r = route
+    handoff_on_last_turn(r.seat)
     original = r.seat._admit_transition
 
     def concurrent():
@@ -411,6 +420,8 @@ def test_final_evidence_change_preserves_old_window(route, monkeypatch, change, 
     r = route
     if requested:
         choice = request(r)
+    else:
+        handoff_on_last_turn(r.seat)
     original = r.seat._final_down_binding
     seen = []
 
@@ -462,7 +473,7 @@ def test_no_covered_composer_allowance_without_settlement(route, bad):
         write(r.record, [event('retry_state')])
     r.svc.failover()
     unmoved(r)
-    assert r.svc.select_request(r.seat, 'second', {}) is None
+    assert r.svc.select_request(r.seat, 'second', {'departure': 'limit'}) is None
     unmoved(r)
 
 
@@ -490,6 +501,7 @@ def test_record_receipt_and_journal_settle_before_move(route):
     rows = conversation()
     rows[0]['content']['text'] = payload
     write(r.record, rows, start=int(since.timestamp())+5)
+    handoff_on_last_turn(r.seat)
     r.svc.failover()
     unmoved(r)
     assert proof.confirmed(r.seat) == 'delivered'
@@ -518,6 +530,7 @@ def test_program_hold_keeps_both_routes_waiting(route):
 
 def test_later_request_cannot_lose_to_a_previously_observed_dialog(route, monkeypatch):
     r = route
+    handoff_on_last_turn(r.seat)
     original = r.seat._final_down_binding
     from quarterdeck import compaction
     check = compaction.lifecycle_pending

@@ -10,7 +10,7 @@ import pytest
 from quarterdeck import harness, output, post, watch
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.ship import Pool
-from .test_cross_program_failover import running, usage  # noqa: F401
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401
 
 
 @pytest.fixture
@@ -60,19 +60,26 @@ def test_an_eligible_move_is_not_held_even_while_its_turn_defers_the_move(view):
 
 def test_earlier_choice_with_room_clears_the_hold_on_the_last_choice(view):
     r = view
+    current_handoff(r)
     r.svc.failover()
+    assert r.seat.pool.name == "second"
     usage(r.svc, "second", 1.0)
     r.svc.failover()
+    assert r.seat.pool.name == "third"
     usage(r.svc, "third", 1.0)
     assert read(r).held == ["worker"]
     usage(r.svc, "first", .2)
     assert read(r).held == []
     r.svc.failover()
+    assert r.seat.pool.name == "third"  # returning home waits for a fresh start
+    current_handoff(r)
+    r.seat.fresh()
     assert r.seat.pool.name == "first" and read(r).held == []
 
 
 def test_the_foreground_service_read_can_establish_room_after_the_read_only_hold(view, monkeypatch):
     r = view
+    current_handoff(r)
     usage(r.svc, "third", 1.0)
     old = post.now() - timedelta(minutes=10)
     r.svc.ledger.record_usage("second", Usage((), post.now(), "synthetic unread"), attempted_at=old)

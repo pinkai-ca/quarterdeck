@@ -169,8 +169,8 @@ def test_restoration_requires_the_exact_source_and_readable_evidence(running, mo
     identities = {name: original for name in r.seat.spec.pools}
     monkeypatch.setattr(signed_out, 'identity', lambda pool: identities[pool.name])
     usage(r.svc, 'first', 0.1)
-    signed_out.observe(r.svc, r.seat, 'login')
     current_handoff(r)
+    signed_out.observe(r.svc, r.seat, 'login')
     r.svc.failover()
     move = pool_plan.read(r.seat).departure
     assert move['reason'] == 'signed-out' and move['observation']['source'] == 'first'
@@ -183,8 +183,13 @@ def test_restoration_requires_the_exact_source_and_readable_evidence(running, mo
     assert choice.status(r.seat).pool == 'first'
     r.svc.failover()
     assert r.seat.pool.name == 'second'
-    signed_out.memory_path(r.seat).write_text('{')
+    memory = signed_out.memory_path(r.seat)
+    memory.write_text('{')
     assert choice.status(r.seat).pool is None
+    memory.unlink()
+    current_handoff(r)
+    r.seat.fresh()
+    assert r.seat.pool.name == 'first' and pool_plan.read(r.seat).departure is None
 
 
 @pytest.mark.parametrize('role', ['engineering', 'engineer'])

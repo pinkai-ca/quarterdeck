@@ -52,7 +52,7 @@ def closed_change(seat, store, handoff):
     return not any(o.at >= report.at and store.is_open(o) for o in orders)
 
 
-def current(seat, *, expected=None, worker=False):
+def current(seat, *, expected=None, worker=False, limit_reading=None):
     """Read the publication, exact statement and the turn again under post admission."""
     runtime, name = seat.ship.runtime, seat.name
     store = post.Store(runtime)
@@ -96,7 +96,9 @@ def current(seat, *, expected=None, worker=False):
         record = seat.record()
         if record is None:
             return None
-        state, turns = seat.harness.read(record)
+        # A live limit dialog has its own reader for settled work across compaction.
+        # Its caller pins the record fingerprint and dialog through retirement.
+        state, turns = limit_reading if limit_reading is not None else seat.harness.read(record)
         if (idle.check(state) or state.active_tools or state.open_tool
                 or handoff_refresh.stale(state, turns, handoff.at, report.at)
                 or worker and not closed_change(seat, store, handoff)):

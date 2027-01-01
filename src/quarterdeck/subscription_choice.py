@@ -189,10 +189,16 @@ class Move:
         # A registered watch may disappear from the projected rest reading.
         # A routine switch cannot end a tool, even that watch.
         original = seat.harness.state(record)
-        if idle.check(original) or original.open_tool or original.active_tools:
-            return False
         reading = idle.move_reading(seat)
-        if reading.hold is not None:
+        if reading.hold is not None or original is None or original.open_tool:
+            return False
+        if isinstance(reading.witness, idle.InboxProof):
+            # Only the measured reread and a confirmed completion can resolve
+            # bookkeeping doubt. Neither form of a still-running watch may move.
+            if (reading.witness.form not in ('empty inbox tools', 'completed watch')
+                    or idle.check(reading.state) or reading.state.open_tool or reading.state.active_tools):
+                return False
+        elif idle.check(original) or original.active_tools:
             return False
         evidence = record, stamp, reading.witness
         if self.evidence is not None and self.evidence != evidence:
@@ -204,8 +210,9 @@ class Move:
         screen = Door(seat).screen()
         if not idle.at_rest(screen) or screen.quota:
             return False
-        if isinstance(reading.witness, idle.InboxProof) and not idle.same_inbox(seat, reading.witness, screen):
-            return False
+        if isinstance(reading.witness, idle.InboxProof):
+            if not idle.same_inbox(seat, reading.witness, screen) or not idle.inbox_screen(seat, self.launch, screen):
+                return False
         if seat.launched() != self.launch or seat.record() != record or record_fingerprint(record) != stamp:
             return False
         self.evidence = evidence
@@ -231,8 +238,8 @@ def manual_reason(seat, pool, reason):
     """Only a departure to another program needs a reason. A return clears it."""
     from .ship import ShipError
     if (pool in seat.spec.pools and getattr(seat.spec, 'pool_choices', None)
-            and program(seat, pool) not in (seat.spec.harness, program(seat, seat.spec.pools[0]))
-            and pool in quota.subscriptions(seat)):
+            and quota.between_subscriptions(seat, pool)
+            and program(seat, pool) not in (seat.spec.harness, program(seat, seat.spec.pools[0]))):
         if reason not in ('limit', 'safeguard'):
             raise ShipError('leaving the program requires --departure limit or --departure safeguard')
         if reason == 'safeguard' and seat.spec.role != 'worker':
@@ -243,7 +250,7 @@ def manual_reason(seat, pool, reason):
 
 def at_limit(service, seat, pool, *, signed=None):
     """Use the strict path only for a program change or a weekly subscription switch."""
-    if not hasattr(seat.spec, 'for_pool') or pool not in quota.subscriptions(seat):
+    if not hasattr(seat.spec, 'for_pool') or not quota.between_subscriptions(seat, pool):
         return None
     if program(seat, pool) == seat.spec.harness and not subscription_weeks.applies(seat.spec.harness):
         return None

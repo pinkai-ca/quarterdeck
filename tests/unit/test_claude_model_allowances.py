@@ -526,6 +526,7 @@ def test_cross_program_destination_uses_its_model_and_fresh_carriage(running):
     r.seat.ship.seats["worker"] = r.seat.spec
     windows(r, "second", fable=1)
     windows(r, "third", fable=1)
+    current_handoff(r)
     old = r.source.path.read_bytes()
     message = r.svc.store.new("order", "issuer", "worker", "synthetic context to carry")
     r.svc.failover()

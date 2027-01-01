@@ -291,6 +291,7 @@ def test_an_unreadable_credential_file_judges_no_sign_in(tmp_path, monkeypatch):
 
 def test_a_sign_out_whose_memory_cannot_be_written_holds_the_seat_where_it_is(running, credentials, monkeypatch):
     r = running
+    current_handoff(r)
     two_subscriptions(r, monkeypatch)
     usage(r.svc, 'first', 0.0)
     signed_out_by(monkeypatch, 'login')

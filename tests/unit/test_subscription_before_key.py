@@ -157,6 +157,8 @@ def test_every_automatic_route_decides_alike(on_first, kind, monkeypatch):
     monkeypatch.setattr(resting_failover, 'eligible_source', lambda seat: True)
     monkeypatch.setattr(Service, '_try_resting_failover', lambda self, seat, *a: trials.append(a[0]))
     # the move at a limit
+    if want == 'third':
+        failover_fixture.current_handoff(r)
     r.svc.failover()
     assert r.seat.pool.name == (want or 'first')
     assert len(r.launches) == (0 if want is None else 1)
@@ -210,6 +212,8 @@ def scoped(monkeypatch, request, key_file):
 ], ids=['whole', 'its-model', 'another-model'])
 def test_a_subscription_is_spent_for_this_seats_model(scoped, window, want):
     r = scoped
+    if want == 'third':
+        failover_fixture.current_handoff(r)
     at = post.now()
     others = [] if window.name == '5h' else [Window('5h', 0.2, at + timedelta(hours=1))]
     r.svc.ledger.record_usage('third', Usage((replace(window, resets_at=at + timedelta(hours=1)), *others), at))
@@ -276,6 +280,7 @@ def test_a_seat_on_its_key_keeps_the_return_rule_of_today_for_a_later_subscripti
 
 def test_a_just_reset_subscription_is_read_again_before_any_key(on_first, monkeypatch):
     r = on_first
+    failover_fixture.current_handoff(r)
     at = post.now()
     r.svc.ledger.record_usage('third', Usage((Window('5h', 1.0, at - timedelta(minutes=1)),), at - timedelta(hours=5)))
     assert read(r).held == ['worker (its key waits until third is proved spent)'], 'the preview reads nothing'

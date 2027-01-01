@@ -297,6 +297,7 @@ def test_a_relaunch_off_a_walled_pool_takes_the_first_declared_choice_with_room(
     r = migrated
     walled_now(monkeypatch, 'first')
     assert r.worker.is_up and r.worker.launched().pool == 'first'
+    current_handoff(SimpleNamespace(seat=r.worker, source=r.source))
     proof = getattr(r.worker, how)()
     assert 'worker: relaunched on second, not on its walled first' in proof
     after = Seat(r.ship, r.ship.seat('worker'), r.tmux)
@@ -491,7 +492,8 @@ def test_ordinary_relaunch_ends_the_override_and_uses_the_saved_subscription(mig
     proof = getattr(seat, how)()
     assert 'one-launch choice ended' in proof
     assert seat.launched().pool == 'second'
-    assert pool_plan.read(seat) == pool_plan.Plan('second')
+    assert pool_plan.read(seat) == pool_plan.Plan(
+        'second', departure=dict(home='codex', away='claude', reason='limit'))
 
 
 def test_temporary_choice_never_turns_a_legacy_hint_into_a_preference(migrated, monkeypatch):

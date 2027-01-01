@@ -9,7 +9,7 @@ import pytest
 from quarterdeck import check, compaction, daily_live, doctor, harness, keyfile, quota
 from quarterdeck.ship import KeyRefused, Pool
 from .test_compaction_protocol import ready, world  # noqa: F401
-from .test_cross_program_failover import running, usage  # noqa: F401
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401
 from .test_status_holds import read, view  # noqa: F401
 
 KEY = 'sk-synthetic-Q7wM2xC9zT4lP8rV3nH6'
@@ -39,6 +39,7 @@ def test_the_service_moves_past_a_pool_whose_key_is_missing(running, key_file):
     key_file.write(other=KEY)
     keyed(r, 'second')
     assert quota.candidate_pools(r.seat) == ('third',)
+    current_handoff(r)
     r.svc.failover()
     assert r.seat.pool.name == 'third' and len(r.launches) == 1
 

@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -493,21 +493,36 @@ def unprove(w, monkeypatch, cause):
 
 
 @pytest.mark.parametrize('cause', ['route', 'unidentified'])
-def test_an_unproved_crew_conversation_waits_then_resumes_one_trial_with_its_work(world, monkeypatch, cause):
+def test_an_unproved_crew_conversation_keeps_its_work_and_trial(world, monkeypatch, cause):
     w = world
     w.remember('rest', w.window())
     w.expired()
     contents = w.record.path.read_bytes()
     order = w.svc.store.new('order', 'issuer', w.seat.name, 'synthetic work to carry')
-    route = provenance.launch_route_path(w.seat.trusted, w.seat.launched())
-    original_route = route.read_bytes()
+    unprove(w, monkeypatch, cause)
+    w.svc.failover()
+    assert not w.live.launches and not resting_failover.attempts(w.ship.runtime)
+    assert w.svc.store.is_open(order) and w.record.path.read_bytes() == contents
+    assert w.seat.launched().pool == 'first'
+
+
+@pytest.mark.parametrize('cause', ['route-read', 'unidentified'])
+def test_a_transient_identification_failure_then_resumes_one_trial_with_its_work(world, monkeypatch, cause):
+    w = world
+    w.remember('rest', w.window())
+    w.expired()
+    contents = w.record.path.read_bytes()
+    order = w.svc.store.new('order', 'issuer', w.seat.name, 'synthetic work to carry')
     with monkeypatch.context() as patch:
-        unprove(w, patch, cause)
+        if cause == 'route-read':
+            # A transient read error can clear. Removing launch evidence instead
+            # leaves an unproved route in the record's retained launch history.
+            patch.setattr(provenance, 'retained_routes', Mock(side_effect=OSError('route unavailable')))
+        else:
+            unprove(w, patch, cause)
         w.svc.failover()
         assert not w.live.launches and not resting_failover.attempts(w.ship.runtime)
         assert w.svc.store.is_open(order) and w.record.path.read_bytes() == contents
-    if cause == 'route':
-        route.write_bytes(original_route)
     intent = relaunch_intent.path(w.ship.runtime, w.seat.name)
     original = resting_failover.outcome
 
@@ -809,7 +824,8 @@ def test_native_usage_refusal_without_duration_must_close_before_failover(world,
     w.svc.failover()
     if linked:
         assert w.svc.not_idle_at_wall(w.seat) is None
-        route.assert_called_once_with('rest')
+        route.assert_called_once_with('rest', ready=ANY, recheck=True)
+        assert callable(route.call_args.kwargs['ready'])
     else:
         assert w.svc.not_idle_at_wall(w.seat) == 'a turn is open'
         route.assert_not_called()

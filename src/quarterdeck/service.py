@@ -5032,6 +5032,11 @@ class Service:
         if not returning and not recheck:
             signed = signed_out.observed(self, seat) if cause else None
             if move := subscription_choice.at_limit(self, seat, pool, signed=signed):
+                from . import compaction
+                staged = fresh_handoff.load(seat.ship.runtime, seat.name)
+                if (staged and staged['phase'] == 'failed' and staged.get('pool') == pool
+                        and staged.get('failed_launch', staged.get('launch')) == compaction.launch_key(seat)):
+                    raise FreshMoveFailed()  # retain the failed start's outcome until it is settled
                 if move.ready():
                     move.apply()
                 else:
@@ -5635,6 +5640,8 @@ class Service:
 
         try:
             if dialog is None:
+                if departure is None:
+                    return self.select(seat, pool, ready=ready)
                 return self.select(seat, pool, ready=ready, departure=departure)
             if request_queue.launch_binding(seat) != origin:
                 return f'{seat.name} not moved: its launch changed or ended'

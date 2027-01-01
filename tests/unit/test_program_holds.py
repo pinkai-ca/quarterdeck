@@ -372,6 +372,7 @@ def test_fresh_dispatch_uses_the_act_policy(running, monkeypatch, route):
         report = command(r.svc, dict(kind='refresh', seat='worker', order=handoff.id, why='plan-spent'))
         assert report.startswith(handoff_refresh.started_line('worker', handoff.id))
     else:
+        current_handoff(r)
         assert 'relaunched on second' in r.svc.relaunch(r.seat, False)
     launch = r.seat.launched()
     assert len(r.launches) == 1 and launch.resume is None

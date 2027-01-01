@@ -6,11 +6,12 @@ from unittest.mock import Mock
 
 from quarterdeck import headlines, service, watch
 from quarterdeck.harness import resume_target
-from tests.unit.test_cross_program_failover import running  # noqa: F401
+from tests.unit.test_cross_program_failover import current_handoff, running  # noqa: F401
 
 
 def test_human_return_holds_its_launch_and_reports_a_safe_reason_in_compact_status(running, monkeypatch):
     r = running
+    current_handoff(r)
     r.svc.failover()  # synthetic launch on the fallback
     r.seat.ship.sessions['crew'] = replace(r.seat.session, human=True)
     paid = SimpleNamespace(name='second', paid_by_key=True, kind='key')
@@ -51,6 +52,7 @@ def test_crew_return_with_a_held_handoff_delays_further_attempts(running, monkey
         paid_by_key = True
 
     r = running
+    current_handoff(r)
     r.svc.failover()
     r.seat.ship.pools['second'] = StandInKeyPool('second', 'anthropic')
     monkeypatch.setattr(keyfile, 'usable', lambda pool: True)

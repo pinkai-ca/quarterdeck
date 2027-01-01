@@ -43,17 +43,17 @@ for args in (['status'],['status','--line'],['ledger'],['--json','ledger'],['--j
     assert cli.main(['--ship',str(root),*args])==0
 with Ledger(runtime/'ledger.sqlite') as book:
     assert len(book.db.execute('PRAGMA table_info(turns)').fetchall())==22
-    assert len(book.db.execute('SELECT * FROM turns').fetchall())==2
+    assert sorted(book.db.execute('SELECT pool FROM turns')) == [('first',), ('first',), ('second',)]
     at=datetime(2032,1,1,tzinfo=timezone.utc)
     record=runtime/'synthetic-old-writer.jsonl'
     record.write_text('')
     assert book.ingest('worker','first',record,[Turn(0,at,at+timedelta(seconds=1),'input','reply','synthetic',Tokens(1),cost=2)],Store(runtime))==1
-    assert sum(row.turns for row in book.rollup('seat'))==3
+    assert sum(row.turns for row in book.rollup('seat'))==4
 print('base readers and writer passed after declaration reversion')
 ''', r.seat.ship.folder)
         assert text.endswith('base readers and writer passed after declaration reversion\n')
         with Ledger.reading(r.seat.ship.runtime/'ledger.sqlite') as book:
-            assert sum(row.turns for row in book.rollup('seat')) == 3
+            assert sum(row.turns for row in book.rollup('seat')) == 4
             assert set(row.key for row in book.rollup('pool')) == {'first', 'second'}
     finally:
         r.seat.ship.file.write_text(original)

@@ -18,7 +18,7 @@ from quarterdeck import relaunch_intent
 from quarterdeck.harness import resume_target
 from quarterdeck.seat import NoticeBinding, NoticeResumeHeld
 
-from .test_cross_program_failover import running, usage  # noqa: F401  (the fixture is used by name)
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401  (the fixture is used by name)
 
 pytestmark = [pytest.mark.usefixtures('synthetic_disk_room'), pytest.mark.usefixtures('program_at_rest')]
 
@@ -61,8 +61,8 @@ def test_a_walled_pool_that_would_move_to_another_program_holds_where_an_ordinar
     with pytest.raises(NoticeResumeHeld):
         seat.notice_binding()  # nor is a new binding given while the move stands
     if not seat.session.human:
-        # The ordinary route is unchanged: the same restart without the binding moves a crew seat, fresh, onto the
-        # other program's choice.
+        # A restart without the notice binding can carry a current handoff across programs.
+        current_handoff(r)
         seat.restart()
         assert seat.pool.name == 'second' and seat.launched().harness == 'claude' and seat.launched().resume is None
 

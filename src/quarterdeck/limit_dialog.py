@@ -18,12 +18,13 @@ _SETTLED = {'delivered', 'launch', 'watch', 'withheld', 'cancelled', 'abandoned'
             'not-in-closed-record', 'replied', 'carried'}
 
 
-def delivery_hold_reason(service, seat, launch):
+def delivery_hold_reason(service, seat, launch, *, handoff=None):
     runtime = seat.ship.runtime
     # An acknowledgement does not settle an in-flight paste. Only the ordinary
     # reconciliation owners retire a journal or change an attempt result.
     with post.reading_pass(store=service.store, attempts=service.attempts, fresh=True):
-        if delivery_hold.active(runtime, service.store, seat.name, now=post.now()):
+        held = delivery_hold.active(runtime, service.store, seat.name, now=post.now())
+        if held and (not handoff or delivery_hold.published_reply(held) != handoff):
             return 'handoff delivery held'
         if pending.active(seat):
             return 'delivery journal unsettled'
@@ -100,9 +101,6 @@ class Move:
                 or state.last_input_at < datetime.fromisoformat(self.launch.at)
                 or turns[-1].ended > post.now()):
             return 'latest input or work unproved'
-        if reason := delivery_hold_reason(service, seat, self.launch):
-            return reason
-
         # A queued choice still needs the destination the automatic route would
         # take. Even inside an explicit selection, retain the program hold.
         program = program_holds.Policy(program_holds.read(runtime, seat.name), program_holds.proved_source(seat))
@@ -119,16 +117,18 @@ class Move:
             return 'requested pool is not the next eligible destination'
         if self.target is not None and self.target != chosen:
             return 'eligible destination changed'
-        if self.requested is None:
+        if self.requested is None and quota.between_subscriptions(seat, chosen):
             from . import subscription_break, subscription_choice
             if subscription_choice.program(seat, chosen) != seat.spec.harness:
                 if subscription_choice.program(seat, seat.spec.pools[0]) == subscription_choice.program(seat, chosen):
                     return 'return waits for a fresh start or worker break'
-                self.handoff = subscription_break.current(seat, expected=self.handoff)
+                self.handoff = subscription_break.current(seat, expected=self.handoff, limit_reading=(state, turns))
                 if not self.handoff:
                     return 'a current handoff is required to change programs'
-            elif chosen in quota.subscriptions(seat) and not service.resumes_on(seat, chosen):
+            elif not service.resumes_on(seat, chosen):
                 return 'the subscription switch cannot keep this conversation'
+        if reason := delivery_hold_reason(service, seat, self.launch, handoff=self.handoff):
+            return reason
         if (quota.live_limit(seat) != self.screen or seat.launched() != self.launch
                 or seat.record() != record or record_fingerprint(record) != evidence[1]
                 or move_hold.generation(seat) != evidence[2]):
