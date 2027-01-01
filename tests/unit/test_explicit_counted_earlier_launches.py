@@ -866,12 +866,17 @@ def test_an_unmeasured_row_keeps_the_tools_unknown_even_when_lifted(tmp_path):
 
 # -- the whole path, both measured forms with an Agent the machine ended ----------------------------------------------
 #
-# The restart's record (test_restart_settlement's shape: the re-armed watch, the earlier launches' shells, one more
-# shell left running and the resumed launch's stopped notice of it, the mixed Remote Control row at its top) with an
-# earlier launch's Agent, whose child record ends in an unreadable line; a compaction snapshot restating one Remote
-# Control input before the request; and the history note after the close. The settlement is stood in with its boot
-# and prefix; the rest is the real ordinary pass, the real settled check, the adapter's counted execution reading and
-# the service's recheck on the act.
+# The restart's record (the re-armed watch, the earlier launches' shells, one more shell left running and the resumed
+# launch's stopped notice of it, the mixed Remote Control row at its top) with an earlier launch's Agent, whose child
+# record ends in an unreadable line; a compaction snapshot restating one Remote Control input before the request; and
+# the history note after the close. The settlement is stood in with its boot and prefix; the rest is the real
+# ordinary pass, the real settled check, the adapter's counted execution reading and the service's recheck on the act.
+#
+# The live shape, as both measured records have it: the stopped notice in its live form, which holds its task in
+# phase unknown as the real settlement requires of every task it settles, and a compaction snapshot naming the
+# remaining Agent and that settled task, calls of this record alone. The other shape (test_restart_settlement's
+# restart_shape: the measured notice that never reaches its task, and a snapshot naming calls the record does not
+# hold) is kept for the diagnostic of the settlement branch alone.
 
 from tests.unit.test_counted_earlier_launches import child_record  # noqa: E402
 from tests.unit.test_refresh_own_watch import after_the_close  # noqa: E402
@@ -880,23 +885,66 @@ import json  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 PATH_BOOT = when(-10)
+RESTART_TASK = 'taskrestartshell'
 
 
-def whole_path_shape(found, *, fault=None):
-    """The record's edit; FOUND receives the settlement's prefix rows, every row before the stopped notice's enqueue."""
-    base = restart_shape()
+def live_notice(seconds):
+    """The resumed launch's stopped notice of the restart's shell in its live form (test_restart_settlement.stopped,
+    its times drawn close so that it falls between this launch's start and its next turn): the stopped enqueue that
+    carries its text and the resume note, a file-history snapshot, its dequeue, the content-less queue pair, another
+    snapshot, the transcript-only row, the answer and the turn's end. The carried text reaches the task, which the
+    reader then holds in phase unknown."""
+    from tests.unit.test_restart_settlement import notice_text, snapshot, transcript
+    notice = transcript(seconds + .02, RESTART_CALL, RESTART_TASK)
+    notice['uuid'] = 'restart-notice'
+    answer = forms.row('assistant', seconds + .05, forms.NEW, message=dict(
+        role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Synthetic answer.')]))
+    return [forms.queue('enqueue', seconds, content=notice_text(RESTART_CALL, RESTART_TASK)), snapshot(seconds),
+            forms.queue('dequeue', seconds + .003), forms.queue('enqueue', seconds + .005),
+            forms.queue('dequeue', seconds + .01), snapshot(seconds + .01), notice, answer,
+            forms.row('system', seconds + .1, forms.NEW, subtype='turn_duration')]
+
+
+def live_restart_shape():
+    """test_restart_settlement's restart_shape with the stopped notice in its live form (live_notice)."""
+    from tests.unit.test_counted_earlier_launches import WATCH, WRAPPER, rearm, turn
+    from tests.unit.test_refresh_own_watch import remote_event
+
+    def edit(rows):
+        rearm(rows)
+        earlier = [*turn('OldWatchOne', -50, WATCH), *turn('WrapperOne', -45, WRAPPER),
+                   *turn('RestartShell', -25, WRAPPER), *turn('WrapperTwo', -20, WRAPPER),
+                   *turn('OldWatchTwo', -15, WATCH), *live_notice(-4.95), *turn('WrapperNow', -4.8, WRAPPER)]
+        rows[:0] = [remote_event(mixed=True), *earlier]
+    return edit
+
+
+def live_restated():
+    """A compaction snapshot in the live shape: the measured items beside tool references to the remaining Agent and
+    the settled task, calls of this record alone."""
+    return data_flow(*restated(references=0)['records'], dict(tool_name='Agent', tool_use_id='toolu_AgentOne'),
+                     dict(tool_name='Bash', tool_use_id=RESTART_CALL), snapshot=True)
+
+
+def whole_path_shape(found, *, fault=None, shape='live'):
+    """The record's edit; FOUND receives the settlement's prefix rows, every row before the stopped notice's enqueue.
+    SHAPE: 'live', or 'other' for the settlement branch's diagnostic alone."""
+    base = live_restart_shape() if shape == 'live' else restart_shape()
 
     def edit(rows):
         base(rows)
         agent = agent_turn(-50)
         rows[1:1] = agent  # after the mixed row at the top: in the earliest launch's window, well before the boot
-        snapshot = restated()
+        snapshot = live_restated() if shape == 'live' else restated()
         if fault == 'second-input':
             snapshot = data_flow(*snapshot['records'], remote_input(96), snapshot=True)
         elif fault == 'unmeasured-item':
             snapshot = data_flow(*snapshot['records'], dict(unmeasured=True), snapshot=True)
-        notice = next(index for index, row in enumerate(rows) if row.get('uuid') == 'restart-notice')
-        rows[notice + 1:notice + 1] = [snapshot]  # after the cut, before the request: the turn proof places it
+        if shape == 'live':
+            place = next(index for index, row in enumerate(rows) if row.get('uuid') == 'prompt-WrapperNow')
+        else:
+            place = next(index for index, row in enumerate(rows) if row.get('uuid') == 'restart-notice') + 1
+        rows[place:place] = [snapshot]  # after the cut, before the request: the turn proof places it
         if fault == 'two-responses':
             rows[0] = data_flow(remote_input(97), LISTED_RESPONSE, dict(response_id='msg_SyntheticSecond'))
         enqueue = next(index for index, row in enumerate(rows) if row.get('type') == 'queue-operation')
@@ -1029,19 +1077,26 @@ def projection_conditions(record, snapshot, reader, state, earlier, since, resta
 
 def probe_counted(monkeypatch):
     """Observes, never replaces, the adapter's counted steps in each pass (names and booleans only): the counted
-    projection (and, where it gave no proof, which condition failed), the registered watch binding, the set-aside and
-    the execution reading."""
-    seen = []
+    projection (and, where it gave no proof, which condition failed, reconstructed), the actual counted reading and
+    pending fallback within it (counted_terms), the registered watch binding, the set-aside and the execution
+    reading."""
+    seen, actual = [], {'on': True}
     real_projection = claude._counted_projection
 
     def projection(record, snapshot, reader, state, earlier, since, restart=None, boot=None):
         mark = real_projection(record, snapshot, reader, state, earlier, since, restart, boot)
         entry = {'step': 'counted projection', 'settled': restart is not None, 'proof': mark is not None}
         if mark is None:
-            entry['conditions'] = projection_conditions(record, snapshot, reader, state, earlier, since, restart, boot)
+            actual['on'] = False  # the reconstruction's own readings are never recorded as actual
+            try:
+                entry['conditions'] = projection_conditions(record, snapshot, reader, state, earlier, since, restart,
+                                                            boot)
+            finally:
+                actual['on'] = True
         seen.append(entry)
         return mark
     monkeypatch.setattr(claude, '_counted_projection', projection)
+    counted_terms(monkeypatch, seen, actual)
     real_binding = handoff_refresh._registered_binding
 
     def binding(*args, **kwargs):
@@ -1066,6 +1121,81 @@ def probe_counted(monkeypatch):
     return seen
 
 
+def counted_terms(monkeypatch, seen, actual):
+    """Observes, never replaces, the actual counted reading and the actual pending fallback it calls
+    (_Reader._counted_pending_known), in counts, booleans and fixed labels alone: the restart pairs as the counted
+    reading received them, what its own projection made of them, and the fallback's own terms as it was called."""
+    import sys
+    real_state, real_pending, depth = claude._Reader.state, claude._Reader._counted_pending_known, [0]
+    target = claude._Reader._state.__code__
+
+    def state(self, *args, counted=None, restart=None, **kwargs):
+        if counted is None or not actual['on'] or depth[0]:
+            return real_state(self, *args, counted=counted, restart=restart, **kwargs)
+        captured = {}
+
+        def tracer(frame, event, arg):
+            if event != 'call' or frame.f_code is not target:
+                return None
+
+            def local(frame, event, arg):
+                if event == 'return':
+                    captured.update(frame.f_locals)
+                return local
+            return local
+        previous = sys.gettrace()
+        depth[0] += 1
+        sys.settrace(tracer)
+        try:
+            found = real_state(self, *args, counted=counted, restart=restart, **kwargs)
+        finally:
+            sys.settrace(previous)
+            depth[0] -= 1
+        get = captured.get
+        notices, pairs, ordinary = list(self.task_queue.stopped), list(restart or ()), get('settled') or set()
+        seen.append({
+            'step': 'counted reading (actual)',
+            'restart pairs received': len(pairs),
+            'boot given': len(counted) > 2 and counted[2] is not None,
+            'stopped notices': len(notices),
+            'pairs in range and naming their notice': all(
+                type(index) is int and 0 <= index < len(notices) and notices[index][1] == call
+                for index, call in pairs),
+            'pairs among the ordinary settled stops': sum(index in ordinary for index, _ in pairs),
+            'launch boundary proved': get('boundary') is not None,
+            'restart stops applied': len(get('restart_stops') or ()),
+            'settled-task count': len(get('settled_tasks') or ()),
+            'base pending known': get('base') is not None and get('base').pending_tools is not None,
+            'child doubt': bool(get('child_doubt')),
+            'ownership proved': get('owned') is not None,
+            'mark set': getattr(found, '_counted_background', None) is not None,
+        })
+        return found
+    monkeypatch.setattr(claude._Reader, 'state', state)
+
+    def pending(self, root, mapped, settled=frozenset()):
+        known = real_pending(self, root, mapped, settled)
+        if actual['on']:
+            found = self.children.extra_sources
+            unknown = [task for task in self.background.task_states() if task.phase == 'unknown']
+            seen.append({
+                'step': 'pending fallback (actual)',
+                'root pending known': root.pending_tools is not None,
+                'no unbound, early or unknown calls': not (self.background.unbound or self.background.early
+                                                           or self.background.unknown_calls),
+                'child evidence present': found is not None,
+                'child doubt flag': bool(found is not None and found[0]),
+                'boot attribution': bool(self.children.boot_attributed),
+                'settled-task count': len(settled),
+                'unknown-phase tasks': len(unknown),
+                'of them settled': sum(task.call in settled for task in unknown),
+                'of them mapped': sum(task.call in mapped for task in unknown),
+                'result': bool(known),
+            })
+        return known
+    monkeypatch.setattr(claude._Reader, '_counted_pending_known', pending)
+
+
 def probe_record(passes, probe):
     """The probe's whole record in one fixed form, names and booleans only, beside each pass's own fixed refusal words:
     first what the actual passes did, then what a separate reading reconstructed, then an end marker."""
@@ -1086,11 +1216,11 @@ def probe_record(passes, probe):
     return '\n'.join(lines)
 
 
-def whole_path(refresh, monkeypatch, *, fault=None, probe=None):  # noqa: F811 - the fixture is passed in
+def whole_path(refresh, monkeypatch, *, fault=None, probe=None, shape='live'):  # noqa: F811 - the fixture is passed in
     prepared(refresh, monkeypatch)
     acting = posted(refresh, monkeypatch)
     found = {}
-    edit = whole_path_shape(found, fault=fault)
+    edit = whole_path_shape(found, fault=fault, shape=shape)
     calls = path_settlement(monkeypatch, found, proved=fault != 'no-settlement')
     passes = observe_passes(monkeypatch, probe)
     child_record(refresh.record, -50)
@@ -1102,12 +1232,19 @@ def whole_path(refresh, monkeypatch, *, fault=None, probe=None):  # noqa: F811 -
 
 
 @SHIP
+@pytest.mark.parametrize('shape', ['live', 'other'], ids=['live-shape', 'other-shape'])
 def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ended(refresh, monkeypatch,  # noqa: F811
-                                                                                  request):
+                                                                                  request, shape):
     probe = probe_counted(monkeypatch)
-    actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch, probe=probe)
+    actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch, probe=probe, shape=shape)
     record = probe_record(passes, probe)
     request.node.add_report_section('call', 'counted probe', record)  # kept whole beside the failure, always
+    if shape == 'live':
+        task = claude._Reader(refresh.record).background.tasks.get(RESTART_CALL)
+        if (task is None or task.phase != 'unknown' or not task.invalid
+                or tuple(task.evidence_errors) != claude_restart.NOTICE_INVALIDATION):
+            pytest.fail('the live shape does not hold the settled task in phase unknown with the one invalidation the '
+                        'real settlement requires\n' + record, pytrace=False)
     if [kind for kind, _ in passes] != ['ordinary', 'settled']:
         pytest.fail('not the ordinary pass then the settled pass\n' + record, pytrace=False)
     if passes[0][1] is None or not claude_restart.notice_refusal(passes[0][1]):
