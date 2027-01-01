@@ -1252,8 +1252,20 @@ def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ende
     actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch, probe=probe, shape=shape)
     record = probe_record(passes, probe)
     request.node.add_report_section('call', 'counted probe', record)  # kept whole beside the failure, always
+    # The launch scope the reader proves before any restart pair applies, read as it reads it: stable across two
+    # readings, the resumed launch of this very record, and at least two joins. No stand-in for the boundary.
+    from quarterdeck.harness import claude_watch
+    reader = claude._Reader(refresh.record)
+
+    def joined():
+        return (claude_watch.joined_launches(reader.record, reader.binding, 'bash-restart') if reader.binding.key
+                else claude_watch.joined_launches(reader.record))
+    scope = joined()
+    if scope is None or scope[0]['resume'] != reader.record.stem or len(scope[1]) < 2 or joined() != scope:
+        pytest.fail('the launch scope is not the resumed launch of this record with two joins\n' + record,
+                    pytrace=False)
     if shape == 'live':
-        task = claude._Reader(refresh.record).background.tasks.get(RESTART_CALL)
+        task = reader.background.tasks.get(RESTART_CALL)
         if (task is None or task.phase != 'unknown' or not task.invalid
                 or tuple(task.evidence_errors) != claude_restart.NOTICE_INVALIDATION):
             pytest.fail('the live shape does not hold the settled task in phase unknown with the one invalidation the '
