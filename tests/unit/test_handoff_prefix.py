@@ -744,6 +744,53 @@ def test_a_snapshot_not_of_the_checkpoint_shape_is_not_read(person, monkeypatch,
     assert cut(person, launch, history, boot, monkeypatch) == (history[0][0], boot)
 
 
+def checkpoint_variants():
+    """The exact empty checkpoint and its near misses, one change each: every key taken away, one added, and each
+    value changed to another type or an equal-looking one. VALUE is the snapshot's time of each."""
+    def each(value):
+        exact = checkpoint(value)
+        yield 'exact', exact
+        for key in list(exact):
+            yield f'without {key}', {k: v for k, v in exact.items() if k != key}
+        yield 'with sessionId', dict(exact, sessionId='synthetic-session')
+        yield 'with a top-level time', dict(exact, timestamp=value)
+        for name, changed in (('another type', 'file-history-update'), ('type as a list', ['file-history-snapshot'])):
+            yield name, dict(exact, type=changed)
+        for update in (True, None, 0, 'false'):
+            yield f'isSnapshotUpdate {update!r}', dict(exact, isSnapshotUpdate=update)
+        for name, snapshot in (('snapshot a list', [exact['snapshot']]), ('snapshot null', None)):
+            yield name, dict(exact, snapshot=snapshot)
+        for key in list(exact['snapshot']):
+            yield f'snapshot without {key}', dict(exact, snapshot={k: v for k, v in exact['snapshot'].items()
+                                                                   if k != key})
+        yield 'snapshot with an extra key', dict(exact, snapshot=dict(exact['snapshot'], extra=True))
+        yield 'snapshot of another message', dict(exact, snapshot=dict(exact['snapshot'], messageId='synthetic-other'))
+        yield 'row message not a string', dict(exact, messageId=7, snapshot=dict(exact['snapshot'], messageId=7))
+        for backups in ({'synthetic.txt': {}}, [], None):
+            yield f'backups {backups!r}', dict(exact, snapshot=dict(exact['snapshot'], trackedFileBackups=backups))
+    return each
+
+
+@pytest.mark.parametrize('name', [name for name, _ in checkpoint_variants()('x')])
+def test_the_cut_reads_a_checkpoint_exactly_where_the_reader_does(person, monkeypatch, name):
+    """Parity with claude_record.file_history_checkpoint: with an old, zoned snapshot time, the cut holds exactly on the
+    rows the reader reads as a checkpoint, and reads no time from any other. If the reader's shape ever widens and
+    the cut's does not, a row the reader dates would pass the cut unread: this fails instead."""
+    from quarterdeck.harness.claude_record import file_history_checkpoint
+
+    launch, history, boot = restarted(person)
+    old = after_start(launch, -3600)
+    row = dict(checkpoint_variants()(old))[name]
+    dated = file_history_checkpoint(json.loads(json.dumps(row))) is not None
+    # A top-level time, old like the snapshot's, holds on its own: that row says nothing of the shape.
+    holds_anyway = 'timestamp' in row
+    append(person, row)
+    kept = cut(person, launch, history, boot, monkeypatch) == (history[0][0], boot)
+    assert kept == (not dated and not holds_anyway), (name, dated)
+    if name == 'exact':
+        assert dated  # the set reaches the reader's own shape
+
+
 def test_every_placement_takes_its_row_s_own_time_but_an_exits_checkpoint(tmp_path):
     """The counted projection's placements, through the reader itself: each row carries an honest top-level time and
     an old nested 'timestamp'; every placement reads the top-level one. The one exception, which the cut reads too,
