@@ -13,6 +13,7 @@ from quarterdeck.harness.claude_eligibility import UNBOUND
 
 from .test_claude_handoff_turn_rows import forms, person  # noqa: F401 - the fixture, by its name
 from .test_handoff_prefix import append, restarted
+from .test_refresh_own_watch import refresh  # noqa: F401 - the fixture, by its name
 
 CALL, TASK = 'synthetic-shell-call', 'synthetic-shell'
 OTHER_CALL, OTHER_TASK = 'synthetic-other-call', 'synthetic-other'
@@ -199,3 +200,142 @@ def test_the_claude_restart_module_is_named_in_no_reader_set_and_in_both_closure
     assert all('harness/claude_restart.py' in release_sources.REHEARSAL_CLOSURE[program]
                for program in ('codex', 'claude'))
     assert claude_restart.NOTICE_INVALIDATION == ('unmeasured-or-conflicting-task-notification',)
+
+
+# -- end to end: the automatic counted start through the whole refresh route ---------------------------------------
+# The route is the counted tests' own (test_counted_earlier_launches: the desk's shape, its history and census), with
+# one more shell of the launch before, left running, and the resumed launch's stopped notice of it. Only the proof's
+# verdict is stood in (a Settlement of this very record and launch): the proof itself is read on real prefixes above.
+
+RESTART_CALL = 'toolu_RestartShell'
+
+
+def restart_shape():
+    from .test_counted_earlier_launches import WATCH, WRAPPER, rearm, turn
+    from .test_refresh_own_watch import remote_event
+
+    def edit(rows):
+        rearm(rows)
+        notice = forms.row('user', -4.93, forms.NEW, uuid='restart-notice', parentUuid=None,
+                           message=dict(role='user', content=notice_text(RESTART_CALL, 'taskrestartshell')),
+                           origin=dict(kind='task-notification'), rowSource='harness', promptSource='system',
+                           queueSkipAttachments=True, queueTranscriptOnly=True, promptId='synthetic-restart-prompt')
+        earlier = [*turn('OldWatchOne', -50, WATCH), *turn('WrapperOne', -45, WRAPPER),
+                   *turn('RestartShell', -25, WRAPPER), *turn('WrapperTwo', -20, WRAPPER),
+                   *turn('OldWatchTwo', -15, WATCH),
+                   forms.queue('enqueue', -4.95), forms.queue('dequeue', -4.94), notice,
+                   *turn('WrapperNow', -4.8, WRAPPER)]
+        rows[:0] = [remote_event(mixed=True), *earlier]
+    return edit
+
+
+def stand_in_proof(monkeypatch, verdicts):
+    """The proof's verdict, one per call, from VERDICTS (True: a Settlement of the record and launch as they stand)."""
+    calls = []
+
+    def settle(seat, launched, record, binding):
+        calls.append(record)
+        if not verdicts[min(len(calls), len(verdicts)) - 1]:
+            return None
+        return claude_restart.Settlement(frozenset({(0, RESTART_CALL)}), claude_restart._identity(record),
+                                         claude_restart._launch(launched), forms.AT, 1)
+
+    monkeypatch.setattr(claude_restart, 'settle', settle)
+    return calls
+
+
+def counted(refresh, monkeypatch, **options):  # noqa: F811 - the fixture is passed in
+    from .test_counted_earlier_launches import prepared
+    prepared(refresh, monkeypatch)
+    return refresh('armed', watched_request=True, edit=restart_shape(), act_as='desk', reason='compactions', count=2,
+                   **options)
+
+
+def words(*texts):
+    return sum(str(text).count(claude_restart.WORDS) for text in texts)
+
+
+SHIP = pytest.mark.parametrize('refresh', ['ship'], indirect=True)
+
+
+@SHIP
+def test_the_counted_start_goes_ahead_on_the_settled_notice_and_says_so_once(refresh, monkeypatch):  # noqa: F811
+    from quarterdeck import handoff_refresh
+    calls = stand_in_proof(monkeypatch, [True])
+    answer, use, staged, status, confirmed, notices = counted(refresh, monkeypatch)
+    assert answer.startswith('quill started fresh'), answer
+    assert answer.splitlines()[0] == handoff_refresh.started_line('quill', refresh.order.id)  # cli.py reads it whole
+    assert use['phase'] != 'refused' and len(staged) == 1 and len(calls) >= 2  # the first check and the final one
+    assert words(answer) == 1 and words(use['notices'][-1]) == 1
+    assert words(*notices) == 1  # the desk's after-start notice alone; its before-start notice says nothing of it
+    assert words(*use['notices'][:-1]) == 0
+
+
+@SHIP
+def test_without_the_settlement_the_notice_holds_the_counted_start(refresh, monkeypatch):  # noqa: F811
+    stand_in_proof(monkeypatch, [False])
+    answer, use, staged, _, _, notices = counted(refresh, monkeypatch)
+    assert not answer.startswith('quill started fresh') and not staged, answer
+    assert words(answer, *notices, *use['notices']) == 0
+
+
+@SHIP
+def test_a_final_recheck_the_settlement_fails_starts_nothing_and_says_nothing(refresh, monkeypatch):  # noqa: F811
+    verdicts = [True]
+    stand_in_proof(monkeypatch, verdicts)
+    answer, use, staged, _, _, notices = counted(refresh, monkeypatch, before_recheck=lambda: verdicts.append(False))
+    assert not answer.startswith('quill started fresh') and not staged, answer
+    assert words(answer, *notices, *use['notices']) == 0
+
+
+# -- end to end: the queued selection through its final recheck -----------------------------------------------------
+# Service.select on the ordinary stand-in service (test_idle_proof_ordinary.service_case), its seat's failover_to
+# following Seat.failover_to's own order: with recheck, one ready() under the transition and one at the last step
+# before retirement (_final_down_binding); without, one ready().
+
+def selection(tmp_path, monkeypatch, answers):
+    from .test_idle_proof_ordinary import completed, service_case
+    service, seat, moved = service_case(tmp_path, monkeypatch, completed())
+    reported, rechecks, found = [], [], claude_restart.Settlement(frozenset({(0, CALL)}), (), (), forms.AT, 1)
+    service.store = SimpleNamespace(new=lambda kind, sender, to, body, **_: reported.append(body))
+
+    def ready():
+        answer = answers[min(ready.calls, len(answers) - 1)]
+        ready.calls += 1
+        ready.settled = found if answer == 'settled' else None
+        return found if answer == 'settled' else answer == 'plain'
+    ready.calls, ready.settled = 0, None
+
+    def failover_to(pool, ready=None, recheck=False):
+        rechecks.append(recheck)
+        if ready is not None and not ready():
+            return None
+        if recheck and not ready():  # Seat._final_down_binding: _MoveChanged
+            return None
+        moved.append(pool)
+        return 'synthetic move proof'
+
+    seat.failover_to = failover_to
+    return service.select(seat, 'pool-oak', ready=ready), reported, rechecks, moved
+
+
+def test_a_settled_selection_asks_the_final_recheck_and_says_so_once(tmp_path, monkeypatch):
+    answer, reported, rechecks, moved = selection(tmp_path, monkeypatch, ['settled'])
+    assert moved == ['pool-oak'] and rechecks == [True]
+    assert words(answer) == 1 and words(*reported) == 1
+    assert answer.splitlines()[0].startswith('seat-fern moved to pool-oak from pool-willow')
+
+
+def test_a_failed_final_recheck_moves_nothing_and_says_nothing(tmp_path, monkeypatch):
+    answer, reported, rechecks, moved = selection(tmp_path, monkeypatch, ['settled', 'settled', 'held'])
+    assert answer is None and moved == [] and rechecks == [True] and reported == []
+
+
+def test_a_final_admission_without_the_settlement_carries_no_words(tmp_path, monkeypatch):
+    answer, reported, rechecks, moved = selection(tmp_path, monkeypatch, ['settled', 'settled', 'plain'])
+    assert moved == ['pool-oak'] and words(answer, *reported) == 0
+
+
+def test_an_ordinary_selection_is_unchanged(tmp_path, monkeypatch):
+    answer, reported, rechecks, moved = selection(tmp_path, monkeypatch, ['plain'])
+    assert moved == ['pool-oak'] and rechecks == [False] and words(answer, *reported) == 0
