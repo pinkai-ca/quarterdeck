@@ -2575,7 +2575,10 @@ class Service:
         except FileNotFoundError:
             answered = False
         if restarted and not answered and 'terminal' not in meta:
-            meta.update(terminal=request_queue.RESTART_SETTLEMENT, settlement='service-restarted')
+            from . import queued_subscription
+            proof = (queued_subscription.outcome(self, path, data, meta) if 'counted_move' in meta
+                     else request_queue.RESTART_SETTLEMENT)
+            meta.update(terminal=proof, settlement='service-restarted')
             request_queue.save_metadata(path, meta)  # the intent precedes the answer and retirement
         if 'terminal' in meta:
             proof = meta['terminal']
@@ -2690,7 +2693,18 @@ class Service:
                     if kinds is not None and data['kind'] in request_queue.INTERACTIVE and self.quick_act_started:
                         self.quick_deferred_acts[path] = data['seat']
                         continue  # recheck authority and same-seat order next slice, before claiming
-                    if (kinds is not None
+                    from . import queued_subscription
+                    if data['kind'] == 'select' and 'counted_move' in meta:
+                        if claimed:
+                            try:
+                                queued_subscription.finish(self, path, data, meta)
+                            except (OSError, ValueError, TypeError, ShipError):
+                                raise request_queue.RequestHold('terminal', 'subscription outcome held') from None
+                        continue  # never dispatch a move already taken by a counted start
+                    selection = queued_subscription.pair(self, path, data, meta)
+                    if selection is not None and selection.path == path:
+                        continue  # the following counted request decides the two together
+                    if (kinds is not None and selection is None
                             and (data['kind'] in ('refresh', 'relaunch', 'press', 'type', *request_queue.STALL_KINDS)
                                  or data['kind'] == 'submit' and data.get('seat') in self.quick_deferred_acts.values())
                             and (ahead := request_queue.earlier_waiting(self.runtime, path, data))):
@@ -2737,7 +2751,8 @@ class Service:
                             self.quick_act_started = True
                         if first_dispatch:
                             request_queue.act_timing(path, data['kind'], 'dispatched')
-                        answer = self.answer(data)
+                        with queued_subscription.dispatch(selection):
+                            answer = self.answer(data)
                     except request_queue.RequestHold:
                         raise
                     except SelectionError as error:
@@ -3751,8 +3766,10 @@ class Service:
                         self.request_wait = ('turn-open', 'its counted handoff turn has not ended')
                     return None
                 runtime = seat.ship.runtime
-                _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), seat, order.id, Store(runtime),
-                                               acting=acting)
+                from . import queued_subscription
+                with queued_subscription.counted(seat, acting.request, order.id):
+                    _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), seat, order.id, Store(runtime),
+                                                   acting=acting)
                 if why is not None:
                     from . import refresh_attempts
                     if refresh_attempts.counted(metadata):
@@ -4204,7 +4221,7 @@ class Service:
             count_only = False
             try:
                 try:  # the pass's short wait for its post; once owned, its fresh start waits for no post
-                    compaction.tick(seat, store=self.store)
+                    compaction.tick(seat, store=self.store, service=self)
                 except DeskBusy as busy:
                     start, count, until, was_expired = previous.get(seat.name, (None, 0, None, False))
                     if start != busy.start:
@@ -4240,7 +4257,7 @@ class Service:
             if not requested_start.eligible(seat) and not requested_start.path(self.runtime, seat.name).exists():
                 continue
             try:
-                filing = requested_start.step(seat, self.store)
+                filing = requested_start.step(seat, self.store, service=self)
                 if filing is not None:
                     requested_start.file(seat, *filing)
                 break_alert.requested(self, seat)

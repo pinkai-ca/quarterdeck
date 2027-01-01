@@ -2239,7 +2239,12 @@ def obstruction(seat, data, record, reading, *, own=None, keep=None):
         return f'queue unknown: {state.queue_error}; automatic fresh held'
     if recovery.held(seat) or pending.active(seat):
         return 'recovery or delivery uncertainty; automatic fresh held'
-    if lifecycle_pending(seat.ship.runtime, seat.name):
+    selection = getattr(seat, '_queued_subscription', None)
+    if selection is not None:
+        selection.check(seat)
+        if not counted():
+            return 'subscription change requires a counted handoff; automatic fresh held'
+    if lifecycle_reading(seat.ship.runtime, seat.name, selection=selection):
         return 'explicit lifecycle request pending or uncertain; automatic fresh held'
     if reason := refresh_hold(seat, own=own):
         return reason
@@ -2735,15 +2740,18 @@ def refresh_hold(seat, *, own=None) -> str | None:
     return None
 
 
-def lifecycle_reading(runtime, name, kinds=None, *, excluding=None):
+def lifecycle_reading(runtime, name, kinds=None, *, excluding=None, selection=None):
     """One reading of request routing metadata under the same lock as control publication: None, 'pending' for a
     readable request that could change the seat, or 'unreadable' for a request that cannot be read, whichever the
     scan meets first, as lifecycle_pending always stopped. ``excluding`` is the queued request of the act that asks,
-    whose own file and claim are not another request."""
+    whose own file and claim are not another request. A checked subscription selection excludes only its
+    exact unclaimed payload. Its claim would mean the move may already have begun."""
     from .servicectl import LIFECYCLE_REQUESTS
     kinds = LIFECYCLE_REQUESTS if kinds is None else kinds
     folder = runtime / 'requests'
     for request in [*folder.glob('*.json'), *folder.glob('*.claimed')]:
+        if selection is not None and request == selection.path:
+            continue  # exact unclaimed payload paired with this counted start, never its .claimed file
         if excluding is not None and request.with_suffix('.json') == excluding.with_suffix('.json'):
             continue
         try:
@@ -2810,7 +2818,7 @@ def _desk_busy(seat, data):
 
 
 @resting_failover.reading_pass()
-def tick(seat, *, store=None):
+def tick(seat, *, store=None, service=None):
     from . import ship_locks
     from .seat import BusyHeld, FreshPreflight, TransitionBusy
     runtime = seat.ship.runtime
@@ -2961,6 +2969,9 @@ def tick(seat, *, store=None):
                 except TransitionBusy:  # before any effect: nothing noticed, claimed or ended
                     raise BusyHeld('fresh start', 'fresh start') from None
                 data = load(runtime, seat.name)
+                from . import queued_subscription
+                selection = rollout.enter_context(queued_subscription.automatic(
+                    service, seat, _request(seat.name, data)))
                 kept = {}
                 reason, observation = gate(data, keep=kept)
                 if reason and wait_again(seat, data, reason):
@@ -3042,7 +3053,7 @@ def tick(seat, *, store=None):
                 seat._retirement_attempted = False
                 try:
                     # A stop waits out the down and up.
-                    with relaunch_intent.section(None, seat, 'compaction', resume=False):
+                    with relaunch_intent.section(None, seat, 'compaction', resume=False), ExitStack() as routing:
                         # A knowable refusal here, including the pool the launch would accept, is the same preflight.
                         # Once retirement may have started, the transition stays and the reading is unknown.
                         try:
@@ -3051,21 +3062,21 @@ def tick(seat, *, store=None):
                                 seat._accept_pool()
                             except ShipError as error:
                                 raise FreshPreflight(str(error)) from error
-                            # No controller records a destination. The scope is this act's, and it unwinds with
-                            # the block.
                             from . import subscription_break
-                            returning = subscription_break.home(seat)
+                            returning = None if selection else subscription_break.home(seat)
                             if returning is subscription_break.MISSING:
                                 raise FreshPreflight(returning.reason)
-                            if returning:
-                                with subscription_break.fresh_return(seat, returning) as pool:
-                                    try:
-                                        selected = seat.declaration.for_pool(pool)
-                                        seat._accept_pool(selected, seat.ship.pool(pool))
-                                    except ShipError as error:
-                                        raise FreshPreflight(str(error)) from error
-                                    with seat._scoped_destination(resume=False, pool=pool, harness=selected.harness):
-                                        seat._relaunch_down()
+                            if selection or returning:
+                                pool = routing.enter_context(selection.choosing(seat) if selection else
+                                                             subscription_break.fresh_return(seat, returning))
+                                try:
+                                    selected = seat.declaration.for_pool(pool)
+                                    seat._accept_pool(selected, seat.ship.pool(pool))
+                                    relaunch_intent.record_destination(seat, False, pool=pool, harness=selected.harness)
+                                except ShipError as error:
+                                    raise FreshPreflight(str(error)) from error
+                                with seat._scoped_destination(resume=False, pool=pool, harness=selected.harness):
+                                    seat._relaunch_down()
                             else:
                                 with seat._scoped_destination(resume=False):
                                     seat._relaunch_down()
@@ -3077,7 +3088,7 @@ def tick(seat, *, store=None):
                             return
                         if refused_relaunch := seat.relaunch_refused():
                             raise ShipError(refused_relaunch)
-                        if returning:
+                        if selection or returning:
                             with seat._starting_on(pool):
                                 seat._up(resume=False)
                         else:

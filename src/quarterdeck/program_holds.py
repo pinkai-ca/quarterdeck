@@ -80,9 +80,9 @@ def explicit_for(seat):
     return _EXPLICIT.get() is seat or lifecycle.explicit_wait() > 0
 
 
-def policy(seat, *, now=None, source=_LIVE):
+def policy(seat, *, now=None, source=_LIVE, automatic=False):
     runtime = getattr(getattr(seat, 'ship', None), 'runtime', None)
-    if runtime is None or explicit_for(seat):
+    if runtime is None or (not automatic and explicit_for(seat)):
         return Policy(Hold('absent'))
     hold = read(runtime, seat.name, now=now)
     if hold.restricts and source is _LIVE:

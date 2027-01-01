@@ -73,6 +73,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `providers.py` | normalizes declared companies and builds public identity metadata |
 | `quota.py` | quota walls and the usage refresh |
 | `subscription_choice.py` | rank eligible subscriptions by program and week end for routing and status |
+| `queued_subscription.py` | bind a queued subscription to one counted fresh start and settle it from the launch decision |
 | `subscription_break.py` | verify a current handoff and worker closing report before changing programs |
 | `spent_request.py` | bind an unanswered ship handoff request to one spent launch and close it after retirement, including recovery |
 | `spent_work.py` | check test slot ownership and the launch process tree before a spent crew seat moves without a current handoff |

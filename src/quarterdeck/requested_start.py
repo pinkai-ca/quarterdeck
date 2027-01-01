@@ -231,7 +231,9 @@ def hold(seat, order, record, reading, *, displaced=False):
     if pending.active(seat):
         return DELIVERY_ACTIVE
     # lifecycle_pending is exactly this single reading tested against None.
-    if (lifecycle := compaction.lifecycle_reading(seat.ship.runtime, seat.name)) is not None:
+    selection = getattr(seat, '_queued_subscription', None)
+    lifecycle = compaction.lifecycle_reading(seat.ship.runtime, seat.name, selection=selection)
+    if lifecycle is not None:
         return LIFECYCLE_PENDING if lifecycle == 'pending' else LIFECYCLE_UNREADABLE
     if reason := compaction.refresh_hold(seat):
         if reason == compaction.REFRESH_PENDING:
@@ -448,7 +450,7 @@ def _tell(data, *, order, report, handoff, issuer, outcome, word):
     data['told'] = dict(request=order, report=report, handoff=handoff, issuer=issuer, outcome=outcome, word=word)
 
 
-def step(seat, store, *, now=None):
+def step(seat, store, *, now=None, service=None):
     """One look, on the service pass. Returns (order id, act name) for the caller to file after this returns, or None.
 
     Under the seat's post: a filed act's outcome is read (and told once); otherwise its newest systems request is
@@ -534,7 +536,12 @@ def step(seat, store, *, now=None):
             _tell(data, handoff=handoff.id, outcome='refused', word=lapse_why, **common)
             save(runtime, seat.name, data)
             return None
-        if (held := hold(seat, order, record, reading, displaced=displaced)) is not None:
+        from . import queued_subscription
+        # The request is filed after this admission. Dispatch must independently
+        # prove the pair from the published queue before taking either request.
+        with queued_subscription.automatic(service, seat, order):
+            held = hold(seat, order, record, reading, displaced=displaced)
+        if held is not None:
             data['decided'] = dict(request=order.id, outcome='refused')
             word = held if held in FIXED_WORDS else compaction.fixed_word(held)
             _tell(data, handoff=handoff.id, outcome='refused', word=word, **common)

@@ -57,16 +57,19 @@ def ranked(book, seat, names, is_open, *, now=None):
     return Choice(None, 'no eligible subscription with known room')
 
 
-def preferred(book, seat, *, current_program=False, now=None):
+def preferred(book, seat, *, current_program=False, within=None, automatic=False, now=None):
     """What the cached readings support. A missing reading is never a destination."""
     now = now or datetime.now(timezone.utc)
-    policy = program_holds.policy(seat, now=now)
+    # An explicit fresh start can carry a queued choice. The automatic ranking
+    # within it must still observe any hold on changing programs.
+    policy = program_holds.policy(seat, now=now, automatic=automatic)
     names = quota.subscriptions(seat)
     source = seat.pool.name
     if source not in names:
         return Choice(None, 'current pool is not a declared subscription')
     excluded = signed_out.remembered(seat, strict=True)
     candidates = [name for name in names if policy.permits(seat, name) and name not in excluded
+                  and (within is None or program(seat, name) == within)
                   and (not current_program or program(seat, name) == seat.spec.harness)]
     if book is None:
         return Choice(None, 'usage unavailable')

@@ -651,7 +651,11 @@ def lifecycle_hold(seat, *, acting=None, published=(), takeover=None) -> str | N
 
     def requests():
         # One reading, as before; an inventory that cannot be read also says so, after the same words.
-        reading = compaction.lifecycle_reading(runtime, name, excluding=own)
+        selection = getattr(seat, '_queued_subscription', None)
+        if selection is not None:
+            selection.check(seat)
+        reading = compaction.lifecycle_reading(runtime, name, excluding=own,
+                                               selection=selection)
         return reading is not None and ('a request that could change it is pending, or a request cannot be read'
                                         + (' (request inventory unreadable)' if reading == 'unreadable' else ''))
     return (recovery.held(seat) or ((write_bound.path(runtime, name).exists()
@@ -2777,7 +2781,9 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None, 
     token = _STEPS.set(steps)
     outcome = 'error'
     try:
-        with post.limit_label(label):
+        from . import queued_subscription
+        path = getattr(acting, 'request', None) or getattr(service, 'request_path', None)
+        with post.limit_label(label), queued_subscription.counted(seat, path, order_id):
             answer = _claimed_act(service, seat, store, desk, name, order_id, reason, count=count, acting=acting,
                                   explicit_start=explicit_start, requested=requested)
         outcome = next((kind for kind in ('refused', 'failed', 'unknown') if answer.startswith(kind + ':')), 'started')

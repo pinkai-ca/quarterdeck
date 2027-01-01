@@ -2682,6 +2682,9 @@ class Seat:
         if interpreter is not None and command is not None:
             from . import launch_stages
             launch_stages.record(self, pane, launched, interpreter, command)  # before its gate's 'go'
+        selection = getattr(self, '_queued_subscription', None)
+        if selection is not None:
+            selection.before_go(self, attempt, launched, own)
         made = attempt.decide(start_attempt.GO, dict(launch=own, pane=pane.id, pid=pane.pid, start=launched.start,
                                                       at=launched.at, boot=start_attempt.boot_id()))
         if made['word'] != start_attempt.GO:
@@ -3928,6 +3931,10 @@ class Seat:
         from .recovery import require_clear
         require_clear(self)
         self._admit_transition()
+        selection = getattr(self, '_queued_subscription', None)
+        if selection is not None:
+            with selection.choosing(self) as pool:
+                return self._fresh_on_pool(pool)
         from . import subscription_break
         returning = subscription_break.home(self)
         if returning is subscription_break.MISSING:
