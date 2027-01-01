@@ -1066,7 +1066,9 @@ def same_posting(seat, handoff, evidence, *, read_only=False) -> bool | None:
     as stale. A missing file id is not filled in from the file now on disk. A seat that is down has no live
     join; the publication's own record is read only when that file's identity is still the one it recorded.
     The identity is read again after the record, as ``check`` does, and a change across that read is None.
-    READ_ONLY reads only an already-pinned join (Seat.lookup_record), discovering and publishing none."""
+    READ_ONLY is the evidence keeper's reading (retry_standing), never the stop's: it reads only an already-pinned
+    join (Seat.lookup_record), discovering and publishing none, and a seat with no pinned join is None; and it judges
+    the state by _kept_posting, where only positive evidence of a later turn or another disqualifier is False."""
     if not isinstance(evidence, dict):
         return None
     posting = evidence.get('turn')
@@ -1082,6 +1084,8 @@ def same_posting(seat, handoff, evidence, *, read_only=False) -> bool | None:
         if not post.Store(seat.ship.runtime).is_open(handoff):
             return False
         record = seat.lookup_record() if read_only else seat.record()
+        if record is None and read_only:
+            return None  # no pinned join: unknown, never read through the publication's own path
         if record is None:
             candidate = Path(record_name)
             if list(_identity(candidate)[:2]) == list(file_id[:2]):
@@ -1099,6 +1103,8 @@ def same_posting(seat, handoff, evidence, *, read_only=False) -> bool | None:
         return False
     if state is None:
         return None
+    if read_only:
+        return _kept_posting(state, input_at, handoff)
     if state.turn_open is not False:
         return False
     try:
@@ -1109,6 +1115,28 @@ def same_posting(seat, handoff, evidence, *, read_only=False) -> bool | None:
         return False
     if any(turn.timed and turn.started is not None and turn.started > handoff.at for turn in state.completed_turns):
         return False
+    if state.failure is not None or getattr(state, 'error_hold', None):
+        return False
+    return True
+
+
+def _kept_posting(state, input_at, handoff) -> bool | None:
+    """same_posting's verdict for the evidence keeper: False only on positive evidence that the posting turn is over
+    for good, a later turn (an input after the posting turn's, or a timed turn begun after the handoff, whether it is
+    still open or closed) or a failure that ended it; True where the posting turn is proved closed last; None for
+    everything else, above all the posting turn itself still open, an open state the program could not read, a
+    missing input time, or an input time earlier than the posting turn's. The stop reads none of this."""
+    try:
+        posted = datetime.fromisoformat(input_at)
+    except ValueError:
+        return None
+    given = state.last_input_at
+    if given is not None and given > posted:
+        return False  # a later input: a later turn, open or closed
+    if any(turn.timed and turn.started is not None and turn.started > handoff.at for turn in state.completed_turns):
+        return False
+    if given is None or given != posted or state.turn_open is not False:
+        return None  # unread, or the posting turn itself still open: it may yet close as the handoff's own
     if state.failure is not None or getattr(state, 'error_hold', None):
         return False
     return True

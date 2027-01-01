@@ -35,12 +35,13 @@ def s(tmp_path, monkeypatch):
 
 
 def hold(s, request, *, state='holding', minutes=10, launch=None, until=None, handoff='ord-synthetic-handoff',
-         digest='0' * 64):
+         digest='0' * 64, turn=None):
     now = post.now()
     data = dict(version=delivery_hold.VERSION, seat='builder', request=request, handoff=handoff,
                 digest=digest, boot='synthetic-boot', at=now.isoformat(),
                 until=until or (now + timedelta(minutes=minutes)).isoformat(), state=state, owner='refresh',
-                operator='operator', launch=dict(launch or LAUNCH), used=[handoff], requests=[request])
+                operator='operator', launch=dict(launch or LAUNCH), used=[handoff], requests=[request],
+                **({} if turn is None else dict(turn=turn)))
     delivery_hold.save(s.runtime, 'builder', data)
 
 
@@ -193,18 +194,29 @@ def test_the_publications_own_launch_is_judged(s, monkeypatch):
     assert asked == [('builder', 'ord-synthetic-handoff')]
 
 
-# -- the real check, through a read that fails for a while and then recovers -------------------------------------
+# -- the real check, through reads that are uncertain for a while, then current, then stale --------------------
 
 def real_check(s, monkeypatch):
-    """A refused first try's expired hold on a real handoff, judged by handoff_refresh.retry_standing itself; only
-    the record's reading (same_posting) is stood in, as the state it reads."""
+    """A refused first try's expired hold on a real handoff, judged by handoff_refresh.retry_standing and the real
+    same_posting. The seat's record is a real file pinned by its join; only the program's reading of it is stood in,
+    as the synthetic state it gives. The publishing lookup (Seat.record) is counted, and must never be made."""
     (request, _), _, companions = printed(s)
     handoff = s.store.new('order', 'builder', 'builder', 'Synthetic handoff.', re=request.id)
-    hold(s, request.id, state='expired', handoff=handoff.id, digest=delivery_hold.digest(handoff))
-    state = dict(launch=True, store=True, posting=True, calls=[])
+    record = s.runtime / 'seats' / 'builder' / 'synthetic-record.jsonl'
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text('{}\n')
+    info = record.stat()
+    posted = handoff.at - timedelta(seconds=1)
+    hold(s, request.id, state='expired', handoff=handoff.id, digest=delivery_hold.digest(handoff),
+         turn=dict(record=str(record), file=[info.st_dev, info.st_ino], turn='synthetic-turn',
+                   input_at=posted.isoformat(), conversation='synthetic-conversation', start='synthetic-start'))
+    state = dict(launch=True, store=True, pinned=record, record=record, reading=None, publishing=[])
     launched = SimpleNamespace(pane=LAUNCH['pane'], pid=LAUNCH['pid'], at=LAUNCH['at'])
     seat = SimpleNamespace(name='builder', ship=SimpleNamespace(runtime=s.runtime),
-                           launched=lambda: launched if state['launch'] else None, lookup_record=lambda: None)
+                           launched=lambda: launched if state['launch'] else None,
+                           lookup_record=lambda: state['pinned'],
+                           record=lambda: state['publishing'].append('record') or record,
+                           harness=SimpleNamespace(read=lambda path: (state['reading'], ())))
     s.seat = lambda name: seat
     get = post.Store.get
 
@@ -213,41 +225,68 @@ def real_check(s, monkeypatch):
             raise ShipError('synthetic transient read failure')
         return get(store, identifier)
 
-    def posting(*args, **options):
-        state['calls'].append(options)
-        return state['posting']
-
     monkeypatch.setattr(post.Store, 'get', reading)
-    monkeypatch.setattr(handoff_refresh, 'same_posting', posting)
-    return seat, handoff, companions, state
+    return seat, handoff, companions, state, posted
 
 
-@pytest.mark.parametrize('failure', ['handoff', 'launch', 'record'])
-def test_the_real_check_keeps_the_print_through_a_transient_failure_and_recovers(s, monkeypatch, failure):
-    seat, handoff, companions, state = real_check(s, monkeypatch)
-    state[{'handoff': 'store', 'launch': 'launch', 'record': 'posting'}[failure]] = (None if failure == 'record'
-                                                                                    else False)
+def reads(turn_open, given, *, later=None, failure=None):
+    """A synthetic state as the program's reader gives it: its open turn, its last input, and a later timed turn."""
+    turns = () if later is None else (SimpleNamespace(timed=True, started=later, ended=None),)
+    return SimpleNamespace(turn_open=turn_open, last_input_at=given, completed_turns=turns, failure=failure)
+
+
+UNCERTAIN = ['handoff unreadable', 'launch missing', 'no pinned join', 'open state unread', 'no input time',
+             'posting turn still open', 'earlier input time']
+STALE = ['a later turn still open', 'a later turn closed', 'a later timed turn', 'the reply closed', 'a failure']
+
+
+@pytest.mark.parametrize('stale', STALE)
+@pytest.mark.parametrize('uncertain', UNCERTAIN)
+def test_the_real_check_keeps_the_print_while_uncertain_or_current_and_lets_it_go_once_stale(s, monkeypatch,
+                                                                                               uncertain, stale):
+    seat, handoff, companions, state, posted = real_check(s, monkeypatch)
+    state['reading'] = reads(False, posted)
+    if uncertain == 'handoff unreadable':
+        state['store'] = False
+    elif uncertain == 'launch missing':
+        state['launch'] = False
+    elif uncertain == 'no pinned join':
+        state['pinned'] = None
+    else:
+        state['reading'] = {'open state unread': reads(None, posted), 'no input time': reads(False, None),
+                            'posting turn still open': reads(True, posted),
+                            'earlier input time': reads(False, posted - timedelta(seconds=5))}[uncertain]
     assert handoff_refresh.retry_standing(seat, handoff.id) is None
     assert retirement.run(s) == dict(attempts=2, journals=0) and kept(companions), 'an uncertain read keeps it'
-    # The stop's own check reads the same failure as it always did: not current, or held.
-    if failure == 'record':
-        with pytest.raises(ShipError):
-            handoff_refresh.still_current(seat, handoff.id)
-    else:
-        assert handoff_refresh.still_current(seat, handoff.id) is False
 
-    state.update(launch=True, store=True, posting=True)  # recovered, and the reply still current
-    assert handoff_refresh.retry_standing(seat, handoff.id) is True
+    state.update(launch=True, store=True, pinned=state['record'], reading=reads(False, posted))  # recovered
+    assert handoff_refresh.retry_standing(seat, handoff.id) is True  # the posting turn closed last: current
     assert retirement.run(s) == dict(attempts=0, journals=0) and kept(companions)
-    assert state['calls'][-1] == dict(read_only=True), 'the keeper reads the record through its pinned join alone'
 
-    state['posting'] = False  # a later turn: the reply is stale
+    later = posted + timedelta(seconds=30)
+    if stale == 'the reply closed':
+        s.store.new('report', 'builder', 'builder', 'Done', re=handoff.id)
+    else:
+        state['reading'] = {'a later turn still open': reads(True, later), 'a later turn closed': reads(False, later),
+                            'a later timed turn': reads(False, posted, later=later),
+                            'a failure': reads(False, posted, failure='synthetic failure')}[stale]
     assert handoff_refresh.retry_standing(seat, handoff.id) is False
     assert retirement.run(s) == dict(attempts=0, journals=0, watch_evidence=2)
+    assert state['publishing'] == [], 'the keeper never makes the publishing lookup'
 
 
-def test_the_real_check_lets_a_closed_reply_or_another_launch_go(s, monkeypatch):
-    seat, handoff, companions, state = real_check(s, monkeypatch)
+@pytest.mark.parametrize('reading', ['open state unread', 'posting turn still open', 'no input time'])
+def test_the_stop_reads_the_same_states_as_it_always_did(s, monkeypatch, reading):
+    seat, handoff, _, state, posted = real_check(s, monkeypatch)
+    state['reading'] = {'open state unread': reads(None, posted), 'posting turn still open': reads(True, posted),
+                        'no input time': reads(False, None)}[reading]
+    assert handoff_refresh.still_current(seat, handoff.id) is False  # not current, as before
+    assert state['publishing'] == ['record'], 'the stop keeps its own lookup'
+
+
+def test_the_real_check_lets_another_launch_go(s, monkeypatch):
+    seat, handoff, companions, state, posted = real_check(s, monkeypatch)
+    state['reading'] = reads(False, posted)
     seat.launched = lambda: SimpleNamespace(pane=LAUNCH['pane'], pid=101, at=LAUNCH['at'])
     assert handoff_refresh.retry_standing(seat, handoff.id) is False  # proved: another launch than the publication's
     assert retirement.run(s) == dict(attempts=2, journals=0, watch_evidence=2)
