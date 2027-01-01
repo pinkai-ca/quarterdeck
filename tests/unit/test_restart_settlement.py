@@ -46,18 +46,26 @@ def transcript(seconds, call=CALL, task=TASK):
                      queueSkipAttachments=True, queueTranscriptOnly=True, promptId=f'synthetic-prompt-{seconds}')
 
 
-def killed(seconds, call=CALL, task=TASK, note=None):
-    """The earlier process's own killed notice of its task as it died, in a queue enqueue that carries its text (the
-    live shape, measured on the two legacy records)."""
-    return [forms.queue('enqueue', seconds, content=notice_text(call, task, 'killed', note))]
+def killed(seconds, call=CALL, task=TASK, note=None, dequeued=True):
+    """The earlier process's own killed notice of its task as it died, in a queue enqueue that carries its text, and
+    its dequeue (the live shape, read on the two legacy records). Without DEQUEUED, the enqueue is the process's last
+    row, as on one of them: the dequeue after the stopped enqueue is then the first after both."""
+    enqueue = forms.queue('enqueue', seconds, content=notice_text(call, task, 'killed', note))
+    return [enqueue, forms.queue('dequeue', seconds + .01)] if dequeued else [enqueue]
+
+
+def snapshot(seconds):
+    """An undated file-history-snapshot row, as the live records carry around the notice's queue rows."""
+    return dict(type='file-history-snapshot', messageId=f'synthetic-snapshot-{seconds}', isSnapshotUpdate=False)
 
 
 def stopped(seconds, call=CALL, task=TASK):
     """A resumed launch's stopped notice of a task the previous process left running, in its live shape: the stopped
-    enqueue that carries its text and the resume note, the content-less queue pair, the transcript-only row, the
-    turn's end."""
-    return [forms.queue('enqueue', seconds, content=notice_text(call, task)), forms.queue('enqueue', seconds + .005),
-            forms.queue('dequeue', seconds + .01), transcript(seconds + .02, call, task),
+    enqueue that carries its text and the resume note, a file-history-snapshot, its dequeue, the content-less queue
+    pair, another snapshot, the transcript-only row, the turn's end."""
+    return [forms.queue('enqueue', seconds, content=notice_text(call, task)), snapshot(seconds),
+            forms.queue('dequeue', seconds + .003), forms.queue('enqueue', seconds + .005),
+            forms.queue('dequeue', seconds + .01), snapshot(seconds + .01), transcript(seconds + .02, call, task),
             forms.row('system', seconds + 1, forms.NEW, subtype='turn_duration')]
 
 
@@ -89,16 +97,16 @@ def running(seconds, task=TASK):
                      attachment=dict(type='task_status', taskType='local_bash', taskId=task, status='running'))
 
 
-def world(person, monkeypatch, *, before=None, after=None, boot=True, oldest=False):  # noqa: F811
+def world(person, monkeypatch, *, before=None, after=None, boot=True, oldest=False, last=()):  # noqa: F811
     """Launch 30's task inside the prefix (an hour before the current launch, inside its window) with the process's
     own killed notice of it, launch 31 joined after the boot, then the rows after the cut: its stopped notice and an
     undated data-flow row naming the call, by default. With OLDEST, launch 29 is journaled two hours before launch 30
-    on the same record."""
+    on the same record. LAST is written at the very end of the prefix, as the earlier process's last rows."""
     from datetime import datetime, timedelta
     import json
 
     from quarterdeck import trusted_files
-    person.earlier = [*([*shell(-3600), *killed(-3590)] if before is None else before), *person.earlier]
+    person.earlier = [*([*shell(-3600), *killed(-3590)] if before is None else before), *person.earlier, *last]
     launch, history, booted = restarted(person)
     # restarted() journals the earlier launch without its program; a real line (provenance.launch_event) always names
     # it, and the reader's launch scope (claude_watch.joined_launches) reads it.
@@ -150,6 +158,14 @@ def test_the_one_form_both_consumers_take(person, monkeypatch):  # noqa: F811
 OLD_CALL, OLD_TASK = 'synthetic-old-call', 'synthetic-old'
 
 
+def test_a_killed_notice_that_is_the_earlier_processs_last_row_settles(person, monkeypatch):  # noqa: F811
+    """The other live form: the killed enqueue is the earlier process's last row, undequeued, and the one dequeue after
+    the resumed launch's stopped enqueue is the first after both."""
+    launch, _, _ = world(person, monkeypatch, before=shell(-3600), last=killed(-3590, dequeued=False))
+    found = settle(person, launch)
+    assert found is not None and found.pairs == frozenset({(0, CALL)})
+
+
 def test_a_stop_asked_of_the_task_inside_the_prefix_is_the_earlier_launchs_own(person, monkeypatch):  # noqa: F811
     launch, _, _ = world(person, monkeypatch, before=[*shell(-3600), *killed(-3590), *task_stop(-3585)])
     found = settle(person, launch)
@@ -191,7 +207,7 @@ def test_anything_else_holds(person, monkeypatch, case):  # noqa: F811
         boot = False
     elif case == 'second notice of it':
         first = stopped(1)
-        after = [*first[:4], first[3], first[4]]  # the same carrier twice at one time: a time never tells them apart
+        after = [*first[:7], first[6], first[7]]  # the transcript row twice at one time: a time never tells them apart
     elif case == 'a stop asked of it after the cut':
         after = [*stopped(1), *task_stop(3)]
     elif case == 'seen running after the cut':
