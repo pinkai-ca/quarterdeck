@@ -2,9 +2,11 @@
 still be running, since no process survives a boot, so the resumed launch's stopped notice of it is that task's end,
 not current work.
 
-Read only by the two consumers that may act on it, the subscription move (idle.move_reading) and the automatic
-counted decision (handoff_refresh.check, and there only after its decision on the ordinary reading refused on exactly
-that notice, in its fixed REFUSAL, and on the same launch and record), and only where the ordinary reading holds on
+Read only by the two consumers that may act on it, the subscription move (idle.move_reading) and the counted
+decision of a person's seat, automatic or the explicit counted fresh start on its counted posting under the same
+conditions (handoff_refresh.check, and there only after its decision on the ordinary reading refused on exactly that
+notice, in its fixed REFUSAL, and on the same launch and record; the explicit route's execution recheck reads the same
+settlement again, counted_reply.independent_hold), and only where the ordinary reading holds on
 exactly that notice (HOLD): never by a general reading, the status line or the accounting. It proves, with a
 disposable reading of its own and for every stopped notice of the record (all or none):
 
