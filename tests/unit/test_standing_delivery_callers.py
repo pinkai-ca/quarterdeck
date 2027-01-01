@@ -42,8 +42,8 @@ def test_every_direct_caller_is_standing_in_exactly_one_set():
     found = callers()
     assert len(found) == 43
     every = standing.FILES + standing.SERVICE_CHANGED + standing.CLAUDE_ONLY
-    assert found <= set(every) and len(set(every)) == len(every) == 80  # each in exactly one set
-    assert len(standing.FILES) == 71 and len(standing.SERVICE_CHANGED) == 3 and len(standing.CLAUDE_ONLY) == 6
+    assert found <= set(every) and len(set(every)) == len(every) == 83  # each in exactly one set
+    assert len(standing.FILES) == 74 and len(standing.SERVICE_CHANGED) == 3 and len(standing.CLAUDE_ONLY) == 6
     assert set(HELPER_OR_ALIAS) <= set(standing.FILES) | set(standing.SERVICE_CHANGED)  # ordinary, not Claude-only
     callers_group = standing.GROUPS['Delivery callers']
     assert list(standing.GROUPS)[-1] == 'Delivery callers' and len(callers_group) == 34

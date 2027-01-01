@@ -32,13 +32,19 @@ def receipt(selection):
 
 
 def test_canonical_groups_are_whole_existing_files_and_already_expanded_lists_are_stable():
-    assert len(set(standing.FILES)) == len(standing.FILES) == 71  # the 37 before (the callers' audit among them), then 34 delivery callers
+    assert len(set(standing.FILES)) == len(standing.FILES) == 74
     assert all(name.startswith('tests/') and name.endswith('.py') and (TOP / name).is_file()
                for name in standing.FILES)
     usual = standing.ordinary(TOP)  # FILES, and the slow callers where this checkout's service may have changed
     supplied = [OTHER, *reversed(usual)]
     assert select(*supplied)['targets'] == supplied
     assert select(OTHER)['targets'] == [OTHER, *usual]
+
+
+def test_an_unrelated_run_includes_subscription_moves_and_held_drops_once():
+    targets = select(OTHER)['targets']
+    for name in ('test_claude_plan_limit_turn', 'test_claude_unread_before_refusal', 'test_fresh_hold_success'):
+        assert targets.count(f'tests/unit/{name}.py') == 1
 
 
 def test_standing_node_becomes_one_whole_file_at_first_position_and_other_nodes_survive():

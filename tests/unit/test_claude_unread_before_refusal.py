@@ -20,14 +20,15 @@ The provider's wall is recorded in every shape.
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 
 import pytest
 
-from quarterdeck import idle, move_hold, watch
+from quarterdeck import idle, lifecycle, move_hold, post, quota, subscription_choice, watch
 from quarterdeck.door import Door
 from quarterdeck.harness import claude
+from quarterdeck.harness.limits import Usage
 from quarterdeck.service import LIMIT_REFUSED
 
 from tests.contract.test_claude_own_watch import AT, NEW, SESSION, row, tool, typed
@@ -236,8 +237,9 @@ def failover(service, seat, monkeypatch):
     """The real failover; the transition itself synthetic, after the supplied last-boundary ready() is asked."""
     moves, readies = [], []
 
-    def failover_to(target, *, ready=None, key_rule=False):
-        if ready is not None:
+    def failover_to(target, *, ready=None, key_rule=False, recheck=False):
+        assert recheck and ready is not None and not key_rule
+        for _ in range(2):  # Seat checks under the claim and again immediately before retirement
             readies.append(ready())
             if not readies[-1]:
                 return None
@@ -267,10 +269,58 @@ def test_the_wall_move_moves_the_controls_and_holds_every_unread_shape_visibly(r
     moves, readies = failover(service, seat, monkeypatch)
     if dimension is None:
         assert moves == ['second']
-        assert readies == ([True] if allowance is not None else []), 'an allowed move passes its own last boundary'
+        assert readies == [True, True], 'each move passes admission and its last boundary'
         return
     assert moves == readies == [] and seat.pool.name == 'first', 'nothing moves silently'
     shown(service, seat, REASON[dimension])
+
+
+@pytest.mark.parametrize('change', ['unchanged', 'lost refusal', 'new input', 'missing usage'])
+def test_the_limit_resume_needs_the_same_proof_at_retirement(running, monkeypatch, change, synthetic_disk_room):
+    service, seat = at_wall(running, monkeypatch, SHAPES['clean-after-work']())
+    launch = seat.launched()
+    monkeypatch.setattr(service, 'resumes_on', lambda *_: True)
+    assert idle.move_reading(seat).hold.dimension == 'turn-open'
+    assert service._wall_move_reading(seat) == (None, LIMIT_REFUSED)
+    assert not subscription_choice.at_limit(service, seat, 'second').ready(), 'no implicit idle exception'
+
+    checks, moves = [], []
+    wall = service._wall_move_reading
+
+    def observe(target):
+        result = wall(target)
+        if lifecycle.held_here(seat.ship.runtime, seat.name):
+            assert post.admission_owner(seat.ship.runtime, seat.name) is not None
+            checks.append(result)
+        return result
+
+    def transition(pool, *, key_rule):
+        # Inside Seat.failover_to, after its first check. Stand in for the stop and launch alone.
+        assert pool == 'second' and not key_rule and seat.launched() == launch
+        assert checks == [(None, LIMIT_REFUSED)]
+        if change == 'lost refusal':
+            monkeypatch.setattr(type(seat.harness), 'limit_refused_turn', lambda *_: None)
+        elif change == 'new input':
+            write(seat.record(), SHAPES['clean-after-work']() + [next_input()])
+        elif change == 'missing usage':
+            service.ledger.record_usage('second', Usage((), datetime.now(timezone.utc), 'reading unavailable'))
+            assert not quota.cached_open(seat.ship, service.ledger, 'second', seat)
+
+        seat._final_down_binding(launch)
+        moves.append(pool)
+        return 'synthetic move proof'
+
+    monkeypatch.setattr(service, '_wall_move_reading', observe)
+    monkeypatch.setattr(seat, '_failover_to', transition)
+    service._failover_seat(seat)
+    assert checks[0] == (None, LIMIT_REFUSED)
+    if change == 'unchanged':
+        assert checks == [(None, LIMIT_REFUSED)] * 2
+        assert moves == ['second']
+    else:
+        assert moves == [] and seat.launched() == launch and seat.pool.name == 'first'
+        if change == 'lost refusal':
+            assert len(checks) == 2 and checks[-1][1] is None
 
 
 @pytest.mark.parametrize('shape', HELD)

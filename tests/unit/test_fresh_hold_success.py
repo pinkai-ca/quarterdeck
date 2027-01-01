@@ -566,6 +566,15 @@ def test_the_counted_act_ends_its_hold_only_after_its_use_is_saved_done(crew, mo
 
 # -- the drop-held words, from the same facts --------------------------------------------------------------------------
 
+def file_scan(w):
+    """Complete one cooperative scan, even when its time budget runs out before the first drop."""
+    for _ in range(1000):
+        w.svc.file_drops()
+        if w.svc.drop_filer.steps is None:
+            return
+    pytest.fail('filing scan did not finish')
+
+
 def drop_events(w):
     try:
         lines = w.svc.log_path.read_text().splitlines()
@@ -592,7 +601,7 @@ def test_a_held_drop_says_the_start_has_succeeded_only_once_it_has(crew, when): 
         path.write_text(json.dumps(dict(json.loads(path.read_text()), handoff='ord-synthetic-other-handoff')))
     closing = w.store.prepare('report', w.seat.name, post.SHIP, 'Synthetic closure of its handoff', re=hand.id)
     post.write_drop(w.runtime, closing)
-    w.svc.file_drops()
+    file_scan(w)
     [stored] = (w.runtime / 'post' / 'drop-holds').glob('*.json')
     assert json.loads(stored.read_text())['reason'] == post.DROP_ADMISSION_REASON
     [event] = drop_events(w)
@@ -606,7 +615,7 @@ def test_a_held_drop_says_the_start_has_succeeded_only_once_it_has(crew, when): 
         assert event['reason'] == post.DROP_ADMISSION_REASON, 'before success the fixed reason, as ever'
         assert ("it would close the handoff reserved for the seat's fresh start; filed by itself after that start"
                 in line)
-    w.svc.file_drops()
+    file_scan(w)
     assert len(drop_events(w)) == 1, 'held and logged once'
 
 
@@ -634,6 +643,7 @@ def test_one_drop_held_event_reads_its_facts_once(crew, monkeypatch):  # noqa: F
     hand, _ = clearance(w, request)
     w.source[0].finish()
     compaction.tick(w.seat)
+    w.svc.drop_filer = post.FilingSlice(operations=1)  # force the yield before the seat's first drop
     readings = iter([True, False, False])
     calls = []
 
@@ -643,7 +653,7 @@ def test_one_drop_held_event_reads_its_facts_once(crew, monkeypatch):  # noqa: F
     monkeypatch.setattr(compaction, 'start_succeeded', once)
     closing = w.store.prepare('report', w.seat.name, post.SHIP, 'Synthetic closure of its handoff', re=hand.id)
     post.write_drop(w.runtime, closing)
-    w.svc.file_drops()
+    file_scan(w)
     [event] = drop_events(w)
     assert event['reason'] == post.drop_admission_words(w.runtime, w.seat.name, succeeded=True)
     assert calls == [w.seat.name], 'one reading for the event'
@@ -684,7 +694,7 @@ def test_a_succeeded_start_whose_hold_was_not_ended_is_still_told_as_succeeded(c
     assert compaction.load(w.runtime, w.seat.name)['transition'] is not None, 'the transition still pending'
     closing = w.store.prepare('report', w.seat.name, post.SHIP, 'Synthetic closure of its handoff', re=hand.id)
     post.write_drop(w.runtime, closing)
-    w.svc.file_drops()
+    file_scan(w)
     [event] = drop_events(w)
     [line] = post.drop_alarms(w.runtime, seats={w.seat.name})
     assert event['reason'] == post.drop_admission_words(w.runtime, w.seat.name, succeeded=True)

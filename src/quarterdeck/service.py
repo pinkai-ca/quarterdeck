@@ -5041,6 +5041,8 @@ class Service:
                 if (staged and staged['phase'] == 'failed' and staged.get('pool') == pool
                         and staged.get('failed_launch', staged.get('launch')) == compaction.launch_key(seat)):
                     raise FreshMoveFailed()  # retain the failed start's outcome until it is settled
+                if allowance == LIMIT_REFUSED and move.mode == 'limit' and not move.crossing:
+                    move.refusal = allowance
                 if move.ready():
                     move.apply()
                 else:

@@ -67,6 +67,11 @@ GROUPS = {
     'Ship selection': (
         'tests/unit/test_ship_selection.py',
     ),
+    'Subscription moves and held drops': (
+        'tests/unit/test_claude_plan_limit_turn.py',
+        'tests/unit/test_claude_unread_before_refusal.py',
+        'tests/unit/test_fresh_hold_success.py',
+    ),
     'Release qualification': (
         'tests/unit/test_claude_qualification.py',
     ),

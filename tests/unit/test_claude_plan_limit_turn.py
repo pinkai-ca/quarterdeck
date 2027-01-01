@@ -11,6 +11,7 @@ import pytest
 from quarterdeck import follow, handoff_refresh, idle, output_limit, post, provenance, quota, refusal, trusted_files, watch
 from quarterdeck.door import Door
 from quarterdeck.harness import claude, claude_background
+from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.harness.types import Screen
 from quarterdeck.seat import Launched, Seat
 from quarterdeck.service import Service
@@ -185,7 +186,11 @@ def running(tmp_path, monkeypatch):
     monkeypatch.setattr(Door, 'screen', lambda *_: Screen('', box='', working=False))
     monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=8))
     service = Service(ship, tmux)
-    monkeypatch.setattr(service, 'known_open', lambda *_: True)
+    # Both the initial choice and the final check need a current reading of the second subscription.
+    now = datetime.now(timezone.utc)
+    service.ledger.record_usage('second', Usage((Window('5h', 0.1, now + timedelta(hours=1)),
+                                                 Window('7d', 0.2, now + timedelta(days=2))), now))
+    assert quota.cached_open(ship, service.ledger, 'second', seat)
     try:
         yield service, seat, path
     finally:
@@ -236,6 +241,9 @@ def test_service_gates_use_the_record_end_before_acting(running, monkeypatch, op
     append(path, *prefix, terminal)
     act()
     expected.assert_called_once()
+    if operation == 'auto-pool':
+        assert move.call_args.args == ('second',)
+        assert move.call_args.kwargs['recheck'] is True
 
 
 def test_the_office_move_gate_holds_if_input_follows_the_limit(running, monkeypatch):

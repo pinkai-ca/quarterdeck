@@ -146,6 +146,7 @@ class Move:
     evidence: tuple | None = None
     hold: str | None = None
     crossing_proof: object = None
+    refusal: str | None = None
 
     @property
     def crossing(self):
@@ -212,9 +213,18 @@ class Move:
         # A routine switch cannot end a tool, even that watch.
         original = seat.harness.state(record)
         reading = idle.move_reading(seat)
-        if reading.hold is not None or original is None or original.open_tool:
+        if original is None or original.open_tool:
             return False
-        if isinstance(reading.witness, idle.InboxProof):
+        if self.refusal is not None:
+            # The provider ended this turn for a wall move alone. Accounting still shows it open.
+            # Prove that same exception again, even if a later reading now looks ordinarily idle.
+            if (self.mode != 'limit' or self.crossing or not reading.hold or reading.hold.dimension != 'turn-open'
+                    or original.active_tools or original.pending_tools != ()
+                    or service._wall_move_reading(seat) != (None, self.refusal)):
+                return False
+        elif reading.hold is not None:
+            return False
+        elif isinstance(reading.witness, idle.InboxProof):
             # Only the measured reread and a confirmed completion can resolve
             # bookkeeping doubt. Neither form of a still-running watch may move.
             if (reading.witness.form not in ('empty inbox tools', 'completed watch')
