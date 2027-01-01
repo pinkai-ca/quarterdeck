@@ -18,12 +18,14 @@ _SETTLED = {'delivered', 'launch', 'watch', 'withheld', 'cancelled', 'abandoned'
             'not-in-closed-record', 'replied', 'carried'}
 
 
-def delivery_hold_reason(service, seat, launch, *, handoff=None):
+def delivery_hold_reason(service, seat, launch, *, handoff=None, require_publication=False):
     runtime = seat.ship.runtime
     # An acknowledgement does not settle an in-flight paste. Only the ordinary
     # reconciliation owners retire a journal or change an attempt result.
     with post.reading_pass(store=service.store, attempts=service.attempts, fresh=True):
         held = delivery_hold.active(runtime, service.store, seat.name, now=post.now())
+        if require_publication and not held:
+            return 'handoff changed during the move'
         if held and (not handoff or delivery_hold.published_reply(held) != handoff):
             return 'handoff delivery held'
         if pending.active(seat):
@@ -117,6 +119,7 @@ class Move:
             return 'requested pool is not the next eligible destination'
         if self.target is not None and self.target != chosen:
             return 'eligible destination changed'
+        handoff = self.handoff
         if quota.between_subscriptions(seat, chosen):
             from . import subscription_break, subscription_choice
             automatic = self.requested is None
@@ -138,16 +141,17 @@ class Move:
                     handoff = subscription_break.current(seat, expected=expected, limit_reading=(state, turns))
                     if not handoff:
                         return 'a current handoff is required to change programs'
-                    self.handoff = handoff
             elif automatic and not service.resumes_on(seat, chosen):
                 return 'the subscription switch cannot keep this conversation'
-        if reason := delivery_hold_reason(service, seat, self.launch, handoff=self.handoff):
+        pinned = self.requested is not None and handoff is not None
+        if reason := delivery_hold_reason(service, seat, self.launch, handoff=handoff, require_publication=pinned):
             return reason
         if (quota.live_limit(seat) != self.screen or seat.launched() != self.launch
                 or seat.record() != record or record_fingerprint(record) != evidence[1]
                 or move_hold.generation(seat) != evidence[2]):
             return 'launch, record or dialog changed'
-        self.evidence, self.target = evidence, chosen
+        if self.target is None:
+            self.evidence, self.target, self.handoff = evidence, chosen, handoff
         return None
 
     def apply(self, *, departure=None):

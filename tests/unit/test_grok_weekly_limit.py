@@ -452,6 +452,52 @@ def test_selection_waits_if_the_held_reply_is_no_longer_current(route, monkeypat
     assert delivery_hold.published_reply(held) == handoff.id
 
 
+@pytest.mark.parametrize('change', ['replaced', 'gone', 'gone after proof'])
+def test_selection_keeps_its_initial_publication_through_final_admission(route, monkeypatch, change):
+    from quarterdeck import delivery_hold, subscription_break
+    r = route
+    handoff = handoff_on_last_turn(r.seat)
+    choice = request(r)
+    launch = r.seat.launched()
+    original = r.seat._final_down_binding
+    active = delivery_hold.active
+    current = subscription_break.current
+    seen = []
+
+    def changed(old):
+        assert old == launch and r.seat.bound_handoff == handoff.id
+        assert post.admission_owner(r.svc.runtime, 'worker') is not None
+        held = active(r.svc.runtime, r.svc.store, 'worker', now=post.now())
+        assert delivery_hold.published_reply(held) == handoff.id
+        seen.append(old)
+        # Vary the reading at the last check without changing or releasing the actual hold.
+        with monkeypatch.context() as patch:
+            if change == 'replaced':
+                other = r.svc.store.prepare('order', 'worker', 'worker', 'replacement', re=handoff.re)
+                publication = dict(held, handoff=other.id, digest=delivery_hold.digest(other))
+                patch.setattr(delivery_hold, 'active', lambda *a, **k: dict(held, publication=publication))
+            elif change == 'gone':
+                patch.setattr(delivery_hold, 'active', lambda *a, **k: None)
+            else:
+                def last_proof(*args, **kwargs):
+                    assert current(*args, **kwargs) == handoff.id
+                    patch.setattr(delivery_hold, 'active', lambda *a, **k: None)
+                    return handoff.id
+                patch.setattr(subscription_break, 'current', last_proof)
+            original(old)
+
+    monkeypatch.setattr(r.seat, '_final_down_binding', changed)
+    r.svc.requests()
+    assert seen == [launch] and r.seat.launched() == launch
+    unmoved(r)
+    assert choice.exists() and not choice.with_suffix('.done').exists()
+    assert request_queue.metadata(choice)['select_wait']
+    [waiting] = request_queue.pending(r.svc.runtime)
+    assert waiting['id'] == choice.stem and 'handoff changed during the move' in waiting['reason']
+    assert pool_plan.read(r.seat) == pool_plan.Plan()
+    assert delivery_hold.published_reply(active(r.svc.runtime, r.svc.store, 'worker', now=post.now())) == handoff.id
+
+
 @pytest.mark.parametrize('requested', [False, True])
 @pytest.mark.parametrize('change', ['input', 'dialog', 'destination', 'identity', 'pending'])
 def test_final_evidence_change_preserves_old_window(route, monkeypatch, change, requested):
