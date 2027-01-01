@@ -118,7 +118,7 @@ def current_handoff(r, *, protected=False):
     return handoff
 
 
-def handoff_on_last_turn(seat):
+def handoff_on_last_turn(seat, *, request=None):
     """The simulator or native fixture has already written the whole turn, including its end."""
     record = seat.record()
     state = seat.harness.state(record)
@@ -128,15 +128,16 @@ def handoff_on_last_turn(seat):
                 start=seat.launched().start)
     with pytest.MonkeyPatch.context() as clock:
         clock.setattr(post, 'now', lambda: state.completed_turns[-1].ended)
-        return publish_handoff(seat, turn)
+        return publish_handoff(seat, turn, request=request)
 
 
-def publish_handoff(seat, turn, *, protected=False):
+def publish_handoff(seat, turn, *, protected=False, request=None):
     from quarterdeck import delivery_hold, handoff_refresh
     person = seat.session.human
     store = post.Store(seat.ship.runtime)
-    request = store.new('order', 'issuer', seat.name, handoff_refresh.request_text(person),
-                        subject=handoff_refresh.SUBJECT)
+    if request is None:
+        request = store.new('order', 'issuer', seat.name, handoff_refresh.request_text(person),
+                            subject=handoff_refresh.SUBJECT)
     handoff = store.new('order', seat.name, seat.name, 'synthetic handoff', re=request.id)
     assert delivery_hold.arm(seat.ship.runtime, store, handoff, request, owner='refresh', operator='issuer',
                              now=post.now(), turn=turn)
@@ -150,8 +151,10 @@ def publish_handoff(seat, turn, *, protected=False):
 
 @pytest.mark.parametrize('running', [True, False], indirect=True)
 @pytest.mark.parametrize('evidence', ['absent', 'protected', 'stale'])
-def test_automatic_program_change_requires_current_clear_handoff(running, evidence):
+def test_program_change_holds_without_current_proof_or_a_verified_crew_break(running, evidence, monkeypatch):
+    from quarterdeck import process_tree
     r = running
+    monkeypatch.setattr(process_tree, 'observe', lambda: None)
     if evidence != 'absent':
         current_handoff(r, protected=evidence == 'protected')
     if evidence == 'stale':

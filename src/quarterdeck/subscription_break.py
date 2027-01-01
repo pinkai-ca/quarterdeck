@@ -1,6 +1,7 @@
 """Evidence for carrying one current conversation handoff between programs."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 import re
 
@@ -144,15 +145,18 @@ def current(seat, *, expected=None, worker=False, limit_reading=None):
 
 
 @contextmanager
-def carrying(seat, handoff):
+def carrying(seat, handoff, *, historical=False):
     previous = getattr(seat, 'bound_handoff', None)
     if previous and previous != handoff:
         raise ShipError('another handoff is bound to this start')
+    previous_history = getattr(seat, '_historical_handoff', False)
+    seat._historical_handoff = historical
     seat.bound_handoff = handoff
     try:
         yield
     finally:
         seat.bound_handoff = previous
+        seat._historical_handoff = previous_history
 
 
 def home(seat, *, worker=False, book=None):
@@ -208,12 +212,157 @@ def fresh_return(seat, result):
             seat._pool_recheck = previous
 
 
+SPENT = 'no current handoff was available because the seat was spent'
+
+
+@dataclass(frozen=True)
+class Departure:
+    """A proved current reply, or a pinned observation that there was none."""
+
+    handoff: str | None
+    absence: tuple | None = None
+
+    @property
+    def notice(self):
+        return SPENT if self.absence is not None else None
+
+
+def _expired_reply(held, launch, request, reply, record):
+    """A lapsed publication must still name this reply on this launch and record."""
+    if not held or delivery_hold.lapsed_reply(held) != reply.id:
+        return False
+    evidence = delivery_hold.publication(held, reply.id)
+    identity = dict(pane=launch.pane, pid=launch.pid, at=launch.at)
+    turn = evidence.get('turn') or {}
+    info = record.stat()
+    return (evidence['launch'] == identity and evidence['request'] == request.id
+            and evidence['digest'] == delivery_hold.digest(reply)
+            and turn.get('start') == launch.start and turn.get('record') == str(record)
+            and turn.get('file') == [info.st_dev, info.st_ino]
+            and turn.get('input_at') is not None and datetime.fromisoformat(turn['input_at']) <= reply.at)
+
+
+def _absence(seat, launch, record, last_start):
+    """A changed, unreadable or protected publication is not permission to proceed without it."""
+    runtime, name = seat.ship.runtime, seat.name
+    store = post.Store(runtime)
+    attempts = post.Attempts(runtime)
+    with post.reading_pass(store=store, attempts=attempts, fresh=True):
+        held = delivery_hold.load(runtime, name)
+        if delivery_hold.active(runtime, store, name, now=post.now()):
+            return None
+        selection = seat._carry_selection(store, attempts)
+        roots = selection.selection.roots
+        historical = seat._historical_reply(store, roots, selection.refused)
+        if historical and historical.at >= last_start:
+            return None
+        for order in roots:
+            if (order.kind == 'order' and order.to == name and order.sender != name
+                    and order.subject == handoff_refresh.SUBJECT):
+                return None  # an outstanding request is still awaiting its answer
+            if (order.sender == name and order.kind == 'order' and order.re
+                    and reference(store, order.re) is MISSING):
+                return MISSING
+        requests = [o for o in store.for_seat(name)
+                    if (o.kind, o.to, o.subject) == ('order', name, handoff_refresh.SUBJECT)
+                    and o.sender != name and o.at >= datetime.fromisoformat(launch.at)]
+        request = max(requests, key=lambda o: (o.at, o.id), default=None)
+        if request:
+            reports = [m for m in store.replies(request) if m.kind == 'report']
+            if len(reports) != 1 or (reports[0].sender, reports[0].to) != (name, post.SHIP):
+                return None
+            report = reports[0]
+            named, why = handoff_refresh._statement(report, False, seat.ship, store, seat)
+            if why:
+                return None
+            reply = reference(store, named)
+            if reply is MISSING:
+                return MISSING
+            if ((reply.sender, reply.to, reply.kind, reply.re) != (name, name, 'order', request.id)
+                    or not request.at <= reply.at <= report.at < last_start
+                    or report.body.strip().splitlines()[1] != 'Protected work: none open'
+                    or not _expired_reply(held, launch, request, reply, record)):
+                return None
+            if 'publication' in held:
+                original = reference(store, held['handoff'])
+                if original is MISSING:
+                    return MISSING
+                if original.at >= reply.at or delivery_hold.digest(original) != held['digest']:
+                    return None
+        elif held and (held['launch'] == dict(pane=launch.pane, pid=launch.pid, at=launch.at)
+                       or delivery_hold.current_resume(held)):
+            return None
+        return historical and delivery_hold.digest(historical), request and request.id, held
+
+
+def _spent(seat, book):
+    from . import quota
+    from .ledger import Ledger
+    if book is not None:
+        return quota.proved_spent(book, seat.pool.name, seat, running=True)
+    book = Ledger.reading(seat.ship.runtime / 'ledger.sqlite')
+    if book is None:
+        return False
+    with book:
+        return quota.proved_spent(book, seat.pool.name, seat, running=True)
+
+
+def departure(seat, launch, *, previous=None, service=None, limit_reading=None):
+    """For automatic departures at a subscription limit only. Never switch proofs during an act."""
+    from types import SimpleNamespace
+    from . import compaction, limit_dialog, relaunch_intent, spent_work
+    from .harness.base import record_fingerprint
+
+    expected = previous.handoff if previous else getattr(seat, 'bound_handoff', None)
+    handoff = (current(seat, expected=expected) if limit_reading is None else
+               current(seat, expected=expected, limit_reading=limit_reading))
+    if handoff is MISSING:
+        return MISSING
+    if handoff:
+        result = Departure(handoff)
+        return result if previous is None or result == previous else None
+    if (expected is not None or getattr(seat, 'bound_handoff', None) is not None
+            or not launch or seat.launched() != launch or not seat.is_up
+            or seat.session.human is not False or seat.spec.role == 'hand'
+            or launch.pool != seat.pool.name or pool_plan.read(seat).once):
+        return None
+    runtime, name = seat.ship.runtime, seat.name
+    own = getattr(seat, 'acting_request', None) if service is None else None
+    if (relaunch_intent.held(seat) or handoff_refresh.lifecycle_hold(seat, acting=SimpleNamespace(request=own))
+            or handoff_refresh.open_caller_request(runtime, name, excluding=own) or compaction.refresh_hold(seat)
+            or limit_reading is None and not _spent(seat, getattr(service, 'ledger', None))):
+        return None
+    record = seat.record()
+    if record is None:
+        return None
+    stamp = record_fingerprint(record)
+    state, turns = limit_reading if limit_reading is not None else seat.harness.read(record)
+    if (idle.check(state) or state.open_tool or state.active_tools != () or state.queued != ()
+            or not turns or handoff_refresh.unproved(state, turns)):
+        return None
+    last = state.completed_turns[-1]
+    if (not last.timed or not turns[-1].timed or last.started is None or last.ended is None
+            or not last.started <= state.last_input_at <= last.ended <= post.now()):
+        return None
+    try:
+        absent = _absence(seat, launch, record, last.started)
+    except (ShipError, OSError, ValueError):
+        return None
+    if absent is MISSING or absent is None:
+        return absent
+    reader = service or SimpleNamespace(store=post.Store(runtime), attempts=post.Attempts(runtime))
+    if (limit_dialog.delivery_hold_reason(reader, seat, launch) or not spent_work.clear(seat, launch)
+            or seat.record() != record or record_fingerprint(record) != stamp):
+        return None
+    result = Departure(None, (record, stamp, absent))
+    return result if previous is None or result == previous else None
+
+
 @contextmanager
-def wall_departure(seat, target, handoff):
+def wall_departure(seat, launch, target, proof):
     """A restart that discovers a limit carries the same evidence as a service move."""
     from . import relaunch_intent
     previous = getattr(seat, '_pool_recheck', None)
-    launch = seat.launched()
 
     def recheck():
         if previous and not previous():
@@ -222,14 +371,15 @@ def wall_departure(seat, target, handoff):
                 or not (destination := seat._off_wall_destination()) or destination[0] != target
                 or not idle.at_rest(Door(seat).screen())):
             raise ShipError('subscription departure evidence changed before retirement')
-        again = current(seat, expected=handoff)
+        again = departure(seat, launch, previous=proof)
         if again is MISSING:
             raise ShipError(MISSING.reason)
-        if again != handoff:
+        if again != proof:
             raise ShipError('subscription departure evidence changed before retirement')
         return True
 
-    with carrying(seat, handoff), relaunch_intent.selecting_pool(seat, None, departure='limit', target=target):
+    with (carrying(seat, proof.handoff, historical=proof.absence is not None),
+          relaunch_intent.selecting_pool(seat, None, departure='limit', target=target)):
         seat._pool_recheck = recheck
         try:
             yield

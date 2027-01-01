@@ -2425,6 +2425,8 @@ class Seat:
                 # carries none, and its opening names the missing handoff.
                 handoff = next((message for message in selection.roots
                                 if message.id == bound and message.id not in excluded), None)
+            elif getattr(self, '_historical_handoff', False):
+                handoff = self._historical_reply(store, selection.roots, excluded)
             else:
                 handoff = self._newest_self_order(selection.roots, excluded,
                                                  prefer_marked=bound is None and not self._staged_handoff)
@@ -2491,6 +2493,19 @@ class Seat:
             if newest is None:
                 newest = message
         return newest
+
+    def _historical_reply(self, store, roots, excluded):
+        """An old reply may supply context, never authority. Leave ordinary self-orders in the index."""
+        from . import handoff_refresh, subscription_break
+        for order in reversed(roots):
+            if order.kind != 'order' or order.sender != self.name or order.to != self.name or order.id in excluded:
+                continue
+            if post.successor_only(self.ship.runtime, store, order):
+                return order
+            if order.re:
+                request = subscription_break.reference(store, order.re)
+                if request and (request.kind, request.to, request.subject) == ('order', self.name, handoff_refresh.SUBJECT):
+                    return order
 
     def newest_handoff(self, store=None, attempts=None):
         """Read-only selection for a request-bound start. The service can pass its warm post and attempt readers."""
@@ -4134,18 +4149,21 @@ class Seat:
         observation = self._observe_selection(selected, self.ship.pool(target))
         same_program = selected.harness == self.spec.harness
         departure = nullcontext()
+        notice = None
         from . import quota
         if (not same_program and self.spec.pool_choices and not pool_plan.read(self).once
                 and quota.between_subscriptions(self, target)):
             from . import subscription_break
             if selected.harness == self.declaration.for_pool(self.spec.pools[0]).harness:
                 return None  # home is decided at a fresh start or a worker break
-            handoff = subscription_break.current(self, expected=getattr(self, 'bound_handoff', None))
-            if handoff is subscription_break.MISSING:
-                raise FreshPreflight(handoff.reason)
-            if not handoff:
+            launch = self.launched()
+            crossing = subscription_break.departure(self, launch)
+            if crossing is subscription_break.MISSING:
+                raise FreshPreflight(crossing.reason)
+            if not crossing:
                 return None
-            departure = subscription_break.wall_departure(self, target, handoff)
+            notice = crossing.notice
+            departure = subscription_break.wall_departure(self, launch, target, crossing)
         resume = resume and same_program and self.resumable()
         prepared = self._require_resume(selected, pool=target) if resume else None
         from . import relaunch_intent
@@ -4161,8 +4179,10 @@ class Seat:
                 proof = self._up(resume=resume, observation=observation, target=prepared)
         if not resume:
             proof += f' · {resume_target.NEW_CONVERSATION}'
+            extra = f' · {notice}' if notice else ''
+            proof += extra
             post.Store(self.ship.runtime).new('report', post.SHIP, self.name,
-                                              f'Moved to pool {target} from {came_from} and {resume_target.NEW_CONVERSATION}.')
+                                              f'Moved to pool {target} from {came_from} and {resume_target.NEW_CONVERSATION}.{extra}')
         source = f'from {came_from}' if why.startswith('one-launch') else f'not on its walled {came_from}'
         return stopped + f"\n{self.name}: relaunched on {target}, {source} ({why})\n" + proof
 

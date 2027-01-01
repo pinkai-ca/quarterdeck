@@ -343,8 +343,10 @@ def test_door_and_status_are_live_only_and_do_not_treat_it_as_a_choice(route):
     unmoved(r)
 
 
-def test_automatic_move_carries_open_work_once_without_an_answer_key(route):
+def test_automatic_move_carries_open_work_once_without_an_answer_key(route, monkeypatch):
+    from quarterdeck import process_tree
     r = route
+    monkeypatch.setattr(process_tree, 'observe', lambda: None)
     order = r.svc.store.new('order', 'sender', 'worker', 'synthetic open work')
     before = r.record.read_bytes()
     r.svc.failover()

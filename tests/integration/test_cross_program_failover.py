@@ -1,14 +1,14 @@
 """Private fake processes exercise the real Codex/Claude readers and fresh lifecycle."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import shlex
 import sys
 
 import pytest
 
-from quarterdeck import cli, fresh_handoff, keyfile, post, quota, record_owner, watch
+from quarterdeck import cli, fresh_handoff, handoff_refresh, keyfile, post, quota, record_owner, watch
 from quarterdeck.harness import resume_target
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.codex import CodexHarness
@@ -65,16 +65,31 @@ def test_private_process_moves_fresh_with_full_messages_and_destination_program(
         for name, used in (('first', 1.0), ('second', 0.0)):
             svc.ledger.record_usage(name, Usage((Window('5h', used, now+timedelta(hours=1)),), now))
         svc.account()
+        # Without a request, the spent crew seat could already leave. Model the
+        # request and its later reply on the simulator's last completed turn.
+        state, turns = seat.harness.read(source)
+        last = state.completed_turns[-1]
+        assert last.timed and last == turns[-1]
+        assert datetime.fromisoformat(original_launch.at) <= last.started <= state.last_input_at <= last.ended
+        with monkeypatch.context() as clock:
+            clock.setattr(post, 'now', lambda: state.last_input_at)
+            request = svc.store.new('order', 'issuer', seat.name, handoff_refresh.request_text(False),
+                                    subject=handoff_refresh.SUBJECT)
         svc.failover()
         assert seat.launched() == original_launch
-        handoff = handoff_on_last_turn(seat)
+        assert svc.store.is_open(request)
+        handoff = handoff_on_last_turn(seat, request=request)
+        report = svc.store.closing_report(request)
+        assert report and report.re == handoff.re == request.id and not svc.store.is_open(request)
+        assert report.at == handoff.at == last.ended
+        assert report.body.splitlines()[0] == f'Handoff: {handoff.id}'
         svc.failover()
         current = Seat(ship, ship.seat('worker'), tmux)
         assert current.harness.name == 'claude' and current.pool.name == 'second'
         assert current.launched().resume is None and current.launched().pid != original_launch.pid
         assert '--resume' not in current.launched().argv
         first = current.launched().argv[current.launched().argv.index('--first')+1]
-        assert handoff.id in first
+        assert handoff.id in first and handoff.body in first
         rows = {row['id']: row for line in first.splitlines() if line.startswith('{')
                 for row in [json.loads(line)]}
         for message in (order, question):

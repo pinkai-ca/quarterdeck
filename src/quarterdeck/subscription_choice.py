@@ -145,6 +145,7 @@ class Move:
     departure: object = None
     evidence: tuple | None = None
     hold: str | None = None
+    crossing_proof: object = None
 
     @property
     def crossing(self):
@@ -180,6 +181,12 @@ class Move:
         if self.crossing:
             if program(seat, target) == program(seat, seat.spec.pools[0]):
                 return False  # return only at an independent fresh start or proved worker break
+            if self.mode == 'limit':
+                proof = subscription_break.departure(seat, self.launch, previous=self.crossing_proof, service=service)
+                if not self._resolved(proof) or not proof:
+                    return False
+                self.crossing_proof, self.handoff = proof, proof.handoff
+                return True
             current = subscription_break.current(seat, expected=self.handoff)
             if not self._resolved(current) or not current:
                 return False
@@ -242,11 +249,13 @@ class Move:
             return
         with (relaunch_intent.section(service, seat, 'failover', resume=not self.crossing, automatic=True,
                                       departure=self.departure if self.crossing else None, departure_pool=pool),
-              subscription_break.carrying(seat, self.handoff) if self.crossing else nullcontext()):
+              subscription_break.carrying(seat, self.handoff, historical=self.handoff is None)
+              if self.crossing else nullcontext()):
             proof = seat.failover_to(pool, ready=self.ready, recheck=True)
         if proof is not None:
             service._report_failover(seat, pool, self.launch.pool, proof, returning=False,
-                                     cause=None if self.mode == 'limit' else self.choice.reason)
+                                     cause=(self.crossing_proof and self.crossing_proof.notice)
+                                     if self.mode == 'limit' else self.choice.reason)
 
 
 def manual_reason(seat, pool, reason):

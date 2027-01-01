@@ -51,6 +51,7 @@ class Move:
     evidence: tuple | None = None
     hold: str | None = None
     handoff: str | None = None
+    crossing_proof: object = None
 
     @classmethod
     def observe(cls, service, seat, requested=None):
@@ -137,7 +138,15 @@ class Move:
                         return 'handoff delivery held'
                     if self.target is not None and expected != self.handoff:
                         return 'handoff changed during the move'
-                if automatic or expected:
+                if automatic:
+                    proof = subscription_break.departure(seat, self.launch, previous=self.crossing_proof,
+                                                         service=service, limit_reading=(state, turns))
+                    if proof is subscription_break.MISSING:
+                        return proof.reason
+                    if not proof:
+                        return 'a current handoff or a proved spent crew break is required'
+                    self.crossing_proof, handoff = proof, proof.handoff
+                elif expected:
                     handoff = subscription_break.current(seat, expected=expected, limit_reading=(state, turns))
                     if handoff is subscription_break.MISSING:
                         return handoff.reason
@@ -165,7 +174,8 @@ class Move:
         with (relaunch_intent.section(service, seat, 'failover' if automatic else 'select',
                                       resume=lambda: service.resumes_on(seat, pool),
                                       selected_pool=self.requested, automatic=automatic,
-                                      departure='limit' if automatic and self.handoff else departure,
+                                      departure='limit' if automatic and self.crossing_proof else departure,
                                       departure_pool=pool),
-              subscription_break.carrying(seat, self.handoff) if self.handoff else nullcontext()):
+              subscription_break.carrying(seat, self.handoff, historical=self.handoff is None)
+              if self.handoff or self.crossing_proof else nullcontext()):
             return seat.failover_to(pool, ready=self.ready, recheck=True, key_rule=True)

@@ -4914,7 +4914,8 @@ class Service:
                 def move():
                     if (proof := dialog.apply()) is not None:
                         self._report_failover(seat, dialog.target, dialog.launch.pool, proof, returning=False,
-                                              cause=dialog.screen.quota)
+                                              cause=(dialog.crossing_proof and dialog.crossing_proof.notice)
+                                              or dialog.screen.quota)
 
                 Service._automatic_transition(self, seat, 'pool move', move, target=dialog.target)
             return
