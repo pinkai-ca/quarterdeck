@@ -3,8 +3,9 @@ still be running, since no process survives a boot, so the resumed launch's stop
 not current work.
 
 Read only by the two consumers that may act on it, the subscription move (idle.move_reading) and the automatic
-counted decision (handoff_refresh), and only where the ordinary reading holds on exactly that notice (HOLD): never by
-a general reading, the status line or the accounting. It proves, with a disposable reading of its own and for every
+counted decision (handoff_refresh.check, and there only after its decision on the ordinary reading refused), and only
+where the ordinary reading holds on exactly that notice (HOLD): never by a general reading, the status line or the
+accounting. It proves, with a disposable reading of its own and for every
 stopped notice of the record (all or none):
 
 1. the launch before the current one was ended by the machine's restart (earlier_launches.ended_by_boot: begun more
