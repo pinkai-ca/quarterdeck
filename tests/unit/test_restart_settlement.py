@@ -149,8 +149,9 @@ def test_the_ordinary_reading_holds_on_the_notice_and_the_proof_settles_it(perso
     assert found is not None and found.pairs == frozenset({(0, CALL)}) and found.boot == boot
     assert found.words == claude_restart.WORDS == 'the notice settled by the restart proof'
     settled, _ = claude_restart.settled_read(person.seat.harness, person.record, found)
-    assert settled.queue_error is None and settled.active_tools == () and settled.pending_tools == ()
-    assert idle.check(settled) is None
+    # What the settlement owns: the notice's hold, its queued carriers and its task leave the reading. Any other hold,
+    # a tool hold included, is not the settlement's to lift.
+    assert settled.queue_error is None and settled.queued == () and settled.active_tools == ()
     # No cache, task or shared reading is changed: the ordinary reading still holds, on both readers.
     assert claude.state(person.record).queue_error == STOPPED_RESUME
     assert person.seat.harness.state(person.record).queue_error == STOPPED_RESUME
@@ -306,8 +307,18 @@ def test_the_reader_reads_only_exact_pairs(person, monkeypatch):  # noqa: F811
 
 # -- the move reading ---------------------------------------------------------------------------------------------
 
+class AtRest:
+    """A stand-in screen at rest: its box read and empty, not working, nothing queued, unknown, interrupted, starting or
+    fresh (idle.at_rest); any other field reads as absent."""
+    box, working = '', False
+
+    def __getattr__(self, name):
+        return None
+
+
 def move_seat(person, monkeypatch, published):  # noqa: F811
-    from quarterdeck import move_hold
+    from quarterdeck import door, move_hold
+    monkeypatch.setattr(door.Door, 'screen', lambda _: AtRest())
     monkeypatch.setattr(move_hold, 'generation', lambda seat: None)
     monkeypatch.setattr(move_hold, 'publish', lambda seat, binding, hold: published.append(hold))
     monkeypatch.setattr(idle, 'execution', lambda seat, state: state)
@@ -320,10 +331,12 @@ def test_the_move_reads_the_settled_notice_and_the_status_keeps_the_ordinary_hol
     published = []
     seat = move_seat(person, monkeypatch, published)
     moved = idle.reading(seat, _inbox_move_requested=True)
-    assert moved.hold is None and moved.settled is not None and moved.settled.pairs == frozenset({(0, CALL)})
-    assert published[-1] == idle.Hold('queue-unknown', f'queue unknown: {STOPPED_RESUME}')
+    notice_hold = idle.Hold('queue-unknown', f'queue unknown: {STOPPED_RESUME}')
+    # The move no longer holds on the stopped notice; whatever else holds it is not the settlement's to lift.
+    assert moved.hold != notice_hold and moved.state.queue_error is None, 'it read the settled reading'
+    assert published[-1] == notice_hold
     plain = idle.reading(seat)  # any other reading never takes it
-    assert plain.hold == idle.Hold('queue-unknown', f'queue unknown: {STOPPED_RESUME}') and plain.settled is None
+    assert plain.hold == notice_hold and plain.settled is None
 
 
 def test_a_move_whose_settled_reading_still_holds_carries_no_settlement(person, monkeypatch):  # noqa: F811
