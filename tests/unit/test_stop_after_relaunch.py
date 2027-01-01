@@ -154,3 +154,76 @@ def test_term_during_the_relaunch_reaches_a_clean_exit_when_it_completes(tmp_pat
     assert time.monotonic() - started < relaunch_intent.GRACE
     result = json.loads((runtime / 'result.json').read_text())
     assert result == dict(code=0, events=['down', 'up'], unwound=True, outstanding=False, intent=False)
+
+
+# -- the service's own shutdown decision (Service.run's terms, then cli.cmd_service's choice) ---------------------
+# The real Service.run on a loaded synthetic ship (as test_stop_observations drives it): its first pass makes one
+# relaunch of a stand-in seat, whose stop arrives between the down and the up. Service.run's unwinding then decides:
+# cli.cmd_service takes the direct exit (shutdown.CleanServiceExit) exactly where shutdown_complete is true, and
+# otherwise writes the refusal naming shutdown_refusal.
+
+def service_stop(tmp_path, monkeypatch, seat_class, **options):
+    from types import SimpleNamespace
+
+    from quarterdeck import service as servicemod
+    from tests.unit.test_ship_tick import load
+
+    ship = load(tmp_path, 'tick = 0.25')
+    running = servicemod.Service(ship, SimpleNamespace())
+    seat = seat_class(ship.runtime)
+    original_observe = shutdown.Stop.observe
+
+    def tick():
+        with relaunch_intent.section(running, seat, 'after-order', resume=False, **options):
+            seat.fresh()
+
+    seat.signal = lambda: shutdown._controller.signal(signal.SIGTERM, None)  # the stop, as the handler takes it
+    running.tick = tick
+    running.account_driver = SimpleNamespace(close=lambda *, stopping: True)  # its planner closed, as on a real stop
+    monkeypatch.setattr(shutdown.Stop, 'observe',
+                        lambda stop, _: original_observe(stop, tmp_path / 'stop-observations.jsonl'))
+    try:
+        with pytest.raises((SystemExit, RuntimeError)):
+            running.run()
+    finally:
+        running.lock.close()
+    return running, seat
+
+
+class SignallingSeat(Seat):
+    def fresh(self):
+        self.events.append('down')
+        self.signal()
+        self.events.append('up')
+        return 'worker-1 up'
+
+
+class SignallingFailingSeat(SignallingSeat):
+    def fresh(self):
+        super().fresh()
+        raise RuntimeError('synthetic up failure')
+
+
+def test_the_service_takes_the_direct_exit_after_a_settled_relaunch(tmp_path, monkeypatch):
+    running, seat = service_stop(tmp_path, monkeypatch, SignallingSeat)
+    assert seat.events == ['down', 'up'] and not relaunch_intent.path(running.runtime, 'worker-1').exists()
+    assert running.stop.stop_deferred and not running.stop.deferral_outstanding
+    assert running.shutdown_refusal is None and running.shutdown_complete is True  # the direct exit is chosen
+
+
+def test_the_service_still_refuses_the_direct_exit_after_an_unresolved_relaunch(tmp_path, monkeypatch):
+    running, seat = service_stop(tmp_path, monkeypatch, SignallingFailingSeat, automatic=True)
+    assert relaunch_intent.path(running.runtime, 'worker-1').exists(), 'the intent stays for the next service'
+    assert running.stop.deferral_outstanding
+    assert running.shutdown_refusal == 'deferred' and running.shutdown_complete is False
+
+
+def test_the_direct_exit_is_chosen_by_shutdown_complete_alone():
+    """cli.cmd_service's choice, read from its source: the direct exit on shutdown_complete, else the refusal."""
+    import inspect
+
+    from quarterdeck import cli
+    source = inspect.getsource(cli.cmd_service)
+    assert "if getattr(running, 'shutdown_complete', False):" in source
+    assert 'raise shutdown.CleanServiceExit(' in source
+    assert "running.exit_refused(getattr(running, 'shutdown_refusal', None) or 'unknown')" in source
