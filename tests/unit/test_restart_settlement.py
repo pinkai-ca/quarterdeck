@@ -43,7 +43,8 @@ def transcript(seconds, call=CALL, task=TASK):
     """The transcript-only user row of a resumed launch's stopped notice."""
     return forms.row('user', seconds, forms.NEW, message=dict(role='user', content=notice_text(call, task)),
                      origin=dict(kind='task-notification'), rowSource='harness', promptSource='system',
-                     queueSkipAttachments=True, queueTranscriptOnly=True, promptId=f'synthetic-prompt-{seconds}')
+                     queueSkipAttachments=True, queueTranscriptOnly=True,
+                     promptId='synthetic-prompt-' + str(seconds).replace('-', 'm').replace('.', '_'))  # a native id
 
 
 def killed(seconds, call=CALL, task=TASK, note=None, dequeued=True):
