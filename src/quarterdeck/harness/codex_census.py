@@ -130,6 +130,40 @@ def history_rest(screen) -> bool:
     return framed_history(screen, width, len(text.removesuffix('\n').split('\n')))
 
 
+# The framed rest is the systems seat's typing frame on this release (composer_frames.typing_frame): the guard reads
+# the box row alone, the two rules, the status row and the footer being matched whole and never read.
+TYPING_FRAME_VERSIONS = ('0.180.0',)
+
+
+def typing_rows(rows: list[str]) -> list[int] | None:
+    """The rows of the framed rest the typing guard reads, as the census's framed form measures them at 318 by 71: the
+    box row ('› ' and the placeholder, padded) between two full-width rules, the status row in its pattern padded to
+    the width, and the agents footer with its measured right field. Returns the box row alone: the status row's folder
+    and label are free text, and the footer's right field names a warning, so neither is read. None where any of them
+    is not drawn exactly so: the guard then reads the whole screen, as before."""
+    width, height = FRAMED_GEOMETRY
+    if len(rows) != height:
+        return None
+    p = height - 4
+    status = rows[p + 2].rstrip(' ')
+    if (rows[p - 1] != '─' * width or rows[p] != ('› ' + PLACEHOLDER).ljust(width) or rows[p + 1] != '─' * width
+            or not _STATUS.fullmatch(status) or _crew_cells(rows[p + 2]) != width
+            or not len(FRAMED_STATUS_SHORTEST) <= (_crew_cells(status) or 0) <= width
+            or rows[-1][:-24] != UNFRAMED_FOOTER.ljust(width - 25) or not PLAIN_180_RIGHT.fullmatch(rows[-1][-24:])):
+        return None
+    return [p]
+
+
+def typing_scan_from(rows: list[str]) -> int:
+    """Where the typing guard's dialog scan starts on the framed typing frame: the last completion clock in view above
+    the reply. The rows above it are finished turns, whose prose may quote a key hint; a Codex dialog or choice list
+    replaces the composer at the bottom instead. 0 (the whole screen) where the frame or the clock is not there."""
+    if typing_rows(rows) is None:
+        return 0
+    clocks = [i for i, row in enumerate(rows) if _CLOCK.fullmatch(row.rstrip(' '))]
+    return clocks[-1] if clocks and clocks[-1] < len(rows) - 6 else 0
+
+
 def empty_framed(screen, width, height):
     """The framed ended form alone, at the one measured geometry. The screen's own reader must have matched the frame
     at the pane's width, with an empty box and the measured display; rows 67 to 71 stand exactly as measured; above

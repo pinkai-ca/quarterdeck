@@ -318,19 +318,28 @@ DIALOG_HINT = re.compile(
 
 def typing_frame(screen, program: str | None, version: str | None) -> list[str] | None:
     """The rows a typed line is read under where the program's own input frame is measured on its launched VERSION
-    (composer_frames.typing_frame) and the screen is idle: the box read and empty, not working, nothing queued, no
-    interruption or unknown layout, and no dialog drawn anywhere (no dialog's top frame, no dialog's key hint). None
-    otherwise: the whole screen, or the dialog's frame, is read as before."""
-    from .harness.composer_frames import typing_frame as frame_of
-    if (screen.box != "" or screen.working is not False or screen.queued or screen.interruption is not None
+    (composer_frames.typing_frame) and the screen is idle: the box read and empty, nothing queued, no interruption or
+    unknown layout, not working (or, on Codex's framed rest, its activity unknown only through old signs above its last
+    completion clock, capabilities.history_rest_reader), and no dialog drawn (no dialog's top frame, no dialog's key
+    hint, no key hint). That scan reads the whole screen, except on Codex's framed rest, where it reads from the last
+    completion clock down (composer_frames.typing_scan_from): above it, finished turns' prose is quoted text, and a
+    Codex dialog or choice list replaces the composer rows the frame requires. None otherwise: the whole screen, or the
+    dialog's frame, is read as before."""
+    from .harness.capabilities import history_rest_reader
+    from .harness.composer_frames import typing_frame as frame_of, typing_scan_from
+    if (screen.box != "" or screen.queued or screen.interruption is not None
             or screen.unknown or screen.starting or screen.fresh):
         return None
+    if screen.working is not False:
+        history = history_rest_reader(program, version) if isinstance(program, str) else None
+        if screen.working is not None or history is None or not history(screen):
+            return None
     rows = screen.text.rstrip("\n").split("\n")
     frame = frame_of(program, rows, version)
     if not frame:
         return None
     if any(TOP_FRAME.match(row) or DIALOG_HINT.search(normalised(row)) or HINT.search(normalised(row))
-           for row in rows):
+           for row in rows[typing_scan_from(program, rows, version):]):
         return None
     return [rows[y] for y in frame]
 
