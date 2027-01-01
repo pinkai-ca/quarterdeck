@@ -339,3 +339,51 @@ def test_a_final_admission_without_the_settlement_carries_no_words(tmp_path, mon
 def test_an_ordinary_selection_is_unchanged(tmp_path, monkeypatch):
     answer, reported, rechecks, moved = selection(tmp_path, monkeypatch, ['plain'])
     assert moved == ['pool-oak'] and rechecks == [False] and words(answer, *reported) == 0
+
+
+# -- the move's report, beside the landed crossing proof (subscription_choice.Move.apply) ---------------------------
+
+def move_report(monkeypatch, *, mode, crossing_notice=None, settled=True, proof='synthetic move proof'):
+    from contextlib import nullcontext
+    from functools import partial
+
+    from quarterdeck import relaunch_intent, subscription_choice
+    from quarterdeck.service import Service
+
+    told = []
+    stand_in = SimpleNamespace(report_pool_move=lambda seat, notice: told.append(notice), log=lambda *a, **k: None)
+    service = SimpleNamespace(_report_failover=partial(Service._report_failover, stand_in))
+    seat = SimpleNamespace(name='quill', failover_to=lambda pool, **_: proof)
+    move = subscription_choice.Move(
+        service, seat, subscription_choice.Choice('pool-oak', 'its week ends first'),
+        SimpleNamespace(pool='pool-willow'), mode=mode,
+        crossing_proof=None if crossing_notice is None else SimpleNamespace(notice=crossing_notice),
+        settled=claude_restart.Settlement(frozenset({(0, CALL)}), (), (), forms.AT, 1) if settled else None)
+    monkeypatch.setattr(subscription_choice.Move, 'ready', lambda self: True)  # its final admission, as admitted
+    monkeypatch.setattr(subscription_choice.Move, 'crossing', property(lambda self: False))
+    monkeypatch.setattr(relaunch_intent, 'section', lambda *a, **k: nullcontext())
+    move.apply()
+    return told
+
+
+def test_the_crossing_notice_and_the_settlement_words_both_stand_once(monkeypatch):
+    told = move_report(monkeypatch, mode='limit', crossing_notice='synthetic crossing notice')
+    assert told == ['moved to pool pool-oak from pool-willow: synthetic crossing notice; '
+                    'the notice settled by the restart proof']
+    assert told[0].count('synthetic crossing notice') == 1 and words(*told) == 1
+
+
+@pytest.mark.parametrize(('mode', 'crossing', 'settled', 'expected'), [
+    ('weekly', None, True, 'moved to pool pool-oak from pool-willow: its week ends first; '
+                           'the notice settled by the restart proof'),
+    ('weekly', None, False, 'moved to pool pool-oak from pool-willow: its week ends first'),
+    ('limit', None, True, 'moved to pool pool-oak from pool-willow at its wall; '
+                          'the notice settled by the restart proof'),
+    ('limit', 'synthetic crossing notice', False, 'moved to pool pool-oak from pool-willow: synthetic crossing notice'),
+])
+def test_each_notice_stands_alone_where_only_it_applies(monkeypatch, mode, crossing, settled, expected):
+    assert move_report(monkeypatch, mode=mode, crossing_notice=crossing, settled=settled) == [expected]
+
+
+def test_a_refused_move_reports_neither(monkeypatch):
+    assert move_report(monkeypatch, mode='limit', crossing_notice='synthetic crossing notice', proof=None) == []
