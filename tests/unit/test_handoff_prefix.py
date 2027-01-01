@@ -596,7 +596,7 @@ def after_start(launch, seconds):
 
 def consumer_row(source, when, session):
     """A row written after the cut, of each kind the counted projection takes a time from, dated WHEN by its own
-    'timestamp' (or, for the attachment, inside it)."""
+    top-level 'timestamp'."""
     base = dict(sessionId=session, isSidechain=False, uuid=f'synthetic-{source}', parentUuid=None, timestamp=when)
     call = dict(type='tool_use', id='toolu_SyntheticCall', name='Bash', input=dict(command='true'))
     result = dict(type='tool_result', tool_use_id='toolu_SyntheticCall', content='done')
@@ -651,22 +651,21 @@ def test_a_row_after_the_cut_dated_before_the_start_holds_whatever_the_consumer_
     assert cut(person, launch, history, boot, monkeypatch) is None
 
 
-@pytest.mark.parametrize('fault', ['nested attachment time', 'naive time', 'unparseable time', 'numeric time',
+@pytest.mark.parametrize('fault', ['naive time', 'unparseable time', 'numeric time', 'null time',
                                    'row still being written', 'not an object', 'not JSON', 'carriage return',
                                    'tail past its bound'])
 def test_a_tail_not_whole_or_dated_in_one_clock_holds(person, monkeypatch, fault):
     launch, history, boot = restarted(person)
     session, good = person.record.stem, after_start(launch, 5)
     row = consumer_row('call (called_at)', good, session)
-    if fault == 'nested attachment time':
-        append(person, dict(type='attachment', sessionId=session, timestamp=good,
-                            attachment=dict(type='queued_command', timestamp=after_start(launch, -3600))))
-    elif fault == 'naive time':
+    if fault == 'naive time':
         append(person, dict(row, timestamp=good[:19]))
     elif fault == 'unparseable time':
         append(person, dict(row, timestamp='not a time'))
     elif fault == 'numeric time':
         append(person, dict(row, timestamp=1234567890))
+    elif fault == 'null time':
+        append(person, dict(row, timestamp=None))  # present and not a time: invalid, never missing
     elif fault == 'row still being written':
         append(person, json.dumps(row).encode())
     elif fault == 'not an object':
@@ -679,6 +678,117 @@ def test_a_tail_not_whole_or_dated_in_one_clock_holds(person, monkeypatch, fault
         append(person, row)
         monkeypatch.setattr(boundary, 'TAIL_BOUND', 8)
     assert cut(person, launch, history, boot, monkeypatch) is None
+
+
+@pytest.mark.parametrize('nested', ['non-string', 'old string', 'naive string', 'unparseable string'])
+def test_a_nested_attachment_time_is_not_the_cuts_business(person, monkeypatch, nested):
+    """The live shape: one row after the cut whose attachment carries a time that is not a string (or any other
+    nested time), with a good top-level time of its own. Nested attachment times are matched by other readers and
+    place nothing in a window, so the proof stands."""
+    launch, history, boot = restarted(person)
+    value = {'non-string': {'seconds': 0}, 'old string': after_start(launch, -3600),
+             'naive string': after_start(launch, 5)[:19], 'unparseable string': 'not a time'}[nested]
+    append(person, dict(type='attachment', sessionId=person.record.stem, timestamp=after_start(launch, 5),
+                        attachment=dict(type='queued_command', prompt='synthetic', timestamp=value)))
+    assert cut(person, launch, history, boot, monkeypatch) == (history[0][0], boot)
+
+
+def test_a_row_with_no_time_of_its_own_places_nothing(person, monkeypatch):
+    launch, history, boot = restarted(person)
+    append(person, dict(type='tools-used', sessionId=person.record.stem, tools=['Bash']))
+    assert cut(person, launch, history, boot, monkeypatch) == (history[0][0], boot)
+
+
+def checkpoint(value, message='synthetic-checkpoint', **changes):
+    """The exact empty file-history checkpoint shape (claude_record.file_history_checkpoint): no top-level time, its
+    snapshot's own 'timestamp' VALUE, which dates an ordinary relaunch exit."""
+    row = dict(type='file-history-snapshot', messageId=message, isSnapshotUpdate=False,
+               snapshot=dict(messageId=message, timestamp=value, trackedFileBackups={}))
+    row.update(changes)
+    return row
+
+
+@pytest.mark.parametrize(('case', 'kept'), [('good', True), ('old', False), ('between the boot and the start', False),
+                                            ('naive', False), ('invalid', False), ('non-string', False)])
+def test_a_checkpoint_after_the_cut_is_dated_by_its_snapshot_time(person, monkeypatch, case, kept):
+    """The sole nested time a placement takes: the checkpoint is matched by its shape whatever its time is, and that
+    time must be a zoned string at or after the start. json_record.when would read a naive one as UTC; the cut never
+    does."""
+    launch, history, boot = restarted(person)
+    value = {'good': after_start(launch, 5), 'old': after_start(launch, -3600),
+             'between the boot and the start': after_start(launch, -60), 'naive': after_start(launch, 5)[:19],
+             'invalid': 'not a time', 'non-string': 1234567890}[case]
+    append(person, checkpoint(value))
+    assert cut(person, launch, history, boot, monkeypatch) == ((history[0][0], boot) if kept else None)
+
+
+@pytest.mark.parametrize('shape', ['a snapshot update', 'tracked backups', 'another message', 'an extra field',
+                                   'an extra snapshot field'])
+def test_a_snapshot_not_of_the_checkpoint_shape_is_not_read(person, monkeypatch, shape):
+    """Only the exact empty checkpoint dates an exit. Any other snapshot's time, old as it may be, restates a file
+    backup and places nothing."""
+    launch, history, boot = restarted(person)
+    old = after_start(launch, -3600)
+    row = checkpoint(old)
+    if shape == 'a snapshot update':
+        row['isSnapshotUpdate'] = True
+    elif shape == 'tracked backups':
+        row['snapshot']['trackedFileBackups'] = {'synthetic.txt': {'version': 1}}
+    elif shape == 'another message':
+        row['snapshot']['messageId'] = 'synthetic-other'
+    elif shape == 'an extra field':
+        row['sessionId'] = person.record.stem
+    else:
+        row['snapshot']['synthetic'] = True
+    append(person, row)
+    assert cut(person, launch, history, boot, monkeypatch) == (history[0][0], boot)
+
+
+def test_every_placement_takes_its_row_s_own_time_but_an_exits_checkpoint(tmp_path):
+    """The counted projection's placements, through the reader itself: each row carries an honest top-level time and
+    an old nested 'timestamp'; every placement reads the top-level one. The one exception, which the cut reads too,
+    is an ordinary relaunch exit's own time, set by a checkpoint that has no top-level time."""
+    from datetime import timedelta
+    from tests.contract import test_claude_331_bash_resume as bash_rows, test_claude_own_watch as own
+
+    def at(seconds):
+        return own.AT + timedelta(seconds=seconds)
+
+    def reader(name, rows):
+        return claude._Reader(own.record(tmp_path / name, rows))
+
+    old = own.stamp(-3600)
+    shell = bash_rows.before_restart()
+    shell[1]['message']['content'][0]['timestamp'] = old  # inside the call's own block
+    shell[2]['toolUseResult']['timestamp'] = old  # inside the result carrying the background task id
+    task = reader('task', shell).background.tasks[own.CALL]
+    assert task.called_at == at(1)
+    assert task.started == task.acknowledged_at == task.latest == task.other_evidence_at == at(2)
+
+    given = own.typed(3, 'prompt-placed', 'Synthetic agent.')
+    given.update(uuid='prompt-placed', parentUuid=None)
+    block = dict(type='tool_use', id='toolu_AgentPlaced', name='Agent', caller=dict(type='direct'), timestamp=old,
+                 input=dict(description='Synthetic', prompt='Synthetic.', subagent_type='example'))
+    call = own.row('assistant', 3.1, own.NEW, uuid='placed-call', parentUuid='prompt-placed',
+                   message=dict(role='assistant', stop_reason='tool_use', content=[block]))
+    launched = own.row('user', 3.2, own.NEW, uuid='placed-launch', parentUuid='placed-call',
+                       sourceToolAssistantUUID='placed-call', promptId='prompt-placed', message=dict(
+                           role='user', content=[dict(type='tool_result', tool_use_id='toolu_AgentPlaced',
+                                                      content=[dict(type='text', text='synthetic launch result')])]),
+                       toolUseResult=dict(isAsync=True, status='async_launched', agentId='synthetic-placed',
+                                          description='Synthetic', resolvedModel='synthetic-model',
+                                          prompt='Synthetic.', outputFile='/synthetic/placed.output',
+                                          canReadOutputFile=True, canContinueAgent=True, timestamp=old))
+    agent = reader('agent', [given, call, launched]).children.agents['toolu_AgentPlaced']
+    assert (agent.started, agent.acknowledged) == (at(3.1), at(3.2))
+
+    killed, killed_dequeue, tools = bash_rows.resume_rows()[:3]
+    broken = own.row('system', 5.7, own.NEW, subtype='synthetic-interruption')
+    exits = reader('exit', [*bash_rows.before_restart(), killed, killed_dequeue, tools,
+                            bash_rows.snapshot('synthetic-placed', 5.5), broken]).bash_relaunch
+    (exit, failed), = exits.failures
+    assert exit.task.call == own.CALL and failed == at(5.7)  # the breaking row's own time
+    assert exit.at == at(5.5)  # the sole exception: the checkpoint's snapshot time
 
 
 def test_the_ordinary_old_rows_reading_is_unchanged_by_the_tail_rule(person):

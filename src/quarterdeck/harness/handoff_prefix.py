@@ -171,12 +171,24 @@ TAIL_BOUND = 128 * record_file.MiB
 def restart_cut(seat, launched, record, start):
     """The current launch's pre-gate prefix as the physical cut of a machine restart (earlier_launches.ended_by_boot):
     its row count where _old_rows' whole proof holds, where every row after the prefix dates itself at or after START
-    (the current launch's journal start, zoned) by every value under a 'timestamp' key at any depth, and where the
-    prefix reads the same again after that tail; else 0. Every time the counted projection places by is a row's own
-    'timestamp' (its call, acknowledgement, start, exit, notice and later evidence, and an agent's start and result),
-    so no row written after the cut can be placed inside any earlier launch's window. An undated row places nothing.
-    A naive or unreadable time, a line that is not whole JSON, a tail past TAIL_BOUND, or a record that changes while
-    it is read holds. Errors of a reading propagate."""
+    (the current launch's journal start, zoned) by the times the counted projection places by, and where the prefix
+    reads the same again after that tail; else 0.
+
+    The counted projection (claude._Reader._counted_owned, Children.owned_agents) places each time by a row's own
+    top-level 'timestamp': a task's call (Task.called_at: the assistant row that calls it), its start and
+    acknowledgement (Task.started, Task.acknowledged_at: the one result row carrying its background task id), its
+    latest and other evidence (Task.latest, Task.other_evidence_at: its notices, running status, queue ends and
+    relaunch settlement), an unresolved exit's failure time (the row that broke it), and an agent's start and
+    acknowledgement (Agent.started, Agent.acknowledged: its call row and its launch result row). The sole exception is
+    an ordinary relaunch exit's own time (exit.at), which a file-history checkpoint can set
+    (BashRelaunchQueue.advance_ordinary, restart_checkpoint): that row has no top-level time and dates itself by its
+    snapshot's 'timestamp' (claude_record.file_history_checkpoint). So the cut reads a row's top-level 'timestamp'
+    where it is present, and the snapshot's 'timestamp' of a row of the exact empty checkpoint shape, whatever that
+    value is; every other nested time is the other readers' (receipts, queue slots, the late Bash attachment), places
+    nothing in a window, and is not read here. Either value must be a string with an explicit zone, at or after START;
+    an old, naive, unparseable or non-string one holds. A row with neither places nothing. No row written after the
+    cut can then be placed inside any earlier launch's window. A line that is not whole JSON, a tail past TAIL_BOUND,
+    or a record that changes while it is read holds. Errors of a reading propagate."""
     if not isinstance(start, datetime) or start.utcoffset() is None:
         return 0
     proved = _proved_prefix(seat, launched, record)
@@ -188,8 +200,12 @@ def restart_cut(seat, launched, record, start):
 
 
 def _dated_from(record, prefix, start):
-    """Every row of RECORD after PREFIX, whole, each 'timestamp' value at any depth zoned and at or after START."""
-    from .claude_record import OTHER_LINES
+    """Every row of RECORD after PREFIX, whole, dated at or after START by each time the counted projection places by
+    (restart_cut): its own top-level 'timestamp' where present, and the snapshot's 'timestamp' of the exact empty
+    file-history checkpoint shape (claude_record.file_history_checkpoint's, matched whatever its time is, since that
+    reader's None cannot tell an invalid time from another row). A present value is a string, explicitly zoned, at or
+    after START, or the tail holds. A row with neither places nothing; no other nested value is read."""
+    from .claude_record import OMIT_TYPE, OTHER_LINES
 
     with record_file.Opened(record, TAIL_BOUND) as source:
         info = source.stat
@@ -220,19 +236,22 @@ def _dated_from(record, prefix, start):
         row = json.loads(line)
         if not isinstance(row, dict):
             return False
-        pending = [row]
-        while pending:
-            value = pending.pop()
-            items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
-            for key, item in items:
-                if key == 'timestamp':
-                    if not isinstance(item, str):
-                        return False
-                    moment = datetime.fromisoformat(item.replace('Z', '+00:00'))
-                    if moment.utcoffset() is None or moment < start:
-                        return False
-                if isinstance(item, (dict, list)):
-                    pending.append(item)
+        times = [row['timestamp']] if 'timestamp' in row else []
+        snapshot = row.get('snapshot')
+        if (row.keys() == {'type', 'messageId', 'snapshot', 'isSnapshotUpdate'} and row['type'] == OMIT_TYPE
+                and row['isSnapshotUpdate'] is False and isinstance(snapshot, dict)
+                and snapshot.keys() == {'messageId', 'trackedFileBackups', 'timestamp'}
+                and snapshot['messageId'] == row['messageId'] and snapshot['trackedFileBackups'] == {}):
+            times.append(snapshot['timestamp'])  # the one nested time a placement takes (an ordinary exit's)
+        for value in times:
+            if not isinstance(value, str):
+                return False
+            try:
+                moment = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            except ValueError:
+                return False
+            if moment.utcoffset() is None or moment < start:
+                return False
     return True
 
 
