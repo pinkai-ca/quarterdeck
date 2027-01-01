@@ -1737,9 +1737,11 @@ def readiness_hold(data) -> str:
 
 
 def _posting_turn(seat, record, reading):
+    from . import delivery_hold
     info = record.stat()
     return dict(record=str(record), file=[info.st_dev, info.st_ino], conversation=reading.conversation,
-                turn=reading.turn, input_at=reading.state.last_input_at.isoformat(), start=seat.launched().start)
+                turn=delivery_hold.turn_identity(seat, record, reading),
+                input_at=reading.state.last_input_at.isoformat(), start=seat.launched().start)
 
 
 def _counted_turn(seat, data, record, reading):

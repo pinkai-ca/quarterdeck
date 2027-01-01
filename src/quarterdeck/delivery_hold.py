@@ -205,6 +205,15 @@ def _seat_at(runtime, name):
     return _seat(shipmod.load(Path(runtime).parent), name)
 
 
+def turn_identity(seat, record, reading):
+    """The open turn's identity to publish and to compare: the compaction reading's own turn, or, where the program's
+    reader proves a callback opened the turn after that typed prompt and received the input, that callback's
+    (capabilities.receiving_turn_reader). Publication and every check read it by this one rule."""
+    from .harness import capabilities
+    reader = capabilities.receiving_turn_reader(getattr(seat.harness, 'name', None))
+    return reading.turn if reader is None else reader(seat.harness, record, reading)
+
+
 def open_turn(seat) -> dict | None:
     """The seat's joined record and its open recorded turn under its current launch, read once; None when that
     cannot be proved (no launch, no joined record, an unread record, no open turn, or the launch moving meanwhile)."""
@@ -220,7 +229,8 @@ def open_turn(seat) -> dict | None:
         input_at = reading.state.last_input_at
         info = joined.record.stat()
         return json.loads(json.dumps(dict(record=str(joined.record), conversation=reading.conversation,
-                                          turn=reading.turn, input_at=input_at.isoformat() if input_at else None,
+                                          turn=turn_identity(seat, joined.record, reading),
+                                          input_at=input_at.isoformat() if input_at else None,
                                           file=[info.st_dev, info.st_ino], start=launched.start)))
     except Exception:
         return None

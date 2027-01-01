@@ -111,6 +111,17 @@ def counted_turn_end_reader(harness: str):
     return None
 
 
+def receiving_turn_reader(harness: str):
+    """The identity of the row that opened a seat's open turn, bound at a handoff's publication and compared at each
+    check (delivery_hold.turn_identity): claude_turn_end.receiving_turn, which takes the callback that received the
+    input where the compaction history names an earlier typed prompt. None for every other program, whose publication
+    keeps the compaction reading's own turn."""
+    if harness == "claude":
+        from .claude_turn_end import receiving_turn
+        return receiving_turn
+    return None
+
+
 def first_composer_reader(harness: str, version: str):
     """An optional first-input form and the native evidence needed on both sides of its capture."""
     if harness == "codex" and version == "0.180.0":
