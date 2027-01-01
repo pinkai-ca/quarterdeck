@@ -1665,7 +1665,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         return None, 'its turn is open or its record cannot be read'
     if posted:
         from . import counted_reply
-        if not counted_reply.same_turn(seat, record, selected[2]):
+        if not counted_reply.same_turn(seat, record, selected[2], order, handoff):
             return None, 'its handoff may be stale because the ship cannot prove it was posted in the last closed turn'
         tool_doubt = counted_reply.independent_hold(seat, state)
         if tool_doubt and tool_doubt != counted_reply.BACKGROUND_UNPROVED:

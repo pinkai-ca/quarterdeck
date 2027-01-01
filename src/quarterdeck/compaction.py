@@ -1736,11 +1736,13 @@ def readiness_hold(data) -> str:
     return f'a compaction readiness of it{on} is attested and not yet armed; its own arming request decides it'
 
 
-def _posting_turn(seat, record, reading):
+def _posting_turn(seat, record, reading, request=None, handoff_at=None):
+    """The posting turn as the delivery hold's publication records it (delivery_hold.open_turn), read now; REQUEST
+    and HANDOFF_AT are the handoff's, so the turn is named by the same rule (delivery_hold.turn_identity)."""
     from . import delivery_hold
     info = record.stat()
     return dict(record=str(record), file=[info.st_dev, info.st_ino], conversation=reading.conversation,
-                turn=delivery_hold.turn_identity(seat, record, reading),
+                turn=delivery_hold.turn_identity(seat, record, reading, request, handoff_at),
                 input_at=reading.state.last_input_at.isoformat(), start=seat.launched().start)
 
 
@@ -1761,7 +1763,7 @@ def _counted_turn(seat, data, record, reading):
             return False
         evidence = delivery_hold.publication(delivery_hold.load(runtime, seat.name), reply.id)
         return (evidence is not None and reading.state.last_input_at <= reply.at
-                and evidence.get('turn') == _posting_turn(seat, record, reading))
+                and evidence.get('turn') == _posting_turn(seat, record, reading, store.get(reply.re), reply.at))
     except (ShipError, OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
@@ -1906,7 +1908,8 @@ def _posted_from_turn(seat, handoff, report, record, reading) -> bool:
     try:
         evidence = delivery_hold.publication(delivery_hold.load(seat.ship.runtime, seat.name), handoff.id)
         return (evidence is not None and evidence.get('clear_report') == delivery_hold.digest(report)
-                and evidence.get('turn') == _posting_turn(seat, record, reading))
+                and evidence.get('turn') == _posting_turn(seat, record, reading,
+                                                          *delivery_hold.answered(seat.ship.runtime, handoff)))
     except (ShipError, OSError, ValueError, TypeError, AttributeError):
         return False
 
@@ -2385,7 +2388,7 @@ def manual_ready_refusal(seat, data, store, selected, screen, *, read_only=False
         return 'record-prefix'
     if not valid_binding(seat, data, reading, ready):
         return 'binding-invalid'
-    if evidence.get('turn') != _posting_turn(seat, record, reading):
+    if evidence.get('turn') != _posting_turn(seat, record, reading, order, handoff.at):
         return 'posting-turn'
     # Only waiting input has already been lifted. A known tool, even beside an unknown one, still holds.
     state = replace(reading.state, queued=(), queue_error=None)

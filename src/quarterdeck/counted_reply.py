@@ -305,13 +305,17 @@ def current(seat, store, candidate, metadata):
         return False
 
 
-def same_turn(seat, record, publication):
-    """Compare the native turn identity as well as the close and its timing."""
+def same_turn(seat, record, publication, order=None, handoff=None):
+    """Compare the native turn identity as well as the close and its timing. A publication that answers a request
+    names its turn by the handoff's own rule (delivery_hold.turn_identity, given ORDER and HANDOFF); a standalone self
+    handoff, which answers none, keeps the reading's own turn."""
     from . import compaction
     reading = seat.harness.compactions(record)
+    answered = ((order, handoff.at) if publication.get('request') is not None and order is not None
+                and handoff is not None else (None, None))
     return (not reading.reason and reading.state is not None and reading.state.turn_open is False
             and reading.state.last_input_at is not None and reading.turn is not None
-            and compaction._posting_turn(seat, record, reading) == publication['turn'])
+            and compaction._posting_turn(seat, record, reading, *answered) == publication['turn'])
 
 
 def refresh_act(service, data, seat, order_id):

@@ -205,18 +205,46 @@ def _seat_at(runtime, name):
     return _seat(shipmod.load(Path(runtime).parent), name)
 
 
-def turn_identity(seat, record, reading):
-    """The open turn's identity to publish and to compare: the compaction reading's own turn, or, where the program's
-    reader proves a callback opened the turn after that typed prompt and received the input, that callback's
-    (capabilities.receiving_turn_reader). Publication and every check read it by this one rule."""
+def turn_identity(seat, record, reading, request=None, handoff_at=None):
+    """The open or last turn's identity to publish and to compare for a handoff answering REQUEST, posted at
+    HANDOFF_AT: the compaction reading's own turn, or, where the program's reader proves the request's one accepted
+    watch batch on this launch (handoff_refresh._request_delivery, the start's own evidence) was received by the
+    callback that opened the turn after that typed prompt, that callback's (capabilities.receiving_turn_reader). A post
+    that answers no request (a standalone self handoff), a direct receipt, two accepted batches, no batch, or anything
+    unreadable keeps the reading's own turn. Publication, admission and every check read it by this one rule."""
     from .harness import capabilities
     reader = capabilities.receiving_turn_reader(getattr(seat.harness, 'name', None))
-    return reading.turn if reader is None else reader(seat.harness, record, reading)
+    if reader is None or request is None or handoff_at is None:
+        return reading.turn
+    try:
+        from . import handoff_refresh, post
+        runtime = seat.ship.runtime
+        launched = seat.launched()
+        direct, watched = handoff_refresh._request_delivery(seat, launched, post.Store(runtime), request, handoff_at,
+                                                            post.Attempts(runtime).all())
+        if direct or not watched:
+            return reading.turn
+        return reader(seat.harness, record, reading, datetime.fromisoformat(launched.at), handoff_at, watched)
+    except Exception:
+        return reading.turn
 
 
-def open_turn(seat) -> dict | None:
+def answered(runtime, message):
+    """The request MESSAGE answers and MESSAGE's own time, for turn_identity; (None, None) for a post that answers
+    none or whose request cannot be read, which then keeps the reading's own turn."""
+    if not getattr(message, 're', None):
+        return None, None
+    from . import post
+    try:
+        return post.Store(runtime).get(message.re), message.at
+    except (OSError, ValueError, TypeError, KeyError, ShipError):
+        return None, None
+
+
+def open_turn(seat, request=None, handoff_at=None) -> dict | None:
     """The seat's joined record and its open recorded turn under its current launch, read once; None when that
-    cannot be proved (no launch, no joined record, an unread record, no open turn, or the launch moving meanwhile)."""
+    cannot be proved (no launch, no joined record, an unread record, no open turn, or the launch moving meanwhile).
+    REQUEST and HANDOFF_AT, for a handoff that answers a request, let turn_identity name the receiving callback."""
     try:
         launched = seat.launched()
         joined = seat.join()
@@ -229,7 +257,7 @@ def open_turn(seat) -> dict | None:
         input_at = reading.state.last_input_at
         info = joined.record.stat()
         return json.loads(json.dumps(dict(record=str(joined.record), conversation=reading.conversation,
-                                          turn=turn_identity(seat, joined.record, reading),
+                                          turn=turn_identity(seat, joined.record, reading, request, handoff_at),
                                           input_at=input_at.isoformat() if input_at else None,
                                           file=[info.st_dev, info.st_ino], start=launched.start)))
     except Exception:
@@ -242,7 +270,7 @@ def posting(ship, message):
     seat = _seat(ship, message.sender)
     origin = request_queue.launch_binding(seat)
     own = request_queue.own_proof(seat.name, origin)
-    turn = open_turn(seat)
+    turn = open_turn(seat, *answered(ship.runtime, message))
     if turn is None:
         return None
     return dict(version=VERSION, drop=message.id, digest=digest(message), seat=seat.name, request=message.re,
@@ -325,7 +353,7 @@ def proved(runtime, message, proof, *, clearance=False):
                 return None
             info = record.stat()
             return seat if proof['turn'].get('file', [info.st_dev, info.st_ino]) == [info.st_dev, info.st_ino] else None
-        current = open_turn(seat)
+        current = open_turn(seat, *answered(runtime, message))
         filed = proof['turn']
         # A drop written by the previous copy carried only the record, conversation and turn.
         if current is not None and 'input_at' not in filed:
@@ -444,7 +472,7 @@ def _replacement_reason(runtime, data, request, message, held, evidence):
         override_stop.load(runtime, name)  # counts also returns False for an unreadable override
         return 'no longer has a valid reservation'
     posted = _posting_identity(evidence.get('turn'))
-    current = _posting_identity(open_turn(seat))
+    current = _posting_identity(open_turn(seat, request, message.at))
     if seat.launched() != live:
         raise post.HandoffUnchecked('open posting turn cannot be verified')
     if posted != current:

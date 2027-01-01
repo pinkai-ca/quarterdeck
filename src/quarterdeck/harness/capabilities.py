@@ -112,10 +112,10 @@ def counted_turn_end_reader(harness: str):
 
 
 def receiving_turn_reader(harness: str):
-    """The identity of the row that opened a seat's open turn, bound at a handoff's publication and compared at each
-    check (delivery_hold.turn_identity): claude_turn_end.receiving_turn, which takes the callback that received the
-    input where the compaction history names an earlier typed prompt. None for every other program, whose publication
-    keeps the compaction reading's own turn."""
+    """The identity of the row that received a counted handoff's request, bound at its publication and compared at
+    each check (delivery_hold.turn_identity): claude_turn_end.receiving_turn, which takes the watch callback the
+    request's accepted batch ties to it where the compaction history names an earlier typed prompt. None for every
+    other program, whose publication keeps the compaction reading's own turn."""
     if harness == "claude":
         from .claude_turn_end import receiving_turn
         return receiving_turn

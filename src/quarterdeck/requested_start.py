@@ -200,7 +200,7 @@ def proof(seat, store, order, record, reading, *, report_id=None, handoff_id=Non
     except ShipError:
         data = evidence = None
     if (evidence is None or evidence.get('digest') != delivery_hold.digest(handoff)
-            or evidence.get('turn') != compaction._posting_turn(seat, record, reading)):
+            or evidence.get('turn') != compaction._posting_turn(seat, record, reading, order, handoff.at)):
         return report, handoff, NOT_POSTED
     if held is not None:
         held['hold'] = data

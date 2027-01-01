@@ -15,10 +15,10 @@ file with its prefix unchanged across the reading (compactions.PrefixProof). Wit
 Rows written after the snapshot are outside it; a record that changes during the proof holds. No recognizer here is
 new or looser: the trailing forms are the existing reader's own. Fixed words only; nothing of a row is returned.
 
-The publication names the turn by the row that opened it (receiving_turn): the typed prompt the compaction history
-gives, or, where a notice's callback opened the turn after that prompt and the reading dates the seat's last input at
-that very callback (the watch's delivery), that callback. The compaction history never takes a callback as a turn, so
-without this a request the watch delivered would name an earlier typed prompt, whose turn ended long before.
+A counted publication names its turn by the row that received its request (receiving_turn): the typed prompt the
+compaction history gives, or, where the request's accepted watch batch ties it to the watch's callback that opened the
+turn after that prompt, that callback. The compaction history never takes a callback as a turn, so without this a
+request the watch delivered would name an earlier typed prompt, whose turn ended long before.
 This module is outside every reader-stamp set: it is reached only through capabilities.counted_turn_end_reader and
 capabilities.receiving_turn_reader.
 """
@@ -77,46 +77,53 @@ def _typed_prompt(row) -> bool:
     return row.get('type') == 'user' and prompt_text(row, UNBOUND) is not None
 
 
-def receiving_turn(harness, record, reading) -> str | None:
-    """The identity of the row that opened the reading's open turn, to bind at publication and compare at each check.
+def receiving_turn(harness, record, reading, since, handoff_at, watched) -> str | None:
+    """The identity of the watch callback that received a counted handoff's request, to bind at publication and to
+    compare at each check; the reading's own turn wherever that callback is not proved.
 
     ``reading`` is the compaction reading of ``record``; its turn is the last typed prompt, the one row the compaction
-    history takes as a turn. Where, after that prompt, a root notice callback of the form the compaction history skips
-    as no typed turn opened a later turn, and the reading dates the seat's last input at that callback's own time, that
-    callback received the input and its identity is returned. Otherwise the reading's own turn is returned unchanged:
-    no callback after the prompt, a later one the reading does not date the input at, a record not read whole, or a
-    typed prompt the reading has not yet taken. The row is chosen by its identity and its place in one snapshot, never
-    by a time alone: the time only confirms that the reading's input is that row's. Raises nothing."""
+    history takes as a turn. ``watched`` is the request's one accepted watch batch on this launch, as the start's
+    native fallback reads it (handoff_refresh._request_delivery): its lower bound and the watch's marker. The callback
+    is the row the start's own proof binds the request to (claude._refresh_request_root, with no direct receipt): the
+    latest root input at or before ``handoff_at`` since the launch, taken only where the reader's watch receipt names
+    that very row and the watch's retained binding for the batch's generation owns its task, unrivalled, with the
+    batch printed within that task's window. It is bound only where, besides, it is a root notice callback of the form
+    the compaction history skips, it follows the reading's typed prompt, the reading dates the seat's last input at
+    its own time, and no root input, typed or a callback, follows it in the record. A notice that reaches the turn
+    after the delivery without opening a turn of its own changes nothing; one that opens a later turn, another batch's
+    callback included, leaves the reading's own turn, which then holds. Raises nothing."""
     turn = getattr(reading, 'turn', None)
     state = getattr(reading, 'state', None)
     given = getattr(state, 'last_input_at', None)
-    if not isinstance(turn, str) or not turn or not isinstance(given, datetime):
+    if not isinstance(turn, str) or not turn or not isinstance(given, datetime) or not watched:
         return turn
     try:
-        from .claude import prompt_text
-        from .claude_background import DEQUEUE_VERSIONS, linked_notice_origin, linked_root, native_task_id
+        from . import json_record
+        from .claude import _Reader, _refresh_request_root, prompt_text
+        from .claude_background import DEQUEUE_VERSIONS, linked_notice_origin, linked_root
         binding = harness.binding(record)
         callbacks = binding.versions('watch', DEQUEUE_VERSIONS)  # the compaction history's own skip
-        parsed = claude_record.parse(Path(record))
-        if not parsed.ends_newline or parsed.skipped:
+        with json_record._read_lock:
+            snapshot = claude_record.parse(Path(record))
+            if not snapshot.ends_newline or snapshot.skipped:
+                return turn
+            root = _refresh_request_root(snapshot, record, since, handoff_at, lambda _text: False, ((), tuple(watched)),
+                                         _Reader.for_snapshot(record, snapshot))
+        if root is None or root[1] is not None:
+            return turn  # not proved, or an absorbed receipt, whose root is the typed prompt itself
+        rows = [row for _, row in snapshot.rows]
+        index, opened = root[0], rows[root[0]]
+        prompts = [place for place, row in enumerate(rows) if isinstance(row, dict) and _identity(row) == turn]
+        if (len(prompts) != 1 or prompts[0] >= index or not linked_notice_origin(opened, callbacks)
+                or _time(opened) != given):
             return turn
-        rows = [row for _, row in parsed.rows]
-        prompts = [index for index, row in enumerate(rows) if isinstance(row, dict) and _identity(row) == turn]
-        if len(prompts) != 1:
-            return turn
-        session = rows[prompts[0]].get('sessionId')
-        opened = None
-        for row in rows[prompts[0] + 1:]:
+        session = opened.get('sessionId')
+        for row in rows[index + 1:]:
             if not isinstance(row, dict) or row.get('type') != 'user' or row.get('isSidechain'):
                 continue
-            if linked_notice_origin(row, callbacks):
-                if (linked_root(row, session) and row.get('isMeta', False) is False
-                        and native_task_id(row.get('uuid'))):
-                    opened = row
-            elif prompt_text(row, binding) is not None:
-                return turn  # a typed prompt the reading has not taken: it reads as before, and a check then holds
-        if opened is None or _time(opened) != given:
-            return turn
+            if (linked_notice_origin(row, callbacks) and linked_root(row, session)
+                    and row.get('isMeta', False) is False) or prompt_text(row, binding) is not None:
+                return turn  # a later root input: the open or last turn is no longer the receiving one
         return _identity(opened)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return turn
