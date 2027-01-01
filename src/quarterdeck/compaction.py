@@ -920,7 +920,7 @@ def fresh_count(reading, data=None):
 
 def _windows(seat, data, record, reading, launched, saved, taken=None):
     """An adapter's sample can arm only events after the snapshot it measured. One authenticated at its origin and
-    taken on this very prefix is also handed back in TAKEN as (program, version, model, window, key)."""
+    taken on this very prefix is also handed back in TAKEN as (program, version, model, window, key, its own seat)."""
     previous = data.pop('context_window', None)
     if not getattr(reading, 'context', None):
         return None
@@ -942,21 +942,24 @@ def _windows(seat, data, record, reading, launched, saved, taken=None):
             # Authenticated at its origin (the key), taken on this very prefix (the stamp): the tuple may price a
             # summary of the same program, writer version and model wherever that summary's own record proves it.
             version, model, _ = reading.context
-            taken.append((seat.spec.harness, version, model, window, key))
+            taken.append((seat.spec.harness, version, model, window, key, seat.name))
         return previous if same else None
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         return None
 
 
-def _tuples(seat, data, armed, taken):
+def _tuples(seat, data, reading, armed, taken):
     """The authenticated windows this observation may use (compaction_windows), with every known disagreement held.
 
     A sample taken on this prefix is saved where it can be (take). A disagreement is known where such a sample could
     not save its conflict, where the armed window (authenticated when it was armed) differs from the tuple's saved
-    window, or where this seat's journal still carries one. Each holds its whole tuple for this decision, whatever
-    the index or epoch, and is written to the file once it can be; until then the journal carries it, every one of
-    them, across a proved successor too. A malformed or overfull carry holds every new window. A disagreement only
-    ever stops a window being used: no sample, stale or not, becomes new proof here."""
+    window, where a summary of the tuple whose own proved size strictly exceeds a window the tuple would supply (the
+    saved one, or the armed one where it applies to that summary), or where this seat's journal still carries one.
+    All are found before any summary is priced, so no order of events lets one be discounted. Each holds its whole
+    tuple for this decision, whatever the index or epoch, and is written to the file once it can be; until then the
+    journal carries it, every one of them, across a proved successor too. A malformed or overfull carry holds every
+    new window. A disagreement only ever stops a window being used: no sample, stale or not, and no size becomes proof
+    here."""
     from . import compaction_windows as windows
     runtime, program = seat.ship.runtime, seat.spec.harness
     carried, malformed = windows.disputes_of(data.get('window_disputes'))
@@ -964,20 +967,38 @@ def _tuples(seat, data, armed, taken):
     for sample in taken:
         tuples = windows.take(runtime, tuples, *sample)
     found = {}
-    for name, pair in carried:
-        found.setdefault(name, pair)
+
+    def add(name, conflict):
+        if conflict is not None:
+            found[name] = found[name].merged(conflict) if name in found else conflict
+
+    for name, conflict in carried:
+        add(name, conflict)
     if isinstance(tuples, dict):
         disk = windows.load(runtime)
         for name, state in tuples.items():
             if windows.recorded(tuples, name) and not windows.recorded(disk, name):
-                found.setdefault(name, list(state)[:2])  # a conflict this observation saw but could not save
-        if armed and isinstance(armed.get('context'), list) and len(armed['context']) == 3:
-            name = (program, armed['context'][0], armed['context'][1])
-            saved = windows.lookup(tuples, *name)
+                add(name, state)  # a conflict this observation saw but could not save
+        context = armed.get('context') if armed else None
+        if isinstance(context, list) and len(context) == 3:
+            name = (program, context[0], context[1])
+            saved = windows.origin(tuples, name)
             if saved is not None and saved[0] != armed['window']:
-                found.setdefault(name, sorted({saved[0], armed['window']}))
-    for name, pair in found.items():
-        tuples = windows.dispute(tuples, name, pair)
+                # The saved window keeps the seat that proved it; the armed one is this seat's own sample.
+                add(name, windows.Conflict.of([saved, (armed['window'], seat.name)]))
+        for index, size in enumerate(getattr(reading, 'sizes', ())):
+            if not (size.external_window and size.model and size.version and type(size.tokens) is int):
+                continue
+            name = (program, size.version, size.model)
+            candidates = [windows.origin(tuples, name)]
+            if (armed and index >= armed['raw_count']
+                    and armed['context'] == [size.version, size.model, size.epoch]):
+                candidates.append((armed['window'], seat.name))
+            for candidate in candidates:
+                if candidate is not None and size.tokens > candidate[0]:  # equality is allowed
+                    add(name, windows.Conflict.of([candidate], [(size.tokens, seat.name)]))
+    for name, conflict in found.items():
+        tuples = windows.dispute(tuples, name, conflict)
     pending = windows.settle(runtime, list(found.items())) if found else []
     if pending or malformed:
         data['window_disputes'] = windows.dispute_items(pending) + malformed  # never cut short, never dropped
@@ -986,6 +1007,39 @@ def _tuples(seat, data, armed, taken):
     if malformed or len(pending) > windows.MAX_DISPUTES:
         return windows.UNREADABLE  # held whole until every carried dispute is recorded or read
     return tuples
+
+
+def _held_detail(seat, data) -> str:
+    """For a detailed reading alone, read-only: each tuple of this seat's unpriced summaries that a known disagreement
+    holds, the windows and the seats whose authenticated samples gave them, recorded in the ship's file or still
+    pending in this seat's journal. Nothing is written, and no key or private text is shown."""
+    from . import compaction_windows as windows
+    names = []
+    for item in data['sizes']:
+        if (isinstance(item, dict) and item.get('verdict') == 'unknown window'
+                and isinstance(item.get('model'), str) and item['model']
+                and isinstance(item.get('version'), str) and item['version']):
+            name = (seat.spec.harness, item['version'], item['model'])
+            if name not in names:
+                names.append(name)
+    if not names:
+        return ''
+    tuples = windows.load(seat.ship.runtime)
+    carried, malformed = windows.disputes_of(data.get('window_disputes'))
+    parts = []
+    if malformed:
+        parts.append('an unreadable carried window disagreement holds new windows')
+    for name in names:
+        state = windows.held(tuples, carried, name)
+        if state == 'unreadable':
+            parts.append('the ship\'s window file is unreadable and holds new windows')
+            break
+        if state is not None:
+            how, conflict = state
+            shown = ', '.join(f'{window} from {origin}' for window, origin in conflict.windows)
+            shown += ''.join(f'; a summary of {size} from {reporter} exceeds it' for size, reporter in conflict.sizes)
+            parts.append(f'{name[0]} {name[2]} on {name[1]} held ({how}): {shown}')
+    return ''.join(f' · {part}' for part in parts)
 
 
 def observe(seat, data, record, reading, launched):
@@ -1040,7 +1094,7 @@ def observe(seat, data, record, reading, launched):
         saved = []
     taken = []
     armed = _windows(seat, data, record, reading, launched, saved, taken)
-    tuples = _tuples(seat, data, armed, taken)
+    tuples = _tuples(seat, data, reading, armed, taken)
     data['sizes'] = [size.receipt() for size in _measured(reading, saved, armed, tuples, seat.spec.harness)]
     data.update(source=source, count=fresh_count(reading, data), extent=reading.extent, digest=reading.digest,
                 source_launch=key or data['source_launch'], disabled=False, reading_unknown=False)
@@ -3513,4 +3567,6 @@ def status(seat, *, alerts_only=False, summary=False):
         for reason in ('unknown model', 'unknown window', 'unknown size'):
             if unknown := verdicts.count(reason):
                 detail += f' · {unknown} counted with {reason}'
+        if not summary:
+            detail += _held_detail(seat, data)
     return f'compactions {count}/{threshold}: {detail}'
