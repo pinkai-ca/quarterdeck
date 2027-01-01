@@ -641,6 +641,41 @@ def _died_at_once(seat, pane, pane_id: str, program: str):
 
 
 _LIVE = object()  # carriage loads the live journal and hold unless a projection is passed
+# The service's own warm post readers, lent to one automatic fresh start of one seat (warm_post_readers): the
+# runtime, the seat's name, and its Store and Attempts. Only that seat's carriage on that runtime reads through them,
+# after its independent claim; every other reader, and every caller without the pair, reads cold as before.
+_WARM_POST: ContextVar[tuple | None] = ContextVar('quarterdeck_seat_warm_post', default=None)
+
+
+@contextmanager
+def warm_post_readers(seat, store, attempts):
+    """Lend the service's Store and Attempts to SEAT's carriage for this one fresh start, and take them back in
+    finally, whatever ends it. Each access keeps the readers' own checks (their stamps, listings and inventory): no
+    view is shared, nothing is cached beyond what they already keep. A caller missing either reader lends none, and
+    masks any pair lent around it for the extent of its own scope."""
+    lent = (None if store is None or attempts is None
+            else (Path(seat.ship.runtime).absolute(), seat.name, store, attempts))
+    token = _WARM_POST.set(lent)
+    try:
+        yield
+    finally:
+        _WARM_POST.reset(token)
+
+
+def _post_readers(seat, cold=None):
+    """The Store and Attempts SEAT's carriage reads through: the service's warm pair where it lent them to this very
+    seat on this very runtime (warm_post_readers), each access keeping their own checks; else cold ones, as before, the
+    Store being COLD (the claim's own, independent of any lent pair) where the caller has one. It reads only the
+    seat's ship and name, so any seat-shaped caller of Seat.carriage takes it."""
+    lent = _WARM_POST.get()
+    runtime = Path(seat.ship.runtime).absolute()
+    if lent is not None and lent[0] == runtime and lent[1] == seat.name:
+        store, attempts = lent[2], lent[3]
+        if (isinstance(store, post.Store) and isinstance(attempts, post.Attempts)
+                and Path(store.dir).absolute() == runtime / 'post' / 'store'
+                and Path(attempts.dir).absolute() == runtime / 'post' / 'attempts'):
+            return store, attempts
+    return (cold if cold is not None else post.Store(seat.ship.runtime)), post.Attempts(seat.ship.runtime)
 
 
 class Seat:
@@ -2369,17 +2404,19 @@ class Seat:
             # handoff, no notice history. A hand screens only with no open order of its own; an unreadable hold
             # counts as one. The hand's next ordinary start, once the hold is released, carries its index again.
             return carriagemod.Carriage(None, [])  # no first message at all: the native brief still loads
-        store, attempts = post.Store(self.ship.runtime), post.Attempts(self.ship.runtime)
         with post.admission(self.ship.runtime, self.name):
             # law: context-is-cache -- what the seat printed whole with qd thread is receipted here, by this unjailed
             # qd, before the index is built, so a reading made before this launch is dated before it.
-            # A preview takes the same lock and claims nothing.
-            if claim:
+            # A preview takes the same lock and claims nothing. The claim reads the post on its own, as before.
+            claimed = post.Store(self.ship.runtime) if claim else None
+            if claimed is not None:
                 try:
                     post_reads.take(self.ship.runtime, self.name, lambda: (
-                        message.id for message in store.all() if self.name in (message.sender, message.to)))
+                        message.id for message in claimed.all() if self.name in (message.sender, message.to)))
                 except Exception as error:  # a claim never stops a launch: the index is built without it
                     post_reads.refused(self.ship.runtime, self.name, f'taking its claim failed ({error!r})')
+            # Without a lent pair the claim's own Store is the cold reader, with its ordinary checks on each access.
+            store, attempts = _post_readers(self, cold=claimed)
             chosen = self._carry_selection(store, attempts, resume_id, brief_at)
             refused, history, latest, queued, outstanding = (chosen.refused, chosen.history, chosen.latest,
                                                              chosen.queued, chosen.outstanding)

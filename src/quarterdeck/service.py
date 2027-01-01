@@ -4341,7 +4341,11 @@ class Service:
         from . import relaunch_intent
         from . import end_proof
         # An automatic fresh start under its own rules (hand_door, the closed order): not the hand's input proof.
-        with relaunch_intent.section(self, seat, 'after-order', resume=False, automatic=True), end_proof.automatic():
+        from .seat import warm_post_readers
+        # The service's warm readers are lent to this seat's carriage alone (warm_post_readers); the decision and its
+        # recheck read as before, outside any new view.
+        with (relaunch_intent.section(self, seat, 'after-order', resume=False, automatic=True), end_proof.automatic(),
+              warm_post_readers(seat, getattr(self, 'store', None), getattr(self, 'attempts', None))):
             proof = seat.fresh(recheck=recheck) if recheck is not None else seat.fresh()  # law: context-is-cache
         self.log('fresh', seat=seat.name, proof=proof)
 
