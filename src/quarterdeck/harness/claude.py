@@ -4313,16 +4313,20 @@ _COUNTED_TOOL_REFUSALS = frozenset({
 })
 
 
+# The counted decision's own fixed refusal naming a machine restart's stopped notice: the tools' fall-through words with
+# the reading's queue error (refresh_handoff_turn), byte for byte the restart proof's REFUSAL (claude_restart), which
+# the reader does not import.
+_NOTICE_REFUSAL = f'its tools are open or cannot all be read: {STOPPED_RESUME}'
+
+
 def _counted_notice_refusal(state, why, restart):
     """WHY, the counted execution reading's refusal; or, where the check's own STATE is the ordinary reading (no
     RESTART) holding on exactly a machine restart's stopped notice and WHY refuses its remaining tools alone, the
-    counted decision's own fixed refusal naming that notice (claude_restart.REFUSAL), as the automatic route's refusal
-    names it. That is the one form on which the check decides again on the settled notice
-    (handoff_refresh._notice_refusal).
-    Only the words change; every other refusal stands as it is."""
-    from . import claude_restart
-    if restart is None and getattr(state, 'queue_error', None) == claude_restart.HOLD and why in _COUNTED_TOOL_REFUSALS:
-        return claude_restart.REFUSAL
+    counted decision's own fixed refusal naming that notice (_NOTICE_REFUSAL), as the automatic route's refusal names
+    it. That is the one form on which the check decides again on the settled notice
+    (handoff_refresh._notice_refusal). Only the words change; every other refusal stands as it is."""
+    if restart is None and getattr(state, 'queue_error', None) == STOPPED_RESUME and why in _COUNTED_TOOL_REFUSALS:
+        return _NOTICE_REFUSAL
     return why
 
 
@@ -4520,7 +4524,9 @@ class _Reader(JsonLinesReader):
 
     @property
     def tools_known(self):
-        return self.__dict__.get('tools_known', True)
+        """The stored value, false wherever any part of the record left the tools unknown; false too while a measured
+        Remote Control row stands kept apart (counted_remote_rows), unless a lifted reading suspends those (state)."""
+        return self.__dict__.get('tools_known', True) and not self.__dict__.get('counted_remote_rows')
 
     @tools_known.setter
     def tools_known(self, value):
@@ -4705,19 +4711,9 @@ class _Reader(JsonLinesReader):
         self.refresh_suffix = duration, snapshot.line_count
         return True
 
-    @property
-    def tools_known(self) -> bool:
-        """Whether every tool activity of the record is classified: false where any part leaves it unknown, a measured
-        Remote Control row kept apart (counted_remote_rows) among them, unless a lifted reading suspends those."""
-        return self.__dict__.get('_tools_known', True) and not self.__dict__.get('counted_remote_rows')
-
-    @tools_known.setter
-    def tools_known(self, value) -> None:
-        self._tools_known = value
-
     def known_apart_from_remote(self) -> bool:
         """Whether every tool activity is classified but for the measured Remote Control rows (counted_remote_rows)."""
-        return self.__dict__.get('_tools_known', True)
+        return self.__dict__.get('tools_known', True)
 
     def state(self, *, launched_at=None, read_history_note=False, counted=None, restart=None, lift_remote=False):
         """LIFT_REMOTE, given by the counted decision's own disposable readings alone where a settlement was read,
@@ -5695,9 +5691,12 @@ class _Reader(JsonLinesReader):
             if (not (data_flow_metadata(entry) or self.marked_read_bookkeeping(entry))
                     or self.metadata_session not in (None, entry['sessionId'])):
                 if (entry is not self.unterminated and type(line) is int
-                        and self.metadata_session in (None, entry['sessionId'])
-                        and counted_remote_row(entry, self.record.stem)):
-                    self.counted_remote_rows.append(line)  # unknown tools still, unless a lifted reading (state)
+                        and counted_remote_row(entry, self.record.stem)
+                        and self.metadata_session in (None, entry.get('sessionId'))):
+                    # Unknown tools still, unless a lifted reading (state); counted as the unknown mark its false was,
+                    # so the progress walk reads the row as before.
+                    self.counted_remote_rows.append(line)
+                    self.__dict__['unknown_marks'] = self.__dict__.get('unknown_marks', 0) + 1
                 else:
                     self.tools_known = False
                 if mixed_remote_input(entry) and entry['sessionId'] == self.remote_input.session:

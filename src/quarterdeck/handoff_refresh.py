@@ -1623,7 +1623,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     _section('intent')  # the timed sections of this check (_Steps.INNER): a monotonic read each, nothing else
     if acting is not None:
         # No set-aside or settlement of an earlier check stands: only this check's admitting pass publishes them.
-        acting.counted_aside, acting.restart_settlement = (), None
+        acting.counted_aside, acting.restart_settlement, acting.proved_tools = (), None, None
         from . import relaunch_intent
         state = relaunch_intent.own_intent_state(seat)
         if state not in (None, 'intact'):
@@ -1665,14 +1665,14 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         options = dict(own=own, acting=acting, requested=requested, projected=projected, automatic=automatic,
                        explicit=explicit, selected=selected, inventory=inventory)
         ordinary, observed, proved = (None if evidence is None else []), {}, {}
-        found, why = _check(service, seat, order_id, store, evidence=ordinary, observed=observed, published=proved,
+        found, why = _check(service, seat, order_id, store, evidence=ordinary, observed=observed, pass_out=proved,
                             **options)
         chosen = ordinary
         if (why is not None and _settle_pass(automatic, acting, requested, explicit)
                 and _notice_refusal(seat, why, observed)):
             trial, trial_proved = (None if evidence is None else []), {}
             again, because = _check(service, seat, order_id, store, evidence=trial, settled=settled,
-                                    settle_notice=observed, published=trial_proved, **options)
+                                    settle_notice=observed, pass_out=trial_proved, **options)
             if because is None:
                 found, why, chosen, proved = again, None, trial, trial_proved
         if evidence is not None:
@@ -1718,16 +1718,16 @@ def _counted_end(seat, record, selected, earliest, handoff, report_at) -> bool:
 
 
 def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None,
-           projected=False, automatic=False, settled=None, settle_notice=None, observed=None, published=None):
+           projected=False, automatic=False, settled=None, settle_notice=None, observed=None, pass_out=None):
     """CHECK's one decision. OBSERVED (the ordinary pass) receives what its reading read: the launch, the record, its
     identity and the reading's queue error. SETTLE_NOTICE (check's second pass, after the ordinary pass refused on
     exactly the notice) is that observation: where this reading is not the same launch, record and identity holding on
     the same notice, or no settlement is proved, it returns NO_SETTLEMENT at once; else it reads the settled notice in
-    place of the ordinary reading, and SETTLED receives the settlement where this decision admits on it. PUBLISHED
+    place of the ordinary reading, and SETTLED receives the settlement where this decision admits on it. PASS_OUT
     receives what this pass proved for the act (proved_tools, counted_aside, restart_settlement); check sets them on
     the act only from the pass that admitted."""
-    if published is None:
-        published = {}
+    if pass_out is None:
+        pass_out = {}
     from . import idle, pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
@@ -2126,11 +2126,11 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
             if posted:
                 # An idle projection may remove one registered watch. Compare
                 # it only with tools proved by this full check.
-                # Published on the act by check from the admitting pass alone (PUBLISHED).
-                published['proved_tools'] = state.active_tools
+                # Published on the act by check from the admitting pass alone (PASS_OUT).
+                pass_out['proved_tools'] = state.active_tools
                 # The explicit counted route's set-aside, proved just now on the same reading (_counted_aside): the
                 # execution recheck sets aside exactly these tools and no others (counted_reply.independent_hold).
-                published['counted_aside'] = counted_aside[-1] if counted_aside else ()
+                pass_out['counted_aside'] = counted_aside[-1] if counted_aside else ()
                 if getattr(acting, 'remote_events', remote_events) != remote_events:
                     return None, 'its Remote Control evidence changed before retirement'
                 acting.remote_events = remote_events
@@ -2151,7 +2151,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         if settled is not None:
             settled.append(restart)
         # The execution recheck reads this same settlement again, or holds (counted_reply.independent_hold).
-        published['restart_settlement'] = restart
+        pass_out['restart_settlement'] = restart
     return handoff, None
 
 

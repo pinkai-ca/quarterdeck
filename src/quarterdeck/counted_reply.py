@@ -487,8 +487,8 @@ def independent_hold(seat, state, *, proved_tools=None, aside=(), settled=None):
         if why := _reading_hold(state):
             return why
     held = getattr(state, 'input_hold', None)
-    if not held and state.pending_tools == () and not state.active_tools:
-        return None
+    if not aside and not held and state.pending_tools == () and not state.active_tools:
+        return None  # with ASIDE, every tool set aside must still stand in both readings (below)
     allows = getattr(seat.harness, 'counted_background', None)
     if aside:
         rest, proved = list(state.active_tools), list(proved_tools or ())

@@ -391,8 +391,8 @@ def two_passes(monkeypatch, *, ordinary, settled, acting, reading=NOTICE_READING
 
 
 def explicit_act(**fields):
-    return SimpleNamespace(request=None, handoff='ord-synthetic-handoff', counted_record=None, metadata={},
-                           posted_reply=True, **fields)
+    return SimpleNamespace(**{**dict(request=None, handoff='ord-synthetic-handoff', counted_record=None, metadata={},
+                                     posted_reply=True), **fields})
 
 
 FALLBACK = f'{counted_reply.BACKGROUND_UNPROVED}. The native fallback refused because {claude_restart.REFUSAL}'
@@ -889,8 +889,8 @@ def whole_path_shape(found, *, fault=None):
             snapshot = data_flow(*snapshot['records'], remote_input(96), snapshot=True)
         elif fault == 'unmeasured-item':
             snapshot = data_flow(*snapshot['records'], dict(unmeasured=True), snapshot=True)
-        request = next(index for index, row in enumerate(rows) if row.get('uuid') == 'prompt-refresh')
-        rows[request:request] = [snapshot]
+        notice = next(index for index, row in enumerate(rows) if row.get('uuid') == 'restart-notice')
+        rows[notice + 1:notice + 1] = [snapshot]  # after the cut, before the request: the turn proof places it
         if fault == 'two-responses':
             rows[0] = data_flow(remote_input(97), LISTED_RESPONSE, dict(response_id='msg_SyntheticSecond'))
         enqueue = next(index for index, row in enumerate(rows) if row.get('type') == 'queue-operation')
@@ -976,3 +976,47 @@ def test_the_execution_reading_takes_the_counted_proof_under_a_settlement():
         return observed, "its remaining tools are not proved to be this seat's own background work"
     assert claude._counted_execution_refusal(view, COMPLETE, state, LAUNCH, unproved, *settled) is not None, \
         'no counted proof: it holds'
+
+
+# -- regressions: the per-pass results, the recheck's set-aside, and the ordinary reading's marks --------------------
+
+def test_the_check_keeps_its_per_pass_results_apart_from_the_lifecycle_posts():
+    import inspect
+    parameters = inspect.signature(handoff_refresh._check).parameters
+    assert 'pass_out' in parameters and 'published' not in parameters
+
+
+def test_an_early_refusal_leaves_nothing_of_an_earlier_check_on_the_act(monkeypatch):
+    from quarterdeck import relaunch_intent
+    monkeypatch.setattr(relaunch_intent, 'own_intent_state', lambda seat: 'gone')
+    acting = explicit_act(proved_tools=('stale tools',), counted_aside=('stale aside',), restart_settlement='stale')
+    found, why = handoff_refresh.check(SimpleNamespace(runtime='synthetic-runtime'), SimpleNamespace(name='quill'),
+                                       'synthetic-order', None, acting=acting)
+    assert found is None and why == 'its own relaunch intent is gone during this fresh start'
+    assert (acting.proved_tools, acting.counted_aside, acting.restart_settlement) == (None, (), None)
+
+
+def test_a_set_aside_on_an_empty_reading_holds():
+    old = tools()[0]
+    empty = claude._ClaudeState(turn_open=False, active_tools=(), pending_tools=())
+    assert counted_reply.independent_hold(recheck_seat(), empty, proved_tools=(old,), aside=(old,)) == \
+        counted_reply.BACKGROUND_UNPROVED
+    assert counted_reply.independent_hold(recheck_seat(), empty, proved_tools=()) is None, 'without one, as before'
+
+
+def test_a_kept_apart_row_marks_the_ordinary_reading_as_its_old_false_did(tmp_path):
+    kept = claude._Reader(forms.record(tmp_path, [*closed_turn(), restated()]))
+    other = claude._Reader(forms.record(tmp_path, [*closed_turn(),
+                                                   data_flow(*restated()['records'], dict(unmeasured=True),
+                                                             snapshot=True)]))
+    assert kept.__dict__.get('unknown_marks', 0) == other.__dict__.get('unknown_marks', 0) > 0
+    assert kept.__dict__['tools_known'] is True and other.__dict__['tools_known'] is False
+    assert not kept.tools_known and not other.tools_known and kept.known_apart_from_remote()
+
+
+def test_a_data_flow_row_without_a_session_is_taken_as_before(tmp_path, monkeypatch):
+    could_not = []
+    monkeypatch.setattr(claude._Reader, 'unknown_tools', lambda self, *args: could_not.append(args))
+    sessionless = dict(type='data-flow-records', records=[dict(tool_use_id='toolu_Synthetic')])
+    reader = claude._Reader(forms.record(tmp_path, [*closed_turn(), sessionless]))
+    assert could_not == [] and reader.counted_remote_rows == [] and not reader.tools_known
