@@ -124,7 +124,8 @@ def test_a_watch_straight_under_the_program_is_not_a_shell_of_its_own(case):
 
 
 def test_a_watch_beside_other_work_in_one_shell_is_not_alone(case):
-    shell = case.run(['bash', '-c', f'sleep 120 & {WATCH}; true'])
+    # Bash ignores SIGINT for background jobs. Let the group interrupt close the sibling's pipes too.
+    shell = case.run(['bash', '-c', f'env --default-signal=INT sleep 120 & {WATCH}; true'])
     pid = case.registered(shell)
     assert parent(pid) == shell.pid and len(inbox_watch.children(shell.pid)) == 2
     assert inbox_watch.alone(case.seat) is False
