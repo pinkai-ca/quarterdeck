@@ -156,7 +156,8 @@ def empty_framed(screen, width, height):
             or _crew_cells(raw[-1]) != width - 1
             or any('tab to queue message' in row or 'Messages to be submitted' in row for row in rows)
             or any(_ELAPSED.search(row) for row in rows[clock:])
-            or _crew_activity(unruled, p, (), empty=True, words=range(clock, p), live=range(clock, len(unruled)))
+            or _crew_activity(unruled, p, (), empty=True, words=range(clock, p),
+                               live_rows=range(clock, len(unruled)))
             is not False):
         return False
     return _reply_tail(rows, raw, clock, p - 2, width)

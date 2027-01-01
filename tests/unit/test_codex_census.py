@@ -827,7 +827,7 @@ def test_every_other_framed_screen_holds(bad):
     changed = {
         'working-tail': (64, '• Working (12s • esc to interrupt)'),
         'working-above': (20, '• Working (3s • esc to interrupt)'),
-        'elapsed': (40, '• Ran generated (3s)'), 'clock-in-tail': (64, FRAMED_CLOCKS[29]),
+        'elapsed': (64, '• Ran generated (3s)'), 'clock-in-tail': (64, FRAMED_CLOCKS[29]),
         'clock-displaced': (65, FRAMED_CLOCKS[29]), 'continuation-first': (62, '  ' + 'x' * 23),
         'stray': (63, '↑ generated'), 'sign': (63, '⚠ generated'), 'count': (64, forms.BACKGROUND_180_COUNTS[1]),
         'queue-hint': (63, 'tab to queue message'), 'queue-item': (63, '↳ generated'),
@@ -962,13 +962,25 @@ def test_an_earlier_count_row_in_its_measured_form_still_holds_by_the_screen_rea
 
 @pytest.mark.parametrize('at', ['r36', 'r20', 'r9', 'r64'])
 @pytest.mark.parametrize('sign', [
-    '• Working (12s • esc to interrupt)', 'esc to interrupt', '• Ran generated (3s)', 'tab to queue message',
+    '• Working (12s • esc to interrupt)', 'esc to interrupt', 'tab to queue message',
     'Queued follow-up inputs', 'Messages to be submitted at end of turn', '↳ generated',
     '  GPT-6.3 Astra high · ~/generated · label', codex.UNFRAMED_FOOTER, '─' * FRAMED[0],
-], ids=['live-heading', 'interrupt', 'elapsed', 'queue-hint', 'preview', 'preview-submitted', 'queue-item',
+], ids=['live-heading', 'interrupt', 'queue-hint', 'preview', 'preview-submitted', 'queue-item',
         'second-status', 'second-footer', 'rule'])
 def test_a_live_sign_anywhere_on_the_framed_screen_holds(at, sign):
+    """A live row's whole form and a bare marker row hold anywhere (the door's transcript reading names neither
+    prose), as do the whole-screen signs."""
     assert not census.empty_framed(read_framed(framed_turns(**{at: sign})), *FRAMED)
+
+
+@pytest.mark.parametrize('at', ['r36', 'r20'])
+def test_an_elapsed_time_in_a_finished_turn_is_history_and_after_the_clock_holds(at):
+    """An elapsed time the screen reader does not read as activity is history above the last clock; from the
+    clock down it holds as a live sign."""
+    above = read_framed(framed_turns(**{at: '• Ran generated (3s)'}))
+    assert above.working is False and census.empty_framed(above, *FRAMED)
+    below = read_framed(framed_turns(r64='• Ran generated (3s)'))
+    assert not census.empty_framed(below, *FRAMED)
 
 
 def framed_status(folder, label='label'):
@@ -1117,3 +1129,17 @@ def test_the_marked_framed_rest_proves_only_with_the_record_and_the_process_cens
     process(live.root, 131, 123, 8 * HZ)
     thread(live.root, 123, 123, '131 ')
     assert idle.reading(crew.seat).hold is not None
+
+
+def test_a_second_sign_after_an_accepted_live_row_holds_on_the_plain_form():
+    """The plain reading accepts one live heading in its place; a second sign after it holds, never raises."""
+    rows = [''] * 71
+    rows[67] = '› ' + codex.PLACEHOLDER
+    rows[64] = '• Working (12s • esc to interrupt)'
+    assert forms._crew_activity(rows, 67, (-3,), empty=True) is True
+    rows[65] = '  ' + 'x' * 20 + ' esc to interrupt'
+    assert forms._crew_activity(rows, 67, (-3,), empty=True) is None
+    rows[65] = '  ' + 'x' * 20 + ' (4s)'
+    assert forms._crew_activity(rows, 67, (-3,), empty=True) is None
+    assert forms._crew_activity(rows, 67, (-3,), empty=True, live_rows=range(60, 71)) is None
+    assert forms._crew_activity(rows, 67, (-3,), empty=True, live_rows=range(66, 71)) is False
