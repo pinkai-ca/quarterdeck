@@ -199,7 +199,34 @@ def test_threshold_receipt_preserves_skips_coverage_and_private_identity(tmp_pat
     assert 'Complete cases strictly over 5.0 seconds (1)' in text
     assert 'secret-word' not in text + json.dumps(timing)
     assert [row['case'] for row in timing.pop('over')['cases']] == [digest(ids[1])]
+    sequence = json.dumps(ids, separators=(',', ':')).encode()
+    assert timing['identity_check'].pop('collection_order') == [len(ids), hashlib.sha256(sequence).hexdigest()]
     assert found == evidence.analyse(tmp_path / 'e', 0, case_timing=True)
+
+
+def test_threshold_binds_ordinals_only_for_a_proved_collection(tmp_path):
+    a, b = ORDER[:2]
+
+    def proof(name, first, second, reports):
+        folder = tmp_path / name
+        workers = {'gw0': first, 'gw1': second}
+        for worker, ids in workers.items():
+            write(folder, worker, START, dict(kind='collected', nodeids=ids, complete=True))
+        write(folder, 'main', START, *(dict(kind='node_collected', node=k, nodeids=v) for k, v in workers.items()),
+              *reports, dict(kind='finish', exitstatus=0))
+        found = evidence.analyse(folder, 0, case_timing=True, case_timing_over=5)
+        return found['timing']['cases']['identity_check']
+
+    rows = [*case(a), *case(b)]
+    original = proof('original', [a, b], [a, b], rows)
+    assert original == proof('same', [a, b], [a, b], [*case(b), *case(a)])
+    reordered = proof('reordered', [b, a], [b, a], rows)
+    assert 'secret-word' not in json.dumps(original) and '::' not in json.dumps(original)
+    assert original.pop('collection_order') != reordered.pop('collection_order')
+    assert original == reordered and original['complete']
+    for invalid in (proof('disagreement', [a, b], [b, a], rows),
+                    proof('missing', [a, b], [a, b], rows[:-1])):
+        assert not invalid['complete'] and 'collection_order' not in invalid
 
 
 def test_a_case_another_workers_collection_alone_lists_is_kept_and_flagged_never_lost():

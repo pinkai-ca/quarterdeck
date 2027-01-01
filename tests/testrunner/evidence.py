@@ -250,8 +250,8 @@ def case_identity(nodeid: str, ordinal: int | None) -> dict:
             'ordinal': ordinal}
 
 
-def _fingerprint(rows):
-    data = json.dumps(sorted(rows), sort_keys=True, separators=(',', ':')).encode()
+def _fingerprint(rows, *, ordered=False):
+    data = json.dumps(rows if ordered else sorted(rows), sort_keys=True, separators=(',', ':')).encode()
     return [len(rows), hashlib.sha256(data).hexdigest()]
 
 
@@ -528,8 +528,11 @@ def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None, case_timin
     if case_timing:  # opt in only: the default receipt is unchanged
         recorded = list(node_sets.values()) if node_sets else [collected[-1]['nodeids']] if collected else []
         found_timing['cases'] = cases(main, recorded, over=case_timing_over)
-        found_timing['cases']['identity_check'] = identity_check(
-            events, workers, node_sets, complete and not deselected and collection_known)
+        proof = identity_check(events, workers, node_sets, complete and not deselected and collection_known)
+        if case_timing_over is not None and proof['complete']:
+            # Only an agreed, unique collection can bind the same ordinals across runs.
+            proof['collection_order'] = _fingerprint(recorded[0], ordered=True)
+        found_timing['cases']['identity_check'] = proof
     return {
         'timing': found_timing,
         'complete': complete,

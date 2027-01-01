@@ -122,6 +122,8 @@ For a non-signing run, `--case-timing` records the 50 longest complete cases, th
 
 Use `run --case-timing --case-timing-over 5` to additionally retain every complete case taking strictly more than five seconds. The threshold requires `--case-timing` and accepts finite, nonnegative seconds. The runner compares the sum of the three original durations before rounding. Under `evidence.timing.cases.over`, `seconds` records the threshold and `cases` lists matches by decreasing unrounded total, with the original phase durations. Each entry identifies the test by file, the first 16 hex digits of its node ID's SHA-256 and its collection ordinal. This list can grow to the size of the suite. A case may also appear in the bounded rankings. Count it only once.
 
+Before comparing ordinals across two threshold runs, require a complete `evidence.timing.cases.identity_check` on both and compare `collection_order` as well as `collected` and `outcomes`. Only a complete check with the threshold enabled includes `collection_order`. It pairs the case count with a SHA-256 digest of the full agreed node ID sequence in collection order, including skipped tests. A reorder changes this digest even when the collected set and outcomes match.
+
 #### Whole runs during a quiet reservation
 
 Signing stays at eight. Only use `run --whole --quiet-machine` for a non-signing trial in a confirmed quiet reservation covering setup through cleanup, including work that can run outside the slot pool. A seat name, idle process list or inherited environment grants no reservation. The option takes no `-n` and cannot be combined with named, fast, jail, map or CI runs.
