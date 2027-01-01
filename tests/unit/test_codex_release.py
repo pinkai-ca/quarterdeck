@@ -622,9 +622,38 @@ def releases(origin):
 # ---- the pin and its bootstrap ---------------------------------------------------------------------------------
 
 
+def source_observation(path):
+    # Reading the executable may advance atime, even when the copy leaves the source untouched.
+    info = path.stat()
+    return (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            hashlib.sha256(path.read_bytes()).digest())
+
+
+def test_source_observation_distinguishes_a_read_from_a_change():
+    data = b'one'
+    fields = dict(st_mode=0o100755, st_ino=1, st_size=len(data), st_mtime_ns=10, st_ctime_ns=10, st_atime=0,
+                  st_atime_ns=0)
+
+    def read():
+        fields['st_atime'] += 1
+        fields['st_atime_ns'] += 1_000_000_000
+        return data
+
+    path = SimpleNamespace(stat=lambda: SimpleNamespace(**fields), read_bytes=read)
+    before = source_observation(path)
+    assert fields['st_atime_ns'] == 1_000_000_000
+    assert source_observation(path) == before
+
+    data = b'two'  # same size, mtime and ctime
+    assert source_observation(path) != before
+    data = b'one'
+    fields['st_mtime_ns'] += 1
+    assert source_observation(path) != before
+
+
 def test_the_installed_release_becomes_the_pin_without_writing_its_source(origin):
     source = origin.tmp / f'installed/{STABLE}-{TARGET}'
-    before = {path.name: path.stat() for path in (source / 'bin').iterdir()}
+    before = {path.name: source_observation(path) for path in (source / 'bin').iterdir()}
     pin = origin.ship.program_pins['codex']
     assert origin.stable['version'] == STABLE and pin.sha256 == origin.stable['sha256']
     assert pin.path.relative_to(pin.bundle) == Path('bin/codex')
@@ -632,7 +661,7 @@ def test_the_installed_release_becomes_the_pin_without_writing_its_source(origin
     assert {path.name: oct(path.stat().st_mode & 0o777) for path in (pin.bundle / 'bin').iterdir()} == {
         'codex': '0o500', 'codex-code-mode-host': '0o500'}
     assert codex.stage_installed(origin.folder / 'runtime', source) == origin.stable  # the same copy, verified
-    assert {path.name: path.stat() for path in (source / 'bin').iterdir()} == before
+    assert {path.name: source_observation(path) for path in (source / 'bin').iterdir()} == before
     assert codex.active_version(pin) == STABLE
 
 
