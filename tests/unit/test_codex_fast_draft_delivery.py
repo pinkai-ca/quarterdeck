@@ -9,8 +9,9 @@ read as text in the box, so nothing is pasted on top of it.
 """
 import pytest
 
-from quarterdeck import pending
+from quarterdeck import door, pending
 from quarterdeck.harness import codex
+from .test_door_box_waits import Clock
 from .test_pending_delivery import setup, send  # noqa: F401 -- a synthetic Codex seat on a stand-in pane
 
 STATUS = '  GPT-6.3-Astra max fast · ~/work/project'
@@ -59,7 +60,30 @@ def test_without_the_text_form_the_door_saw_no_box_and_sent_no_enter(fast, monke
     """The fault as measured: the paste lands, the box is not read, and no Enter goes."""
     svc, seat, live, record = fast
     monkeypatch.setattr(codex, '_unframed_fast_draft', lambda text, box_start: False)
+    # This generated frame never changes. Run the original wait to its deadline on a clock
+    # advanced by its own sleeps, leaving the rest of the delivery on ordinary time.
+    original = door.Door.box_shows
+    capture = svc.tmux.capture
+    clock = Clock()
+    frames = []
+
+    def observe(*args, **kwargs):
+        if live['raw']:
+            frames.append(clock())
+        return capture(*args, **kwargs)
+
+    def wait(self, box, seconds=None):
+        with monkeypatch.context() as patch:
+            patch.setattr(door, '_clock', clock)
+            patch.setattr(door, '_sleep', clock.sleep)
+            patch.setattr(svc.tmux, 'capture', observe)
+            screen = original(self, box, seconds)
+        assert self._box_wait_timed_out
+        return screen
+
+    monkeypatch.setattr(door.Door, 'box_shows', wait)
     message, proof = send(svc, seat, 'a generated order\nits second line\n')
+    assert len(frames) > 1 and frames[-1] - frames[0] >= door.PASTE_SHOWN_SECONDS
     assert live['pasted'] == 1 and live['submitted'] == 0
     assert svc.attempts.latest()[message.id] == 'blind'
 
