@@ -4201,7 +4201,7 @@ _COUNTED_ROW_REASONS = {
 }
 
 
-def _counted_projection(record, snapshot, reader, state, earlier, since, restart=None):
+def _counted_projection(record, snapshot, reader, state, earlier, since, restart=None, boot=None):
     """For the automatic counted decision and the explicit counted route (refresh_handoff_turn with EARLIER,
     earlier_launches.Proof; handoff_refresh._earlier_route): the
     reader's own background projection recomputed on SNAPSHOT, the disposable one whose placed Remote Control rows the
@@ -4211,7 +4211,8 @@ def _counted_projection(record, snapshot, reader, state, earlier, since, restart
     the turn, its tools, its queue and its last input; None otherwise. RESTART: the machine restart's settled
     notices the check's own STATE was read with (claude_restart.settle), read the same way here."""
     view = _Reader(record, snapshot, reader.binding)
-    observed = view.state(read_history_note=True, counted=(earlier, since), restart=restart)
+    counted = (earlier, since) if boot is None else (earlier, since, boot)
+    observed = view.state(read_history_note=True, counted=counted, restart=restart)
     mark = getattr(observed, '_counted_background', None)
     if (mark is None or not view.tools_known or observed.turn_open is not False or observed.open_tool is not None
             or state.turn_open is not False or state.open_tool is not None
@@ -4922,6 +4923,7 @@ class _Reader(JsonLinesReader):
             # The automatic counted decision's own disposable reading alone: the same projection, where the
             # earlier launches' own unfinished work is positively proved (_counted_owned). Never on a shared reading.
             found = self._counted_owned(counted, state, child_doubt, bash_unknown, boundary, settled_calls, restarts)
+            settled_tasks = restart_calls if len(counted) > 2 and counted[2] is not None else frozenset()
             owned, mapped = found if found is not None else (None, ())
             if (owned is not None and (state.active_tools or state.pending_tools is None or held)
                     and not tools_other and not root.active_tools and root.open_tool is None and not self.live_tools
@@ -4929,7 +4931,8 @@ class _Reader(JsonLinesReader):
                     and not self.background.calls and not self.background.unbound and not self.background.early
                     and not self.background.unknown_calls and not grouped and not unread and self.tools_known
                     and self.task_queue.callback is None and not self.unproved_turns and self.unterminated is None
-                    and (base.pending_tools is not None or self._counted_pending_known(root, mapped))):
+                    and (base.pending_tools is not None
+                         or self._counted_pending_known(root, mapped, settled_tasks))):
                 object.__setattr__(state, '_counted_background', (state.active_tools, owned))
         if (unread and state.queue_error == GROUPED_UNREAD and not tools_other and not child_doubt
                 and not unrecorded and not held and not error_hold and not absorbed and not own_completion
@@ -4938,17 +4941,25 @@ class _Reader(JsonLinesReader):
             object.__setattr__(state, '_unread_restart', (unread[0], earliest))
         return state
 
-    def _counted_pending_known(self, root, mapped):
+    def _counted_pending_known(self, root, mapped, settled=frozenset()):
         """Whether the base reading's unknown pending tools come from nothing but the tasks of the unresolved exits the
         counted projection mapped (MAPPED, their calls): a task whose exit is unresolved reads as unknown, and that
         exit is exactly what the projection proved. Any other cause, the root's own tools, an unbound, early or
-        unknown call, or a child projection in any doubt, keeps them unknown."""
+        unknown call, or a child projection in any doubt, keeps them unknown.
+
+        Where the decision read a machine restart's settlement: SETTLED, the calls of the tasks it settled, count as
+        ended, since the settlement is the proof of their end; and the children's doubt, where owned_agents settled
+        all of it by the boot (Children.boot_attributed), keeps nothing unknown. Any other task in phase unknown keeps
+        pending unknown."""
         found = self.children.extra_sources
         if (root.pending_tools is None or self.background.unbound or self.background.early
-                or self.background.unknown_calls or found is None or found[0]):
+                or self.background.unknown_calls or found is None
+                or found[0] and not (settled and self.children.boot_attributed)):
             return False
         unknown = [task for task in self.background.task_states() if task.phase == 'unknown']
-        return bool(unknown) and all(task.call in mapped for task in unknown)
+        attributed = bool(settled) and self.children.boot_attributed
+        return ((bool(unknown) or attributed)
+                and all(task.call in mapped or task.call in settled for task in unknown))
 
     def _counted_owned(self, counted, state, child_doubt, bash_unknown, boundary, settled_calls, restarts):
         """For the automatic counted decision's own disposable reading alone: (the active tools of STATE that are
@@ -4965,10 +4976,11 @@ class _Reader(JsonLinesReader):
           any other exit, a restart watch's or an undated one, holds. Its task's own unknown phase is that exit's
           (_counted_pending_known).
         Every other active tool stays, judged as before."""
-        proof, launched = counted
+        proof, launched = counted[:2]
+        boot = counted[2] if len(counted) > 2 else None  # (the boot's start, P) where a settlement was read
         agents, mapped = (), set()
         if child_doubt:
-            agents = self.children.owned_agents(proof, self.record.stem)
+            agents = self.children.owned_agents(proof, self.record.stem, boot)
             if agents is None:
                 return None
         if bash_unknown:
@@ -5624,6 +5636,8 @@ class _Reader(JsonLinesReader):
                 self.metadata_session = entry['sessionId']
             return
         entry = self.textless_dequeue.take(entry)
+        # The record line of this row for the children's own placing (Children.at_line); an unfinished row has none.
+        self.children.at_line = line if entry is not self.unterminated else None
         self.children.observe(entry)
         if not entry.get('isSidechain') and 'version' in entry:
             self.queue_version = row_version(entry)
@@ -7461,10 +7475,13 @@ class ClaudeHarness(Harness):
     @staticmethod
     def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest,
                              ordinary_input_unknown=False, allow_remote=False, counted_reply=False,
-                             self_turn=None, asked_at=None, earlier=None, restart=None, counted_aside=None):
+                             self_turn=None, asked_at=None, earlier=None, restart=None, boot=None,
+                             counted_aside=None):
         """A human-owned seat's handoff and report must fall in its own linked native turn. RESTART: the machine
         restart's settled notices STATE was read with (claude_restart.settle), given with EARLIER, and on the counted
-        reply route wherever the check read them; the counted execution reading then reads them too. COUNTED_ASIDE,
+        reply route wherever the check read them; the counted execution reading then reads them too. BOOT, (the boot's
+        start, the verified prefix's row count) of that settlement, given with RESTART and EARLIER, lets the counted
+        projection set aside what the machine ended (Children.owned_agents). COUNTED_ASIDE,
         given with EARLIER on the explicit counted route alone (handoff_refresh._counted_aside), sets aside in the
         counted execution reading the tools the counted projection proves the seat's own unfinished background work."""
         since = datetime.fromisoformat(launch.at)
@@ -7538,7 +7555,7 @@ class ClaudeHarness(Harness):
                     # The same counted projection and set-aside the automatic route makes, on this same disposable
                     # snapshot; the reading it is applied to must agree with the check's own STATE on its tools.
                     counted = _counted_projection(record, projected or snapshot, reader, state, earlier, since,
-                                                  restart)
+                                                  restart, boot)
 
                     def set_aside(observed):
                         if observed.active_tools != state.active_tools:
@@ -7557,7 +7574,7 @@ class ClaudeHarness(Harness):
                     options = {}
                     if earlier is not None:
                         options['counted'] = _counted_projection(record, projected or snapshot, reader, state, earlier,
-                                                                 since, restart)
+                                                                 since, restart, boot)
                     why = watch_rest(reader.background, candidates[0], state, closed_at, **options)
                     return why, ((), ()) if why is not None else positions
             if (state.open_tool is not None or state.active_tools or state.pending_tools != ()

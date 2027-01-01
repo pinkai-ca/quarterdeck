@@ -237,6 +237,7 @@ class Agent:
     call_uuid: str | None = None
     result_uuid: str | None = None
     fetches: int | None = None
+    call_line: int | None = None  # the record line of its call row, where the reader gave one (Children.at_line)
 
 
 def _shape(value, **fields):
@@ -697,6 +698,13 @@ class Children:
         self.unknown = False
         self.tasks = {}  # the last projected task phases, including ended-by-relaunch
         self.added_doubt = True  # whether the last projection added doubt or work of its own (project); unread: True
+        # The record line of the row being taken (the reader sets it before each row), and per call and per child the
+        # lines of every root row naming it: its call, its results and its notices; its launch result's claim. Read only
+        # by the boot's rule of owned_agents.
+        self.at_line = None
+        self.named_lines = {}
+        self.claim_lines = {}
+        self.boot_attributed = False  # the last owned_agents settled all of the projection's doubt by the boot
         # What the last projection added and why, kept only where the automatic counted decision's own disposable
         # reading asks (project's SOURCES; owned_agents): each extra tool with its source, its children's records and
         # whether the projection read anything in doubt. Every other reading keeps None.
@@ -711,6 +719,7 @@ class Children:
             for block in blocks(row, 'tool_use'):
                 if isinstance(call := block.get('id'), str):
                     self.calls[call] += 1
+                    self.named_lines.setdefault(call, []).append(self.at_line)
                 if (block.get('name') == 'Agent' and _native(row, self.record.stem, False)
                         and _message(row, 'assistant').get('stop_reason') == 'tool_use'
                         and row['message']['content'] == [block]
@@ -719,9 +728,11 @@ class Children:
             for block in blocks(row, 'tool_result'):
                 if isinstance(call := block.get('tool_use_id'), str):
                     self.returns[call] += 1
+                    self.named_lines.setdefault(call, []).append(self.at_line)
             value = row.get('toolUseResult')
             if isinstance(value, dict) and isinstance(child := value.get('agentId'), str):
                 self.claims[child] += 1
+                self.claim_lines.setdefault(child, []).append(self.at_line)
         if row.get('type') in ('assistant', 'user') and not row.get('isSidechain'):
             session = row.get('sessionId')
             if isinstance(session, str) and session:
@@ -751,7 +762,7 @@ class Children:
                      and isinstance(call, str) and bool(call)
                      and isinstance(args, dict) and at is not None and call not in self.agents)
         if supported:
-            self.agents[call] = Agent(name, at, version)
+            self.agents[call] = Agent(name, at, version, call_line=self.at_line)
             if self.direct and self.direct[0] == call:
                 self.agents[call].call_uuid = self.direct[1]
         else:
@@ -792,6 +803,7 @@ class Children:
             self.unknown = True
             return
         call, agent = candidates[0]
+        self.named_lines.setdefault(call, []).append(self.at_line)
         if (agent.fetches is not None or self.binding.measured('child', agent.version) != LINKED_VERSION
                 or agent.compacted
                 or agent.output != notice.output
@@ -831,19 +843,19 @@ class Children:
                 found = views(background)
                 self.added_doubt = False
                 if sources:
-                    self.extra_sources = (False, (), {})
+                    self.extra_sources = (False, (), {}, frozenset(), False)
                 return found
             if self.sessions != {self.record.stem}:
                 return views(background, lambda found: replace(found, pending_tools=None))
             completed = {}
-            conflict = False
+            causes = set()  # each cause of this projection's doubt, for the boot's rule of owned_agents alone
             for call, agent in self.agents.items():
                 if agent.fetches is None:
                     continue
                 if (agent.invalid or agent.compacted or self.uuids[agent.call_uuid] != 1
                         or self.uuids[agent.result_uuid] != 1 or self.claims[agent.child] != 1
                         or self.calls[call] != 1 or self.returns[call] != 1):
-                    conflict = True
+                    causes.add(('agent', call))
                     continue
                 completed[agent.child] = agent
             leaves = {}
@@ -854,24 +866,28 @@ class Children:
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return views(background, lambda found: replace(found, pending_tools=None))
         view = deepcopy(background)
-        unknown = self.unknown or conflict or not completed.keys() <= leaves.keys()
+        if self.unknown:
+            causes.add(('reader',))
+        if not completed.keys() <= leaves.keys():
+            causes.add(('completed-without-record',))
         if completed:
             # The root ledger places complete rows only. An unfinished tail supplies no proof.
             if background.ordinal is None:
-                unknown = True
+                causes.add(('unfinished-tail',))
             # A fetch has exactly one owner, even across sibling records and the root.
             local = set()
             for leaf in leaves.values():
                 if any(call in local or call in self.calls or call in self.returns for call in leaf.call_times):
-                    unknown = True
+                    causes.add(('fetch-owner',))
                 local.update(leaf.call_times)
         ownership = {}
         relaunched = current_launch(self.record)
         for identity, leaf in leaves.items():
-            unknown = unknown or not leaf.known
+            if not leaf.known:
+                causes.add(('leaf', identity))
             for call, task in leaf.background.tasks.items():
                 if call in view.tasks or task.task in view.task_calls:
-                    unknown = True
+                    causes.add(('child-task', identity))
                     continue
                 ownership[call] = identity
                 task.inbox_watch_started = None  # a child's watch is never this seat's resting watch
@@ -892,7 +908,7 @@ class Children:
         associated = set()
         for call, agent in self.agents.items():
             if agent.invalid:
-                unknown = True
+                causes.add(('invalid', call))
             if agent.child is None:
                 continue  # its native root call is still pending until the launch result
             associated.add(agent.child)
@@ -920,37 +936,60 @@ class Children:
             if sources:
                 origins.extend(('live', identity) for _ in leaf.live)
             if (completed or self.binding.measured('child', leaf.version) == LINKED_VERSION) and identity not in associated:
-                unknown = True
+                causes.add(('unassociated', identity))
             if identity not in associated and (leaf.open is not False or leaf.queued):
                 extra.append(ActiveTool('Agent', leaf.started))
                 if sources:
                     origins.append(('unassociated', identity))
+        unknown = bool(causes)
         found = views(view, lambda projected: replace(
             projected, pending_tools=None if projected.pending_tools is None or unknown else
             projected.pending_tools + tuple(tool.name for tool in extra),
             active_tools=projected.active_tools + tuple(extra)))
         self.added_doubt = bool(unknown or extra or ownership)
         if sources:
-            self.extra_sources = (bool(unknown or ownership), tuple(zip(extra, origins, strict=True)), leaves)
+            self.extra_sources = (bool(unknown or ownership), tuple(zip(extra, origins, strict=True)), leaves,
+                                  frozenset(causes), bool(ownership))
         return found
 
-    def owned_agents(self, proof, session) -> tuple | None:
-        """For the automatic counted decision alone: the extra tools of the last projection (project), every one an
-        Agent positively owned as the seat's own unfinished background work of one of PROOF's windows (an earlier
-        launch of this record, earlier_launches.Proof, read through its own window()); None where any extra is not, or
-        the projection read any doubt.
+    def owned_agents(self, proof, session, boot=None) -> tuple | None:
+        """For the counted decision alone: the extra tools of the last projection (project), every one an Agent
+        positively owned as the seat's own unfinished background work of one of PROOF's windows (an earlier launch of
+        this record, earlier_launches.Proof, read through its own window()); None where any extra is not, or the
+        projection read any doubt.
 
         Owned: its call is an exact root Agent call of SESSION (the main thread's own row, alone in its message), seen
         once, returned once, with one acknowledged asynchronous launch result naming a child no other call names, both
         inside the same one window; its child's record is read, known, closed, with no live call, nothing queued and no
-        background task of its own; and no extra comes from anything else. Nothing is claimed ended."""
+        background task of its own; and no extra comes from anything else. Nothing is claimed ended.
+
+        BOOT, (the boot's start, the verified prefix's row count), is given only where the decision read a machine
+        restart's settlement. Then an Agent the machine ended is set aside too (_boot_ended), with its child record's
+        own live calls dated before the boot, and neither its child record's unreadable rows nor a compaction after its
+        call is doubt: the projection's doubt must then come from those alone (boot_attributed). Without BOOT this is
+        exactly the rule above."""
+        self.boot_attributed = False
         if self.extra_sources is None or self.sessions != {session}:
             return None
-        doubt, extras, leaves = self.extra_sources
+        doubt, extras, leaves, causes, ownership = self.extra_sources
+        ended = set()
+        if boot is not None:
+            ended = {call for tool, (kind, call) in extras
+                     if kind == 'agent' and self._boot_ended(proof, boot, tool, call)}
         if doubt:
-            return None
+            allowed = {('agent', call) for call in ended} | {('leaf', self.agents[call].child) for call in ended}
+            if not ended or ownership or not causes <= allowed:
+                return None
+            self.boot_attributed = True
+        children = {self.agents[call].child for call in ended}
         owned = []
         for tool, (kind, call) in extras:
+            if kind == 'agent' and call in ended:
+                owned.append(tool)
+                continue
+            if (kind == 'live' and call in children and tool.started is not None and tool.started < boot[0]):
+                owned.append(tool)  # the ended Agent's own child work, dated before the boot: it ended with it
+                continue
             agent = self.agents.get(call) if kind == 'agent' else None
             if agent is None or agent.invalid or agent.compacted or agent.fetches is not None:
                 return None  # a live child call, an unassociated child, or an agent in any doubt
@@ -967,3 +1006,27 @@ class Children:
                 return None
             owned.append(tool)
         return tuple(owned)
+
+    def _boot_ended(self, proof, boot, tool, call) -> bool:
+        """Whether the Agent of CALL ended with the machine, since no process of a launch before a machine restart
+        survives it: an exact root Agent call of the session, seen once and returned once, with a launch result naming
+        a child that one claim and no other call names; its call row, and every root row naming it or claiming its
+        child, inside the verified prefix (BOOT[1] rows: a parsed line number at most P); its start, acknowledgement
+        and any finish dated before the boot's start (BOOT[0]) and in one earlier launch's window of PROOF. Its child
+        record's state and a compaction after it are not read here. An Agent of the current launch, or one with any
+        row after the cut, is not."""
+        btime, rows = boot
+        agent = self.agents.get(call)
+        if (agent is None or agent.invalid or agent.child is None or agent.acknowledged is None
+                or agent.call_uuid is None or self.uuids[agent.call_uuid] != 1 or self.calls[call] != 1
+                or self.returns[call] != 1 or (agent.result_uuid is not None and self.uuids[agent.result_uuid] != 1)
+                or self.claims[agent.child] != 1
+                or sum(other.child == agent.child for other in self.agents.values()) != 1
+                or tool != ActiveTool(agent.name, agent.started)):
+            return False
+        lines = [agent.call_line, *self.named_lines.get(call, ()), *self.claim_lines.get(agent.child, ())]
+        if any(type(line) is not int or line > rows for line in lines):  # parsed lines count from 1, as P does
+            return False
+        span = proof.window(agent.started)
+        return (span is not None and all(when is None or (when < btime and proof.window(when) == span)
+                                         for when in (agent.started, agent.acknowledged, agent.finished_at)))

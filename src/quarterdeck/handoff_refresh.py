@@ -2096,6 +2096,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     options['earlier'] = earlier
                     if restart is not None:
                         options['restart'] = restart.pairs
+                        # What the machine ended, for the adapter's counted projection.
+                        options['boot'] = (restart.boot, restart.rows)
                     if options.get('counted_reply'):
                         options['counted_aside'] = _counted_aside(seat, launched, record, earlier, counted_aside,
                                                                   registration)

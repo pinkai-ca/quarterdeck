@@ -292,7 +292,7 @@ def reading(tasks, *, exits=(), agents=(AGENT,), grouped=False):
     failures = [(exit, when) for exit, when in exits]
     relaunch = SimpleNamespace(failures=failures,
                                unresolved_exits=lambda *_: iter(failures))
-    children = SimpleNamespace(owned_agents=lambda proof, session: agents if session == SESSION else None)
+    children = SimpleNamespace(owned_agents=lambda proof, session, boot=None: agents if session == SESSION else None)
     return SimpleNamespace(background=background, bash_relaunch=relaunch, children=children,
                            grouped=SimpleNamespace(unknown=grouped), record=Path(f'/synthetic/{SESSION}.jsonl'))
 
@@ -404,7 +404,9 @@ def children(*, doubt=False, kind='agent', sessions=(SESSION,), agents=None, uui
                                   output='/synthetic/child.output', call_uuid='agent-call')
     agents = {'toolu_Agent': agent} if agents is None else agents
     leaves = {'child-one': leaf()} if leaves is None else leaves
-    return SimpleNamespace(extra_sources=(doubt, ((AGENT, (kind, 'toolu_Agent')),), leaves), sessions=set(sessions),
+    causes = frozenset({('reader',)}) if doubt else frozenset()
+    return SimpleNamespace(extra_sources=(doubt, ((AGENT, (kind, 'toolu_Agent')),), leaves, causes, False),
+                           sessions=set(sessions),
                            agents=agents, uuids=Counter({'agent-call': uuids}), calls=Counter({'toolu_Agent': calls}),
                            returns=Counter({'toolu_Agent': returns}), claims=Counter({'child-one': claims}))
 

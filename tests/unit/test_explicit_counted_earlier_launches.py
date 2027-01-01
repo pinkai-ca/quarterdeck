@@ -614,3 +614,140 @@ def test_a_persons_own_request_never_settles_on_the_explicit_route(refresh, monk
     decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL)
     (actual, why), _ = refresh('armed', watched_request=True, edit=restart_shape(), acting=acting)
     assert actual is None and calls == [] and acting.restart_settlement is None
+
+
+# == the machine's own end of an earlier launch's Agent ===============================================================
+#
+# Only where the decision read a restart settlement (BOOT, its boot start and prefix rows): an Agent the machine ended
+# is set aside from the counted decision (claude_children.Children._boot_ended): its exact root call, seen and returned
+# once, a launch result whose child one claim names; its call row and every root row naming it or claiming its child
+# inside the prefix; its times before the boot in one earlier launch's window. Its child record's unreadable rows and
+# a compaction after it are no doubt then; its child's own live calls before the boot go with it. The rows are the
+# measured Agent turn, taken by the real reader, so the children hold the record lines of their rows.
+
+from quarterdeck import earlier_launches  # noqa: E402
+from quarterdeck.harness.types import ActiveTool  # noqa: E402
+
+from tests.unit.test_counted_earlier_launches import agent_turn  # noqa: E402
+from tests.unit.test_counted_earlier_launches import at as when  # noqa: E402
+
+AGENT_CALL = 'toolu_AgentOne'
+AGENT_CHILD = 'synthetic-agent'
+BOOT_WINDOWS = ((when(-60), when(-30)), (when(-30), when(-5)))
+BOOT_PROOF = earlier_launches.Proof(BOOT_WINDOWS, (when(-30), when(-10)))
+BTIME = when(-10)
+
+
+def agent_children(tmp_path, seconds=-50, *, extra_rows=()):
+    """The real reader's children after taking the measured Agent turn at SECONDS (its call at line 2, its launch
+    result at line 3, parsed lines counting from 1 as the prefix does), then EXTRA_ROWS."""
+    record = forms.record(tmp_path, [*agent_turn(seconds), *extra_rows])
+    return claude._Reader(record).children
+
+
+def agent_tool(seconds=-50):
+    return ActiveTool('Agent', when(seconds + .1))
+
+
+def with_sources(children, *, causes=None, ownership=False, leaf_known=False, extras=None, tool=None):
+    """The projection's sources as the measured records gave them: the Agent an extra, its child record not known and
+    the Agent compacted (both causes of doubt), unless changed."""
+    tool = tool or agent_tool()
+    causes = frozenset({('leaf', AGENT_CHILD), ('agent', AGENT_CALL)}) if causes is None else causes
+    leaves = {AGENT_CHILD: SimpleNamespace(known=leaf_known, open=True, live={}, queued=[])}
+    extras = ((tool, ('agent', AGENT_CALL)),) if extras is None else extras
+    children.extra_sources = (bool(causes) or ownership, extras, leaves, causes, ownership)
+    return children
+
+
+def test_the_reader_keeps_each_agent_rows_lines(tmp_path):
+    children = agent_children(tmp_path)
+    assert children.agents[AGENT_CALL].call_line == 2
+    assert sorted(children.named_lines[AGENT_CALL]) == [2, 3] and children.claim_lines[AGENT_CHILD] == [3]
+
+
+def test_an_agent_the_machine_ended_is_set_aside_with_its_unreadable_child_and_compaction(tmp_path):
+    children = with_sources(agent_children(tmp_path))
+    assert children.owned_agents(BOOT_PROOF, forms.SESSION, (BTIME, 5)) == (agent_tool(),)
+    assert children.boot_attributed
+
+
+def test_without_a_settlement_the_same_agent_holds(tmp_path):
+    children = with_sources(agent_children(tmp_path))
+    assert children.owned_agents(BOOT_PROOF, forms.SESSION) is None and not children.boot_attributed
+
+
+def test_its_childs_own_live_calls_before_the_boot_go_with_it(tmp_path):
+    live = ActiveTool('Bash', when(-40))
+    extras = ((agent_tool(), ('agent', AGENT_CALL)), (live, ('live', AGENT_CHILD)))
+    children = with_sources(agent_children(tmp_path), extras=extras)
+    assert children.owned_agents(BOOT_PROOF, forms.SESSION, (BTIME, 5)) == (agent_tool(), live)
+    late = ActiveTool('Bash', when(-8))
+    children = with_sources(agent_children(tmp_path), extras=((agent_tool(), ('agent', AGENT_CALL)),
+                                                              (late, ('live', AGENT_CHILD))))
+    assert children.owned_agents(BOOT_PROOF, forms.SESSION, (BTIME, 5)) is None
+
+
+@pytest.mark.parametrize('fault', ['launch-result-after-the-cut', 'call-after-the-cut', 'started-after-the-boot',
+                                   'current-launch', 'other-doubt', 'child-background', 'invalid', 'seen-twice',
+                                   'claimed-twice', 'no-launch-result', 'another-tool'])
+def test_any_other_agent_keeps_holding(tmp_path, fault):
+    seconds, rows, options = -50, 5, {}
+    if fault == 'launch-result-after-the-cut':
+        rows = 2  # its launch result is line 3
+    elif fault == 'call-after-the-cut':
+        rows = 1  # its call is line 2
+    elif fault == 'started-after-the-boot':
+        seconds = -9
+    elif fault == 'current-launch':
+        seconds = -3
+    elif fault == 'other-doubt':
+        options = dict(causes=frozenset({('leaf', AGENT_CHILD), ('reader',)}))
+    elif fault == 'child-background':
+        options = dict(ownership=True)
+    children = agent_children(tmp_path, seconds)
+    agent = children.agents[AGENT_CALL]
+    if fault == 'invalid':
+        agent.invalid = True
+    elif fault == 'seen-twice':
+        children.calls[AGENT_CALL] += 1
+    elif fault == 'claimed-twice':
+        children.claims[AGENT_CHILD] += 1
+    elif fault == 'no-launch-result':
+        agent.child = agent.acknowledged = None
+    elif fault == 'another-tool':
+        options = dict(tool=ActiveTool('Agent', when(-45)))
+    children = with_sources(children, tool=options.pop('tool', agent_tool(seconds)), **options)
+    assert children.owned_agents(BOOT_PROOF, forms.SESSION, (BTIME, rows)) is None
+    assert not children.boot_attributed
+
+
+# -- the settled tasks' phase: the base pending tools -----------------------------------------------------------------
+
+def pending_reader(tasks, *, doubt=False, attributed=False, root_pending=()):
+    background = SimpleNamespace(unbound=False, early=False, unknown_calls=set(), task_states=lambda: iter(tasks))
+    children = SimpleNamespace(extra_sources=(doubt, (), {}, frozenset(), False), boot_attributed=attributed)
+    reader = SimpleNamespace(background=background, children=children)
+    return lambda settled=frozenset(): claude._Reader._counted_pending_known(
+        reader, SimpleNamespace(pending_tools=root_pending), set(), settled)
+
+
+def unknown_task(call):
+    return SimpleNamespace(call=call, phase='unknown')
+
+
+def test_a_task_the_settlement_settled_counts_as_ended_for_the_pending_tools():
+    known = pending_reader([unknown_task('toolu_Settled')])
+    assert known(frozenset({'toolu_Settled'})) and not known()
+
+
+def test_any_other_task_in_phase_unknown_keeps_pending_unknown():
+    known = pending_reader([unknown_task('toolu_Settled'), unknown_task('toolu_Other')])
+    assert not known(frozenset({'toolu_Settled'}))
+
+
+def test_the_childrens_doubt_keeps_pending_unknown_unless_the_boot_settled_it():
+    assert pending_reader([unknown_task('toolu_Settled')], doubt=True, attributed=True)(frozenset({'toolu_Settled'}))
+    assert not pending_reader([unknown_task('toolu_Settled')], doubt=True)(frozenset({'toolu_Settled'}))
+    assert not pending_reader([], doubt=True, attributed=True)(), 'no settlement read: the rule as before'
+    assert not pending_reader([unknown_task('toolu_Settled')], root_pending=None)(frozenset({'toolu_Settled'}))
