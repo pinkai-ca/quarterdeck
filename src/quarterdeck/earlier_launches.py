@@ -13,6 +13,14 @@ of this module); this module proves the rest, and claims nothing ended:
 2. The launch before. Where there is one, qd's own teardown record (launch_teardown, ended-launch.json) names it in
    the format whose teardown checked every observed process (launch_teardown.STRENGTHENED), and the program it records,
    by pid and process start, no longer runs. That launch's window is the one an unresolved shell exit may be mapped to.
+   Where no such teardown names it, a machine restart may prove it ended instead (ended_by_boot), for a launch before
+   the current one on this same record: it began strictly more than BOOT_MARGIN before the current boot's start (the
+   kernel's btime), by its own journal time; the current launch began strictly after that boot; and the current
+   launch's own pre-gate prefix of this record (harness.handoff_prefix: saved on its route, or referenced beside its
+   program evidence, after the earlier writer's exit and before the gate) is remeasured now, unchanged, under its
+   unique join, saved launch and route. No process of an earlier boot survives it, and every row that launch wrote
+   lies inside that prefix; its window for an unresolved exit ends at the boot, so no row written after it is ever
+   mapped to it. A missing, unmatched or unproved prefix, an unreadable boot time, or a start inside the margin holds.
 3. One live watch. A census of every process of this user, whatever its scope, taken twice and read the same:
    - every process's arguments are read whole (watch_target): a qd inbox watch, by its interpreter, its entry (an
      absolute .../qd or -m quarterdeck), qd's global options (--ship FOLDER, --json) and its own (a seat, --wait, --all,
@@ -43,7 +51,7 @@ from any reading: a caller sets work aside for its own counted decision alone.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -57,13 +65,16 @@ NONE, SHIP_ONLY, PARTIAL, UNREADABLE = 'none', 'ship only', 'partial', 'unreadab
 ARGUMENTS_BOUND = 4 * inventory_processes.MAX_ARGV  # a whole command line, read at once; more holds
 INTERPRETER_FLAGS = frozenset({b'-I', b'-E', b'-s', b'-S', b'-u', b'-B', b'-P', b'-O', b'-OO'})
 INBOX_FLAGS = frozenset({b'--wait', b'--all', b'--json'})
+BOOT_MARGIN = timedelta(seconds=60)  # against a clock step: a launch this close before the boot proves nothing by it
+STAT_BOUND = 1 << 20
 
 
 @dataclass(frozen=True)
 class Proof:
     """What proved() proved: WINDOWS, each earlier launch of this record as (its start, the next launch's start), in
     order; ENDED, the window of the launch the teardown record names in its strengthened format, where that launch
-    joined this record, else None."""
+    joined this record, or, where no teardown names it, the window a machine restart proves (ended_by_boot: its start
+    to the boot's start); else None."""
     windows: tuple
     ended: tuple | None
 
@@ -365,25 +376,72 @@ def proved(seat, launched, registered: tuple[int, str] | None) -> Proof | None:
         history = _history(trusted)
         if not history or history[-1] != (at, record):
             return None  # the current launch is the latest, joined to this very record
-        ended = None
+        ended = booted = None
         if len(history) > 1:
-            with open(trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
-                raw = stream.read(launch_teardown.BOUND + 1)
-            identity = launch_teardown.ended_identity(raw, history[-2][0], launch_teardown.STRENGTHENED)
-            if identity is None or process_alive(*identity):
+            try:
+                with open(trusted / trusted_files.ENDED_LAUNCH, 'rb') as stream:
+                    raw = stream.read(launch_teardown.BOUND + 1)
+            except FileNotFoundError:
+                raw = None  # no teardown record: only a machine restart can prove the launch before ended
+            identity = (None if raw is None
+                        else launch_teardown.ended_identity(raw, history[-2][0], launch_teardown.STRENGTHENED))
+            if identity is not None and not process_alive(*identity):
+                if history[-2][1] == record:
+                    ended = (history[-2][0], at)
+            elif identity is None and (booted := ended_by_boot(seat, launched, record, history)) is not None:
+                ended = booted
+            else:
                 return None
-            if history[-2][1] == record:
-                ended = (history[-2][0], at)
         first = census(runtime, name, root, registered)
         if first is None or not process_alive(*root):
             return None
         if census(runtime, name, root, registered) != first or _history(trusted) != history:
             return None  # read again: the same watches and ancestries, the same order of launches
+        if booted is not None and ended_by_boot(seat, launched, record, history) != booted:
+            return None  # the boot and the prefix read again, the same
         windows = tuple((when, history[index + 1][0]) for index, (when, joined) in enumerate(history[:-1])
                         if joined == record)
         return Proof(windows, ended)
     except (OSError, ValueError, TypeError, AttributeError):
         return None
+
+
+def boot_time() -> datetime | None:
+    """The current boot's start, the kernel's own btime in /proc/stat, exactly once; None where it cannot be read."""
+    try:
+        with open('/proc/stat', 'rb') as stream:
+            raw = stream.read(STAT_BOUND + 1)
+        if len(raw) > STAT_BOUND:
+            return None
+        values = [line.split() for line in raw.decode('ascii').splitlines() if line.startswith('btime ')]
+        if len(values) != 1 or len(values[0]) != 2 or not values[0][1].isdigit():
+            return None
+        return datetime.fromtimestamp(int(values[0][1]), timezone.utc)
+    except (OSError, UnicodeDecodeError, ValueError, OverflowError):
+        return None
+
+
+def ended_by_boot(seat, launched, record: str, history) -> tuple | None:
+    """The window of the launch before the current one, where a machine restart proves it ended (part 2 above): (its
+    start, the current boot's start), else None. HISTORY is the seat's launch history, its current launch the latest
+    on RECORD; LAUNCHED is that current launch. The current launch's prefix is the Claude reader's own proof
+    (handoff_prefix._old_rows: every check there, remeasured now); any other program has none, and holds."""
+    if len(history) < 2:
+        return None
+    (earlier, joined), (current, latest) = history[-2], history[-1]
+    if joined != record or latest != record or current != datetime.fromisoformat(launched.at):
+        return None  # the same record, and the launch before the current one only
+    btime = boot_time()
+    if btime is None or not earlier < btime - BOOT_MARGIN or not btime < current:
+        return None
+    from .harness import handoff_prefix
+    try:
+        rows = handoff_prefix._old_rows(seat, launched, Path(record))
+    except Exception:  # an unreadable or changing prefix, journal or route proves nothing
+        return None
+    if not rows or boot_time() != btime:
+        return None
+    return earlier, btime
 
 
 def window(at, windows) -> tuple | None:

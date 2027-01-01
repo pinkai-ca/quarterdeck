@@ -17,6 +17,7 @@ import shutil
 import pytest
 
 from quarterdeck import disposable_lease, earlier_launches, seat as seat_module, trusted_files
+from quarterdeck.harness import handoff_prefix
 from quarterdeck.seat import Seat
 
 AT = datetime(2034, 1, 2, tzinfo=timezone.utc)
@@ -182,6 +183,9 @@ def seat(ship, monkeypatch):
     def write(lines, teardown=2, ended=stamp(-30)):
         (trusted / trusted_files.LAUNCHES).write_text(''.join(json.dumps(dict(at=at, record=joined)) + '\n'
                                                               for at, joined in lines))
+        if teardown is None:
+            (trusted / trusted_files.ENDED_LAUNCH).unlink(missing_ok=True)  # no teardown record at all
+            return
         (trusted / trusted_files.ENDED_LAUNCH).write_text(json.dumps(dict(format=teardown, launch=ended, pid=4321,
                                                                           start='4322')) + '\n')
     return SimpleNamespace(ship=SimpleNamespace(runtime=ship.runtime), name=NAME, record=lambda: record,
@@ -238,6 +242,104 @@ def test_every_unproved_order_or_end_holds(seat, monkeypatch, case):
         seat.launched.start = None
     seat.write(lines, **options)
     assert proved(seat) is None
+
+
+# -- a machine restart as the end of the launch before (ended_by_boot) --------------------------------------------
+
+BOOT = AT + timedelta(seconds=-20)  # the current boot's start: between the launch before (-120) and the current (-5)
+
+
+def booted(seat, monkeypatch, *, boot=BOOT, rows=7, teardown=None, ended=stamp(-120), before=-120):
+    """The launch before at BEFORE, on this record, the current launch at -5 after the boot, and the current launch's
+    own prefix proved (handoff_prefix._old_rows stood in by ROWS: its own checks are test_handoff_prefix's)."""
+    record = seat.record_path
+    seat.write([(stamp(-300), record), (stamp(before), record), (stamp(-5), record)], teardown=teardown, ended=ended)
+    boots = boot if callable(boot) else (lambda: boot)
+    monkeypatch.setattr(earlier_launches, 'boot_time', boots)
+    asked = []
+
+    def old_rows(seat_, launched, path):
+        asked.append((seat_, launched, str(path)))
+        if isinstance(rows, Exception):
+            raise rows
+        return rows
+
+    monkeypatch.setattr(handoff_prefix, '_old_rows', old_rows)
+    return asked
+
+
+@pytest.mark.parametrize('teardown', [None, 'another launch', 'format 1'])
+def test_a_restart_proves_the_launch_before_ended_where_no_teardown_names_it(seat, monkeypatch, teardown):
+    options = {None: {}, 'another launch': dict(teardown=2, ended=stamp(-300)), 'format 1': dict(teardown=1)}[teardown]
+    asked = booted(seat, monkeypatch, **options)
+    proof = proved(seat)
+    assert proof.ended == (AT + timedelta(seconds=-120), BOOT)  # its window ends at the boot
+    assert proof.windows == ((AT + timedelta(seconds=-300), AT + timedelta(seconds=-120)),
+                             (AT + timedelta(seconds=-120), AT + timedelta(seconds=-5)))
+    assert asked and all(entry == (seat, seat.launched, seat.record_path) for entry in asked)
+
+
+def test_the_strengthened_teardown_still_decides_where_it_names_the_launch_before(seat, monkeypatch):
+    asked = booted(seat, monkeypatch, teardown=2, ended=stamp(-120))
+    assert proved(seat).ended == (AT + timedelta(seconds=-120), AT + timedelta(seconds=-5))
+    assert asked == []
+    seat.alive.add((4321, '4322'))  # the teardown's program still runs: no restart stands in for it
+    assert proved(seat) is None
+
+
+@pytest.mark.parametrize('case', ['no boot time', 'inside the margin', 'at the margin', 'current at the boot',
+                                  'current before the boot', 'no prefix', 'prefix unreadable', 'another record',
+                                  'boot changes', 'not the latest'])
+def test_every_unproved_part_of_the_restart_holds(seat, monkeypatch, case):
+    options, record = {}, seat.record_path
+    if case == 'no boot time':
+        options['boot'] = None
+    elif case == 'inside the margin':
+        options['before'] = -70  # 50 s before the boot
+    elif case == 'at the margin':
+        options['before'] = -80  # exactly 60 s before the boot: not strictly more
+    elif case == 'current at the boot':
+        options['boot'] = AT + timedelta(seconds=-5)
+    elif case == 'current before the boot':
+        options['boot'] = AT + timedelta(seconds=-1)
+    elif case == 'no prefix':
+        options['rows'] = 0
+    elif case == 'prefix unreadable':
+        options['rows'] = ValueError('changing launch prefix')
+    elif case == 'boot changes':
+        readings = iter([BOOT, BOOT + timedelta(seconds=1)] * 4)
+        options['boot'] = lambda: next(readings)
+    booted(seat, monkeypatch, **options)
+    if case == 'another record':
+        seat.write([(stamp(-300), record), (stamp(-120), '/other/record.jsonl'), (stamp(-5), record)], teardown=None)
+    elif case == 'not the latest':
+        seat.write([(stamp(-300), record), (stamp(-120), record), (stamp(-5), record), (stamp(-1), record)],
+                   teardown=None)
+    assert proved(seat) is None
+
+
+def test_the_restart_is_read_again_after_the_census(seat, monkeypatch):
+    calls = []
+    booted(seat, monkeypatch)
+    original = earlier_launches.ended_by_boot
+
+    def second_differs(*args):
+        calls.append(1)
+        found = original(*args)
+        return found if len(calls) == 1 else (found[0], found[1] + timedelta(seconds=1))
+
+    monkeypatch.setattr(earlier_launches, 'ended_by_boot', second_differs)
+    assert proved(seat) is None and len(calls) == 2
+
+
+def test_the_boot_time_is_the_kernels_own_line_exactly_once(monkeypatch):
+    def reads(text):
+        monkeypatch.setattr(earlier_launches, 'open', lambda *args, **kwargs: io.BytesIO(text), raising=False)
+        return earlier_launches.boot_time()
+
+    assert reads(b'cpu 1 2 3\nbtime 2000000000\nprocesses 7\n') == datetime.fromtimestamp(2000000000, timezone.utc)
+    for broken in (b'cpu 1\n', b'btime 1\nbtime 2\n', b'btime x\n', b'btime 1 2\n', b'\xff'):
+        assert reads(broken) is None
 
 
 def test_watch_calls_are_set_aside_only_inside_exactly_one_earlier_window():

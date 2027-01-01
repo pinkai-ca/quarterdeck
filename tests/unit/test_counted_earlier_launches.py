@@ -496,3 +496,31 @@ def test_a_sole_registered_watch_reads_its_rivals_without_the_proved_old_calls(m
     assert why is None
     assert ('toolu_Old' in rivals[0]) is proved
     assert [entry.call for entry in judged[0]] == (['toolu_Rearm'] if proved else ['toolu_Old', 'toolu_Rearm'])
+
+
+# A launch proved ended by a machine restart (earlier_launches.ended_by_boot): its window ends at the boot.
+
+BOOT_PROOF = earlier_launches.Proof(WINDOWS, (at(-30), at(-15)))
+
+
+def test_a_restart_proved_window_maps_an_exit_dated_before_the_boot():
+    tasks, exit, when = pair(failure_at=at(-18))
+    exit.task = tasks[0] = task('toolu_Old', -25)
+    exit.at = at(-20)
+    found, mapped = counted(reading(tasks, exits=[(exit, when)]), tasks, proof=BOOT_PROOF)
+    assert mapped == {'toolu_Old'} and tool(tasks[0]) in found
+
+
+@pytest.mark.parametrize('after', ['failure', 'exit', 'task'])
+def test_a_restart_proved_window_never_maps_evidence_dated_after_the_boot(after):
+    """Rows written after the boot are the resumed launch's, inside or outside the old launch's journal window."""
+    tasks, exit, when = pair(failure_at=at(-18))
+    exit.task = tasks[0] = task('toolu_Old', -25)
+    exit.at = at(-20)
+    if after == 'failure':
+        when = at(-12)
+    elif after == 'exit':
+        exit.at = at(-12)
+    else:
+        exit.task = tasks[0] = task('toolu_Old', -14)
+    assert owned(reading(tasks, exits=[(exit, when)]), tasks, proof=BOOT_PROOF) is None

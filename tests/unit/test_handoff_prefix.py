@@ -528,3 +528,60 @@ def test_no_prior_exit_means_no_handoff_exception_even_for_an_executable_proof(p
     previous = SimpleNamespace(pid=222, start='111')
     assert boundary.before_start(person.seat.ship, 'claude', ['claude'], target(person.record), None,
                                  previous) == (evidence, None)
+
+
+# -- the same prefix as a restart's physical boundary (earlier_launches.ended_by_boot) -------------------------------
+
+def restarted(world, *, admitted=False, earlier_record=None):
+    """The current launch joined with its own pre-gate prefix, and the launch before it, on the same record, journaled
+    two hours earlier: the shape of a launch begun before a machine restart and its resume after it."""
+    from datetime import datetime, timedelta
+    from quarterdeck import earlier_launches
+
+    launch = join(world, world.earlier, admitted=admitted)
+    journal = world.seat.trusted / trusted_files.LAUNCHES
+    current = datetime.fromisoformat(launch.at)
+    before = dict(record=earlier_record or str(world.record), at=(current - timedelta(hours=2)).isoformat(),
+                  pool=launch.pool)
+    journal.write_text(json.dumps(before) + '\n' + journal.read_text())
+    history = earlier_launches._history(world.seat.trusted)
+    assert [at for at, _ in history] == [datetime.fromisoformat(before['at']), current]
+    return launch, history, current - timedelta(minutes=10)
+
+
+@pytest.mark.parametrize('admitted', [False, True])
+def test_the_resumed_launchs_own_prefix_proves_a_launch_before_the_restart_ended(person, monkeypatch, admitted):
+    from quarterdeck import earlier_launches
+
+    launch, history, boot = restarted(person, admitted=admitted)
+    monkeypatch.setattr(earlier_launches, 'boot_time', lambda: boot)
+    assert earlier_launches.ended_by_boot(person.seat, launch, str(person.record), history) == (history[0][0], boot)
+
+
+@pytest.mark.parametrize('change', ['record changed inside the prefix', 'no prefix', 'not a resume', 'another record',
+                                    'journal names another join', 'boot before the earlier launch'])
+def test_a_restart_without_the_exact_prefix_or_order_holds(person, monkeypatch, change):
+    from datetime import timedelta
+    from quarterdeck import earlier_launches
+
+    launch, history, boot = restarted(person, earlier_record='/other/record.jsonl' if change == 'another record'
+                                      else None)
+    record = person.record
+    if change == 'record changed inside the prefix':
+        raw = record.read_bytes()
+        record.write_bytes(raw.replace(b'Synthetic earlier input', b'Synthetic changed input'))
+        assert record.stat().st_size == len(raw)
+    elif change == 'no prefix':
+        launch = replace(launch, handoff_prefix=None)
+        launch.write(person.seat.trusted / trusted_files.LAUNCH, at_gate=True)
+    elif change == 'not a resume':
+        launch = replace(launch, resume=None)
+    elif change == 'journal names another join':
+        journal = person.seat.trusted / trusted_files.LAUNCHES
+        lines = journal.read_text().splitlines()
+        journal.write_text('\n'.join([*lines, json.dumps(dict(json.loads(lines[-1]), record='another'))]) + '\n')
+    elif change == 'boot before the earlier launch':
+        boot = history[0][0] - timedelta(minutes=5)
+    monkeypatch.setattr(earlier_launches, 'boot_time', lambda: boot)
+    history = earlier_launches._history(person.seat.trusted) or history
+    assert earlier_launches.ended_by_boot(person.seat, launch, str(record), history) is None
