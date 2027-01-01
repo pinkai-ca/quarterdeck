@@ -3906,7 +3906,10 @@ class Seat:
         require_clear(self)
         self._admit_transition()
         from . import subscription_break
-        if returning := subscription_break.home(self):
+        returning = subscription_break.home(self)
+        if returning is subscription_break.MISSING:
+            raise FreshPreflight(returning.reason)
+        if returning:
             with subscription_break.fresh_return(self, returning) as pool:
                 return self._fresh_on_pool(pool)
         # Check a departure against its publication before taking the delivery hold.
@@ -4138,6 +4141,8 @@ class Seat:
             if selected.harness == self.declaration.for_pool(self.spec.pools[0]).harness:
                 return None  # home is decided at a fresh start or a worker break
             handoff = subscription_break.current(self, expected=getattr(self, 'bound_handoff', None))
+            if handoff is subscription_break.MISSING:
+                raise FreshPreflight(handoff.reason)
             if not handoff:
                 return None
             departure = subscription_break.wall_departure(self, target, handoff)

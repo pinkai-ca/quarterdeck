@@ -12,6 +12,29 @@ from .ship import ShipError
 OUTCOME = re.compile(r'Change outcome: (tested [0-9a-f]{40}|dropped|overtaken)')
 
 
+class MissingReference:
+    """A failed lookup is neither a successful proof nor evidence of absence."""
+
+    reason = 'a referenced message cannot be found'
+
+    def __bool__(self):
+        return False
+
+    def publish(self, seat):
+        from . import move_hold
+        move_hold.publish_wall(seat, move_hold.generation(seat), seat.pool.name, 'reference')
+
+
+MISSING = MissingReference()
+
+
+def reference(store, ref):
+    try:
+        return store.get(ref)
+    except ShipError:
+        return MISSING
+
+
 def closed_change(seat, store, handoff):
     """Use the latest assignment, never the latest success. A claim replies to a build order."""
     captains = [s.name for s in seat.ship.seats.values() if s.role == 'captain']
@@ -30,8 +53,12 @@ def closed_change(seat, store, handoff):
             continue
         if assignment(order):
             changes.append(order)
-        elif order.sender == seat.name and order.re and assignment(store.get(order.re)):
-            changes.append(order)
+        elif order.sender == seat.name and order.re:
+            parent = reference(store, order.re)
+            if parent is MISSING:
+                return MISSING
+            if assignment(parent):
+                changes.append(order)
     if not changes:
         return False
     latest = max(o.at for o in changes)
@@ -63,7 +90,9 @@ def current(seat, *, expected=None, worker=False, limit_reading=None):
         handoff = seat.newest_handoff(store, post.Attempts(runtime))
         if not handoff or not handoff.re or expected is not None and handoff.id != expected:
             return None
-        request = store.get(handoff.re)
+        request = reference(store, handoff.re)
+        if request is MISSING:
+            return MISSING
         if ((request.kind, request.to, request.subject) != ('order', name, handoff_refresh.SUBJECT)
                 or request.sender == name or request.at < datetime.fromisoformat(launch.at)
                 or request.at > handoff.at):
@@ -74,7 +103,12 @@ def current(seat, *, expected=None, worker=False, limit_reading=None):
         report = reports[0]
         person = seat.session.human
         named, why = handoff_refresh._statement(report, person, seat.ship, store, seat)
-        if why or store.get(named) != handoff:
+        if why:
+            return None
+        reply = reference(store, named)
+        if reply is MISSING:
+            return MISSING
+        if reply != handoff:
             return None
         if any(o.kind == 'order' and o.subject == handoff_refresh.SUBJECT and o.sender != name
                and o.id != request.id and o.at >= request.at for o in store.for_seat(name)):
@@ -100,9 +134,12 @@ def current(seat, *, expected=None, worker=False, limit_reading=None):
         # Its caller pins the record fingerprint and dialog through retirement.
         state, turns = limit_reading if limit_reading is not None else seat.harness.read(record)
         if (idle.check(state) or state.active_tools or state.open_tool
-                or handoff_refresh.stale(state, turns, handoff.at, report.at)
-                or worker and not closed_change(seat, store, handoff)):
+                or handoff_refresh.stale(state, turns, handoff.at, report.at)):
             return None
+        if worker:
+            closed = closed_change(seat, store, handoff)
+            if not closed:
+                return MISSING if closed is MISSING else None
         return handoff.id
 
 
@@ -140,7 +177,10 @@ def home(seat, *, worker=False, book=None):
     if not preferred.pool or choice.program(seat, preferred.pool) != plan.departure['home']:
         return None
     expected = getattr(seat, 'bound_handoff', None)
-    if handoff := current(seat, expected=expected, worker=worker):
+    handoff = current(seat, expected=expected, worker=worker)
+    if handoff is MISSING:
+        return MISSING
+    if handoff:
         screen = Door(seat).screen()
         if idle.at_rest(screen) and not screen.quota:
             return preferred, handoff
@@ -152,8 +192,11 @@ def fresh_return(seat, result):
     previous = getattr(seat, '_pool_recheck', None)
 
     def recheck():
-        if previous and not previous() or home(seat) != result:
-            from .seat import FreshPreflight
+        from .seat import FreshPreflight
+        again = home(seat) if not previous or previous() else None
+        if again is MISSING:
+            raise FreshPreflight(MISSING.reason)
+        if again != result:
             raise FreshPreflight('subscription return evidence changed before retirement')
         return True
 
@@ -177,7 +220,12 @@ def wall_departure(seat, target, handoff):
             raise ShipError('the earlier move check no longer holds')
         if (launch is None or seat.launched() != launch or not seat._walled_now()
                 or not (destination := seat._off_wall_destination()) or destination[0] != target
-                or current(seat, expected=handoff) != handoff or not idle.at_rest(Door(seat).screen())):
+                or not idle.at_rest(Door(seat).screen())):
+            raise ShipError('subscription departure evidence changed before retirement')
+        again = current(seat, expected=handoff)
+        if again is MISSING:
+            raise ShipError(MISSING.reason)
+        if again != handoff:
             raise ShipError('subscription departure evidence changed before retirement')
         return True
 

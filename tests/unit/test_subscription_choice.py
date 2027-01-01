@@ -242,3 +242,51 @@ def test_worker_return_between_changes_rechecks_assignments(running, new_order):
     move.apply()
     assert seat.pool.name == ('second' if new_order else 'first')
     assert len(r.launches) == (1 if new_order else 2)
+
+
+@pytest.mark.parametrize('missing', ['claim parent', 'request', 'reported handoff'])
+def test_unresolved_reference_holds_worker_return_without_stopping_failover(running, monkeypatch, missing):
+    r = running
+    seat, store = r.seat, r.svc.store
+    seat.spec = replace(seat.spec, role='worker')
+    seat.ship.seats[seat.name] = seat.spec
+    seat.ship.seats['lead'] = replace(seat.spec, name='lead', role='captain')
+    current_handoff(r)
+    r.svc.failover()
+    usage(r.svc, 'first', 0.1)
+    build = store.new('order', 'lead', seat.name, 'build')
+    claim = store.new('order', seat.name, seat.name, 'claim', re=build.id)
+    store.new('report', seat.name, 'lead', 'Change outcome: dropped', re=claim.id)
+    handoff = current_handoff(r)
+    move = choice.routine(r.svc, seat)
+    assert move and move.ready() and seat.pool.name == 'second'
+    ref = {'claim parent': build.id, 'request': handoff.re, 'reported handoff': handoff.id}[missing]
+    get = post.Store.get
+
+    def unavailable(self, key):
+        if key == ref:
+            raise ShipError(f'cannot resolve {ref}')
+        return get(self, key)
+
+    monkeypatch.setattr(post.Store, 'get', unavailable)
+    held = choice.routine(r.svc, seat)
+    assert not held and held.reason == 'a referenced message cannot be found'
+    assert not move.destination() and move.hold == held.reason
+    move.apply()
+    checked = []
+    monkeypatch.setattr(r.svc, '_back_from_key', checked.append)
+    r.svc.failover()
+    assert checked == [seat]
+    assert choice.status(seat).reason == held.reason
+    assert seat.pool.name == 'second' and len(r.launches) == 1
+
+
+def test_only_unresolved_lookups_are_converted_to_a_hold(running, monkeypatch):
+    current_handoff(running)
+
+    def unreadable(*args):
+        raise ShipError('cannot read the post inventory')
+
+    monkeypatch.setattr(post.Store, 'replies', unreadable)
+    with pytest.raises(ShipError, match='post inventory'):
+        subscription_break.current(running.seat)

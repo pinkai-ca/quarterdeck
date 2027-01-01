@@ -139,6 +139,8 @@ class Move:
                         return 'handoff changed during the move'
                 if automatic or expected:
                     handoff = subscription_break.current(seat, expected=expected, limit_reading=(state, turns))
+                    if handoff is subscription_break.MISSING:
+                        return handoff.reason
                     if not handoff:
                         return 'a current handoff is required to change programs'
             elif automatic and not service.resumes_on(seat, chosen):

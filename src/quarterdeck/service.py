@@ -4928,8 +4928,11 @@ class Service:
                 with self.ledger.record_pass() as book:
                     quota.observe_screen(book, seat, screen, seat.launched(), commit=False)
         walled = quota.current_walled(seat, self.ledger)
-        from . import subscription_choice
-        if move := subscription_choice.routine(self, seat, weekly=not walled and signed is None):
+        from . import subscription_break, subscription_choice
+        move = subscription_choice.routine(self, seat, weekly=not walled and signed is None)
+        if move is subscription_break.MISSING:
+            move.publish(seat)
+        elif move:
             if move.ready():
                 Service._automatic_transition(self, seat, 'pool move', move.apply, target=move.choice.pool)
                 return
@@ -5040,8 +5043,8 @@ class Service:
                 if move.ready():
                     move.apply()
                 else:
-                    why = ('current handoff and idle break required' if move.crossing
-                           else 'idle break and conversation resume required')
+                    why = move.hold or ('current handoff and idle break required' if move.crossing
+                                        else 'idle break and conversation resume required')
                     if signed:
                         signed_out.publish(seat, signed, why)
                     else:

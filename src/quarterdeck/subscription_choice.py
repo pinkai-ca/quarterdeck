@@ -107,7 +107,12 @@ def status(seat):
         if book is None:
             return Choice(None, 'usage unavailable')
         with book:
-            return preferred(book, seat)
+            answer = preferred(book, seat)
+            if getattr(seat.spec, 'role', None) == 'worker':
+                from . import move_hold, subscription_break
+                if move_hold.wall_reading(seat) == (subscription_break.MISSING.reason, True):
+                    return Choice(answer.pool, subscription_break.MISSING.reason)
+            return answer
     except (OSError, ValueError, sqlite3.Error, ShipError):
         return Choice(None, 'subscription evidence unreadable')
 
@@ -139,17 +144,27 @@ class Move:
     handoff: str | None = None
     departure: object = None
     evidence: tuple | None = None
+    hold: str | None = None
 
     @property
     def crossing(self):
         return program(self.seat, self.choice.pool) != self.seat.spec.harness
+
+    def _resolved(self, result):
+        from . import subscription_break
+        if result is subscription_break.MISSING:
+            self.hold = result.reason
+            result.publish(self.seat)
+            return False
+        return True
 
     def destination(self):
         from . import subscription_break
         seat, service = self.seat, self.service
         book = service.ledger
         if self.mode == 'worker':
-            return subscription_break.home(seat, worker=True, book=book) == (self.choice, self.handoff)
+            result = subscription_break.home(seat, worker=True, book=book)
+            return self._resolved(result) and result == (self.choice, self.handoff)
         walled = quota.current_walled(seat, book)
         signed = signed_out.observed(service, seat)
         if self.mode == 'weekly':
@@ -166,7 +181,7 @@ class Move:
             if program(seat, target) == program(seat, seat.spec.pools[0]):
                 return False  # return only at an independent fresh start or proved worker break
             current = subscription_break.current(seat, expected=self.handoff)
-            if not current:
+            if not self._resolved(current) or not current:
                 return False
             self.handoff = current
         return True
@@ -262,7 +277,10 @@ def at_limit(service, seat, pool, *, signed=None):
 def routine(service, seat, *, weekly=True):
     from . import subscription_break
     if getattr(seat.spec, 'role', None) == 'worker':
-        if result := subscription_break.home(seat, worker=True, book=service.ledger):
+        result = subscription_break.home(seat, worker=True, book=service.ledger)
+        if result is subscription_break.MISSING:
+            return result
+        if result:
             return Move(service, seat, result[0], seat.launched(), 'worker', result[1])
     if weekly and (choice := weekly_move(service.ledger, seat)):
         return Move(service, seat, choice, seat.launched())

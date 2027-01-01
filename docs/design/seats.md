@@ -254,6 +254,8 @@ An intent never overrides a later word that the seat stays as it is. A person's 
 
 A weekly switch keeps the conversation. Admission checks the launch, lifecycle, original tools (including background work), turn, input queue, delivery, composer and destination again before retirement. An automatic change of program between subscriptions needs the seat's own current handoff on the last turn and its report clearing protected work. Human seats clear every category separately. Pending input holds the move. The first eligible fresh start already due, or a proved break between worker changes, can return the seat after a limit. After a sign-out the exact source subscription must also be proved signed in again with room. Neither an unknown departure nor a safeguard departure permits an automatic return.
 
+If the parent of a worker claim, a handoff request or the handoff named in its report cannot be resolved, the move waits. The service reports “a referenced message cannot be found” and continues checking the seat on subsequent passes.
+
 For a manual departure use `qd set <seat> pool=<choice> --departure limit` or, for a worker handling safeguard work, `--departure safeguard`. The reason takes effect with the successful launch and stays through same-program resumes. Other settings and same-program selections take no departure option.
 
 A worker replies with `--re` to its own claim on the change order or to the direct build order. Its closing report includes exactly one line in one of these forms.

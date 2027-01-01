@@ -146,6 +146,9 @@ def wall_reading(seat):
             if category == 'outcome-unknown':
                 return f'{target} was chosen: {reason}', True
             return f'move held for {target}: {reason}', True
+        if category == 'reference':
+            from .subscription_break import MISSING
+            return MISSING.reason, True
         if category == 'record':
             return 'record unreadable: no move weighed', True
         if category == 'record-missing':

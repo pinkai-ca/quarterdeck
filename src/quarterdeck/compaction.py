@@ -3055,6 +3055,8 @@ def tick(seat, *, store=None):
                             # the block.
                             from . import subscription_break
                             returning = subscription_break.home(seat)
+                            if returning is subscription_break.MISSING:
+                                raise FreshPreflight(returning.reason)
                             if returning:
                                 with subscription_break.fresh_return(seat, returning) as pool:
                                     try:
