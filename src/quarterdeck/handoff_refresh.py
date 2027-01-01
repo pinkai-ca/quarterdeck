@@ -1562,20 +1562,22 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         if selected[2]['owner'] != 'self' and not counted_reply.current(seat, store, selected, acting.metadata):
             return None, 'its counted posting, record or permission changed since filing'
     if why is None:
-        # The decision on the ordinary reading first. Only where it refuses does a machine restart's settled notice
-        # get read (idle.restart_settled), and the whole decision is taken again on that one settled reading: it
-        # differs from the ordinary reading by that notice alone, so a refusal it lifts was a refusal on exactly that
-        # notice, and only then does the caller hear that the settlement admitted it. Each pass keeps its own evidence,
-        # and the ordinary pass's stands wherever the settled one does not admit.
+        # The decision on the ordinary reading first. Only where it refuses on exactly a machine restart's stopped
+        # notice (_notice_refusal: the program's own fixed refusal naming that notice, on a reading that holds on it)
+        # is the settled notice read (idle.restart_settled), and the whole decision taken again on it, on the same
+        # launch and the same record identity as the ordinary pass read, or not at all. Only then does the caller hear
+        # that the settlement admitted it. Each pass keeps its own evidence; the ordinary refusal and its evidence
+        # stand wherever the settled pass does not admit.
         options = dict(own=own, acting=acting, requested=requested, projected=projected, automatic=automatic,
                        explicit=explicit, selected=selected, inventory=inventory)
-        ordinary = None if evidence is None else []
-        found, why = _check(service, seat, order_id, store, evidence=ordinary, **options)
+        ordinary, observed = (None if evidence is None else []), {}
+        found, why = _check(service, seat, order_id, store, evidence=ordinary, observed=observed, **options)
         chosen = ordinary
-        if why is not None and automatic and acting is None and requested is None and explicit is None:
+        if (why is not None and automatic and acting is None and requested is None and explicit is None
+                and _notice_refusal(seat, why, observed)):
             trial = None if evidence is None else []
             again, because = _check(service, seat, order_id, store, evidence=trial, settled=settled,
-                                    settle_notice=True, **options)
+                                    settle_notice=observed, **options)
             if because is None:
                 found, why, chosen = again, None, trial
         if evidence is not None:
@@ -1584,6 +1586,16 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         from .approval_words import checked
         return found, checked(why)
     return found, why
+
+
+def _notice_refusal(seat, why, observed) -> bool:
+    """Whether the ordinary pass refused on exactly a machine restart's stopped notice: its reading held on that notice
+    (OBSERVED, the ordinary pass's own reading) and its refusal is the program's own fixed refusal naming it
+    (harness capability restart_settlement). Any other refusal, or a reading that did not hold on it, is not."""
+    from .harness import capabilities
+    proof = capabilities.restart_settlement(getattr(seat.harness, 'name', None))
+    return (proof is not None and observed.get('queue_error') == proof.HOLD and isinstance(why, str)
+            and proof.notice_refusal(why))
 
 
 def _counted_end(seat, record, selected, earliest, handoff, report_at) -> bool:
@@ -1608,10 +1620,12 @@ def _counted_end(seat, record, selected, earliest, handoff, report_at) -> bool:
 
 
 def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None,
-           projected=False, automatic=False, settled=None, settle_notice=False):
-    """CHECK's one decision. With SETTLE_NOTICE (check's second pass, after the ordinary decision refused), it reads a
-    machine restart's settled notice in place of the ordinary reading, and returns NO_SETTLEMENT at once where none is
-    proved; SETTLED then receives the settlement where this decision admits on it."""
+           projected=False, automatic=False, settled=None, settle_notice=None, observed=None):
+    """CHECK's one decision. OBSERVED (the ordinary pass) receives what its reading read: the launch, the record, its
+    identity and the reading's queue error. SETTLE_NOTICE (check's second pass, after the ordinary pass refused on
+    exactly the notice) is that observation: where this reading is not the same launch, record and identity holding on
+    the same notice, or no settlement is proved, it returns NO_SETTLEMENT at once; else it reads the settled notice in
+    place of the ordinary reading, and SETTLED receives the settlement where this decision admits on it."""
     from . import idle, pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
@@ -1711,9 +1725,15 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         state, turns = seat.harness.read(record)  # one reading: the state and every turn it closed
     except (OSError, ValueError, ShipError):
         before, state, turns = None, None, []
+    seen = dict(launch=(launched.pane, launched.pid, launched.at), record=str(record), identity=before,
+                queue_error=getattr(state, 'queue_error', None))
+    if observed is not None:
+        observed.update(seen)
     restart = None
-    if (settle_notice and state is not None and automatic and acting is None and requested is None and explicit is None
-            and not standalone and not threshold and seat.session.human and report is not None
+    if settle_notice is not None and seen != settle_notice:
+        return None, NO_SETTLEMENT  # the launch, the record or its reading changed since the ordinary refusal
+    if (settle_notice is not None and state is not None and automatic and acting is None and requested is None
+            and explicit is None and not standalone and not threshold and seat.session.human and report is not None
             and report.to == post.SHIP and order.re is None
             and (order.sender, order.body) == (post.SHIP, request_text(True))):
         # The automatic counted decision alone, on the ship's own request: a machine restart's stopped notice may be
@@ -1721,7 +1741,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
         found = idle.restart_settled(seat, launched, record, state)
         if found is not None:
             (state, turns), restart = found
-    if settle_notice and restart is None:
+    if settle_notice is not None and restart is None:
         return None, NO_SETTLEMENT  # nothing to decide again on: the ordinary decision's refusal stands
     if explicit is not None:
         if state is not None:

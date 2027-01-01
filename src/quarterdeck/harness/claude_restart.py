@@ -3,10 +3,10 @@ still be running, since no process survives a boot, so the resumed launch's stop
 not current work.
 
 Read only by the two consumers that may act on it, the subscription move (idle.move_reading) and the automatic
-counted decision (handoff_refresh.check, and there only after its decision on the ordinary reading refused), and only
-where the ordinary reading holds on exactly that notice (HOLD): never by a general reading, the status line or the
-accounting. It proves, with a disposable reading of its own and for every
-stopped notice of the record (all or none):
+counted decision (handoff_refresh.check, and there only after its decision on the ordinary reading refused on exactly
+that notice, in its fixed REFUSAL, and on the same launch and record), and only where the ordinary reading holds on
+exactly that notice (HOLD): never by a general reading, the status line or the accounting. It proves, with a
+disposable reading of its own and for every stopped notice of the record (all or none):
 
 1. the launch before the current one was ended by the machine's restart (earlier_launches.ended_by_boot: begun more
    than its margin before the boot, the current launch after it, the current launch's pre-gate prefix remeasured),
@@ -38,6 +38,15 @@ from .claude_background import STOPPED_RESUME, notification
 HOLD = STOPPED_RESUME  # the one queue reason this proof may settle
 WORDS = 'the notice settled by the restart proof'  # the fixed words of an outcome that used it
 NOTICE_INVALIDATION = ('unmeasured-or-conflicting-task-notification',)
+# The counted decision's own refusal naming exactly this notice (ClaudeHarness.refresh_handoff_turn: tools unresolved,
+# with the reading's queue error), alone or as the native fallback's reason (handoff_refresh._fallback_refusal).
+REFUSAL = f'its tools are open or cannot all be read: {HOLD}'
+
+
+def notice_refusal(why: str) -> bool:
+    """Whether WHY is exactly REFUSAL, alone or as the native fallback's own reason; nothing else counts."""
+    return (why == REFUSAL or why == f'{REFUSAL}. The native fallback gave the same reason'
+            or why.endswith(f'. The native fallback refused because {REFUSAL}'))
 
 
 @dataclass(frozen=True)

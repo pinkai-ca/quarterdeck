@@ -61,7 +61,8 @@ def world(person, monkeypatch, *, before=None, after=None, boot=True):  # noqa: 
     # it, and the reader's launch scope (claude_watch.joined_launches) reads it.
     journal = person.seat.trusted / trusted_files.LAUNCHES
     earlier, *rest = journal.read_text().splitlines()
-    journal.write_text('\n'.join([json.dumps({**json.loads(earlier), 'harness': 'claude', 'price': None}), *rest]) + '\n')
+    real = json.dumps({**json.loads(earlier), 'harness': 'claude', 'price': None})
+    journal.write_text('\n'.join([real, *rest]) + '\n')
     monkeypatch.setattr(earlier_launches, 'boot_time', lambda: booted if boot else None)
     append(person, *(stopped(1) if after is None else after))
     return launch, history, booted
@@ -266,19 +267,22 @@ def words(*texts):
 SHIP = pytest.mark.parametrize('refresh', ['ship'], indirect=True)
 
 
-def decisions(monkeypatch, *, ordinary_refuses):
-    """Each pass of the counted decision (handoff_refresh._check), by its settle_notice. With ORDINARY_REFUSES, the
-    ordinary pass stands in as refusing on exactly the stopped notice (the legacy seats' shape, which this record's
-    counted decision does not reach: its landed watch-rest path lifts the queue error by itself); the settled pass is
-    the real decision."""
+def decisions(monkeypatch, *, ordinary_refuses, between=None):
+    """Each pass of the counted decision (handoff_refresh._check): True for the settled pass. Every pass is the real
+    decision on its own real reading. With ORDINARY_REFUSES (a refusal's words), the ordinary pass's admission stands in
+    as that refusal: claude_restart.REFUSAL is the legacy seats' refusal on exactly the notice, which this record's
+    counted decision does not reach (its landed watch-rest path lifts the queue error by itself). BETWEEN runs after the
+    ordinary pass, before any settled pass."""
     from quarterdeck import handoff_refresh
     real, passes = handoff_refresh._check, []
 
-    def decide(*args, settle_notice=False, **kwargs):
-        passes.append(settle_notice)
+    def decide(*args, settle_notice=None, **kwargs):
+        passes.append(settle_notice is not None)
         found, why = real(*args, settle_notice=settle_notice, **kwargs)
-        if ordinary_refuses and not settle_notice and why is None:
-            return None, f'its last turn is not proved complete: {STOPPED_RESUME}'
+        if ordinary_refuses and settle_notice is None and why is None:
+            found, why = None, ordinary_refuses
+        if settle_notice is None and between is not None:
+            between()
         return found, why
 
     monkeypatch.setattr(handoff_refresh, '_check', decide)
@@ -298,7 +302,7 @@ def test_a_counted_start_the_ordinary_decision_admits_says_nothing_of_a_settleme
 def test_where_the_ordinary_decision_refuses_on_the_notice_the_settlement_admits_and_says_so_once(
         refresh, monkeypatch):  # noqa: F811
     from quarterdeck import handoff_refresh
-    calls, passes = stand_in_proof(monkeypatch, [True]), decisions(monkeypatch, ordinary_refuses=True)
+    calls, passes = stand_in_proof(monkeypatch, [True]), decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL)
     answer, use, staged, status, confirmed, notices = counted(refresh, monkeypatch)
     assert answer.startswith('quill started fresh'), answer
     assert answer.splitlines()[0] == handoff_refresh.started_line('quill', refresh.order.id)  # cli.py reads it whole
@@ -313,7 +317,7 @@ def test_where_the_ordinary_decision_refuses_on_the_notice_the_settlement_admits
 def test_without_the_settlement_the_ordinary_refusal_stands(refresh, monkeypatch):  # noqa: F811
     from quarterdeck import handoff_refresh
     stand_in_proof(monkeypatch, [False])
-    decisions(monkeypatch, ordinary_refuses=True)
+    decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL)
     answer, use, staged, _, _, notices = counted(refresh, monkeypatch)
     assert not answer.startswith('quill started fresh') and not staged, answer
     assert handoff_refresh.NO_SETTLEMENT not in answer, 'the ordinary refusal is the one given'
@@ -321,10 +325,32 @@ def test_without_the_settlement_the_ordinary_refusal_stands(refresh, monkeypatch
 
 
 @SHIP
+@pytest.mark.parametrize('refused', ['a delivery to it is in progress',  # an unrelated refusal that clears on reread
+                                     f'its last turn is not proved complete: {STOPPED_RESUME}'])  # not the fixed form
+def test_any_other_refusal_stands_and_the_settlement_is_never_read(refresh, monkeypatch, refused):  # noqa: F811
+    calls, passes = stand_in_proof(monkeypatch, [True]), decisions(monkeypatch, ordinary_refuses=refused)
+    answer, use, staged, _, _, notices = counted(refresh, monkeypatch)
+    assert not answer.startswith('quill started fresh') and not staged, answer
+    assert calls == [] and True not in passes, 'never decided again on the settlement'
+    assert words(answer, *notices, *use['notices']) == 0
+
+
+@SHIP
+def test_a_reading_changed_since_the_ordinary_refusal_keeps_that_refusal(refresh, monkeypatch):  # noqa: F811
+    calls = stand_in_proof(monkeypatch, [True])
+    passes = decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL, between=lambda: append(
+        SimpleNamespace(record=refresh.record), forms.row('system', 40, forms.NEW, subtype='turn_duration')))
+    answer, use, staged, _, _, notices = counted(refresh, monkeypatch)
+    assert not answer.startswith('quill started fresh') and not staged, answer
+    assert calls == [] and True in passes, 'the settled pass stopped at the changed record, before any settlement'
+    assert words(answer, *notices, *use['notices']) == 0
+
+
+@SHIP
 def test_a_final_recheck_the_settlement_fails_starts_nothing_and_says_nothing(refresh, monkeypatch):  # noqa: F811
     verdicts = [True]
     stand_in_proof(monkeypatch, verdicts)
-    decisions(monkeypatch, ordinary_refuses=True)
+    decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL)
     answer, use, staged, _, _, notices = counted(refresh, monkeypatch, before_recheck=lambda: verdicts.append(False))
     assert not answer.startswith('quill started fresh') and not staged, answer
     assert words(answer, *notices, *use['notices']) == 0
@@ -332,39 +358,64 @@ def test_a_final_recheck_the_settlement_fails_starts_nothing_and_says_nothing(re
 
 # -- the two passes of handoff_refresh.check itself: the existing decision unchanged ----------------------------------
 
-@pytest.mark.parametrize(('route', 'ordinary', 'settled', 'expected'), [
-    ('automatic', None, 'unused', (('ordinary pass',), 'ordinary')),
-    ('automatic', 'synthetic refusal', None, (('ordinary pass', 'settled pass'), 'ordinary')),
-    ('automatic', 'synthetic refusal', 'admits', (('ordinary pass', 'settled pass'), 'settled')),
-    ('requested', 'synthetic refusal', 'admits', (('ordinary pass',), 'ordinary')),
+NOTICE_READING = dict(launch=('%1', 1, 'synthetic-at'), record='synthetic-record', identity=(1, 2, 3, 4),
+                      queue_error=STOPPED_RESUME)
+
+
+@pytest.mark.parametrize(('route', 'ordinary', 'reading', 'settled', 'expected'), [
+    ('automatic', None, NOTICE_READING, 'unused', (('ordinary pass',), 'ordinary')),
+    ('automatic', claude_restart.REFUSAL, NOTICE_READING, None, (('ordinary pass', 'settled pass'), 'ordinary')),
+    ('automatic', claude_restart.REFUSAL, NOTICE_READING, 'admits', (('ordinary pass', 'settled pass'), 'settled')),
+    ('automatic', f'synthetic ordinary refusal. The native fallback refused because {claude_restart.REFUSAL}',
+     NOTICE_READING, 'admits', (('ordinary pass', 'settled pass'), 'settled')),
+    ('automatic', 'a delivery to it is in progress', NOTICE_READING, 'admits', (('ordinary pass',), 'ordinary')),
+    ('automatic', claude_restart.REFUSAL, {**NOTICE_READING, 'queue_error': 'unknown queue operation'}, 'admits',
+     (('ordinary pass',), 'ordinary')),
+    ('requested', claude_restart.REFUSAL, NOTICE_READING, 'admits', (('ordinary pass',), 'ordinary')),
 ])
-def test_check_decides_again_only_after_an_ordinary_refusal_on_its_own_route(monkeypatch, route, ordinary, settled,
-                                                                             expected):
+def test_check_decides_again_only_after_a_refusal_on_exactly_the_notice(monkeypatch, route, ordinary, reading,
+                                                                        settled, expected):
     from quarterdeck import handoff_refresh
     passes, evidence, sink = [], [], []
 
-    def decide(service, seat, order_id, store, *, evidence, settle_notice=False, settled=None, **options):
-        name = 'settled pass' if settle_notice else 'ordinary pass'
+    def decide(service, seat, order_id, store, *, evidence, settle_notice=None, settled=None, observed=None,
+               **options):
+        name = 'settled pass' if settle_notice is not None else 'ordinary pass'
         passes.append(name)
         evidence.append(name)
-        if settle_notice:
-            assert settled is sink, 'only the settled pass hears of a settlement'
-            return ('synthetic handoff', None) if settled_verdict == 'admits' else (None, handoff_refresh.NO_SETTLEMENT)
+        if settle_notice is not None:
+            assert settle_notice == reading and settled is sink, 'the ordinary reading, and the one settlement sink'
+            return ('synthetic handoff', None) if verdict == 'admits' else (None, handoff_refresh.NO_SETTLEMENT)
         assert settled is None
+        observed.update(reading)
         return ('synthetic handoff', None) if ordinary is None else (None, ordinary)
 
-    settled_verdict = settled
+    verdict = settled
     monkeypatch.setattr(handoff_refresh, '_check', decide)
     monkeypatch.setattr(handoff_refresh, 'records', lambda runtime: [])
-    found, why = handoff_refresh.check(SimpleNamespace(runtime='synthetic-runtime'), SimpleNamespace(name='quill'),
-                                       'synthetic-order', None, evidence=evidence, automatic=True, settled=sink,
+    seat = SimpleNamespace(name='quill', harness=SimpleNamespace(name='claude'))
+    found, why = handoff_refresh.check(SimpleNamespace(runtime='synthetic-runtime'), seat, 'synthetic-order', None,
+                                       evidence=evidence, automatic=True, settled=sink,
                                        requested='synthetic-request' if route == 'requested' else None)
     assert tuple(passes) == expected[0]
     if expected[1] == 'settled':
         assert (found, why) == ('synthetic handoff', None) and evidence == ['settled pass']
     else:
         assert why == ordinary and evidence == ['ordinary pass'], 'the ordinary decision and its evidence stand'
-        assert why != handoff_refresh.NO_SETTLEMENT
+
+
+def test_the_notice_refusal_is_the_counted_decisions_own_fixed_form():
+    import inspect
+    source = inspect.getsource(claude.ClaudeHarness.refresh_handoff_turn)
+    assert "reason = 'its tools are open or cannot all be read'" in source
+    assert "return (f'{reason}: {state.queue_error}' if state.queue_error else reason), ()" in source
+    assert claude_restart.REFUSAL == f'its tools are open or cannot all be read: {STOPPED_RESUME}'
+    assert claude_restart.notice_refusal(claude_restart.REFUSAL)
+    assert claude_restart.notice_refusal(f'{claude_restart.REFUSAL}. The native fallback gave the same reason')
+    assert claude_restart.notice_refusal(f'x. The native fallback refused because {claude_restart.REFUSAL}')
+    for other in ('its tools are open or cannot all be read', f'{claude_restart.REFUSAL} and more',
+                  'its tools are open or cannot all be read: unknown queue operation', STOPPED_RESUME):
+        assert not claude_restart.notice_refusal(other)
 
 
 # -- end to end: the queued selection through its final recheck -----------------------------------------------------
