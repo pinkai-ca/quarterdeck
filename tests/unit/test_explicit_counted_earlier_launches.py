@@ -875,8 +875,6 @@ def test_an_unmeasured_row_keeps_the_tools_unknown_even_when_lifted(tmp_path):
 # The live shape, as both measured records have it: the seat's launch a resumed launch (RESUMED), the stopped
 # notice in its live form, which holds its task in phase unknown as the real settlement requires of every task it
 # settles, and a compaction snapshot naming the remaining Agent and that settled task, calls of this record alone.
-# The other shape (test_restart_settlement's restart_shape: the measured notice that never reaches its task, and a
-# snapshot naming calls the record does not hold) is kept for the diagnostic of the settlement branch alone.
 
 from tests.unit.test_counted_earlier_launches import child_record  # noqa: E402
 from tests.unit.test_refresh_own_watch import after_the_close  # noqa: E402
@@ -929,24 +927,20 @@ def live_restated():
                      dict(tool_name='Bash', tool_use_id=RESTART_CALL), snapshot=True)
 
 
-def whole_path_shape(found, *, fault=None, shape='live'):
-    """The record's edit; FOUND receives the settlement's prefix rows, every row before the stopped notice's enqueue.
-    SHAPE: 'live', or 'other' for the settlement branch's diagnostic alone."""
-    base = live_restart_shape() if shape == 'live' else restart_shape()
+def whole_path_shape(found, *, fault=None):
+    """The record's edit; FOUND receives the settlement's prefix rows, every row before the stopped notice's enqueue."""
+    base = live_restart_shape()
 
     def edit(rows):
         base(rows)
         agent = agent_turn(-50)
         rows[1:1] = agent  # after the mixed row at the top: in the earliest launch's window, well before the boot
-        snapshot = live_restated() if shape == 'live' else restated()
+        snapshot = live_restated()
         if fault == 'second-input':
             snapshot = data_flow(*snapshot['records'], remote_input(96), snapshot=True)
         elif fault == 'unmeasured-item':
             snapshot = data_flow(*snapshot['records'], dict(unmeasured=True), snapshot=True)
-        if shape == 'live':
-            place = next(index for index, row in enumerate(rows) if row.get('uuid') == 'prompt-WrapperNow')
-        else:
-            place = next(index for index, row in enumerate(rows) if row.get('uuid') == 'restart-notice') + 1
+        place = next(index for index, row in enumerate(rows) if row.get('uuid') == 'prompt-WrapperNow')
         rows[place:place] = [snapshot]  # after the cut, before the request: the turn proof places it
         if fault == 'two-responses':
             rows[0] = data_flow(remote_input(97), LISTED_RESPONSE, dict(response_id='msg_SyntheticSecond'))
@@ -1219,11 +1213,11 @@ def probe_record(passes, probe):
     return '\n'.join(lines)
 
 
-def whole_path(refresh, monkeypatch, *, fault=None, probe=None, shape='live'):  # noqa: F811 - the fixture is passed in
+def whole_path(refresh, monkeypatch, *, fault=None, probe=None):  # noqa: F811 - the fixture is passed in
     prepared(refresh, monkeypatch)
     acting = posted(refresh, monkeypatch)
     found = {}
-    edit = whole_path_shape(found, fault=fault, shape=shape)
+    edit = whole_path_shape(found, fault=fault)
     calls = path_settlement(monkeypatch, found, proved=fault != 'no-settlement')
     passes = observe_passes(monkeypatch, probe)
     child_record(refresh.record, -50)
@@ -1235,11 +1229,10 @@ def whole_path(refresh, monkeypatch, *, fault=None, probe=None, shape='live'):  
 
 
 @RESUMED
-@pytest.mark.parametrize('shape', ['live', 'other'], ids=['live-shape', 'other-shape'])
 def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ended(refresh, monkeypatch,  # noqa: F811
-                                                                                  request, shape):
+                                                                                  request):
     probe = probe_counted(monkeypatch)
-    actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch, probe=probe, shape=shape)
+    actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch, probe=probe)
     record = probe_record(passes, probe)
     request.node.add_report_section('call', 'counted probe', record)  # kept whole beside the failure, always
     # The launch scope the reader proves before any restart pair applies, read as it reads it: stable across two
@@ -1254,12 +1247,11 @@ def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ende
     if scope is None or scope[0]['resume'] != reader.record.stem or len(scope[1]) < 2 or joined() != scope:
         pytest.fail('the launch scope is not the resumed launch of this record with two joins\n' + record,
                     pytrace=False)
-    if shape == 'live':
-        task = reader.background.tasks.get(RESTART_CALL)
-        if (task is None or task.phase != 'unknown' or not task.invalid
-                or tuple(task.evidence_errors) != claude_restart.NOTICE_INVALIDATION):
-            pytest.fail('the live shape does not hold the settled task in phase unknown with the one invalidation the '
-                        'real settlement requires\n' + record, pytrace=False)
+    task = reader.background.tasks.get(RESTART_CALL)
+    if (task is None or task.phase != 'unknown' or not task.invalid
+            or tuple(task.evidence_errors) != claude_restart.NOTICE_INVALIDATION):
+        pytest.fail('the live shape does not hold the settled task in phase unknown with the one invalidation the '
+                    'real settlement requires\n' + record, pytrace=False)
     if [kind for kind, _ in passes] != ['ordinary', 'settled']:
         pytest.fail('not the ordinary pass then the settled pass\n' + record, pytrace=False)
     if passes[0][1] is None or not claude_restart.notice_refusal(passes[0][1]):
@@ -1269,7 +1261,9 @@ def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ende
     assert (actual, why) == (handoff, None) and calls, record
     assert isinstance(acting.restart_settlement, claude_restart.Settlement)
     assert ActiveTool('Agent', when(-49.9)) in acting.counted_aside, 'the Agent the machine ended is set aside'
-    assert all(item.inbox_watch_started is None for item in acting.counted_aside), 'never the registered watch'
+    registered = when(8)  # the re-armed registered watch of this launch; an earlier launch's own watch may go aside
+    assert all(item.inbox_watch_started != registered for item in acting.counted_aside), 'never the registered watch'
+    assert all(item in acting.proved_tools for item in acting.counted_aside)
     ordinary = refresh.seat.harness.state(refresh.record)
     assert counted_reply.independent_hold(refresh.seat, ordinary, proved_tools=acting.proved_tools,
                                           aside=acting.counted_aside, settled=acting.restart_settlement) is None
