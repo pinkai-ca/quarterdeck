@@ -190,11 +190,73 @@ def self_candidate(seat, store, expected, acting):
         return None, STALE
 
 
+def _crew_seat(seat, spec=None) -> bool:
+    """A crew seat this act may count for: not in a person's session, declared refresh, with a compaction mark, up."""
+    spec = spec if spec is not None else getattr(seat, 'spec', None)
+    return bool(not getattr(getattr(seat, 'session', None), 'human', True) and getattr(spec, 'refresh', False)
+                and getattr(spec, 'fresh_after_compactions', None) and getattr(spec, 'up', False))
+
+
+def _crew_caller(ship, seat, caller) -> bool:
+    """The crew form's caller: the seat itself or a systems seat, as the threshold takeover admits; never the desk, and
+    never a caller that cannot be named."""
+    return isinstance(caller, str) and (caller == seat.name
+                                        or getattr(ship.seats.get(caller), 'role', None) == 'systems')
+
+
+def _crew_threshold(seat, store, candidate) -> bool:
+    """The crew form's one binding, read at filing and at every recheck: the candidate is the seat's own reply to the
+    ship's threshold request in the one form (ship_request 'threshold', from compaction.threshold_body), that request is
+    the compaction journal's current one and reserves this reply (threshold_reserves), and the seat's delivery hold is
+    the journal's own for it, this boot, with exactly this publication. Whether the journal's readiness is armed is not
+    read here: filing takes only the unarmed shape, and an armed one holds at the check in its own words."""
+    from . import compaction
+    try:
+        order, reply, publication = candidate
+        runtime = seat.ship.runtime
+        if (not isinstance(publication, dict) or publication.get('owner') != 'compaction'
+                or publication.get('request') != order.id or handoff_refresh.ship_request(order) != 'threshold'):
+            return False
+        data = compaction.load(runtime, seat.name)
+        if (data is None or compaction._request(seat.name, data) != order
+                or not handoff_refresh.threshold_reserves(seat, order, reply, data)):
+            return False
+        held = delivery_hold.load(runtime, seat.name)
+        return bool(held and held['owner'] == 'compaction' and held['request'] == order.id
+                    and held['state'] in ('holding', 'expired') and held['boot'] == delivery_hold.boot()
+                    and delivery_hold.boot() and delivery_hold.publication(held, reply.id) == publication)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, ShipError):
+        return False
+
+
+def _crew_identity(seat, store, candidate, origin, joined, turn):
+    """The crew form of _identity: the same launch, record and turn, the threshold route's own one report
+    (_threshold_report, its clearance bound to the publication), and the crew binding (_crew_threshold)."""
+    order, reply, publication = candidate
+    if not _crew_threshold(seat, store, candidate):
+        return None
+    reports = handoff_refresh._reports_for_handoff(
+        store, order, reply, [item for item in store.replies(order) if item.kind == 'report'], threshold=True)
+    report, why = handoff_refresh._threshold_report(store, seat, order, reply, publication, reports)
+    if (why or report is None or not origin or not origin.get('start') or turn.get('start') != origin['start']
+            or not joined or turn.get('record') != joined[0] or turn.get('file') != joined[1:]
+            or not turn.get('input_at') or not turn.get('turn') or not turn.get('conversation')
+            or not order.at < reply.at <= report.at):
+        return None
+    return dict(seat=seat.name, form='crew', origin=origin, record=joined, order=order.id, handoff=reply.id,
+                ask_digest=delivery_hold.digest(order), digest=publication['digest'],
+                posted=publication['at'], turn=turn['turn'],
+                conversation=turn['conversation'], input_at=turn['input_at'],
+                report=report.id, report_digest=delivery_hold.digest(report))
+
+
 def _identity(seat, store, candidate):
     order, reply, publication = candidate
     origin = request_queue.launch_binding(seat)
     joined = handoff_refresh.joined_record(seat)
     turn = publication.get('turn') or {}
+    if not seat.session.human:
+        return _crew_identity(seat, store, candidate, origin, joined, turn)
     reports = handoff_refresh._reports_for_handoff(
         store, order, reply, [item for item in store.replies(order) if item.kind == 'report'])
     if (publication['owner'] != 'refresh' or order.body != handoff_refresh.request_text(True)
@@ -215,11 +277,40 @@ def _identity(seat, store, candidate):
                 report=report.id, report_digest=delivery_hold.digest(report))
 
 
+def _prepare_crew(seat, caller, order_id):
+    """qd refresh's order-id entry alone, for a crew seat's own reply to the ship's threshold request: the caller is the
+    seat or a systems seat, the journal's readiness is not armed or attested (an armed one keeps today's route and its
+    own hold), and the candidate carries the crew binding. Nothing is noticed or changed where it does not hold."""
+    from . import compaction
+    if not _crew_seat(seat) or not _crew_caller(seat.ship, seat, caller):
+        return None
+    runtime = seat.ship.runtime
+    try:
+        data = compaction.load(runtime, seat.name)
+    except ShipError:
+        return None
+    if data is None or data.get('ready') is not None or data.get('attestation') is not None:
+        return None
+    store = post.Store(runtime)
+    candidate, _ = handoff_refresh._explicit_handoff(seat, store, expected=None, own=None, read_only=True)
+    if candidate is None or store.get(order_id).id != candidate[0].id or not _crew_threshold(seat, store, candidate):
+        return None
+    identity = _identity(seat, store, candidate)
+    if identity is None:
+        return None
+    origin = counted_approval._launch_origin(seat.ship, caller)
+    if not origin:
+        raise ShipError('The requesting launch cannot be proved. Nothing filed.')
+    return dict(target=identity, caller=caller, source=origin)
+
+
 def prepare(seat, caller, *, order_id=None, candidate=None):
     """An ordinary request stays ordinary. It cannot acquire this permission later."""
-    if (not getattr(getattr(seat, 'session', None), 'human', False)
-            or not getattr(getattr(seat, 'spec', None), 'refresh', False)):
+    if not getattr(getattr(seat, 'spec', None), 'refresh', False):
         return None
+    if not getattr(getattr(seat, 'session', None), 'human', False):
+        # The crew form: qd refresh's order-id entry only; qd fresh and the own relaunch ask stay as they were.
+        return _prepare_crew(seat, caller, order_id) if order_id is not None and candidate is None else None
     runtime = seat.ship.runtime
     if candidate is None:
         held = delivery_hold.load(runtime, seat.name)
@@ -273,7 +364,9 @@ def current(seat, store, candidate, metadata):
     try:
         bound = metadata['posted_reply']
         target = bound['target']
-        if (not seat.session.human or not seat.spec.refresh or not isinstance(target, dict)
+        crew = not seat.session.human  # the crew form (_crew_identity); never a person's seat
+        if (not seat.spec.refresh or not isinstance(target, dict) or (target.get('form') == 'crew') != crew
+                or crew and not _crew_seat(seat)
                 or target != _identity(seat, store, candidate) or not delivery_hold.boot()
                 or process_start(target['origin']['pid']) != target['origin']['start']):
             return False
@@ -289,13 +382,16 @@ def current(seat, store, candidate, metadata):
         ship = shipmod.load(seat.ship.runtime.parent)
         spec = ship.seat(seat.name)
         desks = [s.name for s in ship.seats.values() if s.role == 'desk']
-        if (spec != seat.ship.seat(seat.name) or not spec.refresh or not ship.session_of(spec).human
+        if (spec != seat.ship.seat(seat.name) or not spec.refresh or ship.session_of(spec).human == crew
+                or crew and not _crew_seat(seat, spec)
                 or len(desks) != 1 or desks != [s.name for s in seat.ship.seats.values() if s.role == 'desk']):
             return False
         caller = bound['caller']
+        if crew and not _crew_caller(ship, seat, caller):
+            return False  # the seat itself or a systems seat, as at filing
         if caller is None:
             return bound['source'] is None and bound['proof'] is None
-        if caller != seat.name and ship.seat(caller).role != 'desk':
+        if not crew and caller != seat.name and ship.seat(caller).role != 'desk':
             return False
         origin = counted_approval._launch_origin(ship, caller)
         proof = dict(caller=caller, origin=bound['source'], own=bound['proof'])
