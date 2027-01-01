@@ -432,14 +432,9 @@ def refresh_act(service, data, seat, order_id):
 BACKGROUND_UNPROVED = 'its remaining tools are not proved to be its own background work'
 
 
-def independent_hold(seat, state, *, proved_tools=None, aside=()):
-    """A counted decision may lose waiting input and the seat's own background tasks.
-
-    The service also sees an idle projection with registered watches removed.
-    Only the unprojected reading in the counted check grants the exception.
-    ASIDE, the explicit counted route's set-aside its full check just proved (acting.counted_aside): exactly those
-    tools leave both this reading and the proved tools, each present in both, and the rest is judged as before.
-    """
+def _reading_hold(state):
+    """A hold of the reading itself, whatever its tools: an unresolved failure, an open turn or foreground tool, or a
+    queue error no counted lift clears (idle.unlifted_queue_error). None else."""
     from . import idle
     if state.failure is not None or getattr(state, 'error_hold', None):
         return 'its last turn ended with an unresolved failure'
@@ -447,6 +442,50 @@ def independent_hold(seat, state, *, proved_tools=None, aside=()):
         return 'its turn or a foreground tool has not proved its end'
     if idle.unlifted_queue_error(state):
         return state.queue_error
+    return None
+
+
+def _settled_again(seat, settlement):
+    """The settled reading SETTLEMENT gives on the seat's record now (the program's own proof, harness capability
+    restart_settlement): read again only where the launch and the record are still exactly those it was proved on,
+    before the read and after it (proof.unchanged); None wherever that is not proved."""
+    from .harness import capabilities
+    proof = capabilities.restart_settlement(getattr(seat.harness, 'name', None))
+    if proof is None:
+        return None
+    try:
+        record, launched = seat.record(), seat.launched()
+        if record is None or not proof.unchanged(record, launched, settlement):
+            return None
+        read = proof.settled_read(seat.harness, record, settlement)
+        if (read is None or seat.record() != record or seat.launched() != launched
+                or not proof.unchanged(record, launched, settlement)):
+            return None
+    except (OSError, ValueError, ShipError):
+        return None
+    return read[0]
+
+
+def independent_hold(seat, state, *, proved_tools=None, aside=(), settled=None):
+    """A counted decision may lose waiting input and the seat's own background tasks.
+
+    The service also sees an idle projection with registered watches removed.
+    Only the unprojected reading in the counted check grants the exception.
+    ASIDE, the explicit counted route's set-aside its full check just proved (acting.counted_aside): exactly those
+    tools leave both this reading and the proved tools, each present in both, and the rest is judged as before.
+    SETTLED, the machine restart's settlement that full check decided on (acting.restart_settlement): a hold of the
+    reading itself (_reading_hold) is checked on STATE and on the settled reading read again from it (_settled_again),
+    and the tools, with ASIDE, are judged on that settled reading alone. Where it cannot be read again on the same
+    launch and record, the hold stands: ASIDE is never applied to another reading.
+    """
+    if why := _reading_hold(state):
+        return why
+    if settled is not None:
+        state = _settled_again(seat, settled)
+        if state is None:
+            return BACKGROUND_UNPROVED
+        if why := _reading_hold(state):
+            return why
     held = getattr(state, 'input_hold', None)
     if not held and state.pending_tools == () and not state.active_tools:
         return None

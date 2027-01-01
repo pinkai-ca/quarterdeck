@@ -4223,12 +4223,14 @@ def _counted_projection(record, snapshot, reader, state, earlier, since, restart
     return mark
 
 
-def _counted_execution_refusal(view, snapshot, state, launch, set_aside=None):
+def _counted_execution_refusal(view, snapshot, state, launch, set_aside=None, restart=None):
     """Explain the first failed check on the separate reading of the posting turn. SET_ASIDE, given on the explicit
     counted route with the earlier launches' proof alone (refresh_handoff_turn), is a function of the full reading that
     sets aside the tools its counted projection proved the seat's own unfinished background work, as the automatic
-    route does; every check above runs on the full reading first, and only the rest is judged as counted background."""
-    observed = view.state(read_history_note=True)
+    route does; every check above runs on the full reading first, and only the rest is judged as counted background.
+    RESTART: the machine restart's settled notices the check's own STATE was read with (claude_restart.settle), read
+    the same way here, so that every check compares the same settled reading."""
+    observed = view.state(read_history_note=True, restart=restart)
     if not view.tools_known:
         return 'the ship cannot classify all tool activity, so it cannot rule out unfinished foreground work'
     if not snapshot.ends_newline or snapshot.skipped:
@@ -4263,6 +4265,27 @@ def _counted_execution_refusal(view, snapshot, state, launch, set_aside=None):
             and not ClaudeHarness.counted_background(observed, launch)):
         return "the ship cannot prove that the remaining tools are this seat's own background work"
     return None
+
+
+# The counted execution reading's refusals of the remaining tools alone (_counted_execution_refusal and the set-aside,
+# ClaudeHarness.counted_set_aside): the ones a machine restart's stopped notice among those tools gives.
+_COUNTED_TOOL_REFUSALS = frozenset({
+    "the ship cannot prove that the remaining tools are this seat's own background work",
+    "its remaining tools are not proved to be this seat's own background work",
+})
+
+
+def _counted_notice_refusal(state, why, restart):
+    """WHY, the counted execution reading's refusal; or, where the check's own STATE is the ordinary reading (no
+    RESTART) holding on exactly a machine restart's stopped notice and WHY refuses its remaining tools alone, the
+    counted decision's own fixed refusal naming that notice (claude_restart.REFUSAL), as the automatic route's refusal
+    names it. That is the one form on which the check decides again on the settled notice
+    (handoff_refresh._notice_refusal).
+    Only the words change; every other refusal stands as it is."""
+    from . import claude_restart
+    if restart is None and getattr(state, 'queue_error', None) == claude_restart.HOLD and why in _COUNTED_TOOL_REFUSALS:
+        return claude_restart.REFUSAL
+    return why
 
 
 @dataclass(frozen=True)
@@ -7440,7 +7463,8 @@ class ClaudeHarness(Harness):
                              ordinary_input_unknown=False, allow_remote=False, counted_reply=False,
                              self_turn=None, asked_at=None, earlier=None, restart=None, counted_aside=None):
         """A human-owned seat's handoff and report must fall in its own linked native turn. RESTART: the machine
-        restart's settled notices STATE was read with, given with EARLIER alone (claude_restart.settle). COUNTED_ASIDE,
+        restart's settled notices STATE was read with (claude_restart.settle), given with EARLIER, and on the counted
+        reply route wherever the check read them; the counted execution reading then reads them too. COUNTED_ASIDE,
         given with EARLIER on the explicit counted route alone (handoff_refresh._counted_aside), sets aside in the
         counted execution reading the tools the counted projection proves the seat's own unfinished background work."""
         since = datetime.fromisoformat(launch.at)
@@ -7513,15 +7537,16 @@ class ClaudeHarness(Harness):
                 if earlier is not None and counted_aside is not None:
                     # The same counted projection and set-aside the automatic route makes, on this same disposable
                     # snapshot; the reading it is applied to must agree with the check's own STATE on its tools.
-                    counted = _counted_projection(record, projected or snapshot, reader, state, earlier, since)
+                    counted = _counted_projection(record, projected or snapshot, reader, state, earlier, since,
+                                                  restart)
 
                     def set_aside(observed):
                         if observed.active_tools != state.active_tools:
                             return observed, 'the two readings disagree about which tools are active'
                         return counted_aside(reader.background, observed, counted)
-                why = _counted_execution_refusal(view, snapshot, state, launch, set_aside)
+                why = _counted_execution_refusal(view, snapshot, state, launch, set_aside, restart)
                 if why is not None:
-                    return why, ()
+                    return _counted_notice_refusal(state, why, restart), ()
                 return None, positions
             if state.active_tools:
                 candidates = [task for task in reader.background.tasks.values()

@@ -1364,22 +1364,43 @@ def _counted_aside(seat, launch, record, earlier, kept, registration):
     return aside
 
 
-def _earlier_route(seat, order, report, *, automatic, acting, requested, explicit, posted, standalone, threshold,
-                   measured_human) -> bool:
-    """The routes on which a person's seat's earlier launches' own unfinished background work may be set aside
-    (earlier_launches), both under exactly the same positive conditions: the ship's own counted request (its exact
-    counted text, re nothing) to a person's measured seat, answered by its one report to the ship, neither a threshold
-    nor a self release, and no systems request. The routes: the ship's own automatic counted decision, on the count it
-    asked for by itself (no act, no explicit handoff); and the explicit counted fresh start on the seat's counted
-    posting of that handoff (qd refresh on the request, or qd fresh, the approval route among them), whose act names
-    exactly that handoff. Nothing else."""
-    if (standalone or threshold or not measured_human or not seat.session.human or requested is not None
+def _counted_route(seat, order, report, *, automatic, acting, requested, explicit, posted, standalone,
+                   threshold) -> bool:
+    """The two counted routes of a person's seat, both under exactly the same positive conditions: the ship's own
+    counted request (its exact counted text, re nothing) to a person's seat, answered by its one report to the ship,
+    neither a threshold nor a self release, and no systems request. The routes: the ship's own automatic counted
+    decision, on the count it asked for by itself (no act, no explicit handoff); and the explicit counted fresh start on
+    the seat's counted posting of that handoff (qd refresh on the request, or qd fresh, the approval route among them),
+    whose act names exactly that handoff. Nothing else. A machine restart's stopped notice may be settled on either
+    (idle.restart_settled); the earlier launches' proof also needs the measured seat (_earlier_route)."""
+    if (standalone or threshold or not seat.session.human or requested is not None
             or report is None or report.to != post.SHIP or order.re is not None
             or (order.sender, order.body) != (post.SHIP, request_text(True))):
         return False
     if automatic:
         return acting is None and explicit is None
     return (acting is not None and posted is True and explicit is not None
+            and explicit == getattr(acting, 'handoff', None))
+
+
+def _earlier_route(seat, order, report, *, automatic, acting, requested, explicit, posted, standalone, threshold,
+                   measured_human) -> bool:
+    """The routes on which a person's seat's earlier launches' own unfinished background work may be set aside
+    (earlier_launches): the two counted routes (_counted_route), on a person's measured seat alone."""
+    return measured_human and _counted_route(seat, order, report, automatic=automatic, acting=acting,
+                                             requested=requested, explicit=explicit, posted=posted,
+                                             standalone=standalone, threshold=threshold)
+
+
+def _settle_pass(automatic, acting, requested, explicit) -> bool:
+    """Whether check may decide again on a machine restart's settled notice after the ordinary pass refused on exactly
+    it: only on a counted route's own shape (_counted_route), the automatic decision or the explicit counted act on the
+    seat's counted posting. The settled pass then requires every condition of _counted_route itself."""
+    if requested is not None:
+        return False
+    if automatic:
+        return acting is None and explicit is None
+    return (acting is not None and getattr(acting, 'posted_reply', False) is True and explicit is not None
             and explicit == getattr(acting, 'handoff', None))
 
 
@@ -1596,9 +1617,13 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     receives the exact Remote Control rows if this check used that permission. ``automatic`` is set by the ship's own
     refresh act alone, on the count it asked for by itself (_claimed_act): there, and on the explicit counted fresh
     start on the seat's counted posting under the same conditions (_earlier_route), may a person's seat's earlier
-    launches' own unfinished background work be set aside (earlier_launches)."""
+    launches' own unfinished background work be set aside (earlier_launches). On both, a machine restart's stopped
+    notice may be settled (_settle_pass). What the admitting pass proved (its proved tools, its set-aside and the
+    settlement it read) is published on the act by that pass alone; every check starts with none."""
     _section('intent')  # the timed sections of this check (_Steps.INNER): a monotonic read each, nothing else
     if acting is not None:
+        # No set-aside or settlement of an earlier check stands: only this check's admitting pass publishes them.
+        acting.counted_aside, acting.restart_settlement = (), None
         from . import relaunch_intent
         state = relaunch_intent.own_intent_state(seat)
         if state not in (None, 'intact'):
@@ -1639,18 +1664,22 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         # stand wherever the settled pass does not admit.
         options = dict(own=own, acting=acting, requested=requested, projected=projected, automatic=automatic,
                        explicit=explicit, selected=selected, inventory=inventory)
-        ordinary, observed = (None if evidence is None else []), {}
-        found, why = _check(service, seat, order_id, store, evidence=ordinary, observed=observed, **options)
+        ordinary, observed, proved = (None if evidence is None else []), {}, {}
+        found, why = _check(service, seat, order_id, store, evidence=ordinary, observed=observed, published=proved,
+                            **options)
         chosen = ordinary
-        if (why is not None and automatic and acting is None and requested is None and explicit is None
+        if (why is not None and _settle_pass(automatic, acting, requested, explicit)
                 and _notice_refusal(seat, why, observed)):
-            trial = None if evidence is None else []
+            trial, trial_proved = (None if evidence is None else []), {}
             again, because = _check(service, seat, order_id, store, evidence=trial, settled=settled,
-                                    settle_notice=observed, **options)
+                                    settle_notice=observed, published=trial_proved, **options)
             if because is None:
-                found, why, chosen = again, None, trial
+                found, why, chosen, proved = again, None, trial, trial_proved
         if evidence is not None:
             evidence.extend(chosen)
+        if why is None and acting is not None:
+            for name, value in proved.items():  # the admitting pass's own, and no refused pass's
+                setattr(acting, name, value)
     if why is not None and getattr(acting, 'approval', None):
         from .approval_words import checked
         return found, checked(why)
@@ -1689,12 +1718,16 @@ def _counted_end(seat, record, selected, earliest, handoff, report_at) -> bool:
 
 
 def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, selected, inventory, requested=None,
-           projected=False, automatic=False, settled=None, settle_notice=None, observed=None):
+           projected=False, automatic=False, settled=None, settle_notice=None, observed=None, published=None):
     """CHECK's one decision. OBSERVED (the ordinary pass) receives what its reading read: the launch, the record, its
     identity and the reading's queue error. SETTLE_NOTICE (check's second pass, after the ordinary pass refused on
     exactly the notice) is that observation: where this reading is not the same launch, record and identity holding on
     the same notice, or no settlement is proved, it returns NO_SETTLEMENT at once; else it reads the settled notice in
-    place of the ordinary reading, and SETTLED receives the settlement where this decision admits on it."""
+    place of the ordinary reading, and SETTLED receives the settlement where this decision admits on it. PUBLISHED
+    receives what this pass proved for the act (proved_tools, counted_aside, restart_settlement); check sets them on
+    the act only from the pass that admitted."""
+    if published is None:
+        published = {}
     from . import idle, pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
@@ -1801,11 +1834,12 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
     restart = None
     if settle_notice is not None and seen != settle_notice:
         return None, NO_SETTLEMENT  # the launch, the record or its reading changed since the ordinary refusal
-    if (settle_notice is not None and state is not None and automatic and acting is None and requested is None
-            and explicit is None and not standalone and not threshold and seat.session.human and report is not None
-            and report.to == post.SHIP and order.re is None
-            and (order.sender, order.body) == (post.SHIP, request_text(True))):
-        # The automatic counted decision alone, on the ship's own request: a machine restart's stopped notice may be
+    if (settle_notice is not None and state is not None
+            and _counted_route(seat, order, report, automatic=automatic, acting=acting, requested=requested,
+                               explicit=explicit, posted=getattr(acting, 'posted_reply', False),
+                               standalone=standalone, threshold=threshold)):
+        # The automatic counted decision, or the explicit counted fresh start on the seat's counted posting, on the
+        # ship's own request under the same conditions (_counted_route): a machine restart's stopped notice may be
         # settled (idle.restart_settled), and the whole decision then reads that one settled reading.
         found = idle.restart_settled(seat, launched, record, state)
         if found is not None:
@@ -2065,6 +2099,9 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     if options.get('counted_reply'):
                         options['counted_aside'] = _counted_aside(seat, launched, record, earlier, counted_aside,
                                                                   registration)
+                elif restart is not None and options.get('counted_reply'):
+                    # The explicit counted execution reading reads what this decision read: the settled notices.
+                    options['restart'] = restart.pairs
                 if standalone:
                     options.update(self_turn=selected[2]['turn'], asked_at=report_at)
                 why, remote_events = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
@@ -2086,10 +2123,11 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
             if posted:
                 # An idle projection may remove one registered watch. Compare
                 # it only with tools proved by this full check.
-                acting.proved_tools = state.active_tools
+                # Published on the act by check from the admitting pass alone (PUBLISHED).
+                published['proved_tools'] = state.active_tools
                 # The explicit counted route's set-aside, proved just now on the same reading (_counted_aside): the
                 # execution recheck sets aside exactly these tools and no others (counted_reply.independent_hold).
-                acting.counted_aside = counted_aside[-1] if counted_aside else ()
+                published['counted_aside'] = counted_aside[-1] if counted_aside else ()
                 if getattr(acting, 'remote_events', remote_events) != remote_events:
                     return None, 'its Remote Control evidence changed before retirement'
                 acting.remote_events = remote_events
@@ -2109,6 +2147,8 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
             return None, 'its launch or record changed after its restart settlement was proved'
         if settled is not None:
             settled.append(restart)
+        # The execution recheck reads this same settlement again, or holds (counted_reply.independent_hold).
+        published['restart_settlement'] = restart
     return handoff, None
 
 

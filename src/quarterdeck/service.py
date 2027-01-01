@@ -3791,7 +3791,8 @@ class Service:
                     if hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown', 'tools-pending',
                                           'tools-unknown', 'input-unknown') and state is not None:
                         if not counted_reply.independent_hold(seat, state, proved_tools=acting.proved_tools,
-                                                              aside=getattr(acting, 'counted_aside', ())):
+                                                              aside=getattr(acting, 'counted_aside', ()),
+                                                              settled=getattr(acting, 'restart_settlement', None)):
                             hold = None
                 elif hold is not None and hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown'):
                     hold = idle.check(state, explicit=True, ignore_waiting=True)
