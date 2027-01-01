@@ -30,8 +30,9 @@ disposable reading of its own and for every stopped notice of the record (all or
 
 Times alone never place a row: equal timestamps cannot tell a second event from the first, so every row is placed by
 its ordinal, and the native counts prove there is no other. The settled reading (settled_read) passes the proved
-notices to the reader (claude._Reader.state RESTART), which counts them as settled and leaves their tasks out of its
-tool projection; every other check of either consumer stands.
+notices to the reader (claude._Reader.state RESTART), which counts them as settled, leaves their tasks out of its
+tool projection and their own queued carriers out of its queue (claude.settled_carriers: each such notice's killed or
+stopped text); every other queued item, and every other check of either consumer, stands.
 """
 
 from dataclasses import dataclass

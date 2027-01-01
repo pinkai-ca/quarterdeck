@@ -3313,6 +3313,24 @@ UNRECORDED_DETAIL = ('queued input whose text the record does not hold waits in 
                      'record shows every queued item taken and a completed turn after them')
 
 
+def settled_carriers(state, settled):
+    """STATE without the queued items that are a settled notice's own carriers (claude_restart): a queued text that is
+    the task notice of one of SETTLED's (call, task), 'stopped' with the resume note or 'killed' without a note, is that
+    notice and not queued input, and leaves the queue reading with it. Every other item stays: real input, a notice of
+    another task, one the proof did not settle, and queued input whose text is not recorded."""
+    from .claude_background import RESUME_NOTES
+    pairs = {(call, task) for _, call, task in settled}
+
+    def carrier(text):
+        fields = background_notification(text) if isinstance(text, str) and text != UNRECORDED else None
+        return (fields is not None and tuple(fields[:2]) in pairs
+                and (fields[2] == 'stopped' and fields[3] in RESUME_NOTES
+                     or fields[2] == 'killed' and fields[3] is None))
+
+    queued = tuple(text for text in (state.queued or ()) if not carrier(text))
+    return replace(state, queued=queued) if state.queued is not None and queued != tuple(state.queued) else state
+
+
 @dataclass
 class QueueHold:
     items: int
@@ -4741,6 +4759,8 @@ class _Reader(JsonLinesReader):
             state = replace(state, completed_turns=tuple(turn for turn in state.completed_turns
                                                          if turn.index not in self.unproved_turns))
         state = self.retire_consumed(state, expiry_scope)
+        if restart_stops:
+            state = settled_carriers(state, [notices[index] for index in restart_stops])
         state, unrecorded = self.held_unrecorded(state)
         other_notice = (self.task_queue.causes - {'stopped'} or self.task_queue.pending is not None
                         or self.task_queue.callback is not None or monitor_held or owner_failed)

@@ -63,11 +63,14 @@ def snapshot(seconds):
 def stopped(seconds, call=CALL, task=TASK):
     """A resumed launch's stopped notice of a task the previous process left running, in its live shape: the stopped
     enqueue that carries its text and the resume note, a file-history-snapshot, its dequeue, the content-less queue
-    pair, another snapshot, the transcript-only row, the turn's end."""
+    pair, another snapshot, the transcript-only row, the program's answer to it and the turn's end (the completed turn
+    that settles the content-less item, as on the live records)."""
+    answer = forms.row('assistant', seconds + .5, forms.NEW, message=dict(
+        role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Synthetic answer.')]))
     return [forms.queue('enqueue', seconds, content=notice_text(call, task)), snapshot(seconds),
             forms.queue('dequeue', seconds + .003), forms.queue('enqueue', seconds + .005),
             forms.queue('dequeue', seconds + .01), snapshot(seconds + .01), transcript(seconds + .02, call, task),
-            forms.row('system', seconds + 1, forms.NEW, subtype='turn_duration')]
+            answer, forms.row('system', seconds + 1, forms.NEW, subtype='turn_duration')]
 
 
 def measured(seconds, call=CALL, task=TASK):
@@ -244,6 +247,27 @@ def test_a_record_that_moves_after_the_proof_settles_nothing(person, monkeypatch
     append(person, forms.row('system', 30, forms.NEW, subtype='turn_duration'))
     assert not claude_restart.unchanged(person.record, launch, found)
     assert claude_restart.settled_read(person.seat.harness, person.record, found) is None
+
+
+def test_a_settled_notices_own_carriers_leave_the_queue_and_nothing_else_does():
+    """The carrier ruling (claude.settled_carriers): a queued text that is a settled notice's own killed or stopped
+    notice leaves the queue reading; real input, another task's notice, a differing note and unrecorded input stay."""
+    settled = [(None, CALL, TASK)]
+    queued = (notice_text(), notice_text(status='killed', note=None), 'Synthetic typed input.',
+              notice_text(OTHER_CALL, OTHER_TASK), notice_text(status='killed', note='Synthetic note.'),
+              notice_text(note='Another note.'), claude.UNRECORDED)
+    state = claude.settled_carriers(queued_state(queued), settled)
+    assert state.queued == queued[2:]
+    assert claude.settled_carriers(queued_state(queued), []).queued == queued  # nothing settled, nothing goes
+
+
+def queued_state(queued):
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class State:
+        queued: tuple
+    return State(queued)
 
 
 def test_the_reader_reads_only_exact_pairs(person, monkeypatch):  # noqa: F811
