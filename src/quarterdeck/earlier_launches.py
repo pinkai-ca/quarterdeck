@@ -427,9 +427,9 @@ def boot_time() -> datetime | None:
 def ended_by_boot(seat, launched, record: str, history) -> tuple | None:
     """The window of the launch before the current one, where a machine restart proves it ended (part 2 above): (its
     start, the current boot's start), else None. HISTORY is the seat's launch history, its current launch the latest
-    on RECORD; LAUNCHED is that current launch. The current launch's prefix is the Claude reader's own proof
+    on RECORD; LAUNCHED is that current launch. The current launch's prefix is its adapter's own proof
     (handoff_prefix.restart_cut: _old_rows' every check, remeasured now, and its tail dated from the current launch's
-    journal start); any other program has none, and holds."""
+    journal start); a program whose adapter keeps no such prefix has none, and holds."""
     if len(history) < 2:
         return None
     (earlier, joined), (current, latest) = history[-2], history[-1]
