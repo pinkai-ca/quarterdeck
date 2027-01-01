@@ -1,4 +1,4 @@
-"""One plain crew rest on a pinned Linux launch. No process evidence survives the Door reading."""
+"""One crew rest, plain or framed, on a pinned Linux launch. No process evidence survives the Door reading."""
 
 from contextlib import contextmanager
 from dataclasses import replace
@@ -48,6 +48,72 @@ def empty(screen, width, height):
         return False
     clocks = [i for i, row in enumerate(rows) if _CLOCK.fullmatch(row)]
     return len(clocks) == 1 and clocks[0] < p-3
+
+
+# The crew's framed 0.180.0 rest, measured on two seats' kept census frames at 318 by 71 (structure only): the
+# composer's box between two full-width rules, the status and the footer below it, and above it the last completion
+# clock followed only by the last reply, whose length varies. Its display is the one measured.
+FRAMED_GEOMETRY = (318, 71)
+FRAMED_SHOWS = {'model': 'gpt-6.3-astra', 'effort': 'high', 'service_tier': 'standard'}
+FRAMED_MODEL = 'GPT-6.3 Astra'
+# The status row's shortest content is the pattern's own (_STATUS): its fixed words, a one-character folder and a
+# one-character label. Its longest is the window: the row is padded to the full width.
+FRAMED_STATUS_SHORTEST = '  GPT-6.3 Astra high · /x · y'
+
+
+def _reply_tail(rows, raw, clock, end, width):
+    """Rows CLOCK+1 to END (the row above the upper rule) are the last reply alone: at least one bullet row, the
+    two-space continuation rows that follow a bullet, and blank or space-padded rows no wider than the pane."""
+    bullet = False
+    for at in range(clock + 1, end + 1):
+        row = rows[at]
+        if not row:
+            if len(raw[at]) > width:
+                return False
+        elif row.startswith('• ') and row[2:3].strip():
+            bullet = True
+        elif not (bullet and row.startswith('  ') and row[2:3].strip()):
+            return False
+    return bullet
+
+
+def empty_framed(screen, width, height):
+    """The framed ended form alone, at the one measured geometry. The screen's own reader must have matched the frame
+    at the pane's width, with an empty box and the measured display; rows 67 to 71 stand exactly as measured; above
+    them the last completion clock is in view and only the last reply follows it. The whole-screen checks of the plain
+    form stand, the two rules excepted at their own rows. A reply row where a count could stand proves nothing of
+    tools: the record, process and final evidence still decide."""
+    from .codex import FramedScreen
+    if ((width, height) != FRAMED_GEOMETRY or type(screen) is not FramedScreen or screen.frame_width != width
+            or screen.shown_model != FRAMED_MODEL or screen.shows != FRAMED_SHOWS
+            or screen.box != '' or screen.working is not False or screen.unknown is not None
+            or screen.interruption is not None or screen.starting or screen.fresh is not None
+            or screen.queued or screen.echoes or screen.quota):
+        return False
+    raw = screen.text.removesuffix('\n').split('\n')
+    p = height - 4
+    prompt = '› ' + PLACEHOLDER
+    rule = '─' * width
+    if (len(raw) != height or raw[p-1] != rule or raw[p] != prompt.ljust(width) or raw[p+1] != rule
+            or raw[-1][:-24] != UNFRAMED_FOOTER.ljust(width - 25)
+            or not PLAIN_180_RIGHT.fullmatch(raw[-1][-24:])):
+        return False
+    rows = [line.rstrip(' ') for line in raw]
+    clocks = [i for i, row in enumerate(rows) if _CLOCK.fullmatch(row)]
+    if not clocks or clocks[-1] >= p - 2:
+        return False  # the last clock scrolled out of view, or none above the reply
+    clock = clocks[-1]
+    unruled = rows[:p-1] + [''] + rows[p:p+1] + [''] + rows[p+2:]  # the two rules, at their measured rows alone
+    if (rows.count(prompt) != 1 or not _STATUS.fullmatch(rows[-2])
+            or any((cells := _crew_cells(line)) is None or cells > width for line in raw[min(clock, p-16):])
+            or _crew_cells(raw[-2]) != width
+            or not len(FRAMED_STATUS_SHORTEST) <= _crew_cells(rows[-2]) <= width
+            or _crew_cells(raw[-1]) != width - 1
+            or any('tab to queue message' in row or 'Messages to be submitted' in row
+                   or re.search(r'\((?:\d+h )?(?:\d+m )?\d+s(?:\)| • )', row) for row in rows)
+            or _crew_activity(unruled, p, (), empty=True) is not False):
+        return False
+    return _reply_tail(rows, raw, clock, p - 2, width)
 
 
 class _Refused(Exception):
@@ -193,7 +259,7 @@ def read(door, screen, witness):
             width, height = pane.width, pane.height
             _require((width, height) in CREW_180_GEOMETRIES, 'size')
         with _stage('frame'):
-            _require(empty(screen, width, height), 'frame')
+            _require(empty(screen, width, height) or empty_framed(screen, width, height), 'frame')
         with _stage('launch'):
             launch = seat.launched()
         with _stage('pin'):

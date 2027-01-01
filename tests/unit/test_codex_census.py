@@ -1,4 +1,4 @@
-"""Generated plain screens, native turns and process trees. No live process or pane reads."""
+"""Generated plain and framed screens, native turns and process trees. No live process or pane reads."""
 
 from copy import copy
 from dataclasses import replace
@@ -744,3 +744,160 @@ def test_waiting_rearm_replaces_its_reason_even_if_the_log_is_unavailable(crew, 
     crew.svc.compactions()
     assert crew.calls == ['down', 'fresh'] and refusals(crew) == ['children', 'host-image']
     assert 'census' not in compaction.load(crew.runtime, crew.seat.name)
+
+
+# The framed rest at 318 by 71, rebuilt as structure only from two seats' kept census frames: each token is one row,
+# its kind and its content width in cells, filled with generated text ('u' a submitted input, 'c' a two-space
+# continuation, 'b' a reply bullet, 'k' a completion clock of that length, '_' a full blank, 's' that many spaces).
+FRAMED = (318, 71)
+FRAMED_CLOCKS = {29: '▸ Worked for 3m 15s • 2:34 PM', 28: '▸ Worked for 2m 6s • 3:45 PM',
+                 26: '▸ Worked for 14s • 4:56 PM'}
+FRAMED_SEATS = {
+    'two-bullets': ('u230 _ c81 _ _ u53 c314 c313 c314 c74 _ _ k29 _ b95 _ c128 _ c144 _ _ u53 c295 _ _ k29 _ b139 _ _ '
+                    'u53 c315 c156 _ _ k28 _ b124 _ c117 _ _ u58 c140 c44 _ _ k26 _ b76 _ _ u111 c313 c309 c316 c42 '
+                    'c44 _ _ k29 _ b25 _ b154 s315', 69),
+    'one-bullet': ('c313 c314 c125 _ _ k29 _ b25 _ b172 _ c175 _ _ u55 c94 _ c185 c187 c295 c315 c8 c317 c233 c310 '
+                   'c310 c50 c287 c87 _ _ k29 _ b130 _ c154 _ _ u52 c314 c314 c76 _ _ k29 _ b293 _ c192 _ _ u76 c316 '
+                   'c316 c242 c48 c38 c99 c224 c44 _ _ k29 _ b73 s317', 67),
+}
+
+
+def framed(tokens, status=69, box=None, status_text=None):
+    width, height = FRAMED
+    rows = []
+    for token in tokens.split():
+        kind, cells = token[0], int(token[1:] or 0)
+        if kind == 's':
+            rows.append(' ' * cells)
+            continue
+        text = {'_': '', 'k': FRAMED_CLOCKS.get(cells, ''), 'u': '› ', 'c': '  ', 'b': '• '}[kind]
+        rows.append((text + 'x' * (cells - 2) if kind in 'ucb' else text).ljust(width))
+    rows += ['─' * width, ('› ' + (box or codex.PLACEHOLDER)).ljust(width), '─' * width,
+             (status_text or '  GPT-6.3 Astra high · ~/generated · '.ljust(status, 'x')).ljust(width),
+             codex.UNFRAMED_FOOTER.ljust(width - 25) + '⚠ 1 warning · v2 in view']
+    assert len(rows) == height
+    return '\n'.join(rows) + '\n'
+
+
+def with_reply(tail):
+    """The two-bullet seat's screen with its last reply (the rows after its last clock, before the spacer) as TAIL."""
+    tokens = FRAMED_SEATS['two-bullets'][0].split()
+    last = len(tokens) - 1 - tokens[::-1].index('k29')
+    body = ['k29', *tail.split(), 's315']
+    head = tokens[:last][max(0, last - (66 - len(body))):]
+    return framed(' '.join(['_'] * (66 - len(body) - len(head)) + head + body))
+
+
+def read_framed(text):
+    return codex.CodexHarness().screen_at_width(text, FRAMED[0])
+
+
+@pytest.mark.parametrize('seat', sorted(FRAMED_SEATS))
+def test_the_measured_framed_rest_on_both_seats_is_the_framed_ended_form(seat):
+    tokens, status = FRAMED_SEATS[seat]
+    screen = read_framed(framed(tokens, status))
+    assert type(screen) is codex.FramedScreen and screen.frame_width == FRAMED[0] and screen.box == ''
+    assert census.empty_framed(screen, *FRAMED)
+    assert not census.empty(screen, *FRAMED)  # the plain form stays exactly as it was
+
+
+@pytest.mark.parametrize('tail', [
+    '_ b40',
+    '_ b25 _ b154',
+    '_ b73',
+    '_ b90 c120 c60 _ b30 _ c200 c317 _ b12',
+    ' '.join(['_ b60 c80'] * 12),
+])
+def test_a_last_reply_of_any_length_after_the_clock_is_the_framed_rest(tail):
+    assert census.empty_framed(read_framed(with_reply(tail)), *FRAMED)
+
+
+@pytest.mark.parametrize('bad', [
+    'working-tail', 'working-above', 'elapsed', 'no-clock', 'clock-in-tail', 'clock-displaced', 'continuation-first',
+    'stray', 'sign', 'count', 'queue-hint', 'queue-item', 'draft', 'rule-displaced', 'rule-short', 'status-short',
+    'status-pattern', 'status-effort', 'width', 'spacer-wide', 'footer', 'incomplete', 'geometry', 'display', 'model',
+    'frame-width', 'plain-type', 'working-flag',
+])
+def test_every_other_framed_screen_holds(bad):
+    width, height = FRAMED
+    tokens, status = FRAMED_SEATS['two-bullets']
+    rows = framed(tokens, status).splitlines()
+    clocks = [at for at, row in enumerate(rows) if row.startswith('▸ Worked for')]
+    assert clocks[-1] == 60 and rows[62].startswith('• ') and rows[64].startswith('• ')
+    changed = {
+        'working-tail': (64, '• Working (12s • esc to interrupt)'),
+        'working-above': (20, '• Working (3s • esc to interrupt)'),
+        'elapsed': (40, '• Ran generated (3s)'), 'clock-in-tail': (64, FRAMED_CLOCKS[29]),
+        'clock-displaced': (65, FRAMED_CLOCKS[29]), 'continuation-first': (62, '  ' + 'x' * 23),
+        'stray': (63, '↑ generated'), 'sign': (63, '⚠ generated'), 'count': (64, forms.BACKGROUND_180_COUNTS[1]),
+        'queue-hint': (63, 'tab to queue message'), 'queue-item': (63, '↳ generated'),
+        'rule-displaced': (65, '─' * width), 'rule-short': (66, '─' * (width - 1)), 'width': (64, '• x́'),
+        'spacer-wide': (65, ' ' * (width + 1)), 'footer': (-1, rows[-1][:-1]),
+    }
+    text = None
+    if bad in changed:
+        at, value = changed[bad]
+        rows[at] = value if bad in ('spacer-wide', 'footer') else value.ljust(width)
+    elif bad == 'no-clock':
+        for at in clocks:
+            rows[at] = ' ' * width
+    elif bad == 'draft':
+        text = framed(tokens, status, box='generated')
+    elif bad == 'status-short':
+        text = framed(tokens, status_text='  GPT-6.3 Astra high · ~/generated ·')  # no label: short of the pattern
+    elif bad == 'status-pattern':
+        text = framed(tokens, status_text='  GPT-6.3 Astra high ~/generated · ' + 'x' * 32)  # a separator missing
+    elif bad == 'status-effort':
+        rows[-2] = rows[-2].replace(' high ', ' fast ')
+    elif bad == 'incomplete':
+        rows = rows[:-1]
+    text = text or '\n'.join(rows) + '\n'
+    screen = read_framed(text)
+    size = FRAMED
+    if bad == 'geometry':
+        size = (319, 77)
+    elif bad == 'display':
+        screen = replace(screen, shows={**screen.shows, 'service_tier': 'fast'})
+    elif bad == 'model':
+        screen = replace(screen, shown_model='GPT-6.2 Sol')
+    elif bad == 'frame-width':
+        screen = replace(screen, frame_width=width - 1)
+    elif bad == 'plain-type':
+        screen = Screen(text, '')
+    elif bad == 'working-flag':
+        screen = replace(screen, working=True)
+    assert not census.empty_framed(screen, *size)
+
+
+def test_a_longer_folder_in_the_status_is_still_the_framed_rest():
+    tokens, _ = FRAMED_SEATS['two-bullets']
+    status = '  GPT-6.3 Astra high · ~/' + 'f' * 150 + ' · ' + 'x' * 40
+    assert census.empty_framed(read_framed(framed(tokens, status_text=status)), *FRAMED)
+
+
+def test_the_status_minimum_is_the_pattern_s_own_shortest_match():
+    shortest = census.FRAMED_STATUS_SHORTEST
+    assert census._STATUS.fullmatch(shortest)
+    assert not any(census._STATUS.fullmatch(shortest[:end]) for end in range(len(shortest)))
+
+
+@pytest.mark.parametrize('size', SIZES)
+def test_the_plain_forms_are_never_the_framed_rest(size):
+    screen = Screen(frame(size), None)
+    assert census.empty(screen, *size) and not census.empty_framed(screen, *size)
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('seat', sorted(FRAMED_SEATS))
+def test_the_framed_rest_proves_only_with_the_record_and_the_process_census(crew, seat, tmp_path, monkeypatch):
+    """The framed screen admits the census; the ended record and the pinned process tree still decide. A reply row
+    where a count could stand says nothing of tools: a live child of the program holds as on the plain form."""
+    live = scene(crew, FRAMED, tmp_path, monkeypatch)
+    live.text = framed(*FRAMED_SEATS[seat])
+    helper(live)
+    complete(live.native)
+    proved = idle.reading(crew.seat)
+    assert proved.hold is None and proved.witness == idle.RECORD_AND_SCREEN
+    process(live.root, 131, 123, 8 * HZ)
+    thread(live.root, 123, 123, '131 ')
+    assert idle.reading(crew.seat).hold is not None
