@@ -390,7 +390,8 @@ class Service:
                 # (shutdown.INCOMPLETE_WORDS) on the declined stop's one row. The usage poll's term is its children's
                 # close (usage_poll.close).
                 terms = (('not-received', getattr(stop, 'stop_ns', None) is not None),
-                         ('deferred', not getattr(stop, 'stop_deferred', False)),
+                         ('deferred', not getattr(stop, 'deferral_outstanding',
+                                                  getattr(stop, 'stop_deferred', False))),
                          ('observations', observations_closed is True), ('accounting', bool(accounting_closed)),
                          ('ledger', bool(ledger_closed)), ('status-reader', bool(status_closed)),
                          ('sample', bool(sample_closed)), ('store', store_closed), ('usage-poll', bool(polls_closed)),

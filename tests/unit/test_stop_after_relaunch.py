@@ -1,0 +1,156 @@
+"""A stop received during a relaunch section: once that section has ended done and its intent is proved gone, the past
+deferral no longer keeps the usual exit (Stop.deferral_outstanding). Every other deferral, and every doubt, still does.
+Stand-in seats and a synthetic child process only; no service, seat or program."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import quarterdeck
+from quarterdeck import relaunch_intent, shutdown
+
+from .test_relaunch_intent import Seat, service
+
+
+class FailingSeat(Seat):
+    """The stop arrives between the down and the up, and the up then fails."""
+
+    def fresh(self):
+        super().fresh()
+        raise RuntimeError('synthetic up failure')
+
+
+def relaunch(runtime, seat, **options):
+    svc = service(runtime)
+    stop = shutdown.Stop(runtime, log_path=runtime / 'log' / 'stop.jsonl')
+    with stop.installed():
+        with pytest.raises(SystemExit) as exit:
+            with relaunch_intent.section(svc, seat, 'after-order', resume=False, **options):
+                seat.fresh()
+        assert exit.value.code == 0
+    return stop
+
+
+def test_a_stop_during_a_relaunch_that_ends_done_leaves_no_deferral_outstanding(tmp_path):
+    runtime = tmp_path / 'runtime'
+    seat = Seat(runtime, stop_between=True)
+    stop = relaunch(runtime, seat)
+    assert seat.events == ['down', 'up'] and not relaunch_intent.path(runtime, 'worker-1').exists()
+    assert stop.stop_deferred and stop.deferrals == {'relaunch'}, 'the history stays as it was'
+    assert stop.relaunch_settled and not stop.deferral_outstanding
+    assert stop.unwound() is True, 'the direct exit is no longer declined for this past deferral'
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_a_relaunch_that_fails_keeps_the_deferral_outstanding(tmp_path, automatic):
+    runtime = tmp_path / 'runtime'
+    seat = FailingSeat(runtime, stop_between=True)
+    svc = service(runtime)
+    stop = shutdown.Stop(runtime, log_path=runtime / 'log' / 'stop.jsonl')
+    with stop.installed():
+        with pytest.raises((SystemExit, RuntimeError)):
+            with relaunch_intent.section(svc, seat, 'after-order', resume=False, automatic=automatic):
+                seat.fresh()
+    assert stop.stop_deferred and not stop.relaunch_settled and stop.deferral_outstanding
+    assert stop.unwound() is False, 'an unresolved section keeps the usual exit'
+
+
+def test_an_intent_that_cannot_be_proved_gone_keeps_it(tmp_path, monkeypatch):
+    runtime = tmp_path / 'runtime'
+    monkeypatch.setattr(relaunch_intent, '_intent_gone', lambda runtime, seat: False)  # a failed read or a leftover
+    stop = relaunch(runtime, Seat(runtime, stop_between=True))
+    assert stop.stop_deferred and not stop.relaunch_settled and stop.deferral_outstanding
+
+
+def test_a_failed_read_is_never_an_absence(tmp_path, monkeypatch):
+    runtime = tmp_path / 'runtime'
+
+    def unreadable(path):
+        raise PermissionError('synthetic unreadable intent folder')
+
+    monkeypatch.setattr(relaunch_intent.post_dir, 'mode', unreadable)
+    assert relaunch_intent._intent_gone(runtime, 'worker-1') is False
+
+
+@pytest.mark.parametrize('held', ['delivery', 'delivery+relaunch'])
+def test_a_delivery_or_mixed_deferral_stays_outstanding(tmp_path, held):
+    stop = shutdown.Stop(tmp_path / 'runtime')
+    stop._delivering, stop._relaunching = True, held == 'delivery+relaunch'
+    stop.signal()
+    stop.settle_relaunch()
+    assert stop.deferrals == {held} and stop.deferral_outstanding
+
+
+def test_a_stop_held_anew_after_a_settlement_needs_its_own(tmp_path):
+    stop = shutdown.Stop(tmp_path / 'runtime')
+    stop._relaunching = True
+    stop.signal()
+    stop.settle_relaunch()
+    assert not stop.deferral_outstanding
+    stop.signal()  # held again by a relaunch still open
+    assert not stop.relaunch_settled and stop.deferral_outstanding
+
+
+def test_an_ordinary_stop_is_unchanged(tmp_path):
+    stop = shutdown.Stop(tmp_path / 'runtime')
+    with pytest.raises(SystemExit):
+        stop.signal()
+    assert not stop.stop_deferred and not stop.deferral_outstanding and stop.deferrals == set()
+    stop.settle_relaunch()
+    assert not stop.relaunch_settled, 'no deferral, nothing to settle'
+
+
+CHILD = r'''
+import json, os, signal, sys
+from pathlib import Path
+from types import SimpleNamespace
+from quarterdeck import relaunch_intent, servicectl, shutdown
+runtime = Path(sys.argv[1])
+events = []
+svc = SimpleNamespace(runtime=runtime, log=lambda event, **data: None)
+seat = SimpleNamespace(name='worker-1', ship=SimpleNamespace(runtime=runtime),
+                       launched=lambda: SimpleNamespace(at='2000-01-01T00:00:00+00:00'))
+stop = shutdown.Stop(runtime, log_path=runtime / 'log' / 'stop.jsonl')
+try:
+    with stop.installed():
+        servicectl.write_heartbeat(runtime)
+        with relaunch_intent.section(svc, seat, 'after-order', resume=False):
+            events.append('down')
+            os.kill(os.getpid(), signal.SIGTERM)  # a sync's stop, received inside the relaunch
+            events.append('up')
+except SystemExit as exit:
+    code = exit.code
+else:
+    code = 'no exit'
+(runtime / 'result.json').write_text(json.dumps(dict(
+    code=code, events=events, unwound=stop.unwound(), outstanding=stop.deferral_outstanding,
+    intent=relaunch_intent.path(runtime, 'worker-1').exists())))
+'''
+
+
+def test_term_during_the_relaunch_reaches_a_clean_exit_when_it_completes(tmp_path):
+    """The process ends by itself at the section's end, well inside the relaunch bound, with no kill and no second
+    launch, and its unwinding no longer declines the direct exit on the past deferral."""
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    env = dict(os.environ, PYTHONPATH=str(Path(quarterdeck.__file__).resolve().parents[1]))
+    started = time.monotonic()
+    child = subprocess.Popen([sys.executable, '-c', CHILD, str(runtime)], env=env, start_new_session=True)
+    try:
+        code = child.wait(timeout=20)
+    finally:
+        if child.poll() is None:
+            child.kill()  # a failure of the test, never the outcome it asserts
+            child.wait(timeout=10)
+    assert code == 0 and child.returncode != -signal.SIGKILL
+    assert time.monotonic() - started < relaunch_intent.GRACE
+    result = json.loads((runtime / 'result.json').read_text())
+    assert result == dict(code=0, events=['down', 'up'], unwound=True, outstanding=False, intent=False)

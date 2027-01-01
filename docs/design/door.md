@@ -172,9 +172,14 @@ The installed standalone service can go directly to process exit after an
 ordinary SIGTERM. The service first unwinds its synchronous writers, closes
 its arrival watches and its store, ends and reaps its accounting worker and
 its status reader, closes its sample, and closes the writable ledger. A
-delivery pointer, a pending request claim, a deferred stop, an unproved writer
-drain, a store close that raised, or any surviving Python thread keeps the
-usual interpreter exit. The observation writer confirms full writes and closes
+delivery pointer, a pending request claim, a deferred stop that may have left
+recovery behind, an unproved writer drain, a store close that raised, or any
+surviving Python thread keeps the usual interpreter exit. A stop held by
+relaunch sections alone has left none once the outermost section that held it
+ended done and its own intent is then read positively absent: that past
+deferral no longer keeps the usual exit. A delivery's or a mixed deferral, a
+relaunch that failed, was interrupted or kept its intent, and an intent that
+cannot be read all still do. The observation writer confirms full writes and closes
 within its existing bound. Those writes and closes let the next process read
 the log. They add no storage sync and give no power-loss guarantee. The
 existing journal and ledger persistence rules still apply.

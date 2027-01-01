@@ -611,6 +611,7 @@ def _section(service, seat, kind: str, *, resume, automatic, operation=None, cou
         raise SystemExit(0)  # a stop already asked: nothing new is started
     previous = controller.relaunching
     controller.relaunching = True  # from here the handler holds a stop until the section ends
+    cleaned = False  # the section ended done and its own cleanup ran to its end (below)
     try:
         with _intent_lock(runtime, seat.name):
             if automatic and pending(seat):
@@ -688,11 +689,25 @@ def _section(service, seat, kind: str, *, resume, automatic, operation=None, cou
                     _remove(runtime, seat.name)
                 else:
                     clear(runtime, seat.name, 'completed release section', operation=operation)
+            cleaned = outcome == 'done' and not retain  # reached only where the cleanup above raised nothing
             log('relaunch', seat=seat.name, kind=kind, phase=outcome)
     finally:
+        if (cleaned and not previous and controller.requested and not controller.delivering
+                and _intent_gone(runtime, seat.name)):
+            # The outermost section that held the stop is over and left nothing to recover: a positive proof, read
+            # now, never inferred from a flag or an empty reading (Stop.settle_relaunch).
+            controller.settle_relaunch()
         controller.relaunching = previous
         if controller.requested and not previous and not controller.delivering:
             raise SystemExit(0)  # the stop asked during the relaunch takes effect now that the seat is up
+
+
+def _intent_gone(runtime, seat: str) -> bool:
+    """Whether this seat's intent is positively absent: missing by name, never a read that failed."""
+    try:
+        return post_dir.mode(path(runtime, seat)) is None
+    except (OSError, ShipError):
+        return False
 
 
 def _new_intent(seat, kind, resume, controller) -> dict:

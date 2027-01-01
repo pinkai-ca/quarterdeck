@@ -609,7 +609,9 @@ class Stop:
         self.owner = None
         self.duty, self.duty_ns = None, None  # the main loop's last stamp (note_duty), a fixed label
         self.stop_ns = None  # the first SIGTERM's monotonic stamp: the stop's identity in every line
-        self.stop_deferred = False
+        self.stop_deferred = False  # history: a received stop met a deferral (never cleared)
+        self.deferrals = set()  # each deferral a received stop met ('delivery', 'relaunch', 'delivery+relaunch')
+        self.relaunch_settled = False  # the relaunch section that held it ended done, its intent proved gone
         self.held_ns = None  # when the current deferral began holding, None while nothing holds
         self.observe(log_path)
 
@@ -683,16 +685,32 @@ class Stop:
         deferral = _deferral(self._delivering, self._relaunching)
         if deferral != 'none':
             self.stop_deferred = True
+            self.deferrals.add(deferral)
+            self.relaunch_settled = False  # a stop held anew needs its own section's proof
         self._observe(SIGNALLED, signal_ns=now, repeat=repeat, duty=self.duty,
                       duty_ms=None if self.duty_ns is None else (now - self.duty_ns) // 10**6, deferral=deferral,
                       held_ms=None if self.held_ns is None else (now - self.held_ns) // 10**6)
         if deferral == 'none':
             raise SystemExit(0)
 
+    def settle_relaunch(self) -> None:
+        """The outermost relaunch section that held a received stop ended done and its own intent is proved gone
+        (relaunch_intent._section): nothing of it is left for the next service to recover."""
+        if self.requested and self.stop_deferred:
+            self.relaunch_settled = True
+
+    @property
+    def deferral_outstanding(self) -> bool:
+        """Whether a deferral that held a received stop may have left recovery behind. A stop held by relaunch
+        sections alone, the one that held it proved settled (settle_relaunch), has none; a delivery's, a mixed one, a
+        section that failed, was interrupted or kept its intent, or any doubt keeps it, as ever."""
+        return self.stop_deferred and not (self.deferrals == {'relaunch'} and self.relaunch_settled)
+
     def unwound(self, *, ledger_close_ms: int | None = None) -> bool:
         """The end of the service's unwinding (Service.run, last): a received stop's row, then the writer is given at
         most FLUSH_SECONDS for what is left. Prove a fully written and closed observation channel for an ordinary
-        stop only. A deferred stop keeps the normal exit for any delivery or relaunch recovery left behind."""
+        stop only. A deferred stop keeps the normal exit for any delivery or relaunch recovery left behind; a past
+        deferral whose relaunch section is proved settled left none (deferral_outstanding)."""
         if self.stop_ns is not None:
             fields = dict(since_signal_ms=self._since_stop(_clock()))
             if ledger_close_ms is not None:
@@ -701,7 +719,7 @@ class Stop:
         if self.observations is not None:
             try:
                 closed = self.observations.flush(FLUSH_SECONDS, close=True)
-                return closed and self.stop_ns is not None and not self.stop_deferred
+                return closed and self.stop_ns is not None and not self.deferral_outstanding
             except Exception:
                 pass
         return False
