@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import check, credential, doctor, harness, quota, seat
+from quarterdeck import check, credential, doctor, harness, post, quota, seat, subscription_break
 from quarterdeck.drill import Check
 from quarterdeck.harness import grok
 from quarterdeck.ship import Pool, ProgramPinError, Session, ShipError, load
@@ -192,12 +192,27 @@ def test_cross_program_move_verifies_the_pin_at_first_launch(pinned, monkeypatch
     ship = replace(ship, seats={spec.name: spec}, pools={**ship.pools, 'source': Pool('source', 'openai')})
     candidate = seat.Seat(ship, spec, SimpleNamespace(pane=lambda ident: None))
     assert candidate.harness.name == 'codex' and candidate.pool.name == 'source'
-    launched = []
+    launched, carried, asked = [], [], []
 
     def open_window(argv, env, path, attempt=None):
         output = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=5, check=True)
         launched.append((argv[0], output.stdout.strip()))
+        carried.append(getattr(candidate, 'bound_handoff', None))
         return Pane('%1', 'Synthetic', 'example', os.getpid(), 100, 25, False, False, None)
+
+    if action == 'off-wall':
+        # The subscription rule moves a seat across programs at a limit only on its current conversation handoff
+        # (subscription_break.current), which a running seat posts and proves and this first launch has none of.
+        # The handoff is an open self-order in the seat's post and only its proof is stood in, so that the move
+        # reaches the pin check it is here for; the departure (subscription_break.wall_departure) runs as written,
+        # and the launch carries that handoff.
+        handoff = post.Store(ship.runtime).new('order', spec.name, spec.name, 'Synthetic conversation handoff.')
+
+        def current(seat_, *, expected=None, worker=False):
+            asked.append((seat_, expected, worker))
+            return handoff.id
+
+        monkeypatch.setattr(subscription_break, 'current', current)
 
     monkeypatch.setattr(candidate, '_open_window', open_window)
     monkeypatch.setattr(candidate, '_survives', lambda *args: None)
@@ -230,6 +245,8 @@ def test_cross_program_move_verifies_the_pin_at_first_launch(pinned, monkeypatch
         recorded = candidate.launched()
         assert recorded.harness == 'grok' and recorded.version == '8.6.4'
         assert recorded.argv[0] == str(program)
+        if action == 'off-wall':
+            assert asked == [(candidate, None, False)] and carried == [handoff.id]
 
 
 @pytest.mark.parametrize('setting', [
