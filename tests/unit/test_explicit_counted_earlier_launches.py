@@ -14,8 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import counted_reply, handoff_refresh, post
+from quarterdeck import counted_reply, door, handoff_refresh, post
 from quarterdeck.harness import claude
+from quarterdeck.harness.types import Screen
 from tests.contract import test_claude_own_watch as forms
 from tests.unit.test_counted_earlier_launches import (SHIP, at, census, counted_state, desk_shape, history, prepared,
                                                       task, tool)
@@ -28,12 +29,15 @@ BACKGROUND = "the ship cannot prove that the remaining tools are this seat's own
 
 def posted(refresh, monkeypatch, *, approval=None, posted_reply=True):  # noqa: F811 - the fixture is passed in
     """The seat's counted posting of its handoff, stood in: explicit_handoff selects the request and its handoff, and
-    the posting's own proofs (counted_reply.current, same_turn) pass. Returns the explicit act."""
+    the posting's own proofs (counted_reply.current, same_turn) pass. The screen is a real idle reading (an empty box
+    read, not working, not starting, at no question), as the explicit route reads it. Returns the explicit act."""
     handoff = refresh.seat.newest_handoff()
     selected = (refresh.order, handoff, dict(owner='desk', at=handoff.at.isoformat()))
     monkeypatch.setattr(handoff_refresh, 'explicit_handoff', lambda *args, **kwargs: (selected, None))
     monkeypatch.setattr(counted_reply, 'current', lambda *args, **kwargs: True)
     monkeypatch.setattr(counted_reply, 'same_turn', lambda *args, **kwargs: True)
+    screen = Screen('', box='', working=False)  # the real idle reading: read empty box, not starting, no question
+    monkeypatch.setattr(door.Door, 'screen', lambda _: screen)
     return SimpleNamespace(request=None, handoff=handoff.id, counted_record=None, metadata={},
                            posted_reply=posted_reply, approval=approval)
 
