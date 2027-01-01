@@ -77,6 +77,8 @@ def test_an_intent_that_cannot_be_proved_gone_keeps_it(tmp_path, monkeypatch):
     monkeypatch.setattr(relaunch_intent, '_intent_gone', lambda runtime, seat: False)  # a failed read or a leftover
     stop = relaunch(runtime, Seat(runtime, stop_between=True))
     assert stop.stop_deferred and not stop.relaunch_settled and stop.deferral_outstanding
+    assert stop.unwound() is False, 'an intent not proved gone keeps the usual exit'
+    assert not stop.observations.lost and not stop.observations.thread.is_alive(), 'its channel written and closed'
 
 
 def test_a_failed_read_is_never_an_absence(tmp_path, monkeypatch):
