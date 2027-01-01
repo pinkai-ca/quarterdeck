@@ -3057,8 +3057,11 @@ def tick(seat, *, store=None):
                             returning = subscription_break.home(seat)
                             if returning:
                                 with subscription_break.fresh_return(seat, returning) as pool:
-                                    selected = seat.declaration.for_pool(pool)
-                                    seat._accept_pool(selected, seat.ship.pool(pool))
+                                    try:
+                                        selected = seat.declaration.for_pool(pool)
+                                        seat._accept_pool(selected, seat.ship.pool(pool))
+                                    except ShipError as error:
+                                        raise FreshPreflight(str(error)) from error
                                     with seat._scoped_destination(resume=False, pool=pool, harness=selected.harness):
                                         seat._relaunch_down()
                             else:

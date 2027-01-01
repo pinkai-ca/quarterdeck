@@ -136,3 +136,81 @@ def test_the_tick_keeps_its_reading_pass_and_the_deferral_is_a_plain_exception()
     assert inspect.getsource(compaction.tick).lstrip().startswith('@resting_failover.reading_pass()\ndef tick(')
     assert isinstance(compaction._ClaimDeferred, type) and issubclass(compaction._ClaimDeferred, Exception)
     assert not issubclass(compaction._ClaimDeferred, ShipError)  # never a reading failure's path
+
+
+@pytest.mark.parametrize('route, fault', [
+    ('automatic', 'destination'), ('automatic', 'changed'), ('automatic', 'unknown'), ('automatic', 'retiring'),
+    ('explicit', 'destination'), ('explicit', 'changed'),
+])
+def test_subscription_return_before_and_at_retirement(manual, monkeypatch, route, fault):
+    """Stand in for the choice only. Exercise the claim, last binding, refusal and settlement together."""
+    from quarterdeck import end_proof, subscription_break
+    from quarterdeck.seat import FreshPreflight
+    from quarterdeck.subscription_choice import Choice
+
+    r = manual
+    seat, runtime = r.seat, r.ship.runtime
+    launch = seat.launched()
+    saved = saves(monkeypatch)
+    chosen = Choice(seat.pool.name, 'return'), r.hand.id
+    checks = []
+    accept = seat._accept_pool
+
+    def home(target):
+        assert target is seat
+        checks.append(seat.bound_handoff)
+        if len(checks) == 1:
+            return chosen
+        assert seat.bound_handoff == r.hand.id and not seat._retirement_attempted
+        if fault == 'unknown':
+            raise ShipError('unreadable return evidence')
+        if fault == 'changed':
+            r.live['alive'] = True  # the explicit route also verifies the original process
+            return None
+        return chosen
+
+    def accept_pool(spec=None, pool=None):
+        if fault == 'destination' and pool is not None:
+            assert checks and pool.name == chosen[0].pool
+            r.live['alive'] = True
+            raise ShipError('return destination refused')
+        accept(spec, pool)
+
+    def retire(old):
+        assert fault == 'retiring' and old == launch and seat._retirement_attempted
+        raise FreshPreflight('late refusal')
+
+    monkeypatch.setattr(subscription_break, 'home', home)
+    monkeypatch.setattr(seat, '_accept_pool', accept_pool)
+    monkeypatch.setattr(seat, '_retire_window', retire)
+    if route == 'automatic':
+        r.tools = ()
+        compaction.tick(seat)
+    else:
+        with pytest.raises(end_proof.Held):
+            direct_fresh(r)()
+
+    assert checks == [r.hand.id] * (1 if fault == 'destination' else 2)
+    assert seat.is_up and seat.launched() == launch and not r.live['killed'] and not r.launches
+    assert getattr(seat, '_retirement_attempted', False) == (fault == 'retiring')
+    assert getattr(seat, '_pool_recheck', None) is None
+    data = compaction.load(runtime, 'worker')
+    uses = handoff_refresh.records(runtime)
+    if route == 'explicit':
+        [use] = uses
+        assert use['phase'] == 'refused' and use['unspent'] and use['handoff'] == r.hand.id
+        assert data['transition'] is None and data['reserved'] == r.hand.id
+        return
+    claim = next(row['transition'] for row in saved if row.get('transition'))
+    assert claim == dict(source=compaction.key_for(launch), generation=data['generation'],
+                         handoff=r.hand.id, witness=data.get('witness'))
+    if fault in ('unknown', 'retiring'):
+        assert data['transition'] == claim and data['reading_unknown']
+        [use] = uses
+        assert use['phase'] == 'failed' and use['handoff'] == r.hand.id
+    else:
+        assert data['transition'] is None and not data.get('reading_unknown') and not uses
+        assert data['ready'] and data['reserved'] == r.hand.id
+        assert data['reason'] == ('return destination refused' if fault == 'destination' else
+                                  'subscription return evidence changed before retirement')
+        assert delivery_hold.load(runtime, 'worker')['state'] == 'holding'

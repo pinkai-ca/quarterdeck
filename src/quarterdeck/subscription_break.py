@@ -153,7 +153,8 @@ def fresh_return(seat, result):
 
     def recheck():
         if previous and not previous() or home(seat) != result:
-            raise ShipError('subscription return evidence changed before retirement')
+            from .seat import FreshPreflight
+            raise FreshPreflight('subscription return evidence changed before retirement')
         return True
 
     with carrying(seat, result[1]):
