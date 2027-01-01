@@ -4129,24 +4129,28 @@ class Seat:
         selected = self.declaration.for_pool(target)
         observation = self._observe_selection(selected, self.ship.pool(target))
         same_program = selected.harness == self.spec.harness
+        departure = nullcontext()
         if not same_program and self.spec.pool_choices and not pool_plan.read(self).once:
             from . import subscription_break
             if selected.harness == self.declaration.for_pool(self.spec.pools[0]).harness:
                 return None  # home is decided at a fresh start or a worker break
-            if not subscription_break.current(self, expected=getattr(self, 'bound_handoff', None)):
+            handoff = subscription_break.current(self, expected=getattr(self, 'bound_handoff', None))
+            if not handoff:
                 return None
+            departure = subscription_break.wall_departure(self, target, handoff)
         resume = resume and same_program and self.resumable()
         prepared = self._require_resume(selected, pool=target) if resume else None
         from . import relaunch_intent
-        relaunch_intent.record_destination(self, resume, pool=target, harness=selected.harness, target=prepared)
-        if self._key_admission(target, running=True) is not None:
-            # Read again the step before the source is retired: the key waits, and the seat relaunches where it is.
-            # Its caller records its own destination over this one before it ends anything.
-            return None
-        with self._scoped_destination(resume=resume, pool=target, harness=selected.harness):
-            stopped = self._relaunch_down()
-        with self._starting_on(target):
-            proof = self._up(resume=resume, observation=observation, target=prepared)
+        with departure:
+            relaunch_intent.record_destination(self, resume, pool=target, harness=selected.harness, target=prepared)
+            if self._key_admission(target, running=True) is not None:
+                # Read again the step before the source is retired: the key waits, and the seat relaunches where it is.
+                # Its caller records its own destination over this one before it ends anything.
+                return None
+            with self._scoped_destination(resume=resume, pool=target, harness=selected.harness):
+                stopped = self._relaunch_down()
+            with self._starting_on(target):
+                proof = self._up(resume=resume, observation=observation, target=prepared)
         if not resume:
             proof += f' · {resume_target.NEW_CONVERSATION}'
             post.Store(self.ship.runtime).new('report', post.SHIP, self.name,

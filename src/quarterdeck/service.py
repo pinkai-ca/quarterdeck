@@ -4928,12 +4928,12 @@ class Service:
                 with self.ledger.record_pass() as book:
                     quota.observe_screen(book, seat, screen, seat.launched(), commit=False)
         walled = quota.current_walled(seat, self.ledger)
-        if not walled and signed is None:
-            from . import subscription_choice
-            if (move := subscription_choice.routine(self, seat)) is not None:
-                if move.ready():
-                    Service._automatic_transition(self, seat, 'pool move', move.apply, target=move.choice.pool)
+        from . import subscription_choice
+        if move := subscription_choice.routine(self, seat, weekly=not walled and signed is None):
+            if move.ready():
+                Service._automatic_transition(self, seat, 'pool move', move.apply, target=move.choice.pool)
                 return
+        if not walled and signed is None:
             self._back_from_key(seat)
             return
         if not walled:

@@ -17,18 +17,21 @@ def closed_change(seat, store, handoff):
     captains = [s.name for s in seat.ship.seats.values() if s.role == 'captain']
     if len(captains) != 1:
         return False
-    issuers = {s.name for s in seat.ship.seats.values() if s.role in ('captain', 'engineer')}
+    issuers = {s.name for s in seat.ship.seats.values() if s.role in ('captain', 'engineering', 'engineer')}
     orders = [o for o in store.for_seat(seat.name) if o.kind == 'order' and o.id != handoff.id]
+
+    def assignment(order):
+        return (order.kind == 'order' and order.sender in issuers
+                and order.subject != handoff_refresh.SUBJECT)
+
     changes = []
     for order in orders:
-        if order.id == handoff.re or (order.subject == handoff_refresh.SUBJECT and order.sender != seat.name):
+        if order.id == handoff.re or post.marked_handoff(seat.ship.runtime, order):
             continue
-        if order.sender in issuers:
+        if assignment(order):
             changes.append(order)
-        elif order.sender == seat.name and order.re:
-            parent = store.get(order.re)
-            if parent.kind == 'order' and parent.sender in issuers:
-                changes.append(order)
+        elif order.sender == seat.name and order.re and assignment(store.get(order.re)):
+            changes.append(order)
     if not changes:
         return False
     latest = max(o.at for o in changes)
@@ -155,5 +158,29 @@ def fresh_return(seat, result):
         seat._pool_recheck = recheck
         try:
             yield result[0].pool
+        finally:
+            seat._pool_recheck = previous
+
+
+@contextmanager
+def wall_departure(seat, target, handoff):
+    """A restart that discovers a limit carries the same evidence as a service move."""
+    from . import relaunch_intent
+    previous = getattr(seat, '_pool_recheck', None)
+    launch = seat.launched()
+
+    def recheck():
+        if previous and not previous():
+            raise ShipError('the earlier move check no longer holds')
+        if (launch is None or seat.launched() != launch or not seat._walled_now()
+                or not (destination := seat._off_wall_destination()) or destination[0] != target
+                or current(seat, expected=handoff) != handoff or not idle.at_rest(Door(seat).screen())):
+            raise ShipError('subscription departure evidence changed before retirement')
+        return True
+
+    with carrying(seat, handoff), relaunch_intent.selecting_pool(seat, None, departure='limit', target=target):
+        seat._pool_recheck = recheck
+        try:
+            yield
         finally:
             seat._pool_recheck = previous

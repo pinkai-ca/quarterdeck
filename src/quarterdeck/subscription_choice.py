@@ -75,7 +75,8 @@ def preferred(book, seat, *, current_program=False, now=None):
         if not quota.cached_open(seat.ship, book, name, seat, running=name == source):
             return False
         scope = quota.model_scope(seat, name, running=name == source, read_only=True, declared_fallback=True)
-        return all((parse(row.read_at) or datetime.max.replace(tzinfo=timezone.utc)) <= now for row in book.usage.rows(name)
+        return all((read := parse(row.read_at)) is not None and read <= now
+                   for row in book.usage.rows(name)
                    if row.blocks and quota.window_applies(scope, name, row.group) is True)
 
     if not current_program and seat.spec.pool_choices:
@@ -251,10 +252,10 @@ def at_limit(service, seat, pool, *, signed=None):
                 departure=signed_out.departure(seat) if signed else 'limit')
 
 
-def routine(service, seat):
+def routine(service, seat, *, weekly=True):
     from . import subscription_break
     if getattr(seat.spec, 'role', None) == 'worker':
         if result := subscription_break.home(seat, worker=True, book=service.ledger):
             return Move(service, seat, result[0], seat.launched(), 'worker', result[1])
-    if choice := weekly_move(service.ledger, seat):
+    if weekly and (choice := weekly_move(service.ledger, seat)):
         return Move(service, seat, choice, seat.launched())

@@ -134,6 +134,7 @@ def test_manual_departure_is_explicit_and_failed_start_cannot_commit_it(running,
     for reason in (None, 'unrecognized'):
         with pytest.raises(ShipError, match='departure'):
             cli.select(r.seat.ship, r.seat, ['pool=second'], departure=reason)
+
     def failed(*args, **kwargs):
         raise OSError('simulated failure')
     monkeypatch.setattr(r.seat, '_open_window', failed)
@@ -184,3 +185,55 @@ def test_restoration_requires_the_exact_source_and_readable_evidence(running, mo
     assert r.seat.pool.name == 'second'
     signed_out.memory_path(r.seat).write_text('{')
     assert choice.status(r.seat).pool is None
+
+
+@pytest.mark.parametrize('role', ['engineering', 'engineer'])
+def test_direct_engineering_order_and_later_assignment(running, role):
+    r = running
+    seat, store = r.seat, r.svc.store
+    seat.ship.seats['lead'] = replace(seat.spec, name='lead', role='captain')
+    seat.ship.seats['builder'] = replace(seat.spec, name='builder', role=role)
+    first = store.new('order', 'builder', seat.name, 'build this change')
+    store.new('report', seat.name, 'lead', 'Change outcome: tested ' + '1' * 40, re=first.id)
+    handoff = current_handoff(r)
+    assert subscription_break.closed_change(seat, store, handoff)
+    store.new('order', 'builder', seat.name, 'new assignment')
+    assert not subscription_break.closed_change(seat, store, handoff)
+
+
+@pytest.mark.parametrize('sender', [post.SHIP, 'builder'])
+def test_reply_to_a_handoff_request_is_never_a_claim(running, sender):
+    from quarterdeck import handoff_refresh
+    r = running
+    seat, store = r.seat, r.svc.store
+    seat.ship.seats['lead'] = replace(seat.spec, name='lead', role='captain')
+    seat.ship.seats['builder'] = replace(seat.spec, name='builder', role='engineering')
+    request = store.new('order', sender, seat.name, handoff_refresh.request_text(False),
+                        subject=handoff_refresh.SUBJECT)
+    earlier = store.new('order', seat.name, seat.name, 'handoff', re=request.id)
+    store.new('report', seat.name, post.SHIP, 'Change outcome: overtaken', re=earlier.id)
+    handoff = current_handoff(r)
+    assert not subscription_break.closed_change(seat, store, handoff)
+
+@pytest.mark.parametrize('new_order', [False, True])
+def test_worker_return_between_changes_rechecks_assignments(running, new_order):
+    r = running
+    seat, store = r.seat, r.svc.store
+    seat.spec = replace(seat.spec, role='worker')
+    seat.ship.seats[seat.name] = seat.spec
+    seat.ship.seats['lead'] = replace(seat.spec, name='lead', role='captain')
+    seat.ship.seats['builder'] = replace(seat.spec, name='builder', role='engineering')
+    current_handoff(r)
+    r.svc.failover()
+    assert seat.pool.name == 'second'
+    usage(r.svc, 'first', 0.1)
+    order = store.new('order', 'builder', seat.name, 'build')
+    store.new('report', seat.name, 'lead', 'Change outcome: tested ' + '2' * 40, re=order.id)
+    current_handoff(r)
+    move = choice.routine(r.svc, seat)
+    assert move and move.ready()
+    if new_order:
+        store.new('order', 'builder', seat.name, 'another change')
+    move.apply()
+    assert seat.pool.name == ('second' if new_order else 'first')
+    assert len(r.launches) == (1 if new_order else 2)
