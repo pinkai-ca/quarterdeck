@@ -856,3 +856,123 @@ def test_an_unmeasured_row_keeps_the_tools_unknown_even_when_lifted(tmp_path):
     reader = claude._Reader(forms.record(tmp_path, rows))
     assert reader.counted_remote_rows == [] and not reader.known_apart_from_remote()
     assert reader.state(lift_remote=True).pending_tools is None
+
+
+# -- the whole path, both measured forms with an Agent the machine ended ----------------------------------------------
+#
+# The restart's record (test_restart_settlement's shape: the re-armed watch, the earlier launches' shells, one more
+# shell left running and the resumed launch's stopped notice of it, the mixed Remote Control row at its top) with an
+# earlier launch's Agent, whose child record ends in an unreadable line; a compaction snapshot restating one Remote
+# Control input before the request; and the history note after the close. The settlement is stood in with its boot
+# and prefix; the rest is the real ordinary pass, the real settled check, the adapter's counted execution reading and
+# the service's recheck on the act.
+
+from tests.unit.test_counted_earlier_launches import child_record  # noqa: E402
+from tests.unit.test_refresh_own_watch import after_the_close  # noqa: E402
+
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+PATH_BOOT = when(-10)
+
+
+def whole_path_shape(found, *, fault=None):
+    """The record's edit; FOUND receives the settlement's prefix rows, every row before the stopped notice's enqueue."""
+    base = restart_shape()
+
+    def edit(rows):
+        base(rows)
+        agent = agent_turn(-50)
+        rows[1:1] = agent  # after the mixed row at the top: in the earliest launch's window, well before the boot
+        snapshot = restated()
+        if fault == 'second-input':
+            snapshot = data_flow(*snapshot['records'], remote_input(96), snapshot=True)
+        elif fault == 'unmeasured-item':
+            snapshot = data_flow(*snapshot['records'], dict(unmeasured=True), snapshot=True)
+        request = next(index for index, row in enumerate(rows) if row.get('uuid') == 'prompt-refresh')
+        rows[request:request] = [snapshot]
+        if fault == 'two-responses':
+            rows[0] = data_flow(remote_input(97), LISTED_RESPONSE, dict(response_id='msg_SyntheticSecond'))
+        enqueue = next(index for index, row in enumerate(rows) if row.get('type') == 'queue-operation')
+        found['rows'] = enqueue
+        if fault == 'agent-after-the-cut':
+            found['rows'] = 2  # the Agent's launch result falls after the cut
+        after_the_close(rows)
+    return edit
+
+
+def path_settlement(monkeypatch, found, *, proved=True):
+    calls = []
+
+    def settle(seat, launched, record, binding):
+        calls.append(record)
+        if not proved:
+            return None
+        return claude_restart.Settlement(frozenset({(0, RESTART_CALL)}), claude_restart._identity(record),
+                                         claude_restart._launch(launched), PATH_BOOT, found['rows'])
+    monkeypatch.setattr(claude_restart, 'settle', settle)
+    return calls
+
+
+def whole_path(refresh, monkeypatch, *, fault=None):  # noqa: F811 - the fixture is passed in
+    prepared(refresh, monkeypatch)
+    acting = posted(refresh, monkeypatch)
+    found = {}
+    edit = whole_path_shape(found, fault=fault)
+    calls = path_settlement(monkeypatch, found, proved=fault != 'no-settlement')
+    passes = decisions(monkeypatch, ordinary_refuses=claude_restart.REFUSAL)
+    child_record(refresh.record, -50)
+    child = next(Path(refresh.record).with_suffix('').glob('subagents/agent-*.jsonl'))
+    with child.open('a') as stream:
+        stream.write('{"unfinished": \n')  # the child record's last line cannot be read: the machine cut it
+    (actual, why), handoff = refresh('armed', watched_request=True, edit=edit, acting=acting)
+    return actual, why, handoff, acting, passes, calls
+
+
+@SHIP
+def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ended(refresh, monkeypatch):  # noqa: F811
+    actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch)
+    assert (actual, why) == (handoff, None), why
+    assert passes == [False, True] and calls, 'the ordinary pass refused on the notice; the settled pass admitted'
+    assert isinstance(acting.restart_settlement, claude_restart.Settlement)
+    assert ActiveTool('Agent', when(-49.9)) in acting.counted_aside, 'the Agent the machine ended is set aside'
+    assert all(item.inbox_watch_started is None for item in acting.counted_aside), 'never the registered watch'
+    ordinary = refresh.seat.harness.state(refresh.record)
+    assert counted_reply.independent_hold(refresh.seat, ordinary, proved_tools=acting.proved_tools,
+                                          aside=acting.counted_aside, settled=acting.restart_settlement) is None
+    refresh.record.write_text(refresh.record.read_text() + json.dumps(remote_input(98)) + '\n')
+    assert counted_reply.independent_hold(refresh.seat, ordinary, proved_tools=acting.proved_tools,
+                                          aside=acting.counted_aside, settled=acting.restart_settlement) is not None, \
+        'a record changed since the settlement holds at execution'
+
+
+@SHIP
+@pytest.mark.parametrize('fault', ['second-input', 'unmeasured-item', 'two-responses', 'agent-after-the-cut',
+                                   'no-settlement'])
+def test_the_whole_path_keeps_every_other_hold(refresh, monkeypatch, fault):  # noqa: F811
+    actual, why, _, acting, _, _ = whole_path(refresh, monkeypatch, fault=fault)
+    assert actual is None and why, fault
+    assert acting.restart_settlement is None and acting.counted_aside == ()
+
+
+# -- the rows the native proof places, under a settlement ------------------------------------------------------------
+
+def test_a_placed_row_after_the_handoff_is_refused_in_its_own_words():
+    assert claude._COUNTED_ROW_REASONS['unclassified Remote Control row after the handoff'] != \
+        claude._COUNTED_ROW_REASONS['unclassified Remote Control row before the request turn']
+
+
+def test_the_execution_reading_takes_the_counted_proof_under_a_settlement():
+    """Under a settlement the set-aside's own counted proof stands in for the ordinary background mark, which the
+    boot's settled doubt refuses; without one the ordinary mark is still required."""
+    state = full()
+    object.__delattr__(state, '_refresh_background')
+    view = SimpleNamespace(tools_known=True, known_apart_from_remote=lambda: True, state=lambda **kwargs: state)
+    settled = (frozenset({(0, RESTART_CALL)}), (PATH_BOOT, 5))
+    assert claude._counted_execution_refusal(view, COMPLETE, state, LAUNCH, keep_registered) == BACKGROUND
+    assert claude._counted_execution_refusal(view, COMPLETE, state, LAUNCH, keep_registered, *settled) is None
+
+    def unproved(observed):
+        return observed, "its remaining tools are not proved to be this seat's own background work"
+    assert claude._counted_execution_refusal(view, COMPLETE, state, LAUNCH, unproved, *settled) is not None, \
+        'no counted proof: it holds'

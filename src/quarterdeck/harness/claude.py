@@ -4206,6 +4206,8 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
 _COUNTED_ROW_REASONS = {
     'unclassified Remote Control row before the request turn':
         'the ship cannot identify what an earlier Remote Control row recorded before the request',
+    'unclassified Remote Control row after the handoff':
+        'the ship cannot identify what a Remote Control row recorded after the handoff',
     'record chronology before the request turn is unproved':
         'the ship cannot put the earlier activity in time order with the request',
     'unreadable physical row before the request turn':
@@ -4284,8 +4286,11 @@ def _counted_execution_refusal(view, snapshot, state, launch, set_aside=None, re
         return 'the two readings disagree about what is waiting in the queue'
     if set_aside is not None and (observed.pending_tools != () or observed.active_tools):
         # The full reading must be exactly the reader's own background projection (counted_background's own gate)
-        # before anything is set aside; the rest, with the same proved tools, is then judged exactly as before.
-        if getattr(observed, '_refresh_background', None) != observed.active_tools:
+        # before anything is set aside; the rest, with the same proved tools, is then judged exactly as before. Where
+        # the decision read a settlement (BOOT), that proof is the counted projection's own (_counted_background, as
+        # the automatic route's watch rest takes it): SET_ASIDE consumes it and refuses without it, on this reading's
+        # tools equal to the check's. The ordinary mark, which the boot's settled doubt and tasks refuse, is not asked.
+        if boot is None and getattr(observed, '_refresh_background', None) != observed.active_tools:
             return "the ship cannot prove that the remaining tools are this seat's own background work"
         rest, why = set_aside(observed)
         if why is not None:
@@ -7589,6 +7594,16 @@ class ClaudeHarness(Harness):
                 return (_COUNTED_ROW_REASONS.get(why, why) if counted_reply else why), ()
             remote_events = before_request | after_handoff
             positions = tuple(sorted(before_request)), tuple(sorted(after_handoff))
+            if boot is not None and restart is not None and remote_events:
+                # Under a settlement the counted readings lift only the measured Remote Control forms. Every row this
+                # proof places, on either side of the receiving turn, must be the measured input-alone row or one of
+                # those forms (counted_remote_row); another input, another item or a second response keeps holding.
+                for line, row in snapshot.rows:
+                    if (line in remote_events and _remote_input_event(row, session) is None
+                            and not counted_remote_row(row, session)):
+                        why = ('unclassified Remote Control row after the handoff' if line in after_handoff
+                               else 'unclassified Remote Control row before the request turn')
+                        return (_COUNTED_ROW_REASONS.get(why, why) if counted_reply else why), ()
             projected = None
             if remote_events:
                 # Only this proof may omit these exact rows. Retain their physical positions in the
