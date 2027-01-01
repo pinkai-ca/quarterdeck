@@ -435,7 +435,7 @@ def test_every_other_explicit_refusal_stands_with_nothing_stale_on_the_act(monke
     found, why, passes = two_passes(monkeypatch, ordinary=ordinary, settled=settled, acting=acting, reading=reading)
     assert found is None and why == ordinary and passes == expected, 'the ordinary refusal stands'
     assert acting.counted_aside == () and acting.restart_settlement is None, 'no stale set-aside or settlement'
-    assert acting.proved_tools == ('stale tools',), 'no refused pass publishes its proved tools'
+    assert acting.proved_tools is None, 'cleared on entry; no refused pass publishes its proved tools'
 
 
 def test_an_unposted_explicit_act_never_decides_again(monkeypatch):
@@ -933,6 +933,108 @@ def observe_passes(monkeypatch):
     return seen
 
 
+def projection_conditions(record, snapshot, reader, state, earlier, since, restart, boot):
+    """Where the counted projection gave no proof: each of its agreement conditions and, without its mark, each
+    condition of the mark, read again on a disposable reading of the same snapshot exactly as it reads (names and
+    booleans only). The reader's own _state locals are observed through a trace of this one reading."""
+    import sys
+    view = claude._Reader(record, snapshot, reader.binding)
+    target, captured = claude._Reader._state.__code__, {}
+
+    def tracer(frame, event, arg):
+        if event != 'call' or frame.f_code is not target:
+            return None
+
+        def local(frame, event, arg):
+            if event == 'return':
+                captured.update(frame.f_locals)
+            return local
+        return local
+    counted = (earlier, since) if boot is None else (earlier, since, boot)
+    sys.settrace(tracer)
+    try:
+        observed = view.state(read_history_note=True, counted=counted, restart=restart, lift_remote=boot is not None)
+    finally:
+        sys.settrace(None)
+    mark = getattr(observed, '_counted_background', None)
+    get = captured.get
+    root, base = get('root'), get('base')
+    out = {
+        'mark set': mark is not None,
+        'tools known': bool(view.known_apart_from_remote() if boot is not None else view.tools_known),
+        'reading turn closed': observed.turn_open is False, 'reading has no open tool': observed.open_tool is None,
+        'check turn closed': state.turn_open is False, 'check has no open tool': state.open_tool is None,
+        'active tools agree': observed.active_tools == state.active_tools,
+        'mark tools are the check tools': mark is not None and mark[0] == state.active_tools,
+        'last input agrees': observed.last_input_at == state.last_input_at,
+        'queued agrees': observed.queued == state.queued,
+        'queue error agrees': observed.queue_error == state.queue_error,
+        'no failure': not observed.failure, 'no error hold': not getattr(observed, 'error_hold', None),
+        'no input hold': not getattr(observed, 'input_hold', None),
+    }
+    if mark is None:
+        owned = view.children.owned_agents(earlier, view.record.stem, boot) if get('child_doubt') else ()
+        settled = get('settled_tasks', frozenset())
+        out.update({
+            'children owned or no child doubt': owned is not None,
+            'children doubt settled by the boot': bool(view.children.boot_attributed),
+            'no bash unknown': not get('bash_unknown'),
+            'no other tool reading holds': not get('tools_other'),
+            'root has no active tool': root is not None and not root.active_tools,
+            'root has no open tool': root is not None and root.open_tool is None,
+            'no live tools': not view.live_tools, 'nothing pending': not view.pending,
+            'ends with a newline': bool(view.ends_newline), 'no monitor hold': not get('monitor_held'),
+            'no owner failure': not get('owner_failed'), 'no background calls': not view.background.calls,
+            'no unbound': not view.background.unbound, 'no early calls': not view.background.early,
+            'no unknown calls': not view.background.unknown_calls, 'no grouped restart': not get('grouped'),
+            'no unread stop': not get('unread'), 'no task queue callback': view.task_queue.callback is None,
+            'no unproved turns': not view.unproved_turns, 'no unterminated row': view.unterminated is None,
+            'base pending known or known by the settled tasks and the boot': bool(
+                (base is not None and base.pending_tools is not None)
+                or view._counted_pending_known(root, get('mapped', ()), settled)),
+        })
+    return out
+
+
+def probe_counted(monkeypatch):
+    """Observes, never replaces, the adapter's counted steps in each pass (names and booleans only): the counted
+    projection (and, where it gave no proof, which condition failed), the registered watch binding, the set-aside and
+    the execution reading."""
+    seen = []
+    real_projection = claude._counted_projection
+
+    def projection(record, snapshot, reader, state, earlier, since, restart=None, boot=None):
+        mark = real_projection(record, snapshot, reader, state, earlier, since, restart, boot)
+        entry = {'step': 'counted projection', 'settled': restart is not None, 'proof': mark is not None}
+        if mark is None:
+            entry['conditions'] = projection_conditions(record, snapshot, reader, state, earlier, since, restart, boot)
+        seen.append(entry)
+        return mark
+    monkeypatch.setattr(claude, '_counted_projection', projection)
+    real_binding = handoff_refresh._registered_binding
+
+    def binding(*args, **kwargs):
+        found = real_binding(*args, **kwargs)
+        seen.append({'step': 'registered binding', 'proved': found[3] is None})
+        return found
+    monkeypatch.setattr(handoff_refresh, '_registered_binding', binding)
+    real_aside = claude.ClaudeHarness.counted_set_aside
+
+    def set_aside(state, counted, at):
+        rest, why = real_aside(state, counted, at)
+        seen.append({'step': 'counted set-aside', 'proof given': counted is not None, 'refused': why is not None})
+        return rest, why
+    monkeypatch.setattr(claude.ClaudeHarness, 'counted_set_aside', staticmethod(set_aside))
+    real_refusal = claude._counted_execution_refusal
+
+    def refusal(*args, **kwargs):
+        why = real_refusal(*args, **kwargs)
+        seen.append({'step': 'execution reading', 'refused': why is not None})
+        return why
+    monkeypatch.setattr(claude, '_counted_execution_refusal', refusal)
+    return seen
+
+
 def whole_path(refresh, monkeypatch, *, fault=None):  # noqa: F811 - the fixture is passed in
     prepared(refresh, monkeypatch)
     acting = posted(refresh, monkeypatch)
@@ -950,11 +1052,13 @@ def whole_path(refresh, monkeypatch, *, fault=None):  # noqa: F811 - the fixture
 
 @SHIP
 def test_the_whole_path_admits_the_measured_forms_and_the_agent_the_machine_ended(refresh, monkeypatch):  # noqa: F811
+    probe = probe_counted(monkeypatch)
     actual, why, handoff, acting, passes, calls = whole_path(refresh, monkeypatch)
-    assert [kind for kind, _ in passes] == ['ordinary', 'settled'], passes
-    assert passes[0][1] is not None and claude_restart.notice_refusal(passes[0][1]), passes
-    assert passes[1][1] is None, passes  # the settled pass's own refusal, kept in the failure where it is not None
-    assert (actual, why) == (handoff, None) and calls, passes
+    assert [kind for kind, _ in passes] == ['ordinary', 'settled'], (passes, probe)
+    assert passes[0][1] is not None and claude_restart.notice_refusal(passes[0][1]), (passes, probe)
+    # The settled pass's own refusal and the probe's steps (names and booleans) stay in the failure where it refuses.
+    assert passes[1][1] is None, (passes, probe)
+    assert (actual, why) == (handoff, None) and calls, (passes, probe)
     assert isinstance(acting.restart_settlement, claude_restart.Settlement)
     assert ActiveTool('Agent', when(-49.9)) in acting.counted_aside, 'the Agent the machine ended is set aside'
     assert all(item.inbox_watch_started is None for item in acting.counted_aside), 'never the registered watch'
