@@ -14,7 +14,7 @@ import pytest
 from quarterdeck import door as doormod, signed_out, watch
 from quarterdeck.door import Reading
 from quarterdeck.harness.types import AUTHENTICATION
-from tests.unit.test_cross_program_failover import running, usage  # noqa: F401  (the fixture)
+from tests.unit.test_cross_program_failover import current_handoff, running, usage  # noqa: F401  (the fixture)
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -50,6 +50,7 @@ def test_the_signed_out_causes_are_read_from_the_alarm_reading_alone():
 
 def test_a_crew_seat_at_its_sign_in_screen_moves_to_the_next_subscription_it_names(running, monkeypatch):
     r = running
+    current_handoff(r)
     usage(r.svc, 'first', 0.0)  # no wall: only the sign-out moves it
     signed_out_by(monkeypatch, 'login')
     r.svc.needs_human(r.seat)
@@ -97,6 +98,7 @@ def test_a_seat_that_names_one_subscription_is_held_and_named(running, monkeypat
 def test_a_sign_in_failure_past_its_resumes_moves_the_seat_too(running, monkeypatch):
     from quarterdeck import auth_failure
     r = running
+    current_handoff(r)
     usage(r.svc, 'first', 0.0)
     signed_out_by(monkeypatch, None)
     failed = f'{AUTHENTICATION}; relaunch did not cure it; needs attention'
@@ -177,6 +179,7 @@ def passes(r, count=3):
 
 def test_two_signed_out_subscriptions_move_once_and_then_hold_not_loop(running, credentials, monkeypatch):
     r = running
+    current_handoff(r)
     two_subscriptions(r, monkeypatch)
     usage(r.svc, 'first', 0.0)
     signed_out_by(monkeypatch, 'login')
@@ -197,6 +200,7 @@ def test_two_signed_out_subscriptions_move_once_and_then_hold_not_loop(running, 
 
 def test_a_sign_in_on_one_clears_it_and_the_seat_moves_there_once(running, credentials, monkeypatch):
     r = running
+    current_handoff(r)
     two_subscriptions(r, monkeypatch)
     usage(r.svc, 'first', 0.0)
     signed_out_by(monkeypatch, 'login')
@@ -205,6 +209,9 @@ def test_a_sign_in_on_one_clears_it_and_the_seat_moves_there_once(running, crede
     sign_in(credentials, 'first')
     assert signed_out.remembered(r.seat) == ('second',), "a changed credential file proves first signed in"
     passes(r, 1)
+    assert r.seat.pool.name == 'second' and len(r.launches) == 1
+    current_handoff(r)
+    r.seat.fresh()
     assert r.seat.pool.name == 'first' and len(r.launches) == 2, "moved there once"
     passes(r)
     assert r.seat.pool.name == 'first' and len(r.launches) == 2, \
@@ -215,6 +222,7 @@ def test_a_sign_in_on_one_clears_it_and_the_seat_moves_there_once(running, crede
 
 def test_a_successful_turn_on_a_remembered_subscription_clears_it(running, credentials, monkeypatch):
     r = running
+    current_handoff(r)
     two_subscriptions(r, monkeypatch)
     usage(r.svc, 'first', 0.0)
     signed_out_by(monkeypatch, 'login')
@@ -234,6 +242,7 @@ def test_a_successful_turn_on_a_remembered_subscription_clears_it(running, crede
 
 def test_a_move_at_a_wall_never_takes_a_remembered_subscription(running, credentials, monkeypatch):
     r = running
+    current_handoff(r)
     usage(r.svc, 'first', 0.0)
     usage(r.svc, 'third', 1.0)
     signed_out_by(monkeypatch, 'login')
@@ -246,11 +255,15 @@ def test_a_move_at_a_wall_never_takes_a_remembered_subscription(running, credent
     assert 'worker: first signed out, passed over; needs the human to sign in' in holds(r)
     sign_in(credentials, 'first')
     passes(r, 1)
-    assert r.seat.pool.name == 'first' and len(r.launches) == 2, "signed in again, first takes it at the wall"
+    assert r.seat.pool.name == 'second' and len(r.launches) == 1
+    current_handoff(r)
+    r.seat.fresh()
+    assert r.seat.pool.name == 'first' and len(r.launches) == 2, "signed in again, first takes it at a fresh start"
 
 
 def test_a_pool_the_seat_no_longer_names_is_forgotten(running, credentials, monkeypatch):
     r = running
+    current_handoff(r)
     usage(r.svc, 'first', 0.0)
     signed_out_by(monkeypatch, 'login')
     passes(r, 1)

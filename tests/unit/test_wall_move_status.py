@@ -10,7 +10,7 @@ from quarterdeck import lifecycle, post, quota, service, trusted_files, watch
 from quarterdeck.harness.limits import Usage, Window
 
 from .test_claude_model_allowances import model, scoped, windows  # noqa: F401
-from .test_cross_program_failover import running  # noqa: F401
+from .test_cross_program_failover import current_handoff, running  # noqa: F401
 
 
 def test_cached_room_does_not_turn_unreadable_source_into_a_move(scoped, monkeypatch):
@@ -78,6 +78,7 @@ def test_failed_move_delays_only_that_seat_and_clears_after_retry(running, monke
 
     r = running
     first = r.seat
+    current_handoff(r)
     sibling = copy(first)
     sibling.spec = replace(sibling.spec, name='sibling')
     # Keep the sibling's idle reading independent of the failing launch.
@@ -89,10 +90,10 @@ def test_failed_move_delays_only_that_seat_and_clears_after_retry(running, monke
     calls = Mock(side_effect=[OSError('synthetic launch refused before retirement'), 'second attempt'])
     sibling_calls = Mock(return_value=None)
 
-    def first_move(target):
+    def first_move(target, **kwargs):
         outcome = calls(target)
         if outcome:
-            return move(target)
+            return move(target, **kwargs)
 
     monkeypatch.setattr(first, 'failover_to', first_move)
     monkeypatch.setattr(sibling, 'failover_to', sibling_calls)
@@ -112,11 +113,12 @@ def test_pool_move_leaves_a_failed_intent_authoritative(running, monkeypatch):
     from quarterdeck import relaunch_intent, shutdown
 
     r = running
+    current_handoff(r)
     controller = shutdown.Stop(r.svc.runtime)
     controller.owner = {'pid': 101, 'start': 'synthetic service start'}
     monkeypatch.setattr(shutdown, '_controller', controller)
 
-    def attempted(target):
+    def attempted(target, **kwargs):
         relaunch_intent.record_destination(r.seat, True, pool=target)
         raise OSError('synthetic uncertain launch')
 

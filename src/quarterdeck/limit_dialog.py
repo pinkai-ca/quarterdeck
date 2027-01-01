@@ -18,6 +18,24 @@ _SETTLED = {'delivered', 'launch', 'watch', 'withheld', 'cancelled', 'abandoned'
             'not-in-closed-record', 'replied', 'carried'}
 
 
+def delivery_hold_reason(service, seat, launch):
+    runtime = seat.ship.runtime
+    # An acknowledgement does not settle an in-flight paste. Only the ordinary
+    # reconciliation owners retire a journal or change an attempt result.
+    with post.reading_pass(store=service.store, attempts=service.attempts, fresh=True):
+        if delivery_hold.active(runtime, service.store, seat.name, now=post.now()):
+            return 'handoff delivery held'
+        if pending.active(seat):
+            return 'delivery journal unsettled'
+        attempts = service.attempts.all()
+        latest = service.attempts.latest(seat.name, attempts=attempts)
+        if (not service.attempts.inventory_complete()
+                or any(result not in _SETTLED for result in latest.values())
+                or any(a.result not in _SETTLED for a in attempts
+                       if a.seat == seat.name and a.launched_at == launch.at)):
+            return 'delivery attempt unsettled'
+
+
 @dataclass
 class Move:
     service: object
@@ -29,6 +47,7 @@ class Move:
     target: str | None = None
     evidence: tuple | None = None
     hold: str | None = None
+    handoff: str | None = None
 
     @classmethod
     def observe(cls, service, seat, requested=None):
@@ -81,20 +100,8 @@ class Move:
                 or state.last_input_at < datetime.fromisoformat(self.launch.at)
                 or turns[-1].ended > post.now()):
             return 'latest input or work unproved'
-        # An acknowledgement does not settle an in-flight paste. Only the ordinary
-        # reconciliation owners retire a journal or change an attempt result.
-        with post.reading_pass(store=service.store, attempts=service.attempts, fresh=True):
-            if delivery_hold.active(runtime, service.store, seat.name, now=post.now()):
-                return 'handoff delivery held'
-            if pending.active(seat):
-                return 'delivery journal unsettled'
-            attempts = service.attempts.all()
-            latest = service.attempts.latest(seat.name, attempts=attempts)
-            if (not service.attempts.inventory_complete()
-                    or any(result not in _SETTLED for result in latest.values())
-                    or any(a.result not in _SETTLED for a in attempts
-                           if a.seat == seat.name and a.launched_at == self.launch.at)):
-                return 'delivery attempt unsettled'
+        if reason := delivery_hold_reason(service, seat, self.launch):
+            return reason
 
         # A queued choice still needs the destination the automatic route would
         # take. Even inside an explicit selection, retain the program hold.
@@ -112,6 +119,16 @@ class Move:
             return 'requested pool is not the next eligible destination'
         if self.target is not None and self.target != chosen:
             return 'eligible destination changed'
+        if self.requested is None:
+            from . import subscription_break, subscription_choice
+            if subscription_choice.program(seat, chosen) != seat.spec.harness:
+                if subscription_choice.program(seat, seat.spec.pools[0]) == subscription_choice.program(seat, chosen):
+                    return 'return waits for a fresh start or worker break'
+                self.handoff = subscription_break.current(seat, expected=self.handoff)
+                if not self.handoff:
+                    return 'a current handoff is required to change programs'
+            elif chosen in quota.subscriptions(seat) and not service.resumes_on(seat, chosen):
+                return 'the subscription switch cannot keep this conversation'
         if (quota.live_limit(seat) != self.screen or seat.launched() != self.launch
                 or seat.record() != record or record_fingerprint(record) != evidence[1]
                 or move_hold.generation(seat) != evidence[2]):
@@ -119,11 +136,15 @@ class Move:
         self.evidence, self.target = evidence, chosen
         return None
 
-    def apply(self):
+    def apply(self, *, departure=None):
         """Use the ordinary intent, lifecycle, admission and carriage. Never retry as an unproved fresh start."""
         service, seat, pool = self.service, self.seat, self.target
         automatic = self.requested is None
-        with relaunch_intent.section(service, seat, 'failover' if automatic else 'select',
-                                     resume=lambda: service.resumes_on(seat, pool),
-                                     selected_pool=self.requested, automatic=automatic):
+        from contextlib import nullcontext
+        from . import subscription_break
+        with (relaunch_intent.section(service, seat, 'failover' if automatic else 'select',
+                                      resume=lambda: service.resumes_on(seat, pool),
+                                      selected_pool=self.requested, automatic=automatic,
+                                      departure='limit' if self.handoff else departure, departure_pool=pool),
+              subscription_break.carrying(seat, self.handoff) if self.handoff else nullcontext()):
             return seat.failover_to(pool, ready=self.ready, recheck=True, key_rule=True)

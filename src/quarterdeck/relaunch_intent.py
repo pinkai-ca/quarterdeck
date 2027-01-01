@@ -186,12 +186,15 @@ def read(runtime, name: str, seats) -> dict:
         raise ShipError(f'relaunch intent {name}: {error}; refused') from None
     except (OSError, ValueError) as error:
         raise ShipError(f'relaunch intent {name}: unreadable ({type(error).__name__}); refused') from None
+    from . import signed_out
     if (not isinstance(data, dict) or data.get('version') != 1 or data.get('seat') != name[:-5]
             or data.get('kind') not in KINDS or type(data.get('resume')) is not bool
             or type(data.get('needs_destination', False)) is not bool
             or ('destination' in data and not _destination_valid(data['destination']))
             or type(data.get('explicit_act', False)) is not bool
             or type(data.get('pool_once', False)) is not bool
+            or (data.get('departure') not in (None, 'limit', 'safeguard')
+                and not signed_out.valid_observation(data['departure']))
             or data.get('source_program') not in (None, *NAMES)
             or data.get('program_hold_destination') not in (None, *NAMES)
             # An explicit pool names its recorded destination's pool. Where that destination is gone, the intent is
@@ -496,6 +499,11 @@ def record_destination(seat, resume: bool, *, pool: str | None = None, harness: 
         if current != intent:
             raise ShipError(f'{seat.name}: relaunch intent changed before its destination was recorded')
         current.update(destination=destination, resume=resume)
+        reason = departure_reason(seat, destination['pool'])
+        if reason:
+            current['departure'] = reason
+        else:
+            current.pop('departure', None)
         if one_launch(seat, destination['pool']):
             current['pool_once'] = True
         else:
@@ -520,8 +528,8 @@ def destination_recorded(seat) -> bool:
 
 
 @contextmanager
-def selecting_pool(seat, pool, *, once=False):
-    token = _selection.set((seat, pool, once))
+def selecting_pool(seat, pool, *, once=False, departure=None, target=None):
+    token = _selection.set((seat, pool, once, departure, target or pool))
     try:
         yield
     finally:
@@ -535,14 +543,22 @@ def explicit_pool(seat, pool: str) -> str | None:
 
 
 def one_launch(seat, pool):
-    return _selection.get() == (seat, pool, True)
+    selection = _selection.get()
+    return selection is not None and selection[:3] == (seat, pool, True)
+
+
+def departure_reason(seat, pool):
+    selection = _selection.get()
+    if selection and selection[0] is seat and selection[4] == pool:
+        return selection[3]
 
 
 @contextmanager
 def section(service, seat, kind: str, *, resume, selected_pool=None, pool_once=False, automatic=False, explicit=False,
-            operation=None, counted_successor=False):
+            operation=None, counted_successor=False, departure=None, departure_pool=None):
     from . import resting_failover
-    with (resting_failover.reading_pass(), selecting_pool(seat, selected_pool, once=pool_once),
+    with (resting_failover.reading_pass(), selecting_pool(
+            seat, selected_pool, once=pool_once, departure=departure, target=departure_pool),
           program_holds.explicit_act(seat, explicit=explicit or kind in ('relaunch', 'select')),
           _section(service, seat, kind, resume=resume, automatic=automatic, operation=operation,
                    counted_successor=counted_successor)):
@@ -1022,7 +1038,8 @@ def _finish(service) -> None:
                             raise ShipError(left_down(kept['pool'], 'its readings changed before the start',
                                                       destination['harness']))
                         selected = destination['pool'] if explicit else None
-                        with selecting_pool(seat, selected, once=data.get('pool_once', False)):
+                        with selecting_pool(seat, selected, once=data.get('pool_once', False),
+                                            departure=data.get('departure'), target=destination['pool']):
                             proof = seat._up_on_recorded_pool(**destination, resume=data['resume'], expected=expected)
                     if destination is not None and not data['resume'] and data['kind'] in ('failover', 'select', 'server-recovery',
                                                                                          'exit-recovery'):

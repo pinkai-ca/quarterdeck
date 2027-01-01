@@ -11,7 +11,7 @@ from quarterdeck.harness.claude_limits import WEEKLY_ALL, snapshot
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.ledger import Ledger
 from .test_claude_usage_reads import Endpoint, ok, subscription
-from .test_cross_program_failover import running, usage  # noqa: F401
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401
 from .test_price_rollback import old  # noqa: F401
 
 
@@ -41,6 +41,7 @@ def test_provider_model_allowances_are_kept_from_one_fetched_body(tmp_path, monk
 @pytest.fixture
 def scoped(running, monkeypatch):
     r = running
+    current_handoff(r)
     original = r.seat.spec
     choices = {name: dict(values) for name, values in original.pool_choices.items()}
     choices["second"]["model"] = "claude-fable-5-2"

@@ -180,9 +180,18 @@ class SeatReading:
     saved_pool: str | None = None
     pool_once: bool = False
     pool_plan_unknown: bool = False
+    preferred_pool: str | None = None
+    preference_reason: str | None = None
 
     @property
     def pool_note(self):
+        saved = self._saved_note()
+        if self.preference_reason:
+            preferred = f'preferred subscription {self.preferred_pool or "unknown"} ({self.preference_reason})'
+            return f'{preferred} · {saved}' if saved else preferred
+        return saved
+
+    def _saved_note(self):
         if self.pool_plan_unknown:
             return 'saved pool unknown, selection unreadable'
         if self.pool_once:
@@ -288,9 +297,13 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None, *, sum
         plan = pool_plan.read(seat) if isinstance(seat, Seat) else pool_plan.Plan()
     except (OSError, ShipError):
         plan = None
+    from . import subscription_choice
+    preference = subscription_choice.status(seat) if isinstance(seat, Seat) and len(seat.spec.pools) > 1 else None
     return SeatReading(seat.name, act, door, order, tokens_today(seat), pool, running,
                        seat.harness.name, seat.spec.model, version, compaction_status(seat, summary=summary),
                        provider, providers.display(provider) if provider is not None else None, seat.harness.program,
+                       preferred_pool=preference.pool if preference else None,
+                       preference_reason=preference.reason if preference else None,
                        saved_pool=plan.saved if plan else None, pool_plan_unknown=plan is None,
                        pool_once=bool(launched and plan and (plan.once or getattr(launched, 'pool_selected', None))),
                        effort=observed.get('effort'), declared_effort=seat.spec.effort,

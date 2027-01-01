@@ -72,6 +72,8 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `first_install.py` | what a ship's first install accepts in its runtime: today's absence of launch history, plus a dead tmux socket and unheld empty lifecycle locks |
 | `providers.py` | normalizes declared companies and builds public identity metadata |
 | `quota.py` | quota walls and the usage refresh |
+| `subscription_choice.py` | rank eligible subscriptions by program and week end for routing and status |
+| `subscription_break.py` | verify a current handoff and worker closing report before changing programs |
 | `record_location.py` | logical record names that survive retirement without rewriting their ledger keys |
 | `record_follow.py` | the status line's failure scans read each seat's JSON-lines record from where they last stopped |
 | `record_owner.py` | which program a record belongs to |
@@ -361,6 +363,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `claude_limits.py` | Claude's native allowance fields, model families and safe shape diagnostics |
 | `claude_extra_usage.py` | timestamped refusal metadata, status and doctor wording, and durable private Desk notices |
 | `claude_sign_in.py` | Claude access and renewal evidence for login alerts, usage preflight and resting subscription identity |
+| `subscription_weeks.py` | weekly reset evidence for ordering subscriptions on the same program |
 | `codex_sign_in.py` | the Codex pool's sign-in, read narrowly from its own auth file (no link, this user's, mode 0600, bounded; only the access token's end decoded, in memory) into the shared sign-in evidence and words |
 | `private_group.py` | whether a group is this user's own private primary group, proved through the system's own lookups while the name service answers from local sources alone |
 | `sign_in_readers.py` | which adapters read their pool's sign-in through a protected reading of their own file, and that reading |

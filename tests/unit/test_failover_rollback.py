@@ -3,7 +3,7 @@
 import pytest
 
 from quarterdeck.ledger import Ledger
-from .test_cross_program_failover import running, CHOICES
+from .test_cross_program_failover import current_handoff, running, CHOICES
 from .test_price_rollback import old
 
 BASE = '24dab4b52daa20f4c7f7be769132c3d859674629'
@@ -12,6 +12,7 @@ BASE = '24dab4b52daa20f4c7f7be769132c3d859674629'
 @pytest.mark.parametrize('old', [BASE], indirect=True)
 def test_base_reads_and_writes_after_cross_program_move_with_declaration_reverted(running, old):
     r = running
+    current_handoff(r)
     r.svc.account()
     r.svc.failover()
     r.svc.account()

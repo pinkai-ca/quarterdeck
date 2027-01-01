@@ -8,7 +8,7 @@ from quarterdeck import pending, post, post_threads, record_owner, refusal
 from quarterdeck.harness.base import RecordError
 from quarterdeck.ship import ShipError
 from .test_pending_delivery import setup, input_row  # noqa: F401
-from .test_cross_program_failover import running, usage  # noqa: F401
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401
 
 
 def indexed(text):
@@ -95,6 +95,7 @@ def test_actual_cross_program_move_indexes_old_amendment_and_keeps_receipts(runn
     r.source.begin(post.typed([answer]), 'synthetic-source', 'high')
     r.source.end('Synthetic acknowledgment.')
     r.svc.attempts.close(r.svc.attempts.open(answer, 'worker', '%1', 101, r.seat.launched().at), 'delivered')
+    current_handoff(r)
     r.svc.account()
     r.svc.failover()
     first = r.launches[-1][-1]
@@ -111,7 +112,7 @@ def test_actual_cross_program_move_indexes_old_amendment_and_keeps_receipts(runn
 def test_actual_same_record_resume_keeps_index_and_fresh_adds_only_self_handoff(running):
     r = running
     root, question, answer = amendment(r.svc.store, r.seat)
-    handoff = r.svc.store.new('order', r.seat.name, r.seat.name, 'Synthetic complete self handoff.')
+    handoff = current_handoff(r)
     r.svc.failover()
     first = r.launches[-1][-1]
     r.created[-1].begin(first, r.seat.spec.model, 'high')
@@ -130,6 +131,7 @@ def test_actual_same_record_resume_keeps_index_and_fresh_adds_only_self_handoff(
 def test_unproved_resume_refuses_and_explicit_fresh_retains_amendment_index(running, monkeypatch):
     r = running
     root, question, answer = amendment(r.svc.store, r.seat)
+    current_handoff(r)
     r.svc.failover()
     r.created[-1].begin(post.typed([answer]), r.seat.spec.model, 'high')
     r.created[-1].end('Synthetic reply.')

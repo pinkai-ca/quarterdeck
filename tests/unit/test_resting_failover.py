@@ -493,26 +493,34 @@ def unprove(w, monkeypatch, cause):
 
 
 @pytest.mark.parametrize('cause', ['route', 'unidentified'])
-def test_an_unproved_crew_conversation_takes_one_fresh_trial_with_its_work(world, monkeypatch, cause):
+def test_an_unproved_crew_conversation_waits_then_resumes_one_trial_with_its_work(world, monkeypatch, cause):
     w = world
     w.remember('rest', w.window())
     w.expired()
     contents = w.record.path.read_bytes()
     order = w.svc.store.new('order', 'issuer', w.seat.name, 'synthetic work to carry')
-    unprove(w, monkeypatch, cause)
+    route = provenance.launch_route_path(w.seat.trusted, w.seat.launched())
+    original_route = route.read_bytes()
+    with monkeypatch.context() as patch:
+        unprove(w, patch, cause)
+        w.svc.failover()
+        assert not w.live.launches and not resting_failover.attempts(w.ship.runtime)
+        assert w.svc.store.is_open(order) and w.record.path.read_bytes() == contents
+    if cause == 'route':
+        route.write_bytes(original_route)
     intent = relaunch_intent.path(w.ship.runtime, w.seat.name)
     original = resting_failover.outcome
 
     def checked_outcome(runtime, attempt, phase, destination):
         recorded = json.loads(intent.read_text())
-        assert recorded['resume'] is False and recorded['destination']['pool'] == 'rest' and phase == 'launched'
+        assert recorded['resume'] is True and recorded['destination']['pool'] == 'rest' and phase == 'launched'
         return original(runtime, attempt, phase, destination)
 
     with monkeypatch.context() as check, shutdown.Stop(w.ship.runtime).installed():
         check.setattr(resting_failover, 'outcome', checked_outcome)
         w.svc.failover()
     launch = w.seat.launched()
-    assert launch.pool == 'rest' and launch.resume is None and len(w.live.launches) == 1
+    assert launch.pool == 'rest' and launch.resume is not None and len(w.live.launches) == 1
     assert order.id in w.live.launches[0][-1]
     assert w.record.path.read_bytes() == contents  # the old conversation stays whole in its record
     rows = resting_failover.attempts(w.ship.runtime)
@@ -520,8 +528,8 @@ def test_an_unproved_crew_conversation_takes_one_fresh_trial_with_its_work(world
     assert (rows[w.seat.name].phase, rows[w.seat.name].destination) == ('launched', launch.at)
     assert resting_failover.hold_state(w.seat) is resting_failover.Hold.HELD and not intent.exists()
     notices = [m.body for m in w.svc.store.for_seat(w.seat.name) if m.sender == post.SHIP]
-    assert any('moved to resting pool rest' in body and 'could not continue' in body
-               and resume_target.NEW_CONVERSATION in body for body in notices)
+    assert any('moved to resting pool rest' in body and 'could not continue' not in body
+               and resume_target.NEW_CONVERSATION not in body for body in notices)
     w.svc.failover()
     assert len(w.live.launches) == 1 and len(resting_failover.attempts(w.ship.runtime)) == 1
 

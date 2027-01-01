@@ -15,7 +15,7 @@ from quarterdeck import resting_failover, server_recovery, status_snapshot, watc
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
 
-from .test_cross_program_failover import running, usage  # noqa: F401
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401
 from .test_key_moves import KEY, RETURN_RATES, keyed, key_return, report_return_handoff, return_orders, return_reports  # noqa: F401
 from .test_resting_failover import world, unprove  # noqa: F401
 from .test_ship_server_recovery import choice_world  # noqa: F401
@@ -238,6 +238,7 @@ def test_damaged_word_and_unproved_source(service):
 
 def test_wall_keeps_current_program_until_expiry_and_then_moves_with_notice(running, monkeypatch):
     r = running
+    current_handoff(r)
     clock = [datetime.now(timezone.utc)]
     until = clock[0] + timedelta(minutes=1)
 
@@ -293,6 +294,7 @@ def test_explicit_move_sets_the_program_and_earlier_same_program_recovers(runnin
 
 def test_wall_rechecks_under_move_claim(running, monkeypatch):
     r = running
+    current_handoff(r)
     claim = r.seat._lifecycle
 
     @contextmanager
@@ -329,8 +331,11 @@ def test_resting_trial_same_program_at_hold(world, monkeypatch, fresh):
         unprove(w, monkeypatch, 'unidentified')
     w.svc.failover()
     launch = w.seat.launched()
+    if fresh:
+        assert launch.pool != 'rest' and not w.live.launches
+        return
     assert launch.pool == 'rest'
-    assert (launch.resume is None) is fresh
+    assert launch.resume is not None
     assert len(w.live.launches) == 1
 
 

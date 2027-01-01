@@ -19,7 +19,7 @@ from quarterdeck.harness.synthetic_record import CodexShape
 from quarterdeck.harness.types import Screen
 from quarterdeck.ship import Pool, ShipError
 
-from .test_cross_program_failover import running, usage  # noqa: F401
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401
 from .resting_attempts import UNSETTLED, save_attempt, settle
 
 
@@ -144,6 +144,7 @@ def test_zai_resume_requires_the_recorded_address_and_pool(running):
 @pytest.mark.parametrize('running', [False, True], indirect=True, ids=['crew', 'human'])
 def test_same_program_move_checks_the_selected_address_before_launching(running):
     r, seat = running, running.seat
+    current_handoff(r)
     r.svc.failover()
     before = seat.launched()
     assert before.pool == 'second'
@@ -210,6 +211,7 @@ def test_oversized_owned_record_supplies_resume_to_the_native_launch(running, mo
     r = running
     seat = r.seat
     if program == 'claude':
+        current_handoff(r)
         r.svc.failover()
         active = r.created[-1]
     else:
@@ -253,6 +255,7 @@ def test_oversized_owned_record_supplies_resume_to_the_native_launch(running, mo
 
 def test_same_program_service_relaunch_and_selection_carry_the_same_owned_session(running):
     r = running
+    current_handoff(r)
     r.svc.failover()
     seat = r.seat
     record = seat.record()
@@ -268,6 +271,7 @@ def test_same_program_service_relaunch_and_selection_carry_the_same_owned_sessio
 
 def on_the_open_program(r):
     """Move onto the second pool, then wall it so the next move stays on the same program."""
+    current_handoff(r)
     r.svc.failover()
     assert r.seat.pool.name == 'second' and r.seat.harness.name == 'claude'
     usage(r.svc, 'second', 1.0)
@@ -317,7 +321,7 @@ def damage_record(seat, case):
 
 
 @pytest.mark.parametrize('case', ['unreadable', 'oversized', 'missing'])
-def test_walled_crew_unproved_record_moves_fresh_to_the_open_pool_once(running, case, monkeypatch):
+def test_walled_crew_unproved_record_waits_for_explicit_fresh_move(running, case, monkeypatch):
     from dataclasses import replace
     r = running
     with monkeypatch.context() as launch:
@@ -340,6 +344,8 @@ def test_walled_crew_unproved_record_moves_fresh_to_the_open_pool_once(running, 
             r.seat.harness.session_id(record)
         assert resume_target.identify(r.seat.harness, record) is None
     r.svc.failover()
+    assert r.seat.pool.name == 'second'  # no automatic fresh substitute for a resume
+    r.svc.select(r.seat, 'third')  # deliberate recovery still has its own policy
     assert r.seat.pool.name == 'third' and r.seat.launched().resume is None
     assert len(r.launches) == before + 1 and '--resume' not in r.launches[-1]
     assert message.id in r.launches[-1][-1]
@@ -581,6 +587,8 @@ def test_held_fresh_move_names_the_seat_and_keeps_the_staged_handoff(running, mo
     monkeypatch.setattr(r.seat, '_lifecycle', held)
     launches = len(r.launches)
     r.svc.failover()
+    assert r.seat.pool.name == 'second'  # no automatic fresh substitute for a resume
+    r.svc.select(r.seat, 'third')  # deliberate recovery still has its own policy
     assert r.seat.pool.name == 'second' and r.seat.launched() == before and len(r.launches) == launches
     assert r.svc.store.is_open(order) and r.svc.store.is_open(other) and r.svc.store.is_open(notes)
     assert fresh_handoff.load(r.svc.runtime, r.seat.name) == staged
@@ -609,6 +617,8 @@ def test_failed_fresh_move_names_the_outcome_and_keeps_open_orders(running, monk
     monkeypatch.setattr(r.seat, '_fresh_on_pool', refuse)
     launches = len(r.launches)
     r.svc.failover()
+    assert r.seat.pool.name == 'second'  # no automatic fresh substitute for a resume
+    r.svc.select(r.seat, 'third')  # deliberate recovery still has its own policy
     assert r.seat.pool.name == 'second' and r.seat.launched() == before and len(r.launches) == launches
     failed = fresh_handoff.load(r.svc.runtime, r.seat.name)
     assert failed['phase'] == 'failed' and failed['pool'] == 'third'
@@ -633,6 +643,8 @@ def test_immediate_fresh_settles_a_carried_handoff_after_the_replacement_starts(
     order, other, notes = _staged_before_wall(r)
     before = len(r.launches)
     r.svc.failover()
+    assert r.seat.pool.name == 'second'  # no automatic fresh substitute for a resume
+    r.svc.select(r.seat, 'third')  # deliberate recovery still has its own policy
     assert r.seat.pool.name == 'third' and r.seat.launched().resume is None
     assert len(r.launches) == before + 1 and '--resume' not in r.launches[-1]
     assert order.id in r.launches[-1][-1] and other.id in r.launches[-1][-1]
@@ -645,6 +657,7 @@ def test_immediate_fresh_settles_a_carried_handoff_after_the_replacement_starts(
 
 def test_open_pool_select_of_a_missing_record_stages_the_chosen_pool(running, monkeypatch):
     r = running
+    current_handoff(r)
     r.svc.failover()
     assert r.seat.pool.name == 'second' and not quota.current_walled(r.seat, r.svc.ledger)
     damage_record(r.seat, 'missing')
@@ -672,6 +685,7 @@ def test_open_pool_select_of_a_missing_record_stages_the_chosen_pool(running, mo
 def stage_ready_move(r, monkeypatch):
     from quarterdeck import idle
     s = r.seat
+    current_handoff(r)
     r.svc.failover()
     assert s.pool.name == 'second' and not quota.current_walled(s, r.svc.ledger)
     record = r.created[-1]
@@ -900,6 +914,7 @@ def test_a_superseded_staged_move_clears_its_alarm(running, monkeypatch, interru
 
 
 def plain_claude(r, model):
+    current_handoff(r)
     r.svc.failover()
     s = r.seat
     s.spec = replace(s.spec, pools=('second', 'third'), pool_choices={}, model=model)

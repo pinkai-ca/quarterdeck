@@ -103,8 +103,21 @@ def destination(book, seat, is_open, *, now: datetime | None = None,
     program = program if program is not None else program_holds.policy(seat, now=now)
     ordered = [name for name in candidate_pools(seat) if program.permits(seat, name)]
     keys = [name for name in ordered if by_key(_declared(seat, name))]
+    from . import subscription_choice
+    from functools import cache
+    is_open = cache(is_open)
+    members = set(subscriptions(seat)).intersection(ordered)
+    if members and getattr(seat.spec, 'pool_choices', None):
+        # Exhaust this program before crossing programs. A return to the
+        # first program after a limit belongs to a separate fresh decision.
+        same = [n for n in ordered if n in members and subscription_choice.program(seat, n) == seat.spec.harness]
+        ordered = same + [n for n in ordered if n not in same]
     for name in ordered:
         if name not in keys and is_open(name):
+            if name in members and hasattr(seat.spec, 'for_pool'):
+                peers = [n for n in ordered if n in members and
+                         subscription_choice.program(seat, n) == subscription_choice.program(seat, name)]
+                return subscription_choice.ranked(book, seat, peers, is_open, now=now).pool, None
             return name, None
     if not keys:
         return None, None
@@ -209,7 +222,7 @@ def current_walled(seat, book, *, declared_fallback=False) -> bool:
     return book.walled(pool, seat.ship, scope=scope) or book.quota.blocked(seat.name, pool, scope=scope) is not None
 
 
-def cached_open(ship, book, pool_name: str, seat=None) -> bool:
+def cached_open(ship, book, pool_name: str, seat=None, *, running=False) -> bool:
     """Routing eligibility from existing evidence, with no provider read."""
     from . import harness as harnesses
 
@@ -219,7 +232,8 @@ def cached_open(ship, book, pool_name: str, seat=None) -> bool:
     if pool.kind in ("key", "endpoint"):
         return not book.walled(pool_name, ship)
     reader = harnesses.native_for(pool.provider)
-    scope = (model_scope(seat, pool_name) if seat is not None else
+    scope = (model_scope(seat, pool_name, running=True, read_only=True, declared_fallback=True) if running else
+             model_scope(seat, pool_name) if seat is not None else
              ModelScope(pool_name, reader, None) if reader.model_scoped_quota else None)
     if reader.background_usage or reader.reads_usage:
         return (book.usage_known(pool_name, scope=scope) and book.quota.room_known(pool_name, scope=scope)

@@ -102,11 +102,47 @@ def running(tmp_path, monkeypatch, request):
     svc.ledger.close()
 
 
+def current_handoff(r, *, protected=False):
+    from quarterdeck import delivery_hold, handoff_refresh
+    seat, store = r.seat, r.svc.store
+    person = seat.session.human
+    request = store.new('order', 'issuer', seat.name, handoff_refresh.request_text(person),
+                        subject=handoff_refresh.SUBJECT)
+    source = r.source if seat.pool.name == 'first' else r.created[-1]
+    source.begin('prepare a handoff', seat.spec.model, seat.spec.effort or 'none')
+    turn = delivery_hold.open_turn(seat)
+    assert turn
+    handoff = store.new('order', seat.name, seat.name, 'synthetic handoff', re=request.id)
+    delivery_hold.arm(seat.ship.runtime, store, handoff, request, owner='refresh', operator='issuer',
+                      now=post.now(), turn=turn)
+    lines = [f'{k}: none open' for k in handoff_refresh.OFFICE] if person else [
+        'Protected work: none open', 'Handed on: none']
+    if protected:
+        lines[-1 if person else 0] = lines[-1 if person else 0].replace('none open', 'open')
+    store.new('report', seat.name, post.SHIP, '\n'.join([f'Handoff: {handoff.id}', *lines]), re=request.id)
+    source.end('prepared')
+    return handoff
+
+
+@pytest.mark.parametrize('running', [True, False], indirect=True)
+@pytest.mark.parametrize('evidence', ['absent', 'protected', 'stale'])
+def test_automatic_program_change_requires_current_clear_handoff(running, evidence):
+    r = running
+    if evidence != 'absent':
+        current_handoff(r, protected=evidence == 'protected')
+    if evidence == 'stale':
+        r.source.begin('later input', r.seat.spec.model, 'high')
+        r.source.end('later reply')
+    r.svc.failover()
+    assert r.seat.pool.name == 'first' and not r.launches
+
+
 def test_actual_cross_program_move_is_fresh_carries_context_and_keeps_readers(running):
     r = running
     message = r.svc.store.new('order', 'issuer', 'worker', 'complete synthetic open work')
     attempt = r.svc.attempts.open(message, 'worker', '%1', 101, r.seat.launched().at)
     r.svc.attempts.close(attempt, 'blind', 'old submission unconfirmed')
+    handoff = current_handoff(r)
     before = r.source.path.read_bytes()
     r.svc.account()
     r.svc.failover()
@@ -115,6 +151,7 @@ def test_actual_cross_program_move_is_fresh_carries_context_and_keeps_readers(ru
     assert r.seat.pool.name == 'second' and r.seat.harness.name == 'claude'
     assert r.seat.launched().harness == 'claude' and r.seat.launched().resume is None
     fresh = r.launches[0]
+    assert handoff.id in fresh[-1]
     assert '--resume' not in fresh
     session = fresh[fresh.index('--session-id') + 1]
     assert r.created[0].path.stem == session
@@ -171,6 +208,7 @@ def test_unknown_destination_is_skipped_without_inventing_capacity(running, late
     r.svc.ledger.record_usage('second', Usage((), post.now(), 'synthetic unavailable'))
     if not later_known:
         r.svc.ledger.record_usage('third', Usage((), post.now(), 'synthetic unavailable'))
+    current_handoff(r)
     r.svc.failover()
     if later_known:
         assert r.seat.pool.name == 'third' and len(r.launches) == 1
@@ -182,8 +220,9 @@ def test_unknown_destination_is_skipped_without_inventing_capacity(running, late
 
 @pytest.mark.parametrize('running,known', [(False, True), (True, True), (False, False), (True, False)],
                          ids=['crew-open', 'human-open', 'crew-resting', 'human-resting'], indirect=['running'])
-def test_unproved_route_at_wall_moves_crew_and_holds_a_person(running, known, monkeypatch):
+def test_unproved_subscription_resume_holds_crew_and_person(running, known, monkeypatch):
     r = running
+    current_handoff(r)
     r.svc.failover()
     source = r.seat.launched()
     assert source.pool == 'second'
@@ -201,21 +240,14 @@ def test_unproved_route_at_wall_moves_crew_and_holds_a_person(running, known, mo
     r.svc.failover()
     assert original.read_bytes() == contents
     attempt = resting_failover.attempt_for(r.seat)
-    if not r.seat.session.human:
-        # A resting destination admitted by its policy takes the one reserved trial, as a new conversation.
-        assert r.seat.pool.name == 'third' and len(r.launches) == 2
-        assert r.seat.launched().resume is None and order.id in r.launches[-1][-1]
-        if known:
-            assert attempt is None
-        else:
-            assert (attempt.pool, attempt.phase, attempt.destination) == ('third', 'launched', r.seat.launched().at)
-    else:
-        assert r.seat.pool.name == 'second' and len(r.launches) == 1 and attempt is None
-        assert 'resume held' in r.seat.route_resume_hold()
+    assert r.seat.pool.name == 'second' and len(r.launches) == 1 and attempt is None
+    assert r.svc.store.is_open(order)
+    assert 'resume held' in r.seat.route_resume_hold()
 
 
 def test_unknown_or_missing_saved_selection_does_not_choose_the_first_program(running):
     r = running
+    current_handoff(r)
     r.svc.failover()
     launched = r.seat.launched()
     replace(launched, pool='first').write(r.seat.trusted/'launch.json')
@@ -242,7 +274,10 @@ def test_unconfirmed_closed_submission_settles_absence_on_its_original_identity(
     r.svc.attempts.close(attempt, 'pending')
     r.svc.store.new('report', 'worker', 'issuer', 'closed by the worker', re=message.id)
     original = dict(proof.data)
+    current_handoff(r)
     r.svc.failover()
+    assert not r.launches and proof.same_launch(r.seat) and proof.path.exists()
+    r.seat.failover_to('second')  # explicit retirement still reconciles the old journal
     r.svc.reconcile()
     settled = json.loads(proof.path.read_text())
     assert settled['phase'] == 'not-in-closed-record' and not proof.same_launch(r.seat)
@@ -278,7 +313,10 @@ def test_reported_submission_with_skipped_old_record_settles_on_its_original_ide
     r.svc.store.new('report', 'worker', 'issuer', 'closed by the worker', re=message.id)
     original = dict(proof.data)
     attempts = r.svc.attempts.for_message(message.id)
+    current_handoff(r)
     r.svc.failover()
+    assert not r.launches and proof.same_launch(r.seat) and proof.path.exists()
+    r.seat.failover_to('second')  # explicit retirement still reconciles the old journal
     # The same closed launch is now unreadable as complete input evidence.
     with r.source.path.open('a') as stream:
         stream.write(json.dumps(dict(type='unknown-input-kind', timestamp=post.now().isoformat())) + '\n')
@@ -306,6 +344,7 @@ def test_reported_submission_with_skipped_old_record_settles_on_its_original_ide
 
 def test_failed_destination_launch_keeps_its_selected_program_without_a_retry_loop(running, monkeypatch):
     r = running
+    current_handoff(r)
     with monkeypatch.context() as patch:
         def fail(*args, attempt=None):
             raise OSError('synthetic launch failure')
@@ -414,6 +453,7 @@ def test_shared_state_join_checks_a_siblings_selected_program(tmp_path, monkeypa
 @pytest.mark.parametrize('change', ['model=other-model', 'effort=low', 'settings.synthetic=1', 'settings.up=false', 'synthetic=1', 'harness=codex', 'adopt'])
 def test_inline_program_controls_cannot_edit_the_previous_program_defaults(running, monkeypatch, change):
     r = running
+    current_handoff(r)
     r.svc.failover()
     before = r.seat.ship.file.read_bytes()
     applied = []
@@ -430,6 +470,7 @@ def test_inline_program_controls_cannot_edit_the_previous_program_defaults(runni
 @pytest.mark.parametrize('name', ['model', 'effort', 'harness', 'synthetic'])
 def test_old_queued_program_control_is_refused_after_switch_to_inline_choice(running, monkeypatch, name):
     r = running
+    current_handoff(r)
     r.svc.failover()
     before = r.seat.ship.file.read_bytes()
     monkeypatch.setattr(r.seat.harness, 'control', lambda *args: pytest.fail('refusal must precede adapter controls'))
@@ -442,6 +483,7 @@ def test_old_queued_program_control_is_refused_after_switch_to_inline_choice(run
 
 def test_common_seat_controls_remain_available_with_inline_choices(running, monkeypatch):
     r = running
+    current_handoff(r)
     r.svc.failover()
     monkeypatch.setattr(cli, 'load_ship', lambda args: r.seat.ship)
     monkeypatch.setattr(cli, 'seat_of', lambda *args: r.seat)

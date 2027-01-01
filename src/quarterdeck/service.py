@@ -4929,6 +4929,11 @@ class Service:
                     quota.observe_screen(book, seat, screen, seat.launched(), commit=False)
         walled = quota.current_walled(seat, self.ledger)
         if not walled and signed is None:
+            from . import subscription_choice
+            if (move := subscription_choice.routine(self, seat)) is not None:
+                if move.ready():
+                    Service._automatic_transition(self, seat, 'pool move', move.apply, target=move.choice.pool)
+                return
             self._back_from_key(seat)
             return
         if not walled:
@@ -5023,6 +5028,20 @@ class Service:
         from .harness import resume_target
 
         source = seat.pool.name
+        from . import subscription_choice
+        if not returning and not recheck:
+            signed = signed_out.observed(self, seat) if cause else None
+            if move := subscription_choice.at_limit(self, seat, pool, signed=signed):
+                if move.ready():
+                    move.apply()
+                else:
+                    why = ('current handoff and idle break required' if move.crossing
+                           else 'idle break and conversation resume required')
+                    if signed:
+                        signed_out.publish(seat, signed, why)
+                    else:
+                        move_hold.publish_wall(seat, move_hold.generation(seat), source, 'input-unknown', detail=why)
+                return
         ready = None
         if allowance is not None or recheck:
             launched, record = seat.launched(), seat.record()
@@ -5114,8 +5133,7 @@ class Service:
 
         The person, user-unit, launch, wall, delivery, screen and candidate decisions are read before the
         conversation's continuation is proved, so a route-proof failure never masks them, and again at the
-        reservation. A same-route conversation resumes. A crew conversation that cannot be proved starts new on
-        the same reservation, carrying its open work; a person's conversation holds for their choice.
+        reservation. The conversation must resume on the same route.
         """
         from . import program_holds
 
@@ -5137,7 +5155,7 @@ class Service:
     def _move_to_resting_pool(self, seat, ordered, binding, came_from, choice, first_candidate):
         from . import relaunch_intent, unit_hold
 
-        attempt = unproved = None
+        attempt = None
 
         def admitted():
             if relaunch_intent.held(seat):
@@ -5171,16 +5189,15 @@ class Service:
                         or move_hold.generation(seat) != binding)
 
         def reserve(target, error):
-            nonlocal attempt, unproved
-            if target is None and error is None:
-                return False  # another program, or a conversation that is not resumable, takes no trial
+            nonlocal attempt
+            if target is None:
+                return False  # a trial must keep the conversation
             if not admitted() or (target is not None and seat.record() != target.record):
                 return False
             launch = seat.launched()
             if launch is None:
                 return False
             attempt = resting_failover.claim(seat, choice, launch.at)
-            unproved = error
             return attempt is not None
 
         launch_error = None
@@ -5219,11 +5236,8 @@ class Service:
             self.log(relaunch_intent.RESTING, seat=seat.name, pool=choice.pool, outcome='login')
             return
         notice = f"moved to resting pool {choice.pool} from {came_from} at its wall; destination usage unverified"
-        if unproved is not None:
-            notice += f"; its conversation could not continue ({unproved.reason.rstrip('.')})"
         self.report_pool_move(seat, notice)
-        self.log(relaunch_intent.RESTING, seat=seat.name, pool=choice.pool, came_from=came_from, proof=proof,
-                 **({'fresh': unproved.reason} if unproved is not None else {}))
+        self.log(relaunch_intent.RESTING, seat=seat.name, pool=choice.pool, came_from=came_from, proof=proof)
 
     def _key_return_target(self, seat: Seat, *, cached=False) -> str | None:
         from . import program_holds
@@ -5559,6 +5573,9 @@ class Service:
         expected = data.get('origin', meta.get('select_origin', origin))
         if origin is None or expected != origin or not seat.is_up:
             return f'{seat.name} not moved: its launch changed or ended'
+        from .subscription_choice import manual_reason
+        departure = data.get('departure')
+        manual_reason(seat, pool, departure)
         if pool == seat.pool.name and pool in seat.declaration.pools and not seat.pool.paid_by_key:
             # Selecting the running subscription can make a one-launch override permanent.
             with seat._lifecycle(automatic=True, resting_clear=True, disarm=False):
@@ -5618,10 +5635,10 @@ class Service:
 
         try:
             if dialog is None:
-                return self.select(seat, pool, ready=ready)
+                return self.select(seat, pool, ready=ready, departure=departure)
             if request_queue.launch_binding(seat) != origin:
                 return f'{seat.name} not moved: its launch changed or ended'
-            proof = dialog.apply() if dialog.ready() else None
+            proof = dialog.apply(departure=departure) if dialog.ready() else None
             if proof is None:
                 wait('limit-dialog', dialog.hold or 'limit move not admitted')
                 return None
@@ -5632,7 +5649,7 @@ class Service:
             wait('lifecycle-busy', 'another lifecycle transition is in progress')
             return None
 
-    def select(self, seat: Seat, pool: str, *, ready=None) -> str | None:
+    def select(self, seat: Seat, pool: str, *, ready=None, departure=None) -> str | None:
         """An explicit move to one of a seat's declared choices, by failover's path and refusals.
 
         The operator may choose a destination while the current pool still has room. Selection
@@ -5688,7 +5705,7 @@ class Service:
                 if not quota.current_walled(seat, self.ledger):
                     return self._stage_unproved_select(seat, error, pool)
         with relaunch_intent.section(self, seat, 'select', resume=lambda: self.resumes_on(seat, pool),
-                                     selected_pool=pool):
+                                     selected_pool=pool, departure=departure):
             try:
                 if isinstance(admission, idle.InboxProof):
                     proof = seat.failover_to(pool, ready=ready, recheck=True)

@@ -16,7 +16,7 @@ from quarterdeck.harness import resume_target
 from quarterdeck.harness.types import Screen
 from quarterdeck.ship import load
 from .resting_attempts import save_attempt
-from .test_cross_program_failover import running, usage  # noqa: F401  (the fixture and its helper)
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401  (the fixture and its helper)
 
 SINGLE = '''[ship]
 code="checkout"
@@ -83,11 +83,13 @@ def test_qd_set_selects_a_declared_choice_through_the_service_without_writing_th
 
 
 def select(r, pool):
-    return r.svc.answer({"kind": "select", "seat": "worker", "pool": pool})
+    params = {'departure': 'limit'} if r.seat.pool.name == 'first' and pool in ('second', 'third') else {}
+    return r.svc.answer({"kind": "select", "seat": "worker", "pool": pool, **params})
 
 
 def test_a_seat_moves_back_to_its_first_choice_by_failovers_path(running):
     r = running
+    current_handoff(r)
     r.svc.account()
     r.svc.failover()
     assert r.seat.pool.name == "second" and r.seat.harness.name == "claude"
@@ -107,6 +109,7 @@ def test_a_seat_moves_back_to_its_first_choice_by_failovers_path(running):
 
 def test_the_same_program_moves_by_restart_with_resume(running):
     r = running
+    current_handoff(r)
     r.svc.account()
     r.svc.failover()
     usage(r.svc, "third", 0.1)
@@ -117,6 +120,7 @@ def test_the_same_program_moves_by_restart_with_resume(running):
 
 def test_unproved_named_up_leaves_the_resting_release_for_authorized_fresh(running, monkeypatch):
     r = running
+    current_handoff(r)
     r.svc.failover()
     source = r.seat.launched()
     # The process ended with its last launch record still available to named up.
@@ -153,6 +157,7 @@ def test_a_selection_refuses_an_invalid_destination_and_waits_for_an_open_turn(r
 
 def test_a_lost_resume_proof_rechecks_the_composer_before_an_immediate_fresh_move(running, monkeypatch):
     r = running
+    current_handoff(r)
     r.svc.failover()
     assert r.seat.pool.name == 'second'
     usage(r.svc, 'second', 1.0)
@@ -177,6 +182,7 @@ def test_a_lost_resume_proof_rechecks_the_composer_before_an_immediate_fresh_mov
 
 def test_failover_stays_on_the_current_pool_while_it_has_room(running):
     r = running
+    current_handoff(r)
     r.svc.account()
     r.svc.failover()
     usage(r.svc, "first", 0.0)
@@ -198,6 +204,7 @@ def retain_spent_reading(r, reset):
 @pytest.mark.parametrize("earlier", ["spent", "unknown", "ready"])
 def test_failover_from_the_last_choice_uses_earlier_pool_evidence(running, earlier):
     r = running
+    current_handoff(r)
     r.svc.failover()
     usage(r.svc, "second", 1.0)
     r.svc.failover()
@@ -219,8 +226,10 @@ def test_failover_from_the_last_choice_uses_earlier_pool_evidence(running, earli
     open_order = r.svc.store.new("order", "issuer", "worker", "synthetic open order")
     unread = r.svc.store.new("report", "issuer", "worker", "synthetic unread report")
     usage(r.svc, "first", 0.2)
-    usage(r.svc, "second", 0.2)
+    current_handoff(r)
     r.svc.failover()
+    assert r.seat.pool.name == "third" and len(r.launches) == 2
+    r.seat.fresh()
     assert r.seat.pool.name == "first" and r.seat.harness.name == "codex"
     assert len(r.launches) == 3 and r.seat.launched().resume is None
     assert r.seat.record() == r.created[-1].path
@@ -230,6 +239,7 @@ def test_failover_from_the_last_choice_uses_earlier_pool_evidence(running, earli
 
 
 def back_to_codex_after_a_wall(r, reset):
+    current_handoff(r)
     r.svc.account()
     r.svc.failover()
     assert r.seat.pool.name == "second"
@@ -256,6 +266,7 @@ def test_failover_still_skips_an_unknown_destination(running):
     r = running
     r.svc.ledger.record_usage("second", Usage((), post.now(), "synthetic unavailable"))
     usage(r.svc, "third", 1.0)
+    current_handoff(r)
     r.svc.account()
     r.svc.failover()
     assert r.seat.pool.name == "first" and not r.launches

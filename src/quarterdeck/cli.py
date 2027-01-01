@@ -480,6 +480,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = verb("set", cmd_set, "select a declared pool, or write and apply seat settings")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p.add_argument("changes", nargs="*", metavar="KEY=VALUE", help="model=…, effort=…, pool=a,b, up=true")
+    p.add_argument("--departure", choices=("limit", "safeguard"), help="why a subscription changes program")
     p.add_argument("--adopt", action="store_true", help="write what the seat is running into the ship file")
     p.add_argument("--declare", action="store_true", help="edit the seat declaration, including a one-pool list")
     p.add_argument("--on-operator-word", action="store_true",
@@ -1650,11 +1651,12 @@ def cmd_set(args: argparse.Namespace) -> list[str]:
     if word and tended_access.actor() is None:
         raise ShipError("--on-operator-word is the desk's, on a tended ship alone; nothing was set")
     return set_seat(load_ship(args), args.seat, list(args.changes), adopt_running=args.adopt,
-                    declaration_edit=getattr(args, 'declare', False), operator_word=word)
+                    declaration_edit=getattr(args, 'declare', False), operator_word=word,
+                    departure=getattr(args, 'departure', None))
 
 
 def set_seat(ship: shipmod.Ship, name: str | None, changes: list[str], *, adopt_running: bool = False,
-             declaration_edit: bool = False, operator_word: bool = False) -> list[str]:
+             declaration_edit: bool = False, operator_word: bool = False, departure=None) -> list[str]:
     """The qd set selection/write/application path, also used by setup's existing-seat edits."""
     if name and "=" in name:  # qd set model=x from inside a seat: the seat is this one
         changes.insert(0, name)
@@ -1669,6 +1671,9 @@ def set_seat(ship: shipmod.Ship, name: str | None, changes: list[str], *, adopt_
                 change.partition('=')[0].removeprefix('settings.') not in tended_access.LIVE_SET_KEYS
                 for change in changes):
             raise ShipError(f"qd set on a tended ship sets only {', '.join(sorted(tended_access.LIVE_SET_KEYS))}")
+    if departure is not None and (adopt_running or declaration_edit or len(changes) != 1
+                                  or not changes[0].startswith('pool=') or ',' in changes[0]):
+        raise ShipError('--departure requires a single pool selection')
     if adopt_running:
         return adopt(ship, seat)
     if not changes:
@@ -1683,7 +1688,7 @@ def set_seat(ship: shipmod.Ship, name: str | None, changes: list[str], *, adopt_
         inline = seat.declaration.pool_choices or seat.withdrawn_pool is not None
         standalone_pool = len(changes) == 1 and changes[0].startswith("pool=") and "," not in pool_changes[0]
         if not declaration_edit and (inline or standalone_pool):
-            return [select(ship, seat, changes)]
+            return [select(ship, seat, changes, departure=departure)]
         if inline:
             raise ShipError("inline pool choices: edit the pool declaration in ship.toml")
     parsed = []
@@ -1741,7 +1746,7 @@ def set_seat(ship: shipmod.Ship, name: str | None, changes: list[str], *, adopt_
     return proofs
 
 
-def select(ship: shipmod.Ship, seat: seatmod.Seat, changes: list[str]) -> str:
+def select(ship: shipmod.Ship, seat: seatmod.Seat, changes: list[str], *, departure=None) -> str:
     """Select a declared destination by the path failover uses.
 
     The service applies a live choice at the next proved idle break. The declaration is untouched.
@@ -1752,14 +1757,17 @@ def select(ship: shipmod.Ship, seat: seatmod.Seat, changes: list[str]) -> str:
     pools = seat.declaration.pools
     if pool not in pools:
         raise ShipError(f"{seat.name}: {pool!r} is not one of its declared choices ({', '.join(pools)})")
+    from .subscription_choice import manual_reason
+    manual_reason(seat, pool, departure)
     if not seat.is_up:
-        return choose_for_launch(seat, pool)
+        return choose_for_launch(seat, pool, departure=departure)
     from .request_queue import launch_binding
-    return service.request(ship.runtime, "select", seat=seat.name, pool=pool, origin=launch_binding(seat))
+    return service.request(ship.runtime, "select", seat=seat.name, pool=pool, origin=launch_binding(seat),
+                           **({'departure': departure} if departure else {}))
 
 
 @lifecycle.explicit()
-def choose_for_launch(seat: seatmod.Seat, pool: str) -> str:
+def choose_for_launch(seat: seatmod.Seat, pool: str, *, departure=None) -> str:
     """A down seat has no turn to wait for: the choice is written, and its next qd up launches there."""
     with seat._lifecycle():
         if seat.is_up:
@@ -1769,7 +1777,9 @@ def choose_for_launch(seat: seatmod.Seat, pool: str) -> str:
                             "retires it, then qd set chooses the pool for the next launch")
         selected = seat.declaration.for_pool(pool)
         seat._accept_pool(selected, seat.ship.pool(pool))
-        seat.move_to(pool, explicit=True)
+        from .subscription_choice import manual_reason
+        manual_reason(seat, pool, departure)
+        seat.move_to(pool, explicit=True, departure=departure)
     duration = 'for its next launch' if seat.ship.pool(pool).paid_by_key else 'for its next launch and saved for later starts'
     return f"{seat.name}: pool {pool} chosen {duration} (it is down); qd up {seat.name} launches it there"
 

@@ -789,19 +789,21 @@ class Seat:
                     raise ShipError(f"{self.name}: saved pool missing with retained record; restore the selected pool")
         return self.ship.pool(name if name in self.spec.pools else self.spec.pools[0])
 
-    def move_to(self, pool: str, *, explicit: bool | None = False) -> None:
+    def move_to(self, pool: str, *, explicit: bool | None = False, departure=None) -> None:
         """Select ``pool``. ``explicit``: True records a person's choice for the next launch, False clears any, and
         None leaves it as it is, for a selection made before a launch that can still be refused."""
         self.declaration.for_pool(pool)
         self._save_pool(pool, explicit)
         if explicit:
-            self.save_plan(pool)
+            self.save_plan(pool, departure=departure)
         self._withdrawn_launch = None
 
-    def save_plan(self, pool: str) -> None:
+    def save_plan(self, pool: str, *, departure=None) -> None:
         # A key's next-launch marker is separate from the saved subscription.
         saved = pool_plan.read(self).saved if self.ship.pool(pool).paid_by_key else pool
-        pool_plan.Plan(saved).write(self)
+        prior = pool_plan.read(self)
+        pending = pool_plan.departure(self, pool, departure) if departure else None
+        pool_plan.Plan(saved, departure=prior.departure, pending_departure=pending).write(self)
 
     @contextmanager
     def _starting_on(self, pool):
@@ -814,7 +816,7 @@ class Seat:
             plan = pool_plan.read(self, settle=True)
             if not plan.saved and not plan.once and not (previous == pool and self.ship.pool(pool).paid_by_key):
                 # Even a killed first override must leave an ordinary routing hint, never a manual choice.
-                pool_plan.Plan(once=previous or self.spec.pools[0]).write(self)
+                replace(plan, once=previous or self.spec.pools[0]).write(self)
             old = self.spec, self.harness, self._withdrawn_launch
         try:
             if manual:
@@ -3903,6 +3905,10 @@ class Seat:
         from .recovery import require_clear
         require_clear(self)
         self._admit_transition()
+        from . import subscription_break
+        if returning := subscription_break.home(self):
+            with subscription_break.fresh_return(self, returning) as pool:
+                return self._fresh_on_pool(pool)
         with self._fresh_delivery():
             if moved := self._relaunch_off_wall(resume=False):
                 return moved
@@ -4123,6 +4129,12 @@ class Seat:
         selected = self.declaration.for_pool(target)
         observation = self._observe_selection(selected, self.ship.pool(target))
         same_program = selected.harness == self.spec.harness
+        if not same_program and self.spec.pool_choices and not pool_plan.read(self).once:
+            from . import subscription_break
+            if selected.harness == self.declaration.for_pool(self.spec.pools[0]).harness:
+                return None  # home is decided at a fresh start or a worker break
+            if not subscription_break.current(self, expected=getattr(self, 'bound_handoff', None)):
+                return None
         resume = resume and same_program and self.resumable()
         prepared = self._require_resume(selected, pool=target) if resume else None
         from . import relaunch_intent

@@ -11,7 +11,7 @@ from quarterdeck.seat import EXPLICIT, Seat, SelectionError, read_seat
 from quarterdeck.ship import ShipError
 from .test_own_copy_modes import fact, inert_copy, state, vessel  # noqa: F401 (fixtures)
 from .test_saved_pool_selection import migrated  # noqa: F401 (fixture)
-from .test_cross_program_failover import running, usage  # noqa: F401 (fixture)
+from .test_cross_program_failover import current_handoff, running, usage  # noqa: F401 (fixture)
 
 
 def down_on(r, pool):
@@ -102,7 +102,7 @@ def test_qd_set_on_a_down_seat_saves_the_choice_across_launches(migrated, monkey
     walls(monkeypatch)  # room known on both
     r.worker.down()
     seat = Seat(r.ship, r.ship.seat('worker'), r.tmux, launching=True)
-    answer = cli.select(r.ship, seat, ['pool=second'])
+    answer = cli.select(r.ship, seat, ['pool=second'], departure='limit')
     assert answer == 'worker: pool second chosen for its next launch and saved for later starts (it is down); qd up worker launches it there'
     assert (seat.trusted / 'pool').read_text() == 'second\n' and (seat.trusted / EXPLICIT).read_text() == 'second\n'
     seat = Seat(r.ship, r.ship.seat('worker'), r.tmux, launching=True)
@@ -126,7 +126,7 @@ def test_redeclaring_a_down_seat_reconciles_the_actual_pool_and_the_saved_plan(m
 
     r = migrated
     seat = down_on(r, 'first')
-    cli.select(r.ship, seat, ['pool=second'])
+    cli.select(r.ship, seat, ['pool=second'], departure='limit')
     if override:
         seat.up(resume=False, pool='first', pool_once=True)
         seat.down()
@@ -161,7 +161,7 @@ def test_a_refused_launch_keeps_the_qd_set_choice_and_the_next_up_takes_it(migra
     walls(monkeypatch)  # room known on both: without the choice the next up would take first
     r.worker.down()
     seat = Seat(r.ship, r.ship.seat('worker'), r.tmux, launching=True)
-    cli.select(r.ship, seat, ['pool=second'])
+    cli.select(r.ship, seat, ['pool=second'], departure='limit')
     real = write_bound.require_clear
 
     def stopped_at_its_bound(seat):
@@ -187,7 +187,7 @@ def test_qd_set_never_writes_a_choice_while_a_launch_is_on_file(migrated):
     seat = Seat(r.ship, r.ship.seat('worker'), r.tmux)
     assert not seat.is_up and seat.launched() is not None
     with pytest.raises(ShipError, match='its last launch is still on file'):
-        cli.select(r.ship, seat, ['pool=second'])
+        cli.select(r.ship, seat, ['pool=second'], departure='limit')
     assert not (seat.trusted / EXPLICIT).exists() and not (seat.trusted / 'pool').exists()
 
 
@@ -195,9 +195,9 @@ def test_qd_set_on_an_up_seat_still_asks_the_service(migrated, monkeypatch):
     r = migrated
     asked = []
     monkeypatch.setattr(cli.service, 'request', lambda runtime, kind, **data: asked.append((kind, data)) or 'asked')
-    assert cli.select(r.ship, r.worker, ['pool=second']) == 'asked'
+    assert cli.select(r.ship, r.worker, ['pool=second'], departure='limit') == 'asked'
     from quarterdeck.request_queue import launch_binding
-    assert asked == [('select', {'seat': 'worker', 'pool': 'second', 'origin': launch_binding(r.worker)})]
+    assert asked == [('select', {'seat': 'worker', 'pool': 'second', 'origin': launch_binding(r.worker), 'departure': 'limit'})]
     assert not (r.worker.trusted / EXPLICIT).exists()
 
 
@@ -260,7 +260,7 @@ def test_qd_set_on_a_down_seat_through_the_cli_keeps_the_ship_file(migrated, cap
     r.ship.file.write_text(r.ship.file.read_text().replace('[ship]', '[ship]\ncode="checkout"', 1))
     before = r.ship.file.read_bytes()
     monkeypatch.setattr(cli.service, 'request', lambda *a, **k: pytest.fail('a down seat needs no service request'))
-    assert cli.main(['--ship', str(r.ship.folder), 'set', 'worker', 'pool=second']) == 0
+    assert cli.main(['--ship', str(r.ship.folder), 'set', 'worker', 'pool=second', '--departure', 'limit']) == 0
     out, err = capsys.readouterr()
     assert not err and 'pool second chosen for its next launch' in out
     assert r.ship.file.read_bytes() == before
@@ -270,6 +270,7 @@ def test_qd_set_on_a_down_seat_through_the_cli_keeps_the_ship_file(migrated, cap
 
 def test_a_launch_after_the_pane_exits_reseeds_its_old_pool_before_selection(running):
     r = running
+    current_handoff(r)
     r.svc.account()
     r.svc.failover()
     assert r.seat.pool.name == 'second'
@@ -421,7 +422,7 @@ def test_refused_named_start_retains_the_previous_manual_choice(migrated, monkey
     r = migrated
     walls(monkeypatch)
     seat = down_on(r, 'first')
-    cli.select(r.ship, seat, ['pool=second'])
+    cli.select(r.ship, seat, ['pool=second'], departure='limit')
     seat = Seat(r.ship, r.ship.seat('worker'), r.tmux)
     with monkeypatch.context() as patch:
         def refuse(_):
@@ -482,7 +483,7 @@ def test_ordinary_relaunch_ends_the_override_and_uses_the_saved_subscription(mig
     r = migrated
     walled_now(monkeypatch)
     seat = down_on(r, 'first')
-    cli.select(r.ship, seat, ['pool=second'])
+    cli.select(r.ship, seat, ['pool=second'], departure='limit')
     seat = Seat(r.ship, r.ship.seat('worker'), r.tmux)
     seat.up(resume=False, pool='first', pool_once=True)
     assert seat.launched().pool == 'first'

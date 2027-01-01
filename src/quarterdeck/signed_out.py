@@ -261,7 +261,7 @@ def settle(seat) -> None:
         _save(seat, kept)
 
 
-def remembered(seat) -> tuple[str, ...]:
+def remembered(seat, *, strict=False) -> tuple[str, ...]:
     """The subscriptions the seat names that it was observed signed out on and that are not proved signed in again,
     in its declared order. A seat in a session a human owns remembers none."""
     if getattr(getattr(seat, 'session', None), 'human', False):
@@ -269,6 +269,8 @@ def remembered(seat) -> tuple[str, ...]:
     try:
         pools = _load(seat)
     except Unreadable:
+        if strict:
+            raise
         return ()  # the signed-out move holds on it (kept); the status line names it
     if not pools:
         return ()
@@ -341,3 +343,30 @@ def line(seat) -> str | None:
         # A subscription passed over until he signs in is named, wherever the seat works (law: nothing-waits-silently).
         return f"{seat.name}: {', '.join(names)} signed out, passed over; needs the human to sign in"
     return None
+
+
+def departure(seat):
+    """Retain the exact observation through settlement, without reading any file contents."""
+    launch = seat.launched()
+    entry = _load(seat).get(launch.pool)
+    if (entry and entry['launch'] == launch.at and not entry.get('cleared')
+            and not _changed(seat, launch.pool, entry)):
+        return dict(source=launch.pool, launch=launch.at, identity=entry.get('identity'))
+
+
+def valid_observation(value):
+    if not isinstance(value, dict) or set(value) != {'source', 'launch', 'identity'}:
+        return False
+    file = value['identity']
+    return (all(isinstance(value[k], str) and value[k] for k in ('source', 'launch'))
+            and (file in (None, 'none', 'missing') or
+                 isinstance(file, list) and len(file) == 5 and all(type(n) is int for n in file)))
+
+
+def restored(seat, observation):
+    """A missing alert, missing file, or a change to an unrelated subscription proves nothing."""
+    source = observation['source']
+    if source not in seat.spec.pools or source in remembered(seat, strict=True):
+        return False
+    now = identity(_pool(seat, source))
+    return isinstance(now, list) and observation['identity'] is not UNKNOWN and now != observation['identity']

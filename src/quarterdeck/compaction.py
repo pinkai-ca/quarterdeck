@@ -3053,8 +3053,17 @@ def tick(seat, *, store=None):
                                 raise FreshPreflight(str(error)) from error
                             # No controller records a destination. The scope is this act's, and it unwinds with
                             # the block.
-                            with seat._scoped_destination(resume=False):
-                                seat._relaunch_down()
+                            from . import subscription_break
+                            returning = subscription_break.home(seat)
+                            if returning:
+                                with subscription_break.fresh_return(seat, returning) as pool:
+                                    selected = seat.declaration.for_pool(pool)
+                                    seat._accept_pool(selected, seat.ship.pool(pool))
+                                    with seat._scoped_destination(resume=False, pool=pool, harness=selected.harness):
+                                        seat._relaunch_down()
+                            else:
+                                with seat._scoped_destination(resume=False):
+                                    seat._relaunch_down()
                         except FreshPreflight as error:
                             if getattr(seat, '_retirement_attempted', False):
                                 raise
@@ -3063,7 +3072,11 @@ def tick(seat, *, store=None):
                             return
                         if refused_relaunch := seat.relaunch_refused():
                             raise ShipError(refused_relaunch)
-                        seat._up(resume=False)
+                        if returning:
+                            with seat._starting_on(pool):
+                                seat._up(resume=False)
+                        else:
+                            seat._up(resume=False)
                 finally:
                     seat.bound_handoff = None
                 settled = settle_use(seat, use, 'done')
