@@ -4202,7 +4202,8 @@ _COUNTED_ROW_REASONS = {
 
 
 def _counted_projection(record, snapshot, reader, state, earlier, since, restart=None):
-    """For the automatic counted decision alone (refresh_handoff_turn with EARLIER, earlier_launches.Proof): the
+    """For the automatic counted decision and the explicit counted route (refresh_handoff_turn with EARLIER,
+    earlier_launches.Proof; handoff_refresh._earlier_route): the
     reader's own background projection recomputed on SNAPSHOT, the disposable one whose placed Remote Control rows the
     turn's proof replaced (or the record's own where it placed none), on a reading of its own that is never kept or
     shown, with the earlier launches' own unfinished work positively proved (_Reader._counted_owned). Returns
@@ -4222,8 +4223,11 @@ def _counted_projection(record, snapshot, reader, state, earlier, since, restart
     return mark
 
 
-def _counted_execution_refusal(view, snapshot, state, launch):
-    """Explain the first failed check on the separate reading of the posting turn."""
+def _counted_execution_refusal(view, snapshot, state, launch, set_aside=None):
+    """Explain the first failed check on the separate reading of the posting turn. SET_ASIDE, given on the explicit
+    counted route with the earlier launches' proof alone (refresh_handoff_turn), is a function of the full reading that
+    sets aside the tools its counted projection proved the seat's own unfinished background work, as the automatic
+    route does; every check above runs on the full reading first, and only the rest is judged as counted background."""
     observed = view.state(read_history_note=True)
     if not view.tools_known:
         return 'the ship cannot classify all tool activity, so it cannot rule out unfinished foreground work'
@@ -4243,6 +4247,18 @@ def _counted_execution_refusal(view, snapshot, state, launch):
         return 'the two readings disagree about which tools are active'
     if observed.queue_error != state.queue_error or observed.queued != state.queued:
         return 'the two readings disagree about what is waiting in the queue'
+    if set_aside is not None and (observed.pending_tools != () or observed.active_tools):
+        # The full reading must be exactly the reader's own background projection (counted_background's own gate)
+        # before anything is set aside; the rest, with the same proved tools, is then judged exactly as before.
+        if getattr(observed, '_refresh_background', None) != observed.active_tools:
+            return "the ship cannot prove that the remaining tools are this seat's own background work"
+        rest, why = set_aside(observed)
+        if why is not None:
+            return why
+        if ((rest.pending_tools != () or rest.active_tools)
+                and not ClaudeHarness.counted_background(rest, launch, proved_tools=rest.active_tools)):
+            return "the ship cannot prove that the remaining tools are this seat's own background work"
+        return None
     if ((observed.pending_tools != () or observed.active_tools)
             and not ClaudeHarness.counted_background(observed, launch)):
         return "the ship cannot prove that the remaining tools are this seat's own background work"
@@ -7351,7 +7367,8 @@ class ClaudeHarness(Harness):
 
     @staticmethod
     def counted_set_aside(state, counted, registered_call_at):
-        """For the automatic counted decision alone: STATE with the tools its counted projection (_counted_projection,
+        """For the automatic counted decision, and the explicit counted route under the same conditions
+        (handoff_refresh._earlier_route): STATE with the tools its counted projection (_counted_projection,
         COUNTED) proved the seat's own unfinished background work set aside, its pending tools then the rest's names;
         (state, None), or (state, why not). The watch whose call is REGISTERED_CALL_AT is never set aside. A tool of
         one form both owned and not (two shells of one start) is ambiguous and holds."""
@@ -7421,9 +7438,11 @@ class ClaudeHarness(Harness):
     @staticmethod
     def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest,
                              ordinary_input_unknown=False, allow_remote=False, counted_reply=False,
-                             self_turn=None, asked_at=None, earlier=None, restart=None):
+                             self_turn=None, asked_at=None, earlier=None, restart=None, counted_aside=None):
         """A human-owned seat's handoff and report must fall in its own linked native turn. RESTART: the machine
-        restart's settled notices STATE was read with, given with EARLIER alone (claude_restart.settle)."""
+        restart's settled notices STATE was read with, given with EARLIER alone (claude_restart.settle). COUNTED_ASIDE,
+        given with EARLIER on the explicit counted route alone (handoff_refresh._counted_aside), sets aside in the
+        counted execution reading the tools the counted projection proves the seat's own unfinished background work."""
         since = datetime.fromisoformat(launch.at)
         report_at = report.at if self_turn is None else asked_at
         if launch.version != LINKED_VERSION or not since <= order.at <= handoff.at < report_at:
@@ -7432,8 +7451,8 @@ class ClaudeHarness(Harness):
             snapshot = claude_record.parse(record)
             reader = _Reader.for_snapshot(record, snapshot)
             if self_turn is None:
-                # The proof is passed only where the automatic counted decision has one: every other call keeps its
-                # exact positional form.
+                # The proof is passed only where the automatic counted decision or the explicit counted route has one
+                # (handoff_refresh._earlier_route): every other call keeps its exact positional form.
                 counted = {'earlier': earlier} if earlier is not None else {}
                 root = _refresh_request_root(snapshot, record, since, handoff.at, matches_request, delivery, reader,
                                              **counted)
@@ -7490,7 +7509,17 @@ class ClaudeHarness(Harness):
                 if getattr(state, 'error_hold', None):
                     return 'the ship cannot identify the error in the handoff turn', ()
                 view = _MarkedReadExecution(record, projected or snapshot, binding=reader.binding)
-                why = _counted_execution_refusal(view, snapshot, state, launch)
+                set_aside = None
+                if earlier is not None and counted_aside is not None:
+                    # The same counted projection and set-aside the automatic route makes, on this same disposable
+                    # snapshot; the reading it is applied to must agree with the check's own STATE on its tools.
+                    counted = _counted_projection(record, projected or snapshot, reader, state, earlier, since)
+
+                    def set_aside(observed):
+                        if observed.active_tools != state.active_tools:
+                            return observed, 'the two readings disagree about which tools are active'
+                        return counted_aside(reader.background, observed, counted)
+                why = _counted_execution_refusal(view, snapshot, state, launch, set_aside)
                 if why is not None:
                     return why, ()
                 return None, positions

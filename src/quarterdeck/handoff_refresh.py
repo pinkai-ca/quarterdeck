@@ -1259,30 +1259,9 @@ def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handof
     lifted. Without that projection the tools stay as they are."""
     from . import idle, inbox_watch
 
-    registration = inbox_watch.unoffered_registration(seat, launch)
-    if registration is None:
-        return 'its post-report inbox watch has no proved unoffered registration on this launch'
-    binding_dir = getattr(seat.harness, 'inbox_watch_binding_dir', None)
-    if callable(binding_dir):
-        folder = binding_dir(record) if record is not None else None
-        found = ('doubt' if folder is None else
-                 seat.harness.inbox_watch_binding_state(folder / f"{registration['generation']}.json", registration)[0])
-        if found not in ('absent', 'proved'):
-            return "its post-report inbox watch's saved binding cannot be read as this call's"
-        if found == 'proved' and seat.harness.inbox_watch_retained(record, registration) != task.call:
-            return 'its post-report inbox watch cannot be told apart from another watch call'
-    registered = datetime.fromisoformat(registration['watch'].split()[1])
-    ended_of = getattr(seat.harness, 'inbox_watch_ended', None)
-    ended = ended_of(record) if callable(ended_of) and record is not None else frozenset()
-    aside = frozenset()
-    if earlier is not None:
-        from . import earlier_launches
-        aside = earlier_launches.calls_set_aside(background.watch_inventory(), earlier)
-        ended = ended | aside
-    binding = background.watch_acknowledgement(datetime.fromisoformat(launch.at), registered, registration['previous'],
-                                               ended)
-    if binding is None or binding['call'] != task.call:
-        return "its post-report inbox watch does not have this launch's exact acknowledgement"
+    registration, binding, aside, why = _registered_binding(seat, launch, background, record, earlier, call=task.call)
+    if why is not None:
+        return why
     if earlier is not None and len(state.active_tools) != 1:
         set_aside = getattr(seat.harness, 'counted_set_aside', None)
         if not callable(set_aside):
@@ -1313,6 +1292,95 @@ def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handof
     if inbox_watch.unoffered_registration(seat, launch) != registration:
         return 'its post-report inbox watch changed or was offered a delivery'
     return None
+
+
+def _registered_binding(seat, launch, background, record, earlier, *, call=None):
+    """(registration, binding, aside, why): the seat's one unoffered inbox watch registration on LAUNCH, its saved
+    binding where one is kept, and that registration's exact native acknowledgement on this launch
+    (watch_acknowledgement), with the earlier launches' watch calls set aside as rivals where EARLIER is given
+    (earlier_launches.calls_set_aside, ASIDE). CALL, where the caller already holds the acknowledged call, must be that
+    call, checked in the order the watch rest always has; without it the acknowledgement names the call and the saved
+    binding is checked against it. WHY names the first part not proved, in the watch rest's own words; None else."""
+    from . import inbox_watch
+    registration = inbox_watch.unoffered_registration(seat, launch)
+    if registration is None:
+        return (None, None, frozenset(),
+                'its post-report inbox watch has no proved unoffered registration on this launch')
+    found = None
+    binding_dir = getattr(seat.harness, 'inbox_watch_binding_dir', None)
+    if callable(binding_dir):
+        folder = binding_dir(record) if record is not None else None
+        found = ('doubt' if folder is None else
+                 seat.harness.inbox_watch_binding_state(folder / f"{registration['generation']}.json", registration)[0])
+        if found not in ('absent', 'proved'):
+            return (registration, None, frozenset(),
+                    "its post-report inbox watch's saved binding cannot be read as this call's")
+        if found == 'proved' and call is not None and seat.harness.inbox_watch_retained(record, registration) != call:
+            return (registration, None, frozenset(),
+                    'its post-report inbox watch cannot be told apart from another watch call')
+    registered = datetime.fromisoformat(registration['watch'].split()[1])
+    ended_of = getattr(seat.harness, 'inbox_watch_ended', None)
+    ended = ended_of(record) if callable(ended_of) and record is not None else frozenset()
+    aside = frozenset()
+    if earlier is not None:
+        from . import earlier_launches
+        aside = earlier_launches.calls_set_aside(background.watch_inventory(), earlier)
+        ended = ended | aside
+    binding = background.watch_acknowledgement(datetime.fromisoformat(launch.at), registered, registration['previous'],
+                                               ended)
+    if binding is None or call is not None and binding['call'] != call:
+        return (registration, None, aside,
+                "its post-report inbox watch does not have this launch's exact acknowledgement")
+    if (found == 'proved' and call is None
+            and seat.harness.inbox_watch_retained(record, registration) != binding['call']):
+        return registration, None, aside, 'its post-report inbox watch cannot be told apart from another watch call'
+    return registration, binding, aside, None
+
+
+def _counted_aside(seat, launch, record, earlier, kept, registration):
+    """The explicit counted route's set-aside, for the adapter's counted execution reading (refresh_handoff_turn with
+    counted_reply and EARLIER): exactly the automatic route's (_refresh_watch_rest), on the same exact registered watch
+    binding (_registered_binding), and the registered watch is never set aside (counted_set_aside). Returns a function
+    of (background, state, counted), the adapter's counted projection: (state with the proved own tools set aside,
+    None), or (state, why). What it set aside is appended to KEPT, for the execution recheck (acting.counted_aside).
+    The registration must be REGISTRATION, the one the earlier launches' proof was made on."""
+    def aside(background, state, counted):
+        found, binding, _, why = _registered_binding(seat, launch, background, record, earlier)
+        if why is not None:
+            return state, why
+        if found != registration:
+            return state, 'its post-report inbox watch changed or was offered a delivery'
+        set_aside = getattr(seat.harness, 'counted_set_aside', None)
+        if not callable(set_aside):
+            return state, "its remaining tools are not proved to be this seat's own background work"
+        rest, why = set_aside(state, counted, datetime.fromisoformat(binding['called_at']))
+        if why is not None:
+            return state, why
+        removed = list(state.active_tools)
+        for tool in rest.active_tools:
+            removed.remove(tool)
+        kept.append(tuple(removed))
+        return rest, None
+    return aside
+
+
+def _earlier_route(seat, order, report, *, automatic, acting, requested, explicit, posted, standalone, threshold,
+                   measured_human) -> bool:
+    """The routes on which a person's seat's earlier launches' own unfinished background work may be set aside
+    (earlier_launches), both under exactly the same positive conditions: the ship's own counted request (its exact
+    counted text, re nothing) to a person's measured seat, answered by its one report to the ship, neither a threshold
+    nor a self release, and no systems request. The routes: the ship's own automatic counted decision, on the count it
+    asked for by itself (no act, no explicit handoff); and the explicit counted fresh start on the seat's counted
+    posting of that handoff (qd refresh on the request, or qd fresh, the approval route among them), whose act names
+    exactly that handoff. Nothing else."""
+    if (standalone or threshold or not measured_human or not seat.session.human or requested is not None
+            or report is None or report.to != post.SHIP or order.re is not None
+            or (order.sender, order.body) != (post.SHIP, request_text(True))):
+        return False
+    if automatic:
+        return acting is None and explicit is None
+    return (acting is not None and posted is True and explicit is not None
+            and explicit == getattr(acting, 'handoff', None))
 
 
 def _fallback_refusal(ordinary: str | None, fallback: str) -> str:
@@ -1526,7 +1594,8 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
     whose own relaunch intent and request (lifecycle_hold) do not count against it. The act's evidence list
     receives the exact Remote Control rows if this check used that permission. ``automatic`` is set by the ship's own
-    refresh act alone, on the count it asked for by itself (_claimed_act): only there may a person's seat's earlier
+    refresh act alone, on the count it asked for by itself (_claimed_act): there, and on the explicit counted fresh
+    start on the seat's counted posting under the same conditions (_earlier_route), may a person's seat's earlier
     launches' own unfinished background work be set aside (earlier_launches)."""
     _section('intent')  # the timed sections of this check (_Steps.INNER): a monotonic read each, nothing else
     if acting is not None:
@@ -1944,6 +2013,7 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     return None, why
                 ordinary_refusal = why
             remote_events = ((), ())
+            counted_aside = []  # what the explicit counted route's set-aside set aside (_counted_aside), if it ran
             if ordinary_refusal is not None:
                 from . import input_receipt
 
@@ -1969,13 +2039,13 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                         return input_receipt.same_input(text, forms)
 
                 earlier = None
-                if (automatic and acting is None and requested is None and explicit is None and not standalone
-                        and not threshold and measured_human and seat.session.human and report is not None
-                        and report.to == post.SHIP and order.re is None
-                        and (order.sender, order.body) == (post.SHIP, request_text(True))):
-                    # The automatic counted decision alone, on the ship's own request to a person's seat and the count
-                    # it asked for by itself: the earlier launches' own unfinished background work may be set aside,
-                    # ended or not, where the order of launches and one live watch are proved (earlier_launches).
+                if _earlier_route(seat, order, report, automatic=automatic, acting=acting, requested=requested,
+                                  explicit=explicit, posted=posted, standalone=standalone, threshold=threshold,
+                                  measured_human=measured_human):
+                    # The automatic counted decision, or the explicit counted fresh start on the seat's counted posting,
+                    # on the ship's own request to a person's seat (_earlier_route): the earlier launches' own
+                    # unfinished background work may be set aside, ended or not, where the order of launches and one
+                    # live watch are proved (earlier_launches).
                     from . import earlier_launches, inbox_watch
                     registration = inbox_watch.unoffered_registration(seat, launched)
                     registered = (None if registration is None else
@@ -1992,6 +2062,9 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                     options['earlier'] = earlier
                     if restart is not None:
                         options['restart'] = restart.pairs
+                    if options.get('counted_reply'):
+                        options['counted_aside'] = _counted_aside(seat, launched, record, earlier, counted_aside,
+                                                                  registration)
                 if standalone:
                     options.update(self_turn=selected[2]['turn'], asked_at=report_at)
                 why, remote_events = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
@@ -2000,6 +2073,10 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                                                 allow_remote=acting is None or posted, **options)
                 if why is not None:
                     return None, _fallback_refusal(ordinary_refusal, why)
+                if counted_aside and inbox_watch.unoffered_registration(seat, launched) != registration:
+                    # The explicit counted route's set-aside stands only on the registration its proof was made on.
+                    return None, _fallback_refusal(ordinary_refusal,
+                                                   'its post-report inbox watch changed or was offered a delivery')
                 if ordinary_input_unknown and not any(remote_events):
                     return None, INPUT_UNPROVED
                 if not standalone and (why := _handoff_origin(service.runtime, seat, launched, store, order, handoff)):
@@ -2010,6 +2087,9 @@ def _check(service, seat, order_id, store, *, own, acting, evidence, explicit, s
                 # An idle projection may remove one registered watch. Compare
                 # it only with tools proved by this full check.
                 acting.proved_tools = state.active_tools
+                # The explicit counted route's set-aside, proved just now on the same reading (_counted_aside): the
+                # execution recheck sets aside exactly these tools and no others (counted_reply.independent_hold).
+                acting.counted_aside = counted_aside[-1] if counted_aside else ()
                 if getattr(acting, 'remote_events', remote_events) != remote_events:
                     return None, 'its Remote Control evidence changed before retirement'
                 acting.remote_events = remote_events

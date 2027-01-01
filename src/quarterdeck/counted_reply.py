@@ -4,6 +4,7 @@ The publication proves the posting process. The caller's proof only says who
 may ask. Neither replaces the last-turn proof in handoff_refresh.check.
 """
 
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -431,11 +432,13 @@ def refresh_act(service, data, seat, order_id):
 BACKGROUND_UNPROVED = 'its remaining tools are not proved to be its own background work'
 
 
-def independent_hold(seat, state, *, proved_tools=None):
+def independent_hold(seat, state, *, proved_tools=None, aside=()):
     """A counted decision may lose waiting input and the seat's own background tasks.
 
     The service also sees an idle projection with registered watches removed.
     Only the unprojected reading in the counted check grants the exception.
+    ASIDE, the explicit counted route's set-aside its full check just proved (acting.counted_aside): exactly those
+    tools leave both this reading and the proved tools, each present in both, and the rest is judged as before.
     """
     from . import idle
     if state.failure is not None or getattr(state, 'error_hold', None):
@@ -448,6 +451,21 @@ def independent_hold(seat, state, *, proved_tools=None):
     if not held and state.pending_tools == () and not state.active_tools:
         return None
     allows = getattr(seat.harness, 'counted_background', None)
+    if aside:
+        rest, proved = list(state.active_tools), list(proved_tools or ())
+        try:
+            for tool in aside:
+                rest.remove(tool)
+                proved.remove(tool)
+        except ValueError:
+            return BACKGROUND_UNPROVED  # a tool set aside is missing from this reading or from the proved ones
+        if state.pending_tools is not None and state.pending_tools != tuple(tool.name for tool in state.active_tools):
+            return BACKGROUND_UNPROVED
+        state = replace(state, active_tools=tuple(rest),
+                        pending_tools=None if state.pending_tools is None else tuple(tool.name for tool in rest))
+        proved_tools = tuple(proved)
+        if not held and state.pending_tools == () and not state.active_tools:
+            return None
     if allows is not None and allows(state, seat.launched(), proved_tools=proved_tools):
         return None
     return BACKGROUND_UNPROVED if allows is not None else held or BACKGROUND_UNPROVED

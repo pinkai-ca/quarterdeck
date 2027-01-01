@@ -3790,7 +3790,8 @@ class Service:
                     from . import counted_reply
                     if hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown', 'tools-pending',
                                           'tools-unknown', 'input-unknown') and state is not None:
-                        if not counted_reply.independent_hold(seat, state, proved_tools=acting.proved_tools):
+                        if not counted_reply.independent_hold(seat, state, proved_tools=acting.proved_tools,
+                                                              aside=getattr(acting, 'counted_aside', ())):
                             hold = None
                 elif hold is not None and hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown'):
                     hold = idle.check(state, explicit=True, ignore_waiting=True)
