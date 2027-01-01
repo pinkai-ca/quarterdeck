@@ -80,6 +80,15 @@ def measured(seconds, call=CALL, task=TASK):
             transcript(seconds + .02, call, task), forms.row('system', seconds + 1, forms.NEW, subtype='turn_duration')]
 
 
+def next_turn(seconds):
+    """A normal completed turn after the notice (a typed prompt after its last dequeue, the answer, the turn's end):
+    on the live record it is what settles the notice's content-less queued item."""
+    answer = forms.row('assistant', seconds + 1, forms.NEW, message=dict(
+        role='assistant', stop_reason='end_turn', content=[dict(type='text', text='Synthetic next answer.')]))
+    return [forms.typed(seconds, 'prompt-next', 'Synthetic next input.'), answer,
+            forms.row('system', seconds + 2, forms.NEW, subtype='turn_duration')]
+
+
 def data_flow(call=CALL):
     """An undated data-flow-records row naming the call, as the live records carry after the cut: it places nothing."""
     return dict(type='data-flow-records', records=[dict(tool_use_id=call)])
@@ -124,7 +133,7 @@ def world(person, monkeypatch, *, before=None, after=None, boot=True, oldest=Fal
     journal.write_text('\n'.join(lines) + '\n')
     history = earlier_launches._history(person.seat.trusted)
     monkeypatch.setattr(earlier_launches, 'boot_time', lambda: booted if boot else None)
-    append(person, *([*stopped(1), data_flow()] if after is None else after))
+    append(person, *([*stopped(1), data_flow(), *next_turn(5)] if after is None else after))
     return launch, history, booted
 
 
@@ -184,7 +193,7 @@ def test_an_earlier_resumed_launchs_notice_inside_the_prefix_settles_with_the_la
     before = [*shell(-12000, OLD_CALL, OLD_TASK), *killed(-11990, OLD_CALL, OLD_TASK),
               *stopped(-7000, OLD_CALL, OLD_TASK), *task_stop(-6990, OLD_TASK), *shell(-3600), *killed(-3590)]
     launch, _, _ = world(person, monkeypatch, before=before, oldest=True,
-                         after=[*stopped(1), data_flow(), data_flow(OLD_CALL)])
+                         after=[*stopped(1), data_flow(), data_flow(OLD_CALL), *next_turn(5)])
     found = settle(person, launch)
     assert found is not None and found.pairs == frozenset({(0, OLD_CALL), (1, CALL)})
     settled, _ = claude_restart.settled_read(person.seat.harness, person.record, found)
@@ -247,6 +256,20 @@ def test_a_record_that_moves_after_the_proof_settles_nothing(person, monkeypatch
     append(person, forms.row('system', 30, forms.NEW, subtype='turn_duration'))
     assert not claude_restart.unchanged(person.record, launch, found)
     assert claude_restart.settled_read(person.seat.harness, person.record, found) is None
+
+
+def test_without_a_turn_after_the_notice_its_unrecorded_input_still_holds(person, monkeypatch):  # noqa: F811
+    """The shape one legacy record shows: no normal turn follows the notice, so the content-less queued item the
+    notice's queue pair left stays unrecorded input. The settlement clears the notice and its carriers, never that
+    item: the settled reading still holds, and the move reads nothing settled as ready."""
+    published = []
+    launch, _, _ = world(person, monkeypatch, after=[*stopped(1), data_flow()])
+    found = settle(person, launch)
+    assert found is not None and found.pairs == frozenset({(0, CALL)})
+    settled, _ = claude_restart.settled_read(person.seat.harness, person.record, found)
+    assert settled.queue_error is None and claude.UNRECORDED in settled.queued and settled.unrecorded_hold
+    moved = idle.reading(move_seat(person, monkeypatch, published), _inbox_move_requested=True)
+    assert moved.hold is not None
 
 
 def test_a_settled_notices_own_carriers_leave_the_queue_and_nothing_else_does():
