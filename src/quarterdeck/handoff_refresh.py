@@ -1370,8 +1370,8 @@ def _counted_route(seat, order, report, *, automatic, acting, requested, explici
     counted request (its exact counted text, re nothing) to a person's seat, answered by its one report to the ship,
     neither a threshold nor a self release, and no systems request. The routes: the ship's own automatic counted
     decision, on the count it asked for by itself (no act, no explicit handoff); and the explicit counted fresh start on
-    the seat's counted posting of that handoff (qd refresh on the request, or qd fresh, the approval route among them),
-    whose act names exactly that handoff. Nothing else. A machine restart's stopped notice may be settled on either
+    the seat's counted posting of that handoff (qd refresh on the request, or qd fresh), whose act names exactly that
+    handoff. Nothing else. A machine restart's stopped notice may be settled on either
     (idle.restart_settled); the earlier launches' proof also needs the measured seat (_earlier_route)."""
     if (standalone or threshold or not seat.session.human or requested is not None
             or report is None or report.to != post.SHIP or order.re is not None
