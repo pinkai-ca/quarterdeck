@@ -439,8 +439,7 @@ def start(ship: Ship, qd: Path | None = None, *, expected: dict | None = None,
     if startup_token:
         environment['QD_COPY_START'] = startup_token
     command = [str(qd or qd_bin() / 'qd'), '--ship', str(ship.folder), 'service']
-    scope, reason = scoped(ship, environment)
-    environment[SCOPE_ATTEMPT] = scope_unit(scope) if scope else 'caller'
+    scope, reason = _service_placement(ship, environment)
     with (log_dir / 'service.out').open('ab') as out:
         process = subprocess.Popen(
             [*scope, *command],
@@ -474,14 +473,21 @@ def start(ship: Ship, qd: Path | None = None, *, expected: dict | None = None,
                         f'see {log_dir / "service.out"}')
     where = f"in its own scope {scope_unit(scope)}" if scope else f"in the caller's scope: {reason}"
     if scope:
-        where += f" · {reason or weight_proof(process.pid)}"
+        if CPU_PROPERTY in scope:
+            where += f" · {weight_proof(process.pid)}"
+        if reason:
+            where += f" · {reason}"
     return (f"service started · pid {process.pid} · heartbeat {heartbeat_path(ship.runtime).relative_to(ship.folder)}"
             f" · {where}")
 
 
 SCOPE_PROGRAM = 'systemd-run'
 SERVICE_CPU_WEIGHT = 1000  # ten shares to an ordinary sibling's one, only while they contend
+CPU_PROPERTY = f'--property=CPUWeight={SERVICE_CPU_WEIGHT}'
+MEMORY_LOW = 'MemoryLow=8G'
+MEMORY_PROPERTY = f'--property={MEMORY_LOW}'
 SCOPE_ATTEMPT = 'QD_SERVICE_SCOPE_ATTEMPT'
+MEMORY_ATTEMPT = 'QD_SERVICE_MEMORY_ATTEMPT'
 _scoped_console = False
 TEST_RUN_RECORDS = 'TESTRUN_SERVICE_RECORDS'  # tests/testrunner/services.py: a test run's folder of the services it started
 
@@ -536,6 +542,52 @@ def weight_proof(pid: int) -> str:
     return f'CPUWeight={SERVICE_CPU_WEIGHT} requested, effective weight unknown'
 
 
+def memory_low(runtime: Path) -> int | None:
+    """Read bytes from the current lock owner's private scope. A zero is a real reading."""
+    path = lock_path(runtime)
+    owner = lock_holders.reading(path)
+    if not owner or not owner[0] or owner[1] is None:
+        return None
+    folder = service_scope(owner[1])
+    if folder is None:
+        return None
+    try:
+        value = int((folder / 'memory.low').read_text())
+    except (OSError, ValueError):
+        return None
+    return value if value >= 0 and lock_holders.reading(path) == owner else None
+
+
+def _app_memory(ship: Ship, environment: dict[str, str]) -> bool | None:
+    """A user manager restart loses the runtime property. Keep tests off the host slice even after an env reset."""
+    from .keyfile import in_test_scratch
+    if os.environ.get(TEST_RUN_RECORDS) or in_test_scratch(ship.folder):
+        return None
+    try:
+        result = subprocess.run(['systemctl', '--user', 'set-property', '--runtime', 'app.slice', MEMORY_LOW],
+                                env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _service_placement(ship: Ship, environment: dict[str, str]) -> tuple[list[str], str | None]:
+    """Both launchers make one attempt per start. Name all missing levels in one log event."""
+    app = _app_memory(ship, environment)
+    scope, reason = scoped(ship, environment)
+    protected = MEMORY_PROPERTY in scope
+    if app is False or not protected:
+        try:
+            append_log(ship.runtime, 'service-memory-low-unavailable', requested=MEMORY_LOW,
+                       app_slice=app, service_scope=protected)
+        except OSError:
+            pass  # a failed warning must not prevent startup
+    environment[SCOPE_ATTEMPT] = scope_unit(scope) if scope else 'caller'
+    environment[MEMORY_ATTEMPT] = '1'
+    return scope, reason
+
+
 def enter_service_scope(ship: Ship) -> None:
     """A foreground console or an older sync parent has not requested priority. Exec once before bootstrap,
     preserving the PID, the installer's parentage and startup token. A failed probe never loops."""
@@ -543,9 +595,12 @@ def enter_service_scope(ship: Ship) -> None:
 
     global _scoped_console
     attempted = os.environ.pop(SCOPE_ATTEMPT, None)
+    # A CPU-only installer also sets SCOPE_ATTEMPT. Its first sync into this copy needs a new scope.
+    placed = os.environ.pop(MEMORY_ATTEMPT, None)
     if attempted:
         _scoped_console = attempted != 'caller'
-        return
+        if placed:
+            return
     # Only a real console script can be re-executed. Never replay a host embedding the console.
     if Path(sys.argv[0]).name != 'qd' or sys.argv[0] not in sys.orig_argv[1:]:
         return
@@ -553,12 +608,13 @@ def enter_service_scope(ship: Ship) -> None:
     options = sys.orig_argv[1:script]
     if '-c' in options or '-m' in options:
         return
-    scope, reason = scoped(ship, dict(os.environ))
+    environment = dict(os.environ)
+    scope, reason = _service_placement(ship, environment)
     if reason:
         print(f'qd service: {reason}', file=sys.stderr, flush=True)
     if scope:
         os.execve(scope[0], [*scope, sys.executable, *options, sys.argv[0], '--ship', str(ship.folder), 'service'],
-                  {**os.environ, SCOPE_ATTEMPT: scope_unit(scope)})
+                  environment)
 
 
 def scoped(ship: Ship, environment: dict[str, str], *, kind: str = 'service',
@@ -569,7 +625,7 @@ def scoped(ship: Ship, environment: dict[str, str], *, kind: str = 'service',
 
     ``kind`` names what starts there: 'service', or 'tmux-server' for the ship's own terminal server, whose unit
     (qd-tmux-server-*) the stop's service pattern never matches, or 'lifetime' for a timer. Only the service
-    asks for CPU shares. The reason names any fallback, including a scope without the weight. ``run`` runs the probe."""
+    asks for CPU shares and memory protection. The reason names any fallback. ``run`` runs the probe."""
     import re
     import secrets
     import shutil
@@ -582,24 +638,33 @@ def scoped(ship: Ship, environment: dict[str, str], *, kind: str = 'service',
     what = 'tmux server' if kind == 'tmux-server' else kind
     words = [program, '--user', '--scope', '--quiet', '--collect', '--expand-environment=no',
              f'--description=qd {what} of {ship.name}']
-    # Probe the exact property before launching anything long lived. An older manager may still provide
-    # the independent scope without weights. Never retry a real service launch.
-    weight = [f'--property=CPUWeight={SERVICE_CPU_WEIGHT}'] if kind == 'service' else []
-    fallback = None
-    while True:
+
+    def rejected(properties):
         probe_unit = f'qd-probe-{name}-{secrets.token_hex(4)}.scope'
-        try:
-            probe = run([*words, *weight, f'--unit={probe_unit}', '--', 'true'],
-                        env=environment, capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            return [], f"{SCOPE_PROGRAM} --user did not answer ({type(error).__name__})"
-        if not probe.returncode:
-            return [*words, *weight, f'--unit={unit}', '--'], fallback
-        reason = ' '.join(probe.stderr.split())[:160] or f'exit {probe.returncode}'
-        if not weight:
+        probe = run([*words, *properties, f'--unit={probe_unit}', '--', 'true'],
+                    env=environment, capture_output=True, text=True, timeout=10)
+        if probe.returncode:
+            return ' '.join(probe.stderr.split())[:160] or f'exit {probe.returncode}'
+        return None
+
+    # Prove CPU priority first so a rejected memory request cannot cost the service its shares.
+    # Only short probes retry. The real command gets the exact properties of a successful probe.
+    properties, warnings = [], []
+    try:
+        if kind == 'service':
+            for prop in (CPU_PROPERTY, MEMORY_PROPERTY):
+                if reason := rejected([*properties, prop]):
+                    warnings.append(f"{prop.removeprefix('--property=')} unavailable ({reason})")
+                else:
+                    properties.append(prop)
+        if not properties and (reason := rejected([])):
             return [], f"{SCOPE_PROGRAM} --user cannot reach the user's service manager ({reason})"
-        fallback = f'CPUWeight={SERVICE_CPU_WEIGHT} unavailable ({reason})'
-        weight = []
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+        reason = f"{SCOPE_PROGRAM} --user did not answer ({type(error).__name__})"
+        if not properties:
+            return [], reason
+        warnings.append(f'{MEMORY_LOW} unavailable ({reason})')
+    return [*words, *properties, f'--unit={unit}', '--'], ' · '.join(warnings) or None
 
 
 def recorded_owner(runtime: Path, left: dict[int, str]) -> tuple[int, str] | None:

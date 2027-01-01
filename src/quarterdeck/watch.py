@@ -519,7 +519,8 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
                          if (paying := ship.pools.get(row.pool)) is not None and paying.paid_by_key
                          for pool in ship.seats[row.name].pools} - active_pools
     usage = [row for row in headline_readings(ship) if row['pool'] not in unused_alternates or row.get('complete')]
-    data = {"service": reported_service(ship), "seats": seat_rows,
+    data = {"service": reported_service(ship), "service_memory_low": service.memory_low(ship.runtime),
+            "seats": seat_rows,
             "programs": programs, "programs_error": program_error,
             "check_outcomes": outcomes[0], "check_outcome_errors": outcomes[1],
             "open_orders": [open_order(m) for m in store.all() if m.kind == "order" and store.is_open(m)],
@@ -590,6 +591,9 @@ def render_table(data: dict) -> list[str]:
     from .harness import claude_extra_usage as extra_usage
     state = data["service"]
     head = f"service {state}" + ("; qd up restarts it" if state == "down" else "")
+    if 'service_memory_low' in data and state not in ('down', 'at rest'):
+        low = data['service_memory_low']
+        head += ' · memory.low ' + (f'{low} bytes' if low is not None else 'unknown')
     from . import file_watch
     from .headlines import details
     facts = data.get("facts")

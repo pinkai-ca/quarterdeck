@@ -141,7 +141,11 @@ Tmux runs `qd status --line` on its own timer, independent of service and doors.
 
 ### Service priority and shutdown
 
-Each ship starts its service in a transient user scope with `CPUWeight=1000`. This gives the service ten times the CPU share of an ordinary sibling of weight 100 when they contend. Filing, delivery and the accounting worker share it. It guarantees no deadline. The launcher reads back `cpu.weight` for the startup line and names an unknown or different reading. If the manager rejects the property, the launcher tries the ordinary separate scope and explains the fallback. Without a working manager it names the reason and uses the caller’s scope. Only probes can retry.
+Each ship starts its service in a transient user scope with `CPUWeight=1000`. This gives the service ten times the CPU share of an ordinary sibling of weight 100 when they contend. Filing, delivery and the accounting worker share it. It guarantees no deadline. The launcher reads back `cpu.weight` for the startup line and names an unknown or different reading.
+
+At each start the launcher sets `MemoryLow=8G` on the user manager’s `app.slice` for this boot and requests the same property when creating the service scope. This asks the kernel to protect up to 8 GiB of memory in use from reclaim, subject to the parent limits. Detailed `qd status` shows the service scope’s actual `memory.low` in bytes, or `unknown` when it cannot be read. The JSON field is `service_memory_low`, with `null` for an unknown reading.
+
+If either request fails, the launcher records one `service-memory-low-unavailable` event in the service log with the outcome at both levels and continues startup. A rejected memory property leaves the accepted CPU weight in place. Without a working manager the launcher names the reason and uses the caller’s scope. Only probes can retry. Test runs leave the host’s shared slice alone.
 
 A direct `qd service` or the first sync from an earlier launcher enters the scope before service bootstrap, keeping the same PID and installer token. The earlier launcher can only name its initial scope. The replacement scope lasts until empty. No unit file or persistent setting is needed. The [terminal server](seats.md) and lifetime timer request no extra shares.
 

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from quarterdeck import jail_environment as je, servicectl
+import pytest
+
+from quarterdeck import jail_environment as je, keyfile, servicectl, ship as shipmod, watch
 
 
 def stand_in(folder: Path, code: int) -> Path:
@@ -29,6 +32,8 @@ def test_the_scope_is_named_for_the_ship_and_expands_nothing(tmp_path):
     assert 'qd-probe-enter_prise-' in (tmp_path / 'bin' / 'calls').read_text(), 'probed before it is used'
     assert '--property=CPUWeight=1000' in words
     assert '--property=CPUWeight=1000' in (tmp_path / 'bin' / 'calls').read_text()
+    assert '--property=MemoryLow=8G' in words
+    assert '--property=CPUWeight=1000 --property=MemoryLow=8G' in (tmp_path / 'bin' / 'calls').read_text()
 
 
 def test_only_service_asks_for_cpu_shares(tmp_path):
@@ -36,7 +41,9 @@ def test_only_service_asks_for_cpu_shares(tmp_path):
     for kind in ('tmux-server', 'lifetime'):
         words, why = servicectl.scoped(SimpleNamespace(name='x'), {'PATH': str(program.parent)}, kind=kind)
         assert words and why is None and not any('Weight=' in word for word in words)
+        assert '--property=MemoryLow=8G' not in words
     assert 'Weight=' not in (tmp_path / 'bin' / 'calls').read_text()
+    assert 'MemoryLow=' not in (tmp_path / 'bin' / 'calls').read_text()
 
 
 def test_weight_refused_still_requests_its_own_scope_and_reports_the_fallback(tmp_path):
@@ -51,6 +58,7 @@ def test_weight_refused_still_requests_its_own_scope_and_reports_the_fallback(tm
     words, why = servicectl.scoped(SimpleNamespace(name='x'), env, run=probe)
     assert len(probes) == 2 and all(p[-1] == 'true' for p in probes)
     assert '--property=CPUWeight=1000' not in probes[1] and '--property=CPUWeight=1000' not in words
+    assert '--property=MemoryLow=8G' in words
     assert servicectl.scope_unit(words).startswith('qd-service-x-')
     assert why == 'CPUWeight=1000 unavailable (unknown property)'
 
@@ -69,26 +77,140 @@ def test_manager_timeout_falls_back_without_launching_another_probe(tmp_path):
 
 def test_console_started_directly_or_by_an_earlier_installer_enters_once(tmp_path, monkeypatch):
     program = stand_in(tmp_path / 'bin', 0)
-    ship = SimpleNamespace(name='tended', folder=tmp_path)
+    ship = SimpleNamespace(name='tended', folder=tmp_path, runtime=tmp_path / 'runtime')
     command = [str(tmp_path / 'qd'), 'service']
     monkeypatch.setattr(sys, 'argv', command)
     monkeypatch.setattr(sys, 'orig_argv', [sys.executable, '-I', *command])
     monkeypatch.setattr(servicectl, '_scoped_console', False)
     calls = []
     monkeypatch.setattr(os, 'execve', lambda path, argv, env: calls.append((path, argv, env)))
-    for startup in ({}, {'QD_COPY_START': 'generated'}):
+    for startup in ({}, {'QD_COPY_START': 'generated'},
+                    {'QD_COPY_START': 'generated', servicectl.SCOPE_ATTEMPT: 'qd-service-tended-12345678.scope'}):
         calls.clear()
         monkeypatch.setattr(os, 'environ', {'PATH': str(program.parent), **startup})
         servicectl.enter_service_scope(ship)
         [(path, words, env)] = calls
         assert path == str(program) and '--property=CPUWeight=1000' in words
+        assert '--property=MemoryLow=8G' in words
         assert words[-6:] == [sys.executable, '-I', command[0], '--ship', str(tmp_path), 'service']
         assert env.get('QD_COPY_START') == startup.get('QD_COPY_START')
         assert env[servicectl.SCOPE_ATTEMPT] == servicectl.scope_unit(words)
         monkeypatch.setattr(os, 'environ', env)
         servicectl.enter_service_scope(ship)
         assert len(calls) == 1 and servicectl.SCOPE_ATTEMPT not in os.environ
+        assert servicectl.MEMORY_ATTEMPT not in os.environ
         assert servicectl.in_service_scope()
+
+
+@pytest.mark.parametrize('app_ok,scope_ok', [(True, True), (False, True), (True, False), (False, False)])
+def test_each_start_requests_both_levels_and_logs_one_warning_on_refusal(tmp_path, monkeypatch, app_ok, scope_ok):
+    (tmp_path / 'ship.toml').write_text('[ship]\nname="synthetic"\ncode="checkout"\n')
+    ship = shipmod.load(tmp_path)
+    ship.runtime.mkdir()
+    folder = tmp_path / 'bin'
+    program = stand_in(folder, 0)
+    if not scope_ok:
+        program.write_text('#!/bin/sh\ncase "$*" in *MemoryLow=*) exit 1;; esac\nexit 0\n')
+    control = folder / 'systemctl'
+    control.write_text(f'#!/bin/sh\necho "$@" >> "{folder}/slice"\nexit {int(not app_ok)}\n')
+    control.chmod(0o755)
+    # Only the two stand-ins are on PATH. Simulate a real ship and stop at the one long-lived launch.
+    monkeypatch.setattr(os, 'environ', {'PATH': str(folder)})
+    monkeypatch.setattr(keyfile, 'in_test_scratch', lambda folder: False)
+    launches = []
+
+    def launch(argv, **kwargs):
+        launches.append((argv, kwargs['env']))
+        return SimpleNamespace(pid=71, poll=lambda: None)
+
+    monkeypatch.setattr(servicectl, 'subprocess', SimpleNamespace(
+        Popen=launch, DEVNULL=subprocess.DEVNULL, run=subprocess.run, TimeoutExpired=subprocess.TimeoutExpired))
+    monkeypatch.setattr(servicectl, 'alive', lambda runtime: False)
+    monkeypatch.setattr(servicectl, 'started', lambda runtime: True)
+    monkeypatch.setattr(servicectl, 'read_heartbeat', lambda runtime: (71, 0))
+    monkeypatch.setattr(servicectl, 'weight_proof', lambda pid: 'CPUWeight=1000')
+    monkeypatch.setattr(servicectl, '_scoped_console', False)
+    for start in (1, 2):
+        proof = servicectl.start(ship, qd=folder / 'qd')
+        assert 'service started' in proof and 'CPUWeight=1000' in proof
+        assert len(launches) == start
+        argv, env = launches[-1]
+        assert argv[0] == str(program) and '--property=CPUWeight=1000' in argv
+        assert ('--property=MemoryLow=8G' in argv) == scope_ok
+        assert argv[-1] == 'service'
+        with monkeypatch.context() as child:
+            child.setattr(os, 'environ', env)
+            servicectl.enter_service_scope(ship)
+        assert (folder / 'slice').read_text().splitlines() == [
+            '--user set-property --runtime app.slice MemoryLow=8G'] * start
+        log = ship.runtime / 'log' / 'service.jsonl'
+        rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        assert len(rows) == (0 if app_ok and scope_ok else start)
+        for row in rows:
+            assert row['event'] == 'service-memory-low-unavailable'
+            assert row['app_slice'] == app_ok and row['service_scope'] == scope_ok
+
+
+def test_scratch_ship_never_sets_the_host_slice_even_with_an_empty_environment(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, 'environ', {})
+    (tmp_path / '.owner').write_text('0' * 32)
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: pytest.fail('host slice'))
+    assert servicectl._app_memory(SimpleNamespace(folder=tmp_path), {}) is None
+
+
+@pytest.mark.parametrize('error', [FileNotFoundError(), subprocess.TimeoutExpired('systemctl', 10)])
+def test_missing_or_silent_slice_manager_leaves_the_scope_request_intact(tmp_path, monkeypatch, error):
+    def silent(*args, **kwargs):
+        raise error
+
+    ship = SimpleNamespace(folder=tmp_path, runtime=tmp_path / 'runtime', name='synthetic')
+    program = stand_in(tmp_path / 'bin', 0)
+    monkeypatch.setattr(os, 'environ', {})
+    monkeypatch.setattr(keyfile, 'in_test_scratch', lambda folder: False)
+    monkeypatch.setattr(subprocess, 'run', silent)
+    # scoped uses its own probe runner, bound to the real run with only the stand-in on PATH.
+    scope, reason = servicectl._service_placement(ship, {'PATH': str(program.parent)})
+    assert reason is None and '--property=MemoryLow=8G' in scope
+    warning = json.loads((ship.runtime / 'log' / 'service.jsonl').read_text())
+    assert warning['app_slice'] is False and warning['service_scope'] is True
+
+
+def test_memory_probe_timeout_keeps_the_proved_cpu_weight(tmp_path):
+    program = stand_in(tmp_path / 'bin', 0)
+
+    def probe(words, **kwargs):
+        if '--property=MemoryLow=8G' in words:
+            raise subprocess.TimeoutExpired(words, kwargs['timeout'])
+        return SimpleNamespace(returncode=0)
+
+    words, why = servicectl.scoped(SimpleNamespace(name='x'), {'PATH': str(program.parent)}, run=probe)
+    assert '--property=CPUWeight=1000' in words and '--property=MemoryLow=8G' not in words
+    assert 'MemoryLow=8G unavailable' in why
+
+
+@pytest.mark.parametrize('raw,expected', [('8589934592', 8589934592), ('0', 0), ('-1', None), ('bad', None), (None, None)])
+def test_detailed_status_reads_the_service_scope_in_bytes(tmp_path, monkeypatch, raw, expected):
+    (tmp_path / 'ship.toml').write_text('[ship]\nname="synthetic"\ncode="checkout"\n')
+    ship = shipmod.load(tmp_path)
+    ship.runtime.mkdir()
+    if raw is not None:
+        (tmp_path / 'memory.low').write_text(raw + '\n')
+    monkeypatch.setattr(servicectl.lock_holders, 'reading',
+                        lambda path: (True, 71) if path == servicectl.lock_path(ship.runtime) else (None, None))
+    monkeypatch.setattr(servicectl, 'service_scope', lambda pid: tmp_path if pid == 71 else None)
+    monkeypatch.setattr(watch, 'reported_service', lambda ship: 'ok')
+    data = watch.status_reading(ship, SimpleNamespace(), collected=SimpleNamespace())
+    assert data['service'] == 'ok' and data['service_memory_low'] == expected
+    value = 'unknown' if expected is None else f'{expected} bytes'
+    assert watch.render_table(data)[0] == f'service ok · memory.low {value}'
+
+
+def test_memory_reading_is_unknown_if_the_owner_changes(tmp_path, monkeypatch):
+    (tmp_path / 'memory.low').write_text('8589934592\n')
+    owners = iter([(True, 71), (True, 72)])
+    monkeypatch.setattr(servicectl.lock_holders, 'reading', lambda path: next(owners))
+    monkeypatch.setattr(servicectl, 'service_scope', lambda pid: tmp_path)
+    assert servicectl.memory_low(tmp_path) is None
 
 
 def test_weight_proof_reads_the_kernel_and_never_assumes_success(tmp_path, monkeypatch):
@@ -128,7 +250,6 @@ def test_the_service_names_no_pool_key_whatever_the_ship_file_declares():
 
 
 def test_an_unjailed_seat_refuses_every_secret_name_in_its_launch_environment(monkeypatch):
-    import pytest
     from quarterdeck.seat import refuse_secret_names
     from quarterdeck.ship import Pool, ShipError
     from quarterdeck.harness.home import key_environment
