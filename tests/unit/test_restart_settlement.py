@@ -387,3 +387,69 @@ def test_each_notice_stands_alone_where_only_it_applies(monkeypatch, mode, cross
 
 def test_a_refused_move_reports_neither(monkeypatch):
     assert move_report(monkeypatch, mode='limit', crossing_notice='synthetic crossing notice', proof=None) == []
+
+
+# -- the landed limit refusal beside the settlement (subscription_choice.Move.ready) -------------------------------
+# A move admitted on the provider's limit refusal proves that same exception again at every admission: the turn the
+# refusal ended still reads open (the 'turn-open' hold). A later reading that would admit by the settlement instead
+# (no hold, the settled state idle) is not that exception, so the refusal move fails; the same reading admits a move
+# that carries no refusal. Every other input of the admission stands in as admitting.
+
+def refusal_move(monkeypatch, *, refusal, reading, wall=(None, 'synthetic refusal')):
+    from quarterdeck import compaction, door, handoff_refresh, limit_dialog, relaunch_intent, subscription_choice
+    from quarterdeck.harness import base
+
+    idle_state = SimpleNamespace(open_tool=None, active_tools=(), pending_tools=())
+    launch = SimpleNamespace(pool='pool-willow')
+    seat = SimpleNamespace(name='quill', ship=SimpleNamespace(runtime='synthetic-runtime'), is_up=True,
+                           pool=SimpleNamespace(name='pool-willow'), launched=lambda: launch,
+                           record=lambda: 'synthetic-record', harness=SimpleNamespace(state=lambda record: idle_state))
+    service = SimpleNamespace(resumes_on=lambda seat, pool: True, _wall_move_reading=lambda seat: wall)
+    reached = []
+    for module, attribute, value in [
+            (relaunch_intent, 'held', lambda seat: False),
+            (handoff_refresh, 'lifecycle_hold', lambda seat, acting=None: None),
+            (handoff_refresh, 'open_caller_request', lambda runtime, name: None),
+            (compaction, 'refresh_hold', lambda seat: None),
+            (base, 'record_fingerprint', lambda record: 'synthetic-stamp'),
+            (idle, 'move_reading', lambda seat: reading(idle_state)),
+            (idle, 'check', lambda state: None),
+            (idle, 'at_rest', lambda screen: True),
+            (limit_dialog, 'delivery_hold_reason', lambda service, seat, launch: None),
+            (door, 'Door', lambda seat: SimpleNamespace(screen=lambda: SimpleNamespace(quota=None))),
+            (subscription_choice.Move, 'crossing', property(lambda self: False)),
+            (subscription_choice.Move, 'destination', lambda self: reached.append('destination') or True)]:
+        monkeypatch.setattr(module, attribute, value)
+    move = subscription_choice.Move(service, seat, subscription_choice.Choice('pool-oak', 'its wall'), launch,
+                                    mode='limit', refusal=refusal)
+    return move, move.ready(), reached
+
+
+def settled_reading(state):
+    settlement = claude_restart.Settlement(frozenset({(0, CALL)}), (), (), forms.AT, 1)
+    return SimpleNamespace(hold=None, settled=settlement, state=state, witness='synthetic witness')
+
+
+def refused_reading(state):
+    return SimpleNamespace(hold=idle.Hold('turn-open', 'turn open: synthetic'), settled=None, state=state,
+                           witness='synthetic witness')
+
+
+def test_a_refusal_move_fails_where_a_later_reading_would_admit_by_settlement(monkeypatch):
+    move, admitted, reached = refusal_move(monkeypatch, refusal='synthetic refusal', reading=settled_reading)
+    assert admitted is False and reached == [], 'refused at the refusal recheck, before any later check'
+    assert move.settled is None and move.evidence is None
+
+
+def test_the_same_settled_reading_admits_a_move_without_a_refusal(monkeypatch):
+    move, admitted, reached = refusal_move(monkeypatch, refusal=None, reading=settled_reading)
+    assert admitted is True and reached == ['destination']
+    assert move.settled is not None and move.evidence[-1] == frozenset({(0, CALL)})
+
+
+@pytest.mark.parametrize(('wall', 'expected'), [((None, 'synthetic refusal'), True), ((None, None), False)])
+def test_the_refusal_still_admits_only_on_its_own_exception(monkeypatch, wall, expected):
+    move, admitted, _ = refusal_move(monkeypatch, refusal='synthetic refusal', reading=refused_reading, wall=wall)
+    assert admitted is expected and move.settled is None
+    if expected:
+        assert move.evidence[-1] is None, 'a refusal move carries no settlement'
