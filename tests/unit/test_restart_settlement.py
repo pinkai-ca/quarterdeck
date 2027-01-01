@@ -33,38 +33,86 @@ def shell(seconds, call=CALL, task=TASK):
     return [given, tool, result, forms.row('system', seconds + 3, forms.NEW, subtype='turn_duration')]
 
 
-def notice_text(call=CALL, task=TASK):
+def notice_text(call=CALL, task=TASK, status='stopped', note=STOPPED_NOTE):
     return (f'<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{call}</tool-use-id>\n'
-            f'<status>stopped</status>\n<summary>Background command "Synthetic" was stopped</summary>\n'
-            f'<note>{STOPPED_NOTE}</note>\n</task-notification>')
+            f'<status>{status}</status>\n<summary>Background command "Synthetic" was {status}</summary>\n'
+            + (f'<note>{note}</note>\n' if note is not None else '') + '</task-notification>')
+
+
+def transcript(seconds, call=CALL, task=TASK):
+    """The transcript-only user row of a resumed launch's stopped notice."""
+    return forms.row('user', seconds, forms.NEW, message=dict(role='user', content=notice_text(call, task)),
+                     origin=dict(kind='task-notification'), rowSource='harness', promptSource='system',
+                     queueSkipAttachments=True, queueTranscriptOnly=True, promptId=f'synthetic-prompt-{seconds}')
+
+
+def killed(seconds, call=CALL, task=TASK, note=None):
+    """The earlier process's own killed notice of its task as it died, in a queue enqueue that carries its text (the
+    live shape, measured on the two legacy records)."""
+    return [forms.queue('enqueue', seconds, content=notice_text(call, task, 'killed', note))]
 
 
 def stopped(seconds, call=CALL, task=TASK):
-    """The resumed launch's stopped notice of a task the previous process left running: its queue pair and its
-    transcript-only carrier, then the turn's end."""
-    return [forms.queue('enqueue', seconds), forms.queue('dequeue', seconds + .01),
-            forms.row('user', seconds + .02, forms.NEW, message=dict(role='user', content=notice_text(call, task)),
-                      origin=dict(kind='task-notification'), rowSource='harness', promptSource='system',
-                      queueSkipAttachments=True, queueTranscriptOnly=True, promptId=f'synthetic-prompt-{seconds}'),
+    """A resumed launch's stopped notice of a task the previous process left running, in its live shape: the stopped
+    enqueue that carries its text and the resume note, the content-less queue pair, the transcript-only row, the
+    turn's end."""
+    return [forms.queue('enqueue', seconds, content=notice_text(call, task)), forms.queue('enqueue', seconds + .005),
+            forms.queue('dequeue', seconds + .01), transcript(seconds + .02, call, task),
             forms.row('system', seconds + 1, forms.NEW, subtype='turn_duration')]
 
 
-def world(person, monkeypatch, *, before=None, after=None, boot=True):  # noqa: F811
-    """Launch 30's task inside the prefix (an hour before the current launch, inside its window), launch 31 joined
-    after the boot, then the rows after the cut (its stopped notice by default)."""
+def measured(seconds, call=CALL, task=TASK):
+    """The repository's measured resume stopped notice (content-less queue pair and the transcript row alone), which
+    never reaches its task."""
+    return [forms.queue('enqueue', seconds), forms.queue('dequeue', seconds + .01),
+            transcript(seconds + .02, call, task), forms.row('system', seconds + 1, forms.NEW, subtype='turn_duration')]
+
+
+def data_flow(call=CALL):
+    """An undated data-flow-records row naming the call, as the live records carry after the cut: it places nothing."""
+    return dict(type='data-flow-records', records=[dict(tool_use_id=call)])
+
+
+def task_stop(seconds, task=TASK, call='synthetic-stop-call'):
+    """A stop asked of TASK (TaskStop), the task's native contrary, and its failed result: a stop that fails ends only
+    its own invocation, never the task (the live record's task stays unknown after it)."""
+    ask = forms.row('assistant', seconds, forms.NEW, message=dict(role='assistant', stop_reason='tool_use', content=[
+        dict(type='tool_use', id=call, name='TaskStop', input=dict(task_id=task))]))
+    failed = forms.row('user', seconds + 1, forms.NEW, message=dict(role='user', content=[
+        dict(type='tool_result', tool_use_id=call, is_error=True, content='Synthetic stop failure')]))
+    return [ask, failed]
+
+
+def running(seconds, task=TASK):
+    """A dated task_status attachment: the task seen running, work of the task placed where it lies."""
+    return forms.row('attachment', seconds, forms.NEW,
+                     attachment=dict(type='task_status', taskType='local_bash', taskId=task, status='running'))
+
+
+def world(person, monkeypatch, *, before=None, after=None, boot=True, oldest=False):  # noqa: F811
+    """Launch 30's task inside the prefix (an hour before the current launch, inside its window) with the process's
+    own killed notice of it, launch 31 joined after the boot, then the rows after the cut: its stopped notice and an
+    undated data-flow row naming the call, by default. With OLDEST, launch 29 is journaled two hours before launch 30
+    on the same record."""
+    from datetime import datetime, timedelta
     import json
 
     from quarterdeck import trusted_files
-    person.earlier = [*(shell(-3600) if before is None else before), *person.earlier]
+    person.earlier = [*([*shell(-3600), *killed(-3590)] if before is None else before), *person.earlier]
     launch, history, booted = restarted(person)
     # restarted() journals the earlier launch without its program; a real line (provenance.launch_event) always names
     # it, and the reader's launch scope (claude_watch.joined_launches) reads it.
     journal = person.seat.trusted / trusted_files.LAUNCHES
     earlier, *rest = journal.read_text().splitlines()
-    real = json.dumps({**json.loads(earlier), 'harness': 'claude', 'price': None})
-    journal.write_text('\n'.join([real, *rest]) + '\n')
+    real = {**json.loads(earlier), 'harness': 'claude', 'price': None}
+    lines = [json.dumps(real), *rest]
+    if oldest:
+        at = (datetime.fromisoformat(real['at']) - timedelta(hours=2)).isoformat()
+        lines.insert(0, json.dumps({**real, 'at': at}))
+    journal.write_text('\n'.join(lines) + '\n')
+    history = earlier_launches._history(person.seat.trusted)
     monkeypatch.setattr(earlier_launches, 'boot_time', lambda: booted if boot else None)
-    append(person, *(stopped(1) if after is None else after))
+    append(person, *([*stopped(1), data_flow()] if after is None else after))
     return launch, history, booted
 
 
@@ -99,17 +147,43 @@ def test_the_one_form_both_consumers_take(person, monkeypatch):  # noqa: F811
     assert idle.restart_settled(person.seat, launch, person.record, other) is None  # only its own hold
 
 
-@pytest.mark.parametrize('case', ['unknown task', 'task rows after the cut', 'current-launch task',
-                                  'unprovable boot', 'second notice of it', 'a stop asked of it',
-                                  'a second unproved notice', 'notice inside the prefix'])
+OLD_CALL, OLD_TASK = 'synthetic-old-call', 'synthetic-old'
+
+
+def test_a_stop_asked_of_the_task_inside_the_prefix_is_the_earlier_launchs_own(person, monkeypatch):  # noqa: F811
+    launch, _, _ = world(person, monkeypatch, before=[*shell(-3600), *killed(-3590), *task_stop(-3585)])
+    found = settle(person, launch)
+    assert found is not None and found.pairs == frozenset({(0, CALL)})
+
+
+def test_an_earlier_resumed_launchs_notice_inside_the_prefix_settles_with_the_last_one(
+        person, monkeypatch):  # noqa: F811
+    """Three launches on one record: the oldest started a task and wrote its killed notice as it died; the next,
+    resumed, wrote that task's stopped notice and asked a stop of it (all inside the current launch's prefix); then
+    the last restart, as by default."""
+    before = [*shell(-12000, OLD_CALL, OLD_TASK), *killed(-11990, OLD_CALL, OLD_TASK),
+              *stopped(-7000, OLD_CALL, OLD_TASK), *task_stop(-6990, OLD_TASK), *shell(-3600), *killed(-3590)]
+    launch, _, _ = world(person, monkeypatch, before=before, oldest=True,
+                         after=[*stopped(1), data_flow(), data_flow(OLD_CALL)])
+    found = settle(person, launch)
+    assert found is not None and found.pairs == frozenset({(0, OLD_CALL), (1, CALL)})
+    settled, _ = claude_restart.settled_read(person.seat.harness, person.record, found)
+    assert settled.queue_error is None
+
+
+@pytest.mark.parametrize('case', [
+    'unknown task', 'task rows after the cut', 'current-launch task', 'unprovable boot', 'second notice of it',
+    'a stop asked of it after the cut', 'seen running after the cut', 'a second unproved notice',
+    'the measured notice that never reaches its task', 'no killed notice kept when two', 'killed with a note',
+    'killed after the cut', 'killed before its window', 'an earlier notice without its older launch'])
 def test_anything_else_holds(person, monkeypatch, case):  # noqa: F811
     before = after = None
-    boot = True
+    boot, oldest = True, False
     if case == 'unknown task':
         after = stopped(1, call='synthetic-unknown-call', task='synthetic-unknown')
     elif case == 'task rows after the cut':
         before = []
-        after = [*shell(-3600), *stopped(1)]  # dated inside the window, written after the cut: the cut itself holds
+        after = [*shell(-3600), *killed(-3590), *stopped(1)]  # dated inside the window, written after the cut
     elif case == 'current-launch task':
         before = []
         after = [*shell(1), *stopped(10)]
@@ -117,22 +191,32 @@ def test_anything_else_holds(person, monkeypatch, case):  # noqa: F811
         boot = False
     elif case == 'second notice of it':
         first = stopped(1)
-        after = [*first[:3], first[2], first[3]]  # the same carrier twice at one time: a time never tells them apart
-    elif case == 'a stop asked of it':
-        stop = forms.row('assistant', 3, forms.NEW, message=dict(role='assistant', stop_reason='tool_use', content=[
-            dict(type='tool_use', id='synthetic-stop-call', name='TaskStop', input=dict(task_id=TASK))]))
-        after = [*stopped(1), stop]
+        after = [*first[:4], first[3], first[4]]  # the same carrier twice at one time: a time never tells them apart
+    elif case == 'a stop asked of it after the cut':
+        after = [*stopped(1), *task_stop(3)]
+    elif case == 'seen running after the cut':
+        after = [*stopped(1), running(3)]  # a dated row after the cut that places work of the task
     elif case == 'a second unproved notice':
         after = [*stopped(1), *stopped(5, call=OTHER_CALL, task=OTHER_TASK)]
+    elif case == 'the measured notice that never reaches its task':
+        before, after = shell(-3600), measured(1)
+    elif case == 'no killed notice kept when two':
+        before = [*shell(-3600), *killed(-3590), *killed(-3580)]
+    elif case == 'killed with a note':
+        before = [*shell(-3600), *killed(-3590, note='Synthetic note.')]
+    elif case == 'killed after the cut':
+        before, after = shell(-3600), [*killed(0.5), *stopped(1)]
+    elif case == 'killed before its window':
+        before = [*shell(-3600), *killed(-3 * 3600)]  # before its launch began: not the earlier process's own end
     else:
-        before = [*shell(-3600), *stopped(-3500)]
-        after = []
-    launch, _, _ = world(person, monkeypatch, before=before, after=after, boot=boot)
+        before = [*shell(-12000, OLD_CALL, OLD_TASK), *killed(-11990, OLD_CALL, OLD_TASK),
+                  *stopped(-7000, OLD_CALL, OLD_TASK), *shell(-3600), *killed(-3590)]  # no launch journaled for it
+    launch, _, _ = world(person, monkeypatch, before=before, after=after, boot=boot, oldest=oldest)
     assert settle(person, launch) is None
 
 
 def test_a_task_outside_the_window_holds(person, monkeypatch):  # noqa: F811
-    launch, _, _ = world(person, monkeypatch, before=shell(-3 * 3600))  # before the earlier launch began
+    launch, _, _ = world(person, monkeypatch, before=[*shell(-3 * 3600), *killed(-3 * 3600 + 10)])
     assert settle(person, launch) is None
 
 

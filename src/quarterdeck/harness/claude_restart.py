@@ -11,15 +11,21 @@ disposable reading of its own and for every stopped notice of the record (all or
 1. the launch before the current one was ended by the machine's restart (earlier_launches.ended_by_boot: begun more
    than its margin before the boot, the current launch after it, the current launch's pre-gate prefix remeasured),
    and the prefix's row count P is the restart's physical cut (handoff_prefix.restart_cut);
-2. the notice names its task by both ids, and that task is the reader's own: its one assistant call row and its one
-   result row carrying its background task id (its start and acknowledgement are that row's time), placed by the
-   reader's own ordinals to physical lines inside the prefix (at most P), each the only row of its kind the native
-   evidence holds for that id, and dated inside the earlier launch's window; rows that merely restate the
-   conversation are neither;
-3. the notice itself lies after the cut (a physical line past P), dated at or after the current launch's start, and
-   it is the only evidence about that task beyond its call and acknowledgement: its one native callback at that very
-   place, at most its two carriers (the queue enqueue and the transcript row), each this very stopped notice, no
-   stop asked of it and no status seen, and the reading's one invalidation of it is the notice's own;
+2. the notice names its task by both ids, the stopped list names that task exactly once, and the task is the reader's
+   own background Bash task (a shell, a watch or a call the reader does not know: whatever it was ended with the
+   machine): its one assistant call row and its one result row carrying its background task id (its start and
+   acknowledgement are that row's time), placed by the reader's own ordinals to physical lines inside the prefix (at
+   most P), each the only row of its kind the native evidence holds for that id, and dated inside one earlier launch's
+   window on this record, before the boot less its margin; rows that merely restate the conversation are neither;
+3. the notice lies after the cut (a physical line past P, dated at or after the current launch's start, written by
+   the current launch) or inside the prefix (written by an earlier resumed launch, after the task's acknowledgement and
+   before the current launch); the task reads invalidated by exactly one invalidation, the notice's own, its other
+   evidence dated at one of its carriers; its notice carriers are its stopped notices with the resume note and, beside
+   them, at most one 'killed' notice without a note in a queue enqueue inside the prefix, dated inside that window up
+   to the boot (the earlier process's own end of the task as it died); its one native callback lies at the notice.
+   Inside the prefix any evidence of the task may stand, a status or a stop asked of it included: it is all the
+   earlier launch's. After the cut a row may name the task only where the reader places nothing by it (a restatement,
+   a copy, the notice's own bookkeeping) or it is a carrier, and no contrary lies there;
 4. the record, the launch and the boot read the same before and after.
 
 Times alone never place a row: equal timestamps cannot tell a second event from the first, so every row is placed by
