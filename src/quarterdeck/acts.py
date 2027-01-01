@@ -616,12 +616,13 @@ def bounded(text: str) -> str:
     return shown[-SCREEN_CHARS:]
 
 
-def masked_box(text: str) -> str:
+def masked_box(text: str, *, preserve_layout: bool = False) -> str:
     """The box's text with anything shaped like a key masked, also where the program folded it across rows.
 
     The shapes are matched on the text with its folds taken out, from every row's start as well, since a row's start
     is a word's start only before the fold is removed, and on the text as drawn, since a shape can need the boundary
-    or the space that a fold is. A word after a key's last row may be masked with it."""
+    or the space that a fold is. A word after a key's last row may be masked with it.
+    For a frame whose layout matters, mask in place, keeping row breaks and spacing across folds."""
     from .pending import SECRET_SHAPES
     folds = [fold.span() for fold in FOLD.finditer(text)]
     dropped = {at for first, past in folds for at in range(first, past)}
@@ -643,7 +644,10 @@ def masked_box(text: str) -> str:
             continue
         if first > cursor:
             kept.append(text[cursor:first])
-        if first >= cursor:
+        if preserve_layout:
+            from .harness.types import _cells
+            kept.append(re.sub(r"\S+", lambda m: "*" * (_cells(m[0]) or len(m[0])), text[max(first, cursor):past]))
+        elif first >= cursor:
             kept.append("[masked]")
         cursor = past
     return "".join(kept) + text[cursor:]

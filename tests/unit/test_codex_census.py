@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import compaction, handoff_refresh, idle, post, provenance
+from quarterdeck import box_text_frames, compaction, handoff_refresh, idle, post, provenance
 from quarterdeck.door import Door
 from quarterdeck.harness import codex, codex_census as census, codex_screen_forms as forms
 from quarterdeck.harness.types import ActiveTool, Screen
@@ -82,6 +82,7 @@ def scene(w, size, tmp_path, monkeypatch):
     provenance.remember_launch(seat.trusted, native.path, seat.launched())
     (seat.home / 'conversations.owned').write_text(str(native.path) + '\n')
     pane = w.svc.tmux.pane(launch.pane)
+    pane.session = seat.session.title
     pane.width, pane.height = size
     pane.in_mode = False
     live = SimpleNamespace(root=root, host=host, program=program, pane=pane, text=frame(size), native=native)
@@ -275,6 +276,8 @@ def test_absent_conflicting_or_busy_evidence_holds(crew, tmp_path, monkeypatch, 
                       open=dict(turn_open=True))
         monkeypatch.setattr(seat.harness, 'state', lambda record: replace(state, **fields[bad]))
     assert idle.reading(seat).hold is not None
+    if bad in ('human', 'hand', 'wrong-release'):
+        assert not latest(crew).exists()
 
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)
@@ -317,6 +320,8 @@ def test_no_reuse_or_change_across_capture(crew, tmp_path, monkeypatch, change):
 
     monkeypatch.setattr(crew.svc.tmux, 'capture', capture)
     assert idle.reading(seat).hold is not None and len(reads) == 2
+    if change == 'paint':
+        assert json.loads(latest(crew).read_text())['frame']['text'] == live.text
 
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)
@@ -352,6 +357,7 @@ def test_delivery_and_status_never_request_the_idle_census(crew, size, tmp_path,
     assert len(samples) == 2 and len(captures) == 4
     assert door.screen() == ordinary and len(captures) == 5 and len(samples) == 2
     assert refusals(crew) == []
+    assert not latest(crew).exists()
 
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)
@@ -382,6 +388,10 @@ def test_missing_stat_during_parent_scan_only_spares_unrelated_exits(crew, membe
     proved = idle.reading(crew.seat)
     assert len(calls) == (2 if member else 1)
     assert (proved.hold is None) == (not member and error is not PermissionError)
+
+
+def latest(w):
+    return w.runtime / 'evidence' / 'census-frames' / w.seat.name / 'latest.json'
 
 
 def refusals(w):
@@ -456,6 +466,132 @@ def test_one_fixed_refusal_in_service_log_and_saved_readiness(crew, tmp_path, mo
     assert not crew.calls and refusals(crew) == [word]
     assert compaction.load(crew.runtime, seat.name)['census'] == dict(seat=seat.name, reason=word)
     assert len(captures) == (2 if case in ('capture-error', 'clock', 'other-state') else 1)
+    evidence = json.loads(latest(crew).read_text())
+    assert evidence['reason'] == word and evidence['at']
+    assert evidence['frame'] == (None if case == 'no-screen' else
+                                 dict(width=live.pane.width, height=live.pane.height, text=live.text))
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('size', SIZES)
+def test_repeated_word_replaces_only_the_private_frame_with_layout_intact(crew, size, tmp_path, monkeypatch):
+    live = scene(crew, size, tmp_path, monkeypatch)
+    complete(live.native)
+    path = latest(crew)
+    live.text = frame(size, 1)
+    assert idle.reading(crew.seat).hold.dimension == 'tools-unknown'
+    with path.open() as previous:
+        first = live.text
+        left, right = 'sk-' + 'a' * 12, 'b' * 15
+        folded = f'  {left}   \n    {right}  !\n  token: ' + '界' * 12 + '  !'
+        live.text = frame(size, 2).replace('• Synthetic done', folded)
+        assert idle.reading(crew.seat).hold.dimension == 'tools-unknown'
+        assert json.load(previous)['frame']['text'] == first  # replaced, never rewritten in place
+    saved = json.loads(path.read_text())
+    masked = f'  {"*" * len(left)}   \n    {"*" * len(right)}  !\n  ****** ' + '*' * 24 + '  !'
+    assert saved['frame'] == dict(width=size[0], height=size[1], text=live.text.replace(folded, masked))
+    assert saved['reason'] == 'frame' and refusals(crew) == ['frame']
+    assert list(path.parent.iterdir()) == [path]
+    assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_size <= box_text_frames.MAX_BYTES
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('missing', ['raise', 'none', 'id', 'pid', 'session', 'dead', 'mode', 'text',
+                                     'witness', 'oversize', 'encoded', 'mask'])
+def test_unusable_reading_replaces_earlier_frame_on_same_door(crew, tmp_path, monkeypatch, missing):
+    from quarterdeck import acts
+    live = scene(crew, SIZES[0], tmp_path, monkeypatch)
+    complete(live.native)
+    seat = crew.seat
+    state = seat.harness.state(live.native.path)
+    door = Door(seat)
+    live.text = frame(SIZES[0], 1)
+
+    def attempt():
+        _, hold, _ = idle.second(seat, state, idle.check(state), census=True, _refresh_door=door)
+        assert hold.dimension == 'tools-unknown'
+        return json.loads(latest(crew).read_text())
+
+    assert attempt()['frame']['text'] == live.text
+
+    def unavailable(*args, **kwargs):
+        raise OSError('synthetic private failure')
+
+    if missing == 'raise':
+        monkeypatch.setattr(door, 'screen', unavailable)  # stale fields even before the normal reset
+    elif missing == 'none':
+        monkeypatch.setattr(crew.svc.tmux, 'capture', unavailable)
+    elif missing == 'mask':
+        monkeypatch.setattr(acts, 'masked_box', unavailable)
+    elif missing in ('oversize', 'encoded'):
+        # Bound both the raw capture and its serialized form.
+        n = len(live.text.encode())
+        monkeypatch.setattr(box_text_frames, 'MAX_BYTES', n - 1 if missing == 'oversize' else n + 1)
+    else:
+        def mismatch(actual, screen, witness):
+            if missing == 'text':
+                actual.captured_text = 'different reading'
+            elif missing == 'witness':
+                actual.capture_witness = (('another launch',),)
+            else:
+                setattr(actual.captured_pane, missing if missing != 'mode' else 'in_mode',
+                        dict(id='%2', pid=456, session='other', dead=True, mode=True)[missing])
+            return 'frame'
+
+        monkeypatch.setattr(census, 'read', mismatch)
+    saved = attempt()
+    assert saved['frame'] is None and saved['reason'] == 'frame' and saved['at']
+    assert refusals(crew) == ['frame']
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+@pytest.mark.parametrize('excluded', ['unknown-owner', 'unknown-role', 'undeclared', 'temporary', 'other-program'])
+def test_no_private_census_file_without_declared_crew_ownership(crew, tmp_path, monkeypatch, excluded):
+    live = scene(crew, SIZES[0], tmp_path, monkeypatch)
+    seat = crew.seat
+    launch = seat.launched()
+    door = Door(seat)
+    door.captured_pane, door.captured_text = live.pane, live.text
+    if excluded == 'unknown-owner':
+        monkeypatch.setitem(seat.ship.sessions, 'crew', replace(seat.session, human=None))
+    elif excluded == 'undeclared':
+        monkeypatch.delitem(seat.ship.seats, seat.name)
+    elif excluded == 'other-program':
+        launch = replace(launch, harness='other')
+    else:
+        seat.spec = replace(seat.spec, role='') if excluded == 'unknown-role' else replace(seat.spec, temporary=True)
+        monkeypatch.setitem(seat.ship.seats, seat.name, seat.spec)
+    idle._census_refused(seat, launch, 'frame', None, door=door, screen=Screen(live.text, None))
+    assert not latest(crew).parent.exists() and refusals(crew) == ['frame']
+
+
+@pytest.mark.parametrize('crew', ['codex'], indirect=True)
+def test_failed_evidence_publication_leaves_log_observer_and_verdict_alone(crew, tmp_path, monkeypatch):
+    from quarterdeck import durable
+    live = scene(crew, SIZES[1], tmp_path, monkeypatch)
+    complete(live.native)
+    replace_file = durable.replace_file
+    writes, observed = [], []
+
+    def fail(path, *args, **kwargs):
+        if path == latest(crew):
+            writes.append(path)
+            raise OSError('synthetic private failure')
+        return replace_file(path, *args, **kwargs)
+
+    def observe(event, **fields):
+        if event == 'census-refused':
+            observed.append(fields)
+
+    monkeypatch.setattr(durable, 'replace_file', fail)
+    failed = idle.reading(crew.seat, observe=observe)
+    assert not latest(crew).exists() and writes == [latest(crew)]
+    assert observed == [dict(seat=crew.seat.name, reason='children')]
+    monkeypatch.setattr(durable, 'replace_file', replace_file)
+    assert idle.reading(crew.seat).hold == failed.hold and failed.hold.dimension == 'tools-unknown'
+    assert refusals(crew) == ['children'] and json.loads(latest(crew).read_text())['frame']['text'] == live.text
+    assert 'synthetic private failure' not in (crew.runtime / 'log/service.jsonl').read_text()
 
 
 @pytest.mark.parametrize('crew', ['codex'], indirect=True)

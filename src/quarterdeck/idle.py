@@ -219,7 +219,7 @@ def _log_census_change(seat, launched, reason):
         durable.replace_file(path, mark)
 
 
-def _census_refused(seat, launched, reason, observe):
+def _census_refused(seat, launched, reason, observe, *, door=None, screen=None):
     """Observe every refusal before fallback, even when the service log is unchanged or unavailable."""
     if type(reason) is not str or reason not in CENSUS_REASONS:
         reason = 'witness'
@@ -230,7 +230,12 @@ def _census_refused(seat, launched, reason, observe):
     try:
         _tell(observe, CENSUS_REFUSED, seat=seat.name, reason=reason)
     except Exception:
-        pass  # neither diagnostic can change the decision
+        pass
+    try:
+        from .box_text_frames import keep_census
+        keep_census(seat, launched, reason, door, screen)
+    except Exception:
+        pass  # private evidence is independent of the log, the observer and the decision
 
 
 def refresh_screen(door, state, *, observe=None):
@@ -311,10 +316,10 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
                 try:
                     screen = door.screen(census=(launched, state))
                 except (OSError, TmuxError):
-                    _census_refused(seat, launched, 'frame', observe)
+                    _census_refused(seat, launched, 'frame', observe, door=door)
                     raise
                 if not door.crew_rest:
-                    _census_refused(seat, launched, door.census_reason, observe)
+                    _census_refused(seat, launched, door.census_reason, observe, door=door, screen=screen)
             else:
                 screen = door.screen()
     except (OSError, TmuxError):

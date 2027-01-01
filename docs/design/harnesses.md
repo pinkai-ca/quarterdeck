@@ -1563,6 +1563,7 @@ Only `idle.second` requests this reading, including when an automatic refresh ga
 Each process must keep the same threads and child edges. The reader checks every thread's children against an independent scan of process parents. In the independent scan alone a process can disappear between enumeration and its stat read. Only a missing process or file is skipped there. Both members must still appear in the parent scan and both sets of task readings must still agree. An extra process, a missing helper, an unreadable task or any other read error withholds proof. The two snapshots describe the visible tree around this frame. They cannot show work detached from the tree or a process that appeared and disappeared between observations. No process identity is stored. A later gate takes its own reading. The release contract includes this control code and the record reader stamp stays unchanged.
 
 The [readiness diagnostic](seats.md) uses one fixed word per refused census. A failed read takes the word for the step that needed it. The service logs the first refusal of a seat's launch and each change of word. The log carries no screen, path, command, process identifier or error text.
+For a declared crew seat the diagnostic also replaces one private, bounded observation on each refusal. It uses the initial frame compared with the ended form, even when the second capture differs. A missing usable frame is recorded explicitly.
 
 | Word | Check that failed |
 | --- | --- |
