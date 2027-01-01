@@ -248,7 +248,7 @@ def publish(service, runtime, name, channel, data, intent):
 
 
 def notify(service, name, human, key, body, *, channel='human', ship=None, up=None, desk_now=False,
-           initial=None, recover_initial=True, accepts=None, delay=0):
+           initial=None, recover_initial=True, accepts=None, delay=0, escalation_cleared=None, standing_request=None):
     """Observe once on the existing pass, saving identities before publication.
 
     Committed initial notifications survive a changed reading. A cleared or
@@ -256,6 +256,9 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
     immutable, and unchanged readings reuse their saved notification identities.
     A bounded renewal wait may retire its obsolete unpublished attention notice.
     A delayed reading stands from its first observation, before reports are due.
+    Only a timed desk copy may be dropped by escalation_cleared, under the
+    subject's and recipients' admissions, immediately before publication. A
+    standing request is remembered only at the first observation of this key.
     """
     ship = service.ship if ship is None else ship
     runtime = ship.runtime
@@ -308,6 +311,8 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
                      published=[], escalations=[])
     if key is not None and prior['first_at'] is None:
         prior['first_at'] = observed.isoformat()
+    if new_reading and standing_request is not None:
+        prior['standing_request'] = standing_request
     if human is not None:
         prior['human'] = human
     if key is not None and not prior['taken'] and prior['reports']:
@@ -365,4 +370,16 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
             message = compaction.decode(intent)
             if (message.to in eligible and message.id not in prior['published']
                     and (rebuilt := _rebuilt(service, runtime, name, channel, prior, intent, current, allowed, accepts))):
+                # Include an intent saved before a restart, but always recover a report already on file.
+                if (escalation_cleared is not None and message.to in desks and message.id in prior['escalations']
+                        and not post_dir.exists(store.dir / f'{message.id}.json')):
+                    dropped = prior.get('suppressed')
+                    if (isinstance(dropped, dict) and dropped.get('first_at') == prior['first_at']
+                            and isinstance(dropped.get('reason'), str) and dropped['reason']):
+                        continue  # scoped to this reading, like taken and published
+                    since = datetime.fromisoformat(prior['first_at'])
+                    if reason := escalation_cleared(since, prior.get('standing_request')):
+                        prior['suppressed'] = dict(first_at=prior['first_at'], at=now().isoformat(), reason=reason)
+                        save(runtime, name, channel, prior)
+                        continue
                 publish(service, runtime, name, channel, prior, rebuilt)

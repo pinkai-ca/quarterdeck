@@ -90,11 +90,72 @@ def _act_words(seat, data, told):
         return None
 
 
+def _started(store, seat, key, since, until):
+    """Read just this request's use, including a unique short spelling. An attempt alone proves nothing."""
+    from . import handoff_refresh
+    try:
+        _, forms, doubtful = handoff_refresh._order_ids(store, seat.name, key['request'])
+    except handoff_refresh._Unresolved:
+        return False
+    if doubtful is not None:
+        return False
+    found, use = handoff_refresh._order_use(seat.ship.runtime, forms)
+    return (found == 'found' and use['phase'] == 'done' and use['seat'] == seat.name and use['order'] in forms
+            and (key['handoff'] is None or use['handoff'] == key['handoff'])
+            and handoff_refresh._handoff_proved(store, seat.name, use, forms)
+            and (at := handoff_refresh.start_of(use)) is not None and since < at <= until)
+
+
+def _cleared(service, seat, key, since, standing_request):
+    """Under post admission, require positive evidence against this particular 'not started' report.
+
+    A decided launch is a record of a start even if the seat has since stopped. A different pid, an absent
+    journal or a newer unanswered request alone is no reason to withhold the desk's copy.
+    """
+    try:
+        launched = seat.launched()
+        if launched is not None and since < launched.when <= alarms.now():
+            return 'later launch'
+    except (OSError, ShipError, AttributeError, TypeError, ValueError):
+        pass  # a counted start or a retired request can still be proved independently
+    try:
+        if _started(service.store, seat, key, since, alarms.now()):
+            return 'counted start on this request'
+        # Its report already closed the order in post before the refusal. Only the journal that owned
+        # this request at the first alarm can prove that it was retired or armed in the meantime.
+        if standing_request != key['request']:
+            return None
+        data = compaction.load(service.runtime, seat.name)
+        if not data or data.get('error') or data['generation'] != key['generation']:
+            return None
+        request = service.store.get(standing_request)
+        if (compaction._retired(data, request)
+                and (data['request'] is None or compaction._request(seat.name, data) is not None)):
+            return 'threshold request retired'
+        attestation = data.get('attestation')
+        if (not data.get('break') and data.get('ready') and attestation and data['ready'] == attestation['binding']
+                and compaction._request(seat.name, data) == request and data.get('reserved') == key['handoff']):
+            report = compaction.decode(attestation['report'])
+            if report.id == key['report'] and report.re == key['request']:
+                return 'same clearance armed'
+    except (OSError, ShipError, AttributeError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def _notify(service, seat, channel, told, data):
     key, body, initial = reading(seat, told, data, service.store)
     up = service.systems_recipients(seat) if initial is None else None
+    check = key and key['outcome'] in ('refused', 'stale', 'duplicate', 'custom')
+    request = compaction._request(seat.name, data) if check and channel == 'break' and not data.get('error') else None
+
+    def cleared(since, standing_request):
+        return _cleared(service, seat, key, since, standing_request)
+
     alarms.notify(service, seat.name, False if initial is None else None, key, body, channel=channel, up=up,
-                  initial=initial, accepts=lambda text: text == body)
+                  initial=initial, accepts=lambda text: text == body,
+                  escalation_cleared=cleared if check else None,
+                  standing_request=request.id if request and request.id == key['request'] else None)
 
 
 def step(service, seat):

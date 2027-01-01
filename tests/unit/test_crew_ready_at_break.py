@@ -7,6 +7,7 @@ through the real service pass and compaction tick, on synthetic records (tests.c
 here is synthetic.
 """
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 import json
@@ -1284,6 +1285,176 @@ def refused_on_its_composer(w, monkeypatch, *, between=None):
     if between is not None:
         monkeypatch.setattr(break_alert, 'requested', wake)
     return request, hand, report
+
+
+def delayed_copy(w, monkeypatch, channel='requested'):
+    monkeypatch.setattr(alarms, 'now', w.clock)
+    if channel == 'requested':
+        request, hand, _ = refused_on_its_composer(w, monkeypatch)
+    else:
+        request = threshold(w)
+        hand, _ = clearance(w, request)
+        w.source[0].finish()
+        monkeypatch.setattr(compaction, 'obstruction', lambda *a, **k: 'synthetic hold')
+        w.svc.compactions()
+    [notice] = to_ship(w)
+    assert request.id in notice.body and 'was refused' in notice.body and not desk_lines(w)
+    w.clock.offset += timedelta(seconds=alarms.ESCALATE_SECONDS - 1)
+    wake = break_alert.requested if channel == 'requested' else break_alert.step
+    wake(w.svc, w.seat)
+    assert not desk_lines(w)
+    w.clock.offset += timedelta(seconds=2)  # cross the deadline including the clock's microsecond steps
+    return request, hand, notice, wake
+
+
+@pytest.mark.parametrize('channel', ['requested', 'break'])
+def test_later_launch_drops_only_the_delayed_copy_under_admission(crew, monkeypatch, channel):
+    w = crew
+    request, _, notice, wake = delayed_copy(w, monkeypatch, channel)
+    original = w.seat.launched()
+    admission, held, reads = post.admission, set(), []
+
+    @contextmanager
+    def admitted(runtime, name, **kwargs):
+        with admission(runtime, name, **kwargs):
+            held.add(name)
+            try:
+                yield
+            finally:
+                held.remove(name)
+
+    def launched():
+        reads.append(set(held))
+        if {'desk', w.seat.name} <= held:
+            return replace(original, at=(w.clock() - timedelta(seconds=1)).isoformat(), pid=456)
+        return original
+
+    monkeypatch.setattr(post, 'admission', admitted)
+    monkeypatch.setattr(w.seat, 'launched', launched)
+    wake(w.svc, w.seat)
+    assert any({'desk', w.seat.name} <= locks for locks in reads)
+    journal = alarms.load(w.runtime, w.seat.name, channel)
+    assert journal['key']['request'] == request.id and journal['suppressed']['reason'] == 'later launch'
+    assert journal['published'] == [notice.id]
+    monkeypatch.setattr(w.seat, 'launched', lambda: None)
+    wake(w.svc, w.seat)  # the journal remembers even when the successor is no longer visible
+    assert to_ship(w) == [notice] and not desk_lines(w)
+
+
+@pytest.mark.parametrize('case', ['standing', 'unknown', 'earlier', 'different seat', 'different handoff',
+                                  'unfinished', 'done'])
+def test_only_a_proved_later_counted_start_answers_the_refusal(crew, monkeypatch, case):
+    w = crew
+    request, hand, notice, wake = delayed_copy(w, monkeypatch)
+    if case == 'unknown':
+        def unreadable():
+            raise ShipError('synthetic unreadable launch')
+        monkeypatch.setattr(w.seat, 'launched', unreadable)
+    elif case != 'standing':
+        handoff_refresh._save(w.runtime, dict(
+            version=1, seat='another' if case == 'different seat' else w.seat.name, order=request.id,
+            handoff='other' if case == 'different handoff' else hand.id,
+            phase='starting' if case == 'unfinished' else 'done',
+            at=(AT if case == 'earlier' else w.clock()).isoformat(), launch=None, why='asked'))
+    wake(w.svc, w.seat)
+    wake(w.svc, w.seat)
+    journal = alarms.load(w.runtime, w.seat.name, 'requested')
+    assert to_ship(w) == [notice]
+    if case == 'done':
+        assert journal['suppressed']['reason'] == 'counted start on this request' and not desk_lines(w)
+    else:
+        assert 'suppressed' not in journal and desk_lines(w) == [notice.body]
+
+
+@pytest.mark.parametrize('filed_before_cut', [False, True])
+def test_saved_desk_copy_rechecks_before_filing_but_keeps_a_filed_report(crew, monkeypatch, filed_before_cut):
+    w = crew
+    _, _, notice, wake = delayed_copy(w, monkeypatch)
+    publish = alarms.publish
+
+    def interrupt(service, runtime, name, channel, data, intent):
+        assert post.Message.from_json(intent).to == 'desk'
+        if filed_before_cut:
+            publish(service, runtime, name, channel, data, intent)
+            data['published'].pop()  # simulate the cut after filing but before the journal caught up
+            alarms.save(runtime, name, channel, data)
+        raise OSError('synthetic stop')
+
+    with monkeypatch.context() as cut:
+        cut.setattr(alarms, 'publish', interrupt)
+        with pytest.raises(OSError, match='synthetic stop'):
+            wake(w.svc, w.seat)
+    before = alarms.load(w.runtime, w.seat.name, 'requested')
+    [copy] = before['escalations']
+    assert copy not in before['published']
+    later = replace(w.seat.launched(), at=w.clock().isoformat(), pid=456)
+    monkeypatch.setattr(w.seat, 'launched', lambda: later)
+    wake(w.svc, w.seat)
+    after = alarms.load(w.runtime, w.seat.name, 'requested')
+    assert (copy in after['published']) is filed_before_cut
+    assert ('suppressed' in after) is not filed_before_cut
+    assert desk_lines(w) == ([notice.body] if filed_before_cut else [])
+
+
+@pytest.mark.parametrize('outcome', ['failed', 'stale', 'duplicate', 'custom'])
+def test_only_not_started_words_are_dropped_after_a_later_launch(crew, monkeypatch, outcome):
+    w = crew
+    monkeypatch.setattr(alarms, 'now', w.clock)
+    request = asked(w, body='Synthetic request' if outcome == 'custom' else None)
+    hand, report = answered(w, request)
+    w.source[0].finish()
+    data = requested_start.load(w.runtime, w.seat.name)
+    requested_start._tell(data, order=request.id, handoff=hand.id, report=None if outcome == 'custom' else report.id,
+                          issuer=request.sender, outcome=outcome, word=compaction.GATE_WORD)
+    requested_start.save(w.runtime, w.seat.name, data)
+    break_alert.requested(w.svc, w.seat)
+    [notice] = to_ship(w)
+    assert not desk_lines(w)
+    later = replace(w.seat.launched(), at=w.clock().isoformat(), pid=456)
+    monkeypatch.setattr(w.seat, 'launched', lambda: later)
+    w.clock.offset += timedelta(seconds=alarms.ESCALATE_SECONDS + 1)
+    break_alert.requested(w.svc, w.seat)
+    assert desk_lines(w) == ([notice.body] if outcome == 'failed' else [])
+    assert ('suppressed' in alarms.load(w.runtime, w.seat.name, 'requested')) == (outcome != 'failed')
+
+
+def test_an_immediate_desk_notice_survives_a_cut_and_a_later_launch(crew, monkeypatch):
+    w = crew
+    monkeypatch.setattr(alarms, 'now', w.clock)
+    monkeypatch.setattr(w.svc, 'systems_recipients', lambda _: [])
+    request = threshold(w)
+    hand, report = clearance(w, request)
+    data = compaction.load(w.runtime, w.seat.name)
+    compaction._break(data, request=request.id, handoff=hand.id, report=report.id, issuer=post.SHIP,
+                      outcome='refused', word=compaction.GATE_WORD)
+    compaction.save(w.runtime, w.seat.name, data)
+
+    def interrupt(*args):
+        raise OSError('synthetic stop')
+
+    with monkeypatch.context() as cut:
+        cut.setattr(alarms, 'publish', interrupt)
+        with pytest.raises(OSError, match='synthetic stop'):
+            break_alert.step(w.svc, w.seat)
+    later = replace(w.seat.launched(), at=w.clock().isoformat(), pid=456)
+    monkeypatch.setattr(w.seat, 'launched', lambda: later)
+    w.clock.offset += timedelta(seconds=alarms.ESCALATE_SECONDS + 1)
+    break_alert.step(w.svc, w.seat)
+    [body] = desk_lines(w)
+    assert request.id in body and not to_ship(w)
+    assert 'suppressed' not in alarms.load(w.runtime, w.seat.name, 'break')
+
+
+def test_retired_threshold_request_clears_the_delayed_copy(crew, monkeypatch):
+    w = crew
+    request, _, notice, wake = delayed_copy(w, monkeypatch, 'break')
+    data = compaction.load(w.runtime, w.seat.name)
+    compaction.retire_request(w.seat, data)
+    compaction.save(w.runtime, w.seat.name, data)
+    wake(w.svc, w.seat)
+    journal = alarms.load(w.runtime, w.seat.name, 'break')
+    assert journal['key']['request'] == request.id and journal['suppressed']['reason'] == 'threshold request retired'
+    assert to_ship(w) == [notice] and not desk_lines(w)
 
 
 def test_a_refused_request_s_own_hold_is_ended_and_its_wake_stays(crew, monkeypatch):

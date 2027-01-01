@@ -127,6 +127,8 @@ An unknown-screen alarm needs two fresh identical complete captures in one colle
 
 The service reports seat/reason from ship to up systems seats. Person-only cases, including sign-in and uncertain paste/submit, also reach the desk. `PERSON_ONLY` is the shared reason set. An obstructed systems seat is not told of its own door. Without an available systems seat all alarms go to desk. Each addressee is notified once per unchanged reason; clearing/reappearing or a new recipient creates a fresh notice. This deduplication is process-local, so restart may notify again. The independent status line always retains the alarm.
 
+When a crew seat's break or requested start alarm says the seat was not started, the immediate notice goes out as usual. Before filing the desk's ten-minute escalation, the service holds post admission for the seat and recipients and checks again, including after a restart. A launch since the refusal, a completed counted start on that request, or proof that the same threshold request was retired or its clearance armed cancels the delayed copy. The alarm journal records when and why. The original report alone proves no later clearance. Uncertain evidence leaves the copy due. A warning that a start failed keeps its usual escalation.
+
 ### Following work
 
 When a record moves from closed to open after the service baseline, a nonhuman session can select that seat's window. Restart's first reading is a baseline, never a start. Selection checks the ship's session ownership and the launch pane/process. It refuses if any pane is in a mode, an attached client typed or used a mouse within thirty seconds, or selection would resize the target. Nothing is typed, closed or resized.
