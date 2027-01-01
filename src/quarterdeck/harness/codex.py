@@ -102,11 +102,14 @@ def compactions(record: Path):
 # Measured together on rollouts: task_started.model_context_window (also reported by token_count),
 # turn_context.model and the compaction response's own usage, repeated in the checkpoint. 0.166.0
 # names the model in the checkpoint's saved turn settings, 0.177.1 also names it in the usage record.
+# 0.180.0 was measured on three summaries of two records with every join of size() holding, the
+# window of 258400 reported by task_started and by every token_count of the turn.
 _COMPACTION_WINDOWS = {
     ('0.166.0', 'gpt-6.1-sol'): 475000,
     ('0.166.0', 'gpt-6.2-sol'): 475000,
     ('0.166.0', 'gpt-6-astra'): 258400,
     ('0.177.1', 'gpt-6.3-astra'): 258400,
+    ('0.180.0', 'gpt-6.3-astra'): 258400,
 }
 
 

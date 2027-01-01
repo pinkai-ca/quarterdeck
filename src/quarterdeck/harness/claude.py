@@ -1886,33 +1886,52 @@ def compactions(record: Path, binding=UNBOUND):
             self.ordinary = OrdinaryBookkeeping(Path(record).stem)
             self.model = self.model_row = self.model_version = None
             self.epoch = 0
+            # On 2.1.331 alone: the latest eligible root assistant and the tool-result rows proved to descend from
+            # it, each through a member already in the set (SUMMARY_BRANCH_VERSION). Emptied at every break.
+            self.span = set()
 
         def measure(self, row, key, parent):
-            """Only a linked root assistant supplies a model. Never cross a new prompt or a previous boundary."""
+            """Only a linked root assistant supplies a model. Never cross a new prompt or a previous boundary.
+
+            The strict path is the previous root row, of the same version. On 2.1.331 a tool-result row, or the
+            boundary itself, may instead descend from a row of the current span: the latest eligible assistant or a
+            tool-result row already proved to descend from it, all of that one version. Nothing else proves a branch."""
             kind, version = row['type'], row.get('version')
-            if parent != self.model_row or version != self.model_version:
+            if not (parent == self.model_row and version == self.model_version) and not self.branch(row, parent):
                 self.model = None
             if kind == 'assistant':
                 message = row.get('message')
                 model = message.get('model') if isinstance(message, dict) else None
-                self.model = (model if isinstance(model, str) and model in MODEL_IDENTITIES
+                self.model = (model if isinstance(model, str) and summary_model(model, version)
                               and not row.get('isCompactSummary') and not row.get('isApiErrorMessage')
                               and isinstance(version, str) and re.fullmatch(r'2\.1\.[0-9]{1,6}', version) else None)
                 self.model_version = version
                 if self.model is None or (self.model_version, self.model) != (self.history.context or ())[:2]:
                     self.epoch += 1
                 self.history.context = (version, self.model, self.epoch) if self.model else None
+                self.span = {key} if self.model is not None and version == SUMMARY_BRANCH_VERSION else set()
             elif kind == 'user':
                 # Tool results can link the compaction to the assistant. A command can switch the model.
-                message = row.get('message')
-                blocks = message.get('content') if isinstance(message, dict) else None
-                if not (isinstance(blocks, list) and blocks and all(
-                        isinstance(block, dict) and block.get('type') == 'tool_result' for block in blocks)):
+                if not tool_results_only(row):
                     self.model = None
             elif kind == 'system' and row.get('subtype') == 'local_command':
                 self.model = None
                 self.history.context = None
+            if self.model is None:
+                self.span = set()
+            elif kind == 'user' and version == SUMMARY_BRANCH_VERSION and parent in self.span:
+                # A tool-result row whose parent was already a member: a later sibling may descend from it. One reached
+                # only through another row on the strict path (a system row, say) is kept but proves no branch.
+                self.span.add(key)
             self.model_row = key
+
+        def branch(self, row, parent) -> bool:
+            """A 2.1.331 tool-result row, or the boundary, whose parent is already a member of the current span and
+            whose version is the span's own. Its parent was proved present before this row's key is kept (take)."""
+            return (self.model is not None and self.model_version == SUMMARY_BRANCH_VERSION
+                    and row.get('version') == self.model_version and parent is not None and parent in self.span
+                    and (row['type'] == 'user' and tool_results_only(row)
+                         or row['type'] == 'system' and row.get('subtype') == 'compact_boundary'))
 
         def work(self, row, *, turn=False):
             self.history.work(row, turn=turn)
@@ -2032,6 +2051,7 @@ def compactions(record: Path, binding=UNBOUND):
                                                version=version if self.model else None, epoch=self.epoch,
                                                external_window=bool(self.model)))
                 self.model = None
+                self.span = set()  # no branch crosses a boundary
                 self.work(row)
             elif kind == 'system' and row.get('subtype') == 'turn_duration':
                 ancestor = key
@@ -6943,6 +6963,23 @@ QUEUED_PLACEHOLDER = "Press up to edit queued messages"
 # Exact native IDs established in assistant rows. ModelPicker/account catalogs may override display names:
 # a display-only command-output line never establishes identity or record confirmation.
 MODEL_IDENTITIES = frozenset({'claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'})
+# A conversation summary's writer and model, as the compaction reader measures them: MODEL_IDENTITIES on any measured
+# 2.1 writer, and Fable 5.2 on the one writer it was measured on. MODEL_IDENTITIES itself is unchanged.
+SUMMARY_FABLE, SUMMARY_FABLE_VERSION = 'claude-fable-5-2', '2.1.331'
+# The one writer whose summaries may descend from the latest assistant through sibling tool-result rows.
+SUMMARY_BRANCH_VERSION = '2.1.331'
+
+
+def summary_model(model, version) -> bool:
+    return model in MODEL_IDENTITIES or (model == SUMMARY_FABLE and version == SUMMARY_FABLE_VERSION)
+
+
+def tool_results_only(row) -> bool:
+    """A user row whose content is one or more tool results and nothing else."""
+    message = row.get('message')
+    blocks = message.get('content') if isinstance(message, dict) else None
+    return (isinstance(blocks, list) and bool(blocks)
+            and all(isinstance(block, dict) and block.get('type') == 'tool_result' for block in blocks))
 CONTROL_VERSION = '2.1.331'
 CONTROL_VERSIONS = frozenset({'2.1.317', CONTROL_VERSION})
 MODEL_QUESTION = 'Switch model?'

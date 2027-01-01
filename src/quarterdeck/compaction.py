@@ -876,22 +876,36 @@ class _PrefixUnproved(ShipError):
     """The observed prefix could not be checked against the same native bytes."""
 
 
-def _measured(reading, saved, armed=None):
+def _measured(reading, saved, armed=None, tuples=None, program=None):
     """Reuse an earlier event's own measurement only on the same native sequence. A window armed at
-    the preceding observation applies strictly after that prefix and only within its model selection."""
+    the preceding observation applies strictly after that prefix and only within its model selection.
+
+    TUPLES, given only by the observation path (compaction_windows.load), may price an event its own record has
+    proved to be of PROGRAM, writer version and model, past or present, with the one window an authenticated sample
+    proved for exactly that tuple. A valid earlier receipt always stands. A conflicting or unreadable store prices
+    nothing new, the armed window included. Status passes no TUPLES and reads the receipts alone."""
+    from . import compaction_windows
     sizes = getattr(reading, 'sizes', ())
     for index, size in enumerate(sizes):
         if size.external_window:
+            priced = False
             if index < len(saved):
                 prior = saved[index]
                 if (isinstance(prior, dict) and type(window := prior.get('window')) is int and window > 0
                         and isinstance(key := prior.get('window_key'), str) and re.fullmatch('[0-9a-f]{64}', key)):
                     candidate = replace(size, window=window, window_key=key)
                     if candidate.receipt() == prior:
-                        size = candidate
-            elif (armed and index >= armed['raw_count']
-                  and armed['context'] == [size.version, size.model, size.epoch]):
-                size = replace(size, window=armed['window'], window_key=armed['key'])
+                        size, priced = candidate, True
+            held = tuples is not None and compaction_windows.conflicted(tuples, program, size.version, size.model)
+            found = compaction_windows.lookup(tuples, program, size.version, size.model)
+            if not priced and not held:
+                if (index >= len(saved) and armed and index >= armed['raw_count']
+                        and armed['context'] == [size.version, size.model, size.epoch]):
+                    # An armed window that disagrees with the tuple's saved one is a conflict no store recorded.
+                    if found is None or found[0] == armed['window']:
+                        size = replace(size, window=armed['window'], window_key=armed['key'])
+                elif found is not None:
+                    size = replace(size, window=found[0], window_key=found[1])
         yield size
 
 
@@ -904,8 +918,9 @@ def fresh_count(reading, data=None):
     return sum(size.verdict != 'small' for size in _measured(reading, saved if isinstance(saved, list) else []))
 
 
-def _windows(seat, data, record, reading, launched, saved):
-    """An adapter's sample can arm only events after the snapshot it measured."""
+def _windows(seat, data, record, reading, launched, saved, taken=None):
+    """An adapter's sample can arm only events after the snapshot it measured. One authenticated at its origin and
+    taken on this very prefix is also handed back in TAKEN as (program, version, model, window, key)."""
     previous = data.pop('context_window', None)
     if not getattr(reading, 'context', None):
         return None
@@ -923,9 +938,54 @@ def _windows(seat, data, record, reading, launched, saved):
                 and previous == dict(current, raw_count=bound) and data.get('source_launch') == key_for(launched))
         if same or stamp == list(reading.prefix.stamp):
             data['context_window'] = dict(current, raw_count=reading.count)
+        if stamp == list(reading.prefix.stamp) and taken is not None:
+            # Authenticated at its origin (the key), taken on this very prefix (the stamp): the tuple may price a
+            # summary of the same program, writer version and model wherever that summary's own record proves it.
+            version, model, _ = reading.context
+            taken.append((seat.spec.harness, version, model, window, key))
         return previous if same else None
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         return None
+
+
+def _tuples(seat, data, armed, taken):
+    """The authenticated windows this observation may use (compaction_windows), with every known disagreement held.
+
+    A sample taken on this prefix is saved where it can be (take). A disagreement is known where such a sample could
+    not save its conflict, where the armed window (authenticated when it was armed) differs from the tuple's saved
+    window, or where this seat's journal still carries one. Each holds its whole tuple for this decision, whatever
+    the index or epoch, and is written to the file once it can be; until then the journal carries it, every one of
+    them, across a proved successor too. A malformed or overfull carry holds every new window. A disagreement only
+    ever stops a window being used: no sample, stale or not, becomes new proof here."""
+    from . import compaction_windows as windows
+    runtime, program = seat.ship.runtime, seat.spec.harness
+    carried, malformed = windows.disputes_of(data.get('window_disputes'))
+    tuples = windows.load(runtime)
+    for sample in taken:
+        tuples = windows.take(runtime, tuples, *sample)
+    found = {}
+    for name, pair in carried:
+        found.setdefault(name, pair)
+    if isinstance(tuples, dict):
+        disk = windows.load(runtime)
+        for name, state in tuples.items():
+            if windows.recorded(tuples, name) and not windows.recorded(disk, name):
+                found.setdefault(name, list(state)[:2])  # a conflict this observation saw but could not save
+        if armed and isinstance(armed.get('context'), list) and len(armed['context']) == 3:
+            name = (program, armed['context'][0], armed['context'][1])
+            saved = windows.lookup(tuples, *name)
+            if saved is not None and saved[0] != armed['window']:
+                found.setdefault(name, sorted({saved[0], armed['window']}))
+    for name, pair in found.items():
+        tuples = windows.dispute(tuples, name, pair)
+    pending = windows.settle(runtime, list(found.items())) if found else []
+    if pending or malformed:
+        data['window_disputes'] = windows.dispute_items(pending) + malformed  # never cut short, never dropped
+    else:
+        data.pop('window_disputes', None)
+    if malformed or len(pending) > windows.MAX_DISPUTES:
+        return windows.UNREADABLE  # held whole until every carried dispute is recorded or read
+    return tuples
 
 
 def observe(seat, data, record, reading, launched):
@@ -947,6 +1007,8 @@ def observe(seat, data, record, reading, launched):
         replacement['protocol_requests'] = data['protocol_requests']
         if isinstance(data.get('lapsed'), list) and data['lapsed']:
             replacement['lapsed'] = data['lapsed']  # the lapsed reservations, in order: kept, never dropped
+        if 'window_disputes' in data:
+            replacement['window_disputes'] = data['window_disputes']  # a known disagreement outlives the conversation
         manual = data.get('manual_attestation')
         if manual and manual['launch'] == key:
             replacement['manual_attestation'] = manual
@@ -976,8 +1038,10 @@ def observe(seat, data, record, reading, launched):
     saved = data.get('sizes')
     if not isinstance(saved, list):
         saved = []
-    armed = _windows(seat, data, record, reading, launched, saved)
-    data['sizes'] = [size.receipt() for size in _measured(reading, saved, armed)]
+    taken = []
+    armed = _windows(seat, data, record, reading, launched, saved, taken)
+    tuples = _tuples(seat, data, armed, taken)
+    data['sizes'] = [size.receipt() for size in _measured(reading, saved, armed, tuples, seat.spec.harness)]
     data.update(source=source, count=fresh_count(reading, data), extent=reading.extent, digest=reading.digest,
                 source_launch=key or data['source_launch'], disabled=False, reading_unknown=False)
 

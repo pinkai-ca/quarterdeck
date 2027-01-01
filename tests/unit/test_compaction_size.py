@@ -129,7 +129,7 @@ def test_earlier_model_change_append_and_stream(tmp_path, monkeypatch):
 @pytest.fixture
 def measured(monkeypatch):
     # Stand in only for the callback in lifecycle fixtures with an unversioned synthetic launch.
-    def prior_window(seat, data, record, reading, launched, saved):
+    def prior_window(seat, data, record, reading, launched, saved, taken=None):
         if reading.context:
             return dict(context=list(reading.context), window=201, key='a' * 64, raw_count=len(saved))
 
@@ -205,28 +205,36 @@ def test_boundary_model_and_size_stay_with_the_event(callback, trigger):
     assert observe() == result and journal['count'] == 2
 
 
-def test_callback_cannot_reprice_the_past_or_span_a_swap(callback, tmp_path):
+def test_callback_prices_a_proved_past_summary_and_a_conflict_prices_nothing_new(callback, tmp_path):
+    # Replaces the forward-only expectation: a later authenticated sample of the same writer and model now prices an
+    # earlier summary whose own record proves both. A second window for the tuple prices nothing not already priced.
     native, sample, observe, journal = callback
     boundary(native, 1)
     sample(200)
     observe()
-    assert journal['count'] == 1 and journal['sizes'][0]['verdict'] == 'unknown window'
+    assert journal['count'] == 0 and journal['sizes'][0]['verdict'] == 'small'
+    assert journal['sizes'][0]['window_key'] == journal['context_window']['key']
     saved = json.loads((tmp_path / 'runtime/statusline/context-demo.json').read_text())
     assert saved.keys() == {'key', 'stamp', 'window'} and saved['window'] == 200
     assert not any(text in str(saved) for text in [OPUS, 'generated', 'irrelevant', str(native.path)])
+    stored = (tmp_path / 'runtime/compaction-windows.json').read_text()
+    assert not any(text in stored for text in ['generated', 'irrelevant', str(native.path), 'demo'])
     assistant(native, SONNET)
-    boundary(native, 1, OPUS)
+    boundary(native, 1, OPUS)  # a swap away and back: the event's own writer and model still prove the tuple
     observe()
-    assert journal['count'] == 2 and 'context_window' not in journal
+    assert journal['count'] == 0 and 'context_window' not in journal
     sample(201)
     observe()
-    assert journal['count'] == 2
+    assert journal['count'] == 0  # the receipts already priced stand
     boundary(native, 1)
     observe()
-    assert journal['count'] == 2 and journal['sizes'][-1]['verdict'] == 'small'
+    assert journal['count'] == 1 and journal['sizes'][-1]['verdict'] == 'unknown window'
+    assert compaction.fresh_count(claude.compactions(native.path), journal) == journal['count']
 
 
-def test_missing_sample_disarms_only_future_boundaries(callback, tmp_path):
+def test_authenticated_tuple_outlives_the_sample_file(callback, tmp_path):
+    # Replaces the forward-only expectation: the sample file is gone, but the tuple it proved still prices a later
+    # summary of the same writer and model.
     native, sample, observe, journal = callback
     assistant(native)
     sample(200)
@@ -238,8 +246,8 @@ def test_missing_sample_disarms_only_future_boundaries(callback, tmp_path):
     boundary(native, 20)
     observe()
     assert 'context_window' not in journal
-    assert journal['count'] == 1
-    assert [entry['verdict'] for entry in journal['sizes']] == ['small', 'unknown window']
+    assert journal['count'] == 0
+    assert [entry['verdict'] for entry in journal['sizes']] == ['small', 'small']
 
 
 def test_ordinary_draw_only_and_no_change_to_rendering(callback, tmp_path, monkeypatch, capsys):
@@ -285,20 +293,24 @@ def test_new_measurement_does_not_reinterpret_an_earlier_journal(callback):
     observe()
     boundary(native, 20)
     observe()
-    assert journal['count'] == 1 and journal['protocol_requests'] == ['synthetic-prior-request']
-    assert [entry['verdict'] for entry in journal['sizes']] == ['unknown window', 'small']
+    # Replaces the forward-only expectation: the lost receipt is priced again from the event's own proved tuple.
+    assert journal['count'] == 0 and journal['protocol_requests'] == ['synthetic-prior-request']
+    assert [entry['verdict'] for entry in journal['sizes']] == ['small', 'small']
 
 
 @pytest.mark.parametrize('missing', [True, False], ids=['missing', 'short'])
 @pytest.mark.parametrize('append_first', [False, True], ids=['same-snapshot', 'appended'])
-def test_armed_window_cannot_discount_lost_receipts(callback, tmp_path, missing, append_first):
+def test_lost_receipts_are_priced_only_from_the_proved_tuple(callback, tmp_path, missing, append_first):
+    # Replaces the forward-only expectation: the armed window still never reaches back, but the durable tuple,
+    # proved for the events' own writer and model, prices them again after a reload.
     native, sample, observe, journal = callback
     boundary(native, 10)
     boundary(native, 20)
     observe()
+    assert journal['count'] == 2
     sample(200)
     observe()
-    assert journal['count'] == 2
+    assert journal['count'] == 0  # both earlier summaries prove the tuple the sample authenticated
     if missing:
         del journal['sizes']
     else:
@@ -309,15 +321,18 @@ def test_armed_window_cannot_discount_lost_receipts(callback, tmp_path, missing,
     journal.update(compaction.load(runtime, 'demo'))
     if not append_first:
         observe()
-        assert journal['count'] == 2
+        assert journal['count'] == 0
     boundary(native, 30)
     observe()
-    assert [entry['verdict'] for entry in journal['sizes']] == ['unknown window', 'unknown window', 'small']
-    assert journal['count'] == 2 and journal['context_window']['raw_count'] == 3
-    # The last discounted event is now inside the prefix too, even though the threshold count is two.
+    assert [entry['verdict'] for entry in journal['sizes']] == ['small', 'small', 'small']
+    assert journal['count'] == 0 and journal['context_window']['raw_count'] == 3
     journal['sizes'].pop()
     observe()
-    assert journal['count'] == 3 and journal['sizes'][-1]['verdict'] == 'unknown window'
+    assert journal['count'] == 0 and journal['sizes'][-1]['verdict'] == 'small'
+    (tmp_path / 'runtime/compaction-windows.json').unlink()  # without the tuple, a lost receipt stays unknown
+    journal['sizes'].pop()
+    observe()
+    assert journal['count'] == 1 and journal['sizes'][-1]['verdict'] == 'unknown window'
 
 
 def test_legacy_window_needs_a_new_proved_prefix(callback):
@@ -329,12 +344,14 @@ def test_legacy_window_needs_a_new_proved_prefix(callback):
     del journal['sizes']
     boundary(native, 20)
     observe()
-    assert journal['count'] == 2 and 'context_window' not in journal
+    # Replaces the forward-only expectation: the legacy interval is still dropped, but the tuple proved on the first
+    # observation prices every summary of the same writer and model.
+    assert journal['count'] == 0 and 'context_window' not in journal
     sample(200)
     observe()
     boundary(native, 30)
     observe()
-    assert [entry['verdict'] for entry in journal['sizes']] == ['unknown window', 'unknown window', 'small']
+    assert [entry['verdict'] for entry in journal['sizes']] == ['small', 'small', 'small']
 
 
 @pytest.mark.parametrize('fault', ['pool', 'pid', 'version', 'session', 'path', 'boolean', 'zero', 'model', 'stale'])
@@ -419,3 +436,424 @@ def test_small_boundary_still_invalidates_earlier_readiness(world, measured):
     assert data['count'] == 2 and len(data['sizes']) == 3
     assert data['ready'] is None and hand.id in data['used'] and world.svc.store.is_open(hand)
     assert not world.calls
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Summary writer and model (Fable on 2.1.331), descent through sibling tool results, and the ship's durable tuples.
+
+FABLE = 'claude-fable-5-2'
+LINKED = '2.1.331'
+
+
+def step(native, *, version=LINKED, model=OPUS, parent=None):
+    """A root assistant that calls one tool; PARENT overrides the previous row."""
+    row = native.add('assistant', version=version, message=dict(
+        role='assistant', model=model, stop_reason='tool_use',
+        content=[dict(type='tool_use', id=f'synthetic-call-{native.serial}', name='Bash', input={})]))
+    if parent is not None:
+        row['parentUuid'] = parent
+    native.flush()
+    return row
+
+
+def result(native, call, *, version=LINKED, parent=None):
+    row = native.add('user', version=version, message=dict(role='user', content=[
+        dict(type='tool_result', tool_use_id=call['message']['content'][0]['id'], content='Synthetic result')]))
+    if parent is not None:
+        row['parentUuid'] = parent
+    native.flush()
+    return row
+
+
+def close(native, tokens=15, *, version=LINKED, parent=None):
+    native.compact()
+    row = native.rows[-1]
+    row.update(version=version, compactMetadata=dict(trigger='manual', preTokens=tokens, postTokens=1))
+    if parent is not None:
+        row['logicalParentUuid'] = parent
+    native.flush()
+    return row
+
+
+@pytest.mark.parametrize('version,model,measured', [
+    (LINKED, FABLE, True), ('2.1.317', FABLE, False), (LINKED, OPUS, True), (LINKED, 'claude-fable-5-2[1m]', False)])
+def test_fable_summary_is_measured_on_its_one_writer(tmp_path, version, model, measured):
+    native = Native(tmp_path / 'claude.jsonl', 'claude')
+    assistant(native, model, version)
+    close(native, version=version)
+    found = claude.compactions(native.path)
+    assert found.count == 1
+    size = found.sizes[0]
+    assert (size.model, size.version, size.external_window) == ((model, version, True) if measured else (None, None, False))
+    assert size.verdict == ('unknown window' if measured else 'unknown model')
+    assert FABLE not in claude.MODEL_IDENTITIES
+
+
+@pytest.mark.parametrize('version,kept', [(LINKED, True), ('2.1.317', False)])
+def test_sibling_results_of_the_latest_assistant_keep_the_model(tmp_path, version, kept):
+    native = Native(tmp_path / 'claude.jsonl', 'claude')
+    first = step(native, version=version)
+    second = step(native, version=version)          # the latest eligible assistant
+    result(native, first, version=version, parent=second['uuid'])
+    sibling = result(native, second, version=version, parent=second['uuid'])  # not the previous row
+    close(native, version=version, parent=sibling['uuid'])
+    size = claude.compactions(native.path).sizes[0]
+    assert (size.model == OPUS) is kept and size.verdict == ('unknown window' if kept else 'unknown model')
+
+
+@pytest.mark.parametrize('fault', ['earlier assistant', 'after a prompt', 'system link', 'other version',
+                                   'different assistant', 'across a boundary', 'local command'])
+def test_a_branch_needs_descent_from_the_latest_eligible_assistant(tmp_path, fault):
+    native = Native(tmp_path / 'claude.jsonl', 'claude')
+    earlier = step(native)
+    latest = step(native)
+    first = result(native, latest)
+    parent = latest['uuid']
+    if fault == 'earlier assistant':
+        parent = earlier['uuid']                    # a sibling outside the span
+    elif fault == 'after a prompt':
+        native.begin('Synthetic new input')          # a reset: the old span no longer proves descent
+    elif fault == 'system link':
+        link = native.add('system', subtype='informational', version=LINKED, content='Synthetic')
+        result(native, latest)                       # strict: parented to the system row
+        parent = link['uuid']                        # an arbitrary system row proves no branch
+    elif fault == 'other version':
+        pass
+    elif fault == 'different assistant':
+        step(native, model='unrecognized')           # an invalid latest assistant ends the span
+    elif fault == 'across a boundary':
+        close(native)
+    elif fault == 'local command':
+        native.add('system', subtype='local_command', version=LINKED, content='Synthetic')
+    sibling = result(native, latest, version='2.1.317' if fault == 'other version' else LINKED, parent=parent)
+    close(native, parent=sibling['uuid'])
+    found = claude.compactions(native.path)
+    assert found.sizes[-1].model is None and found.sizes[-1].verdict == 'unknown model'
+    assert first['uuid'] != sibling['uuid']
+
+
+def test_tuple_store_records_once_conflicts_durably_and_prices_nothing_unreadable(tmp_path, monkeypatch):
+    from quarterdeck import compaction_windows as windows, durable
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    writes = []
+    real = durable.replace_file
+    monkeypatch.setattr(durable, 'replace_file', lambda *a, **k: (writes.append(a[0]), real(*a, **k)))
+    assert windows.load(runtime) == {}
+    assert windows.record(runtime, 'claude', LINKED, FABLE, 1000000, 'a' * 64)
+    assert not windows.record(runtime, 'claude', LINKED, FABLE, 1000000, 'b' * 64)  # one origin key: the first stays
+    assert len(writes) == 1
+    tuples = windows.load(runtime)
+    assert windows.lookup(tuples, 'claude', LINKED, FABLE) == (1000000, 'a' * 64)
+    assert windows.lookup(tuples, 'claude', '2.1.317', FABLE) is None  # another writer is another tuple
+    assert windows.lookup(tuples, 'codex', LINKED, FABLE) is None       # another program too
+    assert windows.record(runtime, 'claude', LINKED, FABLE, 200000, 'c' * 64)
+    tuples = windows.load(runtime)
+    assert windows.conflicted(tuples, 'claude', LINKED, FABLE) and windows.lookup(tuples, 'claude', LINKED, FABLE) is None
+    assert not windows.record(runtime, 'claude', LINKED, FABLE, 1000000, 'a' * 64)  # a conflict never clears
+    assert len(writes) == 2
+    for bad in ('not json', json.dumps({'format': 1, 'tuples': [{'program': 'claude'}]}), json.dumps([])):
+        windows.path(runtime).write_text(bad)
+        assert windows.load(runtime) is windows.UNREADABLE
+        assert windows.conflicted(windows.UNREADABLE, 'claude', LINKED, FABLE)
+        assert not windows.record(runtime, 'claude', LINKED, OPUS, 1, 'a' * 64)
+        assert windows.path(runtime).read_text() == bad  # an unreadable file is left as it is
+    for invalid in ((None, LINKED, FABLE, 1, 'a' * 64), ('claude', LINKED, FABLE, 0, 'a' * 64),
+                    ('claude', LINKED, FABLE, True, 'a' * 64), ('claude', LINKED, FABLE, 1, 'short')):
+        assert not windows.record(runtime, *invalid)
+
+
+@pytest.mark.parametrize('order', ['first', 'second'])
+def test_conflicting_writers_agree_whatever_their_order(tmp_path, order):
+    from quarterdeck import compaction_windows as windows
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    samples = [(1000000, 'a' * 64), (200000, 'b' * 64)]
+    for window, key in samples if order == 'first' else reversed(samples):
+        windows.record(runtime, 'claude', LINKED, OPUS, window, key)
+    saved = json.loads(windows.path(runtime).read_text())
+    assert saved == {'format': 1, 'tuples': [{'program': 'claude', 'version': LINKED, 'model': OPUS,
+                                             'conflict': [200000, 1000000]}]}
+
+
+def relaunch(callback_launch, tmp_path, monkeypatch, pid):
+    callback_launch.pid, callback_launch.start, callback_launch.resume = pid, str(pid), 'generated'
+    callback_launch.at = f'2030-01-02T00:00:{pid % 60:02d}+00:00'
+    trusted = tmp_path / 'runtime/trusted/demo'
+    (trusted / 'launch.json').write_text(json.dumps({k: v for k, v in vars(callback_launch).items() if k != 'when'}))
+    monkeypatch.setattr(footer, '_descends', lambda p, s: (p, s) == (pid, str(pid)))
+
+
+def test_a_later_launch_sample_prices_an_earlier_launch_summary(callback, tmp_path, monkeypatch):
+    native, sample, observe, journal = callback
+    boundary(native, 80)                         # written under the first launch, no sample there
+    observe()
+    assert journal['count'] == 1 and journal['sizes'][0]['verdict'] == 'unknown window'
+    relaunch(callback_launch_of(observe), tmp_path, monkeypatch, 456)
+    assistant(native)
+    sample(200)                                   # authenticated against the second launch's own source
+    observe()
+    assert journal['count'] == 0 and journal['sizes'][0]['verdict'] == 'small'
+    assert journal['sizes'][0]['window_key'] == journal['context_window']['key']
+
+
+def callback_launch_of(observe):
+    """The callback fixture's launch object, reached through observe's closure."""
+    cells = {name: cell.cell_contents for name, cell in zip(observe.__code__.co_freevars, observe.__closure__)}
+    return cells['launch']
+
+
+def test_another_seats_authenticated_tuple_prices_this_seats_summary(callback, tmp_path):
+    from quarterdeck import compaction_windows as windows
+    native, _, observe, journal = callback
+    boundary(native, 80)
+    windows.record(tmp_path / 'runtime', 'claude', '2.1.317', OPUS, 200, 'e' * 64)  # as another seat's path left it
+    observe()
+    assert journal['count'] == 0 and journal['sizes'][0]['window_key'] == 'e' * 64
+    windows.record(tmp_path / 'runtime', 'claude', '2.1.317', OPUS, 500, 'f' * 64)
+    boundary(native, 80)
+    observe()
+    assert [e['verdict'] for e in journal['sizes']] == ['small', 'unknown window']
+    assert journal['count'] == 1
+
+
+def test_priced_receipts_survive_reload_append_and_status_and_a_changed_prefix_prices_nothing(callback, tmp_path):
+    native, sample, observe, journal = callback
+    journal['protocol_requests'].append('synthetic-outstanding-request')
+    boundary(native, 20)
+    sample(200)
+    observe()
+    runtime = tmp_path / 'runtime'
+    compaction.save(runtime, 'demo', journal)
+    reloaded = compaction.load(runtime, 'demo')
+    json_record._snapshots.clear()
+    cold = claude.compactions(native.path)
+    assert compaction.fresh_count(cold, reloaded) == reloaded['count'] == journal['count'] == 0
+    assert reloaded['protocol_requests'] == ['synthetic-outstanding-request']
+    before = (runtime / 'compaction-windows.json').stat().st_mtime_ns
+    compaction.fresh_count(cold, reloaded)       # status reads only receipts: it never writes the store
+    assert (runtime / 'compaction-windows.json').stat().st_mtime_ns == before
+    boundary(native, 30)                         # append
+    observe()
+    assert journal['count'] == 0 and compaction.fresh_count(claude.compactions(native.path), journal) == 0
+    native.rows = native.rows[:-3]              # a changed prefix
+    native.flush()
+    with pytest.raises(compaction.ShipError):
+        observe()
+    assert (runtime / 'compaction-windows.json').stat().st_mtime_ns == before
+
+
+def test_unreadable_store_prices_nothing_not_even_the_armed_window(callback, tmp_path):
+    native, sample, observe, journal = callback
+    (tmp_path / 'runtime/compaction-windows.json').write_text('not json')
+    assistant(native)
+    sample(200)
+    observe()
+    boundary(native, 10)
+    observe()
+    assert journal['count'] == 1 and journal['sizes'][0]['verdict'] == 'unknown window'
+    assert (tmp_path / 'runtime/compaction-windows.json').read_text() == 'not json'
+
+
+@pytest.mark.parametrize('tokens,expected', [(129199, 0), (129200, 1)])
+def test_codex_0180_astra_is_measured_with_every_join(tmp_path, tokens, expected):
+    native = Native(tmp_path / 'rollout-synthetic.jsonl', 'codex')
+    checkpoint(native, tokens, version='0.180.0')
+    found = codex.compactions(native.path)
+    assert found.sizes == (Size('codex compaction input', ASTRA, tokens, 258400, '0.180.0'),)
+    assert compaction.fresh_count(found) == expected
+
+
+def test_a_result_reached_through_a_system_row_proves_no_branch(tmp_path):
+    native = Native(tmp_path / 'claude.jsonl', 'claude')
+    latest = step(native)
+    native.add('system', subtype='informational', version=LINKED, content='Synthetic')
+    first = result(native, latest)                  # strict, but its parent is the system row, not a span member
+    result(native, latest)                          # strict, parented to the first result
+    sibling = result(native, latest, parent=first['uuid'])
+    close(native, parent=sibling['uuid'])
+    assert claude.compactions(native.path).sizes[-1].verdict == 'unknown model'
+    strict = Native(tmp_path / 'strict.jsonl', 'claude')  # the previous strict path is kept
+    latest = step(strict)
+    strict.add('system', subtype='informational', version=LINKED, content='Synthetic')
+    result(strict, latest)
+    close(strict)
+    assert claude.compactions(strict.path).sizes[-1].model == OPUS
+
+
+def failing_saves(monkeypatch, failure):
+    from quarterdeck import durable, ship_locks
+
+    def busy(*args, **kwargs):
+        raise ship_locks.Busy('synthetic held lock')
+
+    def broken(*args, **kwargs):
+        raise OSError('synthetic write failure')
+
+    if failure == 'lock':
+        monkeypatch.setattr(ship_locks, 'held', busy)
+    else:
+        monkeypatch.setattr(durable, 'replace_file', broken)
+
+
+@pytest.mark.parametrize('failure', ['lock', 'write'])
+@pytest.mark.parametrize('seen', ['conflict', 'new'])
+def test_an_unsaved_sample_still_holds_its_tuple_for_the_decision(callback, tmp_path, monkeypatch, failure, seen):
+    from quarterdeck import compaction_windows as windows
+    native, sample, observe, journal = callback
+    runtime = tmp_path / 'runtime'
+    if seen == 'conflict':
+        windows.record(runtime, 'claude', '2.1.317', OPUS, 500, 'd' * 64)  # an earlier proved window
+    boundary(native, 150)                            # large under 200, small under 500: unpriced so far
+    sample(200)                                      # authenticated and taken on this prefix at the observation
+    with monkeypatch.context() as patch:
+        failing_saves(patch, failure)                # ... which cannot save it
+        observe()
+        observe()                                    # unchanged again: the sample is no longer new proof
+    assert journal['count'] == 1 and journal['sizes'][0]['verdict'] == 'unknown window'
+    if seen == 'new':
+        assert 'window_disputes' not in journal and windows.load(runtime) == {}  # no stale sample becomes proof
+        return
+    assert journal['window_disputes'] == [dict(program='claude', version='2.1.317', model=OPUS, conflict=[200, 500])]
+    compaction.save(runtime, 'demo', journal)        # a reload after the failed save ...
+    journal.clear()
+    journal.update(compaction.load(runtime, 'demo'))
+    (runtime / 'statusline/context-demo.json').unlink()  # ... the footer gone ...
+    boundary(native, 150)                            # ... and an append
+    with monkeypatch.context() as patch:
+        failing_saves(patch, failure)
+        observe()
+    assert [e['verdict'] for e in journal['sizes']] == ['unknown window', 'unknown window']
+    observe()                                        # saves work again: the file records the disagreement
+    assert windows.conflicted(windows.load(runtime), 'claude', '2.1.317', OPUS)
+    assert 'window_disputes' not in journal and journal['count'] == 2
+
+
+@pytest.mark.parametrize('failure', ['lock', 'write'])
+def test_an_armed_window_never_prices_against_a_saved_disagreeing_one(callback, tmp_path, monkeypatch, failure):
+    from quarterdeck import compaction_windows as windows
+    native, sample, observe, journal = callback
+    runtime = tmp_path / 'runtime'
+    windows.record(runtime, 'claude', '2.1.317', OPUS, 500, 'd' * 64)
+    assistant(native)
+    sample(200)
+    with monkeypatch.context() as patch:
+        failing_saves(patch, failure)
+        observe()                                    # arms 200; its conflict with 500 could not be saved
+        assert journal['context_window']['window'] == 200
+        boundary(native, 150)                        # large under 200, small under 500
+        observe()
+        observe()                                    # unchanged: the receipt's index no longer reaches the armed check
+        assert journal['count'] == 1 and journal['sizes'][-1]['verdict'] == 'unknown window'
+        compaction.save(runtime, 'demo', journal)
+        journal.clear()
+        journal.update(compaction.load(runtime, 'demo'))
+        (runtime / 'statusline/context-demo.json').unlink()
+        observe()                                    # reloaded, no footer, no armed window: the journal still holds it
+        assert journal['count'] == 1 and journal['sizes'][-1]['verdict'] == 'unknown window'
+    observe()
+    assert windows.conflicted(windows.load(runtime), 'claude', '2.1.317', OPUS)
+    assert 'window_disputes' not in journal and journal['count'] == 1
+
+
+def test_a_carried_dispute_is_a_pair_and_a_malformed_carry_is_kept(tmp_path):
+    from quarterdeck import compaction_windows as windows
+    good = dict(program='claude', version='2.1.317', model=OPUS, conflict=[200, 500])
+    bad = [{'program': 'claude'}, dict(good, conflict=[200]), dict(good, conflict=[100, 200, 500])]
+    assert windows.disputes_of(None) == ([], [])
+    assert windows.disputes_of('junk') == ([], ['junk'])
+    assert windows.disputes_of([good, *bad]) == ([(('claude', '2.1.317', OPUS), [200, 500])], bad)
+    assert windows.dispute_items(windows.disputes_of([good])[0]) == [good]
+    name = ('claude', '2.1.317', OPUS)
+    held = windows.dispute({name: (500, 'd' * 64)}, name, [100, 200, 500])  # two numbers suffice
+    assert held[name] == (100, 200) and windows.conflicted(held, *name) and windows.lookup(held, *name) is None
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    windows.record(runtime, 'claude', '2.1.317', OPUS, 500, 'd' * 64)
+    windows.record(runtime, 'claude', '2.1.317', OPUS, 300, 'e' * 64)       # recorded: conflict [300, 500]
+    before = windows.path(runtime).stat().st_mtime_ns
+    assert windows.settle(runtime, [(name, [100, 200])]) == []               # any durable conflict suffices
+    assert windows.path(runtime).stat().st_mtime_ns == before                 # and nothing is written
+
+
+def callback_cell(observe, name):
+    cells = {key: cell.cell_contents for key, cell in zip(observe.__code__.co_freevars, observe.__closure__)}
+    return cells[name]
+
+
+@pytest.mark.parametrize('failure', ['lock', 'write'])
+def test_a_full_carry_is_never_cut_short(callback, tmp_path, monkeypatch, failure):
+    from quarterdeck import compaction_windows as windows
+    native, sample, observe, journal = callback
+    runtime = tmp_path / 'runtime'
+    monkeypatch.setattr(windows, 'MAX_DISPUTES', 2)
+    windows.record(runtime, 'claude', '2.1.317', OPUS, 500, 'd' * 64)
+    full = [dict(program='claude', version='2.1.317', model=model, conflict=[100, 200])
+            for model in ('claude-haiku-5-5', SONNET)]
+    journal['window_disputes'] = deepcopy(full)       # the carry is full
+    boundary(native, 150)
+    sample(200)                                       # a new disagreement on a third tuple
+    with monkeypatch.context() as patch:
+        failing_saves(patch, failure)                 # ... and the write fails
+        observe()
+        assert len(journal['window_disputes']) == 3 and journal['window_disputes'][:2] == full
+        assert journal['sizes'][0]['verdict'] == 'unknown window'
+        compaction.save(runtime, 'demo', journal)      # reload
+        journal.clear()
+        journal.update(compaction.load(runtime, 'demo'))
+        (runtime / 'statusline/context-demo.json').unlink()
+        observe()
+        assert len(journal['window_disputes']) == 3 and journal['count'] == 1
+    observe()                                         # recorded at last, in one write
+    tuples = windows.load(runtime)
+    assert all(windows.conflicted(tuples, 'claude', '2.1.317', model) for model in ('claude-haiku-5-5', SONNET, OPUS))
+    assert 'window_disputes' not in journal and journal['count'] == 1
+
+
+@pytest.mark.parametrize('failure', ['lock', 'write'])
+def test_a_dispute_crosses_a_real_fresh_successor(callback, tmp_path, monkeypatch, failure):
+    from quarterdeck import compaction_windows as windows
+    native, sample, observe, journal = callback
+    runtime = tmp_path / 'runtime'
+    windows.record(runtime, 'claude', '2.1.317', OPUS, 500, 'd' * 64)
+    boundary(native, 150)
+    sample(200)
+    seat, launch = callback_cell(observe, 'seat'), callback_cell(observe, 'launch')
+    with monkeypatch.context() as patch:
+        failing_saves(patch, failure)
+        observe()
+        assert journal['window_disputes'] == [dict(program='claude', version='2.1.317', model=OPUS, conflict=[200, 500])]
+        successor = Native(tmp_path / 'successor.jsonl', 'claude', 'successor')
+        launch.pid, launch.start, launch.at = 789, '789', '2030-01-01T00:00:00.500000+00:00'
+        launch.when = claude.when(launch.at)
+        (tmp_path / 'runtime/trusted/demo/record').write_text(str(successor.path))
+        boundary(successor, 150)
+        found = claude.compactions(successor.path)
+        compaction.observe(seat, journal, successor.path, found, launch)   # a proved fresh successor
+        assert journal['reason'] == 'proved fresh successor'
+        assert journal['window_disputes'] == [dict(program='claude', version='2.1.317', model=OPUS, conflict=[200, 500])]
+        assert journal['count'] == 1 and journal['sizes'][0]['verdict'] == 'unknown window'
+    compaction.observe(seat, journal, successor.path, claude.compactions(successor.path), launch)
+    assert windows.conflicted(windows.load(runtime), 'claude', '2.1.317', OPUS)
+    assert 'window_disputes' not in journal and journal['count'] == 1
+
+
+def test_store_reads_never_block_and_take_only_strict_integers(tmp_path):
+    import os
+    from quarterdeck import compaction_windows as windows
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    os.mkfifo(windows.path(runtime))                 # a reader would block on it
+    assert windows.load(runtime) is windows.UNREADABLE
+    os.unlink(windows.path(runtime))
+    entry = dict(program='claude', version=LINKED, model=OPUS, key='a' * 64)
+    for bad in (dict(entry, window=1000000.0), dict(entry, window=True), dict(entry, window=-1),
+                dict(entry, window=2**63)):
+        windows.path(runtime).write_text(json.dumps({'format': 1, 'tuples': [bad]}))
+        assert windows.load(runtime) is windows.UNREADABLE
+    windows.path(runtime).write_text(json.dumps({'format': True, 'tuples': []}))
+    assert windows.load(runtime) is windows.UNREADABLE
+    windows.path(runtime).write_text(json.dumps({'format': 1, 'tuples': [dict(entry, window=1)] * 2}))
+    assert windows.load(runtime) is windows.UNREADABLE
+    windows.path(runtime).write_text(' ' * (windows.MAX_BYTES + 1))
+    assert windows.load(runtime) is windows.UNREADABLE
