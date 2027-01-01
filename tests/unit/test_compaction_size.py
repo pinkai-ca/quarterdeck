@@ -218,7 +218,10 @@ def test_callback_prices_a_proved_past_summary_and_a_conflict_prices_nothing_new
     assert saved.keys() == {'key', 'stamp', 'window'} and saved['window'] == 200
     assert not any(text in str(saved) for text in [OPUS, 'generated', 'irrelevant', str(native.path)])
     stored = (tmp_path / 'runtime/compaction-windows.json').read_text()
-    assert not any(text in stored for text in ['generated', 'irrelevant', str(native.path), 'demo'])
+    assert not any(text in stored for text in ['generated', 'irrelevant', str(native.path)])  # no conversation,
+    entry = json.loads(stored)['tuples'][0]                                                     # path or display
+    assert (entry['program'], entry['version'], entry['model'], entry['window'], entry['seat']) == (
+        'claude', '2.1.317', OPUS, 200, 'demo')                                                 # the origin seat, kept
     assistant(native, SONNET)
     boundary(native, 1, OPUS)  # a swap away and back: the event's own writer and model still prove the tuple
     observe()
