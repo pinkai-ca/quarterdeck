@@ -28,9 +28,16 @@ class FailingSeat(Seat):
         raise RuntimeError('synthetic up failure')
 
 
+def observed_stop(runtime):
+    """A stop whose observation channel writes into the ship's log folder, made first as a real ship has it: the writer
+    creates no folder, and unwound() proves the channel written and closed (a lost row is never a clean exit)."""
+    (runtime / 'log').mkdir(parents=True, exist_ok=True)
+    return shutdown.Stop(runtime, log_path=runtime / 'log' / 'stop.jsonl')
+
+
 def relaunch(runtime, seat, **options):
     svc = service(runtime)
-    stop = shutdown.Stop(runtime, log_path=runtime / 'log' / 'stop.jsonl')
+    stop = observed_stop(runtime)
     with stop.installed():
         with pytest.raises(SystemExit) as exit:
             with relaunch_intent.section(svc, seat, 'after-order', resume=False, **options):
@@ -47,6 +54,7 @@ def test_a_stop_during_a_relaunch_that_ends_done_leaves_no_deferral_outstanding(
     assert stop.stop_deferred and stop.deferrals == {'relaunch'}, 'the history stays as it was'
     assert stop.relaunch_settled and not stop.deferral_outstanding
     assert stop.unwound() is True, 'the direct exit is no longer declined for this past deferral'
+    assert not stop.observations.lost, 'its channel written and closed'
 
 
 @pytest.mark.parametrize('automatic', [False, True])
@@ -54,13 +62,14 @@ def test_a_relaunch_that_fails_keeps_the_deferral_outstanding(tmp_path, automati
     runtime = tmp_path / 'runtime'
     seat = FailingSeat(runtime, stop_between=True)
     svc = service(runtime)
-    stop = shutdown.Stop(runtime, log_path=runtime / 'log' / 'stop.jsonl')
+    stop = observed_stop(runtime)
     with stop.installed():
         with pytest.raises((SystemExit, RuntimeError)):
             with relaunch_intent.section(svc, seat, 'after-order', resume=False, automatic=automatic):
                 seat.fresh()
     assert stop.stop_deferred and not stop.relaunch_settled and stop.deferral_outstanding
     assert stop.unwound() is False, 'an unresolved section keeps the usual exit'
+    assert not stop.observations.lost, 'declined by the deferral, not by a lost row'
 
 
 def test_an_intent_that_cannot_be_proved_gone_keeps_it(tmp_path, monkeypatch):
@@ -115,6 +124,7 @@ from types import SimpleNamespace
 from quarterdeck import relaunch_intent, servicectl, shutdown
 runtime = Path(sys.argv[1])
 events = []
+(runtime / 'log').mkdir()  # the ship's log folder, as a real ship has it: the stop's writer creates none
 svc = SimpleNamespace(runtime=runtime, log=lambda event, **data: None)
 seat = SimpleNamespace(name='worker-1', ship=SimpleNamespace(runtime=runtime),
                        launched=lambda: SimpleNamespace(at='2000-01-01T00:00:00+00:00'))
@@ -132,6 +142,7 @@ else:
     code = 'no exit'
 (runtime / 'result.json').write_text(json.dumps(dict(
     code=code, events=events, unwound=stop.unwound(), outstanding=stop.deferral_outstanding,
+    lost=stop.observations is None or stop.observations.lost,
     intent=relaunch_intent.path(runtime, 'worker-1').exists())))
 '''
 
@@ -151,7 +162,7 @@ def test_term_during_the_relaunch_reaches_a_clean_exit_when_it_completes(tmp_pat
             child.wait(timeout=10)
     assert code == 0 and child.returncode != -signal.SIGKILL
     result = json.loads((runtime / 'result.json').read_text())
-    assert result == dict(code=0, events=['down', 'up'], unwound=True, outstanding=False, intent=False)
+    assert result == dict(code=0, events=['down', 'up'], unwound=True, outstanding=False, lost=False, intent=False)
 
 
 # -- the service's own shutdown decision (Service.run's terms, then cli.cmd_service's choice) ---------------------
