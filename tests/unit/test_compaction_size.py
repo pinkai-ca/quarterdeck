@@ -668,6 +668,117 @@ def test_codex_0180_astra_is_measured_with_every_join(tmp_path, tokens, expected
     assert compaction.fresh_count(found) == expected
 
 
+def settings_checkpoint(native, tokens=42):
+    data = checkpoint(native, tokens, version='0.180.0')
+    meta, start, _, context, count, preceding, _ = (row['payload'] for row in native.rows)
+    meta.update(session_id=native.conversation, model_provider='provider', cwd='/project',
+                runtime_workspace_roots=['/project'])
+    start.update(collaboration_mode_kind='default')
+    saved = data['resume_metadata']['previous_turn_settings']
+    saved.update(cyber_access_program='synthetic', comp_hash='synthetic-hash', realtime_active=False)
+    context.update(saved, cwd='/project', summary='none', effort='high', disabled_plugin_ids=[],
+                   approval_policy='never', approvals_reviewer='user', permission_profile=dict(type='disabled'))
+    nested = dict(model=ASTRA, reasoning_effort='high', developer_instructions='Synthetic instructions')
+    settings = dict(model=ASTRA, model_provider_id='provider', cwd='/project', runtime_workspace_roots=['/project'],
+                    disabled_plugin_ids=[], approval_policy='never', approvals_reviewer='user',
+                    requested_approvals_reviewer='user', permission_profile=dict(type='disabled'),
+                    reasoning_effort='high', collaboration_mode=dict(mode='default', settings=nested),
+                    reasoning_summary='auto', service_tier='default',
+                    guardian_retention=dict(assistant_record_bytes=32, user_record_bytes=16))
+    event = dict(type='thread_settings_applied', thread_id=native.conversation, thread_settings=settings)
+    native.rows.insert(4, dict(type='event_msg', timestamp=native.rows[3]['timestamp'], payload=event))
+    return dict(meta=meta, start=start, context=context, event=event, settings=settings, nested=nested,
+                window=count['info'], preceding=preceding, latest=data['latest_token_usage_record'], saved=saved)
+
+
+@pytest.mark.parametrize('tokens,expected', [(129199, 0), (129200, 1)])
+def test_adjacent_settings_keep_the_measured_window_across_an_append(tmp_path, monkeypatch, tokens, expected):
+    native = Native(tmp_path / 'rollout-synthetic.jsonl', 'codex')
+    settings_checkpoint(native, tokens)
+    tail = native.rows[4:]
+    del native.rows[4:]
+    native.flush()
+    before = codex.compactions(native.path)
+    assert before.count == 0
+    with native.path.open('a') as stream:
+        for row in tail:
+            stream.write(json.dumps(row) + '\n')
+    found = codex.compactions(native.path)
+    assert found.matches_prefix(before.extent, before.digest)
+    assert found.sizes == (Size('codex compaction input', ASTRA, tokens, 258400, '0.180.0'),)
+    assert compaction.fresh_count(found) == expected
+    json_record._snapshots.clear()
+    assert codex.compactions(native.path) == found
+    monkeypatch.setattr(record_file, 'LINES_BOUND', 64)
+    assert codex.compactions(native.path) == found
+
+
+@pytest.mark.parametrize('part,key,value', [
+    ('meta', 'cli_version', '0.177.1'), ('meta', 'session_id', None),
+    ('meta', 'model_provider', 'changed'), ('meta', 'cwd', '/different'),
+    ('meta', 'runtime_workspace_roots', ['/other']), ('start', 'collaboration_mode_kind', 'plan'),
+    ('start', 'model_context_window', True), ('window', 'model_context_window', 475000),
+    ('context', 'turn_id', 'other'), ('context', 'root_turn_id', 'other'),
+    ('context', 'summary', 'auto'), ('context', 'effort', 'low'), ('context', 'cwd', '/elsewhere'),
+    ('event', 'thread_id', 'different'), ('event', 'thread_settings', None), ('event', 'turn_id', 'extra'),
+    ('settings', 'model', 'different'), ('settings', 'reasoning_effort', 'low'),
+    ('settings', 'approval_policy', 'changed'), ('settings', 'approvals_reviewer', 'changed'),
+    ('settings', 'requested_approvals_reviewer', 'changed'), ('settings', 'disabled_plugin_ids', ['changed']),
+    ('settings', 'permission_profile', dict(type='other')), ('settings', 'service_tier', 'other'),
+    ('settings', 'reasoning_summary', 'none'), ('settings', 'new_selector', 'unknown'),
+    ('settings', 'guardian_retention', dict(assistant_record_bytes=True, user_record_bytes=16)),
+    ('nested', 'model', 'different'), ('nested', 'reasoning_effort', 'low'),
+    ('nested', 'developer_instructions', None), ('preceding', 'response_id', 'other'),
+    ('saved', 'comp_hash', 'changed'), ('saved', 'cyber_access_program', 'changed'),
+    ('saved', 'realtime_active', 0), ('context', 'comp_hash', None),
+    ('latest', 'model', 'different'), ('latest', 'root_turn_id', 'different'),
+    ('latest', 'turn_token_usage', None), ('latest', 'session_id', 'other'),
+    ('latest', 'thread_token_usage', {}), ('latest', 'extra', 'unknown'), ('saved', 'extra', 'unknown'),
+])
+def test_unproved_settings_lose_the_compaction_model(tmp_path, part, key, value):
+    native = Native(tmp_path / 'rollout-synthetic.jsonl', 'codex')
+    fields = settings_checkpoint(native)
+    if value is None:
+        del fields[part][key]
+    else:
+        fields[part][key] = value
+    if part == 'latest':
+        native.rows[-2]['payload'] = deepcopy(fields['latest'])
+    native.flush()
+    found = codex.compactions(native.path)
+    assert found.sizes == (Size('codex compaction input'),)
+    assert compaction.fresh_count(found) == 1
+
+
+@pytest.mark.parametrize('fault', [
+    'gap', 'duplicate', 'new context', 'reroute', 'stale', 'empty response', 'roots', 'changed model', 'mode',
+])
+def test_settings_cannot_bridge_an_ambiguous_turn_or_usage(tmp_path, fault):
+    native = Native(tmp_path / 'rollout-synthetic.jsonl', 'codex')
+    fields = settings_checkpoint(native)
+    if fault == 'gap':
+        native.rows.insert(4, native.rows[5])
+    elif fault == 'duplicate':
+        native.rows.insert(5, native.rows[4])
+    elif fault == 'new context':
+        native.rows.insert(5, native.rows[3])
+    elif fault == 'reroute':
+        native.rows.insert(5, dict(native.rows[4], payload=dict(type='model_reroute')))
+    elif fault == 'stale':
+        native.rows.pop(-2)
+    elif fault == 'roots':
+        fields['meta']['runtime_workspace_roots'] = fields['settings']['runtime_workspace_roots'] = ['/other']
+    elif fault == 'changed model':
+        fields['settings']['model'] = fields['nested']['model'] = 'different'
+    elif fault == 'mode':
+        fields['settings']['collaboration_mode']['mode'] = 'plan'
+    else:
+        native.rows[-1]['payload']['compaction_response_id'] = ''
+        fields['preceding']['response_id'] = fields['latest']['response_id'] = ''
+    native.flush()
+    assert codex.compactions(native.path).sizes == (Size('codex compaction input'),)
+
+
 def test_a_result_reached_through_a_system_row_proves_no_branch(tmp_path):
     native = Native(tmp_path / 'claude.jsonl', 'claude')
     latest = step(native)

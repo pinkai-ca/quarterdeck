@@ -113,40 +113,112 @@ _COMPACTION_WINDOWS = {
 }
 
 
+def _settings_origin(fields, provider):
+    """The measured workspace and provider. Keep no paths from the session in the streaming reader."""
+    from .compactions import identity
+
+    cwd = fields.get('cwd')
+    if (isinstance(cwd, str) and cwd.strip() and fields.get('runtime_workspace_roots') == [cwd]
+            and isinstance(provider, str) and provider.strip()):
+        return identity(dict(cwd=cwd, provider=provider))
+
+
+def _settings_context(fields, effort):
+    from .compactions import identity
+
+    if (fields.get('disabled_plugin_ids') == [] and fields.get('permission_profile') == {'type': 'disabled'}
+            and all(isinstance(v, str) and v.strip() for v in
+                    (effort, fields.get('cwd'), fields.get('approval_policy'), fields.get('approvals_reviewer')))):
+        return identity(dict(effort=effort, cwd=fields['cwd'], policy=fields['approval_policy'],
+                             reviewer=fields['approvals_reviewer']))
+
+
+def _settings_before_summary(context):
+    """The values repeated in resume_metadata.previous_turn_settings must also survive the checkpoint."""
+    from .compactions import identity
+
+    saved = {key: context.get(key) for key in ('model', 'cyber_access_program', 'comp_hash', 'realtime_active')}
+    if (_shape(saved, dict(model=str, cyber_access_program=str, comp_hash=str, realtime_active=bool))
+            and saved['cyber_access_program'].strip() and saved['comp_hash'].strip()):
+        return identity(saved)
+
+
+def _restated_settings(event, conversation, origin, context, model):
+    """0.180.0 gives no turn ID here. Only the row immediately following its proved context can match."""
+    if (not origin or not context or event.keys() != {'type', 'thread_id', 'thread_settings'}
+            or event['thread_id'] != conversation):
+        return False
+    settings = event['thread_settings']
+    if not _shape(settings, dict(model=str, model_provider_id=str, cwd=str, runtime_workspace_roots=list,
+                                 disabled_plugin_ids=list, approval_policy=str, approvals_reviewer=str,
+                                 requested_approvals_reviewer=str, permission_profile=dict, reasoning_effort=str,
+                                 collaboration_mode=dict, reasoning_summary=str, service_tier=str,
+                                 guardian_retention=dict)):
+        return False
+    mode = settings['collaboration_mode']
+    if not _shape(mode, dict(mode=str, settings=dict)) or mode['mode'] != 'default':
+        return False
+    nested = mode['settings']
+    return (_shape(nested, dict(model=str, reasoning_effort=str, developer_instructions=str))
+            and _shape(settings['guardian_retention'], dict(assistant_record_bytes=int, user_record_bytes=int))
+            and settings['model'] == nested['model'] == model
+            and settings['reasoning_effort'] == nested['reasoning_effort']
+            and settings['requested_approvals_reviewer'] == settings['approvals_reviewer']
+            and settings['reasoning_summary'] == 'auto' and settings['service_tier'] == 'default'
+            and _settings_origin(settings, settings['model_provider_id']) == origin
+            and _settings_context(settings, settings['reasoning_effort']) == context)
+
+
 class _CompactionUsage:
     """Keep just the current turn's structural joins and the preceding usage row's fingerprint."""
 
     def __init__(self):
         self.version = self.turn = self.root = self.window = self.model = self.previous = None
+        self.origin = self.context = self.saved = None
+        self.default_mode = self.restated = False
 
     def take(self, row, history):
         from .compactions import identity
 
         kind, payload = row['type'], row['payload']
-        previous = self.previous
-        self.previous = None
+        previous, context = self.previous, self.context
+        self.previous = self.context = None
         if kind == 'session_meta':
             self.version = payload.get('cli_version')
+            if self.version == '0.180.0' and payload.get('session_id') == history.conversation:
+                self.origin = _settings_origin(payload, payload.get('model_provider'))
         elif kind == 'event_msg':
             event = payload.get('type')
             if event == 'task_started':
                 self.turn, self.root = payload.get('turn_id'), payload.get('root_turn_id')
                 self.model = None
                 self.window = payload.get('model_context_window')
+                self.default_mode = payload.get('collaboration_mode_kind') == 'default'
+                self.restated = False
+                self.saved = None
             elif event == 'token_count':
                 info = payload.get('info')
                 if isinstance(info, dict) and 'model_context_window' in info:
                     window = info['model_context_window']
                     if type(window) is not int or window != self.window:
                         self.window = None
+            elif event == 'thread_settings_applied' and self.saved and _restated_settings(
+                    payload, history.conversation, self.origin, context, self.model):
+                self.restated = True
             elif event in ('task_complete', 'turn_aborted', 'model_reroute', 'thread_settings_applied'):
                 self.turn = self.model = self.window = None
         elif kind == 'turn_context':
             model = payload.get('model')
-            if (not self.same_turn(payload) or not isinstance(model, str) or not isinstance(self.version, str)
-                    or (self.version, model) not in _COMPACTION_WINDOWS or self.model not in (None, model)):
+            if (self.restated or not self.same_turn(payload) or not isinstance(model, str)
+                    or not isinstance(self.version, str) or (self.version, model) not in _COMPACTION_WINDOWS
+                    or self.model not in (None, model)):
                 self.turn = self.model = self.window = None
             else:
+                # The measured context says none and the adjacent event says auto. Neither substitutes for the other.
+                if (self.origin and self.default_mode and self.model is None and payload.get('summary') == 'none'
+                        and type(self.window) is int and self.window == _COMPACTION_WINDOWS[self.version, model]):
+                    self.context = _settings_context(payload, payload.get('effort'))
+                    self.saved = _settings_before_summary(payload)
                 self.model = model
         elif kind == 'token_usage_record':
             self.previous = identity(payload)
@@ -183,6 +255,14 @@ class _CompactionUsage:
                 and isinstance(usage, dict) and {'input_tokens', 'output_tokens', 'total_tokens'} <= usage.keys()
                 and usage_tokens(usage).complete):
             tokens = usage['input_tokens']
+        if self.restated:
+            # With no turn ID on the settings event, require the entire final join before naming a model.
+            if (window is None or tokens is None or identity(settings) != self.saved
+                    or not _shape(latest, dict(thread_id=str, turn_id=str, session_id=str, root_turn_id=str,
+                                               response_id=str, model=str, usage=dict, turn_token_usage=dict,
+                                               thread_token_usage=dict))
+                    or not all(latest.values())):
+                return Size(source)
         return Size(source, self.model, tokens, window, self.version)
 
 
