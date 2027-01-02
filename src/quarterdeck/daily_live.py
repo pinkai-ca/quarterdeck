@@ -539,7 +539,8 @@ class _LentDuringSetup(Exception):
 
 def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
            exercise=None, after_teardown=None, artifact=None, pool_name=None, discovered=False,
-           remote_test: str | None = None, remote_test_name: str | None = None, stopped_at=None) -> CheckRun:
+           remote_test: str | None = None, remote_test_name: str | None = None, stopped_at=None,
+           life: int | None = None) -> CheckRun:
     """``qd check PROGRAM --minimal`` with every copied seat's workspace inside the throwaway.
 
     The workspace sits beside the copied ship, outside its folder and away from the originating project.
@@ -557,6 +558,9 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
 
     ``stopped_at`` is told the first failure once, before the teardown, as (STAGES code, FAILURE_CLASSES code), so a
     caller's teardown callback can keep it through a cut; the result carries the same pair.
+
+    ``life`` is the throwaway's lease in seconds (disposable_lease, 1 minute to 8 hours), 30 minutes unless given;
+    it is checked before anything is made and fixed when the lease is armed, before the server starts.
     """
     from .check import LENT, check_pool
 
@@ -568,6 +572,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         raise ShipError('a named pool requires a fixed qualification exercise')
     if (remote_test is None) != (remote_test_name is None):
         raise ShipError('an agreed remote-control test is named by its approval post and its own name, both')
+    from . import disposable_lease
+    disposable_lease.initial(life)  # a life outside the lease's bounds is refused before anything is made
     if discovered and (exercise is None or artifact is None or pool_name is not None
                        or origin.program_pins.get(program) is None or origin.artifact(program, artifact.sha256)):
         raise ShipError('a discovered candidate needs a fixed exercise, the declared stable pin and its own digest')
@@ -622,7 +628,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         durable.replace_file(folder / 'ship.toml', declaration)
         from . import pool_fence
         creation = pool_fence.creation('daily-live', origin.runtime)
-        pool_fence.mark(parent, created=creation)  # made just above
+        pool_fence.mark(parent, life=life, created=creation)  # made just above
         # From here the root is removed only as the folder made, with this creation's token: a failure before the
         # mark keeps the plain removal of an unmarked root.
         made = dict(identity=created_as, token=creation["token"])
@@ -684,7 +690,6 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         tmux = open_private(parent, environment)
         socket = tmux.socket
         pool_fence.bind_socket(parent, folder, socket)  # the scratch names its server before the check starts
-        from . import disposable_lease
         disposable_lease.admit(copied, "daily live check")  # its lifetime timer runs before its server does
         start_private(tmux)
         disposable_lease.pin_server(copied, tmux)  # the timer ends this exact server and no other

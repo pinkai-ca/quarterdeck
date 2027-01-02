@@ -187,3 +187,48 @@ provider = "synthetic"
     assert result.exit_code == 0 and result.retained is None and len(checked) == 1
     assert not Path(result.place).exists(), 'the scratch and its staged pools leave with the throwaway'
     assert sorted(p.name for p in sign_in.iterdir()) == [] and load(origin_folder).pools['claude'].config_dir == sign_in
+
+
+def _synthetic_origin(tmp_path):
+    folder = tmp_path / 'origin'
+    folder.mkdir()
+    (folder / 'ship.toml').write_text('[ship]\nname = "synthetic"\ncode = "checkout"\n\n'
+                                      '[pools.synthetic]\nprovider = "synthetic"\n')
+    return load(folder)
+
+
+def test_a_chosen_life_is_the_lease_the_throwaway_runs_under(tmp_path, monkeypatch):
+    from quarterdeck import pool_fence
+
+    origin = _synthetic_origin(tmp_path)
+    leases = []
+
+    def run(argv, **kwargs):
+        if argv[:1] == ['git']:
+            return real_run(argv, **kwargs)
+        parent = Path(argv[argv.index('--ship') + 1]).parent
+        leases.append(json.loads((parent / pool_fence.SCRATCH / pool_fence.RECORD).read_text())['lease'])
+        return SimpleNamespace(returncode=0, stdout='synthetic check', stderr='')
+
+    monkeypatch.setattr(daily_live, 'open_private', lambda parent, environment=None: SimpleNamespace(
+        socket='/synthetic/private/socket', close=lambda: True, new_session=lambda name: 'bootstrap',
+        kill_session_id=lambda identity: None, run=answer(environment)))
+    monkeypatch.setattr(daily_live.subprocess, 'run', run)
+    monkeypatch.setattr(disposable_lease, 'pin_server', lambda ship, server: None)
+    result = daily_live.invoke(origin, 'fake', tmp_path / 'scratch', '/synthetic/qd', life=90 * 60)
+    assert result.exit_code == 0 and result.retained is None
+    [lease] = leases
+    assert lease['life'] == 90 * 60, 'the life given, not the default'
+    assert lease['deadline'] == lease['armed_at'] + 90 * 60, 'armed with that life before the check ran'
+    assert not Path(result.place).exists()
+
+
+@pytest.mark.parametrize('life', [30, disposable_lease.MAX_LIFE + 1, True, '5400'])
+def test_a_life_outside_the_lease_bounds_is_refused_before_anything_is_made(tmp_path, monkeypatch, life):
+    origin = _synthetic_origin(tmp_path)
+    scratch = tmp_path / 'scratch'
+    monkeypatch.setattr(daily_live, 'open_private', lambda *_: pytest.fail('started with a refused life'))
+    with pytest.raises(ShipError, match="a throwaway's life"):
+        daily_live.invoke(origin, 'fake', scratch, '/synthetic/qd', life=life)
+    assert not scratch.exists(), 'no throwaway root was made'
+    assert not origin.runtime.exists()
