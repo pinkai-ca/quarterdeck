@@ -82,13 +82,20 @@ def captain(ship) -> str:
 
 
 def eligible(ship, seat: str) -> None:
-    """A crew seat the order may name: declared, not a hand, not the desk, in no human or office session."""
+    """A crew seat the order may name: declared, not a hand, not the desk, in no human or office session, and jailed
+    on none of its pools. The jail is read from the seat's own sandbox setting (Ship.jailed: ``sandbox = true``, or a
+    local endpoint pool where the ship says nothing), on every pool it declares, whatever its role: a seat that runs
+    in a sandbox runs a model the ship trusts less, and is never named to raise."""
     spec = ship.seats.get(seat)
     if spec is None:
         raise ShipError(f"{seat} is not a declared seat of {ship.folder.name}")
     session = ship.sessions.get(spec.session)
     if spec.role in EXCLUDED_ROLES or session is None or session.human or spec.session == "office":
         raise ShipError(f"{seat} may not raise a ship on the captain's order (a hand, the desk and the office do not)")
+    if jailed := [pool for pool in spec.pools if ship.jailed(spec.for_pool(pool), ship.pool(pool))]:
+        raise ShipError(f"{seat} may not raise a ship on the captain's order: it runs in a sandbox on pool {jailed[0]} "
+                        "(sandbox = true, or a local endpoint pool), and a sandboxed seat never raises, whatever its "
+                        "role")
 
 
 def _digest(message) -> str:

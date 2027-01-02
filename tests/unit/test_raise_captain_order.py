@@ -135,6 +135,52 @@ def test_only_a_crew_seat_may_be_named(harbor):
             raise_order.eligible(harbor, seat)
 
 
+# Seats of every role that run in a sandbox, each by its own setting: asked for, a local endpoint's default, or a later
+# pool of its list; and one on a local endpoint that the ship runs open.
+JAILED = {
+    'gull': ('role = "worker"\nharness = "fake"\npool = "fake"\nsandbox = true', 'fake'),
+    'tern': ('role = "engineer"\nharness = "fake"\npool = "fake"\nsandbox = true', 'fake'),
+    'skua': ('role = "worker"\nharness = "pi"\npool = "harbor-local"', 'harbor-local'),
+    'heron': ('role = "worker"\nharness = "fake"\n'
+              'pool = ["fake", {pool = "harbor-local", harness = "pi", model = "qwen-local"}]', 'harbor-local'),
+}
+OPEN = 'role = "worker"\nharness = "pi"\npool = "harbor-local"\nsandbox = false'
+CAPTAIN = '[seats.keel]\nsession = "crew"\nrole = "captain"\nharness = "fake"\npool = "fake"\n'
+
+
+def jailed_harbor(tmp_path, *, captain_jailed=False):
+    """The synthetic ship with the seats above, in a project of its own; loaded only, since eligible() reads the
+    declaration alone."""
+    text = SHIP + ''.join(f'\n[seats.{name}]\nsession = "crew"\n{body}\n'
+                          for name, body in {**{n: b for n, (b, _) in JAILED.items()}, 'ibis': OPEN}.items())
+    if captain_jailed:
+        assert text.count(CAPTAIN) == 1
+        text = text.replace(CAPTAIN, CAPTAIN + 'sandbox = true\n')
+    folder = tmp_path / 'jailed-project' / 'ships' / 'harbor'
+    folder.mkdir(parents=True)
+    (folder / 'ship.toml').write_text(text)
+    return ships.load(folder)
+
+
+@pytest.mark.parametrize('seat', sorted(JAILED))
+def test_a_sandboxed_seat_is_never_named_whatever_its_role(tmp_path, seat):
+    ship = jailed_harbor(tmp_path)
+    with pytest.raises(ShipError, match=f'{seat} may not raise .* runs in a sandbox on pool {JAILED[seat][1]}') as refused:
+        raise_order.eligible(ship, seat)
+    assert 'whatever its role' in str(refused.value)
+
+
+def test_the_captain_itself_is_refused_in_a_sandbox_and_the_other_rules_stand(tmp_path):
+    ship = jailed_harbor(tmp_path, captain_jailed=True)
+    with pytest.raises(ShipError, match='keel may not raise .* runs in a sandbox on pool fake'):
+        raise_order.eligible(ship, 'keel')
+    raise_order.eligible(ship, 'rivet')
+    raise_order.eligible(ship, 'ibis')  # a local endpoint the ship runs open is no sandbox
+    for seat in ('desk', 'pebble'):
+        with pytest.raises(ShipError, match='a hand, the desk and the office do not'):
+            raise_order.eligible(ship, seat)
+
+
 # -- filing and its historical check ----------------------------------------------------------------------------------
 
 def test_the_captains_order_is_filed_with_its_proof_and_checked_on_use(harbor):
@@ -528,6 +574,21 @@ def test_a_tended_shuttle_is_raised_and_started_under_the_raisers_claim(harbor, 
     assert raise_order.claimed_for(harbor, started[0][1][raise_desk.START_ENV], 'rivet', 'errand')
     told = [m for m in post.Store(harbor.runtime).all() if m.to == 'desk' and m.sender == post.SHIP]
     assert len(told) == 1 and message.id in told[0].body
+
+
+@pytest.mark.parametrize('kind, name, pools, extra', [
+    ('shuttle', 'errand', ['anthropic=paid', 'openai=harbor-codex'], {}),
+    ('design-forum', 'atelier', ['claude=paid', 'codex=harbor-codex', 'grok=harbor-claude'],
+     dict(commissioner='keel@harbor')),
+])
+def test_a_forum_or_a_shuttle_on_a_pool_paid_by_key_is_refused(harbor, stubbed, kind, name, pools, extra):
+    message = order(harbor, f'raise kind={kind} name={name} seat=rivet')
+    with pytest.raises(ShipError, match='pool paid .* paid by key'):
+        raise_captain.run(args(kind=kind, name=name, pool=pools, on_captain_order=message.id, **extra),
+                          operations=SimpleNamespace(up=lambda *a, **k: pytest.fail('a seat was started')))
+    assert not list((harbor.runtime / raise_order.FOLDER / 'claims').glob('*')), 'the order is not claimed'
+    assert not [m for m in post.Store(harbor.runtime).all() if m.to == 'desk' and m.sender == post.SHIP]
+    assert not (harbor.folder.parent / name).exists() and not (harbor.runtime / 'raise' / name).exists()
 
 
 @pytest.mark.parametrize('model, effort, refused', [
