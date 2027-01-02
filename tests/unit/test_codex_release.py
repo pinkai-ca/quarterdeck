@@ -1100,6 +1100,9 @@ def test_the_batch_qualifies_the_exact_candidate_in_the_disposable_only(origin, 
     release = codex.release(row, codex_cases.contract())
     receipt = release_qualification.retained_receipt(origin.ship, release, 'codex-release')
     assert receipt is not None and set(receipt['cases']) == set(codex_cases.CASES)
+    # The synthetic entry passed a disposable turn, but its bytes have no measured queue proof.
+    assert 'queue executable' in codex_cases.default_hold(origin.ship, row['bundle_digest'])
+    assert (origin.folder / 'ship.toml').read_bytes() == declaration
 
 
 def test_the_batch_qualification_is_one_attempt_a_day_and_has_no_other_entry(origin, monkeypatch, disposable):

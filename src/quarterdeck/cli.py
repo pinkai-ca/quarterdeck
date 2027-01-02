@@ -377,6 +377,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('seat')
     p.add_argument('pool')
     p.add_argument('proof', help='the completed wave’s native release-pair proof name')
+    p = verb('release-default-check', cmd_release_default_check,
+             'check a verified bundle for a reviewed default change without changing the declaration')
+    p.add_argument('program')
+    p.add_argument('digest', help="the installed bundle's SHA-256")
     p = verb('release-qualify-authorized', cmd_release_qualify_authorized,
              'take and qualify one reviewed release, once, by its program, exact tag and archive digest')
     p.add_argument('program')
@@ -1120,6 +1124,21 @@ def cmd_release_revert_publication(args: argparse.Namespace) -> str:
         raise ShipError('a publication is taken back by its exact commit: all 40 lowercase hexadecimal characters')
     return _publication_act(args, ship, 'revert', dict(commit=args.commit),
                             lambda core: core.revert(ship, args.commit))
+
+
+def cmd_release_default_check(args: argparse.Namespace) -> str:
+    from .harness import release_sources
+
+    check = getattr(release_sources.qualification_suite(args.program), 'default_hold', None)
+    if check is None:
+        raise ShipError(f'no default eligibility check for {args.program}')
+    if not re.fullmatch(r'[0-9a-f]{64}', args.digest):
+        raise ShipError('the bundle digest must be 64 lowercase hexadecimal characters')
+    reason = check(load_ship(args), args.digest)
+    if reason is not None:
+        args.exit_code = 1
+        return f'{args.program} bundle {args.digest} held ({reason})'
+    return f'{args.program} bundle {args.digest} eligible for a reviewed default change'
 
 
 def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:

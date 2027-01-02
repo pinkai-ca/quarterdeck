@@ -74,6 +74,14 @@ def record_first(program: str | None, version: str | None) -> bool:
     return program == CODEX and version == CODEX_177
 
 
+def codex_default_supported(version, size) -> bool:
+    """A digest alone cannot add a preview reader. Require the measured submission and rest forms too."""
+    from .codex_screen_forms import PLAIN_REST_GEOMETRY, PLAIN_REST_VERSION
+
+    return (witness(CODEX) == PREVIEW and version == CODEX_177 == PLAIN_REST_VERSION
+            and record_first(CODEX, version) and size == PLAIN_REST_GEOMETRY and size[1] >= CODEX_177_MIN_ROWS)
+
+
 def unknown(program: str, act: str) -> str:
     return (f'Its program, {program}, does not show whether input is waiting, so {act} could lose it; '
             'this risk is not closed for its program yet')

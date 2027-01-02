@@ -810,6 +810,20 @@ Quiet still requires the live record-first verdict and a separate composer
 at rest. An unknown tool state still needs the door's launch-bound evidence.
 The rehearsal and ordinary seats keep their own settings.
 
+An empty queue after the disposable turn cannot show how the program
+displays a waiting message. Before a reviewed default change,
+`qd release-default-check codex BUNDLE_SHA256` verifies the saved daily or
+authorized candidate again and requires a passing receipt for that bundle,
+publisher identity, platform and current contract. Changes to the queue
+reader change both the contract and the rehearsal key. The check compares
+the entry point's own SHA-256 with the measured queue executable for that
+version. It also requires the queue reader at the declared pane size,
+counted completion and resting screen readers, and a measured context
+window for each declared Codex model, including alternative pool choices.
+A missing measurement holds the default. Disposable measurements can still
+proceed. Optional features such as active allowance polling, paste clearing
+and live setting changes keep their own version checks.
+
 The first failing case also saves `first-failure.json` beside the fixed
 campaign's state before the disposable is removed. It records the case,
 phase, fixed reason, exception class, named probe verdicts, and the final

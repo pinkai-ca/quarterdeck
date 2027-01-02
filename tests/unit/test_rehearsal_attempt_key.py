@@ -181,6 +181,7 @@ def test_every_rehearsed_program_has_its_exact_set():
 
 
 def test_codex_covers_its_fixed_case_contract_and_claude_its_cases():
+    assert 'harness/queue_witness.py' in codex_cases.FILES
     assert set(codex_cases.FILES) <= set(rr.attempt_modules('codex'))
     assert {'harness/codex_rehearsal.py', 'harness/codex_cases.py'} <= set(rr.attempt_modules('codex'))
     assert {'harness/claude_rehearsal.py', 'harness/claude_bounded_rehearsal.py',
@@ -247,6 +248,15 @@ def test_every_covered_module_alone_moves_the_key(program):
     key = rr.attempt_key(program, files)
     keys = {name: rr.attempt_key(program, changed(files, name)) for name in rr.attempt_modules(program)}
     assert key not in keys.values() and len(set(keys.values())) == len(keys)
+
+
+def test_queue_witness_alone_changes_the_fixed_codex_contract(ship, monkeypatch):
+    stamp = reader_stamp.files_stamp
+    monkeypatch.setattr(reader_stamp, 'files_stamp',
+                        lambda names, root=None: stamp(names, ship.package if names == codex_cases.FILES else root))
+    before = codex_cases.contract()
+    ship.install(changed(source_files(), 'harness/queue_witness.py'))
+    assert codex_cases.contract() != before
 
 
 def test_the_door_moves_both_keys_and_the_service_neither():

@@ -28,7 +28,7 @@ PRIVATE_SCREEN = True  # the failure observer supplies a separate, masked final 
 CASES = ('launch', 'startup-record', 'screen', 'quiet', 'queued-input', 'tool', 'turn', 'receipt', 'limit',
          'refusal', 'record-read', 'allowance', 'attribution')
 FILES = ('harness/codex_cases.py', 'harness/codex_program.py', 'harness/codex_release.py',
-         'harness/codex_qualification_diagnostics.py',
+         'harness/codex_qualification_diagnostics.py', 'harness/queue_witness.py',
          'harness/codex_signature.py', 'release_qualification.py', 'daily_live.py', 'check.py', 'seat.py',
          'door.py', 'idle.py', 'ledger.py', 'order_attribution.py', 'sandbox.py', 'key_launch.py',
          # The screen helpers the door and idle reach for Codex through capabilities: its launch-bound forms (the
@@ -69,28 +69,87 @@ def require_origin(ship, release):
     raise qualification.Held('a Codex release is qualified only by the batch that verified it')
 
 
-def require_discovered(ship, release, pin):
-    """The release and bundle must be exactly a verified candidate the ship saved, verified whole again.
+def _verified_candidates(runtime, digest):
+    """Daily and reviewed candidates for this bundle, verified whole again on either path."""
+    from . import codex_release as source
 
-    That is the daily batch's saved candidate, or the candidate of a reviewed one-use authorization; both are the
-    same receipt from the same install path, and each is verified whole again here.
-    """
-    from .codex_release import Held, authorized_candidates, release as candidate_release, saved_candidate, staged
-
-    def rows():
-        for source in (lambda: [saved_candidate(ship.runtime)[0]], lambda: authorized_candidates(ship.runtime)):
+    try:
+        saved = source.saved_candidate(runtime)
+        if saved and saved[1].sha256 == digest:
+            yield saved
+    except (source.Held, OSError, TypeError):
+        pass
+    try:
+        rows = source.authorized_candidates(runtime)
+    except (source.Held, OSError, TypeError):
+        return
+    for row in rows:
+        if row.get('bundle_digest') == digest:
             try:
-                yield from source()
-            except (Held, OSError, TypeError):
+                yield row, source.staged(runtime, row)
+            except source.Held:
                 continue
 
-    for row in rows():
+
+def require_discovered(ship, release, pin):
+    """The release and bundle must be exactly a verified candidate the ship saved."""
+    from .codex_release import release as candidate_release
+
+    for row, verified in _verified_candidates(ship.runtime, release.bundle_digest):
         try:
-            if candidate_release(row, contract()) == release and staged(ship.runtime, row) == pin:
+            if verified == pin and candidate_release(row, contract()) == release:
                 return
-        except (Held, KeyError, TypeError):
+        except (KeyError, TypeError, ValueError):
             continue
     raise qualification.Held('fixed qualification differs from every verified Codex candidate')
+
+
+def default_hold(ship, digest):
+    """Review a proposed default without declaring it or requiring its readers for a disposable measurement."""
+    from . import codex_release as source
+
+    try:
+        current = contract()
+        candidates = {(source.release(row, current), pin)
+                      for row, pin in _verified_candidates(ship.runtime, digest)}
+        if len(candidates) != 1:
+            return 'no unique verified candidate for this bundle'
+        release, pin = candidates.pop()
+        if release.platform != source._target():
+            return 'candidate platform differs from this machine'
+        if qualification.retained_receipt(ship, release, 'codex-release') is None:
+            return 'no passing qualification for this candidate and current contract'
+        return _reader_hold(ship, release.version, pin)
+    except (source.Held, qualification.Held, OSError, KeyError, TypeError, ValueError):
+        return 'candidate or reader evidence unavailable'
+
+
+def _reader_hold(ship, version, pin):
+    from . import codex, queue_witness
+
+    # The publisher receipt names the whole bundle. The queue proof names the bytes of bin/codex alone.
+    expected = queue_witness.CODEX_DIGESTS.get(version)
+    if not expected:
+        return 'no measured queue executable for this version'
+    with pin.path.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+            return 'candidate executable differs from the measured queue executable'
+    if version not in codex.COUNTED_VERSIONS:
+        return 'unmeasured completion format'
+    if version not in CodexHarness.background_versions or version not in CodexHarness.background_rest_versions:
+        return 'unmeasured background or resting screen'
+    routes = [choice for spec in ship.seats.values() for name in spec.pools
+              if (choice := spec.for_pool(name)).harness == PROGRAM]
+    if not routes:
+        return 'no declared seat for this program'
+    for choice in routes:
+        size = ship.sessions[choice.session].window_size
+        if not queue_witness.codex_default_supported(version, size):
+            return 'no measured queue reader for this version and declared pane size'
+        window = codex._COMPACTION_WINDOWS.get((version, choice.model))
+        if type(window) is not int or window <= 0:
+            return 'unmeasured context window for a declared model'
+    return None
 
 
 def _now():

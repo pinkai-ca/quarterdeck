@@ -256,6 +256,12 @@ origin's file is not changed. An attempt is recorded by artifact digest and
 contract, at most one a day. A case it stopped in stays reserved for review.
 A passed receipt proves the exact candidate for an explicitly chosen throwaway
 launch. The declared pin stays in use until a reviewed declaration changes it.
+Before choosing a new default, run
+`qd release-default-check codex BUNDLE_SHA256` on the proposed installed
+bundle. Require exit zero for that exact digest with the intended seats and
+models declared. This [read-only check](harnesses.md#codex-release-qualification)
+neither starts a program nor changes the declaration.
+
 The operator entry uses a reviewed, one-use authorization. The code names each
 initial authorization by its exact official tag, target and published archive SHA-256.
 The sole initial entry is `rust-v0.180.0` on `x86_64-unknown-linux-musl` with archive
