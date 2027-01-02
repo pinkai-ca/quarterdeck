@@ -67,6 +67,8 @@ where = ["src"]
     "ships/design-forum/roles/lead.md", "ships/design-forum/roles/reviewer.md",
 ]
 "share/quarterdeck/ships/design-forum/work" = ["ships/design-forum/work/README.md"]
+"share/quarterdeck/ships/test" = ["ships/test/orders.md", "ships/test/ship.toml"]
+"share/quarterdeck/ships/test/roles" = ["ships/test/roles/tester.md"]
 "share/quarterdeck/ships/shuttle" = [
     "ships/shuttle/README.md", "ships/shuttle/mission-record.md",
     "ships/shuttle/orders.md", "ships/shuttle/ship.toml",

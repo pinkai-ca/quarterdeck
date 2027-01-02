@@ -31,6 +31,11 @@ REVIEW_KINDS = frozenset({DESIGN})
 TENDED_WORD_KINDS = frozenset({raise_design.SHUTTLE})
 
 
+def raise_captain_kind() -> str:
+    """The kind raised only on the captain's order: a disposable test ship."""
+    return "test"
+
+
 def process_ancestry(pid: int, *, proc: Path = Path("/proc")) -> tuple[tuple[int, str, int], ...]:
     """Read each Linux process identity and parent through the observed root."""
     chain, seen = [], set()
@@ -209,18 +214,29 @@ def person_approval(project: Path) -> dict:
             "ancestry": [list(entry) for entry in ancestry], "notes": notes}
 
 
-def tell_desk(office: ships.Ship, draft: "Proposal", answer: Path | None, *, raiser: str | None = None) -> str:
+def tell_desk(office: ships.Ship, draft: "Proposal", answer: Path | None, *, raiser: str | None = None,
+              order: str | None = None) -> str:
     """Post a crew's start to the office's desk before it starts; the open order shows on the status line.
 
-    ``raiser``: the qualified desk that raised it on the operator's word, whose ``answer`` is its decision record."""
+    ``raiser``: the qualified desk that raised it on the operator's word, whose ``answer`` is its decision record; or,
+    with ``order``, the qualified crew seat that raised it on that captain's order, whose ``answer`` is its claim."""
     from . import post, raise_notice
     desks = sorted(name for name, spec in office.seats.items() if spec.role == "desk")
     if len(desks) != 1:
         raise ShipError(f"the office needs one desk to tell of a raise; found {len(desks)}; no crew started")
     store = post.Store(office.runtime)
     if (earlier := raise_notice.told(office.runtime, draft.name, answer, store=store, desk=desks[0],
-                                     ship_folder=draft.folder, by_desk=raiser is not None)) is not None:
+                                     ship_folder=draft.folder, by_desk=raiser is not None,
+                                     by_order=order is not None)) is not None:
         return earlier  # one notice per ship and yes: a rerun resuming on the same yes posts no second order
+    if raiser is not None and order is not None:
+        operator = office.operator or "the person"
+        body = (f"Ship {draft.name} was raised at {draft.folder} and its crew is starting, raised by {raiser} on the "
+                f"captain's order {order} (claim record {answer}). Tell {operator} in plain words that it is up. "
+                f"Your report on this order clears it from the status line.")
+        message = store.new("order", post.SHIP, desks[0], body, subject=raise_notice.SUBJECT)
+        raise_notice.record(office.runtime, draft.name, message.id, None, answer, raiser=raiser)
+        return message.id
     if raiser is not None:
         operator = office.operator or "the person"
         body = (f"Ship {draft.name} was raised at {draft.folder} and its crew is starting, raised by the desk "
@@ -245,7 +261,7 @@ def tell_desk(office: ships.Ship, draft: "Proposal", answer: Path | None, *, rai
 
 
 def arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("kind", choices=(*KINDS, DESIGN))
+    parser.add_argument("kind", choices=(*KINDS, DESIGN, raise_captain_kind()))
     parser.add_argument("name", help="the new folder name and fleet address")
     parser.add_argument("--pool", action="append", default=[], metavar="TEMPLATE_POOL=OFFICE_POOL",
                         help="use a pool declared in the office; unchanged names are reused")
@@ -265,6 +281,11 @@ def arguments(parser: argparse.ArgumentParser) -> None:
                         help=f"{', '.join(sorted(REVIEW_KINDS))}, and a shuttle its tender's desk proposes, only from "
                              "the tender's desk: raise on the operator's own word, proved by the desk's live launch and "
                              "recorded as the desk's decision")
+    parser.add_argument("--on-captain-order", dest="on_captain_order", metavar="ORDER",
+                        help="test, design-forum, or a shuttle this ship tends: raise on its captain's filed order, "
+                             "from the seat that order names, proved by that seat's live launch")
+    parser.add_argument("--life", type=int, metavar="MINUTES",
+                        help="test only: the throwaway's life, 1 to 480 minutes, as the order names it")
 
 
 def assignments(values: list[str], label: str) -> dict[str, str]:
@@ -496,10 +517,45 @@ def matches(draft: Proposal) -> bool:
         return False
 
 
+def declare(draft: Proposal) -> tuple[ships.Ship, list[str]]:
+    """The approved proposal's ship folder: resumed where it exists and matches file for file, else written and
+    committed as its own repository. Never overwrites a different ship."""
+    folder = draft.folder
+    if folder.exists():
+        if not matches(draft):
+            raise ShipError(f"{folder} differs from the approved proposal; nothing is overwritten. "
+                            "Ask the person again about those changes; retain this ship and choose a new name")
+        current = ships.load(folder)
+        if not current.is_repository:
+            raise ShipError("the matching ship needs its own committed repository before raise can resume it")
+        ships._git(folder, "rev-parse", "--verify", "HEAD")
+        return current, [f"{draft.name} already declared; resuming without edits"]
+    folder.parent.mkdir(exist_ok=True)
+    folder.mkdir()
+    for name, text in draft.files.items():
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ships._write_atomically(path, text)
+    try:
+        ships._git(folder, "init", "--quiet")
+        commit = ships.commit(folder, list(draft.files), f"qd raise: declare {draft.kind} {draft.name}")
+    except ShipError as error:
+        raise ShipError(f"ship saved at {folder}, but its first commit is unfinished: {error}; "
+                        "commit only its declaration and template files before rerunning raise") from None
+    return ships.load(folder), [f"{draft.name} created at {folder} · committed {commit} · runtime ignored"]
+
+
 def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
         interactive: bool | None = None, read=None, write=None) -> list[str]:
     operations = operations or setup.Operations()
     setup.refuse_expired_project(operations.project_folder())
+    if getattr(args, "on_captain_order", None) is not None:  # its own route: the captain's filed order (raise_captain)
+        from . import raise_captain
+        return raise_captain.run(args, operations=operations)
+    if args.kind == raise_captain_kind():
+        raise ShipError("a test ship is raised only on the captain's order (--on-captain-order); no ship was raised")
+    if getattr(args, "life", None) is not None:
+        raise ShipError("--life is for a test ship raised on the captain's order; no ship was raised")
     read, write = read or input, write or print
     word = bool(getattr(args, "on_operator_word", False))
     routed = raise_design.routes_to_tender(args)
@@ -558,31 +614,8 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
             return [draft.summary, f"Raise {state}; no ship started. Answer recorded in {records}.",
                     "From the person's own shell (QD_SEAT absent): " + approval_command(args, office, draft)]
         folder = draft.folder
-        lines = list(notes)
-        if folder.exists():
-            if not matches(draft):
-                raise ShipError(f"{folder} differs from the approved proposal; nothing is overwritten. "
-                                "Ask the person again about those changes; retain this ship and choose a new name")
-            current = ships.load(folder)
-            if not current.is_repository:
-                raise ShipError("the matching ship needs its own committed repository before raise can resume it")
-            ships._git(folder, "rev-parse", "--verify", "HEAD")
-            lines.append(f"{draft.name} already declared; resuming without edits")
-        else:
-            folder.parent.mkdir(exist_ok=True)
-            folder.mkdir()
-            for name, text in draft.files.items():
-                path = folder / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                ships._write_atomically(path, text)
-            try:
-                ships._git(folder, "init", "--quiet")
-                commit = ships.commit(folder, list(draft.files), f"qd raise: declare {draft.kind} {draft.name}")
-            except ShipError as error:
-                raise ShipError(f"ship saved at {folder}, but its first commit is unfinished: {error}; "
-                                "commit only its declaration and template files before rerunning raise") from None
-            current = ships.load(folder)
-            lines.append(f"{draft.name} created at {folder} · committed {commit} · runtime ignored")
+        current, declared = declare(draft)
+        lines = list(notes) + declared
         if owned:  # each bound pin staged and verified before anything starts
             lines += raise_design.stage(office, current, draft.pins)
         if word:  # the desk's authority, and the folder against the approved proposal, read once more before any start

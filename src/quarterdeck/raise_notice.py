@@ -28,7 +28,7 @@ def yes_of(answer: Path | None, key: str = "answer") -> dict | None:
 
 
 def told(runtime: Path, name: str, answer: Path | None, *, store, desk: str, ship_folder: Path,
-         by_desk: bool = False) -> str | None:
+         by_desk: bool = False, by_order: bool = False) -> str | None:
     """The order already posted for this ship and this yes, or None: a rerun resuming on it posts no second one.
 
     A notice file is no proof by itself: one written by hand could name this yes and any closed order, and buy silence.
@@ -38,6 +38,8 @@ def told(runtime: Path, name: str, answer: Path | None, *, store, desk: str, shi
     from . import post
     from .ship import ShipError
     key, label = ("decision", "decision record") if by_desk else ("answer", "answer record")
+    if by_order:  # a raise on the captain's order: its claim is the decision, named so in the notice
+        key, label = "decision", "claim record"
     yes = yes_of(answer, key)
     if yes is None:
         return None

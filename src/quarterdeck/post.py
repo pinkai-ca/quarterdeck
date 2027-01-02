@@ -1033,6 +1033,8 @@ class Store:
             published = publish()
             # Only a published handoff arms a hold, under the same admission: a failed publication arms nothing.
             delivery_hold.admitting(runtime, self, viewed)
+            from . import raise_order
+            raise_order.admitting(runtime, viewed)  # a raise order's filing record, kept only for the captain's proof
             # A scheduling hint only. Never enter a door, read attempts or take another lock here.
             # Include service posts through a second Store, but never another ship's traffic.
             filed = _FILED.get()

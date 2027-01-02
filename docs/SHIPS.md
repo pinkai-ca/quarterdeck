@@ -170,6 +170,24 @@ The desk's decision is kept in the tender's `runtime/raise/NAME/` as a record of
 
 The raise then starts the new ship's crew itself, through that ship's own installed copy, as every start is made, on the first raise and on a matching resume. The desk may not start seats on a ship it tends (see Crew commands on a tended ship below), so the raise holds a grant for this one start while it runs, in the tender's `runtime/raise/NAME/` beside the decision, and removes it when the start returns or fails. Just before it starts, the raise checks the ship's folder against the approved proposal once more, after the pins are staged. The installed copy admits the desk only for the whole ship's `qd up` that the raise itself runs: the grant must name this ship, this desk and the copy's own parent process; the kernel must show that parent holding the raise's lock for this ship's name; a decision of the same desk for that proposal must be on record; the ship's files must match the approved proposal byte for byte; and the desk's launch, proved again from there, must be the one the raise proved. The start is recorded as the desk's (for example `curator@harbor`), never as yours. Any other `qd up` from the desk on a tended ship is refused as before; a start that fails is reported once and not tried again, and running the same raise command again resumes it.
 
+### Or let a crew seat raise it on the captain's order
+
+A crew ship's captain may have a test ship, a forum raised for reviews or a shuttle that ship tends raised without your yes, by naming the seat that raises it in one order. The order's whole body is one line, and its subject stays free:
+
+```
+raise kind=test name=probe seat=builder life=90
+raise kind=shuttle name=errand seat=builder
+```
+
+When the captain posts such an order, `qd post` records the proof that it came from the captain's own session, and the service keeps that proof when it files the order, only if the captain's session is still the one that posted it. An order without that record, one that came from another ship, or one whose body holds anything more raises nothing. The named seat then runs `qd raise` with `--on-captain-order` and the order's full id, from its own session, which is proved live as the desk's is:
+
+```
+qd raise test probe --on-captain-order <order id> --life 90 --pool seat=<a subscription or local pool of this ship>
+qd raise shuttle errand --on-captain-order <order id> --tended-by <this ship> --pool anthropic=<pool> ...
+```
+
+An order is used once, within a day of its posting and while it is open; running the same command again resumes only that exact proposal. A hand, the desk and the office's seats are never named. No pool paid by key is taken on this route. A forum or a shuttle is tended by the ship whose captain ordered it, and the desk is told when it starts. A test ship has one seat and one pool, declares no remote control, lives in a throwaway folder outside your project, is tended by no one, and is ended by its lease when its life ends: the lease ends what it can prove, writes an expiry receipt in the throwaway's folder naming anything it could not end, and keeps a folder it cannot clear. Its folder is never reused for another test and its life is never extended.
+
 ## Declare a tender for an existing ship
 
 Set `tended_by = "NAME"` in the tended ship's existing `[ship]` table. Use the tender's fleet folder name under the same project's `ships/`, or `office` for the project's real top-level office. Both declarations must be usable, and each folder and declaration must be real. Templates, links, aliases and self-tending are invalid. A disposable ship can form this relationship only with a ship bound to the same owned scratch and project.

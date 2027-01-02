@@ -1,0 +1,22 @@
+# A throwaway test ship raised on a captain's order: one seat, untended, ended by its lease.
+# qd raise fills the name, the operator, the one pool (mapped from a subscription or a local endpoint of the issuing
+# ship), the seat's program and the issuing ship's pin for it. It declares no remote control.
+[ship]
+name = "test"
+operator = "operator"
+workspace = "../workspace"
+
+[pools.seat]
+provider = "anthropic"
+config_dir = "~/.claude"
+
+[sessions.crew]
+title = "Test"
+
+[seats.tester]
+session = "crew"
+role = "tester"
+harness = "claude"
+pool = "seat"
+model = "claude-sonnet-5-5"
+effort = "low"

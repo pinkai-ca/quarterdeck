@@ -2416,6 +2416,9 @@ def cmd_post(args: argparse.Namespace) -> str:
     if message.sender == seat_here and message.re:
         from . import delivery_hold
         delivery_hold.prove(ship, message)  # before the drop exists: bind a handoff or threshold clearance
+    if message.sender == seat_here and message.kind == 'order':
+        from . import raise_order
+        raise_order.prove(ship, message)  # before the drop exists: the captain's filing proof for a raise order
     if handoff and message.re is None:
         from . import counted_reply
         counted_reply.post_self(ship, message)

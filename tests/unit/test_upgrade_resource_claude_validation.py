@@ -32,7 +32,7 @@ PRIOR = 'd' * 40
 UNRESOLVED = 'e' * 40
 SENTINEL = 'PRIVATE-SENTINEL-test'
 DECLARED_ROOTS = ('standing-orders', 'ships/drydock', 'ships/default', 'ships/forum', 'ships/shuttle', 'ships/office',
-                  'ships/design-forum')
+                  'ships/design-forum', 'ships/test')
 DEFAULT_TEMPLATES = ['ships/default/orders.md', 'ships/default/ship.toml']
 
 LEGACY_INSTALLER = '''

@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PREDECESSOR = '5f0f54510c3f65cc05cb2921f79bcb0ec520067d'
 # Single managed-resource catalog for source archives and declaration drift coverage.
 RESOURCE_ROOTS = ('standing-orders', 'ships/drydock', 'ships/forum', 'ships/default', 'ships/shuttle', 'ships/office',
-                  'ships/design-forum')
+                  'ships/design-forum', 'ships/test')
 
 
 def run(*command, cwd=None, failure=False, env=None):

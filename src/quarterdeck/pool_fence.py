@@ -160,7 +160,7 @@ def _write(scratch: Scratch) -> None:
     durable.replace_file(scratch.root / SCRATCH / RECORD, json.dumps(scratch.data, indent=1, sort_keys=True) + "\n")
 
 
-CREATORS = ("daily-live", "drill", "drill-drydock")  # the framework's own scratch, removed at its lease's end
+CREATORS = ("daily-live", "drill", "drill-drydock", "captain-raise")  # the framework's own scratch, removed at its lease's end
 
 
 def creation(by: str, origin: Path | None) -> dict:

@@ -269,8 +269,10 @@ def admit_start(target: Path, tender_folder: Path, seat: str, digest: str) -> st
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise refused(f"{START_ENV} names no proposal digest")
     tender = ships.load(tender_folder)
-    if raise_design.only_desk(tender) != seat:
-        raise refused(f"{seat} is not {name}'s one desk")
+    try:
+        by_desk = raise_design.only_desk(tender) == seat
+    except ShipError:
+        by_desk = False
     desk = f"{seat}@{name}"
     records = tender.runtime / "raise" / target.name
     try:
@@ -280,9 +282,14 @@ def admit_start(target: Path, tender_folder: Path, seat: str, digest: str) -> st
     if not (isinstance(grant, dict) and grant.get("format") == 1 and grant.get("digest") == digest
             and grant.get("folder") == str(target) and grant.get("desk") == desk):
         raise refused("the start grant names another ship, proposal or desk")
-    decided = sorted(records.glob(f"{digest}.desk-*.json"))
-    if not decided or readable(decided[-1], _Digest(digest)).get("desk") != desk:
-        raise refused("no decision of this desk for this proposal")
+    if by_desk:
+        decided = sorted(records.glob(f"{digest}.desk-*.json"))
+        if not decided or readable(decided[-1], _Digest(digest)).get("desk") != desk:
+            raise refused("no decision of this desk for this proposal")
+    else:
+        from . import raise_order  # a seat the captain's order named: its claim binds this proposal (raise_captain)
+        if not raise_order.claimed_for(tender, digest, seat, target.name):
+            raise refused(f"{seat} holds no claim of a captain's order for this proposal")
     ancestry = process_ancestry(os.getpid())
     process = grant.get("process") or {}
     if len(ancestry) < 2 or [process.get("pid"), process.get("start")] != list(ancestry[1][:2]):

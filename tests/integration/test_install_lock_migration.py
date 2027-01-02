@@ -44,10 +44,12 @@ FLOOR = 'journal-generation.json'
 
 
 def replace_code(repo, ref, roots):
+    """The revision's code, resources and its own ignore rules: a commit made from them tracks what that revision
+    tracks, as its real commit does, and not what the revision checked out before it ignores."""
     for name in ('src', *RESOURCE_ROOTS):
         if (repo / name).exists():
             shutil.rmtree(repo / name)
-    archive(ref, repo, roots)
+    archive(ref, repo, (*roots, '.gitignore'))
 
 
 def run(*argv, env, cwd, timeout=600):
