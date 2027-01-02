@@ -111,13 +111,14 @@ def test_a_draft_in_the_box_is_no_rest():
 def test_another_version_has_no_resting_form_and_is_not_read():
     assert preview(framed_screen(), version='0.178.0') == 'Its program, Codex 0.178.0, has no measured resting form'
     why = queue_witness.unread('codex', '0.178.0', 'a restart')
-    assert 'only Codex 0.166.0 and Codex 0.177.1 have been read' in why
+    assert 'only Codex 0.166.0 and Codex 0.177.1 and Codex 0.180.0 have been read' in why
     assert queue_witness.unread('codex', VERSION, 'a restart') is None
     assert queue_witness.unread('codex', None, 'a restart') is not None
 
 
-def test_only_0_177_1_reads_the_record_first():
+def test_only_0_177_1_and_0_180_0_read_the_record_first():
     assert queue_witness.record_first('codex', VERSION)
+    assert queue_witness.record_first('codex', '0.180.0')
     assert not queue_witness.record_first('codex', '0.166.0')
     assert not queue_witness.record_first('claude', VERSION)
 
@@ -142,10 +143,11 @@ def test_each_version_is_proved_by_its_own_digest(tmp_path, monkeypatch):
     assert queue_witness.executables(SimpleNamespace()) is None
 
 
-def test_the_pinned_digests_are_the_two_measured_releases():
+def test_the_pinned_digests_are_the_three_measured_releases():
     assert queue_witness.CODEX_DIGESTS == {
         '0.166.0': 'b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8',
-        '0.177.1': '601d7a778446c76f8d1df3521d5a72b4a302fd758785f07d533e6ae185230b40'}
+        '0.177.1': '601d7a778446c76f8d1df3521d5a72b4a302fd758785f07d533e6ae185230b40',
+        '0.180.0': '046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b'}
 
 
 def test_the_plain_rest_reading_is_unchanged_by_its_split():

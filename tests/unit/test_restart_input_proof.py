@@ -25,6 +25,8 @@ from quarterdeck.service import Service
 from quarterdeck.ship import ShipError, load
 from quarterdeck.tmux import Pane
 
+from .test_codex_180_queue_reader import capture as crew_capture  # the measured crew rows
+
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
@@ -600,7 +602,8 @@ def test_codex_whose_running_executable_is_not_proved_holds(codex_seat, monkeypa
 def test_codex_of_another_version_holds(tmp_path, monkeypatch):
     r = stand_in(tmp_path, monkeypatch, harness='codex', version='0.172.0')
     r.live['text'] = (FIXTURES / 'idle.txt').read_text()
-    held_unchanged(r, r.seat.restart, 'Codex 0.172.0', 'only Codex 0.166.0 and Codex 0.177.1 have been read')
+    held_unchanged(r, r.seat.restart, 'Codex 0.172.0',
+                   'only Codex 0.166.0 and Codex 0.177.1 and Codex 0.180.0 have been read')
 
 
 def test_the_executable_proof_reads_the_bytes_the_process_runs(tmp_path, monkeypatch):
@@ -1434,3 +1437,86 @@ def test_codex_0_177_1_reads_its_launch_once_then_settles(codex_177_seat, monkey
 def test_codex_0_177_1_with_an_unreadable_launch_between_its_readings_holds(codex_177_seat, monkeypatch):
     journals(monkeypatch)
     assert between_readings(codex_177_seat, monkeypatch, unreadable=True) == (['launched'], 'held: launch unreadable')
+
+
+# -- Codex 0.180.0: the measured crew rest after drain, read end to end through the real acts ---------------------
+# Its screen forms are read in test_codex_180_queue_reader; here the real witness (_preview_180) decides, at the one
+# measured size, after the record first, the ship's own unsettled deliveries and two readings a settle apart.
+
+CREW_SIZE = queue_witness.CODEX_180_SIZE
+
+
+def crew_text(**options):
+    seat, _, _, _ = crew_capture(**options)
+    return seat.read_pane()[1]
+
+
+def crew_pane(size=CREW_SIZE):
+    width, height = size
+    return Pane('%1', 'crew', 'worker', 101, width, height, False, False, None)
+
+
+@pytest.fixture
+def codex_180_seat(tmp_path, monkeypatch):
+    r = stand_in(tmp_path, monkeypatch, harness='codex', version=queue_witness.CODEX_180, rows=CREW_SIZE[1])
+    r.live['pane'] = crew_pane()
+    r.live['text'] = crew_text()
+    monkeypatch.setattr(queue_witness, 'executables', lambda launched: ((4242, (1, 2, 3, 4, 5)),))
+    r.sleeps = []
+    monkeypatch.setattr(end_proof, 'time', SimpleNamespace(sleep=r.sleeps.append))
+    journals(monkeypatch, False)
+    return r
+
+
+def waiting(text):
+    return 'so input may be waiting' in text or 'would lose it' in text
+
+
+@pytest.mark.parametrize('verb', ['restart', 'fresh'])
+def test_codex_0_180_0_at_its_measured_crew_rest_goes_ahead_after_two_readings_a_settle_apart(codex_180_seat, verb):
+    r = codex_180_seat
+    proof = getattr(r.seat, verb)()
+    assert r.live['killed'] == ['%1'] and len(r.launches) == 1, proof
+    assert r.sleeps and set(r.sleeps) == {queue_witness.SETTLE_SECONDS}, 'record first: a second reading a settle later'
+
+
+@pytest.mark.parametrize('verb', ['restart', 'fresh'])
+def test_codex_0_180_0_with_a_queued_follow_up_in_its_preview_holds(codex_180_seat, verb):
+    r = codex_180_seat
+    r.live['text'] = crew_text(preview=True)
+    assert waiting(held_unchanged(r, getattr(r.seat, verb)))
+
+
+def test_codex_0_180_0_whose_first_input_is_still_in_its_frame_holds(codex_180_seat):
+    r = codex_180_seat
+    r.live['text'] = crew_text(initial=True)  # submitted, not yet the ended rest: no completion proved
+    assert waiting(held_unchanged(r, r.seat.restart))
+
+
+def test_codex_0_180_0_at_an_initial_screen_with_no_joined_record_holds(codex_180_seat):
+    r = codex_180_seat
+    r.live['text'] = crew_text(initial=True)
+    (r.seat.trusted / 'record').unlink()
+    held_unchanged(r, r.seat.restart, 'no joined record')
+
+
+def test_codex_0_180_0_at_another_size_holds(codex_180_seat):
+    r = codex_180_seat
+    r.live['pane'] = crew_pane((319, 77))
+    r.live['text'] = crew_text(size=(319, 77))
+    assert waiting(held_unchanged(r, r.seat.restart))
+
+
+def test_codex_0_180_0_with_an_unsettled_delivery_of_its_launch_holds(codex_180_seat, monkeypatch):
+    journals(monkeypatch, True)
+    held_unchanged(codex_180_seat, codex_180_seat.seat.restart, 'not yet settled by its record')
+
+
+def test_codex_0_180_0_whose_two_readings_differ_holds(codex_180_seat, monkeypatch):
+    r = codex_180_seat
+
+    def settle(seconds):  # a follow-up surfaces between the two readings
+        r.sleeps.append(seconds)
+        r.live['text'] = crew_text(preview=True)
+    monkeypatch.setattr(end_proof, 'time', SimpleNamespace(sleep=settle))
+    assert waiting(held_unchanged(r, r.seat.restart)) and r.sleeps == [queue_witness.SETTLE_SECONDS]
