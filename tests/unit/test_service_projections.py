@@ -250,6 +250,7 @@ def test_parent_capacity_changes_reuse_but_preserves_decisions_and_publications(
         runtime = tmp_path / str(capacity)
         seats = [SimpleNamespace(name=p.stem, record=lambda p=p: p, launched=lambda: launched,
                                  harness=claude.ClaudeHarness(), spec=SimpleNamespace(harness='claude'),
+                                 ship=SimpleNamespace(runtime=runtime),  # observe reads the seat's own ship
                                  trusted=runtime / 'trusted' / p.stem, session=SimpleNamespace(human=i >= 17))
                  for i, p in enumerate(paths)]
         crew, people = seats[:17], seats[17:]
