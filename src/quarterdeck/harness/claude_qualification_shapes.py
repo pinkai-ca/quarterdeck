@@ -383,8 +383,8 @@ def failure(item, *, aliases):
 
 
 def wait(item, *, aliases):
-    """One named wait of a stage as the trace keeps it: its outcome (proved, expired, stopped or unreached, or the
-    submission's own word), its polls and time, the 1-based rows its last reading looked at with the shapes of those
+    """One named wait of a stage as the trace keeps it: its outcome (proved, expired, stopped, unreached or skipped, or
+    the submission's own word), its polls and time, the 1-based rows its last reading looked at with the shapes of those
     rows, never their values, and for a watch wait the three counts its last poll read, or the fixed word of a read
     that failed."""
     return {'outcome': item['outcome'], 'polls': item['polls'], 'elapsed_ms': item['elapsed_ms'],

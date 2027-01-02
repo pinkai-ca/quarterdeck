@@ -933,11 +933,70 @@ def record_boundary(raw):
     return dict(length=len(raw), sha256=hashlib.sha256(raw).hexdigest())
 
 
-def _boundary(raw, mark):
+def exit_boundary(raw):
+    """The grouped restart's prefix: the record as the old launch left it at its exit, marked so."""
+    return record_boundary(raw) | {'at': 'exit'}
+
+
+def exit_block(rows, tail, session, before):
+    """2.1.358's grouped restart as the old launch leaves it, read at the opening guard: ROWS is the read before the
+    stop, ending in the probe's close; TAIL is everything after it, and must be exactly, in this order, the last prompt
+    linked to that close naming the reserved input, one route row, the cost checkpoint, then the probe's own killed
+    notice enqueued and dequeued, all of SESSION, each queue row later than the close and the dequeue no earlier than
+    the enqueue. Every value is read from the rows: the operations, the notice text, the links and the times."""
+    from .claude_background import BashRelaunchQueue, route_row
+
+    found = _restart_acknowledged(rows, before, session)
+    end = _restart_close(rows, found[3], before, session) if found else None
+    if end is None or end != len(rows) - 1 or len(tail) != 5:
+        return False
+    prompt, route, cost, put, take = tail
+    _, _, block, _, ack, task = found
+    killed = shell_notice_text(SimpleNamespace(task=task, call=block.get('id')), 'killed', ack)
+    try:
+        closed, queued, taken = when(rows[end]['timestamp']), when(put['timestamp']), when(take['timestamp'])
+        return (BashRelaunchQueue.last_prompt(prompt, rows[end]['uuid']) and prompt['sessionId'] == session
+                and prompt['lastPrompt'] == RESTART_INPUT
+                and route_row(route, session)
+                and cost_checkpoint(cost) and cost['sessionId'] == session
+                and put.keys() == QUEUE_KEYS | {'content'} and put['type'] == 'queue-operation'
+                and put['operation'] == 'enqueue' and put['sessionId'] == session and put['content'] == killed
+                and take.keys() == QUEUE_KEYS and take['type'] == 'queue-operation'
+                and take['operation'] == 'dequeue' and take['sessionId'] == session
+                and None not in (closed, queued, taken) and closed < queued <= taken)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+# 2.1.358's transcript-only carrier of the grouped stop, by its measured key set (a structural capture, 2 January
+# 2027, which kept no values). Its values are the stop join's to prove: stopped_transcript_text requires its origin,
+# rowSource, promptSource, both queue flags true and a native prompt id, the join its text, parent, uuid, version and
+# time. sentAtMs is held by its presence alone: its value is not measured.
+CARRIER_KEYS_358 = frozenset({'cwd', 'dataFlowOn', 'entrypoint', 'gitBranch', 'isSidechain', 'message', 'origin',
+                              'parentUuid', 'permissionMode', 'promptId', 'promptSource', 'queueSkipAttachments',
+                              'queueTranscriptOnly', 'rowSource', 'sentAtMs', 'sessionId', 'timestamp', 'type',
+                              'userType', 'uuid', 'version'})
+
+
+def _resumed_growth(rows, stop, split, session):
+    """The growth after the observed exit boundary SPLIT (the rows the old launch left), against the stop join: the
+    probe's one kill and its departure are the last two rows before the boundary; after it come exactly the aggregate
+    enqueue, its dequeue, one route row and the carrier, which ends the record. The join itself proves each row's
+    operation, content, order and time; this proves they fall on each side of the boundary as measured, and holds the
+    carrier to its measured key set."""
+    from .claude_background import route_row
+
+    return (type(split) is int and len(stop.kills) == 1 and stop.kills[0][0] == split - 1
+            and stop.aggregate == split + 1 and stop.carrier == split + 4 == len(rows)
+            and route_row(rows[split + 2], session) and rows[-1].keys() == CARRIER_KEYS_358)
+
+
+def _boundary(raw, mark, *, exit=False):
+    """The rows of RAW's prefix that MARK names, or None. EXIT asks for the exit mark, and only it takes one."""
     length = mark['length']
     if type(length) is int and 0 < length < len(raw) and raw[length - 1:length] == b'\n':
         prefix = raw[:length]
-        if record_boundary(prefix) == mark:
+        if (exit_boundary(prefix) if exit else record_boundary(prefix)) == mark:
             return prefix.count(b'\n')
     return None
 
@@ -1711,9 +1770,17 @@ def _restart_input(rows, data, found, end, j=PLAIN):
             or root.get('turnPromptId') != root['promptId'] or not isinstance(root['message']['content'], str)
             or rows[acked].get('promptId') != root['promptId']):
         return False
+    requests = [n for n, row in enumerate(window) if row.get('type') == 'api-request']
+    tools_used = [n for n, row in enumerate(window) if row.get('type') == 'tools-used']
+    if tools_used and (not requests or tools_used != [requests[0] + 1]):
+        return False   # 2.1.358's one tools-used row, as measured: directly after the window's first request only
     messages = []
     for row in window:
-        if row.get('type') in ('user', 'assistant', 'system'):
+        if row.get('type') == 'tools-used':
+            if (row.keys() != {'type', 'sessionId', 'tools'} or row['sessionId'] != session
+                    or not isinstance(row['tools'], list) or not all(isinstance(tool, str) for tool in row['tools'])):
+                return False
+        elif row.get('type') in ('user', 'assistant', 'system'):
             messages.append(row)
         elif row.get('type') == 'api-request':
             # Only account for the envelope inside this ticket's window. This does
@@ -1752,9 +1819,13 @@ def _unread_bash_restart(rows, data, launch, found, end, j):
         return False
     j.saw(rows[end:])
     stop = unread_stop(list(enumerate(rows, 1)), session, len(rows))
-    split = _boundary(data['record'].encode(), data['restart_prefix'])
+    split = _boundary(data['record'].encode(), data['restart_prefix'], exit=True)
+    if not j.need('grouped restart exit', split is not None and exit_block(rows[:end + 1], rows[end + 1:split],
+                                                                        session, before)):
+        return False
     if not j.need('grouped restart unread', stop is not None and stop.close == end + 1
-                  and split == stop.kills[0][0] - 1 and previous < stop.ended < boundary <= stop.written
+                  and _resumed_growth(rows, stop, split, session)
+                  and previous < stop.ended < boundary <= stop.written
                   and rows[end + 1]['lastPrompt'] == RESTART_INPUT):
         return False
     _, _, block, _, ack, task = found

@@ -402,16 +402,19 @@ composer before its input (`restart composer unproved`), the input's
 submission (`exact submission unconfirmed`), the probe's exact background job
 acknowledged at its start (`restart job acknowledgement unconfirmed`), and
 that turn's close in the same launch (`restart turn close unconfirmed`).
-The observed exclusion on 2.1.358 also requires the checkpoint before
-restart. On other releases the acknowledged job and closed turn admit the
-restart. A shorter checkpoint wait follows. The restart stage judges the
+On 2.1.358 the check before the restart requires the close to be the
+record's last row, since that release writes its cost row only when it
+stops; its checkpoint wait is skipped and kept as `skipped`. On other
+releases the acknowledged job and closed turn admit the restart, and a
+shorter checkpoint wait follows. The restart stage judges the
 cost checkpoint between the close and the kill separately, so its absence
 holds that case alone. Format 4 keeps each of these waits under
 `restart_waits`: its outcome, its polls and time, and the 1-based rows its
 last reading looked at, with their shapes. The queue stage keeps its own
 waits the same way under `queue_waits`: the working tool, the first enqueue,
 the working queue, the root turn, busy watch, the re-arm and the callback.
-Each is proved, expired, stopped or unreached. The watch waits also keep
+Each is proved, expired, stopped or unreached; the skipped checkpoint wait
+alone reads `skipped`. The watch waits also keep
 what their last poll read: its three watch counts, or `record unavailable`
 or `record unreadable` where the record could not be read, never the zeros
 the driver paces on then. These waits only pace the stage; no case is proved
@@ -1656,9 +1659,38 @@ receive no new permission.
 The 2.1.358 release check retains the same reserved Bash input and restart stage.
 Before stopping, it needs the exact pre-submit prefix, a sent submit key, one
 corresponding typed prompt, the linked Bash job and its acknowledgement, the
-timed close, the checkpoint and a ready empty composer. The private seat must
+timed close as the record's last row and a ready empty composer. The private seat must
 have no waiting input or pending delivery. The launch must resume the same
 record with the prefix intact, without an opening, after a format 2 teardown.
+
+2.1.358 writes its exit block only when the old launch stops: after the
+probe's close, the last prompt linked to that close and naming the reserved
+input, one route row, the cost state, then the probe's own killed notice
+enqueued and dequeued. The collector therefore observes the exit at the seat's
+opening guard, which the strict restart calls after the old launch is down and
+before the resumed window opens, for this grouped restart alone. It reads the
+exact old path, identity and session whole and stable, with the pre-stop read
+as its prefix, qd's format 2 end record naming the old launch, that process
+gone and no new launch yet, and after the close exactly that block, in that
+order. Each row is checked on its own values: the link and the reserved input,
+the route and cost key sets, the two queue operations by their operation, the
+notice by its exact text for this probe's call and task, all of this session,
+the queue rows later than the close and the dequeue no earlier than the
+enqueue. The guard still refuses any opening first. That read is kept in
+`restart_waits` as `exit` by the shapes of the rows after the close, and it is
+the restart's prefix in both the binding and the evidence, marked
+`at: exit`; only the grouped verdict takes that mark. The verdict reads the
+same block before the mark, and after it exactly the resumed growth: the
+aggregate notice enqueued and dequeued, one route row and the transcript-only
+carrier on the close, which ends the record, as the stop join reads them. The
+carrier keeps its measured key set, and the join's carrier predicate checks its
+origin, row and prompt sources, both queue flags and prompt id; its sentAtMs is
+held by its presence alone, its value unmeasured. A
+queue pair on the wrong side of the mark holds, whatever the bytes of the whole
+record; the verdict is otherwise unchanged.
+
+The restart window admits 2.1.358's one tools-used row, by its key set and a
+list of tool names, only directly after the window's first request.
 
 The unread state is checked twice: before the input and before the restart.
 Each check is a named wait in `restart_waits` (`unread before input` and
@@ -1678,7 +1710,7 @@ in order. The idle check must refuse, tools must remain unknown, and no
 delivery may occur during the probe. The observation remains provisional.
 `Attempt.bound` advances the candidate launch for cleanup and checks the
 submission against the restart ticket. The collector records both launches
-and the checkpoint independently in `restart_binding`.
+and the observed exit independently in `restart_binding`.
 
 The observation concerns the queue during this interval. A tool whose
 natural completion remains unproved before the probe can still be unknown

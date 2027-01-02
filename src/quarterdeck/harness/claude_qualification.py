@@ -48,7 +48,7 @@ WRAPPED_UNCONFIRMED = 'wrapped-paste: exact submission unconfirmed'
 CANDIDATE_COMPOSER_UNPROVED = 'candidate composer unproved'  # no frame the evidence reads as ready, within the wait
 # The same-version restart stage's own waits, each its own word (its submission's is 'exact submission unconfirmed'):
 # no ready composer before its input, no acknowledgement of the probe's exact background job, no close of that turn.
-# Its checkpoint wait stops nothing: bash-restart judges the checkpoint itself.
+# Its checkpoint wait stops nothing: bash-restart judges the checkpoint itself. On the grouped release it is skipped.
 RESTART_COMPOSER_UNPROVED = 'restart composer unproved'
 RESTART_UNACKNOWLEDGED = 'restart job acknowledgement unconfirmed'
 RESTART_UNCLOSED = 'restart turn close unconfirmed'

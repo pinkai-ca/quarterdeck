@@ -49,6 +49,9 @@ UNREAD_BEFORE_INPUT, UNREAD_BEFORE_RESTART = 'unread before input', 'unread befo
 # The queue stage's waits, in order. Each starts unreached; a wait the stage reaches is proved, expired or stopped.
 QUEUE_WAITS = ('working tool', 'first enqueue', 'working queue', 'root turn', 'busy watch', 're-arm', 'callback')
 UNREACHED = dict(outcome='unreached', polls=0, elapsed_ms=0, read=(), rows={})
+# The grouped restart's checkpoint wait, not run: 2.1.358 writes its cost row only when it stops, after the restart the
+# check before it admits, so that wait could never be met there, and it stops nothing. The trace says so, no more.
+SKIPPED = dict(outcome='skipped', polls=0, elapsed_ms=0, read=(), rows={})
 WATCH_COUNTS = ('starts', 'enqueues', 'closes')  # evidence.watch_progress's counts, by name
 # A watch reading that is not counts: no joined record to read, or one that would not decode. The driver still
 # paces on (0, 0, 0); the trace keeps the word, never those zeros.
@@ -472,7 +475,7 @@ class Collector:
         self.close = close
         self.baseline = baseline
         self.candidate = candidate
-        self.unread_final = self.restart_end = self.probe = None
+        self.unread_final = self.restart_end = self.probe = self.restart_exit = None
         self.operator = operator
         self.seat = self.door = self.launch = self.saved = self.prefix = None
         self.remote_prefix = self.remote_history = self.restart_binding = None
@@ -1447,8 +1450,9 @@ class Collector:
         resumed on the same version: bash-restart. Each wait is bounded and named on its own (self.waits): the
         composer before the input, the input's submission, the exact job's acknowledgement and its turn's close, which
         alone admit the restart, then a shorter checkpoint wait that stops nothing, since bash-restart judges the
-        checkpoint and holds for its absence. The observed exclusion also needs the complete prefix before
-        stopping, so absence there holds before the restart."""
+        checkpoint and holds for its absence. On the grouped release (2.1.358) that wait is skipped and kept as
+        skipped: the release writes its cost row only when it stops, and the check before the restart admits the
+        close as the record's last row instead (unread_turn)."""
         # Before this stage types anything: its probes settled, and its restart's preview carries no opening.
         self.settle_probes()
         self.require_no_opening()
@@ -1479,8 +1483,7 @@ class Collector:
         for step, reason in (('acknowledgement', RESTART_UNACKNOWLEDGED), ('close', RESTART_UNCLOSED)):
             if not self.stage_wait(ticket, step, lambda step=step: self.restart_reached(step)):
                 raise Stop(reason)
-        self.stage_wait(ticket, 'checkpoint', lambda: self.restart_reached('checkpoint'),
-                        deadline=time.monotonic() + RESTART_CHECKPOINT_SECONDS)
+        self.restart_checkpoint(ticket, grouped)
         before = dict(self.launch)
         if grouped:
             ready = time.monotonic()  # the readiness wait's own deadline also bounds the check before the restart
@@ -1497,7 +1500,11 @@ class Collector:
         try:
             # Its session, and the size it holds, outlive the restart; an opening planned after the preview stops it.
             with qualification.held_session(self.seat), qualification.no_opening(self.seat):
+                if grouped:
+                    self.observe_exit(checkpoint, before)
                 self.seat.restart(strict=(forms.PROGRAM, self.candidate.sha256))
+            if grouped and self.restart_exit is None:
+                raise Stop(qualification.GROUPED_UNPROVED)   # the old launch's exit was never observed
         except (OSError, ValueError, TmuxError, Exception) as error:
             if isinstance(error, Stop):
                 raise
@@ -1506,7 +1513,7 @@ class Collector:
         # started has verified the saved launch, executable, pane and process. Keep that identity
         # independently of whether the later stop sequence can prove bash-restart.
         if grouped:
-            self.restart_binding = (before, dict(self.launch), evidence.record_boundary(checkpoint[3]))
+            self.restart_binding = (before, dict(self.launch), evidence.exit_boundary(self.restart_exit[3]))
         elif self.remote_history is not None:
             self.restart_binding = (before, dict(self.launch), evidence.record_boundary(self.remote_prefix[3]))
         if self.wait(ticket, lambda: self.ready('candidate ready')) is None:
@@ -1515,8 +1522,8 @@ class Collector:
             if self.seat.planned_launch != (before['resume'], None):
                 raise Stop(qualification.UNRESERVED_OPENING)
             extra = self.restart_extra(before) | dict(submission=self.restart_submission,
-                                                        restart_prefix=evidence.record_boundary(checkpoint[3]))
-            proof = self.wait(ticket, lambda: self.unread_capture(checkpoint, initial, closed, extra))
+                                                        restart_prefix=evidence.exit_boundary(self.restart_exit[3]))
+            proof = self.wait(ticket, lambda: self.unread_capture(self.restart_exit, initial, closed, extra))
             if proof is None:
                 raise Stop(qualification.GROUPED_UNPROVED)
             self.probe.capture = proof.observation.evidence
@@ -1723,14 +1730,81 @@ class Collector:
                 return word
         return None
 
+    def observe_exit(self, checkpoint, before):
+        """Chain one observation of the old launch's exit onto the seat's opening guard, for this grouped restart only.
+        The strict restart calls the guard after the old launch is down and before the new window opens (seat._up),
+        so the read sees what the stopping program wrote and nothing the resumed one did. The guard still refuses any
+        opening first, on every call; the exit is observed once."""
+        refuse = self.seat.opening_guard
+
+        def guard(opening):
+            refuse(opening)
+            if self.restart_exit is None:
+                self.restart_exit = self.exit_observation(checkpoint, before)
+        self.seat.opening_guard = guard
+
+    def exit_observation(self, checkpoint, before):
+        """The record as the old launch left it: the exact old path, identity and session read whole and stable, the
+        pre-stop read as its prefix, qd's format 2 end record naming that launch, that process gone and no new launch
+        yet, and after the close exactly the exit block as 2.1.358 writes it (evidence.exit_block: the linked last
+        prompt, one route row, the cost checkpoint, then the probe's killed notice enqueued and dequeued). Kept in
+        restart_waits as 'exit' by the shapes of the rows after the close; anything else stops."""
+        from .. import launch_teardown, trusted_files
+
+        began, tail, outcome = time.monotonic(), [], 'stopped'
+        try:
+            path, inode, session, raw = checkpoint
+            try:
+                reading = joined_record(self.seat, path)
+                ended_raw, _ = read_bytes(self.seat.trusted / trusted_files.ENDED_LAUNCH, launch_teardown.BOUND)
+                ended = launch_teardown.ended_identity(ended_raw, datetime.fromisoformat(before['at']),
+                                                       launch_teardown.STRENGTHENED)
+            except (OSError, ValueError, ShipError):
+                raise Stop(qualification.GROUPED_UNPROVED) from None
+            if (reading is None or not self.same_prefix(reading, checkpoint) or len(reading[3]) == len(raw)
+                    or ended != (before['pid'], before['start']) or process_alive(before['pid'], before['start'])
+                    or self.seat.launched() is not None):
+                raise Stop(qualification.GROUPED_UNPROVED)
+            try:
+                tail = evidence.decode_record(reading[3][len(raw):].decode())
+                closed = evidence.decode_record(raw.decode())
+            except (ValueError, UnicodeError, RecursionError):
+                raise Stop(qualification.GROUPED_UNPROVED) from None
+            if not evidence.exit_block(closed, tail, session, before):
+                raise Stop(qualification.GROUPED_UNPROVED)
+            outcome = 'proved'
+            return reading
+        finally:
+            first = len(evidence.decode_record(checkpoint[3].decode())) if tail else 0
+            self.waits['exit'] = dict(outcome=outcome, polls=1, elapsed_ms=round((time.monotonic() - began) * 1000),
+                                      read=tuple(range(first, first + len(tail))),
+                                      rows={first + n: row for n, row in enumerate(tail) if isinstance(row, dict)})
+
+    def restart_checkpoint(self, ticket, grouped):
+        """The checkpoint wait after the close, which stops nothing: run and kept on every release but the grouped
+        one, where it is kept as skipped without a read, since that release writes its cost row only at the stop."""
+        if grouped:
+            self.waits['checkpoint'] = dict(SKIPPED)
+            return
+        self.stage_wait(ticket, 'checkpoint', lambda: self.restart_reached('checkpoint'),
+                        deadline=time.monotonic() + RESTART_CHECKPOINT_SECONDS)
+
     def unread_turn(self, found, before):
+        """The probe's turn before the restart: its exact acknowledged job, its close in this launch and its reserved
+        input. On the grouped release (2.1.358) the close must be the record's last row, since that release writes its
+        cost row only when it stops; on every other release a cost checkpoint must end the record after the close."""
         session = found[0][2]
         rows = evidence.decode_record(found[1]['record'])
         job = evidence._restart_acknowledged(rows, before, session)
         end = evidence._restart_close(rows, job[3], before, session) if job else None
+        if end is None:
+            return False
+        if forms.grouped_case('bash-restart', getattr(self.candidate, 'version', None)):
+            settled = end == len(rows) - 1
+        else:
+            settled = end + 2 < len(rows) and evidence.cost_checkpoint(rows[-1])
         data = found[1] | dict(before=before, submission=self.restart_submission)
-        return (end is not None and end + 2 < len(rows) and evidence.cost_checkpoint(rows[-1])
-                and evidence._restart_input(rows, data, job, end))
+        return settled and evidence._restart_input(rows, data, job, end)
 
     def unread_capture(self, checkpoint, initial, closed, extra):
         from .. import idle

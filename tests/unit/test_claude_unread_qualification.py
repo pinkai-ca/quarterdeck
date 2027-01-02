@@ -26,6 +26,14 @@ RESERVATION = sha256(qualification.reservation_bytes(
     CASE.step, qualification.COSTS[CASE.step], CANDIDATE, binding.BASELINE)).hexdigest()
 
 
+def measured_carrier(**changes):
+    """The grouped carrier with 2.1.358's measured key set; every value is synthetic."""
+    row = grouped.carrier(1, **changes) | dict(cwd='/synthetic', dataFlowOn=False, entrypoint='cli', gitBranch='',
+                                               permissionMode='default', sentAtMs=0, userType='external')
+    assert row.keys() == evidence.CARRIER_KEYS_358
+    return row
+
+
 def frame(launch):
     return dict(pane=launch['pane'], pid=launch['pid'], width=120, height=50, text=synthetic.READY)
 
@@ -33,7 +41,9 @@ def frame(launch):
 def fields(*, independent=False):
     session = synthetic.SESSION
     before = synthetic.launch(SimpleNamespace(candidate=CANDIDATE), False)
-    after = before | dict(at=synthetic.moment(33), pid=102, start='3000', pane='%3')
+    # The new launch starts after the old one's exit pair (34, 35) and before the resumed pair (36, 37), as the
+    # guard observes it. The boundary itself is proved by the observed mark, never by these times.
+    after = before | dict(at=synthetic.moment(35.5), pid=102, start='3000', pane='%3')
     root = synthetic.root(29, 'summary', evidence.RESTART_INPUT, 'old-end') | dict(
         origin={'kind': 'human'}, promptSource='typed', turnOrigin='human',
         promptId='restart-prompt', turnPromptId='restart-prompt')
@@ -50,19 +60,28 @@ def fields(*, independent=False):
     if independent:
         old += restart.finished_job(session, lambda n: synthetic.moment(12 + n))
         root['parentUuid'] = old[-1]['uuid']
-    checkpoint = [*old, *turn, prompt, cost]
-    rows = [*checkpoint, synthetic.queue_row(34, 'enqueue', content=killed), synthetic.queue_row(35, 'dequeue'),
-            synthetic.queue_row(36, 'enqueue', content=grouped.AGGREGATE), synthetic.queue_row(37, 'dequeue'),
-            grouped.carrier(1, parent=end['uuid'], sessionId=session, version=CANDIDATE.version,
-                            timestamp=synthetic.moment(38))]
+    # 2.1.358 as measured: the exit block the old launch leaves (last prompt, one route, cost, then the probe's kill
+    # enqueued and dequeued) is the observed prefix; the resumed launch adds the aggregate pair, one route, the carrier.
+    route = grouped.route() | dict(sessionId=session)
+    checkpoint = [*old, *turn, prompt, route, cost, synthetic.queue_row(34, 'enqueue', content=killed),
+                  synthetic.queue_row(35, 'dequeue')]
+    rows = [*checkpoint, synthetic.queue_row(36, 'enqueue', content=grouped.AGGREGATE),
+            synthetic.queue_row(37, 'dequeue'), dict(route),
+            measured_carrier(parent=end['uuid'], sessionId=session, version=CANDIDATE.version,
+                             timestamp=synthetic.moment(38))]
     return dict(launch=after, before=before, session=session, record=synthetic.jsonl(rows),
                 ended=json.dumps(dict(format=2, launch=before['at'], pid=before['pid'], start=before['start'])),
                 frames=dict(initial=frame(before), closed=frame(before), resumed=frame(after)),
                 submission=dict(reservation=RESERVATION, at=synthetic.moment(28),
                                 prefix=evidence.record_boundary(synthetic.jsonl(old).encode())),
-                restart_prefix=evidence.record_boundary(synthetic.jsonl(checkpoint).encode()),
+                restart_prefix=evidence.exit_boundary(synthetic.jsonl(checkpoint).encode()),
                 reading=dict(cause='grouped restart unread', idle='queue-unknown', tools='unknown',
-                             delivery='none', input='submitted', queue=[len(checkpoint) + 1, len(checkpoint) + 3]))
+                             delivery='none', input='submitted', queue=[len(checkpoint) - 1, len(checkpoint) + 1]))
+
+
+def observed(data):
+    """The rows of the observed exit prefix, by its mark."""
+    return data['record'].encode()[:data['restart_prefix']['length']].count(b'\n')
 
 
 def observation(raw):
@@ -105,11 +124,23 @@ def test_exact_capture_bound_to_reached_submission(change):
         assert NAME in state.errors and NAME not in state.observed
 
 
+EXIT_DAMAGE = ('exit operation', 'exit order', 'exit session', 'exit time', 'exit extra route', 'exit no route',
+               'exit cost', 'exit prompt link', 'exit input')
+RESUMED_DAMAGE = ('resumed operation', 'resumed content', 'resumed session', 'resumed no route', 'resumed two routes',
+                  'carrier keys', 'carrier extra key')
+# The carrier's values, each changed under the same key set: the stop join's own carrier predicate refuses them.
+CARRIER_VALUES = dict(rowSource='model', promptSource='typed', origin={'kind': 'human'}, queueSkipAttachments=False,
+                      queueTranscriptOnly=False)
+
+
 @pytest.mark.parametrize('damage', ['idle', 'generic', 'tools', 'delivery', 'input', 'queue', 'launch', 'teardown',
-                                    'missing', 'box', 'prefix', 'kill', 'carrier', 'extra', 'prompt', 'lost', 'time'])
+                                    'missing', 'box', 'prefix', 'unmarked', 'kill', 'carrier', 'extra', 'prompt',
+                                    'lost', 'time', 'exit pair after the mark', 'resumed pair before the mark',
+                                    *EXIT_DAMAGE, *RESUMED_DAMAGE, *(f'carrier {key}' for key in CARRIER_VALUES)])
 def test_other_outcomes_cannot_supply_the_observation(damage):
     data = fields()
     rows = evidence.decode_record(data['record'])
+    mark = observed(data)   # the observed exit: the rows the old launch left, the exit pair its last two
     if damage in ('idle', 'tools', 'delivery', 'input', 'queue'):
         data['reading'][damage] = 'other'
     elif damage == 'generic':
@@ -124,8 +155,57 @@ def test_other_outcomes_cannot_supply_the_observation(damage):
         data['frames']['closed']['text'] = synthetic.READY.replace('❯ ', '❯ draft')
     elif damage == 'prefix':
         data['restart_prefix'] = data['submission']['prefix']
+    elif damage == 'unmarked':
+        data['restart_prefix'] = {k: v for k, v in data['restart_prefix'].items() if k != 'at'}
     elif damage == 'kill':
-        rows[-5]['content'] = rows[-5]['content'].replace('restart-tool', 'another')
+        rows[mark - 2]['content'] = rows[mark - 2]['content'].replace('restart-tool', 'another')
+        data['restart_prefix'] = evidence.exit_boundary(synthetic.jsonl(rows[:mark]).encode())
+    elif damage == 'exit pair after the mark':     # the same bytes, the mark moved before the exit pair
+        data['restart_prefix'] = evidence.exit_boundary(synthetic.jsonl(rows[:mark - 2]).encode())
+    elif damage == 'resumed pair before the mark':  # the same bytes, the mark moved past the resumed pair
+        data['restart_prefix'] = evidence.exit_boundary(synthetic.jsonl(rows[:mark + 2]).encode())
+    elif damage in EXIT_DAMAGE:
+        put, take = rows[mark - 2], rows[mark - 1]
+        if damage == 'exit operation':
+            take['operation'] = 'enqueue'
+        elif damage == 'exit order':
+            rows[mark - 2], rows[mark - 1] = take, put
+        elif damage == 'exit session':
+            take['sessionId'] = 'other-session'
+        elif damage == 'exit time':
+            take['timestamp'] = synthetic.moment(33.5)
+        elif damage == 'exit extra route':
+            rows.insert(mark - 3, dict(rows[mark - 4]))
+            mark += 1
+        elif damage == 'exit no route':
+            del rows[mark - 4]
+            mark -= 1
+        elif damage == 'exit cost':
+            rows[mark - 3]['totalCostUSD'] = 'unknown'
+        elif damage == 'exit prompt link':
+            rows[mark - 5]['leafUuid'] = 'other-end'
+        elif damage == 'exit input':
+            rows[mark - 5]['lastPrompt'] = 'another input'
+        data['restart_prefix'] = evidence.exit_boundary(synthetic.jsonl(rows[:mark]).encode())
+    elif damage.removeprefix('carrier ') in CARRIER_VALUES:
+        key = damage.removeprefix('carrier ')
+        rows[-1][key] = CARRIER_VALUES[key]
+        assert rows[-1].keys() == evidence.CARRIER_KEYS_358     # the same key set, one value wrong
+    elif damage in RESUMED_DAMAGE:
+        if damage == 'resumed operation':
+            rows[mark + 1]['operation'] = 'enqueue'
+        elif damage == 'resumed content':
+            rows[mark]['content'] = rows[mark]['content'].replace('label-one', 'label-other')
+        elif damage == 'resumed session':
+            rows[mark + 1]['sessionId'] = 'other-session'
+        elif damage == 'resumed no route':
+            del rows[mark + 2]
+        elif damage == 'resumed two routes':
+            rows.insert(mark + 2, dict(rows[mark + 2]))
+        elif damage == 'carrier keys':
+            del rows[-1]['sentAtMs']
+        elif damage == 'carrier extra key':
+            rows[-1]['extra'] = True
     elif damage == 'carrier':
         rows[-1]['parentUuid'] = 'other'
     elif damage == 'extra':
@@ -137,9 +217,22 @@ def test_other_outcomes_cannot_supply_the_observation(damage):
             rows[3]['message']['content'] = 'other'
         else:
             rows.insert(4, synthetic.queue_row(29.9, 'enqueue', content='another prompt'))
-        data['restart_prefix'] = evidence.record_boundary(synthetic.jsonl(rows[:-5]).encode())
+        data['restart_prefix'] = evidence.exit_boundary(synthetic.jsonl(rows[:-4]).encode())
     data['record'] = synthetic.jsonl(rows)
     assert not evidence.matches(CASE, CANDIDATE, forms.canonical(data))
+
+
+def test_the_measured_sides_of_the_observed_exit():
+    """The record as 2.1.358 writes it: the exit pair inside the observed mark, the resumed pair after it."""
+    data = fields()
+    rows = evidence.decode_record(data['record'])
+    mark = observed(data)
+    assert [row['type'] for row in rows[mark - 5:mark]] == ['last-prompt', 'api-request-route', 'cost-state',
+                                                            'queue-operation', 'queue-operation']
+    assert [row.get('operation') for row in rows[mark - 2:mark]] == ['enqueue', 'dequeue']
+    assert [row['type'] for row in rows[mark:]] == ['queue-operation', 'queue-operation', 'api-request-route', 'user']
+    assert [row.get('operation') for row in rows[mark:mark + 2]] == ['enqueue', 'dequeue']
+    assert evidence.matches(CASE, CANDIDATE, forms.canonical(data))
 
 
 def test_receipt_names_the_hold_without_a_restart_gate(monkeypatch):
@@ -230,12 +323,108 @@ def test_private_request_metadata_has_no_ordinary_reader_effect(change):
     elif change in ('early copy', 'copy'):
         request = dict(type='api-request-blob', sessionId=data['session'], hash='c' * 64, message=rows[4]['message'])
     rows.insert(5 if change == 'copy' else 4, request)
-    data.update(record=synthetic.jsonl(rows), restart_prefix=evidence.record_boundary(synthetic.jsonl(rows[:-5]).encode()))
+    data.update(record=synthetic.jsonl(rows), restart_prefix=evidence.exit_boundary(synthetic.jsonl(rows[:-4]).encode()))
     data['reading']['queue'] = [i + 1 for i in data['reading']['queue']]
     # A later copy depends on the separately measured list. An earlier one
     # can never be this call's copy, even when that release is on the list.
     accepted = change == 'exact' or change == 'copy' and CANDIDATE.version in evidence.REQUEST_COPY_VERSIONS
     assert evidence.matches(CASE, CANDIDATE, forms.canonical(data)) is accepted
+
+
+@pytest.mark.parametrize('change', ['measured', 'no request', 'not next to the request', 'after the second request',
+                                    'two', 'key added', 'names not strings', 'not a list', 'other session'])
+def test_the_one_measured_tools_used_row_in_the_restart_window(change):
+    """2.1.358's restart window carries one tools-used row, directly after its first request, by its key set and a
+    list of tool names; anywhere else, or in another form, the input is unproved."""
+    data = fields()
+    rows = evidence.decode_record(data['record'])
+    request = dict(type='api-request', sessionId=data['session'], version=CANDIDATE.version, id='synthetic',
+                   timestamp=synthetic.moment(29.5), querySource='repl_main_thread', shapeHash='a' * 64,
+                   params={}, keep=0, tail=[], cacheControl=[], requestDigest='b' * 64,
+                   account='', echoWireToolInputs=False, thread={})
+    tools = dict(type='tools-used', sessionId=data['session'], tools=[])
+    if change == 'key added':
+        tools['extra'] = True
+    elif change == 'names not strings':
+        tools['tools'] = [1]
+    elif change == 'not a list':
+        tools['tools'] = 'Bash'
+    elif change == 'other session':
+        tools['sessionId'] = 'other-session'
+    added = [request, tools]
+    if change == 'no request':
+        rows.insert(4, tools)
+        added = [tools]
+    elif change == 'not next to the request':
+        rows[4:4] = [request]
+        rows.insert(6, tools)                       # after the call, not the request
+    elif change == 'after the second request':
+        rows[4:4] = [request, dict(request, id='second', timestamp=synthetic.moment(29.6)), tools]
+        added = [request, request, tools]
+    elif change == 'two':
+        rows[4:4] = [request, tools, dict(tools)]
+        added = [request, tools, tools]
+    else:
+        rows[4:4] = [request, tools]
+    data.update(record=synthetic.jsonl(rows),
+                restart_prefix=evidence.exit_boundary(synthetic.jsonl(rows[:-4]).encode()))
+    data['reading']['queue'] = [i + len(added) for i in data['reading']['queue']]
+    assert evidence.matches(CASE, CANDIDATE, forms.canonical(data)) is (change == 'measured')
+
+
+def measured_window(data):
+    """The record with the probe's turn as 2.1.358 wrote it (capture rows 45 to 55, synthetic values): the file
+    history snapshot of the prompt, the prompt, a request, the one tools-used row, data-flow records, the call, its
+    result, a second request, data-flow records, the reply and the close. Returns the rows and how many were added."""
+    rows = evidence.decode_record(data['record'])
+    session = data['session']
+    root = next(n for n, row in enumerate(rows) if row.get('promptId') == 'restart-prompt' and row['type'] == 'user')
+    ack = next(n for n, row in enumerate(rows) if row.get('uuid') == 'restart-ack')
+
+    def request(ident, seconds):
+        return dict(type='api-request', sessionId=session, version=CANDIDATE.version, id=ident,
+                    timestamp=synthetic.moment(seconds), querySource='repl_main_thread', shapeHash='a' * 64,
+                    params={}, keep=1, base='req-base', tail=[], cacheControl=[], requestDigest='b' * 64,
+                    account='', echoWireToolInputs=False, thread={})
+
+    def records(response):
+        return dict(type='data-flow-records', sessionId=session, v=1, records=[dict(response_id=response, listed=[])])
+    snapshot = dict(type='file-history-snapshot', messageId=rows[root]['uuid'], isSnapshotUpdate=False,
+                    snapshot=dict(messageId=rows[root]['uuid'], trackedFileBackups={},
+                                  timestamp=synthetic.moment(28.9)))
+    rows[ack + 1:ack + 1] = [request('req-two', 30.7), records('msg_two')]
+    rows[root + 1:root + 1] = [request('req-one', 29.5), dict(type='tools-used', sessionId=session, tools=['Bash']),
+                               records('msg_one')]
+    rows.insert(root, snapshot)
+    return rows, 6
+
+
+@pytest.mark.parametrize('change', ['measured', 'second request without base', 'records of another form',
+                                    'snapshot ids that disagree', 'tools-used after the second request',
+                                    'tools-used before the first request'])
+def test_the_measured_pre_stop_window_through_the_input_predicate(change):
+    """Capture rows 45 to 55 in their measured order, synthetic values, through the real verdict's input predicate."""
+    data = fields()
+    rows, added = measured_window(data)
+    kinds = [row['type'] for row in rows]
+    first = kinds.index('file-history-snapshot')
+    assert kinds[first:first + 11] == ['file-history-snapshot', 'user', 'api-request', 'tools-used',
+                                       'data-flow-records', 'assistant', 'user', 'api-request', 'data-flow-records',
+                                       'assistant', 'system']
+    if change == 'second request without base':
+        rows[first + 7].pop('base')
+    elif change == 'records of another form':
+        rows[first + 4]['records'] = [dict(response_id='not-a-response')]
+    elif change == 'snapshot ids that disagree':
+        rows[first]['messageId'] = 'another'
+    elif change == 'tools-used after the second request':
+        rows.insert(first + 8, rows.pop(first + 3))
+    elif change == 'tools-used before the first request':
+        rows.insert(first + 2, rows.pop(first + 3))
+    data.update(record=synthetic.jsonl(rows),
+                restart_prefix=evidence.exit_boundary(synthetic.jsonl(rows[:-4]).encode()))
+    data['reading']['queue'] = [i + added for i in data['reading']['queue']]
+    assert evidence.matches(CASE, CANDIDATE, forms.canonical(data)) is (change == 'measured')
 
 
 @pytest.mark.parametrize('release', ['2.1.351', '2.1.355', '2.1.357', '2.1.358', '2.1.359'])
