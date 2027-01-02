@@ -112,11 +112,15 @@ def _approved_on(ship, digest, attempt):
     claim's own: read as the retry read it, the first attempt's files for attempt 2, for attempt 3 the reviewed
     retry's, for the restart shape's third both attempts' files and the retry's inventory, with its mend, and for the
     evidence-restart shape's third both attempts' files and both inventories, the first's read with the third
-    attempt's own folder beside it, and the stage, with its mend. A retry of a first attempt held at a spent
-    subscription names the subscription its own claim recorded (retry_approval)."""
+    attempt's own folder beside it, and the stage, with its mend; for the one fourth attempt all three attempts' files
+    and inventories, read exactly as that attempt read them (fourth_history), with its mend. A retry of a first attempt
+    held at a spent subscription names the subscription its own claim recorded (retry_approval)."""
     if attempt == 2:
         first, _, shape = qualification._retriable_first(ship.runtime, digest)
         return qualification.retry_approval(ship, digest, first, shape), False
+    if attempt == 4:
+        first, _, links, files, _ = qualification.fourth_history(ship.runtime, digest)
+        return qualification.fourth_approval(digest, first, links, files), True
     first, _, second, shape, files = qualification.third_chain(ship.runtime, digest)
     return (qualification.third_approval(digest, first, second, shape, files),
             shape in ('restart', 'evidence-restart'))
@@ -125,7 +129,7 @@ def _approved_on(ship, digest, attempt):
 def verify_locked(ship, digest, admission_digest, *, attempt, review) -> tuple[str, str]:
     """Under the common publication's locks, before its claim. Raises Held or Refused; never writes."""
     if attempt not in qualification.RETRY_ATTEMPTS or type(attempt) is not int:
-        raise Refused('a reviewed publication is of attempt 2 or attempt 3')
+        raise Refused('a reviewed publication is of attempt 2, attempt 3 or the one measured fourth attempt')
     if not forms.valid_digest(digest) or not forms.valid_digest(admission_digest):
         raise Refused('invalid candidate or admission digest')
     try:
@@ -138,7 +142,7 @@ def verify_locked(ship, digest, admission_digest, *, attempt, review) -> tuple[s
     approved = re.fullmatch(form, body)
     if approved is None:
         raise Refused('the review is not exactly one approval of exactly this attempt')
-    if own_mend:  # either measured third: the same approval, its mend the one its claim recorded
+    if own_mend:  # either measured third, or the fourth: the same approval, its mend the one its claim recorded
         try:
             claimed = qualification._saved_metadata(forms.location(ship.runtime, digest, attempt) / 'started.json')
             same = claimed['retry']['mend'] == approved[1]

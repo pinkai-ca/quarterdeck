@@ -323,7 +323,7 @@ def _run(ship, *, request=None, rollback=None):
 
 def publish_reviewed(ship, digest, admission_digest, *, attempt, review):
     """Internal entry for the reviewed command. It owns caller authorization, never the evidence checks here."""
-    if type(attempt) is not int or attempt not in (2, 3) or not isinstance(review, str) or not review:
+    if type(attempt) is not int or attempt not in (2, 3, 4) or not isinstance(review, str) or not review:
         return Outcome('refused', 'A reviewed retry needs its attempt and original full review ID.')
     return _run(ship, request=Request(digest, admission_digest, attempt, review))
 
@@ -361,7 +361,7 @@ def published_for(ship, digest, admission_digest, review):
             if attempt == 1:
                 if review is not None or not release_chain.TOKEN.fullmatch(claim.get('daily_claim', '')):
                     return False
-            elif (attempt not in (2, 3) or not isinstance(review, str) or not review or 'daily_claim' in claim):
+            elif (attempt not in (2, 3, 4) or not isinstance(review, str) or not review or 'daily_claim' in claim):
                 return False
             current = ships.load(ship.folder)
             return (admission_keys.reference(current) == (digest, admission_digest)

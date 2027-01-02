@@ -66,6 +66,9 @@ def _claims(ship, request, candidate, baseline):
         links['first'], _, _ = qualification._retriable_first(runtime, digest)
     elif request.attempt == 3:  # either third shape, read exactly as the attempt read it (third_chain)
         links['first'], _, links['second'], _, _ = qualification.third_chain(runtime, digest)
+    elif request.attempt == 4:  # the one fourth attempt's history, read exactly as the attempt read it
+        links['first'], _, later, _, _ = qualification.fourth_history(runtime, digest)
+        links.update(later)
     for number in range(1, request.attempt + 1):
         folder = forms.location(runtime, digest, number)
         claim = qualification._saved_metadata(folder / 'started.json')
@@ -76,7 +79,8 @@ def _claims(ship, request, candidate, baseline):
             if number == request.attempt and retry.get('review') != request.review:
                 raise Refused('the request names another review')
             require(forms._retry(retry, number) and retry['first'] == links['first']
-                    and (number != 3 or retry['second'] == links['second']),
+                    and (number < 3 or retry['second'] == links['second'])
+                    and (number < 4 or retry['third'] == links['third']),
                     'the reviewed claim or its earlier file hashes differ')
             expected = dict(entry, retry=retry)
         require(forms.canonical(claim) == forms.canonical(expected), 'the claim differs from the ship or release')

@@ -510,10 +510,44 @@ again: both attempts' files, inventories and identities, the no-remains check
 of each, the pending release, the baseline pin, the review and the mend, and the
 first attempt's entry. At the claim itself the review's age, the entry and both
 no-remains checks are checked once more. The claim, budget, folder and
-settlement are those of every third attempt, and no fourth attempt is offered.
-A publication of its evidence reads the same chain, with the third attempt's
-folder in place. It requires the same approval line, with both inventories
-recomputed and the mend the claim recorded.
+settlement are those of every third attempt. A publication of its evidence
+reads the same chain, with the third attempt's folder in place. It requires the
+same approval line, with both inventories recomputed and the mend the claim
+recorded.
+
+One fourth attempt follows, the same way and with `--attempt 4`, for one
+measured history alone: Claude Code 2.1.358 (its public release's digest)
+beside its 2.1.331 baseline, whose first attempt held at evidence, whose
+reviewed retry held at the same-version restart by the grouped unread stop as
+above, and whose reviewed third attempt, of exactly that chain, held at that
+same stop in that same shape: the same folder contents, tickets `00.json` to
+`08.json`, the five earlier inputs `submitted` and the restart's `not
+submitted`, and a claim linking the first attempt's and the retry's files. That
+stop was the reader's: it read a finished Agent notice as queued, which the
+landed reader correction settles on both measured orders. The running code must
+contain each of its commits. The invocation record must show the retry and the
+third attempt each asked exactly once, on the review its own claim records, and
+each closed by one outcome line of its own, held. Nothing of any of the three
+attempts may be left, each checked independently (`evidence_fourth_preflight`
+runs the same checks and prints the values the line binds, without claiming
+anything). Only the declared first officer takes it. The review is never an
+earlier attempt's own, and its whole body is exactly this one line:
+
+    claude release fourth attempt approved after evidence and two restart holds, on the grouped unread proof the landed reader corrects, no remains of any attempt found: digest DIGEST first FSTARTED FRESULT files FINVENTORY second SSTARTED SRESULT files SINVENTORY third TSTARTED TRESULT files TINVENTORY stage candidate same-version restart correction C1 C2 C3 mend COMMIT contract N
+
+FINVENTORY leaves `retry-2/`, `retry-3/` and `retry-4/` out as folders;
+SINVENTORY and TINVENTORY are the retry's and the third attempt's whole
+folders. C1 to C3 are the correction's commits, in that order. COMMIT must
+descend strictly from the commit the third attempt's claim records as running.
+Under the attempt lock everything is decided again, and at the claim the review's
+age, the entry, the invocation record and all three no-remains checks once
+more. Its claim, in `retry-4`, links all three attempts' files, and it is spent
+once made: an interruption leaves it spent, and no fifth attempt is offered. The
+budget, the contract, its exclusions and required observations, the usage and
+the publication decision are unchanged. Every other digest, baseline or history
+has no fourth attempt. A publication of its evidence reads the same history,
+with the fourth attempt's folder in place, the same approval line and the mend
+the claim recorded.
 
 Each invocation of either attempt is recorded in
 `runtime/program-releases/claude/retry-callers.jsonl`, with its caller, its

@@ -1392,7 +1392,8 @@ def report_hold(ship, digest, result, *, attempt=1):
                         details += f' {name}: {hold}{shown}.'
             for label, recipient in (('captain', config.captain), ('desk', config.desk)):
                 which = {2: 'reviewed retry of the staged release qualification',
-                         3: 'reviewed third attempt of the staged release qualification'}.get(
+                         3: 'reviewed third attempt of the staged release qualification',
+                         4: 'reviewed fourth attempt of the staged release qualification'}.get(
                     attempt, 'staged release qualification')
                 body = f'The {which} stopped at {result.stage}.{details}'
                 message = _saved_message(folder, label, store, recipient, body)
@@ -1472,8 +1473,14 @@ RETRY_SPENT = 'the reviewed retry was spent; another attempt needs a new review 
 THIRD_REVIEW = 'claude release retry approved: digest {digest} attempt 3 started {started} result {result} ' \
                'mend {mend} contract {contract}'
 THIRD_SPENT = 'the reviewed third attempt was spent; no further attempt is offered'
+RETRY_RUNNING = 'the reviewed retry was consumed by another entry, which still holds the attempt'
 THIRD_RUNNING = 'the reviewed third attempt was consumed by another entry, which still holds the attempt'
-RETRY_ATTEMPTS = (2, 3)
+# The one reviewed fourth attempt, of one measured history alone (fourth_history).
+FOURTH_SPENT = 'the reviewed fourth attempt was spent; no further attempt is offered'
+FOURTH_RUNNING = 'the reviewed fourth attempt was consumed by another entry, which still holds the attempt'
+RETRY_ATTEMPTS = (2, 3, 4)
+SPENT_REASONS = {2: RETRY_SPENT, 3: THIRD_SPENT, 4: FOURTH_SPENT}
+RUNNING_REASONS = {2: RETRY_RUNNING, 3: THIRD_RUNNING, 4: FOURTH_RUNNING}
 
 
 class RetryRefused(ValueError):
@@ -1483,9 +1490,6 @@ class RetryRefused(ValueError):
     def __init__(self, reason: str, *, spent: bool = False):
         super().__init__(reason)
         self.spent = spent
-
-
-RETRY_RUNNING = 'the reviewed retry was consumed by another entry, which still holds the attempt'
 
 
 def _attempt_files(folder):
@@ -1899,16 +1903,19 @@ def _subscription_shape(raw) -> bool:
                     for item in choice['considered']))
 
 
-def _evidence_attempt(runtime, digest, *, third=False):
+def _evidence_attempt(runtime, digest, *, third=False, fourth=False):
     """The first attempt's two digests, its claim, its folder's inventory and its files' identities, only when it is
     exactly the held evidence above, of EVIDENCE_DIGEST. Read only; the identities are the same before and after.
     THIRD, on the reviewed third attempt's route alone, also stands that attempt's own folder beside the retry's, as a
     real folder outside the files the inventory binds: the first attempt's reading is then the same before that
-    attempt's claim, at it and at its publication. Every reading of the retry's route keeps it False."""
+    attempt's claim, at it and at its publication. FOURTH, on the one reviewed fourth attempt's route alone
+    (fourth_history), stands the fourth attempt's folder beside both in the same way. Every reading of the retry's
+    route keeps both False."""
     from .claude_qualification_seat import HOME_STAGES, PRIVATE_HOME
 
     folder = forms.location(runtime, digest)
-    folders = {forms.RETRY_FOLDER, forms.THIRD_FOLDER} if third else {forms.RETRY_FOLDER}
+    folders = ({forms.RETRY_FOLDER, forms.THIRD_FOLDER, forms.FOURTH_FOLDER} if fourth
+               else {forms.RETRY_FOLDER, forms.THIRD_FOLDER} if third else {forms.RETRY_FOLDER})
     try:
         with os.scandir(folder) as items:
             entries = {item.name: (item.is_dir(follow_symlinks=False) if item.name in folders
@@ -2484,18 +2491,31 @@ def _second_after_evidence(runtime, digest, first, claim):
     """The reviewed retry's two digests, its folder's whole inventory and its files' identities, only when it is
     exactly the held restart above, attempt 2 of the first attempt's own entry and linked to its exact files. Read
     only; the identities are the same before and after."""
+    return _held_at_restart(runtime, digest, claim, attempt=2, links=dict(first=first))
+
+
+def _held_at_restart(runtime, digest, claim, *, attempt, links):
+    """The held restart above, of ATTEMPT (2, the reviewed retry; or 3, the reviewed third attempt, on the fourth
+    attempt's route alone): its two digests, its folder's whole inventory and its files' identities, only when it is
+    exactly that shape, that attempt of the first attempt's own entry, and its claim links exactly LINKS, the earlier
+    attempts' files (the first's; for attempt 3 the retry's too). Read only; the identities are the same before and
+    after."""
     from .claude_qualification_seat import HOME_STAGES, PRIVATE_HOME
 
-    folder = forms.location(runtime, digest, 2)
+    unreadable = ('the reviewed retry cannot be read whole' if attempt == 2
+                  else 'the reviewed third attempt cannot be read whole')
+    refused = SECOND_NOT_RESTART if attempt == 2 else THIRD_NOT_RESTART
+    expected = SECOND_LINKS if attempt == 2 else THIRD_LINKS
+    folder = forms.location(runtime, digest, attempt)
     try:
         with os.scandir(folder) as items:
             entries = {item.name: item.is_file(follow_symlinks=False) for item in items}
     except OSError:
-        raise RetryRefused('the reviewed retry cannot be read whole') from None
+        raise RetryRefused(unreadable) from None
     numbered = {name for name in entries if name[:2].isdigit()}
     if not (EVIDENCE_FILES <= entries.keys() <= EVIDENCE_FILES | numbered | PREPARATION_NOTICES
             and all(entries.values())):
-        raise RetryRefused(SECOND_NOT_RESTART)  # another shape, a witness root, a folder or another file
+        raise RetryRefused(refused)  # another shape, a witness root, a folder or another file
     files = sorted(entries)
     try:
         marks = _marks(folder, files)
@@ -2505,9 +2525,10 @@ def _second_after_evidence(runtime, digest, first, claim):
         evidence = {name: _evidence_bytes(folder, name) for name in ('socket.json', PRIVATE_HOME, SUBSCRIPTION)}
         socket = json.loads(evidence['socket.json'], object_pairs_hook=releases._unique)
         exact = (isinstance(started, dict) and started.keys() == STARTED_KEYS | {'retry'}
-                 and isinstance(started['retry'], dict) and started['retry'].keys() == SECOND_LINKS
-                 and forms._retry(started['retry'], 2)
-                 and forms.canonical(started['retry']['first']) == forms.canonical(first)
+                 and isinstance(started['retry'], dict) and started['retry'].keys() == expected
+                 and forms._retry(started['retry'], attempt)
+                 and all(forms.canonical(started['retry'][name]) == forms.canonical(link)
+                         for name, link in links.items()) and links.keys() == expected & {'first', 'second'}
                  # Its whole claim, by its raw bytes: the first attempt's own entry and this retry's links.
                  and raws['started.json'] == forms.canonical(dict(claim, retry=started['retry']))
                  and isinstance(result, dict) and result.keys() == RESULT_KEYS | {'usage'}
@@ -2527,11 +2548,11 @@ def _second_after_evidence(runtime, digest, first, claim):
                                 last_input=INPUT_NOT_SUBMITTED)
         inventoried = inventory(folder) if exact else None
         if exact and _marks(folder, files) != marks:
-            raise ValueError('a file of the reviewed retry changed while it was read')
+            raise ValueError('a file of an earlier reviewed attempt changed while it was read')
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, releases.Held):
-        raise RetryRefused('the reviewed retry cannot be read whole') from None
+        raise RetryRefused(unreadable) from None
     if not exact:
-        raise RetryRefused(SECOND_NOT_RESTART)
+        raise RetryRefused(refused)
     return (dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
                  result=hashlib.sha256(raws['result.json']).hexdigest()), inventoried, marks)
 
@@ -2643,6 +2664,151 @@ def third_approval(digest, first, second, shape, files):
         result=second['result'], files=files, mend=mend, contract=forms.CONTRACT)
 
 
+# One reviewed fourth attempt, of one measured history alone: Claude Code 2.1.358 (EVIDENCE_358_DIGEST) beside its
+# 2.1.331 baseline (FOURTH_BASELINE), whose first attempt held at evidence, whose reviewed retry held at the
+# candidate's same-version restart by the grouped unread stop before its last input, and whose reviewed third attempt,
+# linked to both, held at that same stop in that same shape. The stop was the reader's: the grouped unread proof read a
+# finished Agent notice as queued, which the landed reader correction settles on both measured orders
+# (READER_CORRECTION); the running code must contain it. All three attempts are bound by their files and whole
+# inventories, each checked for remains independently, and the invocation record must show each reviewed attempt taken
+# exactly once on its own review, its outcome recorded, held. The first officer alone takes it, on a fresh line of its
+# own naming all three attempts' files and inventories, the stage, the correction and a mend strictly newer than the
+# code the third attempt ran; the review is never an earlier attempt's own. Any other digest, baseline or history has
+# no fourth attempt, and nothing of the limits, the contract, its exclusions, the usage or the publication changes.
+FOURTH_BASELINE = '4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1'
+FOURTH_STAGE = Step.CANDIDATE_RESTART
+READER_CORRECTION = ('75195d083d5da22105934a206b545cbfd5529e5c',  # the queued finished child on both measured orders
+                     '32dd5566ad09e5379a314e8560a9f4ef64957003',  # its consumption proved inside one launch
+                     '292cd82cf1de0f0dd690a595422030a6bce83242')  # the paired inbox watch in one proved launch
+FOURTH_REVIEW = ('claude release fourth attempt approved after evidence and two restart holds, on the grouped unread '
+                 'proof the landed reader corrects, no remains of any attempt found: digest {digest} first '
+                 '{first_started} {first_result} files {first_files} second {second_started} {second_result} files '
+                 '{second_files} third {third_started} {third_result} files {third_files} stage {stage} correction '
+                 '{correction} mend {mend} contract {contract}')
+FOURTH_CALLER = 'a fourth attempt is taken only by the declared first officer in its own seat'
+FOURTH_NONE = ('no fourth attempt is offered but after the one measured history: evidence, then two holds at the '
+               'grouped unread stop of the same-version restart')
+THIRD_NOT_RESTART = ('the reviewed third attempt is not a held attempt through the same-version restart, its last '
+                     'input not submitted, held at the grouped unread stop')
+THIRD_LINKS = SECOND_LINKS | {'second'}
+FOURTH_CHANGED = 'an earlier attempt changed since its review'
+FOURTH_REUSED = "the review is an earlier attempt's own; a fourth attempt needs a fresh approval of its own"
+FOURTH_INVOKED = 'the earlier reviewed attempts are not each recorded as taken once on their own review and held'
+CORRECTION_MISSING = 'the running code does not contain the landed reader correction of the grouped unread proof'
+HELD_OUTCOMES = {2: 'the reviewed retry held at ', 3: 'the reviewed third attempt held at '}  # the command's own words
+
+
+def fourth_history(runtime, digest):
+    """The three earlier attempts the one reviewed fourth attempt stands on, as one reading for the attempt and for its
+    publication: (first's files, first's claim, the later attempts' files by name, inventories by name, file identities
+    by name). The first attempt is read as its retry read it, with the later attempts' folders beside it; the retry
+    and the third attempt each exactly as the held restart above, linked in turn. Anything else refuses."""
+    if digest != EVIDENCE_358_DIGEST:
+        raise RetryRefused(FOURTH_NONE)
+    first, claim, first_files, first_marks = _evidence_attempt(runtime, digest, fourth=True)
+    try:
+        baseline = claim['baseline']['sha256']
+    except (TypeError, KeyError):
+        raise RetryRefused(FOURTH_NONE) from None
+    if baseline != FOURTH_BASELINE:
+        raise RetryRefused(FOURTH_NONE)
+    if not all(os.path.lexists(forms.location(runtime, digest, number) / 'started.json') for number in (2, 3)):
+        raise RetryRefused(FOURTH_NONE)
+    try:
+        second, second_files, second_marks = _second_after_evidence(runtime, digest, first, claim)
+        third, third_files, third_marks = _held_at_restart(runtime, digest, claim, attempt=3,
+                                                           links=dict(first=first, second=second))
+    except RetryRefused as unfit:
+        if str(unfit) in (SECOND_NOT_RESTART, THIRD_NOT_RESTART):
+            raise RetryRefused(FOURTH_NONE) from None
+        raise
+    return (first, claim, dict(second=second, third=third),
+            dict(first=first_files, second=second_files, third=third_files),
+            dict(first=first_marks, second=second_marks, third=third_marks))
+
+
+def _evidence_first_beside_fourth(runtime, digest):
+    """The first attempt of the fourth attempt's history, read under the lock with the later attempts' folders."""
+    return _evidence_attempt(runtime, digest, fourth=True)
+
+
+def _earlier_reviews(runtime, digest):
+    """The reviews the reviewed retry's and the reviewed third attempt's own claims record, by their full ids."""
+    reviews = {}
+    for number in (2, 3):
+        try:
+            reviews[number] = _saved_metadata(forms.location(runtime, digest, number) / 'started.json')['retry'][
+                'review']
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, releases.Held):
+            raise RetryRefused(FOURTH_CHANGED) from None
+    return reviews
+
+
+def _invoked_once(runtime, digest, reviews):
+    """The invocation record (retry_caller.JOURNAL) shows the reviewed retry and the reviewed third attempt of DIGEST
+    each asked exactly once, on the review its own claim records, and that invocation closed by exactly one outcome
+    line of its own process: exit 1, nothing raised, the command's own held words at the measured stage. No other line
+    of either attempt of this digest, open, settled or closed, stands. The fourth attempt's own lines are not read."""
+    from .. import retry_caller
+
+    path = runtime / 'program-releases' / forms.PROGRAM / retry_caller.JOURNAL
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('no invocation record')
+        entries = [json.loads(line) for line in path.read_bytes().decode().splitlines() if line.strip()]
+    except (OSError, ValueError, UnicodeError):
+        raise RetryRefused(FOURTH_INVOKED) from None
+    if not all(isinstance(entry, dict) for entry in entries):
+        raise RetryRefused(FOURTH_INVOKED)
+    for number, review in reviews.items():
+        lines = [entry for entry in entries if entry.get('digest') == digest and entry.get('attempt') == number]
+        asked = [entry for entry in lines if entry.get('act') == 'asked']
+        closed = [entry for entry in lines if entry.get('act') != 'asked']
+        if len(asked) != 1 or len(closed) != 1 or asked[0].get('review') != review:
+            raise RetryRefused(FOURTH_INVOKED)
+        outcome, words = closed[0], HELD_OUTCOMES[number] + FOURTH_STAGE.value + ' ('
+        if (outcome.get('act') != 'outcome' or retry_caller._identity(outcome) != retry_caller._identity(asked[0])
+                or type(outcome.get('exit')) is not int or outcome['exit'] != 1 or 'raised' in outcome
+                or not isinstance(outcome.get('outcome'), str) or not outcome['outcome'].startswith(words)):
+            raise RetryRefused(FOURTH_INVOKED)
+
+
+def _fourth_remains(runtime, digest, claim, marks) -> None:
+    """Nothing of any of the three earlier attempts is left, each by its own affirmative check (_evidence_remains)."""
+    for number, name in ((1, 'first'), (2, 'second'), (3, 'third')):
+        _evidence_remains(runtime, digest, claim, marks[name], attempt=number)
+
+
+def fourth_approval(digest, first, links, files):
+    """The fourth attempt's approval line, as a function of its mend: all three attempts' files and inventories, the
+    stage, the reader correction and the contract."""
+    return lambda mend: FOURTH_REVIEW.format(
+        digest=digest, first_started=first['started'], first_result=first['result'], first_files=files['first'],
+        second_started=links['second']['started'], second_result=links['second']['result'],
+        second_files=files['second'], third_started=links['third']['started'],
+        third_result=links['third']['result'], third_files=files['third'], stage=FOURTH_STAGE.value,
+        correction=' '.join(READER_CORRECTION), mend=mend, contract=forms.CONTRACT)
+
+
+def evidence_fourth_preflight(runtime, digest) -> str:
+    """The first officer's read-only preflight of the one reviewed fourth attempt, rerunnable at any time: the exact
+    history of the three earlier attempts, the affirmative no-remains check of each and the invocation record, as the
+    attempt itself runs them, and the values its review line binds. It writes nothing and claims nothing; a refusal is
+    returned as its reason. The mend and the running code are the attempt's own checks."""
+    try:
+        first, claim, links, files, marks = fourth_history(runtime, digest)
+        _fourth_remains(runtime, digest, claim, marks)
+        _invoked_once(runtime, digest, _earlier_reviews(runtime, digest))
+        if fourth_history(runtime, digest)[2:4] != (links, files):
+            raise RetryRefused(FOURTH_CHANGED)
+    except RetryRefused as refused:
+        return f'held: {refused}'
+    return (f"no remains of any attempt found; digest {digest} first {first['started']} {first['result']} "
+            f"files {files['first']} second {links['second']['started']} {links['second']['result']} "
+            f"files {files['second']} third {links['third']['started']} {links['third']['result']} "
+            f"files {files['third']} stage {FOURTH_STAGE.value} correction {' '.join(READER_CORRECTION)}")
+
+
 def _review(ship, review):
     """The captain's own message, by its full id, from a captain seat of this ship (never another ship's)."""
     from .. import post
@@ -2675,10 +2841,11 @@ MEND_NOT_NEWER = 'the reviewed mend is not strictly newer than the code the revi
 PREVIOUS_RUNNING_UNKNOWN = 'the code the reviewed retry ran cannot be read'
 
 
-def _previous_running(runtime, digest):
-    """The commit the reviewed retry (attempt 2) recorded as running, from its own started.json; refuses unknown."""
+def _previous_running(runtime, digest, attempt=2):
+    """The commit the reviewed retry (attempt 2), or for a fourth attempt the reviewed third attempt, recorded as
+    running, from its own started.json; refuses unknown."""
     try:
-        started = json.loads((forms.location(runtime, digest, 2) / 'started.json').read_text(),
+        started = json.loads((forms.location(runtime, digest, attempt) / 'started.json').read_text(),
                              object_pairs_hook=releases._unique)
         running = started['retry']['running']
     except (OSError, ValueError, KeyError, TypeError):
@@ -2688,10 +2855,11 @@ def _previous_running(runtime, digest):
     return running
 
 
-def _newer(ship, digest, mend, descends):
-    """A third attempt's mend descends strictly from the code the reviewed retry ran: equal, older, unrelated,
-    missing or uncertain history all refuse. The running-contains-mend check stays as well."""
-    previous = _previous_running(ship.runtime, digest)
+def _newer(ship, digest, mend, descends, previous_attempt=2):
+    """A third attempt's mend descends strictly from the code the reviewed retry ran, and a fourth attempt's from the
+    code the reviewed third attempt ran (PREVIOUS_ATTEMPT): equal, older, unrelated, missing or uncertain history all
+    refuse. The running-contains-mend check stays as well."""
+    previous = _previous_running(ship.runtime, digest, previous_attempt)
     if mend == previous:
         raise RetryRefused(MEND_NOT_NEWER)
     try:
@@ -2726,7 +2894,21 @@ def _reviewed(ship, review, digest, first, *, now, running, contains, attempt=2,
         raise RetryRefused('the running code does not contain the reviewed mend')
     if attempt == 3:
         _newer(ship, digest, mend, descends or _contains(ship))
+    elif attempt == 4:
+        _newer(ship, digest, mend, descends or _contains(ship), previous_attempt=3)
+        _corrected(commit, contains)
     return message, mend, commit
+
+
+def _corrected(commit, contains) -> None:
+    """The running code contains every commit of the landed reader correction (READER_CORRECTION)."""
+    for correction in READER_CORRECTION:
+        try:
+            inside = contains(correction, commit)
+        except Exception:
+            inside = False
+        if inside is not True:
+            raise RetryRefused(CORRECTION_MISSING)
 
 
 def _running_commit(ship):
@@ -2778,9 +2960,9 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     attempt's result otherwise."""
     from datetime import UTC, datetime
 
-    if attempt not in RETRY_ATTEMPTS:
-        raise RetryRefused('a reviewed attempt is attempt 2 or attempt 3')
-    spent_reason = RETRY_SPENT if attempt == 2 else THIRD_SPENT
+    if type(attempt) is not int or attempt not in RETRY_ATTEMPTS:
+        raise RetryRefused('a reviewed attempt is attempt 2, attempt 3 or the one measured fourth attempt')
+    spent_reason = SPENT_REASONS[attempt]
     config = getattr(ship, 'release_qualification', None)
     if config is None:
         raise RetryRefused('release qualification is not declared')
@@ -2802,7 +2984,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
         if saved is not None and saved.state == 'held':
             report_hold(ship, digest, saved, attempt=attempt)
         raise RetryRefused(spent_reason, spent=True)
-    files = approval = wall = marks = pool = None
+    files = approval = wall = marks = pool = links = None
     if attempt == 2:
         first, claim, shape = _retriable_first(ship.runtime, digest)
         named = first  # attempt 2 is approved on the first attempt's own files
@@ -2819,6 +3001,19 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
             _, _, files, marks = _evidence_attempt(ship.runtime, digest)
             _evidence_remains(ship.runtime, digest, claim, marks)
             approval = evidence_approval(digest, first, files, claim)
+    elif attempt == 4:
+        shape = 'fourth'
+        first, claim, links, files, marks = fourth_history(ship.runtime, digest)
+        named = links['third']
+        _first_officer(ship, FOURTH_CALLER)  # whoever enters, by the command or directly
+        reviews = _earlier_reviews(ship.runtime, digest)
+        if review in reviews.values():
+            raise RetryRefused(FOURTH_REUSED)  # an earlier attempt's approval never stands for this one
+        _fourth_remains(ship.runtime, digest, claim, marks)
+        _invoked_once(ship.runtime, digest, reviews)
+        if fourth_history(ship.runtime, digest)[2:5] != (links, files, marks):
+            raise RetryRefused(FOURTH_CHANGED)
+        approval = fourth_approval(digest, first, links, files)
     else:
         first, claim, named, shape, files = third_chain(ship.runtime, digest)
         if shape == 'restart':
@@ -2848,7 +3043,8 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     if dict(version=baseline.version, sha256=baseline.sha256) != claim.get('baseline'):
         raise RetryRefused('the baseline pin is not the one the first attempt ran')
     current_entry = lambda: hashlib.sha256(forms.canonical(_entry(ship, candidate, baseline))).hexdigest()
-    if ((attempt == 3 and shape in ('restart', 'evidence-restart') or shape in ('preparation', 'walled', 'evidence'))
+    if ((attempt == 3 and shape in ('restart', 'evidence-restart') or attempt == 4
+         or shape in ('preparation', 'walled', 'evidence'))
             and current_entry() != first['started']):
         raise RetryRefused(ENTRY_DIFFERS)  # the first attempt's whole claim, as this ship would write it now
     try:
@@ -2857,7 +3053,53 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     except PrivateForm as refusal:
         raise RetryRefused(str(refusal)) from None
     third = at_claim = None
-    if attempt == 3 and shape == 'evidence-restart':
+    if attempt == 4:
+        def third():
+            """Everything the fourth attempt stands on, decided again under the lock before its claim: all three
+            earlier attempts' exact files, inventories and identities and the no-remains check of each, the
+            invocation record, the staged release's whole receipt and the baseline pin, the review read again as a
+            fresh approval of exactly these and never an earlier attempt's own, the strictly newer running mend with
+            the reader correction, and the first attempt's entry."""
+            try:
+                again = fourth_history(ship.runtime, digest)
+            except RetryRefused:
+                raise RetryRefused(FOURTH_CHANGED) from None
+            if (again[0], again[2], again[3], again[4]) != (first, links, files, marks):
+                raise RetryRefused(FOURTH_CHANGED)
+            _fourth_remains(ship.runtime, digest, claim, marks)  # again under the lock
+            reviews_now = _earlier_reviews(ship.runtime, digest)
+            if review in reviews_now.values():
+                raise RetryRefused(FOURTH_REUSED)
+            _invoked_once(ship.runtime, digest, reviews_now)
+            try:
+                staged = releases.staged_candidate(ship.runtime)
+                current = ship.program_pins.get(forms.PROGRAM)
+                active = forms.Artifact(releases._active_version(current), current.sha256)
+            except (OSError, releases.Held, ValueError, AttributeError):
+                raise RetryRefused('the verified pending release or the baseline pin cannot be read') from None
+            if staged is None or staged.receipt() != claim.get('candidate') or staged != candidate:
+                raise RetryRefused('the verified pending release changed since its review')
+            if active != baseline or current != pin:
+                raise RetryRefused('the baseline pin changed since its review')
+            reviewed, mended, running_now = _reviewed(ship, review, digest, named, now=now, running=running,
+                                                      contains=contains, attempt=4, approval=approval,
+                                                      descends=descends)  # strictly newer, again under the lock
+            if (reviewed.body, mended, running_now) != (message.body, mend, commit):
+                raise RetryRefused('the review or the running mend changed since its review')
+            if current_entry() != first['started']:
+                raise RetryRefused(ENTRY_DIFFERS)
+
+        def at_claim():
+            """Once the artifacts are verified again and the sweep is read, at the claim itself: the review still
+            fresh, the first attempt's entry still this ship's, the invocation record unchanged, and nothing of any
+            earlier attempt left."""
+            if not _recent(message, now()):
+                raise RetryRefused(f'the review is not from the last {REVIEW_HOURS} hours')
+            if current_entry() != first['started']:
+                raise RetryRefused(ENTRY_DIFFERS)
+            _invoked_once(ship.runtime, digest, reviews)
+            _fourth_remains(ship.runtime, digest, claim, marks)
+    elif attempt == 3 and shape == 'evidence-restart':
         def third():
             """Everything this third attempt stands on, decided again under the lock before its claim: both earlier
             attempts' exact files, inventories and identities and the no-remains check of each, the staged release's
@@ -3062,11 +3304,13 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     try:
         result = _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline,
                                transport=transport, sweep=sweep, clock=clock, fresh=lambda: _recent(message, now()),
-                               attempt=attempt, second=named if attempt == 3 else None, third=third,
+                               attempt=attempt, second=(named if attempt == 3 else links['second'] if attempt == 4
+                                                        else None), third=third,
                                reread={'restart': _restart_attempt, 'preparation': _preparation_attempt,
                                        'walled': _walled_attempt, 'evidence': _evidence_attempt,
-                                       'evidence-restart': _evidence_first_beside_third}.get(shape),
-                               at_claim=at_claim, wall=wall)
+                                       'evidence-restart': _evidence_first_beside_third,
+                                       'fourth': _evidence_first_beside_fourth}.get(shape),
+                               at_claim=at_claim, wall=wall, third_link=links['third'] if attempt == 4 else None)
     except RetryRefused:
         raise
     except (OSError, releases.Held, ValueError, ProgramPinError):
@@ -3080,9 +3324,9 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
 
 
 def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline, *, transport, sweep, clock,
-                  fresh, attempt=2, second=None, third=None, reread=None, at_claim=None, wall=None):
-    folder_name = forms.RETRY_FOLDER if attempt == 2 else forms.THIRD_FOLDER
-    spent_reason, running_reason = (RETRY_SPENT, RETRY_RUNNING) if attempt == 2 else (THIRD_SPENT, THIRD_RUNNING)
+                  fresh, attempt=2, second=None, third=None, reread=None, at_claim=None, wall=None, third_link=None):
+    folder_name = forms.FOLDERS[attempt]
+    spent_reason, running_reason = SPENT_REASONS[attempt], RUNNING_REASONS[attempt]
     with releases._directory(ship.runtime) as root, releases._state_folder(root) as source:
         with releases._directory(source.path / 'qualifications', 0o700, create_in=source) as parent:
             lock = releases._owned_file(parent.path / 'attempt.lock', os.O_RDWR | os.O_CREAT, 0o600)
@@ -3117,6 +3361,7 @@ def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, bas
                         entry = dict(_entry(ship, candidate, baseline), retry=dict(
                             attempt=attempt, review=review, mend=mend, running=commit, first=first,
                             **({'second': second} if second is not None else {}),
+                            **({'third': third_link} if third_link is not None else {}),
                             **({'wall': wall} if wall is not None else {})))
                         _publish(folder, 'started.json', forms.canonical(entry))  # consumed, before any launch
                         _record_choice(folder, choice)
@@ -3138,8 +3383,8 @@ def settlement_finding(ship, digest, attempt, review, settle):
     folder holding anything but no claim; a claim of another candidate, attempt or review; a claim without a whole
     terminal result; a result or its tickets not readable whole; evidence its admission does not prove. Why an
     invocation took nothing is never inferred: an absent claim is proved by reading the digest's folder whole."""
-    if attempt not in (2, 3) or not forms.valid_digest(digest):
-        raise ShipError('a settlement names a reviewed attempt (2 or 3) of a valid digest; nothing was settled')
+    if type(attempt) is not int or attempt not in RETRY_ATTEMPTS or not forms.valid_digest(digest):
+        raise ShipError('a settlement names a reviewed attempt (2, 3 or 4) of a valid digest; nothing was settled')
     first = forms.location(ship.runtime, digest)
     folder = forms.location(ship.runtime, digest, attempt)
     try:

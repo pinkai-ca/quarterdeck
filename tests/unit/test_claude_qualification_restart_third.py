@@ -161,8 +161,10 @@ def test_one_third_attempt_after_the_held_restart_runs_once_in_its_own_folder(pa
     with pytest.raises(qualification.RetryRefused, match='spent') as again:
         third(pair, third_review(pair))
     assert again.value.spent
-    with pytest.raises(qualification.RetryRefused, match='attempt 2 or attempt 3'):
-        take(pair, third_review(pair), ThirdTransport(pair), attempt=4)
+    with pytest.raises(qualification.RetryRefused, match=qualification.FOURTH_NONE):
+        take(pair, third_review(pair), ThirdTransport(pair), attempt=4)  # not the fourth attempt's one history
+    with pytest.raises(qualification.RetryRefused, match='attempt 2, attempt 3 or the one measured fourth attempt'):
+        take(pair, third_review(pair), ThirdTransport(pair), attempt=5)
 
 
 def test_the_service_never_takes_it(pair):

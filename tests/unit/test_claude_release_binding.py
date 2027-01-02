@@ -124,8 +124,10 @@ def published(runtime, found, attempt=1):
     if attempt > 1:
         claim['retry'] = dict(attempt=attempt, review='ans-20300101-2200-lead-' + 'a' * 6,
                               mend='1' * 40, running='2' * 40, first=dict(started='3' * 64, result='4' * 64))
-        if attempt == 3:
+        if attempt >= 3:
             claim['retry']['second'] = dict(started='5' * 64, result='6' * 64)
+        if attempt == 4:
+            claim['retry']['third'] = dict(started='7' * 64, result='8' * 64)
     result = dict(contract=forms.CONTRACT, state=forms.EVIDENCE_ONLY, stage='complete',
                   details=forms.EVIDENCE_DETAILS, admission=found.identity)
     for name, raw in [('started', forms.canonical(claim)), ('result', forms.canonical(result)),

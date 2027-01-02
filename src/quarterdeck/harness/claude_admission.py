@@ -251,18 +251,21 @@ def canonical(value) -> bytes:
 
 RETRY_FOLDER = 'retry-2'  # the one reviewed second attempt of a digest: its own claim, evidence and result
 THIRD_FOLDER = 'retry-3'  # the one reviewed third attempt, after a held reviewed retry and a new mend
-ATTEMPTS = (1, 2, 3)
+FOURTH_FOLDER = 'retry-4'  # the one reviewed fourth attempt of one measured history alone, after a held third
+ATTEMPTS = (1, 2, 3, 4)
+FOLDERS = {2: RETRY_FOLDER, 3: THIRD_FOLDER, 4: FOURTH_FOLDER}
 
 
 def location(runtime: Path, binary_digest: str, attempt: int = 1) -> Path:
-    """A digest's attempt folder: the first attempt's own, or its one reviewed retry's, or its one reviewed third
-    attempt's, beneath it."""
+    """A digest's attempt folder: the first attempt's own, or its one reviewed retry's, its one reviewed third
+    attempt's or its one reviewed fourth attempt's, beneath it."""
     if not valid_digest(binary_digest):
         raise ValueError('invalid executable digest')
     if attempt not in ATTEMPTS:
-        raise ValueError('a digest has one attempt, at most one reviewed retry and at most one reviewed third attempt')
+        raise ValueError('a digest has one attempt, at most one reviewed retry, at most one reviewed third attempt '
+                         'and at most one reviewed fourth attempt')
     first = runtime / 'program-releases' / PROGRAM / 'qualifications' / binary_digest
-    return first if attempt == 1 else first / (RETRY_FOLDER if attempt == 2 else THIRD_FOLDER)
+    return first if attempt == 1 else first / FOLDERS[attempt]
 
 
 # The result schema belongs to the admission contract. A record reader can check
@@ -375,8 +378,9 @@ def _wall(wall):
 
 def _retry(retry, attempt):
     """Check the recorded links. Publication separately verifies the review and the files they name. Only a retry
-    (attempt 2) of a first attempt held at a spent subscription records its wall besides."""
-    prior = ('first',) if attempt == 2 else ('first', 'second')
+    (attempt 2) of a first attempt held at a spent subscription records its wall besides. A fourth attempt links all
+    three earlier attempts."""
+    prior = ('first',) if attempt == 2 else ('first', 'second', 'third') if attempt == 4 else ('first', 'second')
     links = {'attempt', 'review', 'mend', 'running', *prior}
     return (isinstance(retry, dict)
             and (retry.keys() == links or attempt == 2 and retry.keys() == links | {'wall'} and _wall(retry['wall']))

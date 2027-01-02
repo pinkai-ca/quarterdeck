@@ -145,10 +145,15 @@ def test_a_review_dated_after_its_invocation_is_refused(retried):
         verify(r)
 
 
-@pytest.mark.parametrize('attempt', [1, 4, '2'])
+@pytest.mark.parametrize('attempt', [1, 5, '2'])
 def test_only_a_reviewed_attempt_is_published(retried, attempt):
-    with pytest.raises(reviewed.Refused, match='attempt 2 or attempt 3'):
+    with pytest.raises(reviewed.Refused, match='attempt 2, attempt 3 or the one measured fourth attempt'):
         verify(retried, attempt=attempt)
+
+
+def test_a_fourth_attempt_is_published_only_for_its_one_history(retried):
+    with pytest.raises(reviewed.Refused, match='no fourth attempt is offered'):
+        verify(retried, attempt=4)
 
 
 def test_attempt_three_is_proved_on_the_reviewed_retrys_own_files_and_refused_without_its_invocation(retried):

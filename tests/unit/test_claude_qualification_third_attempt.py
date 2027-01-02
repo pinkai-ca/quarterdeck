@@ -174,8 +174,12 @@ def test_the_attempt_2_invocation_is_unchanged_and_stays_spent(held):
 
 
 def test_only_attempts_2_and_3_are_offered(held):
-    with pytest.raises(qualification.RetryRefused, match='attempt 2 or attempt 3'):
+    # A fourth attempt is offered for one measured history alone (test_claude_qualification_fourth_attempt): not this
+    # one; and nothing beyond it.
+    with pytest.raises(qualification.RetryRefused, match=qualification.FOURTH_NONE):
         take(held, third_review(held), ThirdTransport(held), attempt=4)
+    with pytest.raises(qualification.RetryRefused, match='attempt 2, attempt 3 or the one measured fourth attempt'):
+        take(held, third_review(held), ThirdTransport(held), attempt=5)
 
 
 # ---- what approves it ---------------------------------------------------------------------------------------------
@@ -382,8 +386,12 @@ def test_the_command_takes_the_third_attempt_only_when_it_is_named(tmp_path, mon
     assert code == 0 and said.startswith('the reviewed third attempt ended qualified as evidence'), said
     code, said = verb('--review', message.id, '--attempt', '3')
     assert code == 2 and said.endswith('the third attempt is already claimed, and every earlier attempt is kept'), said
-    with pytest.raises(SystemExit):  # no fourth attempt is offered, even by name
-        verb('--review', message.id, '--attempt', '4')
+    # A fourth attempt is offered for one measured history alone: named here, it is refused and nothing is claimed.
+    code, said = verb('--review', message.id, '--attempt', '4')
+    assert code == 2 and said.endswith('nothing was claimed or launched'), said
+    assert not (world.folder / forms.FOURTH_FOLDER).exists()
+    with pytest.raises(SystemExit):  # and nothing beyond it, even by name
+        verb('--review', message.id, '--attempt', '5')
 
 
 

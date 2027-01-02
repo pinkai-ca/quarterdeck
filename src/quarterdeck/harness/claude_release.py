@@ -881,6 +881,7 @@ def _discovery_status(ship):
             alarms, notices = [], []
             retried = saved_result(ship.runtime, candidate.sha256, attempt=2)
             third = saved_result(ship.runtime, candidate.sha256, attempt=3) if retried is not None else None
+            fourth = saved_result(ship.runtime, candidate.sha256, attempt=4) if third is not None else None
             if retried is not None and result.state == 'held':
                 # Its reviewed retry stands for it now: the first attempt is named, no longer alarmed.
                 notices.append(f'{SOURCE} release qualification first attempt held at {result.stage}; retried')
@@ -889,11 +890,17 @@ def _discovery_status(ship):
                 # Its reviewed third attempt stands for the retry in turn.
                 notices.append(f'{SOURCE} release qualification reviewed retry held at {retried.stage}; tried a third time')
                 retried = None
-            # Every attempt is named: the first as it ended, its one reviewed retry and its one reviewed third attempt,
-            # where there are.
+            if fourth is not None and third.state == 'held':
+                # And the one reviewed fourth attempt stands for the third.
+                notices.append(f'{SOURCE} release qualification reviewed third attempt held at {third.stage}; '
+                               'tried a fourth time')
+                third = None
+            # Every attempt is named: the first as it ended, its one reviewed retry, its one reviewed third attempt and
+            # its one reviewed fourth attempt, where there are.
             for attempt, name, found in ((1, 'release qualification', result),
                                          (2, 'release qualification reviewed retry', retried),
-                                         (3, 'release qualification reviewed third attempt', third)):
+                                         (3, 'release qualification reviewed third attempt', third),
+                                         (4, 'release qualification reviewed fourth attempt', fourth)):
                 if found is None:
                     continue
                 if found.state == 'held':

@@ -183,14 +183,15 @@ def register_reviewed_retry(verb, run):
              "take a Claude Code release check's one reviewed retry, on the captain's review message")
     p.add_argument('digest', help="the staged executable's SHA-256, as its first attempt names it")
     p.add_argument('--review', required=True, metavar='MESSAGE', help="the captain's review message id")
-    p.add_argument('--attempt', type=int, choices=(2, 3), default=2,
-                   help="2 (the default): the reviewed retry; 3: the one reviewed third attempt, after the retry held")
+    p.add_argument('--attempt', type=int, choices=(2, 3, 4), default=2,
+                   help="2 (the default): the reviewed retry; 3: the one reviewed third attempt, after the retry held; "
+                        '4: the one reviewed fourth attempt, of its one measured history alone')
     p.set_defaults(retry_source=source)
     p = verb('release-settle-claude-retry', cmd_settle_retry,
              "record, for one reviewed retry invocation whose outcome was not recorded, what its attempt's own files "
              'prove; from an operator shell or a systems seat')
     p.add_argument('digest', help="the staged executable's SHA-256, as the invocation named it")
-    p.add_argument('--attempt', type=int, choices=(2, 3), required=True, help='the invocation\'s attempt')
+    p.add_argument('--attempt', type=int, choices=(2, 3, 4), required=True, help='the invocation\'s attempt')
     p.add_argument('--review', required=True, metavar='MESSAGE', help='the review message the invocation named')
     p.add_argument('--pid', type=int, required=True, help="the invocation's process id, as its asked line records it")
     started = p.add_mutually_exclusive_group(required=True)
@@ -227,7 +228,8 @@ def register_reviewed_publication(verb, publish, revert):
              "make a reviewed Claude Code release check's result the next launches' default, once, on its original review")
     p.add_argument('digest', help="the staged executable's SHA-256, as its attempts name it")
     p.add_argument('--admission', required=True, metavar='SHA256', help="the attempt's exact terminal admission digest")
-    p.add_argument('--attempt', type=int, choices=(2, 3), required=True, help='the reviewed attempt whose result it is')
+    p.add_argument('--attempt', type=int, choices=(2, 3, 4), required=True,
+                   help='the reviewed attempt whose result it is')
     p.add_argument('--review', required=True, metavar='MESSAGE', help="the captain's original review message id, in full")
     p.set_defaults(publication_source=source, publication_program=PUBLICATION_PROGRAMS[0])
     p = verb('release-revert-claude-publication', revert,

@@ -1049,12 +1049,14 @@ def cmd_release_qualify_retry(args: argparse.Namespace) -> str:
 
 
 def _release_qualify_retry(args, ship, qualification, attempt) -> str:
-    name, short, kept = (('reviewed retry', 'retry', 'both attempts are kept') if attempt == 2 else
-                         ('reviewed third attempt', 'third attempt', 'every earlier attempt is kept'))
+    name, short, kept = {2: ('reviewed retry', 'retry', 'both attempts are kept'),
+                         3: ('reviewed third attempt', 'third attempt', 'every earlier attempt is kept'),
+                         4: ('reviewed fourth attempt', 'fourth attempt', 'every earlier attempt is kept')}.get(
+        attempt, ('reviewed attempt', 'attempt', 'every earlier attempt is kept'))
     try:
-        # Attempt 2 is taken exactly as it always was; attempt 3 names itself.
+        # Attempt 2 is taken exactly as it always was; every later attempt names itself.
         result = (qualification.retry(ship, args.digest, args.review) if attempt == 2 else
-                  qualification.retry(ship, args.digest, args.review, attempt=3))
+                  qualification.retry(ship, args.digest, args.review, attempt=attempt))
     except qualification.RetryRefused as refusal:
         args.exit_code = 2
         if refusal.spent:
