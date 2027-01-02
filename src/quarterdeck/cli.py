@@ -484,6 +484,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = verb("set", cmd_set, "select a declared pool, or write and apply seat settings")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p.add_argument("changes", nargs="*", metavar="KEY=VALUE", help="model=…, effort=…, pool=a,b, up=true")
+    p.add_argument("--outcome", metavar="REQUEST", help="read only: show the outcome of this seat's exact selection request")
     p.add_argument("--departure", choices=("limit", "safeguard"), help="why a subscription changes program")
     p.add_argument("--adopt", action="store_true", help="write what the seat is running into the ship file")
     p.add_argument("--declare", action="store_true", help="edit the seat declaration, including a one-pool list")
@@ -1669,6 +1670,13 @@ def cmd_credential(args: argparse.Namespace) -> str:
 def cmd_set(args: argparse.Namespace) -> list[str]:
     from . import tended_access
     word = getattr(args, 'on_operator_word', False)
+    if getattr(args, 'outcome', None) is not None:
+        from . import selection_outcome
+        if (not args.seat or args.changes or args.adopt or args.declare or args.departure or word
+                or tended_access.actor() is not None):
+            raise ShipError('qd set SEAT --outcome REQUEST reads one selection and takes no changes or other options')
+        ship = load_ship(args)
+        return [selection_outcome.lookup(ship.runtime, ship.seat(args.seat).name, args.outcome)]
     if word and tended_access.actor() is None:
         raise ShipError("--on-operator-word is the desk's, on a tended ship alone; nothing was set")
     return set_seat(load_ship(args), args.seat, list(args.changes), adopt_running=args.adopt,

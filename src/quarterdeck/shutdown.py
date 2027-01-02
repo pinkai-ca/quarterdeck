@@ -197,14 +197,14 @@ def _canonical_id(name: str) -> bool:
     clock = r'(?:[01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]-'
     if re.fullmatch(clock + r'refresh-(?:[0-9a-f]{4}|[0-9a-f]{6})', name):
         return True
-    # Ordinary requests end in a PID, counted relaunches add a nonce. Both can have a collision suffix.
+    # Ordinary requests end in a PID, selections and counted relaunches add a nonce.
     match = re.fullmatch(clock + r'([a-z-]+)-[1-9][0-9]{0,6}(-[0-9a-f]{8})?(?:-(?:[2-9]|[1-9][0-9]{1,6}))?', name)
     if not match:
         return False
     word, counted = match.groups()
     kinds = (SEAT_KINDS - INTERACTIVE) | {'fresh-ready', 'resend', 'service-sample', 'profile-status',
                                          'release-unfreeze', 'release-supersede'}
-    return word in kinds and (not counted or word == 'relaunch')
+    return word in kinds and (not counted or word in ('relaunch', 'select'))
 
 
 def probe_journals(runtime: Path) -> Journals:

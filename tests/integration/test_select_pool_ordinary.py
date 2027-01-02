@@ -99,6 +99,10 @@ def test_a_live_choice_waits_and_keeps_the_record_both_ways(ship, tmux, capsys, 
         assert seat.harness.state(record).turn_open
         reply = qd(capsys, 'set', SEAT, 'pool=paid')
         assert 'recorded: ' in reply and 'move to pool paid' in reply
+        selection, = request_queue.pending(ship.runtime, SEAT)
+        readback = ('set', SEAT, '--outcome', selection['id'])
+        assert 'qd ' + ' '.join(readback) in reply
+        assert 'pending, outcome unknown' in qd(capsys, *readback)
         assert 'move to pool paid: a turn is open' in qd(capsys, 'status')
         assert 'move to pool paid: a turn is open' in qd(capsys, 'watch', SEAT)
         assert current().launched() == original
@@ -107,6 +111,8 @@ def test_a_live_choice_waits_and_keeps_the_record_both_ways(ship, tmux, capsys, 
     paid = wait_for(lambda: (launch := decided(current)) and launch.pool == 'paid' and launch)
     service_progress(ship, seconds=20)
     assert current().launched() == paid and paid.pool_selected == 'paid'
+    wait_for(lambda: not request_queue.pending(ship.runtime, SEAT))
+    assert 'moved to the requested pool' in qd(capsys, *readback)
     assert paid.resume == seat.harness.session_id(record) and current().record() == record
     with monkeypatch.context() as display:
         display.setattr(FakeHarness, 'reads_usage', True)

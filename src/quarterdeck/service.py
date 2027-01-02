@@ -33,7 +33,7 @@ from types import SimpleNamespace
 from . import post_notices, trusted_files
 from . import harness as harnesses
 from . import file_watch, service_status, service_timing, service_wait
-from . import shutdown, lifecycle, resting_failover, signed_out
+from . import shutdown, lifecycle, resting_failover, signed_out, selection_outcome
 from .harness import admission_keys, held_reading, json_record
 from . import pending as pending_delivery, delivery_record
 from . import accounting_health, credential, delivery_wait, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
@@ -2582,17 +2582,30 @@ class Service:
             answered = True  # the answer was published already; keep it, even if it is unreadable now
         except FileNotFoundError:
             answered = False
-        if restarted and not answered and 'terminal' not in meta:
+        selection = selection_outcome.REQUEST.fullmatch(path.stem)
+        needs_answer = not answered and 'terminal' not in meta
+        counted = None
+        # Preserve an existing answer. When the bound counted start still proves a result,
+        # it must agree with that answer as well.
+        if 'counted_move' in meta and (restarted or answered) and (selection or needs_answer):
             from . import queued_subscription
-            proof = (queued_subscription.outcome(self, path, data, meta) if 'counted_move' in meta
-                     else request_queue.RESTART_SETTLEMENT)
-            meta.update(terminal=proof, settlement='service-restarted')
-            request_queue.save_metadata(path, meta)  # the intent precedes the answer and retirement
+            counted = queued_subscription.outcome(self, path, data, meta)
+        if restarted and (selection or needs_answer):
+            if needs_answer:
+                meta['terminal'] = counted or request_queue.RESTART_SETTLEMENT
+            meta['settlement'] = 'service-restarted'
+            request_queue.save_metadata(path, meta)  # keep the interruption across a retry
         if 'terminal' in meta:
             proof = meta['terminal']
             if not isinstance(proof, str) or not proof:
                 raise ShipError('request retirement intent unknown; retained')
             Service.complete_request_notice(self, path, data, meta, proof)
+        if selection:
+            owed = selection_outcome.record(path, data, meta, meta.get('terminal'), counted=counted,
+                                             interrupted=meta.get('settlement') == 'service-restarted')
+            pending = getattr(self, 'selection_notices', None)
+            if owed and pending is not None:
+                pending.add(path.stem)
         unsaved = Service.settle_attempt(self, path, meta['terminal']) if 'terminal' in meta else False
         if answered:
             request_queue.retire(path, clear_claim=True, keep_metadata=unsaved)
@@ -2644,6 +2657,7 @@ class Service:
         paths = [path for path in request_queue.arrival_paths(self.runtime) if path is not None]
         self._requests(paths)
         Service.refusal_notices(self)
+        selection_outcome.notices(self)
         Service.override_outcomes(self)
         if getattr(self, 'rest', None) is not None:
             for path in paths:
@@ -2682,14 +2696,20 @@ class Service:
                         if claimed:
                             continue  # unreadable request evidence cannot end an existing claim
                         raise
+                    if data['kind'] != 'select' and selection_outcome.REQUEST.fullmatch(path.stem):
+                        raise selection_outcome.Conflict('selection request kind changed')
                     if kinds is not None and (data['kind'] not in kinds
                                               or not (request_queue.quick(data, meta) or self._quick_act(data))):
                         continue  # other requests wait for the full step
-                    if 'terminal' in meta:
+                    if ('terminal' in meta or (claimed and selection_outcome.REQUEST.fullmatch(path.stem)
+                                                and request_queue.owns_control_claim(path, meta)
+                                                and request_queue._answered(path))):
                         if data.get('kind') not in request_queue.SEAT_KINDS and meta.get('settlement') != 'service-restarted':
                             raise request_queue.RequestHold('terminal', 'request retirement intent unknown; retained')
                         try:
                             Service.finish_request_terminal(self, path, data, meta)
+                        except selection_outcome.Conflict:
+                            raise
                         except (OSError, ValueError, TypeError, ShipError):
                             raise request_queue.RequestHold('terminal', 'request retirement unavailable; intent retained') from None
                         continue  # recover cancellation/supersession without ever dispatching it
@@ -2804,6 +2824,9 @@ class Service:
                         self.log("request", **data, **tended_access.logged(data, meta), answer=answer)
                     request_queue.retire(path, keep_metadata=unsaved)
                     self.clear_request_claim(claim)
+                except selection_outcome.Conflict:
+                    self.log('error', step='selection-outcome', request=path.name, error='inconsistent or unavailable')
+                    continue
                 except request_queue.RequestHold as hold:
                     try:
                         request_queue.hold(path, meta, hold.dimension, str(hold))
@@ -2950,12 +2973,14 @@ class Service:
             durable.replace_file(claim, path.read_text())  # malformed input also leaves the active queue on a terminal error
         from . import request_queue
         kind = None
+        selection = selection_outcome.REQUEST.fullmatch(path.stem)
         try:
             data = request_queue.load(path)
             kind = data['kind']
             meta = request_queue.metadata(path)
         except (OSError, ValueError, TypeError, ShipError):
-            pass  # unreadable request evidence grants no notice settlement
+            if selection:
+                raise  # preserve its claim for recovery
         else:
             Service.complete_request_notice(self, path, data, meta, 'failed: ' + type(error).__name__)
         kept = path.parent / "failed" / path.name
@@ -2963,6 +2988,13 @@ class Service:
             self.log("error", step="requests", kind=kind, error=type(error).__name__)
         else:
             self.log("error", step="requests", request=path.name, error=repr(error), trace=traceback.format_exc())
+        # A selection's result must survive the archival rename too. Never replace an answer
+        # already visible to its client, including when the original error was in logging.
+        if selection:
+            if request_queue._answered(path) or 'terminal' in meta:
+                Service.finish_request_terminal(self, path, data, meta)
+                return
+            request_queue.answer(path, f'failed: {error!r}, selection outcome unknown')
         try:
             kept.parent.mkdir(exist_ok=True)
             if kept.exists():
@@ -2976,8 +3008,9 @@ class Service:
             trace = "" if kind in request_queue.INTERACTIVE else " and the service log has the trace"
             proof = f"failed: {error!r}; the request is kept in requests/{kept.relative_to(path.parent)}{trace}"
             unsaved = Service.settle_attempt(self, path, proof)  # its claim still holds the published request
-            published = request_queue.answer(path, proof)
-            request_queue.act_timing(path, kind, 'answered', at=published)
+            if not selection:
+                published = request_queue.answer(path, proof)
+                request_queue.act_timing(path, kind, 'answered', at=published)
             if kept != claim:
                 self.clear_request_claim(claim)
                 if not unsaved:

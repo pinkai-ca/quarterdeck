@@ -187,6 +187,9 @@ def test_restart_after_go_uses_only_the_bound_decision(ready, monkeypatch, chang
     assert r.svc.settle_stale_claims()
     r.svc.requests()
     assert len(r.launches) == 1 and answer(selection) == proof
+    from quarterdeck import selection_outcome
+    result = selection_outcome.lookup(r.svc.runtime, r.seat.name, selection.stem)
+    assert ('outcome unknown' if changed else 'applied by a counted fresh start') in result
 
 
 def test_a_failed_launch_does_not_dispatch_a_second_move(ready, monkeypatch):

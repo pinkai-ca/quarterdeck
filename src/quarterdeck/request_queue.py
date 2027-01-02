@@ -391,6 +391,9 @@ def claimed(path):
 def claim(path, raw, meta):
     """Keep the immutable payload claim, with its process identity recorded first."""
     from .servicectl import process_start
+    from . import selection_outcome
+    if 'selection' in meta or selection_outcome.REQUEST.fullmatch(path.stem):
+        selection_outcome.before_claim(path, raw, meta)
     pid = os.getpid()
     meta['claim_owner'] = dict(pid=pid, start=process_start(pid),
                                digest=hashlib.sha256(raw.encode()).hexdigest())
@@ -626,8 +629,12 @@ def hold(path, data, dimension, reason):
 
 def answer(path, proof):
     """Return the start of successful publication. The client can see the file before replace_file returns."""
+    from . import selection_outcome
     at = datetime.now(timezone.utc)
-    durable.replace_file(path.with_suffix('.done'), proof + '\n')
+    if selection_outcome.REQUEST.fullmatch(path.stem):
+        selection_outcome.publish(path, proof)
+    else:
+        durable.replace_file(path.with_suffix('.done'), proof + '\n')
     return at
 
 
@@ -931,6 +938,11 @@ def supersede(runtime, path, data):
     for _, _, old, _, _ in older:
         if claimed(old) is not False:
             raise RequestHold('outcome-unknown', f'request {old.stem} already claimed; outcome unknown; retained')
+    if kind == 'select':
+        from . import selection_outcome
+        for _, _, candidate, _, state in candidates:
+            if 'selection' in state or selection_outcome.REQUEST.fullmatch(candidate.stem):
+                selection_outcome.before_claim(candidate, candidate.read_text(), state)
     meta['retired'] = sorted(set(meta.get('retired', [])) | {old.stem for _, _, old, _, _ in older})
     save_metadata(winner, meta)
     for _, _, old, item, _ in older:
@@ -1001,15 +1013,23 @@ def enqueue(runtime, kind, data, *, name=None):
         context['posted_reply'] = counted_reply.filing(data.pop('posted_reply'), caller)
         data['bound_reply'] = True
     born = post.now().isoformat()  # the asked time, stamped at enqueue
-    name = name or request_name(kind, datetime.now())
     folder = runtime / 'requests'
     folder.mkdir(parents=True, exist_ok=True)
+    reserve_selection = kind == 'select' and name is None
+    name = name or request_name(kind, datetime.now())
     path = folder / f'{name}.json'
     if kind == 'relaunch' and 'readiness' in context.get('posted_reply', {}):
         data['self_release'] = counted_reply.bind_self(runtime, context, data, name, born)
+    payload = json.dumps(dict(kind=kind, **data)) + '\n'
+    if kind == 'select':
+        from . import selection_outcome
+        if reserve_selection:
+            path, context['selection'] = selection_outcome.reserve(runtime, name, data['seat'], payload)
+            born = None  # selections keep their publication mtime as the arrival time
+        elif selection_outcome.REQUEST.fullmatch(name):
+            raise ShipError('selection request ids are assigned at filing')
     if context:
         save_metadata(path, dict(version=1, created_at=born, **context))
-    payload = json.dumps(dict(kind=kind, **data)) + '\n'
     admitted = kind in SEAT_KINDS and isinstance(data.get('seat'), str)
     with post.admission(runtime, data['seat']) if admitted else nullcontext():
         # Dispatch can begin at rename, even before admission is released. Sample on this side

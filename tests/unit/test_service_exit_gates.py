@@ -200,6 +200,7 @@ def test_every_word_is_fixed_and_named_once():
 
 
 @pytest.mark.parametrize('name, valid', [
+    ('123459-select-12-1234abcd', True), ('123459-select-12-abcdefg1', False),
     ('123459-select-12', True), ('123459-select-12-2', True), ('000000-control-1', True),
     ('235959-relaunch-1-ac139acf-2', True), ('235959-refresh-ba57', True), ('a' * 32, True),
     ('246000-select-12', False), ('123459-unlisted-12', False), ('123459-select-12-private', False),

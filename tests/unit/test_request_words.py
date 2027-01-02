@@ -122,6 +122,8 @@ def test_every_time_out_message_in_full_for_every_kind_and_state(client, kind, s
         assert ('waiting: synthetic hold' in row) == (state == 'held')
         if state == 'held':
             expected += f'\ncancel: qd cancel {name}'
+    if kind == 'select':
+        expected += f"\nqd set synthetic --outcome {name} reads this request's outcome"
     assert words == expected
     plain(words)
     assert folder_bytes(client.runtime) == seen['before'], 'waiting and speaking change nothing in the queue'
@@ -193,7 +195,8 @@ def test_select_accepted_words_do_not_promise_the_move(client):
     name = only(client.runtime).stem
     assert words == (f'recorded: synthetic waits: synthetic hold (request {name}); its result is unknown: it may '
                      'still move, stay held, be refused or be replaced by a later request; while it waits, qd status '
-                     'and qd watch synthetic show its recorded reason; check whether it took effect before asking '
+                     f'and qd watch synthetic show its recorded reason; qd set synthetic --outcome {name} reads '
+                     'its outcome; check whether it took effect before asking '
                      f'again\ncancel: qd cancel {name}')
     assert 'cancelled request(s)' in request_queue.cancel(client.runtime, 'synthetic', name)
 
@@ -664,7 +667,7 @@ def test_the_listing_reaches_only_qd_status_in_its_own_client():
     source = Path(request_answers.__file__).parent
     users = sorted(path.name for path in source.rglob('*.py')
                    if path.name != 'request_answers.py' and 'request_answers' in path.read_text())
-    assert users == ['cli.py', 'press_outcome.py', 'servicectl.py', 'watch.py']
+    assert users == ['cli.py', 'press_outcome.py', 'selection_outcome.py', 'servicectl.py', 'watch.py']
     text = (source / 'cli.py').read_text()
     assert text.count('request_answers.remaining(') == 1 and text.count('_remaining_answers(ship)') == 2  # its definition and the status table
     assert 'remaining(' not in (source / 'servicectl.py').read_text().split('def request(')[0].split(
@@ -676,9 +679,10 @@ def test_the_listing_reaches_only_qd_status_in_its_own_client():
     assert 'request_answers' not in service_text and 'remaining_answers' not in service_text
 
 
-def test_press_outcome_uses_only_the_single_file_answer_reader():
-    """One unaliased relative import and four direct reads. Listing, rendering and removal stay with their owners."""
-    text = Path(request_answers.__file__).with_name('press_outcome.py').read_text()
+@pytest.mark.parametrize('module, count', [('press_outcome.py', 4), ('selection_outcome.py', 1)])
+def test_outcome_uses_only_the_single_file_answer_reader(module, count):
+    """One unaliased relative import and direct reads. Listing, rendering and removal stay with their owners."""
+    text = Path(request_answers.__file__).with_name(module).read_text()
     tree = ast.parse(text)
     imports = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
     assert not any(name.name == '*' for node in imports for name in node.names)
@@ -690,7 +694,7 @@ def test_press_outcome_uses_only_the_single_file_answer_reader():
     reads = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
              and isinstance(node.func, ast.Attribute) and node.func.attr == 'read'
              and isinstance(node.func.value, ast.Name) and node.func.value.id == 'request_answers']
-    assert len(reads) == 4
+    assert len(reads) == count
     assert all(len(call.args) == 1 and not isinstance(call.args[0], ast.Starred) and not call.keywords
                for call in reads)
     # No other spelling of the import, module alias, API reference or literal lookup.

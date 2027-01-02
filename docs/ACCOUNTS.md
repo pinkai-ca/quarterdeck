@@ -44,6 +44,8 @@ Quarterdeck checks a pool's `budget` against spend it can price from completed t
 
 Use `qd set SEAT pool=NAME` to select a pool already declared for the seat. A running seat moves after its turn and queued input have cleared, and resumes the same conversation when the program can prove it. The pending move appears in `qd status` and `qd watch SEAT`. A key chosen this way stays selected for that launch while it can pay. For a down seat, the choice applies to its next `qd up`. To edit a simple pool list, use `qd set SEAT pool=FIRST,SECOND` or `qd set --declare SEAT pool=ONLY`. Edit inline choices in the ship file.
 
+If a live selection waits or the command times out, keep the request ID it prints. Run `qd set SEAT --outcome REQUEST` with that exact ID to read the result without asking for another move. The result remains available after the original answer has been printed. If a service stop interrupted the request and its effect is unknown, check the seat before asking again. The service never repeats the interrupted move.
+
 Proved live with API keys on 21 November 2026:
 
 - Claude Code 2.1.317 on an Anthropic API key: one live call, on `claude-haiku-5-5`.

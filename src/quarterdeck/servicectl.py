@@ -1093,10 +1093,14 @@ def request(runtime: Path, kind: str, **data) -> str:
     if not alive(runtime):
         raise ShipError("service down; qd up restarts it")
     from . import request_queue
-    name = base = request_queue.request_name(kind, datetime.now())
-    # An answer this process read is kept until printed: a later request in the same second never takes its name.
-    while any(os.path.lexists(runtime / 'requests' / f'{name}{suffix}') for suffix in ('.json', '.done', '.claimed')):
-        name = f'{base}-{int(name.rpartition("-")[2]) + 1 if name != base else 2}'
+    if kind == 'select':
+        from . import selection_outcome
+        name = None  # reserve against the complete retained history at enqueue
+    else:
+        name = base = request_queue.request_name(kind, datetime.now())
+        # A later request in the same second must not take an answer still waiting to be printed.
+        while any(os.path.lexists(runtime / 'requests' / f'{name}{suffix}') for suffix in ('.json', '.done', '.claimed')):
+            name = f'{base}-{int(name.rpartition("-")[2]) + 1 if name != base else 2}'
     path = request_queue.enqueue(runtime, kind, data, name=name)
     folder, name = path.parent, path.stem
     answer = folder / f"{name}.done"
@@ -1121,6 +1125,7 @@ def request(runtime: Path, kind: str, **data) -> str:
                     return (f"recorded: {data['seat']} waits: {row['reason']} (request {name}); its result is "
                             "unknown: it may still move, stay held, be refused or be replaced by a later request; "
                             f"while it waits, qd status and qd watch {data['seat']} show its recorded reason; "
+                            f"{selection_outcome.command(data['seat'], name)} reads its outcome; "
                             "check whether it took effect before asking again" + (f'\ncancel: {hint}' if hint else ''))
             except (OSError, ValueError, TypeError, KeyError, ShipError):
                 pass  # the service's final answer or ordinary pending reading will say what is known
@@ -1138,4 +1143,7 @@ def request(runtime: Path, kind: str, **data) -> str:
             hint = request_queue.cancel_hint(reading)
         except (OSError, ValueError, TypeError, KeyError, ShipError):
             row = None  # gone or unreadable: the general words stand alone
-    return unanswered(name, kind, late, row, hint)
+    words = unanswered(name, kind, late, row, hint)
+    if kind == 'select':
+        words += f"\n{selection_outcome.command(data['seat'], name)} reads this request's outcome"
+    return words
