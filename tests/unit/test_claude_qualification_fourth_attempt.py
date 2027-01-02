@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import retry_caller
+from quarterdeck import post, retry_caller
 from quarterdeck.harness import claude_admission as forms
 from quarterdeck.harness import claude_publication_evidence as evidence
 from quarterdeck.harness import claude_qualification as qualification
@@ -512,6 +512,38 @@ def test_a_reviewed_publication_of_the_fourth_reads_all_three_histories_unchange
     # The third attempt's own route no longer reads the first attempt: the fourth attempt's folder is not its shape.
     with pytest.raises(qualification.RetryRefused):
         qualification._evidence_attempt(runtime, digest, third=True)
+
+
+def test_the_status_line_names_the_fourth_attempt_after_the_held_third(history):
+    """The release status (claude_release.status), read by the ship's status line: each earlier attempt is named as
+    tried again, and the fourth attempt's own result stands for them."""
+    assert fourth(history).state == EVIDENCE_STATE
+    alarms, notices = release.status(history.origin)
+    assert alarms == []
+    assert any('reviewed retry held at candidate same-version restart; tried a third time' in line
+               for line in notices)
+    assert any('reviewed third attempt held at candidate same-version restart; tried a fourth time' in line
+               for line in notices)
+    assert any('reviewed fourth attempt qualified as evidence' in line for line in notices)
+
+
+def test_a_held_fourth_attempt_posts_its_own_holds_and_is_alarmed_by_name(history):
+    class Held(FourthTransport):
+        def measure(self, ticket):
+            if ticket.step == forms.Step.CANDIDATE_RESUME:
+                raise qualification.Stop(qualification.CANDIDATE_COMPOSER_UNPROVED)
+            yield from super().measure(ticket)
+
+    result = fourth(history, transport=Held(history))
+    assert (result.state, result.stage) == ('held', forms.Step.CANDIDATE_RESUME)
+    assert (history.folder / forms.FOURTH_FOLDER / 'holds-posted').exists()
+    bodies = [message.body for message in post.Store(history.origin.runtime).all() if message.sender == post.SHIP]
+    assert any(body.startswith('The reviewed fourth attempt of the staged release qualification stopped')
+               for body in bodies)
+    alarms, notices = release.status(history.origin)
+    assert alarms == ['claude release qualification reviewed fourth attempt held at candidate resume']
+    assert any('tried a fourth time' in line for line in notices)
+    assert earlier_unchanged(history)
 
 
 def test_a_settlement_reads_a_fourth_attempt_s_own_files(history):
