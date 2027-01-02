@@ -1493,11 +1493,15 @@ def test_codex_0_180_0_whose_first_input_is_still_in_its_frame_holds(codex_180_s
     assert waiting(held_unchanged(r, r.seat.restart))
 
 
-def test_codex_0_180_0_at_an_initial_screen_with_no_joined_record_holds(codex_180_seat):
+def test_codex_0_180_0_at_an_initial_screen_with_no_joined_record_holds(codex_180_seat, monkeypatch):
     r = codex_180_seat
     r.live['text'] = crew_text(initial=True)
-    (r.seat.trusted / 'record').unlink()
-    held_unchanged(r, r.seat.restart, 'no joined record')
+    # end_proof reads the seat's record through Seat.record alone, and every binding joins there: the record pointer,
+    # the retained registry and the launch's discovery. With it None no binding joins a record, whatever the Codex
+    # version. A restart first needs its conversation, and that earlier hold answers before this proof; a fresh start
+    # of a crew seat reaches it, as test_a_missing_record_holds shows for Claude.
+    monkeypatch.setattr(Seat, 'record', lambda self: None)
+    held_unchanged(r, r.seat.fresh, 'no joined record')
 
 
 def test_codex_0_180_0_at_another_size_holds(codex_180_seat):
