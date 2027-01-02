@@ -2592,7 +2592,8 @@ class Service:
             counted = queued_subscription.outcome(self, path, data, meta)
         if restarted and (selection or needs_answer):
             if needs_answer:
-                meta['terminal'] = counted or request_queue.RESTART_SETTLEMENT
+                unknown = request_queue.SELECTION_INTERRUPTED if selection else request_queue.RESTART_SETTLEMENT
+                meta['terminal'] = counted or unknown
             meta['settlement'] = 'service-restarted'
             request_queue.save_metadata(path, meta)  # keep the interruption across a retry
         if 'terminal' in meta:
@@ -2602,7 +2603,8 @@ class Service:
             Service.complete_request_notice(self, path, data, meta, proof)
         if selection:
             owed = selection_outcome.record(path, data, meta, meta.get('terminal'), counted=counted,
-                                             interrupted=meta.get('settlement') == 'service-restarted')
+                                             interrupted=meta.get('settlement') == 'service-restarted',
+                                             store=getattr(self, 'store', None))
             pending = getattr(self, 'selection_notices', None)
             if owed and pending is not None:
                 pending.add(path.stem)

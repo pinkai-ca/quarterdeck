@@ -250,11 +250,12 @@ def test_a_service_restart_after_qd_stopped_waiting_is_listed_as_uncertain(clien
                                complete_request_notice=lambda *a, **k: None)
     Service.settle_stale_claims(stand_in)
     answer = only(client.runtime, '.done')
-    assert answer.read_text() == request_queue.RESTART_SETTLEMENT + '\n', 'the stored sentence is unchanged'
+    expected = 'unknown: interrupted by a service stop' if kind == 'select' else request_queue.RESTART_SETTLEMENT
+    assert answer.read_text() == expected + '\n'
     listing = request_answers.remaining(client.runtime, now_ns=time.time_ns() + 60 * 10 ** 9)
     assert listing['rows'] == [dict(id=path.stem, age=listing['rows'][0]['age'],
                                     outcome='uncertain after a service restart', problem=None)]
-    assert answer.read_text() == request_queue.RESTART_SETTLEMENT + '\n', 'listing never changes a file'
+    assert answer.read_text() == expected + '\n', 'listing never changes a file'
 
 
 @pytest.mark.parametrize('kind', ['resend', 'profile-status', 'fresh-ready'])

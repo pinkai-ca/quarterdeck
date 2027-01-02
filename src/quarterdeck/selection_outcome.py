@@ -33,7 +33,7 @@ WORDS = {
     'unproved': 'outcome unknown because the counted start could not be proved',
     'failed': 'outcome unknown because the service reported a failure',
     'answered': 'the service answered, but the effect is unknown',
-    'interrupted': 'outcome unknown because a service stop interrupted the selection',
+    'interrupted': request_queue.SELECTION_INTERRUPTED,
 }
 
 
@@ -105,7 +105,7 @@ def reserve(runtime, base, target, payload):
             continue
         binding = dict(request=name, target=target, payload=_digest(payload), requester=requester)
         stamp = _digest(json.dumps(binding, sort_keys=True))
-        _save(runtime, dict(**binding, stamp=stamp, result=None, answer=None, owed=False, notice=None, posted=False))
+        _save(runtime, dict(**binding, stamp=stamp, result=None, answer=None, notice=None, posted=False))
         return path, stamp
     raise ShipError('could not reserve a new selection id, nothing filed')
 
@@ -115,7 +115,7 @@ def _read(runtime, name):
     check = row.pop('check')
     _require(check == _digest(json.dumps(row, sort_keys=True)))
     binding = {k: row[k] for k in ('request', 'target', 'payload', 'requester')}
-    _require(row.keys() == binding.keys() | {'stamp', 'result', 'answer', 'owed', 'notice', 'posted'}
+    _require(row.keys() == binding.keys() | {'stamp', 'result', 'answer', 'notice', 'posted'}
              and row['request'] == name and valid_name(row['target']) and DIGEST.fullmatch(row['payload'])
              and row['stamp'] == _digest(json.dumps(binding, sort_keys=True)))
     caller = row['requester']
@@ -126,9 +126,8 @@ def _read(runtime, name):
                  and all(caller[k].isascii() and caller[k].isdigit() for k in ('pane_start', 'filer_start')))
     _require((row['answer'] is None and row['result'] is None
               or row['result'] in WORDS and DIGEST.fullmatch(row['answer']))
-             and type(row['owed']) is bool and type(row['posted']) is bool
-             and (not row['owed'] or caller and row['result'])
-             and (row['notice'] is None or row['owed'])
+             and type(row['posted']) is bool
+             and (row['notice'] is None or caller and row['result'])
              and (not row['posted'] or row['notice'] is not None))
     if row['notice'] is not None:
         _message(row)
@@ -166,7 +165,8 @@ def before_claim(path, raw, meta):
 
 def _classify(path, data, proof):
     seat, pool = data['seat'], data.get('pool')
-    if proof == request_queue.RESTART_SETTLEMENT or request_queue.STALE_CLAIM_ENDED in proof:
+    if (proof in (request_queue.SELECTION_INTERRUPTED, request_queue.RESTART_SETTLEMENT)
+            or request_queue.STALE_CLAIM_ENDED in proof):
         return 'interrupted'
     if proof.startswith('outcome unknown: counted subscription start unproved.'):
         return 'unproved'
@@ -208,8 +208,9 @@ def command(target, name):
 
 
 def _body(row):
-    return (f"A service stop interrupted processing of your request. {_line(row)} "
-            f"Check the result before asking again. {command(row['target'], row['request'])}")
+    reason = '' if row['result'] == 'interrupted' else 'A service stop interrupted processing of your request. '
+    return (f"{reason}{_line(row)} Check the result before asking again. "
+            f"{command(row['target'], row['request'])}")
 
 
 def _message(row):
@@ -222,7 +223,7 @@ def _message(row):
     return message
 
 
-def record(path, data, meta, proof, *, interrupted=False, counted=None, publish=False):
+def record(path, data, meta, proof, *, interrupted=False, counted=None, publish=False, store=None):
     """Bind the answer before retirement. No post admission while the request lock is held."""
     runtime = path.parent.parent
     try:
@@ -236,7 +237,7 @@ def record(path, data, meta, proof, *, interrupted=False, counted=None, publish=
         result = _classify(path, data, proof.strip())
         if counted and _classify(path, data, counted) in ('counted', 'stale'):
             _require(proof.strip() == counted)
-        owed = row['owed'] or (interrupted and row['requester'] is not None)
+        prepare = interrupted and row['requester'] is not None and row['notice'] is None
         if row['result'] is not None:
             _require((row['answer'], row['result']) == (answer, result))
         if 'terminal' in meta:
@@ -245,10 +246,17 @@ def record(path, data, meta, proof, *, interrupted=False, counted=None, publish=
             # A cut between these saves leaves the complete answer. The client cannot remove
             # it until both the request and its claim have retired.
             durable.replace_file(path.with_suffix('.done'), proof + '\n')
-        if row['result'] is None or owed != row['owed']:
-            row.update(answer=answer, result=result, owed=owed)
+        if row['result'] is None or prepare:
+            row.update(answer=answer, result=result)
+            if prepare:
+                # The saved message itself is the debt. There is no second write to lose
+                # between the interrupted outcome and the identity of its report.
+                if not isinstance(store, post.Store):
+                    store = post.Store(runtime)
+                row['notice'] = store.prepare('report', post.SHIP, row['requester']['name'], _body(row)).to_json()
+                _message(row)
             _save(runtime, row)
-        return owed and not row['posted']
+        return row['notice'] is not None and not row['posted']
     except ERRORS:
         raise Conflict('selection outcome unavailable or inconsistent, retained without replay') from None
 
@@ -287,12 +295,7 @@ def lookup(runtime, target, name):
 
 def _deliver(runtime, row):
     store = post.Store(runtime)
-    if row['notice'] is None:
-        row['notice'] = store.prepare('report', post.SHIP, row['requester']['name'], _body(row)).to_json()
-        message = _message(row)
-        _save(runtime, row)  # no publication until recovery can reuse this exact id
-    else:
-        message = _message(row)
+    message = _message(row)
     with post.admission(runtime, message.to, wait=0):
         try:
             existing = post_dir.read_text(store.dir / f'{message.id}.json', limit=16384)
@@ -324,7 +327,7 @@ def notices(service):
                 pending.discard(name)  # exclusive reservation before publication, never a report
                 continue
             row = _read(runtime, name)
-            if row['owed'] and not row['posted']:
+            if row['notice'] is not None and not row['posted']:
                 # A cut after unlinking the request may still leave a bare claim.
                 path = runtime / 'requests' / f'{name}.json'
                 try:

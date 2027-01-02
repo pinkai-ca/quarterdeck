@@ -117,8 +117,12 @@ def _outcome(path: Path, listed) -> tuple[str | None, str | None]:
     """A fixed outcome only where its exact text proves it; otherwise RECORDED. Never the text.
 
     (None, None) when the name no longer holds the file that was listed: replaced, changed or gone."""
-    from .request_queue import LEGACY_RESTART_SETTLEMENT, RESTART_SETTLEMENT
+    from .request_queue import LEGACY_RESTART_SETTLEMENT, RESTART_SETTLEMENT, SELECTION_INTERRUPTED
     expected = {(wording + '\n').encode() for wording in (RESTART_SETTLEMENT, LEGACY_RESTART_SETTLEMENT)}
+    if '-select-' in path.stem:
+        from .selection_outcome import REQUEST
+        if REQUEST.fullmatch(path.stem):
+            expected.add((SELECTION_INTERRUPTED + '\n').encode())
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:

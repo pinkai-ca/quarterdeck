@@ -107,7 +107,7 @@ def test_the_asker_gets_the_filed_id_or_the_actual_answer(runtime, monkeypatch, 
         assert words.startswith('recorded:' if case == 'wait' else 'qd stopped waiting')
         assert f'qd set target --outcome {path.stem}' in words and 'pending' in read(path)
         request_queue.claim(path, path.read_text(), request_queue.metadata(path))
-        complete(runtime, path, 'unknown because a service stop interrupted the selection')
+        complete(runtime, path, 'unknown: interrupted by a service stop')
 
 
 def test_only_a_complete_request_and_matching_target_are_read_without_writes(runtime, monkeypatch):
@@ -182,9 +182,9 @@ def test_cut_at_filing_claim_and_ordinary_answer(runtime, monkeypatch, where):
         service(runtime, lambda data: seen.append(data) or MOVED).requests()
         assert len(seen) == 1 and 'moved to the requested pool' in read(path) and not reports(runtime)
     elif where == 'claim':
-        message = complete(runtime, path, 'outcome unknown because a service stop')
+        message = complete(runtime, path, 'unknown: interrupted by a service stop')
         assert 'never applied' not in message.body
-        assert path.with_suffix('.done').read_text() == request_queue.RESTART_SETTLEMENT + '\n'
+        assert path.with_suffix('.done').read_text() == 'unknown: interrupted by a service stop\n'
     else:
         answer = path.with_suffix('.done')
         original = answer.stat().st_ino
@@ -192,8 +192,8 @@ def test_cut_at_filing_claim_and_ordinary_answer(runtime, monkeypatch, where):
         assert answer.read_text() == MOVED + '\n' and answer.stat().st_ino == original
 
 
-@pytest.mark.parametrize('where', ['intent', 'result', 'answer', 'request', 'claim', 'metadata',
-                                   'saved notice', 'published', 'marked'])
+@pytest.mark.parametrize('where', ['intent', 'result and debt', 'answer', 'request', 'claim', 'metadata',
+                                   'published', 'marked'])
 def test_a_cut_during_recovery_still_posts_once_with_the_saved_identity(runtime, monkeypatch, where):
     path = file(runtime)
     replace, unlink = durable.replace_file, Path.unlink
@@ -202,7 +202,8 @@ def test_a_cut_during_recovery_still_posts_once_with_the_saved_identity(runtime,
         replace(target, text, *args, **kwargs)
         if target == saved(path):
             row = json.loads(text)
-            stage = 'marked' if row['posted'] else 'saved notice' if row['notice'] else 'result'
+            assert row['result'] == 'interrupted' and row['notice']
+            stage = 'marked' if row['posted'] else 'result and debt'
         elif target == request_queue.state_path(path):
             stage = 'intent'
         elif target == path.with_suffix('.done'):
@@ -225,7 +226,13 @@ def test_a_cut_during_recovery_still_posts_once_with_the_saved_identity(runtime,
         stop.setattr(durable, 'replace_file', write)
         stop.setattr(Path, 'unlink', remove)
         service(runtime).requests()
-    intended = json.loads(saved(path).read_text())['notice']
+    receipt = json.loads(saved(path).read_text())
+    intended = receipt['notice']
+    if where == 'intent':
+        assert receipt['result'] is intended is None
+    else:
+        assert intended and receipt['posted'] == (where == 'marked')
+        assert bool(reports(runtime)) == (where in ('published', 'marked'))
     launch(runtime, 'target')  # new caller evidence cannot redirect an existing notice
     monkeypatch.setenv('QD_SEAT', 'target')
     message = complete(runtime, path, 'service stop')
@@ -358,11 +365,11 @@ def test_a_stop_after_the_effect_gives_the_attached_caller_an_unknown_answer_wit
     monkeypatch.setattr(servicectl, '_printed', [])
     monkeypatch.setattr(servicectl, 'alive', lambda root: True)
     reply = servicectl.request(runtime, 'select', seat='target', pool='blue')
-    assert reply == request_queue.RESTART_SETTLEMENT
+    assert reply == 'unknown: interrupted by a service stop'
     answer, = (runtime / 'requests').glob('*.done')
     servicectl.answers_printed(reply)
     assert not answer.exists()
-    complete(runtime, answer.with_suffix('.json'), 'outcome unknown because a service stop')
+    complete(runtime, answer.with_suffix('.json'), 'unknown: interrupted by a service stop')
     assert effects == ['blue']
 
 
@@ -406,3 +413,30 @@ def test_an_answer_survives_a_temporary_result_write_failure_without_another_dis
     answer.write_text('refused: conflict\n')
     with pytest.raises(ShipError):
         read(path)
+
+
+def test_a_retirement_list_is_no_answer_for_the_interrupted_winner(runtime):
+    path = file(runtime)
+    request_queue.save_metadata(path, dict(request_queue.metadata(path), retired=['earlier-selection']))
+    message = complete(runtime, path, 'unknown: interrupted by a service stop')
+    assert 'earlier-selection' not in message.body and 'never applied' not in message.body
+
+
+def test_recover_a_prior_result_when_the_next_service_stops_after_saving_the_debt(runtime, monkeypatch):
+    path = file(runtime)
+    request_queue.answer(path, MOVED)
+    first = json.loads(saved(path).read_text())
+    assert first['result'] == 'moved' and first['notice'] is None
+    save = selection_outcome._save
+
+    def interrupted(root, row):
+        save(root, row)
+        raise Cut
+
+    with monkeypatch.context() as stop, pytest.raises(Cut):
+        stop.setattr(selection_outcome, '_save', interrupted)
+        service(runtime).requests()
+    owed = json.loads(saved(path).read_text())
+    assert owed['answer'] == first['answer'] and owed['notice'] and not reports(runtime)
+    message = complete(runtime, path, 'moved to the requested pool')
+    assert message.to_json() == owed['notice']

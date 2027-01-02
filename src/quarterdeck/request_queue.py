@@ -75,6 +75,7 @@ def quick(data, meta) -> bool:
             and meta.get('caller') == data['seat'] and isinstance(meta.get('own'), dict)
             and data.get('program_pin') is None)
 NOTICE_RECEIPTS = 'request-notices.json'  # canonical trusted file; service alone writes it
+SELECTION_INTERRUPTED = 'unknown: interrupted by a service stop'
 LEGACY_RESTART_SETTLEMENT = 'settled without applying: the service that claimed it restarted'
 RESTART_SETTLEMENT = ('outcome unknown: the service that claimed this request ended and no recorded answer was found. '
                       'The request is retired and will not run again. Check whether it took effect before asking again.')
