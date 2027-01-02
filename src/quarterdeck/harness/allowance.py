@@ -27,6 +27,13 @@ FAILED = 'Codex status failed: request unsuccessful'
 INVALID = 'Codex status failed: invalid observation'
 INTERRUPTED = 'Codex status failed: read interrupted'
 ERRORS = (UNMEASURED, CHANGED, UNAVAILABLE, REFUSED, FAILED, INVALID, INTERRUPTED)
+# Only these verified packages can rely on the record alone. An unknown release still fails visibly.
+RECORD_ONLY = frozenset({'0.180.0'})
+SKIPPED = 'skipped (no measured status route for this Codex release)'
+
+
+class RecordOnly(Usage):
+    """The child verified the package and made no request. There is no new usage attempt."""
 
 
 def from_record(reader, usage):
@@ -53,15 +60,14 @@ def _unique(items):
     return result
 
 
-def measured(ship) -> str | None:
-    """Look up the exact version, then verify the pin and the package's own layout."""
+def _verified_version(ship) -> str | None:
+    """Verify the pin and package layout for both active and record-only releases."""
     from . import codex_release
 
     try:
         pin = ship.program_pins['codex']
         version = codex_release.active_version(pin)
-        path = codex_release.STATUS_PATHS.get(version)
-        if pin.name != 'codex' or not path:
+        if pin.name != 'codex' or (version not in codex_release.STATUS_PATHS and version not in RECORD_ONLY):
             return None
         pin.verified()
         with (pin.bundle / 'codex-package.json').open('rb') as stream:
@@ -69,10 +75,17 @@ def measured(ship) -> str | None:
             if (stream.tell() <= LIMIT and layout['version'] == version
                     and layout['entrypoint'] == str(codex_release.ENTRY)
                     and layout['target'] == codex_release.RELEASE_DIRECTORY.fullmatch(pin.bundle.name)[2]):
-                return path
+                return version
     except Exception:
         return None
     return None
+
+
+def measured(ship) -> str | None:
+    """The verified package's active path, if any."""
+    from . import codex_release
+
+    return codex_release.STATUS_PATHS.get(_verified_version(ship))
 
 
 def _headers(pool):
@@ -185,6 +198,10 @@ def decode(raw, pool, started, now):
     """Only normalized evidence can reach the ledger. A late refresh invalidates even a completed response."""
     try:
         data = json.loads(raw, object_pairs_hook=_unique)
+        if 'skipped' in data:
+            if data.keys() != {'skipped'} or data['skipped'] not in RECORD_ONLY:
+                raise ValueError
+            return RecordOnly((), started, called=False)
         error = data.get('error')
         retry = data.get('retry')
         if retry is not None and not (type(retry) in (int, float) and 300 <= retry <= 3600):
@@ -234,12 +251,19 @@ def _worker(folder, name, stamp, deadline, parent):
 
 
 def observe(declared, pool, current):
-    path = measured(declared)
-    if path is None:
+    from . import codex_release
+
+    version = _verified_version(declared)
+    if version is None:
         return dict(error=UNMEASURED)
     if not current():
         return dict(error=CHANGED)
-    return read(pool, current, path)
+    path = codex_release.STATUS_PATHS.get(version)
+    if path:
+        return read(pool, current, path)
+    if version in RECORD_ONLY:
+        return dict(skipped=version)
+    return dict(error=UNMEASURED)
 
 
 if __name__ == '__main__':

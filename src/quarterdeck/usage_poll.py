@@ -138,8 +138,12 @@ def _settle(service, name, started, now, result, rows, record=None, *, interrupt
     book = service.ledger
     retry = interrupted_until or max(now, started) + timedelta(seconds=max(INTERVAL, result.retry_after or 0))
     delay = max(0, (retry - now).total_seconds())
+    skipped = isinstance(result, allowance.RecordOnly)
     selected = _choose(rows, result) if result.windows else None
-    if record and not record.error:
+    if skipped:
+        # Settle the reservation alone unless the independent record scan has a new reading or error.
+        selected = record
+    elif record and not record.error:
         if selected and selected.read_at == record.read_at:
             def values(usage):
                 return {(w.name, w.used, w.resets_at) for w in usage.windows}
@@ -148,12 +152,12 @@ def _settle(service, name, started, now, result, rows, record=None, *, interrupt
         elif not selected or record.read_at > selected.read_at:
             selected = record
     error = result.error or (selected.error if selected else None)
-    failed = (not result.windows and not (selected and selected.read_at > started)
+    failed = (not skipped and not result.windows and not (selected and selected.read_at > started)
               and not any(r.complete and parse(r.read_at) > started for r in rows))
 
     def write():
         book.db.execute('UPDATE usage_polls SET retry_at=?,error=? WHERE pool=?',
-                        (quota.stamp(retry), error, name))
+                        (quota.stamp(retry), allowance.SKIPPED if skipped else error, name))
         if selected:
             reason = book.usage.record(name, selected, now)
         if failed:
@@ -167,6 +171,8 @@ def _settle(service, name, started, now, result, rows, record=None, *, interrupt
     service.usage_poll_floor[name] = max(service.usage_poll_floor.get(name, 0) if interrupted_until else 0,
                                          time.monotonic() + delay)
     book._commit_usage_attempt(write)
+    if skipped:
+        return  # no active failure or recovery
     # Passive record reads can clear quota's usage_logged between two identical
     # failed status reads. Only committed active outcomes change this notice.
     if not hasattr(service, 'usage_poll_logged'):

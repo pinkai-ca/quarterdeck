@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import ledger_reading, program_bundle, quota, usage_poll
+from quarterdeck import ledger, ledger_reading, program_bundle, quota, usage_poll
 from quarterdeck.harness import allowance, codex_release, codex_usage
 from quarterdeck.harness.limits import Wall
 from quarterdeck.ledger import Ledger
@@ -134,6 +134,32 @@ def test_only_a_measured_package_reads_its_own_path(offline, tmp_path, monkeypat
     assert offline.calls == [('GET', '/synthetic')]
 
 
+@pytest.mark.parametrize('fault', [None, 'pin', 'layout', 'digest', 'changed'])
+def test_record_only_requires_a_verified_current_package(offline, tmp_path, fault):
+    pin, programs, target = package(tmp_path, '0.177.1' if fault == 'layout' else '0.180.0')
+    if fault == 'pin':
+        pin = replace(pin, path=pin.bundle / 'codex')
+    elif fault == 'layout':
+        # Correct digest and name, but the package itself declares a different version.
+        claimed = programs / codex_release.bundle_name('0.180.0', target, pin.sha256)
+        pin.bundle.rename(claimed)
+        pin = replace(pin, path=claimed / codex_release.ENTRY, bundle=claimed)
+    elif fault == 'digest':
+        pin.path.chmod(0o700)
+        pin.path.write_bytes(b'changed')
+        pin.path.chmod(0o500)
+    ship = SimpleNamespace(program_pins={'codex': pin})
+    result = allowance.observe(ship, offline.pool, lambda: fault != 'changed')
+    assert offline.calls == []
+    if fault:
+        assert result == dict(error=allowance.CHANGED if fault == 'changed' else allowance.UNMEASURED)
+    else:
+        assert result == dict(skipped='0.180.0')
+        usage = allowance.decode(json.dumps(result), offline.pool, AT, AT)
+        assert isinstance(usage, allowance.RecordOnly)
+        assert not usage.called and not usage.error and not usage.windows
+
+
 def test_measured_current_request(offline, tmp_path):
     pin, _, _ = package(tmp_path, '0.177.1')
     ship = SimpleNamespace(program_pins={'codex': pin})
@@ -226,6 +252,10 @@ class Child:
 
     def kill(self):
         self.returncode = -9
+
+    def skip(self):
+        self.stdout = BytesIO(json.dumps(dict(skipped='0.180.0')).encode())
+        self.returncode = 0
 
     def finish(self, at=AT, used=42, error=None, retry=None):
         slots = dict(primary=dict(window_minutes=10080, used_percent=used, resets_at=WEEK), secondary=None)
@@ -322,6 +352,85 @@ def test_idle_poll_nonblocking_no_turn_or_accounting_invalidation(world):
     assert len(world.children) == 1
     world.tick(302)
     assert len(world.children) == 2
+
+
+@pytest.mark.parametrize('expiry', [600, 3600], ids=['reset', 'age'])
+def test_skipped_poll_preserves_record_until_expiry_and_never_proves_a_move(world, monkeypatch, expiry):
+    monkeypatch.setattr(ledger, 'datetime', quota.datetime)
+    ship, book = world.svc.ship, world.svc.ledger
+    usage = record(AT)
+    if expiry == 600:
+        usage = replace(usage, windows=(replace(usage.windows[0], resets_at=AT + timedelta(seconds=expiry)),))
+    world.events['plan'] = usage
+    world.tick()
+    original, = book.usage.rows('plan')
+    assert original.bucket_name == allowance.RECORD and original.read_at == AT.isoformat()
+    world.tick(300)
+    child, = world.children
+    child.skip()
+    world.tick(301)
+    assert book.usage.rows('plan') == [original]
+    assert book.quota.last_attempt('plan') == AT and book.usage.absent(world.now) == {('plan', '5h')}
+    assert not world.logs
+    data = ledger_reading.collect(book)
+    poll, = data['usage_polls']
+    assert poll['error'] is None and poll['skipped'] == allowance.SKIPPED
+    assert allowance.SKIPPED in '\n'.join(ledger_reading.render(data))
+    world.tick(599)
+    assert len(world.children) == 1
+    world.now = AT + timedelta(seconds=expiry - 1)
+    assert book.usage_known('plan') and quota.cached_open(ship, book, 'plan')
+    world.now += timedelta(seconds=1)
+    assert not book.usage_known('plan') and not quota.cached_open(ship, book, 'plan')
+    seat = SimpleNamespace(ship=ship, pool=ship.pools['plan'], name='worker')
+    assert not quota.current_walled(seat, book)
+
+
+def test_skip_without_a_reading_leaves_usage_unknown_after_restart(world):
+    world.tick()
+    world.children[0].skip()
+    world.tick(1)
+    world.restart()
+    world.tick(300)
+    book = world.svc.ledger
+    assert len(world.children) == 1 and not world.logs
+    assert book.quota.last_attempt('plan') is None and not book.usage.rows('plan')
+    assert not quota.cached_open(world.svc.ship, book, 'plan')
+    world.tick(301)
+    assert len(world.children) == 2
+
+
+@pytest.mark.parametrize('error', [allowance.REFUSED, allowance.UNMEASURED])
+def test_skip_cannot_erase_a_real_failure_or_announce_recovery(world, error):
+    world.events['plan'] = record(AT - timedelta(minutes=6))
+    world.tick()
+    world.children[0].finish(error=error)
+    world.tick(1)
+    book = world.svc.ledger
+    failed, = book.usage.rows('plan')
+    assert error in failed.error and not failed.current(world.now)
+    world.tick(301)
+    world.children[1].skip()
+    world.tick(302)
+    assert book.usage.rows('plan') == [failed]
+    assert error in '\n'.join(book.quota.usage_notes())
+    assert world.logs == [('usage', dict(pool='plan', error=error, no_call=error == allowance.UNMEASURED))]
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_record_change_during_skipped_poll_still_counts(world, failure):
+    world.events['plan'] = record(AT - timedelta(minutes=6))
+    world.tick()
+    at = AT + timedelta(seconds=1)
+    world.events['plan'] = codex_usage.unknown('joined record unreadable', at) if failure else record(at, 75)
+    world.children[0].skip()
+    world.tick(2)
+    rows = world.svc.ledger.usage.rows('plan')
+    if failure:
+        assert rows and all(row.error == 'joined record unreadable' for row in rows)
+    else:
+        only, = rows
+        assert only.current(world.now) and only.used == .75 and only.read_at == at.isoformat()
 
 
 def test_record_first_stale_replay_and_newer_recovery(world):
