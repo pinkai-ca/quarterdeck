@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 from functools import wraps
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import stat
 import threading
@@ -32,12 +34,13 @@ MAX_JOURNAL_BYTES = 8 * 1024 * 1024
 _controller = None
 _clock = time.monotonic_ns  # the stop observations' one clock; a test injects its own
 LONG_DEFERRAL_NS = int(DELIVERY_GRACE * 1e9)  # a held stop past the grace would be killed: said when its section ends
-# The stop observations: fixed event names and labels, numbers otherwise. No seat, message or path is written.
+# Stop observations use fixed labels, numbers and canonical queue identifiers. No seat, message or path is written.
 SIGNALLED, RELEASED, UNWOUND, LONG_DEFERRAL = 'stop-signal', 'stop-released', 'stop-unwound', 'stop-deferral-long'
 OWNER_STILL_LIVE = 'stop-owner-still-live'
+DEFERRALS = frozenset({'delivery', 'relaunch', 'delivery+relaunch'})
 # A received stop whose direct exit was declined names the one gate that declined it, by a fixed word, on one row of
-# its own (log_refused), never on the direct path. The words, in the order they are tried: the stop's completeness
-# (Service.run), then the exit's own gates (exit_after_callbacks); 'unknown' only where no word can be named.
+# its own (log_refused), even if a recorded refusal permits exit. Check completeness (Service.run) before the
+# exit's own gates (exit_after_callbacks). Use 'unknown' only where no word can be named.
 EXIT_REFUSED = 'stop-exit-refused'
 INCOMPLETE_WORDS = ('not-received', 'deferred', 'observations', 'accounting', 'ledger', 'status-reader', 'sample',
                     'store', 'usage-poll', 'journals')
@@ -117,19 +120,20 @@ def released_owner_row(pid, start, members):
                 **released_owner_observation(pid, start, members))
 
 
-def log_refused(runtime, pid, start, stop_ns, gate) -> None:
-    """The one row of a received stop whose direct exit was declined: its fixed GATE word (REFUSAL_WORDS, 'unknown'
-    for any other), keyed to the stop's pid, process start and stop_ns. It comes after the stop's own writer has closed
-    (Stop.unwound), so it goes through a writer of its own, best effort within FLUSH_SECONDS, while the service still
-    holds its lock; a row that cannot be written changes nothing. The direct path never writes it."""
+def log_refused(runtime, pid, start, stop_ns, gate, journals=None, deferrals=()) -> bool:
+    """Write the first refusal once, while locked. Only a proved drain permits exit after refusal."""
     word = gate if gate in REFUSAL_WORDS else 'unknown'
     try:
+        from . import stop_record
+        row = dict(wall_ns=time.time_ns(), event=EXIT_REFUSED, pid=pid, start=start,
+                   stop_ns=stop_ns, gate=word, leader=stop_record.leader(pid, start),
+                   deferrals=sorted(DEFERRALS.intersection(deferrals)),
+                   journals=vars(journals) if journals is not None else None)
         observations = _Observations(runtime / 'log' / 'service.jsonl')
-        observations.put({'wall_ns': time.time_ns(), 'event': EXIT_REFUSED, 'pid': pid, 'start': start,
-                          'stop_ns': stop_ns, 'gate': word})
-        observations.flush(FLUSH_SECONDS, close=True)
+        observations.put(row)
+        return observations.flush(FLUSH_SECONDS, close=True) is True
     except Exception:
-        pass  # a refusal row is evidence only: the ordinary exit goes on
+        return False
 
 
 def log_released_owner(runtime, row):
@@ -170,23 +174,68 @@ def pointer_path(runtime: Path) -> Path:
     return runtime / "service.delivery"
 
 
-def journals_clear(runtime: Path) -> bool:
-    """Only a positively clear delivery pointer and request claim directory qualify for early exit."""
-    try:
-        pointer_path(runtime).lstat()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return False
-    else:
-        return False
-    try:
-        with os.scandir(runtime / 'requests') as requests:
-            return not any(row.name.endswith('.claimed') for row in requests)
-    except FileNotFoundError:
+@dataclass(frozen=True)
+class Journals:
+    delivery: str
+    claim: str
+    request: str | None = None
+
+    @property
+    def clear(self):
+        return self.delivery == self.claim == 'clear'
+
+    @property
+    def known(self):
+        return {self.delivery, self.claim} <= {'clear', 'present'}
+
+
+def _canonical_id(name: str) -> bool:
+    """Recognize the queue's fixed forms. Never echo a free-form component such as a seat name."""
+    from .request_queue import INTERACTIVE, SEAT_KINDS
+    if re.fullmatch(r'[0-9a-f]{32}', name):
         return True
-    except OSError:
+    clock = r'(?:[01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]-'
+    if re.fullmatch(clock + r'refresh-(?:[0-9a-f]{4}|[0-9a-f]{6})', name):
+        return True
+    # Ordinary requests end in a PID, counted relaunches add a nonce. Both can have a collision suffix.
+    match = re.fullmatch(clock + r'([a-z-]+)-[1-9][0-9]{0,6}(-[0-9a-f]{8})?(?:-(?:[2-9]|[1-9][0-9]{1,6}))?', name)
+    if not match:
         return False
+    word, counted = match.groups()
+    kinds = (SEAT_KINDS - INTERACTIVE) | {'fresh-ready', 'resend', 'service-sample', 'profile-status',
+                                         'release-unfreeze', 'release-supersede'}
+    return word in kinds and (not counted or word == 'relaunch')
+
+
+def probe_journals(runtime: Path) -> Journals:
+    """Read both gates. Identify the first claim without opening either journal or logging arbitrary names."""
+    try:
+        delivery = 'present' if stat.S_ISREG(pointer_path(runtime).lstat().st_mode) else 'unknown'
+    except FileNotFoundError:
+        delivery = 'clear'
+    except OSError:
+        delivery = 'unreadable'
+    folder = runtime / 'requests'
+    try:
+        mode = folder.lstat().st_mode
+    except FileNotFoundError:
+        return Journals(delivery, 'clear')
+    except OSError:
+        return Journals(delivery, 'unreadable')
+    if not stat.S_ISDIR(mode):
+        return Journals(delivery, 'unknown')
+    try:
+        with os.scandir(folder) as requests:
+            for row in requests:
+                if row.name.endswith('.claimed'):
+                    identifier = row.name.removesuffix('.claimed')
+                    valid = _canonical_id(identifier)
+                    regular = stat.S_ISREG(row.stat(follow_symlinks=False).st_mode)
+                    return Journals(delivery, 'present' if valid and regular else 'unknown',
+                                    identifier if valid else None)
+    except OSError:
+        return Journals(delivery, 'unreadable')
+    return Journals(delivery, 'clear')
 
 
 class CleanServiceExit(SystemExit):
@@ -609,6 +658,7 @@ class Stop:
         self.owner = None
         self.duty, self.duty_ns = None, None  # the main loop's last stamp (note_duty), a fixed label
         self.stop_ns = None  # the first SIGTERM's monotonic stamp: the stop's identity in every line
+        self.observations_closed = False
         self.stop_deferred = False  # history: a received stop met a deferral (never cleared)
         self.deferrals = set()  # each deferral a received stop met ('delivery', 'relaunch', 'delivery+relaunch')
         self.relaunch_settled = False  # the relaunch section that held it ended done, its intent proved gone
@@ -706,11 +756,16 @@ class Stop:
         section that failed, was interrupted or kept its intent, or any doubt keeps it, as ever."""
         return self.stop_deferred and not (self.deferrals == {'relaunch'} and self.relaunch_settled)
 
+    @property
+    def known_deferral(self) -> bool:
+        """The refusal came from a protected interval the signal handler positively identified."""
+        return self.deferral_outstanding and bool(self.deferrals) and self.deferrals <= DEFERRALS
+
     def unwound(self, *, ledger_close_ms: int | None = None) -> bool:
         """The end of the service's unwinding (Service.run, last): a received stop's row, then the writer is given at
         most FLUSH_SECONDS for what is left. Prove a fully written and closed observation channel for an ordinary
-        stop only. A deferred stop keeps the normal exit for any delivery or relaunch recovery left behind; a past
-        deferral whose relaunch section is proved settled left none (deferral_outstanding)."""
+        stop only. Keep the independent drain proof for a deferred stop, without flushing twice."""
+        self.observations_closed = False
         if self.stop_ns is not None:
             fields = dict(since_signal_ms=self._since_stop(_clock()))
             if ledger_close_ms is not None:
@@ -719,7 +774,8 @@ class Stop:
         if self.observations is not None:
             try:
                 closed = self.observations.flush(FLUSH_SECONDS, close=True)
-                return closed and self.stop_ns is not None and not self.deferral_outstanding
+                self.observations_closed = closed is True
+                return self.observations_closed and self.stop_ns is not None and not self.deferral_outstanding
             except Exception:
                 pass
         return False

@@ -170,8 +170,7 @@ def test_term_during_the_relaunch_reaches_a_clean_exit_when_it_completes(tmp_pat
 # -- the service's own shutdown decision (Service.run's terms, then cli.cmd_service's choice) ---------------------
 # The real Service.run on a loaded synthetic ship (as test_stop_observations drives it): its first pass makes one
 # relaunch of a stand-in seat, whose stop arrives between the down and the up. Service.run's unwinding then decides:
-# cli.cmd_service takes the direct exit (shutdown.CleanServiceExit) exactly where shutdown_complete is true, and
-# otherwise writes the refusal naming shutdown_refusal.
+# cli.cmd_service can also exit after a recorded refusal once every independent gate passes.
 
 def service_stop(tmp_path, monkeypatch, seat_class, **options):
     from types import SimpleNamespace
@@ -231,14 +230,17 @@ def test_the_service_still_refuses_the_direct_exit_after_an_unresolved_relaunch(
     assert kept['seat'] == 'worker-1' and kept['kind'] == 'after-order', 'the intent stays for the next service'
     assert running.stop.deferral_outstanding
     assert running.shutdown_refusal == 'deferred' and running.shutdown_complete is False
+    assert running.exit_after_refusal is True
 
 
-def test_the_direct_exit_is_chosen_by_shutdown_complete_alone():
-    """cli.cmd_service's choice, read from its source: the direct exit on shutdown_complete, else the refusal."""
+def test_the_second_path_requires_a_proved_refusal():
+    """The two branches are exclusive. The second one passes no additional refusal callback."""
     import inspect
 
     from quarterdeck import cli
     source = inspect.getsource(cli.cmd_service)
     assert "if getattr(running, 'shutdown_complete', False):" in source
-    assert 'raise shutdown.CleanServiceExit(' in source
+    assert source.count('raise shutdown.CleanServiceExit(') == 2
+    assert "if recorded is True and getattr(running, 'exit_after_refusal', False):" in source
+    assert source.count('refused=running.exit_refused') == 1
     assert "running.exit_refused(getattr(running, 'shutdown_refusal', None) or 'unknown')" in source

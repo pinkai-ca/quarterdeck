@@ -2710,7 +2710,10 @@ def cmd_service(args: argparse.Namespace) -> str | None:
             if getattr(running, 'shutdown_complete', False):
                 raise shutdown.CleanServiceExit(stopped.code, release=running.release_locks,
                                                 refused=running.exit_refused) from None
-            running.exit_refused(getattr(running, 'shutdown_refusal', None) or 'unknown')
+            recorded = running.exit_refused(getattr(running, 'shutdown_refusal', None) or 'unknown')
+            if recorded is True and getattr(running, 'exit_after_refusal', False):
+                # Already recorded. A later veto falls back without another row or another release.
+                raise shutdown.CleanServiceExit(stopped.code, release=running.release_locks) from None
         raise
 
 

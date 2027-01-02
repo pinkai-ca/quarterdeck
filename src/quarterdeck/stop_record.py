@@ -41,7 +41,11 @@ def _line(runtime):
         os.close(fd)
 
 
-def _ticks(pid, start):
+def leader(pid, start):
+    return _observe(_leader, pid, start)
+
+
+def _leader(pid, start):
     """Only the leader task. stat fields 14 and 15 are ticks, field 22 identifies the launch."""
     path = Path(f'/proc/{pid}/task/{pid}/stat')
     with path.open('rb', buffering=0) as stream:
@@ -53,7 +57,20 @@ def _ticks(pid, start):
     if (len(parts) < 20 or not before.startswith(f'{pid} ('.encode()) or parts[19].decode() != start
             or parts[0].decode() in EXITED or not parts[11].isdigit() or not parts[12].isdigit()):
         return None
-    return int(parts[11]) + int(parts[12])
+    # The same read supplies state, thread count (20) and resident pages (24). Never retain comm.
+    state = parts[0].decode()
+    return dict(user=int(parts[11]), system=int(parts[12]),
+                state=state if len(state) == 1 and state in 'RSDTtIWP' else None,
+                threads=int(parts[17]) if parts[17].isdigit() else None,
+                rss_pages=int(parts[21]) if len(parts) > 21 and parts[21].isdigit() else None)
+
+
+def _delta(before, after):
+    if before is not None and after is not None:
+        diff = {key: after[key] - before[key] for key in ('user', 'system')}
+        if min(diff.values()) >= 0:
+            return diff
+    return None
 
 
 def _publish(runtime, name, row):
@@ -86,7 +103,9 @@ class Record:
         self.pid, self.start = pid, start
         rate = _observe(os.sysconf, 'SC_CLK_TCK')
         self.row.update(pid=pid, start=start, ticks_per_second=rate if rate and rate > 0 else None,
-                        log_line=_observe(_line, self.runtime), term_ticks=_observe(_ticks, pid, start))
+                        log_line=_observe(_line, self.runtime), free_leader=None, last_leader=None)
+        reading = leader(pid, start)
+        self.row.update(term_leader=reading, term_ticks=reading['user'] + reading['system'] if reading else None)
 
     def term(self):
         # Nothing blocking between the stop's final identity check and its signal.
@@ -101,14 +120,12 @@ class Record:
     def sample(self):
         """Keep just the last successful live reading after TERM and before tree termination."""
         if self.sent and not self.gone_seen and not self.kill_started:
-            ticks = _observe(_ticks, self.pid, self.start)
-            previous = self.row['last_ticks']
-            if previous is None:
-                previous = self.row['term_ticks']
-            if ticks is not None and previous is not None and ticks < previous:
+            reading = leader(self.pid, self.start)
+            previous = self.row['last_leader'] or self.row['term_leader']
+            if reading is None or (previous and _delta(previous, reading) is None):
                 return None
-            if ticks is not None:
-                self.row.update(last_ticks=ticks, last_ms=self.elapsed())
+            ticks = reading['user'] + reading['system']
+            self.row.update(last_ticks=ticks, last_ms=self.elapsed(), last_leader=reading)
             return ticks
         return None
 
@@ -119,7 +136,8 @@ class Record:
             ticks = self.sample()
             # With neither lock present locked() may be reporting a stale heartbeat alone.
             if _observe(current.is_file) or _observe(legacy.is_file):
-                self.row.update(free_ms=when, free_ticks=ticks)
+                self.row.update(free_ms=when, free_ticks=ticks,
+                                free_leader=self.row['last_leader'] if ticks is not None else None)
 
     def gone(self):
         if self.sent and not self.gone_seen:
@@ -137,4 +155,6 @@ class Record:
             self.sent = False
             stamp = self.origin if self.origin is not None else _observe(secrets.token_hex, 16)
             if stamp is not None:
+                for start, end in (('term', 'free'), ('free', 'last'), ('term', 'last')):
+                    self.row[f'{start}_to_{end}_ticks'] = _delta(self.row[f'{start}_leader'], self.row[f'{end}_leader'])
                 _observe(_publish, self.runtime, f'{self.pid}-{stamp}.json', self.row)

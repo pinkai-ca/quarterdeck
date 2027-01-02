@@ -84,7 +84,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `refusal.py` | a provider-refused crew seat started fresh once, a refused turn alone only noted, the refused message withheld and its sender, a seat of this ship or of the fleet, told by a notice built from the store, never from the journal's words |
 | `sandbox.py` | the bubblewrap jail around a sandboxed seat's program |
 | `servicectl.py` | the service's heartbeat, lock, start (in a systemd scope of its own, from a declared environment), stop and requests |
-| `stop_record.py` | the stop caller’s lock and exit timings, leader ticks and pre-signal log reference, published once per stop |
+| `stop_record.py` | the stop caller’s lock and exit timings, leader state, memory, user and system ticks and pre-signal log reference, published once per stop |
 | `stop_trace.py` | one traceback armed at the standalone service's last unwind after a received stop, while its lock is still held; the stop caller removes only that empty regular file, without opening the name, after the owner is confirmed dead |
 | `service_processes.py` | re-read a service's private process scope after its owner has released the lock |
 | `ship_locks.py` | the ship's lock files, all under runtime/locks where every jail hides them, and the one bounded wait for each |
@@ -323,7 +323,7 @@ The modules that the framework table does not list, the module of each part amon
 | `setup_save.py` | freeze the proposed office and crew files, compare the proposal code and verify each save |
 | `ship.py` | the Ship: `ship.toml` read and checked, with its kind, sessions, pools, seats and groups; the line editor that `qd set` writes with; the runtime's fence |
 | `program_bundle.py` | digest a program bundle's selected entry and complete file tree, and stage the same verified layout on another ship |
-| `shutdown.py` | the service's stop at a durable delivery boundary, held through a relaunch section (`relaunch_intent.py`), the stop's own observations (signal, release, unwinding, a long hold), handed to a writer thread of their own for the service log, the standalone service's direct exit after a complete stop (its gates, the lock released legacy then primary as its last act, and one fixed-word `stop-exit-refused` row on every declined exit), and read-only diagnosis of unresolved startup delivery evidence |
+| `shutdown.py` | the service's stop at a durable delivery boundary, held through a relaunch section (`relaunch_intent.py`), the stop's own observations (signal, release, unwinding, a long hold), handed to a writer thread of their own for the service log, the standalone service's exit checks and refusal diagnostics, including explicit exit after a recorded outstanding journal or deferral with legacy then primary lock release, and read-only diagnosis of unresolved startup delivery evidence |
 | `stop_barrier.py` | a service stop's process identities, retained until every exit is confirmed |
 | `barrier_settle.py` | `qd service --settle-barrier`: an unreadable stop barrier moved aside unchanged, only when no service, scope member or QD_SHIP carrier of the ship runs |
 | `delivery_boundary.py` | `qd service --settle-delivery`: a delivery pointer the next service cannot resolve, moved aside unchanged once the old owner is proved stopped; an in-flight journal it names is held uncertain, a wake by its episode, and a cancelled or delivered wake is not held; the mark is forced to disk before the move |

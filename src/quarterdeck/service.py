@@ -269,7 +269,8 @@ class Service:
             close()
 
     def run(self) -> None:
-        self.shutdown_complete = False
+        self.shutdown_complete = self.exit_after_refusal = False
+        self.stop_journals = None
         self.shutdown_refusal = None  # the first term that kept the direct exit, by its fixed word (shutdown)
         from . import disposable_lease, pool_fence
         pool_fence.require(self.ship, "service start")  # a disposable ship's pools are its staged ones, or nothing runs
@@ -385,19 +386,25 @@ class Service:
             finally:
                 ledger_close_ms, ledger_closed = self._close_writable_ledger()
             if (unwound := getattr(stop, 'unwound', None)) is not None:
-                observations_closed = unwound(ledger_close_ms=ledger_close_ms)
-                # Every term must hold for the direct exit; the first that does not is named by its fixed word
-                # (shutdown.INCOMPLETE_WORDS) on the declined stop's one row. The usage poll's term is its children's
-                # close (usage_poll.close).
+                ordinary = unwound(ledger_close_ms=ledger_close_ms)
+                drained = getattr(stop, 'observations_closed', False) is True
+                self.stop_journals = shutdown.probe_journals(self.runtime)
+                # Name the first failure in shutdown.INCOMPLETE_WORDS order, keeping every independent veto.
                 terms = (('not-received', getattr(stop, 'stop_ns', None) is not None),
                          ('deferred', not getattr(stop, 'deferral_outstanding',
                                                   getattr(stop, 'stop_deferred', False))),
-                         ('observations', observations_closed is True), ('accounting', bool(accounting_closed)),
+                         ('observations', drained), ('accounting', bool(accounting_closed)),
                          ('ledger', bool(ledger_closed)), ('status-reader', bool(status_closed)),
                          ('sample', bool(sample_closed)), ('store', store_closed), ('usage-poll', bool(polls_closed)),
-                         ('journals', shutdown.journals_clear(self.runtime)))
-                self.shutdown_refusal = next((word for word, holds in terms if not holds), None)
-                self.shutdown_complete = self.shutdown_refusal is None
+                         ('journals', self.stop_journals.clear))
+                failures = [word for word, holds in terms if not holds]
+                self.shutdown_refusal = failures[0] if failures else None
+                self.shutdown_complete = not failures and ordinary is True
+                # A deferral can mask *any* later failure, including a lost observation or an unreadable claim.
+                self.exit_after_refusal = (
+                    bool(failures) and set(failures) <= {'deferred', 'journals'} and self.stop_journals.known
+                    and not stop.delivering and not stop.relaunching
+                    and (ordinary is True or stop.known_deferral))
             # The borrowed lock is still self.lock. The second starts here, not at the kernel's release.
             try:
                 from . import stop_trace
@@ -421,14 +428,15 @@ class Service:
         if lock is not None:
             lock.close()
 
-    def exit_refused(self, gate) -> None:
+    def exit_refused(self, gate) -> bool:
         """A received stop whose direct exit was declined: its one row, naming GATE (shutdown.log_refused). Nothing
         for a service that received no stop."""
         received = getattr(self, 'stop', None)
         if received is None or getattr(received, 'stop_ns', None) is None:
-            return
-        shutdown.log_refused(self.runtime, getattr(received, 'pid', os.getpid()),
-                             (getattr(received, 'owner', None) or {}).get('start'), received.stop_ns, gate)
+            return False
+        return shutdown.log_refused(self.runtime, getattr(received, 'pid', os.getpid()),
+                                    (getattr(received, 'owner', None) or {}).get('start'), received.stop_ns, gate,
+                                    getattr(self, 'stop_journals', None), getattr(received, 'deferrals', ()))
 
     def _rest(self, arrivals, started, covered):
         """One absolute rest. Only the status reader can run without ending it."""

@@ -49,7 +49,7 @@ def stop(tmp_path, monkeypatch):
         assert (pid, start) == (PID, START)
         if state.killed or (state.ms >= state.exit and state.actions):
             return None
-        return 10 + state.ms // 50
+        return dict(user=7, system=3 + state.ms // 50, state='S', threads=1, rss_pages=123)
 
     scope = SimpleNamespace(read=lambda: {}, proof='fixture', servers={})
     monkeypatch.setattr(service_processes, 'capture', lambda *a, **kw: scope)
@@ -75,7 +75,7 @@ def stop(tmp_path, monkeypatch):
     monkeypatch.setattr(write_bound, 'tree', lambda *a, **kw: {})
     monkeypatch.setattr(write_bound, 'kill', end)
     monkeypatch.setattr(stop_record, 'monotonic_ns', lambda: state.ms * 1_000_000)
-    monkeypatch.setattr(stop_record, '_ticks', ticks)
+    monkeypatch.setattr(stop_record, '_leader', ticks)
     return state
 
 
@@ -98,6 +98,9 @@ def test_one_record_points_to_the_duty_before_term(stop):
     assert row['pid'] == PID and row['start'] == START
     assert (row['free_ms'], row['gone_ms'], row['kill_ms']) == (50, 150, None)
     assert (row['term_ticks'], row['free_ticks'], row['last_ticks'], row['last_ms']) == (10, 11, 12, 100)
+    assert row['last_leader'] == dict(user=7, system=5, state='S', threads=1, rss_pages=123)
+    assert row['term_to_free_ticks'] == row['free_to_last_ticks'] == dict(user=0, system=1)
+    assert row['term_to_last_ticks'] == dict(user=0, system=2)
     assert stop.actions == [(PID, signal.SIGTERM, 0)]
     assert stop.sleeps == [0.05] * 3
 
@@ -111,6 +114,7 @@ def test_fast_exit_leaves_missing_ticks_unknown(stop):
     assert row['term_ticks'] == 10
     assert row['free_ms'] == row['gone_ms'] == 0
     assert row['free_ticks'] is row['last_ticks'] is row['last_ms'] is None
+    assert row['term_to_free_ticks'] is row['free_to_last_ticks'] is row['term_to_last_ticks'] is None
     assert not stop.sleeps
 
 
@@ -158,7 +162,7 @@ def test_telemetry_faults_do_not_change_proof_or_hide_stop_errors(stop, monkeypa
     def fail(*args, **kwargs):
         raise OSError('observation failure')
 
-    for name in ('_ticks', '_line', 'monotonic_ns', '_publish'):
+    for name in ('_leader', '_line', 'monotonic_ns', '_publish'):
         monkeypatch.setattr(stop_record, name, fail)
     assert stop.run() == f'service stopped · pid {PID} · fixture'
     assert stop.sleeps == [0.05] * 3
@@ -178,7 +182,7 @@ def test_no_signal_means_no_stop_record(stop, monkeypatch):
 
 def test_unavailable_or_incomplete_readings_are_unknown(stop, monkeypatch):
     stop.log.write_bytes(b'complete\npartial')
-    monkeypatch.setattr(stop_record, '_ticks', lambda *a: None)
+    monkeypatch.setattr(stop_record, '_leader', lambda *a: None)
     stop.run()
     row = only_row(stop)
     assert row['log_line'] is row['term_ticks'] is row['free_ticks'] is row['last_ticks'] is None
@@ -229,9 +233,20 @@ def test_short_write_never_publishes_a_fragment(stop, monkeypatch):
 def test_only_the_original_live_leader_counts(monkeypatch, state, start, expected):
     def task(path):
         assert path == f'/proc/{PID}/task/{PID}/stat'
-        fields = [state] + ['0'] * 10 + ['17', '2'] + ['0'] * 6 + [start]
+        fields = [state] + ['0'] * 10 + ['17', '2'] + ['0'] * 4 + ['8', '0', start, '50000', '456']
         raw = f'{PID} (worker ) task) {" ".join(fields)}\n'.encode()
         return SimpleNamespace(open=lambda *a, **kw: io.BytesIO(raw))
 
     monkeypatch.setattr(stop_record, 'Path', task)
-    assert stop_record._ticks(PID, START) == expected
+    reading = stop_record.leader(PID, START)
+    if expected is None:
+        assert reading is None
+    else:
+        assert reading == dict(state=state, user=17, system=2, threads=8, rss_pages=456)
+        assert reading['user'] + reading['system'] == expected
+
+
+def test_a_regressing_counter_cannot_hide_in_an_increasing_total():
+    assert stop_record._delta(dict(user=4, system=3), dict(user=3, system=6)) is None
+    assert stop_record._delta(dict(user=4, system=3), dict(user=8, system=2)) is None
+    assert stop_record._delta(dict(user=4, system=3), dict(user=8, system=4)) == dict(user=4, system=1)

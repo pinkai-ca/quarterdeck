@@ -156,7 +156,12 @@ leader task before TERM, at the free reading and at the last successful live sam
 after TERM before exit or tree action. Compare differences using `ticks_per_second`
 and `last_ms`. A fast exit can leave both later counts unknown. The caller samples
 only at existing stop checks. A small difference can mean waiting or little CPU
-time scheduled. The service supplies no new information.
+time scheduled. The corresponding `term_leader`, `free_leader` and `last_leader`
+readings include separate user and system ticks, the leader's state, thread count
+and resident pages. The record gives tick differences by component for each pair
+(`term_to_free_ticks`, `free_to_last_ticks`, `term_to_last_ticks`). A missing
+endpoint leaves its differences unknown. A different process start, exited task
+or backward counter cannot supply a later reading.
 
 `log_line` gives the device, inode and half-open byte range `[begin, end)` of the
 last line observed in `log/service.jsonl` before TERM. The caller reads at most
@@ -172,17 +177,21 @@ The installed standalone service can go directly to process exit after an
 ordinary SIGTERM. The service first unwinds its synchronous writers, closes
 its arrival watches and its store, ends and reaps its accounting worker and
 its status reader, closes its sample, and closes the writable ledger. A
-delivery pointer, a pending request claim, a deferred stop that may have left
-recovery behind, an unproved writer drain, a store close that raised, or any
-surviving Python thread keeps the usual interpreter exit. A stop held by
-relaunch sections alone has left none once the outermost section that held it
-ended done and its own intent is then read positively absent: that past
-deferral no longer keeps the usual exit. A delivery's or a mixed deferral, a
-relaunch that failed, was interrupted or kept its intent, and an intent that
-cannot be read all still do. The observation writer confirms full writes and closes
-within its existing bound. Those writes and closes let the next process read
-the log. They add no storage sync and give no power-loss guarantee. The
-existing journal and ledger persistence rules still apply.
+stop held by relaunch sections alone counts as settled once the outermost
+section ended done and its own intent was proved absent. A delivery hold,
+mixed hold or unresolved relaunch still requires a refusal record.
+
+The service checks both the delivery pointer and the first outstanding
+request claim even when a deferral already requires refusal. If the only
+failures are an outstanding deferral or a positively identified journal
+or both, the standalone service can still use the explicit exit below.
+It must have left the protected sections, drained the original observation
+writer and recorded the refusal under lock. Each writer must confirm full
+writes, closes and termination within its own existing bound. An unreadable
+or unknown entry, another failed check or an unproved drain keeps ordinary
+interpreter exit. The writes add no storage sync or power-loss guarantee.
+Recovery stays with the stopper and successor. Neither exit path settles a
+claim, removes a pointer or authorizes another attempt.
 
 On the direct exit, the console first flushes every open logging handler
 itself, because `logging.shutdown` swallows a handler's `OSError` and
@@ -214,11 +223,18 @@ Its `gate` names the declining gate by one fixed word:
   `lock-close`;
 - `unknown` only where no word can be named.
 
-The stop's own writer has already closed by then, so the row goes through a
-writer of its own, best effort within the same 0.1 s bound, while the lock is
-still held. A row that cannot be written changes nothing. The direct path
-writes no such row and does no other new work. The usage poll's close of its
-allowance children is one of the completeness terms (`usage-poll`).
+The row names the first failed check. It also records fixed deferral
+classes and the delivery and claim readings (clear, present, unreadable or
+unknown). Only a recognized queue identifier can appear there. The leader
+sample just before the refusal writer starts gives the same fields as the
+caller's samples. Unavailable measurements stay unknown. No journal contents,
+arbitrary filenames or thread names enter the row.
+
+The refusal writer has its own 0.1 second drain bound. If a later exit
+check fails after this row, ordinary shutdown continues without a second
+row, another run of the drained callbacks or another lock release. A clean
+direct exit writes no refusal. The usage poll's close of its allowance
+children remains one of the completeness checks.
 
 At that same unwind, while the standalone service still holds the lock it took for its life, and only when a stop was actually received, it arms `faulthandler.dump_traceback_later` once for one second (`repeat` false, `exit` false). An unwind from any other exception does not arm. The file is exclusive and private, mode `0600`, under `runtime/evidence/service-stops/`, and its name is that service's verified pid, start and token. The second starts then, with the lock still held, not when the kernel later releases the lock. The interpreter's own watchdog writes the stack. Nothing in this path waits, cancels the dump, moves the close, unlinks the file or changes the exit. A process that ends before the second leaves the file empty. After the stop caller has confirmed that owner dead, it removes only that exact empty regular file, having identified it without opening the name, so a fifo cannot wait. A nonempty file, any other file, and an owner it cannot verify stay. A service embedded in another interpreter does not arm this. A failure to create the file, or to remove the empty one, changes nothing.
 

@@ -165,9 +165,10 @@ def drained(monkeypatch):
                                         ('something else', 'unknown'), (None, 'unknown')])
 def test_the_refusal_row_carries_one_fixed_word_and_the_stop_identity(tmp_path, drained, gate, word):
     (tmp_path / 'log').mkdir()
-    shutdown.log_refused(tmp_path, 4242, '777', 99, gate)
+    assert shutdown.log_refused(tmp_path, 4242, '777', 99, gate)
     row, = rows(tmp_path)
-    assert set(row) == {'at', 'event', 'pid', 'start', 'stop_ns', 'gate', 'dropped_before'}
+    assert set(row) == {'at', 'event', 'pid', 'start', 'stop_ns', 'gate', 'dropped_before',
+                        'leader', 'journals', 'deferrals'}
     assert (row['event'], row['gate'], row['pid'], row['start'], row['stop_ns']) == (
         'stop-exit-refused', word, 4242, '777', 99)
 
@@ -176,7 +177,7 @@ def test_a_refusal_row_that_cannot_be_written_changes_nothing(tmp_path, monkeypa
     def refuse(*_):
         raise OSError('generated writer failure')
     monkeypatch.setattr(shutdown, '_append', refuse)
-    shutdown.log_refused(tmp_path, 4242, '777', 99, 'threads')  # returns, raises nothing
+    assert shutdown.log_refused(tmp_path, 4242, '777', 99, 'threads') is False
     assert not (tmp_path / 'log' / 'service.jsonl').exists()
 
 
@@ -187,7 +188,7 @@ def test_only_a_received_stop_writes_its_refusal(tmp_path, monkeypatch):
     service.Service.exit_refused(running, 'journals')
     running.stop = SimpleNamespace(stop_ns=5, pid=6, owner=dict(start='7'))
     service.Service.exit_refused(running, 'journals')
-    assert written == [(tmp_path, 6, '7', 5, 'journals')]
+    assert written == [(tmp_path, 6, '7', 5, 'journals', None, ())]
 
 
 def test_every_word_is_fixed_and_named_once():
@@ -196,3 +197,69 @@ def test_every_word_is_fixed_and_named_once():
     # The service's completeness terms, in the order the first failing one is named; the usage poll's close is one.
     assert shutdown.INCOMPLETE_WORDS == ('not-received', 'deferred', 'observations', 'accounting', 'ledger',
                                          'status-reader', 'sample', 'store', 'usage-poll', 'journals')
+
+
+@pytest.mark.parametrize('name, valid', [
+    ('123459-select-12', True), ('123459-select-12-2', True), ('000000-control-1', True),
+    ('235959-relaunch-1-ac139acf-2', True), ('235959-refresh-ba57', True), ('a' * 32, True),
+    ('246000-select-12', False), ('123459-unlisted-12', False), ('123459-select-12-private', False),
+    ('123459-select-0', False), ('\n', False), ('private', False), ('123459-press-123', False),
+])
+def test_only_canonical_claims_are_named(tmp_path, name, valid):
+    folder = tmp_path / 'requests'
+    folder.mkdir()
+    (folder / (name + '.claimed')).write_text('retained')
+    observed = shutdown.probe_journals(tmp_path)
+    assert not observed.clear and observed.known is valid
+    assert observed.request == (name if valid else None)
+    assert observed.claim == ('present' if valid else 'unknown')
+
+
+def test_a_failed_read_in_either_direction_is_independent(tmp_path, monkeypatch):
+    folder = tmp_path / 'requests'
+    folder.mkdir()
+    pointer = shutdown.pointer_path(tmp_path)
+    assert shutdown.probe_journals(tmp_path).clear
+    (folder / '120000-select-1.claimed').touch()
+    pointer.touch()
+    assert shutdown.probe_journals(tmp_path) == shutdown.Journals('present', 'present', '120000-select-1')
+
+    def fail(*args):
+        raise PermissionError
+
+    stat_entry = type(pointer).lstat
+    with monkeypatch.context() as patch:
+        patch.setattr(type(pointer), 'lstat', lambda path: fail() if path == pointer else stat_entry(path))
+        assert shutdown.probe_journals(tmp_path) == shutdown.Journals('unreadable', 'present', '120000-select-1')
+    with monkeypatch.context() as patch:
+        patch.setattr(shutdown.os, 'scandir', fail)
+        assert shutdown.probe_journals(tmp_path) == shutdown.Journals('present', 'unreadable')
+    pointer.unlink()
+    pointer.mkdir()
+    assert not shutdown.probe_journals(tmp_path).known
+
+
+def test_missing_claim_folder_differs_from_a_failed_scan(tmp_path, monkeypatch):
+    assert shutdown.probe_journals(tmp_path).clear
+    folder = tmp_path / 'requests'
+    folder.touch()
+    assert shutdown.probe_journals(tmp_path).claim == 'unknown'
+    folder.unlink()
+    folder.mkdir()
+
+    def gone(path):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(shutdown.os, 'scandir', gone)
+    observed = shutdown.probe_journals(tmp_path)
+    assert observed.claim == 'unreadable' and not observed.known
+
+
+def test_a_latch_alone_cannot_prove_a_deferral(tmp_path):
+    stop = shutdown.Stop(tmp_path)
+    stop.stop_deferred = True
+    assert not stop.known_deferral
+    stop.deferrals.add('delivery')
+    assert stop.known_deferral
+    stop.deferrals.add('unexpected')
+    assert not stop.known_deferral

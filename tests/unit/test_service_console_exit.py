@@ -45,7 +45,7 @@ PROGRAM = textwrap.dedent("""
         if label == 'second':
             print('callback stderr', file=sys.stderr)
             ctypes.CDLL(None).puts(b'callback native stdout')
-            if mode == 'callback-error':
+            if mode in ('callback-error', 'deferred-callback'):
                 raise ValueError('generated callback failure')
 
     atexit.register(callback, 'first')
@@ -81,7 +81,9 @@ PROGRAM = textwrap.dedent("""
         assert (folder / 'callbacks').read_text().splitlines() == ['second', 'first']
         assert lock_free(), 'the service lock is still held at os._exit'
         rows = (runtime / 'log' / 'service.jsonl').read_text()
-        assert '"stop-unwound"' in rows and '"stop-exit-refused"' not in rows
+        assert '"stop-unwound"' in rows
+        assert rows.count('"stop-exit-refused"') == int(mode in (
+            'delivery-pointer', 'request-claim', 'deferred', 'deferred-delivery', 'deferred-both'))
         assert list((runtime / 'evidence' / 'service-stops').glob('*.traceback')), 'the stop trace was not armed'
         (folder / 'fast-exit').write_text(str(status))
         real_exit(status)
@@ -94,7 +96,10 @@ PROGRAM = textwrap.dedent("""
     def drained_refusal(*args):
         bounded, shutdown._wait = shutdown._wait, lambda event, seconds: event.wait()
         try:
-            best_effort_refusal(*args)
+            if mode.startswith('deferred') or mode in ('request-claim', 'delivery-pointer'):
+                assert not lock_free()
+            written = best_effort_refusal(*args)
+            return False if mode == 'deferred-refusal' else written
         finally:
             shutdown._wait = bounded
     shutdown.log_refused = drained_refusal
@@ -114,7 +119,7 @@ PROGRAM = textwrap.dedent("""
         shutdown._wait = lambda event, seconds: False
     elif mode == 'writer-error':
         shutdown._append = fail
-    elif mode == 'ledger-error':
+    elif mode in ('ledger-error', 'deferred-ledger'):
         service.Ledger.close = fail
         # Put the synchronous ledger error ahead of the queued stop observations.
         ledger_error_written = Event()
@@ -163,7 +168,7 @@ PROGRAM = textwrap.dedent("""
         def refuse_release(self):
             raise OSError('generated lock close failure')
         service.Service.release_locks = refuse_release
-    elif mode == 'usage-poll-incomplete':
+    elif mode in ('usage-poll-incomplete', 'deferred-usage'):
         from quarterdeck import usage_poll
         usage_poll.close = lambda running: False
 
@@ -171,12 +176,17 @@ PROGRAM = textwrap.dedent("""
         print('service stdout', end='')
         print('service stderr', end='', file=sys.stderr)
         self.log('generated-before-stop')
-        if mode == 'delivery-pointer':
+        if mode in ('delivery-pointer', 'deferred-both', 'deferred-unreadable'):
             shutdown.pointer_path(runtime).write_text('retained')
-        elif mode == 'request-claim':
+        if mode == 'deferred-unreadable':
             (runtime / 'requests').mkdir(exist_ok=True)
-            (runtime / 'requests' / 'generated.claimed').write_text('retained')
-        elif mode == 'accounting-incomplete':
+            shutdown.os = SimpleNamespace(**vars(os))
+            shutdown.os.scandir = fail
+        elif mode in ('request-claim', 'deferred-both', 'unknown-claim'):
+            (runtime / 'requests').mkdir(exist_ok=True)
+            claim = 'generated' if mode == 'unknown-claim' else '123456-select-123'
+            (runtime / 'requests' / (claim + '.claimed')).write_text('retained')
+        elif mode in ('accounting-incomplete', 'deferred-accounting'):
             self.account_driver = SimpleNamespace(close=lambda *, stopping: False)  # the stop's close, by keyword
         elif mode == 'accounting-reaped':
             # A real planner child tied to this service: SIGKILL is its parent-death signal, armed and checked
@@ -229,15 +239,25 @@ PROGRAM = textwrap.dedent("""
             driver = accounting_slices.Driver()
             driver.process = Unseen()
             self.account_driver = driver
-        elif mode == 'store-error':
+        elif mode == 'deferred-sample':
+            self.service_sample = SimpleNamespace(close=lambda: False)
+        elif mode == 'deferred-status':
+            self.status_reader = SimpleNamespace(close=lambda: False)
+        elif mode in ('store-error', 'deferred-store'):
             self.store = SimpleNamespace(close=fail)
-        elif mode == 'thread':
+        elif mode in ('thread', 'deferred-thread'):
             threading.Thread(target=Event().wait, name='generated-linger', daemon=True).start()
         self.loop_stamp('status')
-        if mode == 'deferred':
-            shutdown._controller.relaunching = True
+        if mode.startswith('deferred'):
+            stop = shutdown._controller
+            if mode == 'deferred-observations':
+                stop.observations.lost = True
+            stop.relaunching = mode != 'deferred-delivery'
+            stop.delivering = mode in ('deferred-both', 'deferred-delivery')
             os.kill(os.getpid(), signal.SIGTERM)
-            shutdown._controller.relaunching = False
+            stop.delivering = False
+            if mode != 'deferred-active':
+                stop.relaunching = False
             raise SystemExit(0)
         else:
             os.kill(os.getpid(), signal.SIGTERM)
@@ -264,9 +284,24 @@ PROGRAM = textwrap.dedent("""
     ("accounting-incomplete", 0, False, "accounting"),
     ("accounting-reaped", 0, True, None),
     ("accounting-timeout", 0, False, "accounting"),
-    ("delivery-pointer", 0, False, "journals"),
-    ("request-claim", 0, False, "journals"),
-    ("deferred", 0, False, "deferred"),
+    ("delivery-pointer", 0, True, "journals"),
+    ("request-claim", 0, True, "journals"),
+    ("unknown-claim", 0, False, "journals"),
+    ("deferred", 0, True, "deferred"),
+    ("deferred-both", 0, True, "deferred"),
+    ("deferred-delivery", 0, True, "deferred"),
+    ("deferred-ledger", 0, False, "deferred"),
+    ("deferred-status", 0, False, "deferred"),
+    ("deferred-sample", 0, False, "deferred"),
+    ("deferred-store", 0, False, "deferred"),
+    ("deferred-active", 0, False, "deferred"),
+    ("deferred-observations", 0, False, "deferred"),
+    ("deferred-accounting", 0, False, "deferred"),
+    ("deferred-usage", 0, False, "deferred"),
+    ("deferred-unreadable", 0, False, "deferred"),
+    ("deferred-refusal", 0, False, "deferred"),
+    ("deferred-thread", 0, False, "deferred"),
+    ("deferred-callback", 0, False, "deferred"),
     ("store-error", 0, False, "store"),
     ("usage-poll-incomplete", 0, False, "usage-poll"),
     ("thread", 0, False, "threads"),
@@ -308,10 +343,10 @@ def test_only_a_clean_standalone_service_uses_process_exit(tmp_path, mode, statu
         if mode not in ("writer-error", "writer-timeout"):
             rows = [json.loads(line) for line in (runtime / "log" / "service.jsonl").read_text().splitlines()]
             events = ["stop-signal", "stop-unwound"]
-            if mode == "deferred":
+            if mode.startswith("deferred") and mode != "deferred-active":
                 events.insert(1, "stop-released")
             if gate is not None:
-                events.append("stop-exit-refused")  # one row, after the stop's own, naming the gate alone
+                events.append("stop-exit-refused")  # only the first refusal
             assert [row["event"] for row in rows if row["event"].startswith("stop-")] == events
             unwound, = (row for row in rows if row["event"] == "stop-unwound")
             assert type(unwound["ledger_close_ms"]) is int
@@ -319,15 +354,28 @@ def test_only_a_clean_standalone_service_uses_process_exit(tmp_path, mode, statu
                 signalled, = (row for row in rows if row["event"] == "stop-signal")
                 refused = rows[-1]
                 assert refused["event"] == "stop-exit-refused" and refused["gate"] == gate
-                assert set(refused) == {"at", "event", "pid", "start", "stop_ns", "gate", "dropped_before"}
+                assert set(refused) == {"at", "event", "pid", "start", "stop_ns", "gate", "dropped_before",
+                                        "leader", "journals", "deferrals"}
+                assert set(refused["leader"]) == {"user", "system", "threads", "state", "rss_pages"}
+                assert refused["leader"]["rss_pages"] > 0 and refused["leader"]["threads"] >= 1
+                if mode == "deferred-delivery":
+                    assert refused["deferrals"] == ["delivery"]
+                if mode == "deferred-both":
+                    assert refused["deferrals"] == ["delivery+relaunch"]
+                    assert refused["journals"] == dict(delivery="present", claim="present", request="123456-select-123")
+                if mode == "deferred-unreadable":
+                    assert refused["journals"] == dict(delivery="present", claim="unreadable", request=None)
+                if mode == "unknown-claim":
+                    assert refused["journals"] == dict(delivery="clear", claim="unknown", request=None)
                 assert (refused["pid"], refused["start"], refused["stop_ns"]) == (
                     signalled["pid"], signalled["start"], signalled["stop_ns"])
-            if mode == "ledger-error":
+            if mode in ("ledger-error", "deferred-ledger"):
                 assert any(row["event"] == "error" and row.get("step") == "ledger_close"
                            and row.get("error") == "OSError" for row in rows)
-        if mode == "delivery-pointer":
+        if mode in ("delivery-pointer", "deferred-both", "deferred-unreadable"):
             assert (runtime / "service.delivery").read_text() == "retained"
-        if mode == "request-claim":
-            assert (runtime / "requests" / "generated.claimed").read_text() == "retained"
+        if mode in ("request-claim", "deferred-both", "unknown-claim"):
+            claim = "generated" if mode == "unknown-claim" else "123456-select-123"
+            assert (runtime / "requests" / (claim + ".claimed")).read_text() == "retained"
     if mode == "embedded":
         assert (tmp_path / "returned-to-caller").read_text() == "0"
