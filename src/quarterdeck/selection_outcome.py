@@ -143,6 +143,7 @@ def _prior(path):
 
 
 def _bound(path, data, meta):
+    _require('selection_counted_conflict' not in meta)
     row = _read(path.parent.parent, path.stem)
     raw = path.read_text()
     _require(meta.get('selection') == row['stamp'] and data['kind'] == 'select' and json.loads(raw) == data
@@ -235,8 +236,12 @@ def record(path, data, meta, proof, *, interrupted=False, counted=None, publish=
         _require(isinstance(proof, str) and proof.strip())
         answer = _digest(proof.strip())
         result = _classify(path, data, proof.strip())
-        if counted and _classify(path, data, counted) in ('counted', 'stale'):
-            _require(proof.strip() == counted)
+        if counted and _classify(path, data, counted) in ('counted', 'stale') and proof.strip() != counted:
+            # The next launch may displace the proof. Its disappearance cannot settle
+            # the contradiction. Keep only the digest alongside the original evidence.
+            meta['selection_counted_conflict'] = _digest(counted)
+            request_queue.save_metadata(path, meta)
+            raise Conflict('counted selection contradicts its answer')
         prepare = interrupted and row['requester'] is not None and row['notice'] is None
         if row['result'] is not None:
             _require((row['answer'], row['result']) == (answer, result))

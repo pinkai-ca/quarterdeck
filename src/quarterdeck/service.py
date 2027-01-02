@@ -2585,9 +2585,9 @@ class Service:
         selection = selection_outcome.REQUEST.fullmatch(path.stem)
         needs_answer = not answered and 'terminal' not in meta
         counted = None
-        # Preserve an existing answer. When the bound counted start still proves a result,
-        # it must agree with that answer as well.
-        if 'counted_move' in meta and (restarted or answered) and (selection or needs_answer):
+        # Every pass settling a tracked selection checks its counted start, including
+        # a saved terminal intent without a published answer. Legacy recovery is unchanged.
+        if 'counted_move' in meta and (selection or restarted and needs_answer):
             from . import queued_subscription
             counted = queued_subscription.outcome(self, path, data, meta)
         if restarted and (selection or needs_answer):

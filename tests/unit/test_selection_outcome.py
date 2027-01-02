@@ -1,5 +1,6 @@
 """Exact selection readback and recovery at each handover. Only synthetic queues and post."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -440,3 +441,45 @@ def test_recover_a_prior_result_when_the_next_service_stops_after_saving_the_deb
     assert owed['answer'] == first['answer'] and owed['notice'] and not reports(runtime)
     message = complete(runtime, path, 'moved to the requested pool')
     assert message.to_json() == owed['notice']
+
+
+@pytest.mark.parametrize('first_pass', ['startup', 'ordinary'])
+@pytest.mark.parametrize('displaced', [False, True])
+def test_unpublished_terminal_cannot_outlive_a_counted_contradiction(runtime, monkeypatch, first_pass, displaced):
+    path = file(runtime)
+    claim = path.with_suffix('.claimed')
+    originals = {item: item.read_bytes() for item in (path, claim, saved(path))}
+    terminal = 'refused: saved answer'
+    binding = dict(request=path.stem, seat='target')
+    request_queue.save_metadata(path, dict(request_queue.metadata(path), terminal=terminal, counted_move=binding))
+    proved = 'target: selection of blue applied by counted fresh start another'
+    monkeypatch.setattr(queued_subscription, 'outcome', lambda *args: proved)
+
+    def held():
+        assert all(item.read_bytes() == original for item, original in originals.items())
+        meta = request_queue.metadata(path)
+        assert meta['terminal'] == terminal and meta['counted_move'] == binding
+        assert meta['selection_counted_conflict'] == hashlib.sha256(proved.encode()).hexdigest()
+        assert not path.with_suffix('.done').exists() and not reports(runtime)
+        with pytest.raises(ShipError):
+            read(path)
+
+    runner = service(runtime)
+    if first_pass == 'startup':
+        assert runner.settle_stale_claims() and runner.stale_claims_pending
+    else:
+        runner.stale_claims_pending = False
+        runner.requests()
+    held()
+    if displaced:
+        monkeypatch.setattr(queued_subscription, 'outcome', lambda *args:
+                            'outcome unknown: counted subscription start unproved. This selection will not run again.')
+    # Exercise the normal terminal path in isolation, then a new service's startup and full pass.
+    runner.stale_claims_pending = False
+    for _ in range(2):
+        runner.requests()
+        held()
+    successor = service(runtime)
+    assert successor.settle_stale_claims() and successor.stale_claims_pending
+    successor.requests()
+    held()
