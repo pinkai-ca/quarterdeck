@@ -12,8 +12,8 @@ from quarterdeck.ship import SeatSpec, Session, ShipError
 
 
 @pytest.fixture
-def candidate(tmp_path, monkeypatch):
-    version, target = '0.177.1', 'x86_64-unknown-linux-musl'
+def candidate(tmp_path, monkeypatch, request):
+    version, target = getattr(request, 'param', '0.177.1'), 'x86_64-unknown-linux-musl'
     runtime = tmp_path / 'runtime'
     programs = runtime / 'programs'
     programs.mkdir(mode=0o700, parents=True)
@@ -79,10 +79,28 @@ def test_queue_digest_is_for_the_entry_and_does_not_grant_a_reader(candidate, mo
     assert 'queue executable' in codex_cases.default_hold(ship, digest)
     pin = codex_release.staged(ship.runtime, row)
     ship.sessions['crew'] = Session('crew', 'Crew', window_size=(318, 71))
-    version = '0.180.0'
+    version = 'unmeasured'
     assert 'queue executable' in codex_cases._reader_hold(ship, version, pin)
     monkeypatch.setitem(queue_witness.CODEX_DIGESTS, version, hashlib.sha256(pin.path.read_bytes()).hexdigest())
-    assert 'queue reader' in codex_cases._reader_hold(ship, version, pin)
+    assert 'completion' in codex_cases._reader_hold(ship, version, pin)
+    assert not queue_witness.codex_queue_supported(version, (318, 71), 'gpt-6.3-astra', 'high')
+
+
+@pytest.mark.parametrize('candidate', ['0.180.0'], indirect=True)
+def test_default_needs_the_measured_crew_settings_and_dispatch(candidate, monkeypatch):
+    from quarterdeck.harness import capabilities
+
+    ship, row = candidate
+    digest = row['bundle_digest']
+    ship.seats['example'] = replace(ship.seats['example'], effort='high')
+    assert 'queue reader' in codex_cases.default_hold(ship, digest)  # another size can read background alone
+    ship.sessions['crew'] = Session('crew', 'Crew', window_size=(318, 71))
+    assert codex_cases.default_hold(ship, digest) is None
+    ship.seats['example'] = replace(ship.seats['example'], effort='medium')
+    assert 'queue reader' in codex_cases.default_hold(ship, digest)
+    ship.seats['example'] = replace(ship.seats['example'], effort='high')
+    monkeypatch.setattr(capabilities, 'plain_capture_reader', lambda name: None)
+    assert 'queue reader' in codex_cases.default_hold(ship, digest)
 
 
 @pytest.mark.parametrize('table,reason', [('COUNTED_VERSIONS', 'completion'), ('background_versions', 'resting'),

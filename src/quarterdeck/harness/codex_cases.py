@@ -144,8 +144,8 @@ def _reader_hold(ship, version, pin):
         return 'no declared seat for this program'
     for choice in routes:
         size = ship.sessions[choice.session].window_size
-        if not queue_witness.codex_default_supported(version, size):
-            return 'no measured queue reader for this version and declared pane size'
+        if not queue_witness.codex_queue_supported(version, size, choice.model, choice.effort):
+            return 'no measured queue reader for this version, pane size and settings'
         window = codex._COMPACTION_WINDOWS.get((version, choice.model))
         if type(window) is not int or window <= 0:
             return 'unmeasured context window for a declared model'

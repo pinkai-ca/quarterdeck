@@ -810,6 +810,24 @@ Quiet still requires the live record-first verdict and a separate composer
 at rest. An unknown tool state still needs the door's launch-bound evidence.
 The rehearsal and ordinary seats keep their own settings.
 
+On Codex 0.180.0 the waiting-input check for an ordinary fresh start or
+restart accepts only the measured 318 by 71 framed layout, GPT-6.3 Astra
+with high effort. One queued follow-up during a delayed tool showed a
+header five rows above the prompt and an item four rows above. The active
+empty control and the final resting pair showed neither. Any preview header,
+item or queue hint holds the check. A bound background reading at another
+size gives no queue evidence there.
+
+At the start of the first turn the record showed the turn open before the
+user item appeared, with no preview on screen. The check requires a joined
+record showing a closed turn, the last input completed and nothing queued.
+A pending delivery still holds the check. The door must bind the ended
+rest to the same launch and live pane. The initial empty control alone
+cannot prove completion. Both full readings a settle apart must agree,
+including the one running Codex executable proved by its own digest.
+The measurement makes no claim about intervals between samples, input
+hidden inside the program or a composer behind a popup.
+
 An empty queue after the disposable turn cannot show how the program
 displays a waiting message. Before a reviewed default change,
 `qd release-default-check codex BUNDLE_SHA256` verifies the saved daily or
@@ -817,7 +835,7 @@ authorized candidate again and requires a passing receipt for that bundle,
 publisher identity, platform and current contract. Changes to the queue
 reader change both the contract and the rehearsal key. The check compares
 the entry point's own SHA-256 with the measured queue executable for that
-version. It also requires the queue reader at the declared pane size,
+version. It also requires the queue reader at the declared pane size and settings,
 counted completion and resting screen readers, and a measured context
 window for each declared Codex model, including alternative pool choices.
 A missing measurement holds the default. Disposable measurements can still

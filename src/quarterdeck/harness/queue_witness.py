@@ -13,8 +13,9 @@ Measured for each program; a program not named here keeps its queue where the sh
   slot can be clipped (pending_input_preview.rs and bottom_pane/mod.rs at rust-v0.177.1). Its input queue also holds
   input it never previews, briefly, around a submission (chatwidget/input_queue.rs: the app mailbox, a start-up
   draft, a turn sent to the core before it starts), so for 0.177.1 the record comes first, and with it the ship's own
-  unconfirmed deliveries and two readings a settle apart. Only those two exact running executables, each proved by
-  its bytes, are read; any other version holds;
+  unconfirmed deliveries and two readings a settle apart. On 0.180.0 the first turn could start before its input
+  appeared in the record, with no preview. Require the same record-first settlement and a completed input at the
+  launch-bound ended rest. Only the exact measured executables, each proved by its bytes, are read;
 - Antigravity, and any other program: its queue source is not known, so a hand restart holds while it runs.
 
 This module is no record reader and none imports it: no reader's stamp depends on it.
@@ -40,7 +41,13 @@ CODEX_177 = '0.177.1'
 # (bundle digest 8727af8cba60ce79811f0369961a1b415795b8a86f135ee504aaef611499030e): its queue code and preview were
 # read at that tag.
 CODEX_177_SHA256 = '601d7a778446c76f8d1df3521d5a72b4a302fd758785f07d533e6ae185230b40'
-CODEX_DIGESTS = {CODEX_VERSION: CODEX_SHA256, CODEX_177: CODEX_177_SHA256}
+CODEX_180 = '0.180.0'
+# bin/codex in the signed x86_64-unknown-linux-musl release. A single delayed turn and queued follow-up at
+# 318 by 71 showed the first preview header five rows above the prompt and its item four above. The preview
+# was absent at the active empty control and after both completions. No other size or setting was measured.
+CODEX_180_SHA256 = '046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b'
+CODEX_180_SIZE = (318, 71)
+CODEX_DIGESTS = {CODEX_VERSION: CODEX_SHA256, CODEX_177: CODEX_177_SHA256, CODEX_180: CODEX_180_SHA256}
 CODEX_EXECUTABLE = 'codex'
 CODEX_PREVIEW = ('Queued follow-up inputs', 'Messages to be submitted after next tool call',
                  'Messages to be submitted at end of turn', 'Preparing images')
@@ -69,17 +76,25 @@ def unread(program: str, version: str | None, act: str) -> str | None:
 
 
 def record_first(program: str | None, version: str | None) -> bool:
-    """Whether this version holds input it never previews, so that the record, the ship's own unconfirmed deliveries
+    """Whether input may be unpreviewed, so that the record, the ship's own unconfirmed deliveries
     and two readings a settle apart must also show nothing waiting."""
-    return program == CODEX and version == CODEX_177
+    return program == CODEX and version in (CODEX_177, CODEX_180)
 
 
-def codex_default_supported(version, size) -> bool:
+def codex_queue_supported(version, size, model, effort) -> bool:
     """A digest alone cannot add a preview reader. Require the measured submission and rest forms too."""
-    from .codex_screen_forms import PLAIN_REST_GEOMETRY, PLAIN_REST_VERSION
+    from . import codex_screen_forms as forms
 
-    return (witness(CODEX) == PREVIEW and version == CODEX_177 == PLAIN_REST_VERSION
-            and record_first(CODEX, version) and size == PLAIN_REST_GEOMETRY and size[1] >= CODEX_177_MIN_ROWS)
+    if witness(CODEX) != PREVIEW or not record_first(CODEX, version):
+        return False
+    if version == CODEX_180:
+        from .capabilities import background_reader, plain_capture_reader
+        return (version == forms.BACKGROUND_180_VERSION and size == CODEX_180_SIZE
+                and size in forms.CREW_180_GEOMETRIES and model == 'gpt-6.3-astra' and effort == forms.CREW_180_EFFORT
+                and plain_capture_reader(CODEX) is forms.plain_capture
+                and background_reader(CODEX, version) is forms.background_180_steps)
+    return (version == CODEX_177 == forms.PLAIN_REST_VERSION
+            and size == forms.PLAIN_REST_GEOMETRY and size[1] >= CODEX_177_MIN_ROWS)
 
 
 def unknown(program: str, act: str) -> str:
@@ -98,6 +113,8 @@ def preview(seat, screen, pane, version: str | None = CODEX_VERSION, state=None,
     0.166.0 as measured. 0.177.1: a pane at least as high as its measured rests, no preview header or item anywhere,
     not working, and one of its two measured rests: the framed composer (background) or the plain empty composer
     (plain_rest_capture), either of which refuses a popup over the composer and any row above it."""
+    if version == CODEX_180:
+        return _preview_180(screen, pane, state, launched)
     rows = CODEX_177_MIN_ROWS if version == CODEX_177 else CODEX_MIN_ROWS
     if pane.height < rows:
         return f'Its pane is {pane.height} rows, shorter than the {rows} rows its program was measured at'
@@ -118,6 +135,33 @@ def preview(seat, screen, pane, version: str | None = CODEX_VERSION, state=None,
         return 'Its screen shows its program working'
     if seat.harness.background(screen, CODEX_VERSION) is None:
         return "Its screen is not its program's measured resting form"
+    return None
+
+
+def _preview_180(screen, pane, state, launched):
+    """The framed crew rest after drain. An initial screen without a joined record proves no completion."""
+    from dataclasses import replace
+    from .. import idle
+    from .codex import QUEUE_HINT
+    from .codex_screen_forms import BackgroundCapture, background_180_steps, launch_key
+
+    if (any(header in screen.text for header in CODEX_PREVIEW) or QUEUE_HINT.strip() in screen.text
+            or any(line.lstrip().startswith(CODEX_ITEM) for line in screen.text.splitlines())):
+        return 'Its screen shows a queue preview, item or hint'
+    # As in idle.second, a measured empty background can settle unknown tool evidence only. The record must
+    # settle the input itself, even when the frame looks empty between submission and the first user item.
+    if (state is None or state.active_tools or state.open_tool is not None or state.pending_tools not in (None, ())
+            or idle.check(replace(state, pending_tools=())) is not None):
+        return 'Its record does not show the last input complete and the queue empty'
+    key = launch_key(launched)
+    size = (getattr(pane, 'width', None), getattr(pane, 'height', None))
+    if (type(screen) is not BackgroundCapture or key is None or key[3] != CODEX_180 or screen.launch_key != key
+            or key[:2] != (getattr(pane, 'id', None), getattr(pane, 'pid', None))
+            or getattr(pane, 'dead', None) is not False or getattr(pane, 'in_mode', None) is not False
+            or not codex_queue_supported(CODEX_180, size, screen.shows.get('model'), screen.shows.get('effort'))
+            or screen.frame_width != size[0] or len(screen.text.removesuffix('\n').split('\n')) != size[1]
+            or not idle.at_rest(screen) or background_180_steps(screen) != ((), 'passed', 'ended')):
+        return 'Its screen is not the measured ended rest of this launch'
     return None
 
 
@@ -161,6 +205,8 @@ def executables(launched) -> tuple | None:
         try:
             name = os.readlink(f'/proc/{pid}/exe')
         except OSError:
+            if launched.version == CODEX_180:
+                return None  # the one measured program must be identifiable throughout its tree
             continue  # a process that has ended, or not this user's: not the program
         if os.path.basename(name.removesuffix(' (deleted)')) != CODEX_EXECUTABLE:
             continue  # a helper of the program, or the jail around it
@@ -173,4 +219,6 @@ def executables(launched) -> tuple | None:
         except OSError:
             return None
         found.append((pid, identity(info)))
+    if launched.version == CODEX_180 and len(found) != 1:
+        return None
     return tuple(found) or None
